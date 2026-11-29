@@ -87,6 +87,12 @@ releases them. The service also retains attachment ownership across controller
 replacement, so closing before replaying a steering echo still removes its
 files. An unconfirmed close does not authorize deleting live-task attachments.
 
+Chat Stop interrupts the foreground response. Previously accepted steering
+stays in Claude's queue and opens the next response on its original native UUID
+echo. The service keeps the original commit open across that boundary. If Stop
+confirmation is late while accepted steering or detached tasks remain, the
+Wrapper keeps the native owner attached and continues draining its events.
+
 Steering during an autonomous background continuation requires the owner's
 `background_steering` capability. The input still uses native `priority=next`;
 only its exact human UUID echo transfers the continuation to a managed turn.
@@ -272,7 +278,7 @@ before it can run this migration. Keep that release available until devices
 have adopted it. Local protocol changes, custom launchers or two registered
 service sockets require a separately coordinated service migration.
 
-An OS reboot, explicit interrupt, service crash or explicit service stop is
+An OS reboot, service crash or explicit service stop is
 outside the Wrapper-only deployment guarantee. The journal is disk-backed;
 acknowledged ranges are reclaimed. A long unacknowledged turn needs storage
 proportional to its native transcript. Stopping the sole reader at a byte cap
