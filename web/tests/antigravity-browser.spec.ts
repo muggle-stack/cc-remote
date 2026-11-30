@@ -269,6 +269,14 @@ test("a session message opens its original Gemini Code session", async ({ page }
   await expect(replyFooter.locator(".ubub-time")).toHaveCount(1);
   await expect(replyFooter.getByRole("button", { name: "复制" })).toBeVisible();
   await expect(replyFooter.getByText(/输入|输出/)).toHaveCount(0);
+  await replyFooter.getByRole("button", { name: "置顶这轮问答", exact: true }).click();
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "应用设置", exact: true });
+  await expect(settings.getByRole("button", { name: "Gemini 登录", exact: true })).toBeVisible();
+  await settings.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  const pins = page.getByRole("region", { name: "置顶问答", exact: true });
+  await expect(pins.getByRole("button", { name: "验证 Gemini 接入", exact: true })).toBeVisible();
+  await expect(pins.locator("[data-pinned-reply]")).toHaveText("Gemini 已就绪。");
 });
 
 test("Gemini replays the completion spark once on click or tap", async ({ page, hasTouch }) => {

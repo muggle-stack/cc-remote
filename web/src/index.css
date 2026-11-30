@@ -240,7 +240,7 @@ body{
   .c-head .iconbtn{ width:38px; }
 }
 
-/* Authenticated header actions share one three-dot menu. The portal escapes
+/* Authenticated header actions share the settings menu. The portal escapes
    c-head's overflow clipping and stays anchored to its trigger on every size. */
 .header-menu-scrim{ position:fixed; inset:0; z-index:70; background:transparent; }
 .header-menu-card{ position:fixed; z-index:71; top:var(--header-menu-top);
@@ -250,6 +250,7 @@ body{
   padding:10px; border:1px solid var(--border-strong); border-radius:14px;
   color:var(--text); background:var(--surface); box-shadow:var(--shadow-lg);
   animation:panel-in .16s var(--ease); }
+.header-menu-card.compact{ width:min(228px,calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right))); padding:6px 9px; }
 .header-menu-title{ min-height:38px; display:flex; align-items:center; gap:8px;
   padding:0 3px 7px 8px; border-bottom:1px solid var(--divider); }
 .header-menu-title>b{ flex:1; font-size:13px; }
@@ -257,8 +258,16 @@ body{
   place-items:center; border-radius:9px; color:var(--dim); }
 .header-menu-back:hover{ color:var(--text); background:var(--raised); }
 .header-menu-items{ padding-top:5px; }
+.header-menu-card.compact .header-menu-items{ padding-top:0; }
 .header-menu-item{ width:100%; min-height:54px; display:flex; align-items:center;
   gap:11px; padding:8px 10px; border-radius:10px; text-align:left; color:var(--dim); }
+.header-menu-items > .header-menu-item{ position:relative; min-height:44px; gap:10px; padding:7px 8px; border-radius:7px; }
+.header-menu-items > .header-menu-item + .header-menu-item::before{ content:""; position:absolute; top:0; left:8px; right:8px; border-top:1px solid var(--divider); pointer-events:none; }
+.header-menu-items > .header-menu-item > b{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.header-menu-items > .header-menu-item > svg{ flex:none; }
+.header-menu-items > .header-menu-item > .header-menu-indicator{ flex:none; width:6px; height:6px; border-radius:50%; background:var(--accent-ink); }
+.header-menu-items > .header-menu-item > .header-menu-count{ flex:none; color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; }
+.header-menu-title > small{ color:var(--dim); font-size:11px; }
 .header-menu-item:hover{ color:var(--text); background:var(--raised); }
 .header-menu-item:disabled{ cursor:default; background:transparent; }
 .header-menu-item>span{ flex:1; min-width:0; display:flex; flex-direction:column; }
@@ -2500,8 +2509,6 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .artifact-video-footer{ display:flex; flex:none; justify-content:space-between; align-items:center; color:var(--dim); font-size:12px; }
 .artifact-video-footer a{ display:inline-flex; align-items:center; min-height:32px; color:var(--accent-ink); }
 .artifact-video-error{ flex:none; margin:0; color:var(--danger); font-size:13px; line-height:1.6; }
-.header-menu-update-badge { color:var(--accent-ink); font-size:10px; white-space:nowrap; }
-
 /* Use the default Gemini colors in the appearance editor even with custom page colors. */
 :root[data-engine="antigravity"][data-theme="light"],
 :root[data-engine="antigravity"][data-theme="light"] .theme-picker,
