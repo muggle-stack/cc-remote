@@ -10629,6 +10629,8 @@ class WrapperMachine:
         ctx: SessionContext,
         path: str,
         preview_id: str | None = None,
+        *,
+        exact: bool = False,
     ) -> Optional[tuple[str, bytes]]:
         candidate = os.path.realpath(
             path if os.path.isabs(path)
@@ -10636,7 +10638,7 @@ class WrapperMachine:
         token = ctx.preview_snapshot_token
         key = (
             (token, preview_id)
-            if preview_id and (token, preview_id) in self._preview_image_snapshots
+            if preview_id and (exact or (token, preview_id) in self._preview_image_snapshots)
             else (
                 token,
                 self._preview_image_path_aliases.get(
@@ -26622,8 +26624,25 @@ class WrapperMachine:
             return response
 
         try:
+            generated = (ctx.btw_history.generated_image(cmd.preview_id)
+                         if ctx.btw and ctx.btw_history is not None else None)
+            if generated is not None and cmd.path != generated.input["file_path"]:
+                raise ValueError("侧聊图片与原始记录不匹配")
             snapshot = self._preview_image_snapshot(
-                ctx, cmd.path, cmd.preview_id)
+                ctx, cmd.path, cmd.preview_id, exact=generated is not None)
+            if generated is not None:
+                if snapshot is None:
+                    # Apply the same path policy and content-identity check as
+                    # the live result when reconnecting after snapshot eviction.
+                    await self._observe_preview_image_event(ctx, generated.model_copy(deep=True))
+                    snapshot = self._preview_image_snapshot(
+                        ctx, cmd.path, cmd.preview_id, exact=True)
+                dimensions = image_dimensions(snapshot[1], snapshot[0]) if snapshot else None
+                if (snapshot is None or dimensions is None
+                        or codex_generated_image_ref(
+                            generated.turn_id, (snapshot[0], *dimensions, snapshot[1])
+                        ) != generated.input["history_image"]):
+                    raise ValueError("侧聊图片原件已变化或不可用")
             if snapshot is None:
                 _, media_type, data = await asyncio.to_thread(
                     self._read_preview_asset, ctx.cwd, cmd.path,

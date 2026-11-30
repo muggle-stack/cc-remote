@@ -1826,29 +1826,14 @@ def test_materialized_turn_defers_images_and_bounds_large_prompt():
         "prompt_truncated", "image_deferred"]
 
 
-def test_callback_alias_migration_only_rebuilds_codex_projections(tmp_path):
-    source_path = tmp_path / "native.jsonl"
-    source_path.write_text("{}\n")
-    source = HistorySourceFingerprint.capture(source_path)
-    store = HistoryIndexStore(tmp_path / "state")
-    for engine in ("claude", "codex", "dsh"):
-        store.put_page(engine, engine, source, before=None, limit=4, page=_page(engine))
-        store.put_image_asset(engine, engine, source, engine, "image",
-                              "thumbnail", "image/png", 1, 1, engine.encode())
-    with sqlite3.connect(store.path) as connection:
-        connection.execute("PRAGMA user_version=59")
-    migrated = HistoryIndexStore(tmp_path / "state")
-    with sqlite3.connect(migrated.path) as connection:
-        for table in ("history_pages", "history_turn_details"):
-            assert sorted(connection.execute(f"SELECT engine FROM {table}").fetchall()) == [
-                ("claude",), ("dsh",)]
-        assert connection.execute("SELECT COUNT(*) FROM history_image_assets").fetchone()[0] == 3
-    migrated.put_page("codex", "codex", source, before=None, limit=4, page=_page("new"))
-    assert HistoryIndexStore(tmp_path / "state").get_page(
-        "codex", "codex", source, before=None, limit=4) == _page("new")
-
-
-def test_receipt_overflow_migration_rebuilds_codex_pages_only(tmp_path):
+@pytest.mark.parametrize(("version", "keep_codex_page", "keep_codex_detail"), [
+    (58, False, False),
+    (59, False, False),
+    (60, False, True),
+    (61, True, True),
+])
+def test_compact_branch_migration_rebuilds_claude_projections(
+        tmp_path, version, keep_codex_page, keep_codex_detail):
     source_path = tmp_path / "native.jsonl"
     source_path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(source_path)
@@ -1858,33 +1843,19 @@ def test_receipt_overflow_migration_rebuilds_codex_pages_only(tmp_path):
         store.put_image_asset(
             engine, engine, source, engine, "image", "thumbnail", "image/png", 1, 1, b"image")
     with sqlite3.connect(store.path) as connection:
-        connection.execute("PRAGMA user_version=60")
+        connection.execute(f"PRAGMA user_version={version}")
 
     migrated = HistoryIndexStore(tmp_path / "state")
 
-    assert migrated.get_page("codex", "codex", source, before=None, limit=4) is None
-    for engine in ("claude", "dsh"):
-        assert migrated.get_page(engine, engine, source, before=None, limit=4) == _page(engine)
+    assert migrated.get_page("claude", "claude", source, before=None, limit=4) is None
+    assert migrated.get_turn_detail("claude", "claude", source, "claude") is None
+    assert migrated.get_page("dsh", "dsh", source, before=None, limit=4) == _page("dsh")
+    assert migrated.get_turn_detail("dsh", "dsh", source, "dsh") is not None
+    assert migrated.get_page("codex", "codex", source, before=None, limit=4) == (
+        _page("codex") if keep_codex_page else None)
+    assert (migrated.get_turn_detail("codex", "codex", source, "codex") is not None) == keep_codex_detail
     for engine in ("claude", "codex", "dsh"):
-        assert migrated.get_turn_detail(engine, engine, source, engine) is not None
         assert migrated.get_image_asset(
             engine, engine, source, engine, "image", "thumbnail") == ("image/png", 1, 1, b"image")
-
-
-def test_response_header_migration_retains_claude_source_details(tmp_path):
-    source_path = tmp_path / "native.jsonl"
-    source_path.write_text("{}\n")
-    source = HistorySourceFingerprint.capture(source_path)
-    store = HistoryIndexStore(tmp_path / "state")
-    for engine in ("claude", "codex"):
-        assert store.put_page(engine, engine, source, before=None, limit=4, page=_page(engine))
-    with sqlite3.connect(store.path) as connection:
-        before = connection.execute("SELECT COUNT(*) FROM history_turn_details").fetchone()[0]
-        assert before > 0
-        connection.execute("PRAGMA user_version=58")
-    migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION
-        assert connection.execute("SELECT COUNT(*) FROM history_pages WHERE engine='claude'").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM history_pages WHERE engine='codex'").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM history_turn_details WHERE engine='claude'").fetchone()[0] == before // 2

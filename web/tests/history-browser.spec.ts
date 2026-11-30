@@ -4221,6 +4221,45 @@ test("generated image live snapshot renders outside collapsed process and duplic
   await expect(page.locator(".image-lightbox-image")).toBeVisible();
 });
 
+test("side chat generated image restores after a cold sync and opens its original", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { imageAssets: true, visible: true });
+  const sid = "btw-layout-child";
+  const replay = () => {
+    relay.emit({ type: "replay_start", sid, generation: "layout-generation",
+      from_seq: 0, to_seq: 30, rebuild: true, truncated: false });
+    relay.emit({ type: "user_msg", sid, msg_id: "btw-image-prompt", prompt: "给侧聊画一张图" });
+    for (const available of [true, false]) {
+      const item = available ? "generated-btw" : "missing-btw";
+      relay.emit({ type: "process", sid, item_id: item, kind: "server_tool",
+        phase: "end", status: "succeeded", title: "生成图片", tool: "image_generation",
+        input: { file_path: `/generated/${item}.png`,
+          ...(available ? { preview_id: item } : {}),
+          history_image: { image_id: `${item}-ref`, media_type: "image/png", width: 1, height: 1, byte_size: 68 } } });
+    }
+    relay.emit({ type: "turn_end", sid, turn_id: "btw-image-turn", checkpoint_id: "btw-image-prompt",
+      result: { subtype: "success", duration_ms: 1000, is_error: false } });
+    relay.emit({ type: "replay_end", sid, to_seq: 30, truncated: false });
+    relay.emit({ type: "state", sid, state: "idle" });
+  };
+  const panel = page.locator(".btw-panel:visible");
+  for (const open of [() => page.goto("/"), () => page.reload()]) {
+    const syncs = relay.commands.filter(c => c.type === "sync_btw").length;
+    await open();
+    await expect.poll(() => relay.commands.filter(c => c.type === "sync_btw").length).toBeGreaterThan(syncs);
+    replay();
+    const image = panel.getByRole("button", { name: "预览生成的图片", exact: true });
+    await expect(image.locator("img")).toHaveJSProperty("naturalWidth", 1);
+    await expect(panel.getByText("生成的图片暂不可用")).toBeVisible();
+    await panel.getByRole("button", { name: "查看大图", exact: true }).click();
+    await expect(page.locator(".image-lightbox-image")).toHaveJSProperty("naturalWidth", 1);
+    await page.locator(".image-lightbox-close").click();
+  }
+  expect(relay.commands.filter(c => c.type === "get_preview_asset")).toHaveLength(2);
+  expect(relay.commands.filter(c => c.type === "get_preview_asset").every(c =>
+    c.sid === sid && c.preview_id === "generated-btw")).toBe(true);
+  expect(relay.commands.filter(c => c.type === "get_history_image")).toHaveLength(0);
+});
+
 test("provider capacity failure stays local to its turn while the next reply continues", async ({ page }, testInfo) => {
   // This case drives live packets; canonical history is covered below. Do not
   // let the generic empty-history fixture erase the completed live failure.
@@ -9281,6 +9320,118 @@ test("Claude settings does not expose Codex usage activity", async ({ page }) =>
   await page.getByRole("button", { name: "更多设置" }).click();
   await expect(page.getByRole("button", { name: /使用活动/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /通知/ })).toBeVisible();
+});
+
+test("compact settings and pinned question open, persist and jump to older history", async ({ page, isMobile }, testInfo) => {
+  if (!isMobile) await page.setViewportSize({ width: 1280, height: 800 });
+  const sid = "layout-parent";
+  const turnId = "pinned-original";
+  const prompt = "这轮测试的结论是什么？";
+  const reply = "十四项测试全部通过。";
+  const pinned = { id: turnId, prompt, done: true, blocks: [
+    { kind: "text" as const, message_id: "thought", channel: "thinking" as const, text: "思考中的草稿", done: true },
+    { kind: "text" as const, message_id: "answer", channel: "final" as const, text: reply, done: true },
+    { kind: "process" as const, item_id: "receipt", processKind: "task" as const, phase: "end" as const,
+      status: "succeeded" as const, done: true, title: "后台任务完成", server: "cc_remote_tasks", tool: "task_result" },
+    { kind: "text" as const, message_id: "followup", channel: "final" as const, text: "另外一项后台任务也结束了。", done: true },
+  ] };
+  const recent = { id: "recent-question", prompt: "稍后提交的新任务", done: true, blocks: [] };
+  let advanced = false;
+  const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true,
+    historyReply: command => {
+      const target = String(command.session_id);
+      const before = typeof command.before === "string" ? command.before : undefined;
+      const data = before || !advanced ? pinned : recent;
+      return { type: "history", sid: target, session_id: target, detail: "summary",
+        before, request_id: String(command.cmd_id), revision: "layout-history", generation: "layout-generation",
+        events: [], turns: target === sid ? [data] : [], authoritative: true,
+        oldest_id: data.id, newest_id: data.id, has_more: target === sid && advanced && !before };
+    },
+  });
+  await page.addInitScript(platform => Object.defineProperty(navigator, "platform", { configurable: true, value: platform }),
+    isMobile ? "Linux x86_64" : "MacIntel");
+  const shortcut = isMobile ? "Alt+Shift+l" : "Meta+Shift+l";
+  const row = page.locator(`[data-turn-id="${turnId}"]`);
+  const pane = page.getByRole("region", { name: "置顶问答", exact: true });
+  const trigger = page.getByRole("button", { name: "更多设置", exact: true });
+  await page.goto("/");
+  await row.getByRole("button", { name: "置顶这轮问答", exact: true }).first().click();
+  await expect(row.locator(".turn-pin-action[aria-pressed=true]")).toHaveCount(2);
+  await trigger.click();
+  const settings = page.getByRole("dialog", { name: "应用设置" });
+  await expect(settings.getByRole("button", { name: "打开侧边聊天" })).toBeVisible();
+  await expect(settings.locator(".header-menu-item small")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("compact-settings.png"), animations: "disabled" });
+  await settings.getByRole("button", { name: "置顶问答，1 条" }).click();
+  await expect(pane.getByRole("button", { name: prompt })).toBeVisible();
+  await expect(pane.locator("[data-pinned-reply]")).toHaveText(reply);
+  await expect(pane.getByText("思考中的草稿")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("pinned-question.png"), animations: "disabled" });
+  await page.keyboard.press(shortcut);
+  await expect(pane).toHaveCount(0);
+  const composer = page.locator("textarea[data-chat-composer]");
+  await composer.fill("保留输入中的草稿");
+  await page.keyboard.press(shortcut);
+  await expect(pane).toBeVisible();
+  await expect(composer).toHaveValue("保留输入中的草稿");
+  if (!isMobile) {
+    await page.evaluate(() => Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" }));
+    await page.keyboard.press("Alt+Shift+l");
+    await expect(pane).toHaveCount(0);
+  }
+
+  advanced = true;
+  await page.evaluate(async () => { await (await import("/src/cache.ts")).clearCache(); });
+  await page.reload();
+  await expect(page.getByText(recent.prompt, { exact: true })).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await page.keyboard.press(shortcut);
+  await expect(pane.locator("[data-pinned-reply]")).toHaveText(reply);
+  await pane.getByRole("button", { name: "跳到原文", exact: true }).click();
+  await expect(pane).toHaveCount(0);
+  await expect(row).toHaveClass(/pinned-turn-highlight/);
+  await expect(row).toBeInViewport();
+  expect(relay.commands.some(c => c.type === "get_history" && c.before === recent.id)).toBe(true);
+
+  await page.getByText("Second parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
+  await expect(page.getByText("session layout-o", { exact: true })).toBeAttached();
+  await page.keyboard.press(shortcut);
+  await expect(pane.getByText("点消息旁的图钉，把这轮问答置顶。")).toBeVisible();
+  await page.keyboard.press(shortcut);
+  await page.getByText("Layout parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
+  await expect(page.getByText("session layout-p", { exact: true })).toBeAttached();
+  await page.keyboard.press(shortcut);
+  await pane.getByRole("button", { name: "取消置顶", exact: true }).click();
+  await expect(pane.getByText("点消息旁的图钉，把这轮问答置顶。")).toBeVisible();
+  expect(relay.commands.some(c => ["query", "steer", "interrupt", "open_btw"].includes(String(c.type)))).toBe(false);
+});
+
+test("pinned question picks up the live answer after the panel is closed", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  const sid = "layout-parent", id = "pending-pin";
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  relay.emit({ type: "user_msg", sid, msg_id: id, prompt: "等结果出来告诉我" });
+  relay.emit({ type: "state", sid, state: "running" });
+  const row = page.locator(`[data-turn-id="${id}"]`);
+  await row.getByRole("button", { name: "置顶这轮问答", exact: true }).click();
+  const open = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    await page.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  };
+  const pane = page.getByRole("region", { name: "置顶问答", exact: true });
+  await open();
+  await expect(pane.locator("[data-pinned-reply]")).toHaveText("等待回复");
+  await pane.getByRole("button", { name: "收起置顶问答", exact: true }).click();
+  await expect(pane).toHaveCount(0);
+  relay.emit({ type: "delta", sid, message_id: "pinned-reply", channel: "final", text: "结果已经核对完成。" });
+  relay.emit({ type: "assistant_msg_end", sid, message_id: "pinned-reply", channel: "final" });
+  relay.emit({ type: "turn_end", sid, turn_id: id,
+    result: { subtype: "success", duration_ms: 1000, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle" });
+  await expect(row.getByText("结果已经核对完成。", { exact: true })).toBeVisible();
+  await open();
+  await expect(pane.locator("[data-pinned-reply]")).toHaveText("结果已经核对完成。");
 });
 
 async function maxPaintedTurnOffsetShiftThroughAction(

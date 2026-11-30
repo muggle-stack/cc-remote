@@ -123,11 +123,15 @@ class PendingSteers:
         self.background_origin_data: dict | None = None
         self._backgrounds: dict[str, dict] = {}
         self._consumed_user_id: str | None = None
+        self._compact_request_prefix: str | None = None
 
     def begin_turn(self) -> None:
         self._consumed_user_id = None
+        self._compact_request_prefix = None
 
     def handoff_background(self, identity: str | None) -> None:
+        if identity == self._compact_request_prefix:
+            self._compact_request_prefix = None
         self._backgrounds.pop(identity, None)
         self.background_id = next(reversed(self._backgrounds), None)
         current = self._backgrounds.get(self.background_id, {})
@@ -139,12 +143,28 @@ class PendingSteers:
             raise ClaudeSteerRejected("Claude steering capacity reached")
         self.pending[native_id] = metadata
 
+    def claims_pending_compaction(self, value: dict, *, unclaimed: bool) -> bool:
+        if value.get("type") != "system" or not is_managed_input(value, pending_compact=True):
+            return False
+        # A request-only prefix can still be an older autonomous response. Keep
+        # its Result fenced until this command has a manual compact boundary.
+        return unclaimed or (
+            value.get("subtype") == "compact_boundary"
+            and self.background_id is not None
+            and self.background_id == self._compact_request_prefix
+        )
+
     def annotate(self, value: dict, *, managed_active: bool = False,
-                 result_receipts: bool = True) -> dict:
+                 pending_compact: bool = False, result_receipts: bool = True) -> dict:
         origin = value.get("origin")
         kind = origin.get("kind") if isinstance(origin, dict) else None
         child = value.get("parent_tool_use_id") or value.get("parentToolUseID")
         uid = value.get("uuid")
+        if not child and (
+            kind not in (None, "human")
+            or (value.get("type") != "system" and _main_activity(value))
+        ):
+            self._compact_request_prefix = None
         if (is_managed_input(value) and value.get("type") == "user"
                 and isinstance(uid, str) and uid
                 and (managed_active or uid in self.pending or value.get("__cc_steer"))):
@@ -211,6 +231,13 @@ class PendingSteers:
                     implicit = self._backgrounds.get(identity, {}).get("implicit", not injected)
                     identity = identity or "background-" + hashlib.sha256(json.dumps(
                         [value.get("uuid"), origin_key], sort_keys=True).encode()).hexdigest()[:32]
+                if (
+                    pending_compact and implicit and not managed and not self._backgrounds
+                    and kind in (None, "human") and origin_key is None
+                    and value.get("type") == "system" and value.get("subtype") == "status"
+                    and value.get("status") == "requesting"
+                ):
+                    self._compact_request_prefix = identity
                 self._backgrounds[identity] = {
                     "origin_key": origin_key, "origin": origin_data, "managed": managed,
                     "implicit": implicit,

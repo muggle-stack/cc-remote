@@ -362,8 +362,9 @@ export function GeneratedImagePreview({ block, ...props }: {
   const historyAsset = readyHistory ?? (ref && props.historyTurnId
     ? props.historyImageAssets?.[historyImageAssetKey(props.historyTurnId, ref.image_id, "full")]
     : undefined);
-  const history = ref && props.historyTurnId && (readyHistory || !previewId || live?.status === "error");
-  const dimensions = history ? ref : live;
+  const history = ref && props.historyTurnId && (readyHistory
+    || (props.onLoadHistoryImage && (!previewId || live?.status === "error")));
+  const dimensions = ref ?? live;
   const path = filePathsFromInput(block.input)[0] ?? "";
   const open = () => {
     if (readyHistory) {
