@@ -42,6 +42,7 @@ try {
     const root: Turn = { id: "root", clientMsgId: "root", prompt: "start", blocks: [],
       done: false, ts: 1000, liveTaskId: "native-root" };
     let state: AppState = { ...initialState, focusedSid: sid,
+      sessions: sid.startsWith("btw-") ? [] : [{ session_id: sid, engine: "claude" }],
       btwByParentSid: sid.startsWith("btw-") ? { parent: { activeSid: sid,
         chats: [{ sid, engine: "claude", createdAt: 1, state: "running" }] } } : {},
       runtimes: {
@@ -80,6 +81,31 @@ try {
     assert.deepEqual(state.runtimes[sid].turns.map(t => t.done), [true, true, false]);
     event({ type: "turn_steered", msg_id: "c", turn_id: "native-c", prompt: "same prompt", seq: 13 });
     assert.equal(state.runtimes[sid].turns.length, 3, "duplicate receipt does not duplicate a row");
+
+    state = pending;
+    event({ type: "process", kind: "task", phase: "start", status: "running",
+      item_id: "child", turn_id: "native-root", background: true, title: "background check", seq: 10 });
+    event({ type: "process", kind: "command", phase: "start", status: "running",
+      item_id: "command", turn_id: "native-root", title: "foreground command", seq: 11 });
+    event({ type: "state", state: "interrupting", seq: 12 });
+    event({ type: "turn_end", checkpoint_id: "native-root", seq: 13,
+      result: { subtype: "error_during_execution", is_error: true, duration_ms: 100 } });
+    event({ type: "state", state: "draining", seq: 14 });
+    const stopped = state.runtimes[sid].turns[0];
+    assert.equal(stopped.terminalSource, "remote_interrupt");
+    const stoppedProcesses = stopped.blocks.filter(block => block.kind === "process");
+    assert.equal(stoppedProcesses.find(block => block.item_id === "command")?.status, "interrupted");
+    assert.equal(stoppedProcesses.find(block => block.item_id === "child")?.status, "running");
+    assert.deepEqual(pendingAcceptanceIds(state.runtimes[sid]), ["a", "b", "c"]);
+    event({ type: "turn_steered", msg_id: "a", turn_id: "native-a", prompt: "same prompt", seq: 15 });
+    event({ type: "state", state: "running", msg_id: "a", seq: 16 });
+    event({ type: "process", kind: "task", phase: "end", status: "succeeded",
+      item_id: "child", turn_id: "native-root", background: true, title: "background check", seq: 17 });
+    assert.deepEqual(state.runtimes[sid].turns.map(t => t.id), ["root", "a", "b", "c"]);
+    assert.deepEqual(state.runtimes[sid].turns.map(t => t.done), [true, false, false, false]);
+    const originalTask = state.runtimes[sid].turns[0].blocks.find(
+      block => block.kind === "process" && block.item_id === "child");
+    assert.ok(originalTask?.kind === "process" && originalTask.status === "succeeded" && originalTask.done);
 
     // A non-head failure cannot release or poison its siblings.
     state = pending;

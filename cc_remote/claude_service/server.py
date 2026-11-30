@@ -383,7 +383,7 @@ class Session:
                 raise ValueError("Claude callback is no longer pending")
             return None
         if method == "interrupt":
-            return await self.steers.interrupt(self.client)
+            return await self.client.interrupt()
         if method == "control":
             permission_revision = self.permission_revision
             model_revision = self.model_revision
