@@ -2535,24 +2535,28 @@ class HistoryIndexStore:
         engine: str,
         source: HistorySourceFingerprint,
         turn_id: str,
+        *,
+        exact_source: bool = False,
     ) -> MaterializedTurnDetail | None:
         """Return one materialized turn without reading a complete page.
 
-        Prefer the exact source snapshot.  If the transcript only appended
-        after the page was painted, the newest row for the same source path is
-        still a valid immutable completed turn.  Rollback explicitly removes
-        every row for the session before its new revision is exposed.
+        The previous detail is available for callers that can reuse it. Claude
+        can append background replies to an already completed turn, so its
+        first detail page can require an exact source match.
         """
         now = time.time()
+        source_token = source.token
         with self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT source_token, payload_json FROM history_turn_details
                 WHERE session_id=? AND engine=? AND source_path=? AND turn_id=?
+                  AND (? = 0 OR source_token = ?)
                 ORDER BY (source_token = ?) DESC, created_at DESC
                 LIMIT 1
                 """,
-                (session_id, engine, source.path, turn_id, source.token),
+                (session_id, engine, source.path, turn_id, exact_source,
+                 source_token, source_token),
             ).fetchone()
             if row is not None:
                 events = self._decode_turn_detail_payload(
@@ -2592,10 +2596,12 @@ class HistoryIndexStore:
                 """
                 SELECT rowid, payload_json FROM history_pages
                 WHERE session_id=? AND engine=? AND source_path=?
+                  AND (? = 0 OR source_token = ?)
                 ORDER BY (source_token = ?) DESC,
                          accessed_at DESC, created_at DESC
                 """,
-                (session_id, engine, source.path, source.token),
+                (session_id, engine, source.path, exact_source,
+                 source_token, source_token),
             )
             for page_row in pages:
                 try:
