@@ -4221,6 +4221,45 @@ test("generated image live snapshot renders outside collapsed process and duplic
   await expect(page.locator(".image-lightbox-image")).toBeVisible();
 });
 
+test("side chat generated image restores after a cold sync and opens its original", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { imageAssets: true, visible: true });
+  const sid = "btw-layout-child";
+  const replay = () => {
+    relay.emit({ type: "replay_start", sid, generation: "layout-generation",
+      from_seq: 0, to_seq: 30, rebuild: true, truncated: false });
+    relay.emit({ type: "user_msg", sid, msg_id: "btw-image-prompt", prompt: "给侧聊画一张图" });
+    for (const available of [true, false]) {
+      const item = available ? "generated-btw" : "missing-btw";
+      relay.emit({ type: "process", sid, item_id: item, kind: "server_tool",
+        phase: "end", status: "succeeded", title: "生成图片", tool: "image_generation",
+        input: { file_path: `/generated/${item}.png`,
+          ...(available ? { preview_id: item } : {}),
+          history_image: { image_id: `${item}-ref`, media_type: "image/png", width: 1, height: 1, byte_size: 68 } } });
+    }
+    relay.emit({ type: "turn_end", sid, turn_id: "btw-image-turn", checkpoint_id: "btw-image-prompt",
+      result: { subtype: "success", duration_ms: 1000, is_error: false } });
+    relay.emit({ type: "replay_end", sid, to_seq: 30, truncated: false });
+    relay.emit({ type: "state", sid, state: "idle" });
+  };
+  const panel = page.locator(".btw-panel:visible");
+  for (const open of [() => page.goto("/"), () => page.reload()]) {
+    const syncs = relay.commands.filter(c => c.type === "sync_btw").length;
+    await open();
+    await expect.poll(() => relay.commands.filter(c => c.type === "sync_btw").length).toBeGreaterThan(syncs);
+    replay();
+    const image = panel.getByRole("button", { name: "预览生成的图片", exact: true });
+    await expect(image.locator("img")).toHaveJSProperty("naturalWidth", 1);
+    await expect(panel.getByText("生成的图片暂不可用")).toBeVisible();
+    await panel.getByRole("button", { name: "查看大图", exact: true }).click();
+    await expect(page.locator(".image-lightbox-image")).toHaveJSProperty("naturalWidth", 1);
+    await page.locator(".image-lightbox-close").click();
+  }
+  expect(relay.commands.filter(c => c.type === "get_preview_asset")).toHaveLength(2);
+  expect(relay.commands.filter(c => c.type === "get_preview_asset").every(c =>
+    c.sid === sid && c.preview_id === "generated-btw")).toBe(true);
+  expect(relay.commands.filter(c => c.type === "get_history_image")).toHaveLength(0);
+});
+
 test("provider capacity failure stays local to its turn while the next reply continues", async ({ page }, testInfo) => {
   // This case drives live packets; canonical history is covered below. Do not
   // let the generic empty-history fixture erase the completed live failure.
