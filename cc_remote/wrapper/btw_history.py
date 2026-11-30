@@ -31,6 +31,17 @@ def item_key(event) -> str | None:
     return None
 
 
+def _generated_image_source(event) -> dict | None:
+    if (isinstance(event, ProcessEvent) and event.kind == "server_tool"
+            and event.tool == "image_generation"
+            and event.phase == "end" and event.status == "succeeded"
+            and event.turn_id and event.input
+            and isinstance(event.input.get("history_image"), dict)
+            and isinstance(event.input.get("file_path"), str) and event.input["file_path"]):
+        return event.input
+    return None
+
+
 @dataclass
 class _Item:
     events: OrderedDict[str, object] = field(default_factory=OrderedDict)
@@ -273,6 +284,13 @@ class BtwHistory:
             turn.items = OrderedDict((key, turn.items[key]) for key in order)
         self._trim()
 
+    def generated_image(self, preview_id: str) -> ProcessEvent | None:
+        key = "process:" + preview_id
+        turn = self.turns.get(self._owners.get(key))
+        item = turn.items.get(key) if turn else None
+        event = item.events.get("process") if item else None
+        return event if _generated_image_source(event) is not None else None
+
     def replay(self, *, tail_seq: int, generation: str, max_bytes: int,
                max_events: int, turn_usage: list) -> list:
         selected: list = []
@@ -288,13 +306,25 @@ class BtwHistory:
             body: list = []
             used += size
             for group in reversed(turn.items.values()):
-                events = list(group.events.values())
-                if (used + group.size > max_bytes
+                events = []
+                group_size = group.size
+                for event in group.events.values():
+                    image = _generated_image_source(event)
+                    if image is not None and image.get("preview_id") != event.item_id:
+                        # Ephemeral threads use the scoped preview route. The
+                        # native completion initially carries only a history ref.
+                        replay_event = event.model_copy(update={
+                            "input": {**image, "preview_id": event.item_id},
+                        })
+                        group_size += RingBuffer._size(replay_event) - RingBuffer._size(event)
+                        event = replay_event
+                    events.append(event)
+                if (used + group_size > max_bytes
                         or len(selected) + len(envelope) + len(body) + len(events) > max_events):
                     truncated = True
                     break
                 body[0:0] = events
-                used += group.size
+                used += group_size
             selected[0:0] = opening + body + closing
             if len(body) < sum(len(group.events) for group in turn.items.values()):
                 break

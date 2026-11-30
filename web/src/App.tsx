@@ -24,6 +24,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useReducer,
@@ -51,6 +52,7 @@ import {
   type PreviewAuthorizationState,
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
+import { clearPinnedTurns, matchesPinnedTurn, pinnedTurnsShortcut, turnPinScope, usePinnedTurns, type PinnedTurn } from "./turn-pins";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
 import { Icon } from "./icons";
@@ -200,6 +202,7 @@ import {
 import {
   HistoryRequestCoordinator,
   HistoryDetailRequestCoordinator,
+  HISTORY_REQUEST_TIMEOUT_MS,
   resolveHistoryCwdHint,
   type CancelledHistoryBrowseRequest,
   type HistoryBrowseRequestContext,
@@ -301,6 +304,10 @@ import { useBoldText } from "./use-bold-text";
 const HeaderMenu = lazy(() => import("./components/HeaderMenu").then(
   ({ HeaderMenu: Menu }) => ({ default: Menu }),
 ));
+const PinnedTurnsPanel = lazy(() => import("./components/PinnedTurnsPanel").then(
+  ({ PinnedTurnsPanel: Panel }) => ({ default: Panel }),
+));
+type RightPanelSelection = RightPanelView | "pins";
 
 const ENGINE_KEY = "cc_remote_engine";  // which backend the NEXT new session uses
 const MACHINE_KEY = "cc_remote_machine";
@@ -436,8 +443,14 @@ export default function App() {
   const consumeBtwFocus = useCallback(() => setBtwFocusScope(null), []);
   const [btwPanelScopes, setBtwPanelScopes] = useState(
     () => readBtwPanelScopes(sessionStorage));
-  const [rightView, setRightView] = useState<RightPanelView>(
+  const [rightView, setRightView] = useState<RightPanelSelection>(
     btwPanelScopes.length ? "btw" : "diff");
+  const [pinnedPanel, setPinnedPanel] = useState<{ scope: string; previous: RightPanelView } | null>(null);
+  const [pinJump, setPinJump] = useState<{
+    scope: string; pin: PinnedTurn; fromLatest?: boolean; before?: string; revealing?: boolean;
+  } | null>(null);
+  const [pinNotice, setPinNotice] = useState("");
+  const pinnedChatRef = useRef<ChatViewHandle>(null);
   const [agentPanel, setAgentPanel] = useState<AgentDetailSelection | null>(null);
   const [fileBrowser, setFileBrowser] = useState<{
     sid: string; machineId: string; engine: string; space: string;
@@ -448,7 +461,7 @@ export default function App() {
     selected: SessionArtifactInfo | null; id: string;
   } | null>(null);
   const panelViewsBySurfaceRef = useRef(new Map<string, {
-    rightView: RightPanelView;
+    rightView: RightPanelSelection;
     fileBrowser: typeof fileBrowser;
     sessionArtifacts: typeof sessionArtifacts;
   }>());
@@ -966,14 +979,15 @@ export default function App() {
     artifact: typeof state.artifact;
     btwSid: string | null;
     btwAvailable: boolean;
-    rightView: RightPanelView;
+    rightView: RightPanelSelection;
     getDiff: (file: string) => void;
     openBtw: () => void;
     collapseBtw: () => void;
     toggleCenteredBtw: () => void;
+    togglePinnedTurns: () => boolean;
   }>({ artifact: null, btwSid: null, btwAvailable: false, rightView: "diff",
     getDiff: () => {}, openBtw: () => {}, collapseBtw: () => {},
-    toggleCenteredBtw: () => {} });
+    toggleCenteredBtw: () => {}, togglePinnedTurns: () => false });
 
   useEffect(() => {
     const current = reconcileOpenMigrationSession(
@@ -1083,6 +1097,9 @@ export default function App() {
   const focusedSid = state.focusedSid;
   const visibleParentSid = state.newChat || previousMachineRef.current !== machineId
     ? null : focusedSid;
+  const pinScope = authed && visibleParentSid && !visibleParentSid.startsWith("tmp-")
+    ? turnPinScope(machineId, space, engine, visibleParentSid) : null;
+  const pinsShowing = !!pinScope && pinnedPanel?.scope === pinScope && rightView === "pins";
   // DSH forks persist natively and cannot yet be deleted. Keep the side-chat
   // implementation dormant, including any retained panel visibility.
   const btwPanelKey = visibleParentSid && !isCodeOnlyEngine(engine)
@@ -1114,6 +1131,7 @@ export default function App() {
   }, [viewerKey]);
   const openViewer = useCallback((href?: string) => {
     if (!viewerKey || !confirmArtifactDiscard()) return;
+    setRightView(current => current === "pins" ? "diff" : current);
     setAgentPanel(null);
     setViewerSelections((current) => setViewerSelection(current, viewerKey, href ? null : current[viewerKey] ?? null));
     setViewerUrl(href ? { key: viewerKey, href, openId: uuid() } : null);
@@ -1122,6 +1140,7 @@ export default function App() {
     authed && state.connState === "connected" ? viewerKey : null, openViewer);
   const openViewerPage = useCallback((page: ViewerPage) => {
     if (!viewerKey || !confirmArtifactDiscard()) return;
+    setRightView(current => current === "pins" ? "diff" : current);
     setAgentPanel(null);
     setViewerUrl(null);
     setViewerSelections((current) => setViewerSelection(current, viewerKey,
@@ -1136,7 +1155,8 @@ export default function App() {
   const artifactsShowing = sessionArtifacts?.parentSid === visibleParentSid
     && sessionArtifacts?.machineId === machineId && sessionArtifacts?.engine === engine
     && sessionArtifacts?.space === space;
-  const visibleRightPanel = dshPanel?.scope === sessionScopeKey(machineId, engine, space) && dshPanel.sid === visibleParentSid ? "dsh" : viewerShowing ? "viewer" : agentPanel ? "agent"
+  const visibleRightPanel = pinsShowing ? "pins"
+    : dshPanel?.scope === sessionScopeKey(machineId, engine, space) && dshPanel.sid === visibleParentSid ? "dsh" : viewerShowing ? "viewer" : agentPanel ? "agent"
     : artifactsShowing ? "artifacts" : filesShowing ? "files"
     : rightView === "btw" && btwShowing ? "btw"
       : state.artifact ? "diff" : btwShowing ? "btw" : null;
@@ -1155,6 +1175,23 @@ export default function App() {
   const btwExpanded = !!btwPanelKey && centeredBtwScopes.includes(btwScope);
   const btwRendered = visibleRightPanel === "btw" || btwExpanded;
   const panelExpanded = !!rightPanelKey && expandedPanelScopes.includes(rightPanelKey);
+  const openPinnedTurns = () => {
+    if (!pinScope || !confirmArtifactDiscard()) return false;
+    if (!pinsShowing) {
+      pinnedChatRef.current?.prepareLayoutChange();
+      setPinnedPanel({ scope: pinScope, previous: rightView === "pins" ? "diff" : rightView });
+      setPinNotice("");
+      setRightView("pins");
+    }
+    return true;
+  };
+  const hidePinnedTurns = (keepJump = false) => {
+    pinnedChatRef.current?.prepareLayoutChange();
+    setExpandedPanelScopes(current => setBtwPanelScope(current, panelScope("pins"), false));
+    setRightView(pinnedPanel?.previous ?? "diff");
+    setPinnedPanel(null);
+    if (!keepJump) setPinJump(null);
+  };
   useEffect(() => {
     setBtwFocusScope(current => current === btwScope ? current : null);
   }, [btwScope]);
@@ -1289,10 +1326,13 @@ export default function App() {
     state.historyBrowse,
     state.retainedHistoryBrowse,
   );
+  const pinSources = useMemo(() => historyView.turns === rt.turns ? rt.turns
+    : [...rt.turns, ...historyView.turns], [historyView.turns, rt.turns]);
   const focusedSession = state.sessions.find(
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
   const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
+  const turnPins = usePinnedTurns(pinScope, pinSources, focusedEngine);
   useEffect(() => {
     if (authed && ownsDeviceState && engine === "antigravity"
         && state.connState === "connected" && state.wrapperOnline) requestGeminiQuota();
@@ -1837,6 +1877,7 @@ export default function App() {
         clearLegacyAuthMarkers(localStorage);
         // Do not expose the login form until prior-session prompts and
         // attachments are gone. A fast login must not race cache hydration.
+        clearPinnedTurns();
         try { await import("./cache").then((module) => module.clearCache()); }
         catch { /* best-effort local cleanup */ }
         if (cancelled) return;
@@ -3852,6 +3893,7 @@ export default function App() {
               composerDraftsRef.current.delete(composerDraftKey(
                 machineId, listedSpace, msg.engine, deletion.sid,
               ));
+              clearPinnedTurns(turnPinScope(machineId, listedSpace, msg.engine, deletion.sid));
               invalidateHistoryPageScopes(deletion.sid);
               if (forkFocusLeaseRef.current?.childSessionId === deletion.sid) {
                 clearForkFocusLease(false);
@@ -4258,6 +4300,7 @@ export default function App() {
           dispatch({ type: "reset" });
           setAuthed(false);
           void (async () => {
+            clearPinnedTurns();
             try { await import("./cache").then((module) => module.clearCache()); }
             catch { /* best-effort local cleanup */ }
             setAuthReady(true);
@@ -4620,6 +4663,11 @@ export default function App() {
     )].some(node => node !== owner && !node.closest("[inert]") && node.getClientRects().length);
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (pinnedTurnsShortcut(e, navigator.platform)) {
+        if (!hasOtherOverlay(document.querySelector(".pinned-turns-panel"))
+            && shortcutRef.current.togglePinnedTurns()) e.preventDefault();
+        return;
+      }
       if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // Only centered BTW owns this shortcut; a docked chat leaves it to main.
         const panel = document.querySelector('.btw-panel[aria-modal="true"]');
@@ -4967,6 +5015,54 @@ export default function App() {
       requestId: authorization.requestId,
     });
   }, [state.artifact]);
+
+  const closePinsForReveal = useEffectEvent(() => hidePinnedTurns(true));
+  const loadPageForPin = useEffectEvent(() => loadOlderHistoryPage());
+  useEffect(() => {
+    if (!authReady || !authed || !pinJump) return;
+    if (pinJump.scope !== pinScope || (!pinsShowing && !pinJump.revealing)) {
+      setPinJump(null);
+      return;
+    }
+    const target = historyView.turns.find(turn => matchesPinnedTurn(pinJump.pin, turn));
+    if (target) {
+      if (pinsShowing) {
+        setPinJump({ ...pinJump, revealing: true });
+        closePinsForReveal();
+        return;
+      }
+      const frame = window.requestAnimationFrame(() => {
+        if (!pinnedChatRef.current?.revealTurn(target.id)) {
+          dispatch({ type: "command_error", detail: "暂时无法定位这轮问答" });
+        }
+        setPinJump(null);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    if (!pinsShowing || !historyView.pagingReady || rt.loading) return;
+    if (!pinJump.fromLatest && historyView.hasNewer) {
+      returnToLatestHistory();
+      setPinJump({ ...pinJump, fromLatest: true });
+      return;
+    }
+    const before = historyView.oldestId;
+    if (historyView.hasMore && before && pinJump.before === before) return;
+    if (historyView.hasMore && before && loadPageForPin()) {
+      setPinJump({ ...pinJump, before, fromLatest: true });
+      return;
+    }
+    setPinJump(null);
+    setPinNotice(historyView.hasMore ? "暂时无法加载历史，请重试" : "当前会话已找不到这轮问答");
+  }, [authReady, authed, pinJump, pinScope, pinsShowing, historyView.turns, historyView.pagingReady,
+    historyView.hasNewer, historyView.hasMore, historyView.oldestId, rt.loading]);
+  useEffect(() => {
+    if (!pinJump) return;
+    const timer = window.setTimeout(() => {
+      setPinJump(null);
+      setPinNotice("定位原文超时，请重试");
+    }, HISTORY_REQUEST_TIMEOUT_MS + 1000);
+    return () => window.clearTimeout(timer);
+  }, [pinJump]);
 
   if (!authReady) {
     return <div className="login" aria-busy="true">正在连接中继…</div>;
@@ -5833,10 +5929,12 @@ export default function App() {
 
   const openAgentDetail = (runId: string, title?: string) => {
     if (focusedEngine === "dsh" && focusedSid && !runId.startsWith("dsh@")) {
+      if (pinsShowing) hidePinnedTurns();
       setDshPanel({sid: focusedSid, scope: activeScopeKey, selection: {kind: runId.startsWith("dsh-job-") ? "jobs" : "subagents"}}); return;
     }
     if (!focusedSid || space !== "code"
         || !rt.historyRevision) return;
+    if (pinsShowing) hidePinnedTurns();
     setSessionArtifacts(null);
     closeViewer();
     const agent = rt.backgroundProcesses.find((block) => block.item_id === runId)
@@ -5855,6 +5953,7 @@ export default function App() {
   const previewMarkdown = (file: string) => previewFile(file);
   const openFiles = (path = ".") => {
     if (!focusedSid || !confirmArtifactDiscard()) return;
+    if (pinsShowing) hidePinnedTurns();
     setSessionArtifacts(null);
     closeViewer();
     setAgentPanel(null);
@@ -5864,6 +5963,7 @@ export default function App() {
   };
   const openSessionArtifacts = (sid = visibleParentSid) => {
     if (!sid || !visibleParentSid || !confirmArtifactDiscard()) return;
+    if (pinsShowing) hidePinnedTurns();
     closeViewer();
     setCenteredBtw(false);
     setAgentPanel(null);
@@ -6112,6 +6212,11 @@ export default function App() {
   shortcutRef.current = {
     artifact: state.artifact, btwSid: activeBtwSid, btwAvailable: !!btwPanelKey, rightView,
     getDiff, openBtw, collapseBtw, toggleCenteredBtw,
+    togglePinnedTurns: () => {
+      if (!pinsShowing) return openPinnedTurns();
+      hidePinnedTurns();
+      return true;
+    },
   };
   const logout = async () => {
     try {
@@ -6123,6 +6228,7 @@ export default function App() {
       // logout. The native shell retains a failed invalidation for next login.
       if (hasHarmonyPush()) void disableRemotePush();
       try { localStorage.removeItem(MANUAL_UNREAD_STORAGE); } catch { /* Private browsing. */ }
+      clearPinnedTurns();
       await import("./cache").then((module) => module.clearCache());
       await historyPageCacheRef.current.clear();
       wsRef.current?.stop();
@@ -6434,7 +6540,7 @@ export default function App() {
             <span>{activeDevice?.label ?? machineId}</span><i />
           </button>
           <EngineSelector engine={engine} antigravityAvailable={state.antigravityAvailable} onChange={toggleEngine} />
-          <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="dots" /></span>}><HeaderMenu
+          <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="settings" /></span>}><HeaderMenu
             engine={engine}
             appearance={appearance}
             boldText={boldText} onBoldText={setBoldText}
@@ -6447,7 +6553,10 @@ export default function App() {
             notificationNative={harmonyPush.available}
             notificationError={harmonyPush.error}
             onNotificationMode={updateNotificationMode}
-            onOpenDshTools={engine === "dsh" && focusedSid ? () => setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "subagents" } }) : undefined}
+            onOpenDshTools={engine === "dsh" && focusedSid ? () => {
+              if (pinsShowing) hidePinnedTurns();
+              setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "subagents" } });
+            } : undefined}
             onOpenGeminiAuth={engine === "antigravity" && activeDeviceOnline ? () => {
               const request = wsRef.current?.sendAntigravityAuth() ?? null;
               setGeminiLogin({ device: machineId, request, starting: false, methods: [],
@@ -6455,6 +6564,8 @@ export default function App() {
             } : undefined}
             onOpenUsageActivity={openUsageActivity}
             onOpenBtw={btwPanelKey && !archivedBrowse ? () => openBtw() : undefined}
+            onOpenPins={pinScope ? openPinnedTurns : undefined}
+            pinnedTurnCount={turnPins.pins.length}
             onOpenViewer={visibleParentSid ? () => openViewer() : undefined}
             onOpenArtifacts={visibleParentSid && state.wrapperOnline ? () => openSessionArtifacts() : undefined}
             onOpenFiles={visibleParentSid && !archivedBrowse && state.wrapperOnline ? () => openFiles() : undefined}
@@ -6577,11 +6688,19 @@ export default function App() {
         ) : (
           <>
             <Suspense fallback={<div className="thread" />}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
+              ref={pinnedChatRef}
               {...chatReadingMemory}
               sid={focusedSid} turns={historyView.turns}
+              isTurnPinned={turn => turnPins.pins.some(pin => matchesPinnedTurn(pin, turn))}
+              onToggleTurnPin={pinScope ? turn => {
+                if (!turnPins.toggle(turn)) dispatch({ type: "command_error", detail: "无法保存置顶问答，请检查浏览器存储" });
+              } : undefined}
               voiceSpeech={voiceConfig?.speech}
               dshApi={focusedEngine === "dsh" ? dshApi : undefined}
-              onDshPlugin={focusedEngine === "dsh" && focusedSid ? name => setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "bundles", query: name } }) : undefined}
+              onDshPlugin={focusedEngine === "dsh" && focusedSid ? name => {
+                if (pinsShowing) hidePinnedTurns();
+                setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "bundles", query: name } });
+              } : undefined}
               sessionLink={(nativeId) => {
                 const session = findMessageSession(nativeId);
                 return { title: relatedSessionTitle(session, nativeId), available: !!session,
@@ -6994,6 +7113,25 @@ export default function App() {
             || saved?.fileBrowser?.sid === sid || saved?.sessionArtifacts?.parentSid === sid;
         }}>
       {(() => {
+        if (visibleRightPanel === "pins") {
+          return <Suspense fallback={null}>
+            <PinnedTurnsPanel key={pinScope} pins={turnPins.pins}
+              onClose={() => hidePinnedTurns()}
+              onRemove={key => {
+                if (turnPins.remove(key)) {
+                  setPinNotice("");
+                  if (pinJump?.pin.key === key) setPinJump(null);
+                } else setPinNotice("无法取消置顶，请重试");
+              }}
+              onJump={pin => {
+                if (!pinScope) return;
+                setPinNotice("");
+                setPinJump({ scope: pinScope, pin });
+              }}
+              jumping={pinJump?.scope === pinScope ? pinJump.pin.key : null}
+              message={pinNotice} />
+          </Suspense>;
+        }
         if (visibleRightPanel === "artifacts" && sessionArtifacts) {
           const owner = sessionArtifacts;
           const close = () => {

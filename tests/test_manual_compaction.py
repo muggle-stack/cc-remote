@@ -44,8 +44,15 @@ def test_only_compact_command_is_visible_and_stdout_cannot_claim_its_identity():
     ]) is None
 
 
-@pytest.mark.parametrize("outcome", ["success", "error", "interrupted", "missing-boundary"])
-def test_manual_claude_compact_commits_service_and_next_message_is_accepted(outcome):
+@pytest.mark.parametrize(("outcome", "prefix"), [
+    ("success", None),
+    ("success", "requesting"),
+    ("success", "previous-result"),
+    ("error", None),
+    ("interrupted", None),
+    ("missing-boundary", None),
+])
+def test_manual_claude_compact_commits_service_and_next_message_is_accepted(outcome, prefix):
     async def run():
         async with environment() as (service, attach):
             remote = await attach(session_id=SESSION_ID)
@@ -74,6 +81,12 @@ def test_manual_claude_compact_commits_service_and_next_message_is_accepted(outc
                 assert [e.prompt for e in transport.sent if isinstance(e, UserMsg)] == ["/compact"]
                 rejection = await machine._handle_query(Query(sid=SESSION_ID, prompt="too early", msg_id="early"))
                 assert isinstance(rejection, Error)
+                if prefix is not None:
+                    await worker.client.queue.put({**status(), "status": "requesting"})
+                if prefix == "previous-result":
+                    # A request-only prefix is not proof that this /compact
+                    # has begun. Its earlier Result must remain autonomous.
+                    await worker.client.queue.put({**result(), "duration_ms": 19, "uuid": "previous-result"})
                 await worker.client.queue.put(status())
                 if outcome == "success":
                     await worker.client.queue.put(boundary())
@@ -97,6 +110,7 @@ def test_manual_claude_compact_commits_service_and_next_message_is_accepted(outc
                 assert worker.turn is None
                 ends = [e for e in transport.sent if isinstance(e, TurnEnd)]
                 assert len(ends) == 1 and ends[0].result.is_error == (outcome != "success")
+                assert ends[0].result.duration_ms == result()["duration_ms"]
                 receipt = [e for e in transport.sent if isinstance(e, Delta)
                            and e.text == "上下文已压缩，可以继续当前会话。"]
                 assert bool(receipt) == (outcome == "success")

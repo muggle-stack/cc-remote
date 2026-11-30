@@ -61,7 +61,7 @@ from cc_remote.wrapper.claude_rewind import (
 from cc_remote.wrapper.claude_runtime import inspect_claude_runtime
 from cc_remote.wrapper.claude_model_fallback import model_fallback_event
 from cc_remote.wrapper.claude_compaction import (
-    ClaudeCompaction, compact_context_usage, compact_metadata,
+    ClaudeCompaction, compact_context_usage,
 )
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 from cc_remote.wrapper.claude_controls import (
@@ -1903,13 +1903,15 @@ class SdkHandle:
                     data.pop("__cc_service_ts", None)
                     if parse_raw and isinstance(data, dict) else None
                 )
+                compact_claim = False
                 if parse_raw and isinstance(data, dict):
+                    pending_compact = self._turn_active and self._pending_compact
+                    compact_claim = pending_compact and self._steers.claims_pending_compaction(
+                        data, unclaimed=self._message_route_owner != "background")
                     managed_active = self._turn_active and (
-                        self._managed_input_seen
-                        or is_managed_input(data, pending_compact=(
-                            self._pending_compact and self._message_route_owner != "background")))
+                        self._managed_input_seen or is_managed_input(data) or compact_claim)
                     data = self._steers.annotate(
-                        data, managed_active=managed_active,
+                        data, managed_active=managed_active, pending_compact=pending_compact,
                         # An older service still owns its origin-only terminal
                         # ledger. Do not issue commits it cannot acknowledge.
                         result_receipts=(service_seq is None or getattr(
@@ -2003,16 +2005,12 @@ class SdkHandle:
                         isinstance(message, SystemMessage)
                         and self._turn_active
                         and self._pending_compact
-                        and origin_kind in {None, "human"}
-                        and self._message_route_owner != "background"
-                        and isinstance(message.data, dict)
-                        and message.data.get("parent_tool_use_id") is None
-                        and message.data.get("parentToolUseID") is None
                         and (
-                            (message.subtype == "compact_boundary"
-                             and compact_metadata(message.data).get("trigger") == "manual")
-                            or (message.subtype == "status"
-                                and message.data.get("status") == "compacting")
+                            compact_claim
+                            or (not parse_raw and isinstance(message.data, dict)
+                                and self._steers.claims_pending_compaction(
+                                    {**message.data, "type": "system", "subtype": message.subtype},
+                                    unclaimed=self._message_route_owner != "background"))
                         )
                     ):
                         # Native /compact can emit its boundary before replaying

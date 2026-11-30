@@ -328,6 +328,7 @@ function detailTurnFingerprint(turn: Turn): string {
 
 export interface ChatViewHandle {
   prepareLayoutChange: () => void;
+  revealTurn: (turnId: string) => boolean;
 }
 
 export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", loading,
@@ -340,7 +341,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   historyCursor: incomingHistoryCursor = null,
   browseMode: incomingBrowseMode = false, hasNewer: incomingHasNewer = false,
   onLoadMore, onLoadNewer, onReturnLatest, onPrefetchOlder,
-  onLoadDetail, onEdit, onRewind, pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile,
+  onLoadDetail, onEdit, onRewind, onToggleTurnPin, isTurnPinned, pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile,
   onOpenArtifacts, onFork, forkingPointId, imageAssets, onLoadImage,
   onAuthorizeImage,
   historyImageAssets, onLoadHistoryImage,
@@ -391,6 +392,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   ) => boolean;
   onEdit?: (prompt: string) => void;
   onRewind?: (turn: Turn) => void;
+  onToggleTurnPin?: (turn: Turn) => void;
+  isTurnPinned?: (turn: Turn) => boolean;
   pendingReplyId?: string | null;
   onGetDiff?: (file: string) => void;
   onOpenTurnDiff?: (files: string[], diff: string) => void;
@@ -2061,7 +2064,32 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       wheelHistoryLoadGateRef.current.endGesture();
       settleUserScrollIntent();
     },
+    revealTurn: (turnId) => {
+      const index = turns.findIndex(turn => turn.id === turnId);
+      const el = scrollRef.current;
+      if (index < 0 || !el || !controllerRef.current) return false;
+      markUserScrollIntent("history");
+      cancelHistoryAnchor();
+      setMeasurementBoundary(null);
+      pauseOutputFollow();
+      applyingScrollCommandRef.current = true;
+      try {
+        virtualizer.scrollToIndex(index, { align: "start", behavior: "auto" });
+      } finally {
+        applyingScrollCommandRef.current = false;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      syncScrollState(controllerRef.current.recordProgrammaticScroll(readScrollMetrics(el)));
+      setPinnedTurnHighlight({ scope: scrollScope, id: turnId });
+      return true;
+    },
   }));
+  const [pinnedTurnHighlight, setPinnedTurnHighlight] = useState<{ scope: string; id: string } | null>(null);
+  useEffect(() => {
+    if (!pinnedTurnHighlight) return;
+    const timer = window.setTimeout(() => setPinnedTurnHighlight(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [pinnedTurnHighlight]);
 
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingReadingRestoreRef.current = undefined;
@@ -3116,6 +3144,15 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             const processOpenKey =
               `${scrollScope}\u0000turn:${processDisclosureId}`;
             const historyTurnId = t.historyTurnId ?? t.id;
+            const pinned = isTurnPinned?.(t) === true;
+            const pinAction = onToggleTurnPin && (t.prompt || t.images?.length || t.imageRefs?.length || t.files?.length)
+              ? <button type="button" className="ubub-act turn-pin-action"
+                  title={pinned ? "取消置顶问答" : "置顶这轮问答"}
+                  aria-label={pinned ? "取消置顶问答" : "置顶这轮问答"}
+                  aria-pressed={pinned} onClick={() => onToggleTurnPin(t)}>
+                  <Icon name="pin" size={13} />
+                </button>
+              : null;
             const externalPlanItemId = externalPlanProgress
               && externalPlanProgress.itemId
               && [t.id, historyTurnId, t.clientMsgId].includes(
@@ -3259,7 +3296,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               ...imageSizes.map(([width, height]) =>
                 width > 0 && height > 0 ? 240 * height / width : 180)));
             return (
-            <div className="turn" key={virtualItem.key}
+            <div className={"turn" + (pinnedTurnHighlight?.scope === scrollScope
+                && pinnedTurnHighlight.id === t.id ? " pinned-turn-highlight" : "")} key={virtualItem.key}
               data-index={virtualItem.index} data-turn-id={t.id}
               style={{
                 marginBottom: `${HISTORY_TURN_GAP_PX}px`,
@@ -3343,6 +3381,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                   {t.ts && <span className="ubub-time">{formatTime(t.ts)}</span>}
                   {t.prompt && onEdit && <button className="ubub-act" onClick={() => onEdit(t.prompt!)} aria-label="编辑"><Icon name="edit" size={13} /></button>}
                   {t.prompt && <button className={"ubub-act" + (copiedId === t.id ? " copied" : "")} onClick={() => copyText(t.id, t.prompt!)} aria-label="复制"><Icon name="copy" size={13} /></button>}
+                  {pinAction}
                   {t.done && t.checkpointId && onRewind && <button className="ubub-act rewind-entry"
                     onClick={() => onRewind(t)} aria-label="回退到这条消息之前"><Icon name="history" size={13} />回退</button>}
                 </div>
@@ -3384,6 +3423,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                     aria-label="复制">
                     <Icon name="copy" size={13} />
                   </button>}
+                  {pinAction}
                   {showCompletionFooter && onFork && canForkTurn(engine, t) && (
                     <button className="ubub-act" aria-label="派生"
                       data-tooltip="从此回复派生新会话"
