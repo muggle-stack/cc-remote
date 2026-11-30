@@ -4987,6 +4987,98 @@ def test_claude_turn_detail_snapshot_cursor_survives_transcript_append(
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("later_turns", [0, 5])
+def test_claude_first_detail_load_rebuilds_after_background_continuation(
+    tmp_path, monkeypatch, later_turns,
+):
+    sid = "claude-continuation-detail"
+    transcript = tmp_path / f"{sid}.jsonl"
+    notification = (
+        "<task-notification><task-id>background-job</task-id>"
+        "<status>completed</status></task-notification>"
+    )
+    rows = [
+        {"type": "user", "uuid": "human", "message": {
+            "role": "user", "content": "run job"}},
+        {"type": "assistant", "uuid": "first-answer", "message": {
+            "role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "Started."}]}},
+        {"type": "user", "uuid": "notification", "origin": {
+            "kind": "task-notification"}, "message": {
+                "role": "user", "content": notification}},
+        {"type": "assistant", "uuid": "followup-command", "message": {
+            "role": "assistant", "stop_reason": "tool_use", "content": [
+                {"type": "thinking", "thinking": "Check the result."},
+                {"type": "tool_use", "id": "verify-job", "name": "Bash",
+                 "input": {"command": "true"}}]}},
+        {"type": "user", "uuid": "followup-result", "message": {
+            "role": "user", "content": [{"type": "tool_result",
+                "tool_use_id": "verify-job", "content": "Job passed"}]}},
+        {"type": "assistant", "uuid": "next-answer", "message": {
+            "role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "Finished."}]}},
+    ]
+    for index in range(later_turns):
+        rows.extend([
+            {"type": "user", "uuid": f"later-user-{index}", "message": {
+                "role": "user", "content": "next task"}},
+            {"type": "assistant", "uuid": f"later-answer-{index}", "message": {
+                "role": "assistant", "stop_reason": "end_turn", "content": [
+                    {"type": "text", "text": "Next task finished."}]}},
+        ])
+    for index, row in enumerate(rows):
+        row.update(parentUuid=rows[index - 1]["uuid"] if index else None,
+                   timestamp=f"2026-01-01T00:00:{index:02d}Z")
+    rows.insert(2, {"type": "queue-operation", "operation": "enqueue",
+                    "content": notification})
+    _write_transcript(transcript, rows[:2])
+    monkeypatch.setattr(stream_module, "transcript_path", lambda _sid: str(transcript))
+
+    async def go():
+        machine, _ = _mk_machine()
+        monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+        monkeypatch.setattr(machine, "_claude_transcript_path",
+                            lambda *_args, **_kwargs: str(transcript))
+        monkeypatch.setattr(machine, "_claude_catalog_messages", lambda *_args, **_kwargs: [
+            _session_message(row)
+            for row in map(json.loads, transcript.read_text().splitlines())
+            if "message" in row
+        ])
+        ctx = _mk_ctx(sid, sid)
+        machine.sessions[sid] = ctx
+        previous = await machine._build_history(sid, limit=4, detail="summary")
+        assert previous.authoritative and previous.newest_id == "human"
+        assert previous.turns[0].responseProcesses is None
+
+        # Open the continuation before a new summary has populated the index.
+        old_source = HistorySourceFingerprint.capture(transcript)
+        with transcript.open("a", encoding="utf-8") as stream:
+            for row in rows[2:]:
+                stream.write(json.dumps(row) + "\n")
+        assert HistorySourceFingerprint.capture(transcript).token != old_source.token
+        request = GetTurnDetail(
+            session_id=sid, turn_id="human", client_id="reader",
+            revision=previous.revision,
+        )
+        # While the current projection is unavailable, an old success would
+        # leave the expanded continuation empty with no obvious way to retry.
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(machine._history_index, "put_page", lambda *_args, **_kwargs: False)
+            pending = await machine._handle_get_turn_detail(request)
+        assert not pending.authoritative and pending.events == []
+
+        detail = await machine._handle_get_turn_detail(request)
+        assert detail.authoritative and detail.error is None
+        assert any(row.get("tool_use_id") == "verify-job" and row.get("background")
+                   for row in detail.events if row["type"] == "tool_use")
+        assert any(row.get("tool_use_id") == "verify-job"
+                   for row in detail.events if row["type"] == "tool_result")
+        assert [row["text"] for row in detail.events if row["type"] == "delta"
+                and row.get("channel") == "final"] == ["Started.", "Finished."]
+
+    asyncio.run(go())
+
+
 def test_codex_turn_detail_prefers_visible_index_and_resets_invalid_legacy_page(
     tmp_path,
 ):

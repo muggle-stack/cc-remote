@@ -2144,6 +2144,7 @@ def _compact_chain_index(
     index_store=None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
+    include_uncompacted: bool = False,
 ):
     """Return compact main-chain ids plus bounded graph metadata."""
     graph = _transcript_graph_index(
@@ -2167,7 +2168,7 @@ def _compact_chain_index(
     has_rewind = any(row[:2] == ("system", REWIND_ANCHOR)
                      for row in rows.values())
     if not has_rewind and not boundaries:
-        return None
+        return (chain_ids, rows, queued) if include_uncompacted else None
     # Claude persists the completed boundary before replaying the command that
     # caused it. Put that exact /compact row before its boundary for pagination
     # and narrative ownership; ordinary post-compaction prompts stay in place.
@@ -2197,7 +2198,7 @@ def _compact_chain_index(
                 chain_ids, rows, positions, children, boundaries, read)
             if (not has_rewind and not any(uid in positions for uid in boundaries)
                     and not split_boundaries):
-                return None
+                return (chain_ids, rows, queued) if include_uncompacted else None
             parallel_results = _parallel_tool_result_branches(
                 chain_ids, rows, positions, children, read)
     except OSError:
@@ -3109,6 +3110,32 @@ def transcript_compact_snapshot(
     if loaded is None:
         return None
     return loaded
+
+
+def transcript_next_turn_cursor(
+    path: str,
+    turn_id: str,
+    *,
+    index_store,
+    snapshot_size: int,
+    max_record_bytes: int,
+) -> str | None:
+    """Find the next visible user boundary for a source-bound history read."""
+    indexed = _compact_chain_index(
+        path, index_store=index_store, snapshot_size=snapshot_size,
+        max_record_bytes=max_record_bytes, include_uncompacted=True,
+    )
+    if indexed is None:
+        return None
+    ordered_ids, rows, _ = indexed
+    previous = None
+    for uid in ordered_ids:
+        row = rows[uid]
+        if row[6] and isinstance(row[8], str):
+            if previous == turn_id:
+                return row[8]
+            previous = row[8]
+    return None
 
 
 def transcript_compact_history_page(

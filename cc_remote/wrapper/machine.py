@@ -287,6 +287,7 @@ from cc_remote.wrapper.stream import (
     read_claude_history_image_asset,
     translate_history, last_assistant_model, transcript_compact_snapshot,
     transcript_compact_history_page,
+    transcript_next_turn_cursor,
     recover_claude_delayed_retry_tail,
     recover_claude_native_metadata,
     transcript_internal_user_events,
@@ -17855,6 +17856,72 @@ class WrapperMachine:
             )
             return list(rows)
 
+    async def _read_first_claude_turn_detail(
+        self,
+        sid: str,
+        turn_id: str,
+        source: HistorySourceFingerprint,
+        *,
+        cwd_hint: str | None,
+        active: bool,
+    ) -> MaterializedTurnDetail | None:
+        index = self._history_index
+        if index is None:
+            return None
+        if not active:
+            snapshot = await asyncio.to_thread(
+                index.get_turn_detail_snapshot, sid, "claude", source, turn_id,
+                exact_source=True,
+            )
+            if snapshot is not None:
+                return snapshot
+
+        # A background reply can extend the same turn after a completed
+        # snapshot. Rebuild that turn even if newer prompts already moved it
+        # out of the bounded head.
+        before = await asyncio.to_thread(
+            transcript_next_turn_cursor, source.path, turn_id,
+            index_store=index, snapshot_size=source.size,
+            max_record_bytes=min(256 * 1024 * 1024, max(
+                64 * 1024 * 1024, self.cfg.history_source_max_bytes,
+            )),
+        )
+        refreshed = await self._build_history(
+            sid, before=before, limit=1 if before else 4,
+            cwd_hint=cwd_hint, detail="summary",
+            allow_stale=False,
+        )
+        current = await asyncio.to_thread(
+            HistorySourceFingerprint.capture, source.path,
+        )
+        snapshot = await asyncio.to_thread(
+            index.get_turn_detail_snapshot, sid, "claude", current, turn_id,
+            exact_source=True,
+        )
+        if (snapshot is not None or before is not None or refreshed.error
+                or refreshed.authoritative is False or not refreshed.has_more):
+            return snapshot
+
+        # Older assistant-only projections may lack a native user boundary.
+        # Confirm they are outside the current head before reusing their cache.
+        head = await asyncio.to_thread(
+            index.get_page, sid, "claude", current, before=None, limit=4,
+            summary_only=True,
+        )
+        if head is None or not head.has_more or not head.turns or any(
+            turn_id in (turn.get("id"), turn.get("historyTurnId"), turn.get("clientMsgId"))
+            for turn in head.turns
+        ):
+            return None
+        previous = await asyncio.to_thread(
+            index.get_turn_detail_snapshot, sid, "claude", current, turn_id,
+        )
+        if previous is not None and not any(
+            event.get("type") == "user_msg" for event in previous.events
+        ):
+            return previous
+        return None
+
     async def _handle_get_turn_detail(self, cmd) -> TurnDetail:
         """Return one heavyweight turn projection to its requesting browser."""
         started_at = time.perf_counter()
@@ -18182,7 +18249,8 @@ class WrapperMachine:
                 or (not is_codex and ctx.claude_write_active)
             )
         )
-        if rows is None and not is_codex and active_turn:
+        first_claude_page = not is_codex and raw_before is None
+        if rows is None and not is_codex and active_turn and not first_claude_page:
             # A summary page normally materializes source-complete detail rows,
             # but the browser can cross its live display window before any
             # History refresh has indexed this still-growing Claude turn.
@@ -18232,13 +18300,22 @@ class WrapperMachine:
                         None,
                     )
                     if callable(snapshot_reader):
-                        detail_snapshot = await asyncio.to_thread(
-                            snapshot_reader,
-                            sid,
-                            "codex" if is_codex else "claude",
-                            source,
-                            indexed_turn_id,
-                        )
+                        if first_claude_page:
+                            detail_snapshot = await self._read_first_claude_turn_detail(
+                                sid, indexed_turn_id, source,
+                                cwd_hint=ctx.cwd if ctx is not None else None,
+                                active=active_turn,
+                            )
+                            if self._history_revision(sid) != revision:
+                                return await send(error="会话历史已更新，请重新展开该轮")
+                        else:
+                            detail_snapshot = await asyncio.to_thread(
+                                snapshot_reader,
+                                sid,
+                                "codex" if is_codex else "claude",
+                                source,
+                                indexed_turn_id,
+                            )
                         rows = (
                             list(detail_snapshot.events)
                             if isinstance(detail_snapshot, MaterializedTurnDetail)
