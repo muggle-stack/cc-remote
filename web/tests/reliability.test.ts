@@ -18540,7 +18540,7 @@ assert.match(appSource, /sendSetEffortTo\(sid, effort\)/,
 assert.match(appSource, /if \(latest && \(latest\.session_id !== state\.focusedSid \|\| resumeRequired\)\) \{\s*dispatch\(\{ type: "exit_new_chat" \}\)/,
   "validated focus must replace the temporary draft even when its cached sid is already painted");
 assert.match(appSource, /<HeaderMenu[\s\S]*notificationMode=\{notificationMode\}/,
-  "authenticated header actions must be grouped behind the three-dot menu");
+  "authenticated header actions must be grouped behind the settings menu");
 assert.doesNotMatch(appSource, /className="iconbtn header-theme"/,
   "the authenticated header must not retain a separate theme shortcut");
 assert.doesNotMatch(appSource, /aria-label="退出登录" title="退出登录"><Icon name="logout"/,
@@ -18772,7 +18772,7 @@ assert.match(headerMenuSource, /createPortal\(/,
   "the desktop menu must escape the clipped header");
 assert.match(headerMenuSource, /event\.key === "Escape"/);
 assert.match(headerMenuSource, /document\.contains\(trigger\).*trigger\.focus\(\)/s,
-  "closing the menu restores focus to the three-dot trigger");
+  "closing the menu restores focus to the settings trigger");
 assert.match(headerMenuSource, /data-lock-horizontal-swipe/,
   "the menu trigger and portal must opt out of global horizontal navigation");
 assert.match(headerMenuSource,
@@ -18804,7 +18804,7 @@ assert.match(layoutCss,
   "the anchored header menu must respect the iPhone right safe area");
 assert.doesNotMatch(layoutCss,
   /\.header-menu-card\{ top:auto!important; right:0!important; bottom:/,
-  "mobile header actions must remain anchored to the three-dot trigger");
+  "mobile header actions must remain anchored to the settings trigger");
 assert.match(layoutCss, /env\(safe-area-inset-bottom\)/,
   "mobile overlays and composers must preserve the home-indicator safe area");
 const serviceWorkerSource = readFileSync(
