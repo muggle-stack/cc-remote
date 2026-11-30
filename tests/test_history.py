@@ -4987,6 +4987,121 @@ def test_claude_turn_detail_snapshot_cursor_survives_transcript_append(
     asyncio.run(go())
 
 
+@pytest.mark.parametrize(("later_turns", "source_limit"), [
+    (0, None),
+    (5, None),
+    (5, 4096),
+])
+def test_claude_first_detail_load_rebuilds_after_background_continuation(
+    tmp_path, monkeypatch, later_turns, source_limit,
+):
+    sid = "claude-continuation-detail"
+    transcript = tmp_path / f"{sid}.jsonl"
+    notification = (
+        "<task-notification><task-id>background-job</task-id>"
+        "<status>completed</status></task-notification>"
+    )
+    rows = [
+        {"type": "user", "uuid": "human", "message": {
+            "role": "user", "content": "run job"}},
+        {"type": "assistant", "uuid": "first-answer", "message": {
+            "role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "Started."}]}},
+        {"type": "user", "uuid": "notification", "origin": {
+            "kind": "task-notification"}, "message": {
+                "role": "user", "content": notification}},
+        {"type": "assistant", "uuid": "followup-command", "message": {
+            "role": "assistant", "id": "verification-batch",
+            "stop_reason": "tool_use", "content": [
+                {"type": "thinking", "thinking": "Check the result."},
+                {"type": "tool_use", "id": "verify-job", "name": "Bash",
+                 "input": {"command": "true"}},
+                {"type": "tool_use", "id": "verify-log", "name": "Bash",
+                 "input": {"command": "true"}}]}},
+        {"type": "user", "uuid": "followup-result", "message": {
+            "role": "user", "content": [{"type": "tool_result",
+                "tool_use_id": "verify-job", "content": "Job passed"}]}},
+        {"type": "user", "uuid": "followup-log", "parentUuid": "followup-command", "message": {
+            "role": "user", "content": [{"type": "tool_result",
+                "tool_use_id": "verify-log", "content": "Log checked"}]}},
+        {"type": "assistant", "uuid": "next-answer", "message": {
+            "role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "Finished."}]}},
+    ]
+    target_end = len(rows)
+    later_prompt = "next task" * (128 if source_limit is not None else 1)
+    for index in range(later_turns):
+        rows.extend([
+            {"type": "user", "uuid": f"later-user-{index}", "message": {
+                "role": "user", "content": later_prompt}},
+            {"type": "assistant", "uuid": f"later-answer-{index}", "message": {
+                "role": "assistant", "stop_reason": "end_turn", "content": [
+                    {"type": "text", "text": "Next task finished."}]}},
+        ])
+    for index, row in enumerate(rows):
+        row.setdefault("parentUuid", rows[index - 1]["uuid"] if index else None)
+        row["timestamp"] = f"2026-01-01T00:00:{index:02d}Z"
+    target_bytes = len("".join(json.dumps(row) + "\n" for row in rows[:target_end]).encode())
+    rows.insert(2, {"type": "queue-operation", "operation": "enqueue",
+                    "content": notification})
+    _write_transcript(transcript, rows[:2])
+    monkeypatch.setattr(stream_module, "transcript_path", lambda _sid: str(transcript))
+
+    async def go():
+        machine, _ = _mk_machine()
+        if source_limit is not None:
+            machine.cfg.history_source_max_bytes = source_limit
+        monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+        monkeypatch.setattr(machine, "_claude_transcript_path",
+                            lambda *_args, **_kwargs: str(transcript))
+
+        def catalog_messages(*_args, **_kwargs):
+            if source_limit is not None and transcript.stat().st_size > source_limit:
+                pytest.fail("oversized detail attempted a full transcript read")
+            return [
+                _session_message(row)
+                for row in map(json.loads, transcript.read_text().splitlines())
+                if "message" in row
+            ]
+
+        monkeypatch.setattr(machine, "_claude_catalog_messages", catalog_messages)
+        ctx = _mk_ctx(sid, sid)
+        machine.sessions[sid] = ctx
+        previous = await machine._build_history(sid, limit=4, detail="summary")
+        assert previous.authoritative and previous.newest_id == "human"
+        assert previous.turns[0].responseProcesses is None
+
+        # Open the continuation before a new summary has populated the index.
+        old_source = HistorySourceFingerprint.capture(transcript)
+        with transcript.open("a", encoding="utf-8") as stream:
+            for row in rows[2:]:
+                stream.write(json.dumps(row) + "\n")
+        if source_limit is not None:
+            assert target_bytes < source_limit < transcript.stat().st_size
+        assert HistorySourceFingerprint.capture(transcript).token != old_source.token
+        request = GetTurnDetail(
+            session_id=sid, turn_id="human", client_id="reader",
+            revision=previous.revision,
+        )
+        # While the current projection is unavailable, an old success would
+        # leave the expanded continuation empty with no obvious way to retry.
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(machine._history_index, "put_page", lambda *_args, **_kwargs: False)
+            pending = await machine._handle_get_turn_detail(request)
+        assert not pending.authoritative and pending.events == []
+
+        detail = await machine._handle_get_turn_detail(request)
+        assert detail.authoritative and detail.error is None
+        assert any(row.get("tool_use_id") == "verify-job" and row.get("background")
+                   for row in detail.events if row["type"] == "tool_use")
+        assert {row["tool_use_id"] for row in detail.events
+                if row["type"] == "tool_result"} == {"verify-job", "verify-log"}
+        assert [row["text"] for row in detail.events if row["type"] == "delta"
+                and row.get("channel") == "final"] == ["Started.", "Finished."]
+
+    asyncio.run(go())
+
+
 def test_codex_turn_detail_prefers_visible_index_and_resets_invalid_legacy_page(
     tmp_path,
 ):
@@ -5128,6 +5243,7 @@ def test_running_claude_turn_detail_materializes_current_source_on_cache_miss(
             "cwd_hint": ctx.cwd,
             "detail": "summary",
             "allow_stale": False,
+            "allow_uncompacted_page": True,
         })]
         assert response.authoritative is True
         assert response.error is None
