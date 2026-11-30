@@ -2167,8 +2167,8 @@ def _compact_chain_index(
                   if row[:2] == ("system", "compact_boundary") and row[4] is not True]
     has_rewind = any(row[:2] == ("system", REWIND_ANCHOR)
                      for row in rows.values())
-    if not has_rewind and not boundaries:
-        return (chain_ids, rows, queued) if include_uncompacted else None
+    if not include_uncompacted and not has_rewind and not boundaries:
+        return None
     # Claude persists the completed boundary before replaying the command that
     # caused it. Put that exact /compact row before its boundary for pagination
     # and narrative ownership; ordinary post-compaction prompts stay in place.
@@ -2196,9 +2196,10 @@ def _compact_chain_index(
                     boundary = None
             split_boundaries = _split_manual_compact_boundaries(
                 chain_ids, rows, positions, children, boundaries, read)
-            if (not has_rewind and not any(uid in positions for uid in boundaries)
+            if (not include_uncompacted and not has_rewind
+                    and not any(uid in positions for uid in boundaries)
                     and not split_boundaries):
-                return (chain_ids, rows, queued) if include_uncompacted else None
+                return None
             parallel_results = _parallel_tool_result_branches(
                 chain_ids, rows, positions, children, read)
     except OSError:
@@ -3148,13 +3149,13 @@ def transcript_compact_history_page(
     index_store=None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
+    include_uncompacted: bool = False,
 ) -> CompactTranscriptPage | None:
-    """Load one visible turn page from a compacted Claude transcript.
+    """Load one visible Claude turn page within the configured payload budget.
 
     The graph pass is payload-light and capped; the payload pass seeks only to
-    main-chain rows belonging to this page. This is the safe oversized-source
-    path used when the general SDK projection would exceed the configured
-    whole-transcript limit.
+    rows belonging to this page. Detail rebuilds can use this path for
+    uncompacted transcripts when the SDK would exceed the whole-file limit.
     """
     if not _SAFE_SESSION_ID.fullmatch(session_id):
         return None
@@ -3166,6 +3167,7 @@ def transcript_compact_history_page(
         index_store=index_store,
         snapshot_size=snapshot_size,
         max_record_bytes=max_record_bytes,
+        include_uncompacted=include_uncompacted,
     )
     if indexed is None:
         return None

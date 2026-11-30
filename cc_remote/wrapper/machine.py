@@ -15005,10 +15005,12 @@ class WrapperMachine:
     async def _build_history(
         self, sid: str, before=None, limit=None, cwd_hint=None,
         detail: str = "full",
-        *, allow_stale: bool = False,
+        *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
     ) -> History:
         history = await self._build_history_source(
-            sid, before, limit, cwd_hint, detail, allow_stale=allow_stale)
+            sid, before, limit, cwd_hint, detail, allow_stale=allow_stale,
+            allow_uncompacted_page=allow_uncompacted_page,
+        )
         return await self._annotate_timed_history(sid, history)
 
     async def _annotate_timed_history(self, sid: str, history: History) -> History:
@@ -15052,7 +15054,7 @@ class WrapperMachine:
     async def _build_history_source(
         self, sid: str, before=None, limit=None, cwd_hint=None,
         detail: str = "full",
-        *, allow_stale: bool = False,
+        *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
     ) -> History:
         """Read a session's transcript and assemble ONE History frame. Shared by
         GetHistory (routed to the requester) and the watcher (broadcast on external
@@ -15442,6 +15444,7 @@ class WrapperMachine:
                        else self.MIRROR_LIMIT),
                 max_payload_bytes=self.cfg.history_source_max_bytes,
                 index_store=self._history_index,
+                include_uncompacted=source_too_large and allow_uncompacted_page,
                 snapshot_size=(source_fingerprint.size
                                if source_fingerprint is not None else None),
                 max_record_bytes=min(
@@ -17889,7 +17892,7 @@ class WrapperMachine:
         refreshed = await self._build_history(
             sid, before=before, limit=1 if before else 4,
             cwd_hint=cwd_hint, detail="summary",
-            allow_stale=False,
+            allow_stale=False, allow_uncompacted_page=True,
         )
         current = await asyncio.to_thread(
             HistorySourceFingerprint.capture, source.path,
