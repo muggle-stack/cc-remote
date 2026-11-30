@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +49,8 @@ _NEUTRAL_METADATA_TYPES = frozenset({
     "permission-mode",
     "queue-operation",
 })
+_TASK_NOTIFICATION_ID = re.compile(
+    r"<task-id>\s*[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\s*</task-id>")
 _MAX_DARWIN_CLAUDE_CANDIDATES = 256
 
 
@@ -119,6 +122,25 @@ def _resolve_continue_target(
     return resolver(cwd)
 
 
+def _is_metadata_only_row(row: dict) -> bool:
+    row_type = row.get("type")
+    if row_type != "queue-operation":
+        return row_type == "cost-state"
+
+    operation = row.get("operation")
+    content = row.get("content")
+    # A dequeue can be flushed separately and carries no conversation content.
+    if operation == "dequeue" and content is None:
+        return True
+    if operation not in ("enqueue", "dequeue", "remove") or not isinstance(content, str):
+        return False
+
+    text = content.strip()
+    return (text.startswith("<task-notification>")
+            and text.endswith("</task-notification>")
+            and _TASK_NOTIFICATION_ID.search(text) is not None)
+
+
 def classify_claude_growth(
     data: bytes,
     owned_message_ids: Collection[str] = (),
@@ -129,8 +151,8 @@ def classify_claude_growth(
     carry ``promptSource=sdk``), while native TUI rows carry ``entrypoint=cli``.
     A few metadata rows have no direct origin; ``last-prompt`` and file-history
     rows can still be attributed through the message UUID they reference.
-    Cost-only growth is ``metadata``: it advances no conversation and proves
-    nothing about process ownership.
+    Cost updates and native task-queue bookkeeping can be flushed separately
+    from SDK rows. They advance no conversation and prove no ownership.
 
     Unknown or partial data deliberately remains unknown so the machine can
     fail closed unless an SDK operation is actively writing. An explicit
@@ -205,10 +227,9 @@ def classify_claude_growth(
     if sdk_evidence:
         # Preserve insertion order while avoiding unbounded duplicate ids.
         return "sdk", tuple(dict.fromkeys(new_owned))
-    # Reconnect/exit may flush statistics without any accompanying SDK rows.
-    # Keep this narrower than the attribution-neutral allowlist: a standalone
-    # mode/permission/queue update still needs its original ownership checks.
-    if all(row.get("type") == "cost-state" for row in rows):
+    # Claude may journal a task notification's enqueue/dequeue before writing
+    # the attributed user row. Wait for that row to establish provenance.
+    if all(_is_metadata_only_row(row) for row in rows):
         return "metadata", ()
     return "unknown", ()
 

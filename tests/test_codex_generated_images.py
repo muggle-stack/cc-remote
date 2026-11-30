@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
-from cc_remote.protocol import ProcessEvent
+from cc_remote.protocol import GetPreviewAsset, ProcessEvent, SyncBtw, TurnBinding, UserMsg
 from cc_remote.wrapper import machine as mm
+from cc_remote.wrapper.btw_history import CodexBtwCompletions
 from cc_remote.wrapper.codex_history import (
     CodexHistoryCursorError, CodexHistoryInvalidResponse, CodexHistoryPage,
 )
@@ -38,6 +39,52 @@ def _event(item, *, completed=True):
         "method": "item/completed" if completed else "item/started",
         "params": {"turnId": "native-1", "item": item},
     })[0]
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_generated_image_refetches_through_its_side_chat_after_sync(tmp_path, live):
+    async def run():
+        data, encoded = _image()
+        path = tmp_path / "generated.png"
+        path.write_bytes(data)
+        native = _item(encoded, savedPath=str(path))
+        machine, transport = _mk_machine()
+        ctx = _mk_ctx("btw-image")
+        ctx.cwd = str(tmp_path)
+        ctx.engine = "codex"
+        ctx.btw = ctx.btw_announced = True
+        ctx.owner_client_id = "owner"
+        completions = CodexBtwCompletions(50_000, 10, 8000)
+        completions.initial_owner = "question"
+        ctx.sdk = SimpleNamespace(btw_completions=completions)
+        machine.sessions[ctx.key] = ctx
+        await machine._emit(ctx, UserMsg(msg_id="question", prompt="Draw"))
+        await machine._emit(ctx, TurnBinding(msg_id="question", turn_id="native-1"))
+        if live:
+            await machine._emit(ctx, _event(native))
+        completions.observe({"method": "item/completed", "params": {
+            "turnId": "native-1", "item": native,
+        }})
+        await machine._handle_sync_btw(SyncBtw(
+            sid=ctx.key, client_id="phone", owner_id="owner", cursor=0,
+            generation=machine.instance_id,
+        ))
+        recovered, = [e for e in transport.sent if isinstance(e, ProcessEvent)
+                      and e.tool == "image_generation" and e.to == "phone"]
+        assert recovered.input["preview_id"] == "image-native"
+        cmd = GetPreviewAsset(sid=ctx.key, client_id="phone", owner_id="owner",
+                              path=str(path), preview_id="image-native", request_id="preview")
+        for _ in range(2):
+            image = await machine._handle_get_preview_asset(cmd)
+            assert image.error is None and base64.b64decode(image.data) == data
+            machine._purge_preview_image_snapshots(ctx.preview_snapshot_token)
+
+        # A newer version of the saved path must never appear as this image.
+        Image.new("RGBA", (64, 32), (255, 0, 0, 255)).save(path)
+        replaced = await machine._handle_get_preview_asset(cmd)
+        assert not replaced.data and replaced.error == "侧聊图片原件已变化或不可用"
+
+    asyncio.run(run())
 
 
 def _row(payload, *, timestamp="2026-09-05T13:00:00Z"):

@@ -5,8 +5,6 @@ import { SideChatIcon } from "./SideChatIcon";
 import { DSH_SIDECHAT_UNAVAILABLE } from "../data";
 import type { NotificationMode } from "../notification-mode";
 import type { PushBindingState } from "../push";
-import { themeLabel } from "../themes";
-import { appearancePaletteLabel } from "../appearance";
 import type { AppearanceController } from "../use-theme";
 
 const ThemePicker = lazy(() => import("./ThemePicker"));
@@ -27,6 +25,8 @@ interface Props {
   onNotificationMode: (mode: NotificationMode) => Promise<boolean>;
   onOpenUsageActivity: () => void;
   onOpenBtw?: () => void;
+  onOpenPins?: () => void;
+  pinnedTurnCount?: number;
   onOpenViewer?: () => void;
   onOpenDshTools?: () => void;
   onOpenArtifacts?: () => void;
@@ -61,6 +61,8 @@ export function HeaderMenu({
   onNotificationMode,
   onOpenUsageActivity,
   onOpenBtw,
+  onOpenPins,
+  pinnedTurnCount = 0,
   onOpenViewer,
   onOpenFiles,
   onOpenArtifacts,
@@ -160,15 +162,15 @@ export function HeaderMenu({
     <>
       <button ref={triggerRef} type="button" className="iconbtn header-menu-trigger"
         data-lock-horizontal-swipe onClick={() => open ? close() : show()}
-        aria-label="更多设置" aria-haspopup="dialog" aria-expanded={open}>
-        <Icon name="dots" />
+        title="设置" aria-label="更多设置" aria-haspopup="dialog" aria-expanded={open}>
+        <Icon name="settings" />
       </button>
       {open && typeof document !== "undefined" && createPortal(
         <div className="header-menu-scrim" data-lock-horizontal-swipe
           onClick={(event) => {
             if (event.target === event.currentTarget) close();
           }}>
-          <section ref={cardRef} className="header-menu-card" style={style}
+          <section ref={cardRef} className={`header-menu-card${page === "main" ? " compact" : ""}`} style={style}
             role="dialog" aria-modal="true" aria-label="应用设置" tabIndex={-1}
             onPointerDown={(event) => event.stopPropagation()}>
             {page === "main" ? (
@@ -176,7 +178,7 @@ export function HeaderMenu({
                 {engine === "dsh" && <button type="button" className="header-menu-item"
                   disabled aria-label="侧边聊天暂未开放" title={DSH_SIDECHAT_UNAVAILABLE}>
                   <SideChatIcon size={18} />
-                  <span><b>侧边聊天 · 暂未开放</b><small>等待官方提供会话删除能力后再接入</small></span>
+                  <b>侧边聊天 · 暂未开放</b>
                 </button>}
                 {onOpenBtw && <button ref={firstRef} type="button"
                   className="header-menu-item" aria-label="打开侧边聊天" onClick={() => {
@@ -184,66 +186,80 @@ export function HeaderMenu({
                     onOpenBtw();
                   }}>
                   <SideChatIcon size={18} />
-                  <span><b>侧边聊天</b><small>基于当前会话，独立提问</small></span>
+                  <b>侧边聊天</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {onOpenViewer && <button ref={onOpenBtw ? undefined : firstRef} type="button" className="header-menu-item" onClick={() => {
+                {onOpenPins && <button ref={onOpenBtw ? undefined : firstRef} type="button"
+                  className="header-menu-item" aria-keyshortcuts="Meta+Shift+L Alt+Shift+L" aria-label={pinnedTurnCount
+                    ? `置顶问答，${pinnedTurnCount} 条` : "置顶问答"} onClick={() => {
+                    close();
+                    onOpenPins();
+                  }}>
+                  <Icon name="pin" size={18} />
+                  <b>置顶问答</b>
+                  {pinnedTurnCount > 0 && <span className="header-menu-count" aria-hidden="true">{pinnedTurnCount}</span>}
+                  <Icon name="chevron-right" size={16} />
+                </button>}
+                {onOpenViewer && <button ref={onOpenBtw || onOpenPins ? undefined : firstRef} type="button" className="header-menu-item" onClick={() => {
                   close();
                   onOpenViewer();
                 }}>
-                  <Icon name="globe" size={18} />
-                  <span><b>远程预览</b><small>打开设备上的交互页面</small></span>
+                  <Icon name="monitor" size={18} />
+                  <b>远程预览</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {onOpenDshTools && <button type="button" className="header-menu-item" onClick={() => { close(); onOpenDshTools(); }}><Icon name="plan" size={18} /><span><b>DSH 会话工具</b><small>子代理、任务、插件与导出</small></span><Icon name="chevron-right" size={16} /></button>}
+                {onOpenDshTools && <button type="button" className="header-menu-item" onClick={() => {
+                  close(); onOpenDshTools();
+                }}><Icon name="sliders" size={18} /><b>DSH 会话工具</b><Icon name="chevron-right" size={16} /></button>}
                 {onOpenArtifacts && <button type="button" className="header-menu-item" aria-label="打开 Artifacts" onClick={() => {
                   close(); onOpenArtifacts();
-                }}><Icon name="archive" size={18} />
-                  <span><b>Artifacts</b><small>当前会话的附件与交付文件</small></span>
+                }}><Icon name="layers" size={18} />
+                  <b>Artifacts</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {onOpenFiles && <button ref={onOpenBtw || onOpenViewer ? undefined : firstRef} type="button"
+                {onOpenFiles && <button ref={onOpenBtw || onOpenPins || onOpenViewer ? undefined : firstRef} type="button"
                   className="header-menu-item" aria-label="打开会话文件" onClick={() => {
                     close();
                     onOpenFiles();
                   }}>
-                  <Icon name="folder-open" size={18} />
-                  <span><b>会话文件</b><small>浏览目录并预览文件</small></span>
+                  <Icon name="file-text" size={18} />
+                  <b>会话文件</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {engine === "codex" && <button ref={onOpenBtw || onOpenViewer || onOpenFiles ? undefined : firstRef} type="button"
+                {engine === "codex" && <button ref={onOpenBtw || onOpenPins || onOpenViewer || onOpenFiles ? undefined : firstRef} type="button"
                   className="header-menu-item" onClick={() => {
                     close();
                     onOpenUsageActivity();
                   }}>
-                  <Icon name="calendar" size={18} />
-                  <span><b>使用活动</b><small>每日 Token、峰值与连续使用记录</small></span>
+                  <Icon name="activity" size={18} />
+                  <b>使用活动</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                <button ref={engine === "codex" || onOpenBtw || onOpenViewer || onOpenFiles ? undefined : firstRef}
+                <button ref={engine === "codex" || onOpenBtw || onOpenPins || onOpenViewer || onOpenFiles ? undefined : firstRef}
                   type="button" className="header-menu-item"
                   onClick={() => setPage("notifications")}>
                   <Icon name="notify" size={18} />
-                  <span><b>通知</b><small>{MODE_LABELS[notificationMode]} · {bindingLabel}</small></span>
+                  <b>通知</b>
                   <Icon name="chevron-right" size={16} />
                 </button>
                 <button type="button" className="header-menu-item"
                   onClick={() => { close(); setThemeOpen(true); }}>
-                  <Icon name={appearance.mode === "dark" ? "sun" : "moon"} size={18} />
-                  <span><b>外观</b><small>{themeLabel(appearance.choice)} · {appearancePaletteLabel(engine, appearance.mode, appearance.look)}</small></span>
+                  <Icon name="palette" size={18} />
+                  <b>外观</b>
                   <Icon name="chevron-right" size={16} />
                 </button>
                 {onOpenUpdates && <button type="button" className="header-menu-item"
+                  title={currentVersion ? `当前版本 ${currentVersion}` : undefined}
                   onClick={() => { close(); onOpenUpdates(); }}>
-                  <Icon name="download" size={18} />
-                  <span><b>检查更新</b><small>{currentVersion ? `当前版本 ${currentVersion}` : "页面、服务器与当前设备"}</small></span>
-                  {updateAvailable ? <small className="header-menu-update-badge">● 有新版本</small>
-                    : <Icon name="chevron-right" size={16} />}
+                  <Icon name="sync" size={18} />
+                  <b>检查更新</b>
+                  {updateAvailable && <span className="header-menu-indicator" aria-label="有新版本" title="有新版本" />}
+                  <Icon name="chevron-right" size={16} />
                 </button>}
                 <button type="button" className="header-menu-item danger"
                   onClick={onLogout}>
                   <Icon name="logout" size={18} />
-                  <span><b>退出登录</b><small>清除本机缓存并断开连接</small></span>
+                  <b>退出登录</b>
                 </button>
               </div>
             ) : (
@@ -254,6 +270,7 @@ export function HeaderMenu({
                     <Icon name="back" size={17} />
                   </button>
                   <b>会话通知</b>
+                  <small>{bindingLabel}</small>
                 </header>
                 <p className="header-menu-help">
                   会话完成、失败、中断或需要你回答时发送通知。

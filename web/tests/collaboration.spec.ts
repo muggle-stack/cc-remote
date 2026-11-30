@@ -1321,10 +1321,11 @@ for (const engine of ["claude", "codex"] as const) {
     const native = page.locator("textarea[data-chat-composer]");
     await expect(native).toBeEnabled();
     await native.fill("保留原生草稿");
+    const pinnedTurns = page.getByRole("region", { name: "置顶问答", exact: true });
     await page.keyboard.press("Meta+4");
     const create = page.getByRole("region", { name: "新建聊天", exact: true });
     await create.getByLabel("聊天名称").fill("快捷键隔离回归");
-    for (const key of ["Meta+Shift+E", "Control+Shift+K", "Meta+Shift+B", "Shift+Tab"]) {
+    for (const key of ["Meta+Shift+E", "Control+Shift+K", "Meta+Shift+B", "Meta+Shift+l", "Shift+Tab"]) {
       await page.keyboard.press(key);
     }
     await create.getByRole("button", { name: "配置参与者 1", exact: true }).click();
@@ -1335,16 +1336,21 @@ for (const engine of ["claude", "codex"] as const) {
     await create.getByRole("button", { name: "创建聊天", exact: true }).click();
     const composer = page.getByRole("textbox", { name: "协作消息", exact: true });
     await composer.fill("保留协作草稿");
-    for (const key of ["Control+Shift+E", "Meta+Shift+K", "Control+Shift+B", "Shift+Tab"]) {
+    for (const key of ["Control+Shift+E", "Meta+Shift+K", "Control+Shift+B", "Meta+Shift+l", "Shift+Tab"]) {
       await composer.focus();
       await page.keyboard.press(key);
     }
+    await expect(pinnedTurns).toHaveCount(0);
     const nativeOperations = ["open_btw", "close_btw", "get_diff", "set_perm", "set_collaboration_mode"];
     expect.soft(relay.commands.filter(command => nativeOperations.includes(command.type))).toEqual([]);
     await page.keyboard.press(engine === "claude" ? "Meta+1" : "Meta+2");
     await expect(native).toHaveValue("保留原生草稿");
     await expect(page.locator(".btw-panel")).toHaveCount(0);
     await expect(page.locator(".right-panel-frame")).toHaveCount(0);
+    await page.keyboard.press("Meta+Shift+l");
+    await expect(pinnedTurns).toBeVisible();
+    await page.keyboard.press("Meta+Shift+l");
+    await expect(pinnedTurns).toHaveCount(0);
     await native.focus();
     await page.keyboard.press("Shift+Tab");
     await expect.poll(() => relay.commands.filter(command => command.type === (
