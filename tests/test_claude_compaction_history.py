@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from cc_remote.protocol import Delta, ProcessEvent, TurnEnd, UserMsg
+from cc_remote.protocol import Delta, ProcessEvent, ToolResult, TurnEnd, UserMsg
 from cc_remote.wrapper.history_store import HistoryIndexStore, HistorySourceFingerprint
 from tests.test_history_store import _page
 from cc_remote.wrapper.stream import (
@@ -89,7 +89,8 @@ def test_internal_recovery_stays_in_human_turn_across_compact_pages(tmp_path, bl
 
 
 @pytest.mark.parametrize("blocks", [False, True])
-def test_manual_compact_replay_preserves_answer_and_pagination(tmp_path, blocks):
+@pytest.mark.parametrize("split", [False, True])
+def test_manual_compact_replay_preserves_answer_and_pagination(tmp_path, blocks, split):
     def row(uid, role, content, timestamp, parent=None, **extra):
         return {"uuid": uid, "type": role, "parentUuid": parent,
                 "timestamp": timestamp, "message": {"role": role, "content": content},
@@ -108,11 +109,11 @@ def test_manual_compact_replay_preserves_answer_and_pagination(tmp_path, blocks)
          "compactMetadata": {"trigger": "manual", "preTokens": 600_000}},
         row("summary", "user", "This session is being continued from a previous conversation.",
             "2026-09-15T02:46:05Z", "boundary", isCompactSummary=True),
-        row("caveat", "user", caveat, "2026-09-15T02:43:34Z", "summary", isMeta=True),
+        row("caveat", "user", caveat, "2026-09-15T02:43:34Z", "answer" if split else "summary", isMeta=True),
         row("command", "user", "<command-name>/compact</command-name>",
-            "2026-09-15T02:43:34Z", "caveat"),
+            "2026-09-15T02:43:34Z", "caveat", promptId="compact-prompt"),
         row("stdout", "user", "<local-command-stdout>Compacted</local-command-stdout>",
-            "2026-09-15T02:46:07Z", "command"),
+            "2026-09-15T02:46:07Z", "command", promptId="compact-prompt"),
     ]
     source = tmp_path / f"{SID}.jsonl"
     source.write_text("".join(json.dumps(r) + "\n" for r in records))
@@ -162,6 +163,76 @@ def test_manual_compact_replay_preserves_answer_and_pagination(tmp_path, blocks)
             with sqlite3.connect(store.path) as db:
                 assert db.execute("SELECT count(*) FROM claude_compact_records").fetchone()[0] == 0
                 assert db.execute("SELECT count(*) FROM history_image_assets").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(("alternative", "first_output"), [
+    ("sibling", "first result"),
+    ("duplicate", "canonical first result"),
+    ("ambiguous", None),
+    ("late", None),
+    ("different-batch", None),
+    ("different-source", None),
+])
+def test_compact_history_recovers_parallel_results_only_in_their_batch(
+        tmp_path, alternative, first_output):
+    records = []
+
+    def row(uid, role, parent, content, **extra):
+        records.append({
+            "uuid": uid, "type": role, "parentUuid": parent,
+            "timestamp": f"2026-09-15T02:38:{len(records):02d}Z",
+            "message": {"role": role, "content": content},
+            **extra,
+        })
+
+    def tool_result(uid, parent, tool_id, content, **extra):
+        row(uid, "user", parent, [{"type": "tool_result", "tool_use_id": tool_id, "content": content}],
+            **extra)
+
+    records.append({
+        "uuid": "auto-boundary", "type": "system", "subtype": "compact_boundary",
+        "parentUuid": None, "compactMetadata": {"trigger": "auto"},
+        "timestamp": "2026-09-15T02:38:00Z",
+    })
+    row("prompt", "user", "auto-boundary", "Run two independent checks")
+    for tool_id, parent in (("first", "prompt"), ("second", "first-call")):
+        row(f"{tool_id}-call", "assistant", parent, [
+            {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {}},
+        ])
+        records[-1]["message"]["id"] = (
+            "different" if alternative == "different-batch" and tool_id == "second" else "batch")
+    if alternative != "late":
+        tool_result("first-branch", "first-call", "first", "first result",
+                    sourceToolAssistantUUID="second-call" if alternative == "different-source" else "first-call")
+    if alternative == "ambiguous":
+        tool_result("second-branch", "first-call", "first", "competing result")
+    if alternative == "duplicate":
+        tool_result("canonical", "second-call", "first", "canonical first result")
+    tool_result("second-result", "canonical" if alternative == "duplicate" else "second-call",
+                "second", "second result")
+    row("reply", "assistant", "second-result", [{"type": "text", "text": "Checks completed."}])
+    if alternative == "late":
+        tool_result("first-branch", "first-call", "first", "result from abandoned branch")
+    row("followup", "user", "reply", "Next question")
+
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    store = HistoryIndexStore(tmp_path / "index")
+    page = transcript_compact_history_page(
+        SID, path=str(path), before="followup", limit=1, index_store=store)
+    assert page is not None
+    events = translate_history(page.messages, 4096, page.timestamps, page.internal_events)
+    assert [event.msg_id for event in events if isinstance(event, UserMsg)] == ["prompt"]
+    results = [event for event in events if isinstance(event, ToolResult)]
+    expected = {"second": "second result"}
+    if first_output is not None:
+        expected["first"] = first_output
+    assert len(results) == len(expected)
+    assert {event.tool_use_id: event.content for event in results} == expected
+    assert [event.text for event in events if isinstance(event, Delta)] == ["Checks completed."]
+    terminal, = [event for event in events if isinstance(event, TurnEnd) and event.checkpoint_id == "prompt"]
+    assert terminal.ts == page.timestamps["reply"]
+    assert not terminal.result.is_error
 
 
 def test_compact_controls_survive_reload_in_the_same_account(tmp_path):
