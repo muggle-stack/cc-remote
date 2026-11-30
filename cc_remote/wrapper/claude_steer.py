@@ -10,12 +10,24 @@ import shutil
 import tempfile
 from uuid import NAMESPACE_URL, uuid5
 
+from claude_agent_sdk.types import ResultMessage
+
 from cc_remote.attachments import validate_attachments
 from cc_remote.claude_steering import ClaudeSteerRejected
 from cc_remote.log import logger
 from cc_remote.protocol import ERR_NOT_STEERABLE, ERR_STEER_UNKNOWN, Error, TurnSteered
 
 log = logger("cc_remote.wrapper.claude_steer")
+
+
+class ClaudeResultBeforeSteer:
+    """A native response ended while the same input stream still owns a steer."""
+
+    def __init__(self, result: ResultMessage):
+        self.result = result
+        for field in ("_cc_service_seq", "_cc_service_ts"):
+            if hasattr(result, field):
+                setattr(self, field, getattr(result, field))
 
 
 async def handle(machine, ctx, cmd, reject):
@@ -113,7 +125,7 @@ def adopt(machine, ctx, metadata):
         ctx.active_msg_id = metadata["id"]
         ctx.claude_write_active = True
         ctx.needs_reload = False
-        if ctx.state not in {"interrupting", "draining"}:
+        if ctx.state != "interrupting":
             await machine._set_state(ctx, "running")
         await machine._run_turn(
             ctx, metadata.get("prompt", ""), _adopt_steer=True,

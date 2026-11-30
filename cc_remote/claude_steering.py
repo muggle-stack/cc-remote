@@ -6,6 +6,12 @@ import hashlib
 import json
 
 
+_INTERRUPTED_USER_TEXTS = {
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+}
+
+
 class ClaudeSteerRejected(RuntimeError):
     """The instruction was definitely not written to the native input stream."""
 
@@ -44,10 +50,26 @@ def background_end_ids(value: dict) -> tuple[str, ...]:
         [value["__cc_background_end"]] if value.get("__cc_background_end") else []))
 
 
+def is_interrupted_user_content(content: object) -> bool:
+    """Recognize the native transcript/stream marker in either content format."""
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            content = block.get("text")
+    return isinstance(content, str) and content.strip() in _INTERRUPTED_USER_TEXTS
+
+
 def is_synthetic_user(value: dict) -> bool:
-    """Native compaction/context rows are not human consumption receipts."""
-    return value.get("type") == "user" and (
-        value.get("isSynthetic") is True or value.get("isCompactSummary") is True)
+    """Internal user envelopes cannot own the human Result receipt."""
+    if value.get("type") != "user":
+        return False
+    message = value.get("message")
+    return (
+        value.get("isSynthetic") is True
+        or value.get("isCompactSummary") is True
+        or (value.get("isReplay") is not True and isinstance(message, dict)
+            and is_interrupted_user_content(message.get("content")))
+    )
 
 
 def is_managed_input(value: dict, *, pending_compact: bool = False) -> bool:
@@ -96,7 +118,6 @@ class PendingSteers:
 
     def __init__(self):
         self.pending: dict[str, dict] = {}
-        self.capabilities: set[str] = set()
         self.background_id: str | None = None
         self.background_origin: str | None = None
         self.background_origin_data: dict | None = None
@@ -234,8 +255,6 @@ class PendingSteers:
         if cancelled:
             self.pending = {uid: data for uid, data in self.pending.items()
                             if data.get("id") != cancelled.get("id")}
-        if value.get("type") == "system" and value.get("subtype") == "init":
-            self.capabilities = set(value.get("capabilities") or [])
         if value.get("type") == "command_lifecycle" and value.get("state") == "cancelled":
             metadata = self.pending.pop(value.get("command_uuid"), None)
             if metadata is not None:
@@ -252,13 +271,3 @@ class PendingSteers:
             if metadata is not None:
                 return {**value, "__cc_steer": value.get("__cc_steer", metadata)}
         return value
-
-    async def interrupt(self, client) -> None:
-        if self.pending and "interrupt_cancel_queued_v1" in self.capabilities:
-            # Ordinary interrupt leaves async inputs queued. Native cancellation
-            # emits exact lifecycle frames before Result, so both controller and
-            # journal can retire only the cancelled inputs without guessing.
-            await client._query._send_control_request(
-                {"subtype": "interrupt", "cancel_queued": True})
-        else:
-            await client.interrupt()

@@ -40,6 +40,7 @@ from __future__ import annotations
 from cc_remote.wrapper import claude_service
 from cc_remote.claude_permissions import native_permission_mode
 from cc_remote.wrapper.claude_compaction import compact_completion_events
+from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 
 import asyncio
 import base64
@@ -7473,7 +7474,7 @@ class WrapperMachine:
         # not create a second reconnect owner. Its finalizer hands off any
         # still-pending autonomous continuation after releasing ownership.
         managed = ctx.turn_task
-        if managed is not None and not managed.done():
+        if ctx.interrupt_deadline is None or (managed is not None and not managed.done()):
             return
         current = ctx.claude_autonomous_interrupt_task
         if current is not None and not current.done():
@@ -7485,6 +7486,23 @@ class WrapperMachine:
         )
         ctx.claude_autonomous_interrupt_task = task
 
+    async def _keep_claude_stop_reader(self, ctx: SessionContext) -> bool:
+        # A reconnect closes the native owner, including detached tasks and
+        # accepted inputs. Keep draining until Claude confirms the foreground stop.
+        if (ctx.engine != "claude" or ctx.state != "interrupting"
+                or not (ctx.claude_active_tasks or ctx.claude_task_tracking_overflow
+                        or getattr(ctx.sdk, "has_pending_steers", False))):
+            return False
+        ctx.interrupt_deadline = None
+        ctx.interrupt_event.clear()
+        ctx.state = "draining"
+        ctx.claude_progress_notice_active = True
+        await self._emit(ctx, StateEvent(
+            state="draining", phase="waiting", msg_id=ctx.active_msg_id,
+            detail="Claude 尚未确认停止，正在等待当前回合收尾。",
+        ))
+        return True
+
     async def _watch_claude_autonomous_interrupt(
         self, ctx: SessionContext,
     ) -> None:
@@ -7492,10 +7510,7 @@ class WrapperMachine:
         try:
             deadline = ctx.interrupt_deadline
             if deadline is None:
-                deadline = (
-                    asyncio.get_running_loop().time()
-                    + self.cfg.drain_timeout
-                )
+                return
             remaining = max(
                 0.0, deadline - asyncio.get_running_loop().time())
             try:
@@ -7510,9 +7525,11 @@ class WrapperMachine:
             if (
                 not self._is_resident_context(ctx)
                 or not self._claude_autonomous_followup_pending(ctx)
-                or ctx.state not in {"interrupting", "draining"}
+                or ctx.state != "interrupting"
                 or (managed is not None and not managed.done())
             ):
+                return
+            if await self._keep_claude_stop_reader(ctx):
                 return
             log.error(
                 "Claude autonomous interrupt drain timed out",
@@ -23637,6 +23654,18 @@ class WrapperMachine:
                     and not self._claude_autonomous_followup_pending(ctx)
                 )
                 try:
+                    if (retired and ctx.state == "interrupting"
+                            and (ctx.turn_task is None or ctx.turn_task.done())
+                            and not ctx.claude_background_followups
+                            and not ctx.claude_background_followup_overflow
+                            and getattr(ctx.sdk, "autonomous_steer_pending", False)):
+                        # Stop ended the autonomous response, while the native
+                        # queue still owns the next input. Its echo starts a
+                        # new response without inheriting the old Stop timer.
+                        ctx.claude_autonomous_interrupt_wakeup.set()
+                        ctx.interrupt_deadline = None
+                        ctx.interrupt_event.clear()
+                        await self._set_state(ctx, "draining")
                     if followup_finished:
                         # Wake rather than cancel: if the watchdog crossed its
                         # timeout and began reconnecting, cancellation could
@@ -41306,7 +41335,19 @@ class WrapperMachine:
             if codex_query_reconnected and _session_effort(ctx) is None:
                 self._schedule_codex_model_effort_publish(ctx)
             while True:
-                msg = await next_turn_message()
+                try:
+                    msg = await next_turn_message()
+                except asyncio.TimeoutError:
+                    if await self._keep_claude_stop_reader(ctx):
+                        continue
+                    raise
+                result_before_steer = isinstance(msg, ClaudeResultBeforeSteer)
+                if result_before_steer:
+                    if (ctx.state in {"interrupting", "draining"}
+                            or msg.result.terminal_reason in {"aborted_tools", "aborted_streaming"}):
+                        msg = msg.result
+                    elif getattr(msg.result, "_cc_compaction", None) is None:
+                        continue
                 if isinstance(msg, CodexSteerFence):
                     msg.reached.set()
                     await msg.release.wait()
@@ -41494,8 +41535,18 @@ class WrapperMachine:
                 for ev in events:
                     await self._emit(ctx, ev)
 
+                if isinstance(steer_event, TurnSteered) and ctx.state == "draining":
+                    await self._set_state(ctx, "running", msg_id=steer_event.msg_id)
+
                 if isinstance(msg, ResultMessage):
                     await self._flush_claude_client_message_ids(ctx)
+                    if result_before_steer:
+                        # Close this visible response and leave the native reader
+                        # and its commit open for the already accepted input.
+                        ctx.interrupt_deadline = None
+                        ctx.interrupt_event.clear()
+                        await self._set_state(ctx, "draining")
+                        continue
                     ack = getattr(ctx.sdk, "ack_service_message", None)
                     if ack is not None:
                         await ack(msg, turn_id=ctx.active_msg_id)
@@ -42132,9 +42183,8 @@ class WrapperMachine:
             if not is_codex:
                 if (ctx.state in {"interrupting", "draining"}
                         and self._claude_autonomous_followup_pending(ctx)):
-                    # A managed Result can precede an autonomous Result. Keep
-                    # Stop bounded by its original deadline after this reader
-                    # releases the stream; do not leave recovery ownerless.
+                    # A managed Result can precede an autonomous Result.
+                    # Transfer any remaining Stop deadline to its watchdog.
                     self._schedule_claude_autonomous_interrupt_watchdog(ctx)
                 # In the managed-finalizer-wins race, the background callback
                 # already attempted these schedulers while state was running.

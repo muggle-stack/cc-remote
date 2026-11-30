@@ -33,6 +33,7 @@ from claude_agent_sdk.types import (
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
 from cc_remote.wrapper.history_metrics import history_stage
 from cc_remote.claude_paths import claude_projects_dir
+from cc_remote.claude_steering import is_interrupted_user_content
 from cc_remote.protocol import (
     MAX_BACKGROUND_PROCESS_COMMAND_CHARS, MAX_BACKGROUND_PROCESS_ITEMS,
     AssistantMsgStart, Delta, ToolUse, ToolResult, AssistantMsgEnd,
@@ -42,9 +43,10 @@ from cc_remote.protocol import (
 )
 from cc_remote.wrapper.sanitize import bounded_text, bounded_tool_input
 from cc_remote.wrapper.claude_compaction import (
-    ClaudeCompaction, ClaudeCompactionEnd, compact_completion_events, compact_metadata, manual_compact_prompt,
+    ClaudeCompaction, compact_completion_events, compact_metadata, manual_compact_prompt,
     native_command_prompt,
 )
+from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 from cc_remote.wrapper.claude_model_fallback import FALLBACK_TOOL, model_fallback_event
 from cc_remote.wrapper.claude_rewind_history import REWIND_ANCHOR, rewind_anchor_row
 from cc_remote.wrapper.turn_changes import native_claude_diff
@@ -78,10 +80,6 @@ _CLAUDE_IMAGE_READ_SUFFIXES = frozenset({
     ".png", ".jpg", ".jpeg", ".webp",
 })
 _SYNTHETIC_NO_RESPONSE_TEXT = "No response requested."
-_INTERRUPTED_USER_TEXTS = {
-    "[Request interrupted by user]",
-    "[Request interrupted by user for tool use]",
-}
 _SYNTHETIC_API_ERROR_PREFIX = "API Error:"
 _CLAUDE_AGENT_TASK_TYPES = frozenset({
     # Current Claude Code / Agent SDK task types.
@@ -1659,10 +1657,13 @@ class StreamTranslator:
         )]
 
     def feed(self, msg) -> list:
-        if isinstance(msg, ClaudeCompactionEnd):
-            self._compaction = msg.compaction
+        if isinstance(msg, ClaudeResultBeforeSteer):
+            compaction = getattr(msg.result, "_cc_compaction", None)
+            if compaction is None:
+                return []
+            self._compaction = compaction
             return self._end_unfinished_compaction(
-                "interrupted" if msg.is_error else "failed")
+                "interrupted" if msg.result.is_error else "failed")
         if isinstance(msg, StreamEvent):
             return self._feed_stream_event(msg)
         if isinstance(msg, AssistantMessage):
@@ -4166,24 +4167,9 @@ def _is_interrupted_user_content(content: Any) -> bool:
     This row is lifecycle metadata for the preceding prompt, not a second
     human-authored message. Claude currently persists it as one text block.
     """
-    if isinstance(content, str):
-        return content.strip() in _INTERRUPTED_USER_TEXTS
-    if not isinstance(content, list) or len(content) != 1:
-        return False
-    block = content[0]
-    if isinstance(block, dict):
-        block_type = block.get("type")
-        text = block.get("text")
-    elif isinstance(block, TextBlock):
-        block_type = "text"
-        text = block.text
-    else:
-        return False
-    return (
-        block_type == "text"
-        and isinstance(text, str)
-        and text.strip() in _INTERRUPTED_USER_TEXTS
-    )
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], TextBlock):
+        content = content[0].text
+    return is_interrupted_user_content(content)
 
 
 def _is_synthetic_api_error(message: dict[str, Any]) -> bool:
