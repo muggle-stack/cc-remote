@@ -97,7 +97,8 @@ from cc_remote.wrapper.history_responses import response_process_summaries
 # v59 supplies per-response process headers before lazy detail is opened.
 # v60 removes human aliases from synthetic Codex callback anchors.
 # v61 rebuilds Codex summary pages that mislabeled omitted task results.
-_SCHEMA_VERSION = 61
+# v62 reconnects Claude manual compactions and parallel tool results in history.
+_SCHEMA_VERSION = 62
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -1424,10 +1425,7 @@ class HistoryIndexStore:
             if current in range(10, 60):
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='codex'")
-            if current == 58:
-                # Only the lightweight headers changed; retain source detail.
-                connection.execute("DELETE FROM history_pages WHERE engine='claude'")
-            if current in range(10, 58):
+            if current in range(10, 62):
                 # Source bytes are unchanged. Rebuild only derived Claude
                 # narrative; retain native indexes, binary assets and engines.
                 for table in ("history_pages", "history_turn_details"):
@@ -1611,7 +1609,7 @@ class HistoryIndexStore:
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(
                         f"DELETE FROM {table} WHERE engine='codex'")
-            elif current in range(21, 61):
+            elif current in range(21, _SCHEMA_VERSION):
                 # The independent projection invalidations above suffice.
                 pass
             elif current not in (0, _SCHEMA_VERSION):

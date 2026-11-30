@@ -216,13 +216,17 @@ class Session:
                     return
                 managed_pending = bool(self.turn and self.terminal_seq is None
                                        and not self.turn.get("awaiting_steer"))
-                if managed_pending and is_managed_input(
-                    value, pending_compact=self.pending_compact and not self.steers.background_id,
+                pending_compact = managed_pending and self.pending_compact
+                if managed_pending and (
+                    is_managed_input(value)
+                    or (pending_compact and self.steers.claims_pending_compaction(
+                        value, unclaimed=not self.steers.background_id))
                 ):
                     self.managed_input_seen = True
                     self.origin_id = self.turn["id"]
                 value = self.steers.annotate(
-                    value, managed_active=managed_pending and self.managed_input_seen)
+                    value, managed_active=managed_pending and self.managed_input_seen,
+                    pending_compact=pending_compact)
                 if "__cc_steer" in value:
                     self.managed_input_seen = True
                     self.origin_id = value["__cc_steer"]["id"]
