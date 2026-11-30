@@ -7143,6 +7143,11 @@ function reduceEvent(
       });
     case "turn_end":
       return patch(state, e.sid, (rt) => {
+        const isClaude = ownership?.engine === "claude"
+          || state.sessions.some((session) =>
+            session.session_id === e.sid && session.engine === "claude")
+          || (!!e.sid?.startsWith("btw-") && Object.values(state.btwByParentSid).some(group =>
+            group.chats.some(chat => chat.sid === e.sid && chat.engine === "claude")));
         const turns = cloneTurns(rt.turns);
         const unknownSteerOwner = preSteerTurn(rt, turns);
         let t = findBoundLiveTaskOwner(
@@ -7158,9 +7163,7 @@ function reduceEvent(
             rt, turns, e.checkpoint_id, e.seq, false)
             ?? findTurnByEngineId(turns, e.checkpoint_id);
         }
-        if (!t && !e.checkpoint_id && (ownership?.engine === "claude"
-            || state.sessions.some((session) =>
-              session.session_id === e.sid && session.engine === "claude"))) {
+        if (!t && !e.checkpoint_id && isClaude) {
           // A main Claude continuation retains its completed human row, but
           // finishes with a different native assistant UUID. The wrapper binds
           // that exact owner before the real terminal; do not reopen the row or
@@ -7191,8 +7194,7 @@ function reduceEvent(
         if (t) {
           const binding = rt.pendingLiveBinding;
           const claudeContinuationTerminal = t.done
-            && (ownership?.engine === "claude" || state.sessions.some((session) =>
-              session.session_id === e.sid && session.engine === "claude"))
+            && isClaude
             && binding && binding.turnId === e.turn_id
             && binding.generation === runtimeOrderingGeneration(rt)
             && (typeof e.seq !== "number" || e.seq >= binding.seq)
@@ -7247,7 +7249,7 @@ function reduceEvent(
                 : "succeeded",
             e.result.is_error || nativeDshInterrupt,
             e.result.subtype === "steered",
-            false,
+            isClaude && t.terminalSource === "remote_interrupt",
             false,
             !!e.sid?.startsWith("agy@") && !!e.result.background_tool_ids?.length,
           );
