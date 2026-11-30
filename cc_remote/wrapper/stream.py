@@ -2162,38 +2162,212 @@ def _compact_chain_index(
     # Native children reference the rewind's target, not our synthetic index
     # anchor. Keep using the active ancestry after /model or /effort appends;
     # the SDK catalog may otherwise select the abandoned latest assistant.
+    boundaries = [uid for uid, row in rows.items()
+                  if row[:2] == ("system", "compact_boundary") and row[4] is not True]
     has_rewind = any(row[:2] == ("system", REWIND_ANCHOR)
                      for row in rows.values())
-    if not has_rewind and not any(
-        rows[uid][:2] == ("system", "compact_boundary") for uid in chain_ids
-    ):
+    if not has_rewind and not boundaries:
         return None
     # Claude persists the completed boundary before replaying the command that
     # caused it. Put that exact /compact row before its boundary for pagination
     # and narrative ownership; ordinary post-compaction prompts stay in place.
     commands: dict[str, str] = {}
     boundary = None
+    positions = {uid: index for index, uid in enumerate(chain_ids)}
+    children: dict[str, list[str]] = {}
+    for uid, metadata in rows.items():
+        if metadata[0] == "user" and metadata[4] is not True and isinstance(metadata[2], str):
+            children.setdefault(metadata[2], []).append(uid)
     try:
         with open(source_path, "rb") as source:
+            def read(uid: str) -> dict[str, Any] | None:
+                return _indexed_transcript_row(
+                    source, uid, rows[uid], max_record_bytes=max_record_bytes)
+
             for uid in chain_ids:
                 if rows[uid][:2] == ("system", "compact_boundary"):
                     boundary = uid
                 elif boundary is not None and rows[uid][6]:
-                    row = _indexed_transcript_row(source, uid, rows[uid],
-                                                 max_record_bytes=max_record_bytes)
-                    compact = _indexed_transcript_row(source, boundary, rows[boundary],
-                                                     max_record_bytes=max_record_bytes)
+                    row, compact = read(uid), read(boundary)
                     if (row and compact and compact_metadata(compact).get("trigger") != "auto"
                             and manual_compact_prompt((row.get("message") or {}).get("content"))):
                         commands[boundary] = uid
                     boundary = None
+            split_boundaries = _split_manual_compact_boundaries(
+                chain_ids, rows, positions, children, boundaries, read)
+            if (not has_rewind and not any(uid in positions for uid in boundaries)
+                    and not split_boundaries):
+                return None
+            parallel_results = _parallel_tool_result_branches(
+                chain_ids, rows, positions, children, read)
     except OSError:
         return None
+    if parallel_results:
+        chain_ids = [part for uid in chain_ids for part in (uid, *parallel_results.get(uid, ()))]
     if commands:
         moved = set(commands.values())
         chain_ids = [part for uid in chain_ids if uid not in moved
                      for part in ([commands[uid], uid] if uid in commands else [uid])]
+    if split_boundaries:
+        linked_commands = set(commands.values())
+        chain_ids = [part for uid in chain_ids for part in (
+            (uid, split_boundaries[uid])
+            if uid in split_boundaries and uid not in linked_commands else (uid,))]
     return chain_ids, rows, queued
+
+
+def _split_manual_compact_boundaries(chain, rows, positions, children, boundaries, read):
+    """Join a stored manual boundary to its replayed command on the active branch."""
+    candidates: dict[str, list[str]] = {}
+    for boundary in boundaries:
+        logical_parent = rows[boundary][3]
+        if (boundary in positions or not isinstance(logical_parent, str)
+                or logical_parent not in positions):
+            continue
+        index = positions[logical_parent] + 1
+        if index >= len(chain):
+            continue
+        # Claude writes a local-command caveat on the pre-compact parent,
+        # then the command and its stdout. The summary has the boundary as
+        # its parent, so following the command branch alone loses the proof.
+        row = read(chain[index])
+        if row and row.get("type") == "user" and row.get("isMeta") is True:
+            index += 1
+        if index + 1 >= len(chain) or not rows[chain[index]][6]:
+            continue
+        command_id, stdout_id = chain[index:index + 2]
+        if (rows[stdout_id][0] != "user" or rows[stdout_id][2] != command_id
+                or rows[boundary][5] >= rows[command_id][5]):
+            continue
+        command, stdout = read(command_id) or {}, read(stdout_id) or {}
+        command_message, stdout_message = command.get("message"), stdout.get("message")
+        if (not isinstance(command_message, dict) or not isinstance(stdout_message, dict)
+                or not manual_compact_prompt(command_message.get("content"))):
+            continue
+        prompt_id, receipt_id = command.get("promptId"), stdout.get("promptId")
+        if prompt_id is not None and receipt_id is not None and prompt_id != receipt_id:
+            continue
+        compact = read(boundary)
+        if not compact or compact_metadata(compact).get("trigger") != "manual":
+            continue
+        content = stdout_message.get("content")
+        if isinstance(content, list):
+            if not all(isinstance(block, dict) and block.get("type") == "text"
+                       and isinstance(block.get("text"), str) for block in content):
+                continue
+            content = "".join(block["text"] for block in content)
+        if (not isinstance(content, str) or not re.fullmatch(
+                r"\s*<local-command-stdout>\s*Compacted\s*</local-command-stdout>\s*", content)):
+            continue
+        started, finished, receipt = map(_transcript_epoch, (command, compact, stdout))
+        if (started is None or finished is None or receipt is None
+                or not started <= finished <= receipt):
+            continue
+        if not any(
+            rows[boundary][5] < rows[uid][5] < rows[command_id][5]
+            and (read(uid) or {}).get("isCompactSummary") is True
+            for uid in children.get(boundary, ())
+        ):
+            continue
+        candidates.setdefault(command_id, []).append(boundary)
+    return {command: matches[0] for command, matches in candidates.items() if len(matches) == 1}
+
+
+def _parallel_tool_result_branches(chain, rows, positions, children, read):
+    """Recover missing sibling results from a proven, still-visible tool batch."""
+    insertions: dict[str, list[str]] = {}
+    for index, parent in enumerate(chain):
+        branches = [uid for uid in children.get(parent, ())
+                    if uid not in positions and not rows[uid][6]]
+        if not branches or rows[parent][0] != "assistant":
+            continue
+        owner = read(parent)
+        if not owner or owner.get("teamName") or owner.get("parentToolUseID") or owner.get("parent_tool_use_id"):
+            continue
+        message = owner.get("message")
+        if not isinstance(message, dict):
+            continue
+        mid = message.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        owned = _native_tool_use_ids(message)
+        if not owned:
+            continue
+
+        # Native assistant blocks from one API message form a single batch.
+        # An unrelated branch or a later human prompt is not a continuation.
+        calls = set(owned)
+        for prior in range(index - 1, -1, -1):
+            if rows[chain[prior]][0] != "assistant":
+                break
+            sibling = (read(chain[prior]) or {}).get("message")
+            if not isinstance(sibling, dict) or sibling.get("id") != mid:
+                break
+            calls.update(_native_tool_use_ids(sibling))
+        end = index + 1
+        while end < len(chain) and rows[chain[end]][0] == "assistant":
+            sibling = (read(chain[end]) or {}).get("message")
+            if not isinstance(sibling, dict) or sibling.get("id") != mid:
+                break
+            calls.update(_native_tool_use_ids(sibling))
+            end += 1
+        if len(calls) < 2:
+            continue
+        first_receipt = end
+        selected_ids: set[str] = set()
+        while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
+            ids = _native_tool_result_ids(read(chain[end]))
+            if not ids or not ids <= calls:
+                break
+            selected_ids.update(ids)
+            end += 1
+        if end == first_receipt:
+            continue
+        cutoff = rows[chain[end]][5] if end < len(chain) else None
+        candidates: list[tuple[str, set[str]]] = []
+        counts: dict[str, int] = {}
+        for uid in branches:
+            offset = rows[uid][5]
+            if offset <= rows[parent][5] or (cutoff is not None and offset >= cutoff):
+                continue
+            row = read(uid)
+            if (not row or row.get("isMeta") or row.get("teamName")
+                    or row.get("parentToolUseID") or row.get("parent_tool_use_id")
+                    or row.get("sourceToolAssistantUUID") not in (None, parent)):
+                continue
+            ids = _native_tool_result_ids(row)
+            if not ids or not ids <= owned or ids & selected_ids:
+                continue
+            candidates.append((uid, ids))
+            for tool_id in ids:
+                counts[tool_id] = counts.get(tool_id, 0) + 1
+        for uid, ids in candidates:
+            if any(counts[tool_id] != 1 for tool_id in ids):
+                continue
+            anchor = next((chain[i - 1] for i in range(first_receipt, end)
+                           if rows[uid][5] < rows[chain[i]][5]), chain[end - 1])
+            insertions.setdefault(anchor, []).append(uid)
+    for batch in insertions.values():
+        batch.sort(key=lambda uid: rows[uid][5])
+    return insertions
+
+
+def _native_tool_use_ids(message: dict) -> set[str]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return set()
+    return {block["id"] for block in content if isinstance(block, dict)
+            and block.get("type") == "tool_use" and isinstance(block.get("id"), str)}
+
+
+def _native_tool_result_ids(row: dict | None) -> set[str] | None:
+    if not row or not _tool_result_user_row(row):
+        return None
+    ids = [block.get("tool_use_id") for block in row["message"]["content"]]
+    if not all(isinstance(value, str) and value for value in ids):
+        return None
+    unique = set(ids)
+    return unique if len(unique) == len(ids) else None
 
 
 def _indexed_transcript_row(
