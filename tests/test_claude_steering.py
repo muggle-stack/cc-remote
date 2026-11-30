@@ -332,19 +332,17 @@ async def test_background_steering_cancellation_retires_only_pending_input():
     machine._configure_claude_sdk_callbacks(ctx, sdk)
     sdk.client = native = NativeClient()
     sdk._start_message_pump()
-    sdk._steers.capabilities.add("interrupt_cancel_queued_v1")
     try:
         await native.queue.put({**user("injected"), "origin": ORIGIN})
         await until(lambda: ctx.state == "running")
         await machine._handle_steer(Steer(sid=ctx.key, cmd_id="c", client_id="browser", msg_id="guide", prompt="guide"))
         uid = native.inputs[0][0]["uuid"]
 
-        async def cancel(request):
-            assert request == {"subtype": "interrupt", "cancel_queued": True}
+        async def cancel():
             await native.queue.put({"type": "command_lifecycle", "state": "cancelled", "command_uuid": uid})
             await native.queue.put({**result(), "origin": ORIGIN})
 
-        native._send_control_request = cancel
+        native.interrupt = cancel
         await machine._handle_interrupt(SimpleNamespace(sid=ctx.key))
         await until(lambda: ctx.state == "idle")
         assert any(e.type == "error" and e.msg_id == "guide" for e in transport.sent)
@@ -773,7 +771,8 @@ async def test_steer_uses_next_without_interrupt_or_second_reader(racing_termina
 
 
 @pytest.mark.asyncio
-async def test_service_preserves_input_boundary_and_root_commit_across_detach():
+@pytest.mark.parametrize("stopped", [False, True], ids=["ordinary", "stopped"])
+async def test_service_preserves_input_boundary_and_root_commit_across_detach(stopped):
     async with environment() as (service, attach):
         first = await attach()
         first.next_turn = {"id": "root", "prompt": "start"}
@@ -784,9 +783,19 @@ async def test_service_preserves_input_boundary_and_root_commit_across_detach():
                           metadata={"id": "guide-ui", "prompt": "guide"}, turn_id="root")
         envelope = [item async for item in native.prompts[1]]
         assert envelope[0]["priority"] == "next"
+        before_steer = result()
+        if stopped:
+            native.interrupt = AsyncMock(return_value=None)
+            await native.queue.put({**user("root-native", "start"), "isReplay": True})
+            await asyncio.wait_for(first.interrupt(), 2)
+            before_steer = {**before_steer, "subtype": "error_during_execution",
+                            "terminal_reason": "aborted_tools", "is_error": True,
+                            "user_message_uuids": ["root-native"]}
         await first.detach()
         await released(worker)
-        await native.queue.put(result())
+        if stopped:
+            await native.queue.put(user("stop-marker", "[Request interrupted by user for tool use]"))
+        await native.queue.put(before_steer)
         await native.queue.put(user("guide-native"))
         await native.queue.put(result())
         second = await attach()
@@ -795,9 +804,10 @@ async def test_service_preserves_input_boundary_and_root_commit_across_detach():
         async with asyncio.timeout(2):
             while len(rows) < 3:
                 row = await anext(replay)
-                if row.get("type") != "system":
+                if row.get("type") == "result" or row.get("__cc_steer"):
                     rows.append(row)
         assert rows[0]["__cc_steer_intermediate"]
+        assert rows[0]["subtype"] == before_steer["subtype"]
         assert rows[1]["__cc_steer"]["id"] == "guide-ui"
         assert "__cc_steer_intermediate" not in rows[2]
         assert second.recovery["id"] == "root"
@@ -810,7 +820,11 @@ async def test_service_preserves_input_boundary_and_root_commit_across_detach():
         terminal = SimpleNamespace(_cc_service_seq=rows[2]["__cc_service_seq"])
         await sdk.ack_service_message(terminal, turn_id="guide-ui")
         assert worker.turn is None
-        assert native.interrupts == 0 and len(native.prompts) == 2
+        assert len(native.prompts) == 2
+        if stopped:
+            native.interrupt.assert_awaited_once_with()
+        else:
+            assert native.interrupts == 0
 
 
 @pytest.mark.asyncio
@@ -866,39 +880,171 @@ async def test_service_without_native_steering_rejects_before_mutation():
 
 
 @pytest.mark.asyncio
-async def test_explicit_stop_cancels_pending_native_inputs_and_drains_actual_result():
-    sdk = SdkHandle(SimpleNamespace(turn_reader_queue_cap=8))
+@pytest.mark.parametrize("persistent", [False, True], ids=["direct", "service"])
+@pytest.mark.parametrize(("queued", "child", "late"), [
+    pytest.param(False, False, False, id="ordinary"),
+    pytest.param(True, True, False, id="queued-steer-and-task"),
+    pytest.param(False, True, True, id="late-with-task"),
+    pytest.param(True, False, True, id="late-with-steer"),
+])
+async def test_stop_drains_current_response_and_preserves_accepted_steer(persistent, queued, child, late):
+    original_id = "54fd0000-0000-4000-8000-000000000001"
+    marker_id = "54fd0000-0000-4000-8000-000000000002"
+    async with environment() as (service, attach):
+        client = await attach() if persistent else NativeClient()
+        worker = service.sessions[client.id] if persistent else None
+        native = worker.client if worker else client
+        inputs = native.prompts if worker else native.inputs
+        if worker:
+            async def interrupt():
+                native.interrupts += 1
+
+            native.interrupt = interrupt
+        sdk = SdkHandle(WrapperConfig())
+        sdk.applied_auto_compact_mode = sdk.auto_compact_mode
+        sdk.applied_auto_compact_threshold_tokens = sdk.auto_compact_threshold_tokens
+        sdk.applied_effort = sdk.effort
+        sdk.force_reconnect = AsyncMock(side_effect=AssertionError("must preserve native process"))
+        sdk.refresh_goal = AsyncMock(return_value=None)
+        machine, transport, ctx = _machine_with_sdk(sdk)
+        if late:
+            machine.cfg.drain_timeout = 0.03
+        machine._configure_claude_sdk_callbacks(ctx, sdk)
+        sdk.client = client
+        sdk._start_message_pump()
+        ctx.state = "running"
+        ctx.active_msg_id = "original-ui"
+        runner = ctx.turn_task = asyncio.create_task(machine._run_turn(ctx, "start"))
+        try:
+            await until(lambda: len(inputs) == 1)
+            await native.queue.put({**user(original_id, "start"), "isReplay": True})
+            await until(lambda: sdk._managed_input_seen)
+            if child:
+                await native.queue.put({
+                    "type": "system", "subtype": "task_started", "task_id": "child-run",
+                    "tool_use_id": "child-tool", "task_type": "local_bash",
+                    "description": "background check", "uuid": "child-start",
+                    "session_id": ctx.session_id,
+                })
+                await until(lambda: "child-run" in ctx.claude_active_tasks)
+            if queued:
+                response = await machine._handle_steer(Steer(
+                    sid=ctx.key, cmd_id="steer", client_id="browser",
+                    msg_id="guide-ui", prompt="guide"))
+                assert response is None
+                guide_id, = sdk._steers.pending
+
+            await machine._handle_interrupt(SimpleNamespace(sid=ctx.key))
+            assert native.interrupts == 1
+            if late:
+                await until(lambda: any(e.type == "state" and e.state == "draining"
+                                        and e.phase == "waiting" for e in transport.sent))
+                assert not runner.done()
+                assert not any(e.type in {"error", "turn_end"} for e in transport.sent)
+            await native.queue.put(user(marker_id, [{
+                "type": "text", "text": "[Request interrupted by user for tool use]",
+            }]))
+            await native.queue.put({
+                **result(), "subtype": "error_during_execution",
+                "terminal_reason": "aborted_tools", "is_error": True,
+                "user_message_uuids": [original_id],
+            })
+            await until(lambda: any(e.type == "turn_end" for e in transport.sent)
+                        and ctx.state == ("draining" if queued else "idle"))
+            ends = [e for e in transport.sent if e.type == "turn_end"]
+            assert [(e.checkpoint_id, e.result.subtype) for e in ends] == [
+                (original_id, "error_during_execution"),
+            ]
+            active_tasks = {"child-run"} if child else set()
+            assert ctx.claude_active_tasks == active_tasks
+            assert not ctx.interrupt_event.is_set()
+            assert ctx.interrupt_deadline is None
+
+            if queued:
+                assert guide_id in sdk._steers.pending
+                if worker:
+                    assert worker.turn["id"] == "original-ui" and worker.terminal_seq is None
+                await native.queue.put({**user(guide_id), "isReplay": True})
+                await until(lambda: ctx.state == "running")
+                assert ctx.active_msg_id == "guide-ui"
+                await native.queue.put(assistant("reply", [{"type": "text", "text": "after guidance"}]))
+                await native.queue.put({**result(), "user_message_uuids": [guide_id]})
+
+            await asyncio.wait_for(runner, 2)
+            assert ctx.state == "idle"
+            assert ctx.claude_active_tasks == active_tasks
+            assert len(inputs) == (2 if queued else 1)
+            assert not sdk._steers.pending
+            assert sdk.force_reconnect.await_count == 0
+            if worker:
+                assert worker.turn is None and not worker.steers.pending
+            assert [e.type for e in transport.sent if e.type in {"turn_end", "turn_steered"}] == (
+                ["turn_end", "turn_steered", "turn_end"] if queued else ["turn_end"])
+            if child:
+                await native.queue.put({
+                    "type": "system", "subtype": "task_notification", "task_id": "child-run",
+                    "status": "completed", "output_file": "", "summary": "check passed",
+                    "uuid": "child-finished", "session_id": ctx.session_id,
+                })
+                origin = {"kind": "task-notification", "taskId": "child-run"}
+                reply_id = "54fd0000-0000-4000-8000-000000000003"
+                await native.queue.put({**user("child-input", "completed"), "origin": origin})
+                await native.queue.put(assistant(reply_id, [{"type": "text", "text": "check passed"}]))
+                await native.queue.put({**result(), "origin": origin})
+                await until(lambda: any(e.type == "turn_end" and e.turn_id == reply_id
+                                        for e in transport.sent) and ctx.state == "idle")
+                assert not ctx.claude_active_tasks
+                receipt = [e for e in transport.sent if e.type == "completion_state"][-1]
+                assert receipt.completion_id == reply_id and receipt.unread
+                assert native.interrupts == 1 and sdk.force_reconnect.await_count == 0
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            if worker:
+                await sdk.detach_for_shutdown()
+            else:
+                await sdk._stop_message_pump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True], ids=["acknowledged", "late"])
+async def test_stop_of_autonomous_response_releases_the_next_steer_from_its_deadline(late):
+    sdk = SdkHandle(WrapperConfig())
+    sdk.applied_auto_compact_mode = sdk.auto_compact_mode
+    sdk.applied_auto_compact_threshold_tokens = sdk.auto_compact_threshold_tokens
+    sdk.refresh_goal = AsyncMock(return_value=None)
+    sdk.force_reconnect = AsyncMock(side_effect=AssertionError("must preserve accepted input"))
+    machine, transport, ctx = _machine_with_sdk(sdk)
+    if late:
+        machine.cfg.drain_timeout = 0.03
+    machine._configure_claude_sdk_callbacks(ctx, sdk)
     sdk.client = native = NativeClient()
     sdk._start_message_pump()
-    sdk._steers.capabilities.add("interrupt_cancel_queued_v1")
-    sdk.next_turn_id = "root"
-    await sdk.query("start")
-    received = []
-
-    async def collect():
-        async for message in sdk.receive_response():
-            received.append(message)
-
-    async def control(request):
-        assert request == {"subtype": "interrupt", "cancel_queued": True}
-        await native.queue.put({"type": "command_lifecycle", "state": "cancelled",
-                                "command_uuid": "guide-native"})
-        await native.queue.put({**result(), "subtype": "error_during_execution", "is_error": True})
-        return {"still_queued": [], "cancelled": ["guide-native"]}
-
-    native._send_control_request = control
-    reader = asyncio.create_task(collect())
     try:
-        await sdk.steer("guide", native_id="guide-native", metadata={"id": "guide-ui"})
-        await sdk.interrupt()
-        await asyncio.wait_for(reader, 2)
-        assert received[0]._cc_steer_cancelled["id"] == "guide-ui"
-        assert isinstance(received[-1], ResultMessage) and received[-1].is_error
-        assert not sdk._steers.pending
-        assert len(native.inputs) == 2 and native.interrupts == 0
+        await native.queue.put({**user("injected", "task completed"), "origin": ORIGIN})
+        await until(lambda: ctx.state == "running")
+        await machine._handle_steer(Steer(
+            sid=ctx.key, cmd_id="steer", client_id="browser", msg_id="guide-ui", prompt="guide"))
+        uid = native.inputs[0][0]["uuid"]
+        await machine._handle_interrupt(SimpleNamespace(sid=ctx.key))
+        if late:
+            await until(lambda: any(e.type == "state" and e.state == "draining"
+                                    and e.phase == "waiting" for e in transport.sent))
+            assert not any(e.type == "error" for e in transport.sent)
+        await native.queue.put({**result(), "origin": ORIGIN, "subtype": "error_during_execution",
+                                "is_error": True, "terminal_reason": "aborted_streaming"})
+        await native.queue.put({**user(uid), "isReplay": True})
+        await until(lambda: any(e.type == "turn_steered" for e in transport.sent))
+        assert ctx.state == "running" and ctx.active_msg_id == "guide-ui"
+        assert ctx.interrupt_deadline is None and not ctx.interrupt_event.is_set()
+        await native.queue.put({**result(), "user_message_uuid": uid})
+        await until(lambda: ctx.state == "idle" and ctx.turn_task is None)
+        assert native.interrupts == 1 and len(native.inputs) == 1
+        assert sdk.force_reconnect.await_count == 0
     finally:
-        reader.cancel()
-        await asyncio.gather(reader, return_exceptions=True)
+        if ctx.turn_task:
+            ctx.turn_task.cancel()
+            await asyncio.gather(ctx.turn_task, return_exceptions=True)
         await sdk._stop_message_pump()
 
 
@@ -932,18 +1078,10 @@ async def test_service_cancelled_guide_replays_before_terminal():
         first.next_turn = {"id": "root", "prompt": "start"}
         await first.query("start")
         worker = service.sessions[first.id]
-        worker.steers.capabilities.add("interrupt_cancel_queued_v1")
         await first.steer("guide", native_id="guide-native", metadata={"id": "guide-ui"}, turn_id="root")
-
-        async def control(request):
-            assert request["cancel_queued"]
-            await worker.client.queue.put({"type": "command_lifecycle", "state": "cancelled",
-                                           "command_uuid": "guide-native"})
-            await worker.client.queue.put({**result(), "is_error": True})
-            return {"cancelled": ["guide-native"]}
-
-        worker.client._send_control_request = control
-        await first.interrupt()
+        await worker.client.queue.put({"type": "command_lifecycle", "state": "cancelled",
+                                       "command_uuid": "guide-native"})
+        await worker.client.queue.put({**result(), "is_error": True})
         replay = first.receive_messages()
         cancelled, terminal = await anext(replay), await anext(replay)
         assert cancelled["__cc_steer_cancelled"]["id"] == "guide-ui"

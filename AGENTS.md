@@ -65,8 +65,9 @@ attachment and optional App-control MCP tools are separate user choices.
   the one session reader. Rebind the visible turn only on the exact native user
   UUID echo. A Result before an accepted input is consumed is intermediate;
   the persistent service journals this distinction and commits the original
-  root turn identity. Explicit Stop uses `interrupt(cancel_queued=true)` when
-  advertised and pending inputs exist, then drains the real Result as above.
+  root turn identity. Explicit Stop uses `interrupt()` to stop the foreground
+  response and preserves the native queue. Project the interrupted Result for
+  the old response, then keep reading for the queued input's exact echo.
 - **cwd must match resume**: a session's jsonl lives at
   `~/.claude/projects/<cwd-with-/-as->/<uuid>.jsonl`. `ClaudeAgentOptions.cwd`
   MUST equal the original session's cwd or `resume` can't find it.
