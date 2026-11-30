@@ -53,6 +53,22 @@ def cost_state_row() -> bytes:
     }) + "\n").encode()
 
 
+@pytest.fixture
+def task_notification_rows() -> tuple[bytes, ...]:
+    content = (
+        "<task-notification>\n<task-id>finished-task</task-id>\n"
+        "<tool-use-id>toolu_finished</tool-use-id>\n"
+        "<status>completed</status>\n<summary>Done</summary>\n</task-notification>"
+    )
+    return tuple((json.dumps(row) + "\n").encode() for row in (
+        {"type": "queue-operation", "operation": "enqueue", "sessionId": "sid", "content": content},
+        {"type": "queue-operation", "operation": "dequeue", "sessionId": "sid"},
+        {"type": "user", "uuid": "notification-user", "entrypoint": "sdk-py",
+         "promptSource": "system", "origin": {"kind": "task-notification"},
+         "message": {"role": "user", "content": content}},
+    ))
+
+
 def _fake_process(
     root: Path,
     pid: int,
@@ -881,6 +897,52 @@ def test_only_an_active_wrapper_query_can_attribute_growth_as_own(tmp_path):
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("separate_dequeue", [False, True])
+def test_task_notification_writes_allow_new_query_with_background_work(
+    tmp_path, task_notification_rows, separate_dequeue,
+):
+    async def go():
+        machine, transport = _mk_machine()
+        path = tmp_path / "session.jsonl"
+        path.touch()
+        ctx = _mk_ctx("sid", "sid")
+        ctx.cwd = str(tmp_path.resolve())
+        ctx.sdk = sdk = _ClaudeRunSdk()
+        machine.sessions[ctx.key] = ctx
+        watch = _watch(path)
+        machine._watch[ctx.key] = watch
+        machine._push_mirrored_history = AsyncMock()
+        machine._watch_session = AsyncMock()
+        machine._adopt_claude_broker_handle = AsyncMock()
+        machine._prime_claude_ownership = AsyncMock(return_value=False)
+        machine._prepare_claude_context_before_query = AsyncMock(return_value=None)
+
+        enqueue, dequeue, native_user = task_notification_rows
+        batches = ((enqueue, dequeue, native_user) if separate_dequeue
+                   else (enqueue + dequeue, native_user))
+        for batch in batches:
+            with path.open("ab") as stream:
+                stream.write(batch)
+            await machine._poll_claude_watch(
+                ctx.key, watch, set(), 1000.0, ownership_scan_complete=True)
+
+        # Another task is now running while the foreground remains idle.
+        ctx.claude_active_tasks.add("still-running")
+        await machine._handle_query(Query(
+            sid=ctx.key, prompt="new question", msg_id="new-human",
+            client_id="browser", cmd_id="send-new-human"))
+        if ctx.turn_task is not None:
+            await asyncio.wait_for(ctx.turn_task, 3)
+
+        assert sdk.queries == 1 and sdk.reconnects == 0
+        assert not ctx.needs_reload
+        assert ctx.claude_active_tasks == {"still-running"}
+        assert not [event for event in transport.sent if event.type == "error"]
+        machine._push_mirrored_history.assert_not_awaited()
+
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("source", ["cli", "holder", "replacement"])
 def test_background_tasks_do_not_hide_external_transcript_changes(tmp_path, source):
     async def go():
@@ -1398,6 +1460,8 @@ def test_cost_state_only_growth_is_metadata(cost_state_row, count):
     ({"type": "mode"}, ("unknown", ())),
     ({"type": "permission-mode"}, ("unknown", ())),
     ({"type": "queue-operation"}, ("unknown", ())),
+    ({"type": "queue-operation", "operation": "enqueue", "content": "human input"}, ("unknown", ())),
+    ({"type": "queue-operation", "operation": "dequeue", "content": "human input"}, ("unknown", ())),
 ])
 def test_cost_state_does_not_hide_other_growth(cost_state_row, row, expected):
     data = cost_state_row + (json.dumps(row) + "\n").encode() + cost_state_row
@@ -1410,14 +1474,24 @@ def test_cost_state_does_not_hide_incomplete_growth(cost_state_row, suffix):
     assert classify_claude_growth(cost_state_row[:-1]) == ("unknown", ())
 
 
+def test_task_notification_bookkeeping_keeps_explicit_cli_provenance(task_notification_rows):
+    enqueue, dequeue, _ = task_notification_rows
+    cli = b'{"type":"user","entrypoint":"cli"}\n'
+    assert classify_claude_growth(enqueue + dequeue + cli) == ("external", ())
+    explicit_dequeue = (json.dumps({**json.loads(dequeue), "entrypoint": "cli"}) + "\n").encode()
+    assert classify_claude_growth(explicit_dequeue) == ("external", ())
+
+
+@pytest.mark.parametrize("growth_kind", ["cost-state", "task-notification"])
 @pytest.mark.parametrize("foreign_owner, scan_complete, pending_reload", [
     (False, True, False),
     (True, True, False),
     (False, False, False),
     (False, True, True),
 ])
-def test_cost_state_watch_preserves_ownership_protection(
-    tmp_path, cost_state_row, foreign_owner, scan_complete, pending_reload,
+def test_metadata_watch_preserves_ownership_protection(
+    tmp_path, cost_state_row, task_notification_rows, growth_kind,
+    foreign_owner, scan_complete, pending_reload,
 ):
     async def go():
         machine, _ = _mk_machine()
@@ -1437,7 +1511,8 @@ def test_cost_state_watch_preserves_ownership_protection(
             mirrored.append(sid)
 
         machine._push_mirrored_history = mirror
-        path.write_bytes(cost_state_row * 3)
+        batch = cost_state_row * 3 if growth_kind == "cost-state" else b"".join(task_notification_rows[:2])
+        path.write_bytes(batch)
         holders = {ProcessIdentity(102, 1002)} if foreign_owner else set()
         await machine._poll_claude_watch(
             "sid", watch, holders, 1000.0,
