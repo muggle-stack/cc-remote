@@ -29,6 +29,22 @@ export interface InstalledTurnDetailProjection {
   detail: Turn | undefined;
 }
 
+/** Drop request state from a retired history revision, preserving detail data. */
+export function clearTurnDetailRequest(turn: Turn): Turn {
+  if (!turn.detailLoading && !turn.detailAutoLoad && !turn.detailResetPending
+      && !turn.detailError && turn.detailRetryBefore === undefined
+      && turn.detailRetryDirection === undefined) return turn;
+  return {
+    ...turn,
+    detailLoading: false,
+    detailAutoLoad: false,
+    detailResetPending: false,
+    detailError: undefined,
+    detailRetryBefore: undefined,
+    detailRetryDirection: undefined,
+  };
+}
+
 export function nextAutoLoadDetailTurn(
   turns: readonly Turn[],
 ): { turnId: string; before: string } | null {
