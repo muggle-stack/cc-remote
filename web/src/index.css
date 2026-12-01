@@ -810,7 +810,7 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 .plan-progress-empty{ padding:18px 4px 8px; color:var(--faint); font-size:12px; text-align:center; }
 .process-timeline{ position:relative; display:flex; flex-direction:column; gap:3px; margin:2px 0 5px 15px;
   padding:5px 0 5px 17px; border-left:1.5px solid var(--border-strong); }
-.process-detail-loading{ min-height:35px; display:flex; align-items:center; padding:5px 8px;
+.process-detail-loading{ min-height:35px; display:flex; align-items:center; gap:8px; padding:5px 8px;
   color:var(--faint); font-size:12.5px; }
 .process-detail-error{ min-height:35px; display:flex; align-items:center; justify-content:space-between;
   gap:10px; padding:5px 8px; color:var(--danger); font-size:12.5px; }

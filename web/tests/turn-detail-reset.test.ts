@@ -110,6 +110,54 @@ try {
       }],
     }),
   });
+  const ready = state.runtimes[sid];
+  const summary = ready.turns[0];
+  const staleRead = {
+    type: "turn_detail_requested" as const, sid, turnId, revision,
+  };
+  const inFlight = reduce({
+    ...state,
+    runtimes: { ...state.runtimes, [sid]: {
+      ...ready, state: "running",
+      turns: [{ ...summary, blocks: [...summary.blocks, {
+        kind: "tool", message_id: "continuation-tool-message",
+        tool_use_id: "continuation-tool", tool: "Read",
+        input: {}, done: false, background: true,
+      }] }],
+    } },
+  }, staleRead);
+  assert.equal(inFlight.runtimes[sid].turns[0].detailLoading, true);
+  const summaryRefresh = {
+    type: "history", sid, session_id: sid, revision,
+    generation: "detail-reset-generation", build_seq: 2, live_seq: 0,
+    detail: "summary", in_progress: false, has_more: true,
+    oldest_id: turnId, newest_id: turnId, events: [], turns: [summary],
+  };
+  const sameRevision = reduce(inFlight, {
+    type: "event", event: event(summaryRefresh),
+  });
+  assert.equal(sameRevision.runtimes[sid].turns[0].detailLoading, true,
+    "the same revision may still be waiting for its detail response");
+  const nextRevision = "next-detail-revision";
+  const rebased = reduce(inFlight, { type: "event", event: event({
+    ...summaryRefresh, revision: nextRevision,
+  }) });
+  const rebasedTurn = rebased.runtimes[sid].turns[0];
+  assert.equal(rebasedTurn.detailLoading, false,
+    "retaining a live continuation cannot retain a previous revision's detail read");
+  assert.equal(rebasedTurn.detailAutoLoad, false);
+  assert.equal(rebasedTurn.detailRetryDirection, undefined);
+  assert.ok(rebasedTurn.blocks.some((block: Block) =>
+    block.kind === "tool" && block.tool_use_id === "continuation-tool"));
+  assert.equal(reduce(rebased, staleRead), rebased,
+    "a queued old-revision request cannot mark the rebased turn as loading");
+  const currentRead = reduce(rebased, { ...staleRead, revision: nextRevision });
+  assert.equal(currentRead.runtimes[sid].turns[0].detailLoading, true);
+  assert.equal(reduce(currentRead, {
+    type: "history_detail_cancelled",
+    context: { target: "runtime", scopeKey: "code", sid, revision, turnId },
+  }), currentRead, "an old timeout cannot clear the replacement detail request");
+
   state = reduce(state, {
     type: "event",
     event: event({
