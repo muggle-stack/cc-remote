@@ -52,6 +52,7 @@ import {
 } from "./history-merge";
 import { reconcileBoundCompactionOrphanDetailed } from "./compaction-orphans.ts";
 import {
+  clearTurnDetailRequest,
   installTurnDetailProjectionPage,
 } from "./history-detail-projection";
 import {
@@ -75,6 +76,7 @@ import {
   markBrowseLatestDirty,
   markBrowseNewerUnavailable,
   prependOlderPage,
+  rebaseHistoryBrowseRevision,
   settleBrowsePageRequest,
   type HistoryBrowsePage,
   type HistoryBrowseProjection,
@@ -582,7 +584,7 @@ export type Action =
   | { type: "drop_fork_placeholder"; sid: string; parentSid: string }
   | { type: "set_session_pinned"; sid: string; pinned: boolean }
   | { type: "focus_session"; sid: string }
-  | { type: "turn_detail_requested"; sid: string; turnId: string; before?: string | null; autoLoad?: boolean }
+  | { type: "turn_detail_requested"; sid: string; revision: string; turnId: string; before?: string | null; autoLoad?: boolean }
   | { type: "begin_history_browse"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; basePageKey: string }
   | { type: "restore_history_browse"; projection: HistoryBrowseProjection }
   | { type: "install_history_browse_page"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number; before: string; page: HistoryBrowsePage; protectedTurnIds?: string[]; prepared?: { from: HistoryBrowseProjection; to: HistoryBrowseProjection } }
@@ -2990,7 +2992,10 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           ? state.retainedHistoryBrowse : null,
       };
     }
-    case "turn_detail_requested":
+    case "turn_detail_requested": {
+      const runtime = state.runtimes[action.sid];
+      if (runtime?.historyRevision !== action.revision
+          || runtime.historyInvalidated) return state;
       return patch(state, action.sid, (rt) => {
         rt.turns = rt.turns.map((turn) => (
           turn.id === action.turnId || canonicalTurnId(turn) === action.turnId)
@@ -3016,6 +3021,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             }
           : turn);
       }, true);
+    }
     case "history_detail_reset_requested": {
       const context = action.context;
       if (context.target === "browse") {
@@ -4941,6 +4947,12 @@ function reduceEvent(
       const nextHistoryGeneration = acceptsControlState
         ? (e.generation ?? base.historyGeneration)
         : base.historyGeneration;
+      if (base.historyRevision !== e.revision
+          || base.historyGeneration !== nextHistoryGeneration) {
+        // Live rows can survive a replacement summary. Their old requests
+        // cannot settle in the new revision, so retire the loading state here.
+        turns = turns.map(clearTurnDetailRequest);
+      }
       const nextOrderingGeneration = base.controlGeneration
         ?? nextHistoryGeneration;
       // Once History has established the accepted head as an explicit owner,
@@ -4988,10 +5000,7 @@ function reduceEvent(
           && historyBrowse.generation === e.generation) {
         // Only additive aliases changed. Keep rows and the reading lifetime,
         // but revoke old in-flight page/detail work and use the new revision.
-        historyBrowse = {
-          ...historyBrowse, revision: e.revision,
-          windowEpoch: historyBrowse.windowEpoch + 1, latestDirty: true,
-        };
+        historyBrowse = rebaseHistoryBrowseRevision(historyBrowse, e.revision);
       }
       if (historyBrowse?.sid === sid) {
         if (historyBrowse.revision !== e.revision

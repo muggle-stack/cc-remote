@@ -1154,10 +1154,22 @@ try {
       onLoadDetail: () => {},
     },
   ));
-  assert.match(retryingKnownProcessMarkup, /process-spin/);
+  assert.match(retryingKnownProcessMarkup, /已处理/);
+  assert.doesNotMatch(retryingKnownProcessMarkup, /process-spin/,
+    "a collapsed process header stays settled during detail loading");
   assert.doesNotMatch(retryingKnownProcessMarkup,
     /加载失败|详细过程未完整返回/,
-    "a retry shows only its loading state until the response settles");
+    "a pending retry suppresses the missing-detail error");
+  const openLoadingProcessMarkup = renderToStaticMarkup(createElement(
+    ProcessTimeline, {
+      blocks: [], done: true, active: false, engine: "claude",
+      deferredCount: 4, openOverride: true, detailLoading: true,
+      onLoadDetail: () => true,
+    },
+  ));
+  assert.match(openLoadingProcessMarkup,
+    /class="process-detail-loading"[^>]*><span class="process-spin"[^>]*><\/span>正在加载过程/,
+    "the detail status and spinner belong to the expanded process body");
 
   const runningUnknownMarkup = renderToStaticMarkup(createElement(ChatView, {
     sid: "running-unknown-session",

@@ -4,6 +4,7 @@ import {
   mergeHistoryPageCopies,
   reconcileProvenCompactionOrphans,
 } from "./history-merge.ts";
+import { clearTurnDetailRequest } from "./history-detail-projection.ts";
 import {
   MAX_RUNTIME_COMPLETED_UNITS,
   MAX_RUNTIME_TURNS,
@@ -601,6 +602,23 @@ export function markBrowseDetailLoading(
     }),
   }));
   return changed ? materializeProjection({ ...projection, segments }) : projection;
+}
+
+export function rebaseHistoryBrowseRevision(
+  projection: HistoryBrowseProjection, revision: string,
+): HistoryBrowseProjection {
+  const rebased = {
+    ...projection, revision,
+    windowEpoch: projection.windowEpoch + 1, latestDirty: true,
+  };
+  let changed = false;
+  const segments = projection.segments.map((segment) => {
+    const turns = segment.turns.map(clearTurnDetailRequest);
+    if (turns.every((turn, index) => turn === segment.turns[index])) return segment;
+    changed = true;
+    return { ...segment, turns };
+  });
+  return changed ? { ...rebased, segments, turns: flattenSegments(segments) } : rebased;
 }
 
 /** A protocol-v21 browser can fetch newer pages only from its local page

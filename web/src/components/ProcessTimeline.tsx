@@ -949,7 +949,7 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
       className={`turn-process${open ? " open" : ""}`}>
       <div className="turn-process-controls">
         {showOuterDisclosure && <button type="button" className="turn-process-head"
-          aria-expanded={open} aria-busy={detailLoading}
+          aria-expanded={open} aria-busy={open && detailLoading}
           onPointerDown={pointerDown} onPointerMove={pointerMove}
           onPointerUp={pointerUp} onPointerCancel={pointerCancel}
           onClick={(event) => {
@@ -959,11 +959,8 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
             }
             toggle();
           }}>
-          {(terminalOutcome || (detailLoading && !processActive)) && <span
-            className={`turn-process-state ${terminalOutcome ?? "loading"}`}>
-            {detailLoading && !processActive
-              ? <span className="process-spin" />
-              : <Icon name={terminalOutcome === "interrupted" ? "stop" : "info"} size={14} />}
+          {terminalOutcome && <span className={`turn-process-state ${terminalOutcome}`}>
+            <Icon name={terminalOutcome === "interrupted" ? "stop" : "info"} size={14} />
           </span>}
           <span className={`turn-process-label ${processActive ? "running" : "done"} status-shimmer${processActive ? " is-active" : ""}`}>
             {terminalOutcome ? presentTurnOutcome(terminalOutcome, problem)
@@ -1000,10 +997,12 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
             </button>
           </div>
         )}
-        {(hasDeferredOnly || waitingForContent)
+        {(detailLoading || hasDeferredOnly || waitingForContent)
           && !visibleDetailError && (
           <div className="process-detail-loading" role="status">
-            {hasDeferredOnly ? detailLoading ? "正在加载过程…" : (
+            {detailLoading ? (
+              <><span className="process-spin" aria-hidden="true" />正在加载过程…</>
+            ) : hasDeferredOnly ? (
               <button type="button" onClick={() => requestDetail()}>加载过程</button>
             ) : "等待模型响应…"}
           </div>
