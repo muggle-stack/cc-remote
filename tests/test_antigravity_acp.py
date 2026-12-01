@@ -1361,8 +1361,8 @@ async def test_native_stop_releases_queue_without_closing_other_daemons(wire, mo
 async def test_managed_hook_projects_only_lifecycle_fields():
     events = []
 
-    async def receive(*event):
-        events.append(event)
+    async def receive(*event, **fields):
+        events.append((event, fields))
 
     hooks = AntigravityHooks(receive)
     try:
@@ -1371,8 +1371,18 @@ async def test_managed_hook_projects_only_lifecycle_fields():
         group, = config.values()
         for kind, extras in (("PreInvocation", {}),
                              ("Stop", {"fullyIdle": False, "terminationReason": "NO_TOOL_CALL"}),
+                             ("Stop", {"fullyIdle": False, "terminationReason": "NO_TOOL_CALL", "continuationActive": True}),
+                             ("PostToolUse", {"stepIdx": 5, "toolCall": {
+                                 "name": "invoke_subagent", "args": {"TypeName": "browser", "Prompt": "private"},
+                             }}),
+                             ("PostToolUse", {"toolCall": {"name": "send_message", "args": {
+                                 "Recipient": "771e9999-e477-4549-b4d7-0393065e1ff1", "Message": "private",
+                             }}}),
                              ("Stop", {"fullyIdle": True, "terminationReason": "NO_TOOL_CALL"})):
-            args = shlex.split(group[kind][0]["command"])
+            handler, = group[kind]
+            if kind == "PostToolUse":
+                handler, = handler["hooks"]
+            args = shlex.split(handler["command"])
             process = await asyncio.create_subprocess_exec(
                 *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             )
@@ -1381,9 +1391,18 @@ async def test_managed_hook_projects_only_lifecycle_fields():
                 "lastUserInput": "private fixture text", **extras,
             }).encode()), 3)
             assert process.returncode == 0 and json.loads(stdout) == {}
-        assert events == [("fixture", "invoke", ""), ("fixture", "stop", "NO_TOOL_CALL")]
+        assert events == [
+            (("fixture", "invoke", ""), {}),
+            (("fixture", "waiting", "NO_TOOL_CALL"), {}),
+            (("fixture", "subagent", ""), {"step": 5, "title": "浏览器子代理"}),
+            (("fixture", "subagent_message", ""), {"recipient": "771e9999-e477-4549-b4d7-0393065e1ff1"}),
+            (("fixture", "stop", "NO_TOOL_CALL"), {}),
+        ]
     finally:
         await hooks.close()
+    process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE)
+    stdout, _ = await asyncio.wait_for(process.communicate(), 3)
+    assert process.returncode == 0 and json.loads(stdout) == {}
 
 
 @pytest.mark.asyncio
@@ -1480,6 +1499,146 @@ async def test_native_schedule_visibility_is_independent_of_subagent_dispatch(wi
     assert [frame for frame in transport.sent if frame.type == "background_process_sync"][-1].items == []
     client.prompts[-1][1].set_result({"stopReason": "end_turn"})
     await ctx.turn_task
+
+
+async def dispatch_browser_fixture(ctx, client, runtime, home):
+    parent = ctx.sdk.native_id
+    child = "771e9999-e477-4549-b4d7-0393065e1ff1"
+    client.launch = SimpleNamespace(default_model="neon", environment={"HOME": str(home)})
+    await runtime.on_native_lifecycle(client, parent, "subagent", "", step=2, title="浏览器子代理")
+    await runtime.on_native_lifecycle(client, child, "invoke", "")
+    path = home / ".gemini/antigravity-cli/brain" / parent / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "type": "GENERIC", "step_index": 2,
+        "content": 'Completed At: now\nCreated the following subagent:\n'
+                   + json.dumps({"conversationId": child}) + "\nOther output",
+    }) + "\n")
+    await runtime.on_native_lifecycle(client, parent, "invoke", "")
+    return child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_gemini_background_wait_hands_off_at_native_receipt(wire, tmp_path, queued):
+    machine, transport, runtime, client = wire
+    ctx = await new_session(machine)
+    parent = ctx.sdk.native_id
+    await machine._handle(Query(sid=ctx.key, msg_id="old", prompt="Dispatch browser"))
+    child = await dispatch_browser_fixture(ctx, client, runtime, tmp_path)
+    next_query = Query(sid=ctx.key, msg_id="next", prompt="Another question")
+    if queued:
+        await machine._handle(next_query.model_copy(update={"delivery": "queue"}))
+        assert len(client.prompts) == 1
+    await client.update(parent, "agent_message_chunk", content={"type": "text", "text": "Waiting for browser"})
+    await runtime.on_native_lifecycle(client, parent, "waiting", "NO_TOOL_CALL")
+    latest = [event for event in transport.sent if event.type == "state"][-1]
+    assert (latest.state, latest.phase, latest.msg_id) == ("running", "waiting", "old")
+    job, = [event for event in transport.sent if event.type == "background_process_sync"][-1].items
+    assert (job.kind, job.title, job.turn_id) == ("agent", "浏览器子代理", "old")
+    if not queued:
+        await machine._handle(Hello(role="client", client_id="fresh"))
+        assert any(e.type == "state" and e.to == "fresh" and e.phase == "waiting" for e in transport.sent)
+        await machine._handle(Interrupt(sid=ctx.key))
+        assert not any(method == "session/cancel" for method, _ in client.calls)
+        await machine._handle(next_query)
+    await prompted(client, 2)
+    assert ctx.active_msg_id == "old" and ctx.sdk.handoff is not None
+    # A callback that beats the old RPC receipt still belongs to the old row.
+    await client.update(parent, "agent_message_chunk", content={"type": "text", "text": "Browser result"})
+    client.prompts[0][1].set_result({"stopReason": "end_turn"})
+    # The ACP reader can immediately deliver the new chunk before the waiter
+    # is scheduled. The echo and TurnBinding must still precede this chunk.
+    await asyncio.wait_for(client.update(parent, "agent_message_chunk",
+        content={"type": "text", "text": "Answer to next question"}), 1)
+    assert ctx.active_msg_id == "next"
+    live = [event for event in transport.sent if event.to is None]
+    assert [event.msg_id for event in live if event.type == "user_msg"] == ["old", "next"]
+    assert [(event.turn_id, event.text) for event in live if event.type == "delta"] == [
+        ("old", "Waiting for browser"), ("old", "Browser result"), ("next", "Answer to next question"),
+    ]
+    assert [event.turn_id for event in transport.sent if event.type == "turn_end"] == ["old"]
+    assert ctx.sdk.has_running_subagents
+    await runtime.on_native_lifecycle(client, child, "stop", "NO_TOOL_CALL")
+    assert [event for event in transport.sent if event.type == "background_process_sync"][-1].items == []
+    client.prompts[1][1].set_result({"stopReason": "end_turn"})
+    await ctx.turn_task
+    assert [event.turn_id for event in transport.sent if event.type == "turn_end"] == ["old", "next"]
+    assert ctx.state == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("restored", "both_settled"), [(False, False), (True, False), (True, True)])
+async def test_gemini_reuses_child_id_and_recovers_from_handoff_rejection(wire, tmp_path, restored, both_settled):
+    machine, transport, runtime, client = wire
+    ctx = await new_session(machine)
+    parent = ctx.sdk.native_id
+    await machine._handle(Query(sid=ctx.key, msg_id="old", prompt="Dispatch browser"))
+    child = await dispatch_browser_fixture(ctx, client, runtime, tmp_path)
+    await runtime.on_native_lifecycle(client, child, "stop", "NO_TOOL_CALL")
+    client.prompts[0][1].set_result({"stopReason": "end_turn"})
+    await ctx.turn_task
+    if restored:
+        ctx.sdk.subagents.clear()
+    await machine._handle(Query(sid=ctx.key, msg_id="wake", prompt="Ask browser to resume"))
+    await runtime.on_native_lifecycle(client, parent, "subagent_message", "",
+                                      recipient="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    assert not ctx.sdk.has_running_subagents
+    await runtime.on_native_lifecycle(client, parent, "subagent_message", "", recipient=child)
+    await runtime.on_native_lifecycle(client, child, "invoke", "")
+    await runtime.on_native_lifecycle(client, child, "invoke", "")
+    syncs = [event.items for event in transport.sent if event.type == "background_process_sync" and event.items]
+    assert len(syncs) == 2
+    assert [item.item_id for (item,) in syncs] == [syncs[0][0].item_id] * 2
+    assert syncs[1][0].turn_id == "wake"
+    await runtime.on_native_lifecycle(client, parent, "waiting", "NO_TOOL_CALL")
+    await machine._handle(Query(sid=ctx.key, msg_id="rejected", prompt="Another question"))
+    client.prompts[2][1].set_exception(AcpError("rejected", "Fixture refusal"))
+    if both_settled:
+        client.prompts[1][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+    async with asyncio.timeout(1):
+        while ctx.sdk.handoff is not None:
+            await asyncio.sleep(.001)
+    assert runtime.can_send_while_waiting(ctx) == (not both_settled)
+    assert any(event.type == "error" and event.msg_id == "rejected" for event in transport.sent)
+    assert not any(event.type == "user_msg" and event.msg_id == "rejected" for event in transport.sent)
+    await runtime.on_native_lifecycle(client, child, "stop", "NO_TOOL_CALL")
+    if not both_settled:
+        client.prompts[1][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+
+
+@pytest.mark.asyncio
+async def test_gemini_queues_input_when_subagent_receipt_wins_the_write_race(wire, tmp_path):
+    machine, transport, runtime, client = wire
+    ctx = await new_session(machine)
+    parent = ctx.sdk.native_id
+    await machine._handle(Query(sid=ctx.key, msg_id="old", prompt="Dispatch browser"))
+    child = await dispatch_browser_fixture(ctx, client, runtime, tmp_path)
+    await runtime.on_native_lifecycle(client, parent, "waiting", "NO_TOOL_CALL")
+    submit = client.submit
+
+    async def racing_submit(method, params, *, guard):
+        await runtime.on_native_lifecycle(client, parent, "invoke", "")
+        return await submit(method, params, guard=guard)
+
+    client.submit = racing_submit
+    await machine._handle(Query(sid=ctx.key, msg_id="next", prompt="Follow-up"))
+    assert [query.msg_id for query in ctx.queued_queries] == ["next"]
+    assert len(client.prompts) == 1
+    assert not any(event.type == "error" and event.msg_id == "next" for event in transport.sent)
+    client.submit = submit
+    await client.update(parent, "agent_message_chunk", content={"type": "text", "text": "Browser result"})
+    await runtime.on_native_lifecycle(client, child, "stop", "NO_TOOL_CALL")
+    client.prompts[0][1].set_result({"stopReason": "end_turn"})
+    await prompted(client, 2)
+    client.prompts[1][1].set_result({"stopReason": "end_turn"})
+    await ctx.turn_task
+    assert [event.msg_id for event in transport.sent if event.type == "user_msg"] == ["old", "next"]
+    assert [(event.turn_id, event.text) for event in transport.sent if event.type == "delta"] == [
+        ("old", "Browser result"),
+    ]
 
 
 @pytest.mark.asyncio

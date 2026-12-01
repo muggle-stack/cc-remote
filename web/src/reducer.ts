@@ -222,6 +222,7 @@ export interface SessionRuntime {
   dshCommandResult?: DshCommandResult;
   turns: Turn[];
   state: State;
+  geminiWaitingForSubagents: boolean;
   // Display-only activity observed from a native/external client. It must not
   // grant Stop/Interrupt semantics to a turn this wrapper does not own.
   mirroredRunning: boolean;
@@ -510,7 +511,7 @@ export function createRuntime(): SessionRuntime {
     // These are authoritative engine settings.  A newly-created browser runtime
     // has not heard them yet, so keep them unknown instead of briefly claiming a
     // model, effort, or permission policy that may not match the native CLI.
-    turns: [], state: "idle", mirroredRunning: false,
+    turns: [], state: "idle", mirroredRunning: false, geminiWaitingForSubagents: false,
     backgroundProcesses: [],
     backgroundLevelEmpty: false,
     backgroundLevelTs: undefined,
@@ -3704,6 +3705,7 @@ function reduceEvent(
           rt.turnUsage = rememberTurnUsage(rt.turnUsage, usage);
         }
         rt.state = e.state;
+        rt.geminiWaitingForSubagents = false;
         rt.syncReady = true;
         rt.ccSessionId = e.cc_session_id ?? rt.ccSessionId;
         if (e.control && sessionControlTargetsSid(e.control, key)) {
@@ -5606,6 +5608,9 @@ function reduceEvent(
     case "state": {
       const next = patch(state, e.sid, (rt) => {
         rt.state = e.state;
+        const wasWaitingForSubagents = rt.geminiWaitingForSubagents;
+        rt.geminiWaitingForSubagents = !!e.sid?.startsWith("agy@")
+          && e.state === "running" && e.phase === "waiting";
         const seq = e.seq;
         if (typeof seq === "number") {
           rt.lastLifecycleSeq = Math.max(rt.lastLifecycleSeq, seq);
@@ -5646,7 +5651,7 @@ function reduceEvent(
           rt.liveOwner = { turnId: turn?.id ?? e.msg_id, seq };
         }
         if (e.detail && turn && !turn.done) turn.progress = e.detail;
-        else if (turn && (Object.hasOwn(e, "detail") || e.state !== "running")) {
+        else if (turn && (wasWaitingForSubagents || Object.hasOwn(e, "detail") || e.state !== "running")) {
           turn.progress = undefined;
         }
         if (e.state === "idle") {
@@ -5715,6 +5720,14 @@ function reduceEvent(
         }));
         const projectedIds = new Set(
           projected.map((query) => query.msg_id));
+        const queuedMessage = rt.acceptancePending;
+        if (e.sid?.startsWith("agy@") && queuedMessage && rt.acceptanceKind === "query"
+            && projectedIds.has(queuedMessage)) {
+          // A child may return before Gemini writes the new prompt. The
+          // wrapper now owns this input in its queue, so retire its local echo.
+          rt.turns = rt.turns.filter(turn => turn.id !== queuedMessage || turn.blocks.length > 0);
+          clearAcceptance(rt, queuedMessage);
+        }
         const submittingQueue = rt.queue.filter((query) => (
           query.queueState !== "queued"
           && query.queueState !== "failed"

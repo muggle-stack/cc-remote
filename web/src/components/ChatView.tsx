@@ -350,6 +350,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   onOpenAgent,
   sessionLink, onOpenSession, dshApi, onDshPlugin,
   activeTurnId = null,
+  waitingForSubagents = false,
   ambiguousActiveTurnIds = [],
   sessionRunning = false,
   initialReadingState, onReadingStateSave,
@@ -423,6 +424,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   /** Exact displayed row owned by the still-running native task. Runtime-only:
    * never infer this from array position, final text, or historical activity. */
   activeTurnId?: string | null;
+  waitingForSubagents?: boolean;
   /** More than one displayed row exactly aliases the active native owner.
    * Empty for idle/browse/missing-owner states, which must stay fail-closed. */
   ambiguousActiveTurnIds?: readonly string[];
@@ -3476,9 +3478,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               )}
               {showWorking && (
                 <div className="turn-working" role="status" aria-live="polite">
-                  <EngineWorking engine={engine} size={24} />
-                  <span className="turn-working-tx">{t.progress ?? <WorkingWord
-                    scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
+                  {waitingForSubagents
+                    ? <EngineIcon engine={engine} size={24} />
+                    : <EngineWorking engine={engine} size={24} />}
+                  <span className="turn-working-tx">{waitingForSubagents ? "等待子代理"
+                    : t.progress ?? <WorkingWord scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}

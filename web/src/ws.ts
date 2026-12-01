@@ -1977,6 +1977,13 @@ export class RelayWs {
           // acceptance/error is visible, then allow normal pruning again.
           this.cb.onOutboxChanged?.(this.pendingSessionIds());
         }
+        if (msg.type === "query_queue" && msg.sid?.startsWith("agy@")) {
+          const pending = this.queryAcceptance.pendingMessageId(msg.sid);
+          if (pending && msg.items.some(item => item.msg_id === pending)
+              && this.queryAcceptance.completeMessage(msg.sid, pending)) {
+            this.cb.onOutboxChanged?.(this.pendingSessionIds());
+          }
+        }
         if (msg.type === "state" && msg.state === "idle" && msg.sid) {
           this.queryAcceptance.settleUnknownSteers(msg.sid);
           this.cb.onOutboxChanged?.(this.pendingSessionIds());

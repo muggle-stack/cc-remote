@@ -34,10 +34,20 @@ class AntigravityHooks:
             path.chmod(0o600)
             hooks = root / ".agents"
             hooks.mkdir(mode=0o700)
-            command = shlex.join([sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(path)])
+            script = str(Path(__file__).resolve())
+            invocation = shlex.join([sys.executable, "-I", "-B", script, str(path)])
+            # agy can retain old hook definitions when it reopens a session.
+            # A retired listener or immutable release is an inert hook.
+            command = shlex.join(["/bin/sh", "-c",
+                f"if [ -S {shlex.quote(str(path))} ] && [ -x {shlex.quote(sys.executable)} ]"
+                f" && [ -r {shlex.quote(script)} ]; then exec {invocation}; else echo '{{}}'; fi",
+            ])
             handler = {"type": "command", "command": command, "timeout": 3}
             (hooks / "hooks.json").write_text(json.dumps({
-                _GROUP: {"PreInvocation": [handler], "Stop": [handler]},
+                _GROUP: {
+                    "PreInvocation": [handler], "Stop": [handler],
+                    "PostToolUse": [{"matcher": "^(invoke_subagent|send_message)$", "hooks": [handler]}],
+                },
             }), encoding="utf-8")
             return ("--add-dir", str(root))
         except BaseException:
@@ -60,9 +70,19 @@ class AntigravityHooks:
                 kind = event.get("kind")
                 reason = event.get("reason", "")
                 if (not isinstance(native, str) or not 1 <= len(native) <= 512
-                        or kind not in ("invoke", "stop") or not isinstance(reason, str) or len(reason) > 128):
+                        or kind not in ("invoke", "stop", "waiting", "subagent", "subagent_message")
+                        or not isinstance(reason, str) or len(reason) > 128):
                     return
-                await self.on_event(native, kind, reason)
+                if kind == "subagent":
+                    step, title = event.get("step"), event.get("title")
+                    if type(step) is int and step >= 0 and isinstance(title, str) and 0 < len(title) <= 256:
+                        await self.on_event(native, kind, reason, step=step, title=title)
+                elif kind == "subagent_message":
+                    recipient = event.get("recipient")
+                    if isinstance(recipient, str) and len(recipient) == 36:
+                        await self.on_event(native, kind, reason, recipient=recipient)
+                else:
+                    await self.on_event(native, kind, reason)
         except (OSError, TimeoutError, ValueError):
             pass
         finally:
@@ -98,11 +118,36 @@ def report(path):
     event = payload.get("hookEventName")
     if event == "PreInvocation":
         notice = {"session": native, "kind": "invoke"}
-    elif event == "Stop" and payload.get("fullyIdle") is True:
+    elif event == "Stop" and type(payload.get("fullyIdle")) is bool:
         reason = payload.get("terminationReason")
         if not isinstance(reason, str) or not 1 <= len(reason) <= 128:
             return
-        notice = {"session": native, "kind": "stop", "reason": "error" if payload.get("error") else reason}
+        reason = "error" if payload.get("error") else reason
+        if payload["fullyIdle"]:
+            notice = {"session": native, "kind": "stop", "reason": reason}
+        elif reason.upper() in {"NO_TOOL_CALL", "MODEL_STOP"} and payload.get("continuationActive") is not True:
+            notice = {"session": native, "kind": "waiting", "reason": reason}
+        else:
+            return
+    elif event == "PostToolUse" and not payload.get("error"):
+        tool = payload.get("toolCall")
+        step = payload.get("stepIdx")
+        if not isinstance(tool, dict):
+            return
+        args = tool.get("args")
+        args = args if isinstance(args, dict) else {}
+        if tool.get("name") == "invoke_subagent" and type(step) is int and step >= 0:
+            title = args.get("Role")
+            title = title.strip(' "\r\n\t')[:256] if isinstance(title, str) else ""
+            if str(args.get("TypeName", "")).strip('"') == "browser":
+                title = "浏览器子代理"
+            notice = {"session": native, "kind": "subagent", "step": step, "title": title or "Gemini 子代理"}
+        elif tool.get("name") == "send_message" and isinstance(recipient := args.get("Recipient"), str):
+            if len(recipient) != 36:
+                return
+            notice = {"session": native, "kind": "subagent_message", "recipient": recipient}
+        else:
+            return
     else:
         return
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
