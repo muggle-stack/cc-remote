@@ -4700,6 +4700,7 @@ def test_get_turn_detail_is_routed_and_revision_bound(monkeypatch, tmp_path):
             client_id="client-2", revision="old-revision",
         ))
         assert stale.to == "client-2"
+        assert stale.revision == "old-revision"
         assert stale.authoritative is False and stale.events == []
 
         assert transport.sent[-2:] == [response, stale]
