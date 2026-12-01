@@ -2648,7 +2648,15 @@ export default function App() {
               : current);
             if (msg.signed_in) {
               resetGeminiQuota();
-              if (engineRef.current === "antigravity") requestGeminiQuota(ws);
+              if (engineRef.current === "antigravity") {
+                requestGeminiQuota(ws);
+                const { newChat, focusedSid } = stateRef.current;
+                if (newChat) {
+                  ws.sendGetModels("antigravity", newChat.cwd, undefined, undefined, undefined, newChat.model);
+                } else if (focusedSid?.startsWith("agy@")) {
+                  ws.sendGetModels("antigravity", undefined, undefined, undefined, focusedSid);
+                }
+              }
             }
             return;
           }

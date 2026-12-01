@@ -222,6 +222,7 @@ class AntigravityRuntime:
         # Earlier catalogs may point at sessions created in a project.
         self.catalog_path = owner_state / "antigravity-control-catalog.json"
         self.catalog: OrderedDict[str | None, tuple[float, AntigravityHandle, str | None]] = OrderedDict()
+        self.catalog_refresh_client: AcpClient | None = None
         self.cached_history: OrderedDict[str, tuple[float, AntigravityHandle]] = OrderedDict()
 
     def available(self):
@@ -352,6 +353,7 @@ class AntigravityRuntime:
                 if ctx.engine == _ENGINE and ctx.sdk.client is client and ctx.sdk.turn:
                     ctx.sdk.turn.changed.set()
         self.catalog.clear()
+        self.catalog_refresh_client = None
         self.cached_history.clear()
 
     async def close_tools(self, client):
@@ -693,12 +695,37 @@ class AntigravityRuntime:
                 if fresh:
                     await client.call("authenticate", {"methodId": cmd.method}, timeout=300)
                     self.catalog.clear()
+                    self.catalog_refresh_client = client
                     await asyncio.to_thread(self.mutations.finish, identity, {"status": "signed_in"})
                 elif not (row.get("result") and json.loads(row["result"]).get("status") == "signed_in"):
                     raise self.uncertain()
             if fresh:
+                await self.refresh_catalog_connection()
                 await self.send(SessionListInvalidated(engine=_ENGINE))
             return await self.send(AntigravityAuthResult(signed_in=True, **fields))
+
+    async def refresh_catalog_connection(self) -> tuple[asyncio.Future[dict], ...]:
+        """Retire an idle authenticated agy, or return the reads still holding it."""
+        client = self.catalog_refresh_client
+        if client is None:
+            return ()
+        async with self.setup_lock, self.connect_lock, client.write_lock:
+            if client is self.client and client.running:
+                if client.interactions or any(
+                    ctx.engine == _ENGINE and ctx.sdk.client is client
+                    and not self.machine._session_idle(key, ctx)
+                    for key, ctx in self.machine.sessions.items()
+                ):
+                    return ()
+                pending = tuple(reply for reply in client.pending.values() if not reply.done())
+                if pending:
+                    return pending
+                await client.close()
+                await self.close_tools(client)
+                self.client = None
+                self.catalog.clear()
+            self.catalog_refresh_client = None
+        return ()
 
     async def handle_get_antigravity_quota(self, cmd):
         launch = None if self.opted_out() else self.launch_factory()
@@ -886,6 +913,14 @@ class AntigravityRuntime:
         return handle, handle.model
 
     async def handle_get_models(self, cmd):
+        while self.catalog_refresh_client is not None:
+            async with self.auth_lock:
+                pending = await self.refresh_catalog_connection()
+            if not pending:
+                break
+            # Keep the original picker request open while native reads settle.
+            # Other commands can finish and the original RPCs retain their own timeouts.
+            await asyncio.wait(pending)
         cwd = cmd.cwd
         native_default = None
         if cmd.sid:
@@ -906,7 +941,8 @@ class AntigravityRuntime:
                             native_default = handle.model
                         if configured in choices:
                             native_default = configured
-                        if selected := cmd.antigravity_model or native_default:
+                        selected = cmd.antigravity_model if cmd.antigravity_model in choices else native_default
+                        if selected:
                             await self.set_option(handle, "model", selected)
                     finally:
                         await handle.disconnect()
@@ -1453,8 +1489,17 @@ class AntigravityRuntime:
         async with self.setup_lock:
             ctx = self.machine.sessions.get(sid)
             if ctx and ctx.engine == _ENGINE:
-                await self.load_resumed_history(ctx.sdk)
-                return ctx.sdk, ctx
+                handle = ctx.sdk
+                if handle.history_params is not None and not handle.connected:
+                    # An idle account refresh can retire the session before
+                    # its deferred native history has been read.
+                    history = await self.open_native(ctx.cwd, sid)
+                    await history.disconnect()
+                    handle.transcript = history.transcript
+                    handle.history_params = None
+                else:
+                    await self.load_resumed_history(handle)
+                return handle, ctx
             cached = self.cached_history.get(sid)
             if cached and time.monotonic() - cached[0] < 60:
                 return cached[1], None
