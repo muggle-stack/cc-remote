@@ -1,4 +1,4 @@
-"""Recover original message times missing from Antigravity ACP history replay."""
+"""Read native transcript metadata that Antigravity omits from ACP."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from uuid import UUID
 
 from cc_remote.session_messages import parse_message
 from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, wire_session_id
@@ -50,7 +51,7 @@ def _time(value) -> float | None:
     return None
 
 
-def _read_transcript_tail(home: Path, native_id: str) -> bytes:
+def _read_transcript_tail(home: Path, native_id: str, limit: int = _MAX_TRANSCRIPT_BYTES) -> bytes:
     if wire_session_id(native_id) is None:
         return b""
     try:
@@ -63,12 +64,50 @@ def _read_transcript_tail(home: Path, native_id: str) -> bytes:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                 return b""
-            offset = max(0, info.st_size - _MAX_TRANSCRIPT_BYTES)
+            offset = max(0, info.st_size - limit)
             stream.seek(offset)
-            body = stream.read(_MAX_TRANSCRIPT_BYTES)
+            body = stream.read(limit)
             return body.partition(b"\n")[2] if offset else body
     except (OSError, ValueError, RuntimeError):
         return b""
+
+
+def read_native_subagent_ids(
+    home: Path, native_id: str, steps: set[int], *, recipient: str | None = None,
+) -> dict[int, str]:
+    """Resolve dispatch steps or confirm a message's previously assigned child."""
+    result = {}
+    marker = b"Created the following subagent:"
+    decoder = json.JSONDecoder()
+    try:
+        if recipient and str(UUID(recipient)) != recipient:
+            return result
+    except ValueError:
+        return result
+    recipient_bytes = recipient.encode() if recipient else None
+    limit = _MAX_TRANSCRIPT_BYTES if recipient else 1024 * 1024
+    for line in reversed(_read_transcript_tail(home, native_id, limit).splitlines()):
+        if marker not in line or (recipient_bytes and recipient_bytes not in line):
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get("type") != "GENERIC":
+                continue
+            step, content = row.get("step_index"), row.get("content")
+            if (type(step) is not int or (not recipient and step not in steps)
+                    or step in result or not isinstance(content, str)):
+                continue
+            _, _, output = content.partition("\nCreated the following subagent:\n")
+            value, _ = decoder.raw_decode(output.lstrip())
+            child = value.get("conversationId") if isinstance(value, dict) else None
+            if (isinstance(child, str) and len(child) == 36 and str(UUID(child)) == child and child != native_id
+                    and (not recipient or child == recipient)):
+                result[step] = child
+        except (ValueError, RecursionError):
+            continue
+        if result and (recipient or result.keys() == steps):
+            break
+    return result
 
 
 def read_native_turn_times(home: Path, native_id: str) -> list[NativeTurnTime]:

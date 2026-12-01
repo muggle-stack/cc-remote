@@ -182,6 +182,36 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   });
   return {
     seen,
+    waitForSubagent: () => {
+      const turn = "browser-launch";
+      state = "running";
+      emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "交给浏览器检查" });
+      emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
+      emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper",
+        items: [{ kind: "agent", item_id: "browser-worker", title: "浏览器子代理",
+          status: "running", turn_id: turn }] });
+      emit({ type: "state", sid, seq: ++seq, state, msg_id: turn,
+        phase: "waiting", detail: "等待子代理" });
+      return () => {
+        emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper", items: [] });
+        emit({ type: "turn_end", sid, seq: ++seq, turn_id: turn,
+          result: { subtype: "success", duration_ms: 50, is_error: false } });
+        state = "idle";
+        emit({ type: "state", sid, seq: ++seq, state });
+      };
+    },
+    queuedAfterSubagentReturn: (msgId: string, prompt: string) => {
+      emit({ type: "state", sid, seq: ++seq, state: "running", msg_id: "browser-launch" });
+      emit({ type: "query_queue", sid, seq: ++seq, total_count: 1, total_bytes: 10,
+        items: [{ msg_id: msgId, kind: "queue", prompt_preview: prompt,
+          image_count: 0, file_count: 0, retained_bytes: 10 }] });
+      return () => {
+        emit({ type: "query_queue", sid, seq: ++seq, total_count: 0, total_bytes: 0, items: [] });
+        emit({ type: "state", sid, seq: ++seq, state: "running", msg_id: msgId });
+        emit({ type: "user_msg", sid, seq: ++seq, msg_id: msgId, prompt });
+        emit({ type: "turn_binding", sid, seq: ++seq, msg_id: msgId, turn_id: msgId });
+      };
+    },
     followup: (awaitingConfirmation = true) => {
       const turn = "agy-automatic-followup";
       const message = "agy-automatic-result";
@@ -341,6 +371,53 @@ test("Gemini returns to idle after a native background completion", async ({ pag
   await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", /输入/);
   await expect(page.getByText("后台检查完成，结果已保存。")).toHaveCount(1);
   expect(relay.seen.some(cmd => cmd.type === "interrupt")).toBe(false);
+});
+
+test("Gemini accepts a normal message while waiting for a subagent", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const finish = relay.waitForSubagent();
+  await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
+  await expect(page.locator(".turn-working")).toContainText("等待子代理");
+  await expect(page.locator(".turn-working .gemini-working-spark")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
+  await (hasTouch ? tasks.tap() : tasks.click());
+  await expect(page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理")).toBeVisible();
+  await page.keyboard.press("Escape");
+  const draft = page.locator(".composer textarea");
+  await expect(draft).toHaveAttribute("placeholder", /输入/);
+  await draft.fill("再问一个问题");
+  await draft.press("Enter");
+  await expect.poll(() => relay.seen.filter(cmd => ["query", "steer", "interrupt"].includes(String(cmd.type))))
+    .toMatchObject([{ type: "query", sid, prompt: "再问一个问题" }]);
+  await expect(tasks).toBeVisible();
+  finish();
+  await expect(tasks).toHaveCount(0);
+});
+
+test("Gemini moves a racing message into the confirmed queue once", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const finish = relay.waitForSubagent();
+  const draft = page.locator(".composer textarea");
+  await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
+  await draft.fill("等回报后再答");
+  await draft.press("Enter");
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "query")).toBe(true);
+  const msgId = String(relay.seen.find(cmd => cmd.type === "query")!.msg_id);
+  const launch = relay.queuedAfterSubagentReturn(msgId, "等回报后再答");
+  await expect(page.locator(".queued").getByText("等回报后再答")).toBeVisible();
+  await expect(page.getByText("等回报后再答", { exact: true })).toHaveCount(1);
+  finish();
+  launch();
+  await expect(page.locator(".queued")).toHaveCount(0);
+  await expect(page.getByText("等回报后再答", { exact: true })).toHaveCount(1);
+  expect(relay.seen.filter(cmd => cmd.type === "query" && cmd.msg_id === msgId)).toHaveLength(1);
 });
 
 test("Gemini exposes its sign-in, read-only catalog and local clear command", async ({ page, hasTouch }) => {

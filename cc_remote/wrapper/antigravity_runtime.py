@@ -21,7 +21,8 @@ from cc_remote.update import UpdateError
 from cc_remote.update_jobs import read_json, write_json
 from cc_remote.protocol import (
     ASK_OPTION_MAX_COUNT, ASK_QUESTION_MAX_CHARS, ASK_QUESTION_MAX_COUNT, ERR_BAD_PROMPT, ERR_BUSY, ERR_NOT_STEERABLE,
-    AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityState, AskQuestion, ContextReport, Effort,
+    MAX_BACKGROUND_PROCESS_ITEMS, AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityState,
+    AskQuestion, BackgroundProcessItem, ContextReport, Effort,
     EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm, Query, SessionActivity,
     SessionFocus, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
     TurnBinding, TurnDetail, TurnSteered, TurnUsage, UserMsg,
@@ -31,7 +32,9 @@ from cc_remote.wrapper.antigravity_client import (
     AcpClient, AcpError, AntigravityLaunch, antigravity_opted_out, parse_trusted_workspaces,
 )
 from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, AntigravityControlStore
-from cc_remote.wrapper.antigravity_history import apply_native_turn_times, read_native_turn_times
+from cc_remote.wrapper.antigravity_history import (
+    apply_native_turn_times, read_native_subagent_ids, read_native_turn_times,
+)
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
 from cc_remote.wrapper.antigravity_quota import AntigravityQuotaReader
 from cc_remote.wrapper.antigravity_stream import (
@@ -97,6 +100,12 @@ class PromptTurn:
     activity_at: float = field(default_factory=time.monotonic)
     native_stop: tuple[float, str] | None = None
     interactions: int = 0
+    waiting_for_subagents: bool = False
+    offered_background_wait: bool = False
+
+    @property
+    def responses_done(self):
+        return all(response.done() for _, response in self.responses)
 
     def touch(self):
         self.activity_at = time.monotonic()
@@ -113,6 +122,13 @@ class PromptTurn:
 
 
 @dataclass
+class PromptHandoff:
+    command: Query
+    next_turn: PromptTurn
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
 class AntigravityHandle:
     client: AcpClient
     native_id: str = ""
@@ -125,6 +141,9 @@ class AntigravityHandle:
     usage: ContextReport | None = None
     transcript: AntigravityTranscript = field(default_factory=AntigravityTranscript)
     turn: PromptTurn | None = None
+    handoff: PromptHandoff | None = None
+    subagents: OrderedDict[str, BackgroundProcessItem] = field(default_factory=OrderedDict)
+    subagent_steps: dict[int, tuple[str, str | None]] = field(default_factory=dict)
     stream_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     input_ready: asyncio.Event = field(default_factory=asyncio.Event)
     revision: str = field(default_factory=lambda: uuid4().hex)
@@ -148,6 +167,24 @@ class AntigravityHandle:
     @property
     def turn_active(self):
         return self.turn is not None
+
+    @property
+    def has_running_subagents(self):
+        return any(item.status == "running" for item in self.subagents.values())
+
+    @property
+    def background_processes(self):
+        return {
+            **self.transcript.background,
+            **{item.item_id: item for item in self.subagents.values() if item.status == "running"},
+        }
+
+    async def wait_for_input(self):
+        await self.input_ready.wait()
+        # ACP updates are session-scoped. The first response is the fence:
+        # drain its updates, then hold the next one's until its user echo.
+        if self.handoff and self.turn and self.turn.responses_done:
+            await self.handoff.ready.wait()
 
     def controls(self):
         return AntigravityState(connected=self.connected,
@@ -215,6 +252,7 @@ class AntigravityRuntime:
         self.install_fence: Path | None = None
         self.opening: AntigravityHandle | None = None
         self.early_controls: OrderedDict[str, AntigravityHandle] = OrderedDict()
+        self.early_subagents: OrderedDict[str, str] = OrderedDict()
         owner_state = Path(machine.cfg.antigravity_owner_state_dir or machine.cfg.state_dir)
         self.mutations = DshMutationJournal(owner_state, engine=_ENGINE, label="Gemini", error_type=AcpError)
         self.control_store = AntigravityControlStore(owner_state)
@@ -338,6 +376,7 @@ class AntigravityRuntime:
             client = AcpClient(launch, self.on_update,
                                self.on_request, args=self.args, on_disconnect=self.on_disconnect,
                                on_lifecycle=self.on_native_lifecycle)
+            self.early_subagents.clear()
             await client.start()
             self.client = client
             return client
@@ -386,10 +425,13 @@ class AntigravityRuntime:
             ctx, control_mode="remote", write_state="read_only", terminal_attached=False,
             reason=_DISCONNECTED)
         await self.machine._emit(ctx, handle.controls())
-        if background := handle.transcript.close_background(interrupted=interrupted):
+        if handle.background_processes:
+            background = handle.transcript.close_background(interrupted=interrupted)
+            handle.subagents.clear()
             for frame in background:
                 await self.emit(ctx, frame)
             await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+        handle.subagent_steps.clear()
 
     async def rows(self, *, wanted=None):
         client = await self.connection()
@@ -634,6 +676,8 @@ class AntigravityRuntime:
         self.machine.focused_sid = ctx.key
         await self.publish_controls(ctx)
         await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+        if self.waiting_state(ctx) is not None:
+            await self.machine._emit_current_state(ctx)
         return await self.send(SessionFocus(session_id=ctx.key, cwd=ctx.cwd, to=cmd.client_id))
 
     async def handle_archive_session(self, cmd):
@@ -647,7 +691,7 @@ class AntigravityRuntime:
         else:
             async with ctx.query_lock:
                 if cmd.archived and (ctx.state != "idle" or ctx.queued_queries
-                                     or ctx.sdk.connected and ctx.sdk.transcript.background):
+                                     or ctx.sdk.connected and ctx.sdk.background_processes):
                     raise AcpError(ERR_BUSY, "请在 Gemini 会话和排队都结束后隐藏会话。")
                 await asyncio.to_thread(self.metadata.set_hidden, sid, cmd.archived)
         return await self.send(SessionListInvalidated(engine=_ENGINE))
@@ -684,7 +728,7 @@ class AntigravityRuntime:
             raise AcpError("unsupported", "当前 agy 未提供这种 Gemini 登录方式。")
         if self.auth_lock.locked() or any(
                 ctx.engine == _ENGINE and (ctx.state != "idle" or ctx.query_lock.locked() or ctx.queued_queries
-                                           or ctx.sdk.connected and ctx.sdk.transcript.background)
+                                           or ctx.sdk.connected and ctx.sdk.background_processes)
                 for ctx in self.machine.sessions.values()):
             raise AcpError(ERR_BUSY, "请等本机 Gemini 会话和队列空闲后再登录。")
         async with self.auth_lock:
@@ -1000,7 +1044,7 @@ class AntigravityRuntime:
             if not ctx or ctx.engine != _ENGINE:
                 return
             handle = ctx.sdk
-            await handle.input_ready.wait()
+            await handle.wait_for_input()
             async with handle.stream_lock:
                 if (ctx.sdk is not handle or not handle.connected
                         or not self.machine._is_resident_context(ctx)):
@@ -1015,6 +1059,7 @@ class AntigravityRuntime:
             await self.start_followup(ctx, handle)
         kind = update.get("sessionUpdate")
         turn = handle.turn
+        was_waiting = self.can_send_while_waiting(ctx)
         messages = self.machine._session_messages
         # ACP associates streaming updates with a session, not a specific
         # prompt RPC. Once steered, use the original RPC's terminal reply.
@@ -1049,6 +1094,7 @@ class AntigravityRuntime:
             await self.publish_controls(ctx)
         if kind == "session_info_update":
             await self.send(SessionListInvalidated(engine=_ENGINE))
+        await self.publish_waiting_change(ctx, was_waiting)
 
     async def start_followup(self, ctx, handle):
         turn_id = event_id("agy-followup", handle.native_id, uuid4().hex)
@@ -1060,27 +1106,132 @@ class AntigravityRuntime:
         await self.machine._set_state(ctx, "running", msg_id=turn_id)
         await self.send(SessionActivity(engine=_ENGINE, session_id=ctx.key, state="running"))
 
-    async def on_native_lifecycle(self, client, native, kind, reason):
+    @staticmethod
+    def can_send_while_waiting(ctx):
+        if ctx.engine != _ENGINE:
+            return False
+        handle = ctx.sdk
+        turn = handle.turn
+        return bool(
+            ctx.state == "running" and ctx.write_state == "writable" and handle.connected
+            and turn and turn.waiting_for_subagents and not turn.stopping and not turn.responses_done
+            and handle.handoff is None and handle.has_running_subagents
+            and not (turn.interactions or ctx.pending_asks or handle.transcript.foreground_tools_pending())
+        )
+
+    def waiting_state(self, ctx):
+        if self.can_send_while_waiting(ctx):
+            return StateEvent(state="running", phase="waiting", detail="等待子代理", msg_id=ctx.active_msg_id)
+        return None
+
+    async def publish_waiting_change(self, ctx, was_waiting):
+        waiting = self.waiting_state(ctx)
+        if waiting:
+            ctx.sdk.turn.offered_background_wait = True
+        if bool(waiting) != was_waiting:
+            ctx.queued_query_wakeup.set()
+            await self.machine._emit(ctx, waiting or StateEvent(state=ctx.state, msg_id=ctx.active_msg_id))
+
+    async def resolve_subagents(self, ctx, handle, *, recipient=None):
+        if not handle.subagent_steps and not recipient:
+            return
+        home = getattr(handle.client.launch, "environment", {}).get("HOME")
+        if not home or not os.path.isabs(home):
+            return
+        matches = await asyncio.to_thread(
+            read_native_subagent_ids, Path(home), handle.native_id, set(handle.subagent_steps),
+            recipient=recipient)
+        running_added = False
+        for step, native in matches.items():
+            title, turn_id = handle.subagent_steps.pop(step, ("Gemini 子代理", handle.transcript.turn_id))
+            if native in handle.subagents:
+                continue
+            if len(handle.subagents) >= MAX_BACKGROUND_PROCESS_ITEMS:
+                retired = next((key for key, item in handle.subagents.items() if item.status != "running"), None)
+                if retired is None:
+                    continue
+                handle.subagents.pop(retired)
+            running = self.early_subagents.pop(native, None) != "stop"
+            handle.subagents[native] = BackgroundProcessItem(
+                item_id=event_id("agy-subagent", handle.native_id, native),
+                kind="agent", status="running" if running else "succeeded",
+                turn_id=turn_id, title=title, started_at=time.time(),
+            )
+            running_added |= running
+        if running_added:
+            await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+
+    async def on_native_lifecycle(self, client, native, kind, reason, *, step=None, title=None, recipient=None):
+        if client is not self.client or not client.running:
+            return
         ctx = self.machine.sessions.get(wire_session_id(native))
-        if ctx is None or ctx.engine != _ENGINE:
+        is_subagent = ctx is None
+        if is_subagent:
+            if kind not in {"invoke", "stop"} or wire_session_id(native) is None:
+                return
+            ctx = next((item for item in self.machine.sessions.values()
+                        if item.engine == _ENGINE and item.sdk.client is client and native in item.sdk.subagents), None)
+            if ctx is None:
+                # The child can start before the dispatch result reaches disk.
+                self.early_subagents[native] = kind
+                self.early_subagents.move_to_end(native)
+                if len(self.early_subagents) > 2 * MAX_BACKGROUND_PROCESS_ITEMS:
+                    self.early_subagents.popitem(last=False)
+                return
+        if ctx.engine != _ENGINE:
             return
         handle = ctx.sdk
-        await handle.input_ready.wait()
+        await handle.wait_for_input()
         async with handle.stream_lock:
             if (ctx.sdk is not handle or handle.client is not client or not handle.connected
                     or (self.opening and self.opening.native_id == native)
                     or not self.machine._is_resident_context(ctx)):
                 return
             turn = handle.turn
+            was_waiting = self.can_send_while_waiting(ctx)
+            if is_subagent:
+                item = handle.subagents.get(native)
+                if item is None:
+                    return
+                running = kind == "invoke"
+                if running != (item.status == "running"):
+                    changes = {"status": "running" if running else "succeeded"}
+                    if running:
+                        changes.update(turn_id=handle.transcript.turn_id, started_at=time.time())
+                    handle.subagents[native] = item.model_copy(update=changes)
+                    handle.subagents.move_to_end(native)
+                    await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+                await self.publish_waiting_change(ctx, was_waiting)
+                return
+            if kind == "subagent":
+                # The native hook arrives before the result step is flushed.
+                # Match it on the following invocation or Stop.
+                if turn and not turn.stopping and len(handle.subagent_steps) < MAX_BACKGROUND_PROCESS_ITEMS:
+                    handle.subagent_steps[step] = title, handle.transcript.turn_id
+                return
+            if kind == "subagent_message":
+                # A restored older session can wake an existing child before
+                # this bridge sees any new invoke_subagent. Verify the exact
+                # recipient against its parent's original dispatch.
+                if turn and not turn.stopping and recipient and recipient not in handle.subagents:
+                    await self.resolve_subagents(ctx, handle, recipient=recipient)
+                    await self.publish_waiting_change(ctx, was_waiting)
+                return
+            await self.resolve_subagents(ctx, handle)
             if kind == "invoke":
+                if turn:
+                    turn.waiting_for_subagents = False
                 if turn is None and ctx.state == "idle" and ctx.write_state == "writable":
                     await self.start_followup(ctx, handle)
                 elif turn and turn.autonomous:
                     turn.native_stop = None
                     turn.touch()
-            elif turn and turn.autonomous and not turn.stopping:
-                turn.native_stop = (time.monotonic(), reason.upper())
-                turn.changed.set()
+            elif turn and not turn.stopping:
+                turn.waiting_for_subagents = kind == "waiting" and not turn.autonomous
+                if kind == "stop" and turn.autonomous:
+                    turn.native_stop = (time.monotonic(), reason.upper())
+                    turn.changed.set()
+            await self.publish_waiting_change(ctx, was_waiting)
 
     def with_message_receipt(self, sid, update):
         if update.get("name") != MCP_SEND_MESSAGE or update.get("status") != "completed":
@@ -1145,15 +1296,22 @@ class AntigravityRuntime:
 
     async def query(self, ctx, cmd, *, steer=False, launch_receipt=None):
         def check_steer():
-            if (not turn or handle.turn is not turn or ctx.state != "running" or turn.stopping or ctx.pending_asks
-                    or len(turn.responses) >= 32 or all(future.done() for _, future in turn.responses)):
+            if (not turn or handle.turn is not turn or handle.handoff or ctx.state != "running"
+                    or turn.stopping or ctx.pending_asks or len(turn.responses) >= 32 or turn.responses_done):
                 raise AcpError(ERR_NOT_STEERABLE, "Gemini 当前回合无法接收补充，可排队到下一轮。")
 
-        def check_idle():
-            if self.admission_paused() or ctx.sdk is not handle or handle.turn is not None or ctx.state != "idle":
+        def check_prompt():
+            nonlocal queue_after_wait
+            allowed = (self.can_send_while_waiting(ctx) if handoff
+                       else handle.turn is None and ctx.state == "idle")
+            current = not self.admission_paused() and ctx.sdk is handle and handle.turn is turn
+            if current and not allowed and turn and turn.offered_background_wait and not turn.stopping:
+                queue_after_wait = launch_receipt is None
+            if not current or not allowed:
                 raise AcpError(ERR_BUSY, "Gemini 正在处理消息，可将新消息排队到下一轮。")
 
         claim = None
+        queue_after_wait = False
         try:
             self.validate_input(cmd)
             if self.admission_paused():
@@ -1182,10 +1340,9 @@ class AntigravityRuntime:
             if (await asyncio.to_thread(self.metadata.get, ctx.key)).hidden:
                 raise AcpError("hidden", "请恢复显示此 Gemini 会话后继续。")
             turn = handle.turn
-            if steer:
-                check_steer()
-            else:
-                check_idle()
+            handoff = not steer and self.can_send_while_waiting(ctx)
+            guard = check_steer if steer else check_prompt
+            guard()
             blocks = self.prompt_blocks(handle.client, cmd)
             identity, fresh, _ = await self.mutation_intent(
                 cmd, "steer" if steer else "prompt", [ctx.key, blocks])
@@ -1194,84 +1351,135 @@ class AntigravityRuntime:
             claim = identity
             response = await handle.client.submit("session/prompt", {
                 "sessionId": handle.native_id, "prompt": blocks,
-            }, guard=check_steer if steer else check_idle)
+            }, guard=guard)
         except AcpError as exc:
             if claim and not exc.unknown:
                 with suppress(AcpError):
                     await asyncio.to_thread(self.mutations.discard_unsent, claim)
+            if queue_after_wait:
+                # The child's receipt woke the parent before our final write
+                # guard. Let the original result finish before this prompt.
+                return await self.machine._enqueue_deferred_query(
+                    ctx, cmd.model_copy(update={"delivery": "queue"}))
             if launch_receipt and not launch_receipt.done():
                 launch_receipt.set_result(exc.unknown)
             return await self.error(cmd, exc)
 
-        # The request is committed locally. Pause narrative callbacks until
-        # the user echo and its binding precede the first native chunk.
-        handle.input_ready.clear()
         if launch_receipt and not launch_receipt.done():
             launch_receipt.set_result(True)
-        if turn is None:
-            messages = self.machine._session_messages
-            outbound = messages is not None and messages.owns(cmd.msg_id)
-            turn = handle.turn = PromptTurn(delivery_msg_id=cmd.msg_id if outbound else None)
-        turn.responses.append((cmd.msg_id, response))
-        turn.changed.set()
-        response.add_done_callback(lambda _future: turn.changed.set())
-        try:
-            if not steer:
-                ctx.interrupt_event.clear()
-                await self.machine._set_state(ctx, "running", msg_id=cmd.msg_id)
-                await self.send(SessionActivity(engine=_ENGINE, session_id=ctx.key, state="running"))
-            fields = dict(msg_id=cmd.msg_id, prompt=cmd.prompt, images=cmd.images,
-                          files=[{"filename": item["filename"]} for item in cmd.files or []] or None)
-            if steer:
-                for frame in handle.transcript.complete("steered"):
-                    if frame.type == "assistant_msg_end":
-                        await self.machine._emit(ctx, frame)
-            user = UserMsg(**fields)
-            handle.transcript.start(user)
-            ctx.active_msg_id = cmd.msg_id
-            await self.machine._emit(ctx, TurnSteered(
-                turn_id=cmd.msg_id, preserve_open_tools=True, **fields) if steer else user)
-            await self.emit(ctx, TurnBinding(msg_id=cmd.msg_id, turn_id=cmd.msg_id))
-        finally:
-            handle.input_ready.set()
-            if not steer:
-                ctx.turn_task = asyncio.create_task(self.wait_turn(ctx, handle, turn), name=f"agy-turn-{ctx.key}")
+        if handoff:
+            # agy accepts the prompt during its background wait and closes
+            # the old prompt first. Keep its transcript owner until that ack.
+            handle.handoff = PromptHandoff(cmd, self.new_prompt_turn(cmd, response))
+            response.add_done_callback(lambda _future: turn.changed.set())
+        else:
+            # The write is committed. Publish the user echo before new chunks.
+            handle.input_ready.clear()
+            if turn is None:
+                turn = handle.turn = self.new_prompt_turn(cmd, response)
+            else:
+                turn.responses.append((cmd.msg_id, response))
+                turn.waiting_for_subagents = False
+                turn.changed.set()
+                response.add_done_callback(lambda _future: turn.changed.set())
+            try:
+                await self.publish_prompt(ctx, handle, cmd, steer=steer)
+            finally:
+                handle.input_ready.set()
+                if not steer:
+                    ctx.turn_task = asyncio.create_task(self.wait_turn(ctx, handle, turn), name=f"agy-turn-{ctx.key}")
         if cmd.files:
             await self.machine._artifacts.uploads(ctx, cmd.msg_id, cmd.files)
         return None
 
+    def new_prompt_turn(self, cmd, response):
+        messages = self.machine._session_messages
+        outbound = messages is not None and messages.owns(cmd.msg_id)
+        turn = PromptTurn(delivery_msg_id=cmd.msg_id if outbound else None)
+        turn.responses.append((cmd.msg_id, response))
+        response.add_done_callback(lambda _future: turn.changed.set())
+        return turn
+
+    async def publish_prompt(self, ctx, handle, cmd, *, steer=False):
+        if not steer:
+            ctx.interrupt_event.clear()
+            await self.machine._set_state(ctx, "running", msg_id=cmd.msg_id)
+            await self.send(SessionActivity(engine=_ENGINE, session_id=ctx.key, state="running"))
+        fields = dict(msg_id=cmd.msg_id, prompt=cmd.prompt, images=cmd.images,
+                      files=[{"filename": item["filename"]} for item in cmd.files or []] or None)
+        if steer:
+            for frame in handle.transcript.complete("steered"):
+                if frame.type == "assistant_msg_end":
+                    await self.machine._emit(ctx, frame)
+        user = UserMsg(**fields)
+        handle.transcript.start(user)
+        ctx.active_msg_id = cmd.msg_id
+        await self.machine._emit(ctx, TurnSteered(
+            turn_id=cmd.msg_id, preserve_open_tools=True, **fields) if steer else user)
+        await self.emit(ctx, TurnBinding(msg_id=cmd.msg_id, turn_id=cmd.msg_id))
+
     async def wait_turn(self, ctx, handle, turn):
-        subtype, failed = "success", False
         try:
             while True:
                 turn.changed.clear()
                 async with ctx.query_lock:
-                    if all(response.done() for _, response in turn.responses):
-                        break
+                    handoff = handle.handoff
+                    if handoff and handoff.next_turn.responses_done:
+                        # A rejected next request need not end the old one,
+                        # and both responses can arrive in one reader cycle.
+                        try:
+                            handoff.next_turn.responses[0][1].result()
+                        except AcpError as exc:
+                            rejection = exc
+                        else:
+                            rejection = None if turn.responses_done else self.uncertain()
+                        if rejection:
+                            handle.handoff = None
+                            handoff.ready.set()
+                            await self.error(handoff.command, rejection)
+                            await self.publish_waiting_change(ctx, False)
+                            handoff = None
+                    if turn.responses_done:
+                        async with handle.stream_lock:
+                            subtype, failed = await self.prompt_result(ctx, turn)
+                            await self.finish_turn(ctx, handle, turn, subtype, failed, release=handoff is None)
+                            if handoff is None:
+                                return
+                            turn.finished.set()
+                            turn = handle.turn = handoff.next_turn
+                            await self.publish_prompt(ctx, handle, handoff.command)
+                            handle.handoff = None
+                            handoff.ready.set()
+                        continue
                 await turn.changed.wait()
-            for i, (turn_id, response) in enumerate(turn.responses):
-                try:
-                    result = response.result()
-                    reason = result.get("stopReason")
-                    if usage := prompt_usage(result.get("usage")):
-                        await self.emit(ctx, TurnUsage(turn_id=turn_id, usage=usage))
-                    messages = self.machine._session_messages
-                    if (i == 0 and messages is not None and turn.delivery_msg_id
-                            and reason in {"end_turn", "max_tokens", "max_turn_requests", "refusal"}):
-                        messages.accepted(turn.delivery_msg_id)
-                    if reason == "cancelled":
-                        subtype = "interrupted"
-                    elif reason in {"max_tokens", "max_turn_requests", "refusal"}:
-                        subtype, failed = "error", True
-                except AcpError as exc:
-                    subtype, failed = "error", True
-                    await self.machine._emit(ctx, Error(code="gemini_" + exc.code, message=str(exc),
-                                                        msg_id=ctx.active_msg_id))
-            async with handle.stream_lock:
-                await self.finish_turn(ctx, handle, turn, subtype, failed)
         finally:
+            if handle.handoff:
+                handle.handoff.ready.set()
+                handle.handoff = None
             if handle.turn is turn:
                 await self.release_turn(ctx, handle, turn)
+
+    async def prompt_result(self, ctx, turn):
+        subtype, failed = "success", False
+        for i, (turn_id, response) in enumerate(turn.responses):
+            try:
+                result = response.result()
+                reason = result.get("stopReason")
+                if usage := prompt_usage(result.get("usage")):
+                    await self.emit(ctx, TurnUsage(turn_id=turn_id, usage=usage))
+                messages = self.machine._session_messages
+                if (i == 0 and messages is not None and turn.delivery_msg_id
+                        and reason in {"end_turn", "max_tokens", "max_turn_requests", "refusal"}):
+                    messages.accepted(turn.delivery_msg_id)
+                if reason == "cancelled":
+                    subtype = "interrupted"
+                elif reason in {"max_tokens", "max_turn_requests", "refusal"}:
+                    subtype, failed = "error", True
+            except AcpError as exc:
+                subtype, failed = "error", True
+                await self.machine._emit(ctx, Error(code="gemini_" + exc.code, message=str(exc),
+                                                    msg_id=ctx.active_msg_id))
+        return subtype, failed
 
     async def wait_followup(self, ctx, handle, turn):
         # The native Stop hook supplies the terminal for unsolicited output.
@@ -1319,10 +1527,11 @@ class AntigravityRuntime:
             if handle.turn is turn:
                 await self.release_turn(ctx, handle, turn)
 
-    async def finish_turn(self, ctx, handle, turn, subtype, failed):
+    async def finish_turn(self, ctx, handle, turn, subtype, failed, *, release=True):
         try:
             await self.machine._cancel_pending_asks(ctx)
             active_tasks = len(handle.transcript.background)
+            handle.subagent_steps.clear()
             frames = handle.transcript.complete(
                 subtype, duration_ms=int((time.monotonic() - turn.started) * 1000), is_error=failed,
                 keep_background=handle.connected)
@@ -1331,7 +1540,8 @@ class AntigravityRuntime:
             for frame in frames:
                 await self.machine._emit(ctx, frame)
         finally:
-            await self.release_turn(ctx, handle, turn)
+            if release:
+                await self.release_turn(ctx, handle, turn)
 
     async def release_turn(self, ctx, handle, turn):
         ctx.active_msg_id = None
@@ -1359,6 +1569,8 @@ class AntigravityRuntime:
             force = bool(turn and turn.stopping and ctx.state == "draining")
             if not turn or (turn.stopping and not force):
                 return
+            if handle.has_running_subagents or handle.handoff:
+                raise AcpError(ERR_BUSY, "Gemini 的停止操作会取消后台子代理。请等待子代理回报。")
             _, fresh, _ = await self.mutation_intent(cmd, "cancel", [ctx.key])
             if not fresh:
                 return
@@ -1436,7 +1648,7 @@ class AntigravityRuntime:
             if not turn.autonomous and all(response.done() for _, response in turn.responses):
                 return
             if any(other.engine == _ENGINE and other.sdk.client is client and other.sdk is not handle
-                   and (other.sdk.transcript.background
+                   and (other.sdk.background_processes
                         or ((active := other.sdk.turn) is not None and not active.force_requested
                             and (active.autonomous or any(not response.done() for _, response in active.responses))))
                    for other in self.machine.sessions.values()):
@@ -1551,7 +1763,7 @@ class AntigravityRuntime:
         if ctx is None or ctx.engine != _ENGINE:
             return cancel
         handle = ctx.sdk
-        await handle.input_ready.wait()
+        await handle.wait_for_input()
         async with handle.stream_lock:
             if (ctx.sdk is not handle or not self.machine._is_resident_context(ctx)
                     or not handle.connected or ctx.write_state != "writable"
@@ -1562,6 +1774,9 @@ class AntigravityRuntime:
             turn = handle.turn
             if turn is None or turn.stopping or ctx.state != "running":
                 return cancel
+            was_waiting = self.can_send_while_waiting(ctx)
+            turn.waiting_for_subagents = False
+            await self.publish_waiting_change(ctx, was_waiting)
         with turn.interaction():
             return await request(ctx, identity, params)
 

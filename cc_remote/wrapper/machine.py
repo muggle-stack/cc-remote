@@ -7059,7 +7059,7 @@ class WrapperMachine:
         self, ctx: SessionContext,
     ) -> BackgroundProcessSync:
         if ctx.engine == "antigravity":
-            live = ctx.sdk.transcript.background if ctx.sdk.connected else {}
+            live = ctx.sdk.background_processes if ctx.sdk.connected else {}
         elif ctx.engine == "codex":
             live = ctx.codex_background_processes or {}
         else:
@@ -11777,6 +11777,10 @@ class WrapperMachine:
 
     async def _drain_query_queue(self, ctx: SessionContext) -> None:
         """Start wrapper-owned queries in order without any browser callback."""
+        def turn_busy(active: bool) -> bool:
+            return ((active or ctx.state != "idle")
+                    and not self._antigravity.can_send_while_waiting(ctx))
+
         current_task = asyncio.current_task()
         retry_delay = 1.0
         cancelled = False
@@ -11795,8 +11799,7 @@ class WrapperMachine:
                 )
                 background_reconnect = self._claude_queued_reconnect_blocked(ctx)
                 if (
-                    active is not None
-                    or ctx.state != "idle"
+                    turn_busy(active is not None)
                     or autonomous_claude_followup
                     or background_reconnect
                 ):
@@ -11807,14 +11810,13 @@ class WrapperMachine:
                     # Close the clear/recheck race with a terminal state or task
                     # completion that happened immediately before the callback.
                     if (
-                        ctx.state == "idle"
-                        and not self._claude_autonomous_followup_pending(ctx)
+                        not self._claude_autonomous_followup_pending(ctx)
                         and not self._claude_queued_reconnect_blocked(ctx)
-                        and not any(
+                        and not turn_busy(any(
                             task is not None and not task.done()
                             for task in (
                                 ctx.turn_task, ctx.codex_spontaneous_task)
-                        )
+                        ))
                     ):
                         ctx.queued_query_wakeup.set()
                     if background_reconnect:
@@ -11859,8 +11861,7 @@ class WrapperMachine:
                                 ctx.turn_task, ctx.codex_spontaneous_task)
                         )
                         if (
-                            ctx.state != "idle"
-                            or active_now
+                            turn_busy(active_now)
                             or self._claude_autonomous_followup_pending(ctx)
                             or self._claude_queued_reconnect_blocked(ctx)
                         ):
@@ -12085,7 +12086,8 @@ class WrapperMachine:
     ) -> StateEvent:
         """Publish a fresh authoritative state without changing lifecycle."""
         async with ctx.emit_lock:
-            event = self._claude_continuation_state(ctx) or StateEvent(state=ctx.state)
+            event = (self._claude_continuation_state(ctx) or self._antigravity.waiting_state(ctx)
+                     or StateEvent(state=ctx.state))
             await self._emit_locked(ctx, event)
             return event
 
@@ -12899,7 +12901,7 @@ class WrapperMachine:
                         )
                 tail = ctx.buffer.latest_tail_text()
                 st = ctx.buffer.latest_state() or ctx.state
-                continuation = self._claude_continuation_state(ctx)
+                continuation = self._claude_continuation_state(ctx) or self._antigravity.waiting_state(ctx)
                 replay_cursor: Optional[int] = None
                 same_generation = True
                 if sid in cursors:
@@ -38094,7 +38096,7 @@ class WrapperMachine:
         if ctx.engine == "claude" and self._claude_has_background_work(ctx):
             return False
         if (ctx.engine == "antigravity" and ctx.sdk.connected
-                and (ctx.sdk.turn_active or ctx.sdk.transcript.background)):
+                and (ctx.sdk.turn_active or ctx.sdk.background_processes)):
             return False
         if ctx.engine == "dsh":
             return not (

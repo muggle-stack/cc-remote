@@ -6328,6 +6328,9 @@ export default function App() {
   const effectiveState = mergeSessionActivityState(
     focusedSessionState, rt.state, rt.mirroredRunning,
   ) ?? rt.state;
+  const waitingForSubagents = focusedEngine === "antigravity" && rt.geminiWaitingForSubagents;
+  const protectBackgroundSubagents = focusedEngine === "antigravity"
+    && rt.backgroundProcesses.some(item => item.processKind === "agent" && item.status === "running");
   const dshConnectionError = focusedEngine === "dsh" && !state.newChat
     && rt.dsh?.connected === false ? rt.dsh.error ?? null : null;
   const focusedDshPresetId = space === "code" && focusedEngine === "dsh" && !state.newChat
@@ -6522,6 +6525,7 @@ export default function App() {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
           <SessionStatus state={dshConnectionError ? "reconnecting" : effectiveState}
+            waitingForSubagents={waitingForSubagents}
             awaitingConfirmation={!!rt.pendingQuestion?.model_fallback} />
           {space === "code" && !isCodeOnlyEngine(focusedEngine) && (
             focusedSid && !state.newChat && !archivedBrowse ? (
@@ -6782,6 +6786,7 @@ export default function App() {
                 itemId: planProgress.block.item_id,
               } : null}
               activeTurnId={activeTurnId}
+              waitingForSubagents={waitingForSubagents}
               ambiguousActiveTurnIds={ambiguousActiveTurnIds}
               sessionRunning={focusedEngine === "codex" && activeDeviceOnline
                 && !archivedBrowse && rt.state === "running"}
@@ -6947,13 +6952,15 @@ export default function App() {
                 <BackgroundTaskControl key={focusedComposerDraftKey}
                   processes={rt.backgroundProcesses}
                   onOpenFile={historyView.recovering ? undefined : previewFile}
-                  onOpenAgent={space === "code" ? openAgentDetail : undefined}
+                  onOpenAgent={space === "code" && focusedEngine !== "antigravity" ? openAgentDetail : undefined}
                   onRequestParameters={focusedEngine === "codex" && space === "code" && focusedSid
                     ? (itemId, receive) => requestBackgroundTaskParameters(focusedSid, itemId, receive)
                     : undefined} />
               </Suspense> : null}
           surface={space}
           state={rt.state}
+          waitingForSubagents={waitingForSubagents}
+          protectBackgroundSubagents={protectBackgroundSubagents}
           catalog={focusedCatalog}
           onRequestModels={requestFocusedModels}
           connState={state.connState}

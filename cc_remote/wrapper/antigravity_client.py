@@ -129,7 +129,9 @@ class AcpClient:
         self.on_request = on_request
         self.on_disconnect = on_disconnect
         self.args = args
-        self.hooks = AntigravityHooks(lambda *event: on_lifecycle(self, *event)) if on_lifecycle else None
+        self.hooks = AntigravityHooks(
+            lambda *event, **fields: on_lifecycle(self, *event, **fields),
+        ) if on_lifecycle else None
         self.process: asyncio.subprocess.Process | None = None
         self.reader: asyncio.Task | None = None
         self.pending: dict[int, asyncio.Future[dict]] = {}

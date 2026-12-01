@@ -94,6 +94,8 @@ interface Props {
   draftKey: string;
   draftStore: ComposerDraftStore;
   backgroundTasks?: ReactNode;
+  waitingForSubagents?: boolean;
+  protectBackgroundSubagents?: boolean;
   surface?: "code" | "work";
   state: State;
   connState: ConnState;
@@ -307,7 +309,8 @@ export function Composer(p: Props) {
     }
   }, []);
 
-  const busy = isComposerBusy(p.state);
+  const inputState = p.waitingForSubagents && p.state === "running" ? "idle" : p.state;
+  const busy = isComposerBusy(inputState);
   const offline = !p.wrapperOnline || p.connState !== "connected";
   const legacyControl = !p.control && p.external
     ? presentLegacyExternalControl(
@@ -521,7 +524,7 @@ export function Composer(p: Props) {
       accepted = p.onSendQuery(expandedPrompt, query.images, query.files);
     } else {
       const action = classifyBusySubmit(
-        p.state, mode, p.engine ?? "claude",
+        inputState, mode, p.engine ?? "claude",
         !!expandedPrompt || hasAttachments);
       if (action === "noop") return false;
       if (action === "steer") {
@@ -785,7 +788,7 @@ export function Composer(p: Props) {
       buttonSendTimerRef.current = null;
       const buttonPrompt = taRef.current?.value ?? input;
       if (busy && !buttonPrompt.trim() && !hasAttachments && pastes.length === 0) {
-        if (p.state === "running" || forceGeminiStop) p.onInterrupt();
+        if (!p.protectBackgroundSubagents && (p.state === "running" || forceGeminiStop)) p.onInterrupt();
         return;
       }
       send(buttonPrompt);
@@ -797,6 +800,7 @@ export function Composer(p: Props) {
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "sendbtn" + (stopping ? " interrupt" : "");
   const disabled = locked || importing || (!busy && !hasText && !hasAttachments)
+    || (stopping && p.protectBackgroundSubagents === true)
     || (!forceGeminiStop && isSettlingStopDisabled(p.state, hasText || hasAttachments));
   // Fall back to the raw id (not MODELS[0]) so a hidden model set via
   // "/model <id>" shows its actual id on the chip instead of "Mythos 5".
@@ -849,7 +853,7 @@ export function Composer(p: Props) {
     : null;
   const nativeEfforts = antigravityEfforts(p.antigravity?.options);
   const effortName = nativeEfforts.find(choice => choice.id === p.effort)?.name ?? effortNameForDisplay(p.effort);
-  const settingsLocked = locked || (p.engine === "antigravity" && (busy || !p.antigravity?.connected));
+  const settingsLocked = locked || (p.engine === "antigravity" && (p.state !== "idle" || !p.antigravity?.connected));
   const perm = p.perm
     ? (PERMS_E.find((x) => x.id === p.perm)
       || { id: p.perm, name: p.perm, short: p.perm, ds: "", ic: "shield" })
@@ -922,7 +926,7 @@ export function Composer(p: Props) {
           return;
         }
         if (e.key === "Tab" && refs.open) return;
-        if (shouldQueueOnTab(e, p.state,
+        if (shouldQueueOnTab(e, inputState,
             !!e.currentTarget.value.trim() || hasAttachments || pastes.length > 0)) {
           e.preventDefault();
           send(e.currentTarget.value, "queue");
@@ -959,7 +963,8 @@ export function Composer(p: Props) {
       onClick={requestButtonSend}
       disabled={disabled}
       aria-label={stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送"}
-      title={stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
+      title={stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
+        : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
       <Icon name={sendIcon} size={19} />
     </button>
   );
@@ -1154,8 +1159,8 @@ export function Composer(p: Props) {
               : p.permissionProfilePending ? "环境切换中…" : modeLabel}</span>
             {!deferredClaudeControls && <span className="hint-mode-ch">▾</span>}
           </button>}
-          <span className="hint-kbds"><kbd>Enter</kbd> {p.state === "running" ? "补充" : "发送"}{
-            p.state === "running" && <> · <kbd>Tab</kbd> 排队</>
+          <span className="hint-kbds"><kbd>Enter</kbd> {inputState === "running" ? "补充" : "发送"}{
+            inputState === "running" && <> · <kbd>Tab</kbd> 排队</>
           } · <kbd>Shift+Tab</kbd> 切模式 · <kbd>/</kbd> 命令{
             (p.engine === "codex" || p.engine === "dsh") && <> · <kbd>$</kbd> Skills</>
           }</span>
