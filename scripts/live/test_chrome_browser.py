@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,6 +16,7 @@ from threading import Thread
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from playwright.async_api import async_playwright
+import pytest
 
 from cc_remote.chrome_browser import EXTENSION, TOOL_NAMES, extension_id, install
 
@@ -33,6 +35,13 @@ article{max-width:680px;border:1px solid #36394f;background:#1c2031;padding:22px
 button,input{font:inherit;color:#edeaff;background:#303454;border:1px solid #6764a0;border-radius:6px;padding:8px}
 """
 TASK_JS = b"document.getElementById('count').onclick = event => { event.target.textContent = 'Count 1'; };"
+EMBEDDED = b"""<title>Embedded form</title><link rel="stylesheet" href="/task.css">
+<label>Embedded notes <input id="embedded-notes"></label>"""
+LONG_FORM = (
+    "<title>Long form</title><button disabled>Disabled</button><button hidden>Hidden</button>"
+    + "".join(f"<p><button>Control {index}</button></p>" for index in range(1, 122))
+    + '<label>Late notes <input id="late-notes"></label>'
+).encode()
 THREAD_A = "00000000-0000-4000-8000-000000000001"
 THREAD_B = "00000000-0000-4000-8000-000000000002"
 
@@ -48,12 +57,25 @@ class Fixture(BaseHTTPRequestHandler):
             body, mime = TASK_CSS, "text/css"
         elif self.path == "/task.js":
             body, mime = TASK_JS, "text/javascript"
+        elif self.path == "/framed":
+            body = (
+                '<title>Framed task</title><button>Outer control</button>'
+                '<iframe name="same-origin" src="/embedded"></iframe>'
+                f'<iframe name="cross-origin" src="http://localhost:{self.server.server_port}/embedded"></iframe>'
+                "<iframe name='inline' srcdoc='<link rel=stylesheet href=/task.css>"
+                "<input id=embedded-notes>'></iframe>"
+            ).encode()
+        elif self.path == "/embedded":
+            body = EMBEDDED
+        elif self.path == "/long-form":
+            body = LONG_FORM
         else:
             self.send_error(403)
             return
         self.send_response(200)
         self.send_header("Content-Type", mime + "; charset=utf-8")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; frame-src 'self' http://localhost:*")
         if self.path == "/front":
             self.send_header("Set-Cookie", "fixture=logged_in; Path=/; HttpOnly; SameSite=Lax")
         self.end_headers()
@@ -83,15 +105,20 @@ async def ready(worker):
     raise AssertionError("Chrome Native Messaging host did not connect")
 
 
-async def check_tasks(client, context, worker, front, base):
-    async def call(name, args=None, thread=THREAD_A):
-        meta = {"threadId": thread} if thread else None
-        return await client.call_tool("browser_" + name, args, meta=meta)
+async def call_browser(client, name, args=None, thread=THREAD_A):
+    meta = {"threadId": thread} if thread else None
+    return await client.call_tool("browser_" + name, args, meta=meta)
 
-    async def ok(name, args=None, thread=THREAD_A):
-        result = await call(name, args, thread)
-        assert not result.isError, result.content
-        return json.loads(result.content[0].text)
+
+async def browser_result(client, name, args=None, thread=THREAD_A):
+    result = await call_browser(client, name, args, thread)
+    assert not result.isError, result.content
+    return json.loads(result.content[0].text)
+
+
+async def check_tasks(client, context, worker, front, base):
+    call = partial(call_browser, client)
+    ok = partial(browser_result, client)
 
     async def focused():
         return await worker.evaluate("""async () => ({
@@ -186,12 +213,64 @@ async def check_tasks(client, context, worker, front, base):
         assert await early.locator("[data-cc-remote-browser]").count() == 0
 
 
-async def acceptance(temp, base):
+async def check_iframe_takeover(client, context, worker, _front, base):
+    origin = base.replace("127.0.0.1", "localhost")
+    cases = [("same-origin", False), ("cross-origin", False), ("cross-origin", True), ("inline", True)]
+    for name, scroll in cases:
+        if scroll and name == "cross-origin":
+            await worker.evaluate("origins => chrome.storage.local.set({allowedOrigins:origins})", [base, origin])
+        async with context.expect_page() as new_page:
+            await browser_result(client, "open", {"url": base + "/framed"})
+        task = await new_page.value
+        await task.wait_for_url(base + "/framed", wait_until="load")
+        field = task.frame_locator(f'iframe[name="{name}"]').locator("#embedded-notes")
+        await field.wait_for(state="visible")
+        await task.bring_to_front()
+        if scroll:
+            view = await browser_result(client, "read")
+            assert [entry["name"] for entry in view["elements"]] == ["Outer control"]
+            assert "Embedded notes" not in view["text"]
+            box = await field.bounding_box()
+            assert box is not None
+            await task.mouse.move(box["x"] + 4, box["y"] + 4)
+            await task.mouse.wheel(0, 250)
+            frame = task.frame(name=name)
+            assert frame is not None
+            await frame.wait_for_function("() => window.scrollY > 0", timeout=5000)
+        else:
+            # The user can take over through the frame before the first read.
+            await field.click()
+            await task.keyboard.type("Manual input")
+            assert await field.input_value() == "Manual input"
+        assert (await call_browser(client, "read")).isError, (name, scroll)
+        assert await task.locator("[data-cc-remote-browser]").count() == 0
+        await task.close()
+
+
+async def check_long_form(client, context, _worker, _front, base):
+    async with context.expect_page() as new_page:
+        await browser_result(client, "open", {"url": base + "/long-form"})
+    task = await new_page.value
+    await task.wait_for_url(base + "/long-form", wait_until="load")
+    first = await browser_result(client, "read")
+    assert [entry["name"] for entry in first["elements"]] == [f"Control {i}" for i in range(1, 121)]
+    assert (await browser_result(client, "scroll", {"pixels": 1600}))["offset"] > 0
+    assert first.get("next_offset") == 120, "The controls after the first page must be reachable"
+    later = await browser_result(client, "read", {"offset": first["next_offset"]})
+    assert [entry["name"] for entry in later["elements"]] == ["Control 121", "Late notes"]
+    assert later["next_offset"] is None
+    assert (await call_browser(client, "click", {"ref": first["elements"][0]["ref"]})).isError
+    await browser_result(client, "fill", {"ref": later["elements"][-1]["ref"], "text": "Found on the second page"})
+    assert await task.locator("#late-notes").input_value() == "Found on the second page"
+    assert (await call_browser(client, "read", {"offset": -1})).isError
+
+
+async def acceptance(temp, base, scenario):
     ext = temp / "extension"
     shutil.copytree(EXTENSION, ext)
     manifest = ext / "manifest.json"
     data = json.loads(manifest.read_text())
-    data["host_permissions"] = ["http://127.0.0.1/*"]
+    data["host_permissions"] = ["http://127.0.0.1/*", "http://localhost/*"]
     manifest.write_text(json.dumps(data))
     state = temp / "bridge"
     profile = temp / "profile"
@@ -219,11 +298,12 @@ async def acceptance(temp, base):
             async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
                 await client.initialize()
                 assert {tool.name for tool in (await client.list_tools()).tools} == TOOL_NAMES
-                await check_tasks(client, context, worker, front, base)
+                await scenario(client, context, worker, front, base)
         finally:
             await context.close()
 
 
-def test_background_chrome_extension():
+@pytest.mark.parametrize("scenario", [check_tasks, check_iframe_takeover, check_long_form], ids=lambda case: case.__name__)
+def test_background_chrome_extension(scenario):
     with TemporaryDirectory(prefix="ccr-browser-test-", dir="/tmp") as path, fixture() as base:
-        asyncio.run(acceptance(Path(path), base))
+        asyncio.run(acceptance(Path(path), base, scenario))

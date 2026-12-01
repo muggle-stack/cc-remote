@@ -3,6 +3,7 @@
   globalThis.ccRemoteBrowserContent = true;
 
   const CHANNEL = 'cc-remote-browser';
+  const PAGE_SIZE = 120;
   const inputs = 'input:not([type=password]):not([type=file]):not([type=hidden])';
   const selector = 'a[href],button,' + inputs + ',textarea,[role=button],[role=link]';
   const refs = new Map();
@@ -103,11 +104,17 @@
   for (const event of ['pointerdown', 'keydown', 'wheel']) {
     addEventListener(event, handBack, { capture: true, passive: true });
   }
+  addEventListener('blur', event => {
+    // The parent can detect focus entering a child even if its origin is unapproved.
+    if (document.hasFocus() && document.activeElement?.matches('iframe,frame')) handBack(event);
+  });
   void chrome.runtime.sendMessage({ channel: CHANNEL, action: 'watch' }).then(reply => {
     if (!reply?.owner) return;
     if (handedBack) return notifyTakeover(reply.owner);
     owner = reply.owner;
   }).catch(() => {});
+  // Embedded documents report takeover only. Page operations run in the top frame.
+  if (window !== window.top) return;
 
   function label(element) {
     return (element.getAttribute('aria-label') || element.labels?.[0]?.innerText
@@ -119,19 +126,32 @@
       && !element.closest('[inert],[aria-hidden=true]');
   }
 
-  function snapshot() {
+  function snapshot(offset) {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid control offset.');
     refs.clear();
     const prefix = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16)).join('-');
     const elements = [];
+    let skipped = 0;
+    let nextOffset = null;
     for (const element of document.querySelectorAll(selector)) {
       if (!visible(element) || element.matches(':disabled,[aria-disabled=true]')) continue;
+      if (skipped < offset) {
+        skipped++;
+        continue;
+      }
+      if (elements.length === PAGE_SIZE) {
+        nextOffset = offset + elements.length;
+        break;
+      }
       const name = label(element);
       const ref = prefix + '-' + (elements.length + 1);
       refs.set(ref, { element, name });
       elements.push({ ref, tag: element.localName, name });
-      if (elements.length >= 120) break;
     }
-    return { url: location.href, title: document.title, text: (document.body?.innerText ?? '').slice(0, 12000), elements };
+    return {
+      url: location.href, title: document.title, text: (document.body?.innerText ?? '').slice(0, 12000),
+      elements, next_offset: nextOffset,
+    };
   }
 
   function target(ref) {
@@ -190,8 +210,9 @@
       return { status: 'navigating', url: message.args.url };
     }
     if (message.action === 'read') {
+      const page = snapshot(message.args.offset ?? 0);
       show();
-      return snapshot();
+      return page;
     }
     if (message.action === 'scroll') {
       show({ left: innerWidth / 2, top: innerHeight / 2, width: 0, height: 0 });

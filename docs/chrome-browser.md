@@ -28,9 +28,11 @@
 
 ## 使用
 
-让 Agent 使用 `cc_remote_browser` 打开已授权的网址。它会先调用 `browser_open`，再用 `browser_read` 获取页面内容和控件引用。页面变化后重新读取，完成时调用 `browser_release`。
+让 Agent 使用 `cc_remote_browser` 打开已授权的网址。它会先调用 `browser_open`，再用 `browser_read` 获取页面内容和控件引用。每次最多返回 120 个控件，需要继续查找时，把 `next_offset` 作为下一次读取的 `offset`。点击和填写使用最近一次读取返回的引用。页面变化后从头读取，完成时调用 `browser_release`。
 
 首版面向普通网页和表单。Chrome 内置页面、跨域 iframe、密码框、文件选择器和需要真实手势的控件要在 Chrome 里接手。导航、读取和操作限定在已授权站点，站点重定向到新的域名时需要为该域名单独授权。页面可见文本会作为工具结果返回当前会话，请只授权你希望 Agent 操作的站点。
+
+可注入监听的 iframe 会在你点击、按键或滚动时交还整张任务页。未授权的 iframe 可以通过点击或 Tab 把焦点移进去接手。想直接在未授权的 iframe 中滚动时，可以先让 Agent 调用 `browser_release`。
 
 扩展弹窗可以撤销站点权限或断开本机消息桥。移除 Chrome 扩展和 `~/.cc-remote/chrome-browser/mcp` 可停用 Gemini 自动挂载。Codex 和 Claude Code 可以在各自账号移除 `cc_remote_browser` MCP 项。如需删除 Native Messaging 注册，只移除 Chrome 用户资料目录 `NativeMessagingHosts` 下的 `com.cc_remote.browser.json`。
 

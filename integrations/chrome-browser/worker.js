@@ -38,15 +38,20 @@ async function registerPageMonitor() {
     await chrome.permissions.contains({ origins: [match] }) ? match : null
   ))).filter(Boolean);
   if (!granted.length) throw new Error('Approve this site in the cc-remote Browser extension first.');
-  const id = PAGE_MONITOR;
-  const [existing] = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
+  const monitor = {
+    id: PAGE_MONITOR, matches: granted, js: ['content.js'], allFrames: true,
+    runAt: 'document_start', persistAcrossSessions: false,
+  };
+  const chromium = navigator.userAgentData?.brands.find(({ brand }) => brand === 'Chromium');
+  // Dynamic registration gained support for related frames in Chrome 119.
+  if (Number(chromium?.version) >= 119) monitor.matchOriginAsFallback = true;
+  const [existing] = await chrome.scripting.getRegisteredContentScripts({ ids: [monitor.id] });
   if (!existing) {
     // Chrome must install the monitor before navigating to a task document.
-    await chrome.scripting.registerContentScripts([{
-      id, matches: granted, js: ['content.js'], runAt: 'document_start', persistAcrossSessions: false,
-    }]);
-  } else if (existing.matches.length !== granted.length || !granted.every(match => existing.matches.includes(match))) {
-    await chrome.scripting.updateContentScripts([{ id, matches: granted }]);
+    await chrome.scripting.registerContentScripts([monitor]);
+  } else if (!existing.allFrames || (monitor.matchOriginAsFallback && !existing.matchOriginAsFallback)
+             || existing.matches.length !== granted.length || !granted.every(match => existing.matches.includes(match))) {
+    await chrome.scripting.updateContentScripts([monitor]);
   }
 }
 
@@ -199,13 +204,13 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return false;
   if (message.action === 'watch') {
-    const slot = sender.frameId === 0 && [...pages.values()].find(page => page.tabId === sender.tab?.id);
+    const slot = [...pages.values()].find(page => page.tabId === sender.tab?.id);
     respond({ owner: slot?.owner });
     return false;
   }
   if (message.action === 'takeover') {
     const slot = pages.get(message.owner);
-    if (slot && sender.tab?.id === slot.tabId && sender.frameId === 0) void release(slot);
+    if (slot && sender.tab?.id === slot.tabId) void release(slot);
     return false;
   }
   if (sender.url !== chrome.runtime.getURL('popup.html')) return false;

@@ -36,9 +36,9 @@ def _property(kind, **constraints):
     return {"type": kind, **constraints}
 
 
-def _tool(name, description, **fields):
+def _tool(name, description, *, optional=(), **fields):
     return Tool(name="browser_" + name, description=description, inputSchema={
-        "type": "object", "properties": fields, "required": list(fields),
+        "type": "object", "properties": fields, "required": [field for field in fields if field not in optional],
         "additionalProperties": False,
     })
 
@@ -48,7 +48,8 @@ REF = _property("string", minLength=1, maxLength=80)
 TOOLS = [
     _tool("open", "Open one task tab in the running, signed-in Chrome without selecting it.", url=URL),
     _tool("navigate", "Navigate your task tab to an approved website.", url=URL),
-    _tool("read", "Read the task page and get fresh element references."),
+    _tool("read", "Read the task page and up to 120 control references. Pass a non-null next_offset as offset to continue.",
+          optional=("offset",), offset=_property("integer", minimum=0, maximum=2**53 - 1)),
     _tool("click", "Click a normal in-page control using a reference from the latest browser_read.", ref=REF),
     _tool("fill", "Replace the text in a normal input or textarea using a fresh element reference.",
           ref=REF, text=_property("string", maxLength=4000)),
@@ -255,7 +256,8 @@ async def browser_call(state, owner, tool, args):
 def mcp_server(state, require_thread=False, *, authorize=None):
     server = Server("cc_remote_browser", instructions=(
         "Use only your own background task tab in the connected local Chrome. "
-        "Use browser_open, then browser_read. Refresh references after page changes. "
+        "Use browser_open, then browser_read. Follow next_offset if you need more controls. "
+        "Refresh references after page changes. "
         "If the user takes over or the page needs a real user gesture, report it. "
         "Use browser_release when finished. Never switch to a different browser to repeat a write."
     ))
