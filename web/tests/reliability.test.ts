@@ -6650,7 +6650,7 @@ try {
   assert.equal(summaryState.runtimes[summarySid].hasMore, true);
 
   let detailState = reduce(summaryState, {
-    type: "turn_detail_requested", sid: summarySid,
+    type: "turn_detail_requested", sid: summarySid, revision: "summary-r1",
     turnId: "summary-message",
   });
   assert.equal(detailState.runtimes[summarySid].turns[0].detailLoading, true);
@@ -6666,7 +6666,7 @@ try {
     "a failed detail read remains visible and retryable inside the open disclosure",
   );
   detailState = reduce(detailState, {
-    type: "turn_detail_requested", sid: summarySid,
+    type: "turn_detail_requested", sid: summarySid, revision: "summary-r1",
     turnId: "summary-message",
   });
   assert.equal(detailState.runtimes[summarySid].turns[0].detailLoading, true);
@@ -6939,7 +6939,7 @@ try {
     "a detail response from another history revision cannot rewrite the turn");
 
   const runtimeOlderRequested = reduce(detailState, {
-    type: "turn_detail_requested", sid: summarySid,
+    type: "turn_detail_requested", sid: summarySid, revision: "summary-r1",
     turnId: "summary-message", before: "summary-older-cursor",
   });
   const runtimeOlderFailed = reduce(runtimeOlderRequested, {
@@ -7198,7 +7198,8 @@ try {
   );
 
   const restoreRequested = reduce(cacheFirstRefresh, {
-    type: "turn_detail_requested", sid: refreshSid, turnId: "refresh-turn",
+    type: "turn_detail_requested", sid: refreshSid, revision: "refresh-r1",
+    turnId: "refresh-turn",
     autoLoad: false,
   } as Parameters<typeof reduce>[1]);
   assert.equal(
@@ -7260,7 +7261,8 @@ try {
     "a one-page repair with older detail remaining must keep the explicit full-process affordance",
   );
   const userExpandedRestore = reduce(restoredDetail, {
-    type: "turn_detail_requested", sid: refreshSid, turnId: "refresh-turn",
+    type: "turn_detail_requested", sid: refreshSid, revision: "refresh-r1",
+    turnId: "refresh-turn",
     autoLoad: true,
   });
   assert.equal(
@@ -9256,6 +9258,7 @@ try {
   const runtimeDetailRequested = reduce(orderedHistory, {
     type: "turn_detail_requested",
     sid: orderedHistorySid,
+    revision: "ordered-rev-new",
     turnId: "new",
   });
   assert.equal(
@@ -9490,6 +9493,18 @@ try {
       hasOlder: true, olderCursor: "older", newerPageKey: "head" },
   });
   const aliasViewBefore = aliasBrowse.historyBrowse!;
+  const readingDetail = reduce(aliasBrowse, {
+    type: "history_browse_detail_requested",
+    sid: aliasSid, scopeKey: aliasViewBefore.scopeKey, revision: aliasViewBefore.revision,
+    viewId: aliasViewBefore.viewId, windowEpoch: aliasViewBefore.windowEpoch,
+    turnId: "older",
+  });
+  assert.equal(readingDetail.historyBrowse?.turns[0].detailLoading, true);
+  const rebasedDetail = reduce(readingDetail, { type: "event", event: aliasHead });
+  assert.equal(rebasedDetail.historyBrowse?.viewId, aliasViewBefore.viewId);
+  assert.equal(rebasedDetail.historyBrowse?.turns[0].detailLoading, false,
+    "an alias revision preserves the browse window and retires its pending detail");
+  assert.equal(rebasedDetail.historyBrowse?.segments[0].turns[0].detailLoading, false);
   aliasBrowse = reduce(aliasBrowse, { type: "event", event: aliasHead });
   assert.equal(aliasBrowse.historyBrowse?.turns, aliasViewBefore.turns);
   assert.equal(aliasBrowse.historyBrowse?.viewId, aliasViewBefore.viewId);
@@ -14574,7 +14589,10 @@ try {
     ...state,
     runtimes: {
       ...state.runtimes,
-      [boundedBlocksSid]: { ...createRuntime(), state: "running", syncReady: true },
+      [boundedBlocksSid]: {
+        ...createRuntime(), state: "running", syncReady: true,
+        historyRevision: "bounded-block-revision",
+      },
     },
   };
   state = reduce(state, { type: "query_sent", sid: boundedBlocksSid,
@@ -14677,6 +14695,7 @@ try {
   state = reduce(state, {
     type: "turn_detail_requested",
     sid: boundedBlocksSid,
+    revision: "bounded-block-revision",
     turnId: "bounded-block-turn",
     autoLoad: false,
   });

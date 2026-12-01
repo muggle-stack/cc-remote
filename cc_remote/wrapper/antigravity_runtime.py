@@ -292,8 +292,8 @@ class AntigravityRuntime:
         if cmd.type == "get_turn_detail":
             return await self.send(TurnDetail(
                 session_id=sid, turn_id=cmd.turn_id, before=cmd.before,
-                revision=self.machine.instance_id, authoritative=False,
-                reset_required=True, error=str(exc), **target))
+                revision=cmd.revision or self.machine.instance_id, authoritative=False,
+                reset_required=exc.code == "detail_changed", error=str(exc), **target))
         if cmd.type == "list_sessions":
             await self.send(SessionList(engine=_ENGINE, sessions=[], request_id=cmd.cmd_id, **target))
         if cmd.type == "open_btw":
@@ -1502,8 +1502,10 @@ class AntigravityRuntime:
         from cc_remote.wrapper.machine import _turn_detail_page
 
         handle, _ = await self.history_source(cmd.session_id)
+        if cmd.revision is not None and cmd.revision != handle.revision:
+            raise AcpError("history_changed", "Gemini 历史已更新，请重新展开该轮。")
         events = handle.transcript.groups.get(cmd.turn_id)
-        if events is None or cmd.revision not in {None, handle.revision}:
+        if events is None:
             raise AcpError("detail_changed", "Gemini 详情已更新，请刷新会话。")
         page, more, older, later, newer = _turn_detail_page(
             events, before=cmd.before, limit=cmd.limit, max_bytes=4 * 1024 * 1024)

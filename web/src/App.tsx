@@ -3439,6 +3439,7 @@ export default function App() {
                   } else {
                     dispatch({
                       type: "turn_detail_requested", sid: detailTarget.sid,
+                      revision: detailTarget.revision,
                       turnId: detailTarget.turnId,
                       before: detailTarget.before,
                       autoLoad: detailTarget.autoLoad,
@@ -4760,7 +4761,7 @@ export default function App() {
     const current = stateRef.current;
     const sid = current.focusedSid;
     const runtime = sid ? current.runtimes[sid] : null;
-    if (!sid || !runtime?.historyRevision) return false;
+    if (!sid || !runtime?.historyRevision || runtime.historyInvalidated) return false;
     const browse = includeBrowseProjection && current.historyBrowse?.sid === sid
       ? current.historyBrowse : null;
     const displayed = (browse?.turns ?? runtime.turns).find(
@@ -4813,7 +4814,8 @@ export default function App() {
       });
     } else {
       dispatch({
-        type: "turn_detail_requested", sid, turnId, before, autoLoad,
+        type: "turn_detail_requested", sid, revision: context.revision,
+        turnId, before, autoLoad,
       });
     }
     return true;

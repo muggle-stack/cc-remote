@@ -494,6 +494,14 @@ async def test_catalog_controls_cwd_context_and_native_history(wire):
     detail = await machine._handle(GetTurnDetail(session_id=ctx.key, turn_id="compact", revision=history.revision))
     assert any(row["type"] == "delta" and row["text"] == "OK" for row in detail.events)
 
+    stale = await machine._handle(GetTurnDetail(
+        session_id=ctx.key, turn_id="compact", revision="old-gemini-revision",
+        before="old-cursor", client_id="detail-client",
+    ))
+    assert (stale.revision, stale.before, stale.to) == (
+        "old-gemini-revision", "old-cursor", "detail-client")
+    assert stale.error and not stale.authoritative and not stale.reset_required and stale.events == []
+
     await machine._detach_idle_session(ctx.key)
     before = len(client.prompts)
     loaded = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
