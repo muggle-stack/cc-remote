@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { CollaborationMember, ServerEvent } from "./protocol";
 import type { RelayWs } from "./ws";
 import { createRuntime, initialState, reduce, type SessionRuntime } from "./reducer";
+import { clearTurnDetailRequest } from "./history-detail-projection";
 import { displayHistoryProjection } from "./history-recovery";
 import {
   acceptsCachedNewerPage,
@@ -48,8 +49,7 @@ export function useCollaborationProgress({ machineId, member, ws, listen, initia
     }],
     runtimes: { [sid]: seed && !seed.historyInvalidated ? {
       ...seed,
-      turns: seed.turns.map(turn => turn.detailLoading
-        ? { ...turn, detailLoading: false } : turn),
+      turns: seed.turns.map(clearTurnDetailRequest),
     } : createRuntime() },
   }));
   const stateRef = useRef(state);
@@ -269,7 +269,7 @@ export function useCollaborationProgress({ machineId, member, ws, listen, initia
     if (browse) {
       dispatch({ type: "history_browse_detail_requested", sid, scopeKey: browse.scopeKey,
         revision, viewId: browse.viewId, windowEpoch: browse.windowEpoch, turnId, before });
-    } else dispatch({ type: "turn_detail_requested", sid, turnId, before, autoLoad });
+    } else dispatch({ type: "turn_detail_requested", sid, revision, turnId, before, autoLoad });
     return true;
   };
 

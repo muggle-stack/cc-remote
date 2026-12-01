@@ -18026,6 +18026,9 @@ class WrapperMachine:
 
         requested_revision = getattr(cmd, "revision", None)
         if requested_revision and requested_revision != revision:
+            # Correlate the rejection to the old read, not a new request
+            # for the same turn under the current revision.
+            revision = requested_revision
             return await send(error="会话历史已更新，请重新展开该轮")
 
         await self._watch_session(sid)
