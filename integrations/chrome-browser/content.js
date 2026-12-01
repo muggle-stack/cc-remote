@@ -7,7 +7,7 @@
   const selector = 'a[href],button,' + inputs + ',textarea,[role=button],[role=link]';
   const refs = new Map();
   let owner;
-  let revokedOwner;
+  let handedBack = false;
   let overlay;
   let cursor;
   let timer;
@@ -82,17 +82,32 @@
     timer = setTimeout(clear, 35_000);
   }
 
-  function handBack(event) {
-    if (!owner || !event.isTrusted) return;
-    revokedOwner = owner;
+  function giveBack() {
+    handedBack = true;
     owner = undefined;
     refs.clear();
     clear();
-    void chrome.runtime.sendMessage({ channel: CHANNEL, action: 'takeover', owner: revokedOwner }).catch(() => {});
+  }
+
+  function notifyTakeover(previousOwner) {
+    return chrome.runtime.sendMessage({ channel: CHANNEL, action: 'takeover', owner: previousOwner }).catch(() => {});
+  }
+
+  function handBack(event) {
+    if (!event.isTrusted || handedBack) return;
+    const previousOwner = owner;
+    // Preserve input that arrived before the worker bound the task tab.
+    giveBack();
+    if (previousOwner) void notifyTakeover(previousOwner);
   }
   for (const event of ['pointerdown', 'keydown', 'wheel']) {
     addEventListener(event, handBack, { capture: true, passive: true });
   }
+  void chrome.runtime.sendMessage({ channel: CHANNEL, action: 'watch' }).then(reply => {
+    if (!reply?.owner) return;
+    if (handedBack) return notifyTakeover(reply.owner);
+    owner = reply.owner;
+  }).catch(() => {});
 
   function label(element) {
     return (element.getAttribute('aria-label') || element.labels?.[0]?.innerText
@@ -160,21 +175,20 @@
 
   function run(message) {
     if (message.action === 'clear') {
-      if (owner === message.owner) {
-        revokedOwner = owner;
-        owner = undefined;
-        refs.clear();
-        clear();
-      }
+      if (!owner || owner === message.owner) giveBack();
       return {};
     }
     if (message.origin !== location.origin || Date.now() > message.expires) {
       throw new Error('The page changed or the action expired.');
     }
-    if (revokedOwner === message.owner || (owner && owner !== message.owner)) {
+    if (handedBack || (owner && owner !== message.owner)) {
       throw new Error('This page has been handed back to the user.');
     }
     owner = message.owner;
+    if (message.action === 'navigate') {
+      location.assign(message.args.url);
+      return { status: 'navigating', url: message.args.url };
+    }
     if (message.action === 'read') {
       show();
       return snapshot();
@@ -198,7 +212,7 @@
     try {
       respond({ ok: true, result: run(message) });
     } catch (error) {
-      respond({ ok: false, error: error.message });
+      respond({ ok: false, error: error.message, handedBack });
     }
     return false;
   });

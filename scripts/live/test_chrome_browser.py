@@ -109,6 +109,7 @@ async def check_tasks(client, context, worker, front, base):
     task = await new_page.value
     await task.wait_for_load_state("load")
     await task.wait_for_selector("#count")
+    await task.locator("#notes").dispatch_event("pointerdown")
     assert (await call("read", thread=THREAD_B)).isError
     conflict = await client.call_tool("browser_read", meta={
         "threadId": THREAD_A, "x-codex-turn-metadata": {"thread_id": THREAD_B},
@@ -140,6 +141,7 @@ async def check_tasks(client, context, worker, front, base):
     assert (await ok("scroll", {"pixels": 360}))["offset"] > 0
     assert (await call("click", {"ref": refs["Count 0"]})).isError
     await task.bring_to_front()
+    await ok("read")  # Viewing the tab alone leaves it available to the agent.
     await task.locator("#notes").click()
     assert await task.locator("[data-cc-remote-browser]").count() == 0
     assert (await call("read")).isError
@@ -157,6 +159,31 @@ async def check_tasks(client, context, worker, front, base):
     assert (await ok("release"))["status"] == "released"
     assert not second.is_closed()
     assert await second.locator("[data-cc-remote-browser]").count() == 0
+
+    for navigate_first in (False, True):
+        async with context.expect_page() as new_page:
+            await ok("open", {"url": base + "/task"})
+        early = await new_page.value
+        await early.wait_for_selector("#count")
+        field = "#notes"
+        if navigate_first:
+            await ok("read")
+            await ok("navigate", {"url": base + "/front"})
+            await early.wait_for_url(base + "/front")
+            field = "#draft"
+        # Take over before the first MCP read in this document.
+        await early.bring_to_front()
+        await early.locator(field).click()
+        await early.locator(field).press("End")
+        await early.keyboard.type(" edited")
+        edited = await early.locator(field).input_value()
+        assert " edited" in edited
+        if navigate_first:
+            assert (await call("navigate", {"url": base + "/task"})).isError
+        assert (await call("read")).isError
+        assert (await call("scroll", {"pixels": 360})).isError
+        assert await early.locator(field).input_value() == edited
+        assert await early.locator("[data-cc-remote-browser]").count() == 0
 
 
 async def acceptance(temp, base):

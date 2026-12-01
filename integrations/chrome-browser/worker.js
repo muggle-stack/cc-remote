@@ -1,5 +1,6 @@
 const HOST = 'com.cc_remote.browser';
 const CHANNEL = 'cc-remote-browser';
+const PAGE_MONITOR = 'cc-remote-browser-page';
 const TOOL_PREFIX = 'browser_';
 const OWNERSHIP_TIMEOUT = 10 * 60_000;
 const pages = new Map();
@@ -28,6 +29,25 @@ async function approvedUrl(value) {
     throw new Error('Approve this site in the cc-remote Browser extension first.');
   }
   return url;
+}
+
+async function registerPageMonitor() {
+  const { allowedOrigins = [] } = await chrome.storage.local.get('allowedOrigins');
+  const matches = [...new Set(allowedOrigins.map(origin => pattern(validUrl(origin))))];
+  const granted = (await Promise.all(matches.map(async match =>
+    await chrome.permissions.contains({ origins: [match] }) ? match : null
+  ))).filter(Boolean);
+  if (!granted.length) throw new Error('Approve this site in the cc-remote Browser extension first.');
+  const id = PAGE_MONITOR;
+  const [existing] = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
+  if (!existing) {
+    // Chrome must install the monitor before navigating to a task document.
+    await chrome.scripting.registerContentScripts([{
+      id, matches: granted, js: ['content.js'], runAt: 'document_start', persistAcrossSessions: false,
+    }]);
+  } else if (existing.matches.length !== granted.length || !granted.every(match => existing.matches.includes(match))) {
+    await chrome.scripting.updateContentScripts([{ id, matches: granted }]);
+  }
 }
 
 function ensureCurrent(request, port, slot) {
@@ -109,14 +129,21 @@ async function handle(request, port) {
     if (pages.has(request.owner)) throw new Error('A task page is open. Navigate or release that page first.');
     if (pages.size >= 12) throw new Error('Too many task pages are open.');
     const url = await approvedUrl(request.args.url);
+    await registerPageMonitor();
     const window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
     if (window?.id === undefined || window.type !== 'normal') throw new Error('Open a normal Chrome window first.');
     ensureCurrent(request, port);
     // Never create a window or select the new tab.
-    const tab = await chrome.tabs.create({ windowId: window.id, url: url.href, active: false });
+    const tab = await chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false });
     const slot = { owner: request.owner, tabId: tab.id, used: Date.now() };
     ensureCurrent(request, port);
     pages.set(request.owner, slot);
+    try {
+      await chrome.tabs.update(slot.tabId, { url: url.href });
+    } catch (error) {
+      await release(slot);
+      throw error;
+    }
     return { url: url.href, status: 'opened' };
   }
   const slot = pages.get(request.owner);
@@ -135,25 +162,30 @@ async function handle(request, port) {
   ensureCurrent(request, port, slot);
   slot.used = Date.now();
 
-  if (action === 'navigate') {
-    const target = await approvedUrl(request.args.url);
-    ensureCurrent(request, port, slot);
-    await chrome.tabs.update(slot.tabId, { url: target.href });
-    return { url: target.href, status: 'navigating' };
-  }
-  if (!['read', 'click', 'fill', 'scroll'].includes(action)) throw new Error('Unknown browser action.');
+  if (!['read', 'click', 'fill', 'scroll', 'navigate'].includes(action)) throw new Error('Unknown browser action.');
   if (tab.status === 'loading' || tab.pendingUrl) {
     throw new Error('The task page is still loading. Read it again when ready.');
   }
-  const [injection] = await chrome.scripting.executeScript({
-    target: { tabId: slot.tabId, frameIds: [0] }, files: ['content.js'],
+  let args = request.args;
+  if (action === 'navigate') {
+    const target = await approvedUrl(args.url);
+    await registerPageMonitor();
+    args = { url: target.href };
+  }
+  ensureCurrent(request, port, slot);
+  const [document] = await chrome.scripting.executeScript({
+    target: { tabId: slot.tabId, frameIds: [0] },
+    func: () => globalThis.ccRemoteBrowserContent === true,
   });
   ensureCurrent(request, port, slot);
-  if (!injection?.documentId) throw new Error('No task document available.');
+  if (!document?.documentId || document.result !== true) {
+    throw new Error('This document lacks a takeover monitor. Release it and open a new task page.');
+  }
   const response = await chrome.tabs.sendMessage(slot.tabId, {
     channel: CHANNEL, action, owner: slot.owner, origin: current.origin,
-    args: request.args, expires: request.expires,
-  }, { documentId: injection.documentId });
+    args, expires: request.expires,
+  }, { documentId: document.documentId });
+  if (response?.handedBack) await release(slot);
   if (!response?.ok) throw new Error(response?.error ?? 'The page did not confirm the operation.');
   return response.result;
 }
@@ -166,6 +198,11 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return false;
+  if (message.action === 'watch') {
+    const slot = sender.frameId === 0 && [...pages.values()].find(page => page.tabId === sender.tab?.id);
+    respond({ owner: slot?.owner });
+    return false;
+  }
   if (message.action === 'takeover') {
     const slot = pages.get(message.owner);
     if (slot && sender.tab?.id === slot.tabId && sender.frameId === 0) void release(slot);
