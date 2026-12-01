@@ -104,6 +104,7 @@ class ScriptedAcp:
         "promptCapabilities": {"embeddedContext": True, "image": True},
     }
     launch = SimpleNamespace(default_model="neon")
+    model_choices = [("flash", "Flash"), ("neon", "Gemini 4 Neon (High)")]
 
     def __init__(self, remote, cwd):
         self.remote = remote
@@ -114,6 +115,8 @@ class ScriptedAcp:
         self.rows = {}
         self.directories = {}
         self.write_lock = asyncio.Lock()
+        self.pending = {}
+        self.interactions = {}
         self.controls = {"neon": {"model": "neon", "mode": "default", "effort": "low"}}
 
     @staticmethod
@@ -124,7 +127,7 @@ class ScriptedAcp:
     def options(self, sid):
         current = self.controls[sid]
         opts = [
-            self.picker("model", "model", current["model"], [("flash", "Flash"), ("neon", "Gemini 4 Neon (High)")]),
+            self.picker("model", "model", current["model"], self.model_choices),
             self.picker("mode", "mode", current["mode"], [("default", "Default"), ("plan", "Plan")]),
         ]
         if current["model"] == "flash":
@@ -462,6 +465,11 @@ async def test_catalog_controls_cwd_context_and_native_history(wire):
     alternate = await machine._handle(GetModels(engine="antigravity", cwd=client.cwd, antigravity_model="flash"))
     assert alternate.default_model == "neon"
     assert next(model for model in alternate.models if model["id"] == "flash")["efforts"] == ["low", "extra"]
+    removed = await machine._handle(GetModels(
+        engine="antigravity", cwd=client.cwd, antigravity_model="previous-account-model"))
+    assert not removed.error and removed.default_model == "neon"
+    assert {model["id"] for model in removed.models} == {"flash", "neon"}
+    assert removed.antigravity_model == "previous-account-model"
     assert (await machine._handle(ListSessions(engine="antigravity"))).sessions == []
     assert not machine.sessions and not client.prompts
 
@@ -581,22 +589,72 @@ async def test_gemini_presentation_and_read_only_extensions(wire, monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_gemini_sign_in_is_scoped_deduplicated_and_blocks_active_turns(wire):
-    machine, _, _, client = wire
+@pytest.mark.parametrize("pending_read", [False, True], ids=["idle", "metadata-read-in-flight"])
+async def test_gemini_sign_in_refreshes_existing_session_models(wire, monkeypatch, pending_read):
+    machine, _, runtime, client = wire
+    client.model_choices = [("flash", "Flash")]
     info = await machine._handle(AntigravityAuth(cmd_id="discover", client_id="browser"))
     assert info.to == "browser" and info.request_id == "discover"
     assert info.methods == ["oauth-personal", "oauth-business"] and not info.signed_in
-    ctx = await new_session(machine)
+    ctx = await new_session(machine, model="flash", antigravity_effort="extra", antigravity_mode="plan")
+    client.capabilities = {**client.capabilities,
+                           "sessionCapabilities": {**client.capabilities["sessionCapabilities"], "resume": {}}}
+    client.rows["unread"] = {"sessionId": "unread", "cwd": client.cwd}
+    client.controls["unread"] = {"model": "flash", "mode": "default", "effort": "low"}
+    unread = await runtime.context("agy@unread")
+    assert unread.sdk.history_params is not None
+    models = GetModels(engine="antigravity", sid=ctx.key, client_id="browser")
+    assert [row["id"] for row in (await machine._handle(models)).models] == ["flash"]
     await machine._handle(Query(sid=ctx.key, msg_id="in-progress", prompt="Test"))
     cmd = AntigravityAuth(method="oauth-personal", cmd_id="login", client_id="browser")
     busy = await machine._handle(cmd)
     assert busy.error and not busy.signed_in
     client.prompts[-1][1].set_result({"stopReason": "end_turn"})
     await ctx.turn_task
+
+    replacement = ScriptedAcp(runtime, client.cwd)
+    replacement.rows = client.rows.copy()
+    replacement.directories = client.directories.copy()
+    replacement.controls[ctx.sdk.native_id] = {"model": "neon", "mode": "default", "effort": "low"}
+    replacement.controls["unread"] = client.controls["unread"].copy()
+
+    async def connect():
+        if runtime.client is None:
+            runtime.client = replacement
+        return runtime.client
+
+    monkeypatch.setattr(runtime, "connection", connect)
+    if pending_read:
+        read = asyncio.get_running_loop().create_future()
+        native_call = client.call
+
+        async def call(method, args, *, timeout=30):
+            if method == "authenticate":
+                client.pending[1] = read
+            return await native_call(method, args, timeout=timeout)
+
+        monkeypatch.setattr(client, "call", call)
+
     signin = await machine._handle(cmd)
     assert signin.signed_in and signin.to == "browser"
+    assert client.running == pending_read
+    if pending_read:
+        assert [row["id"] for row in (await machine._handle(models)).models] == ["flash"]
+        read.set_result({})
+
+    refreshed = await machine._handle(models)
+    assert {row["id"] for row in refreshed.models} == {"flash", "neon"}
+    assert refreshed.sid == ctx.key and refreshed.to == "browser"
+    assert not client.running and ctx.sdk.client is replacement
+    assert (ctx.sdk.model, ctx.sdk.effort, ctx.sdk.permission_mode) == ("flash", "extra", "plan")
+    history = await machine._handle(GetHistory(session_id=unread.key))
+    assert history.authoritative and "saved answer" in history.model_dump_json()
+    assert not replacement.prompts
+    await machine._handle(SetAntigravityOption(sid=ctx.key, category="model", value="neon"))
+    assert ctx.sdk.model == "neon"
     assert (await machine._handle(cmd)).signed_in
     assert [args for method, args in client.calls if method == "authenticate"] == [{"methodId": "oauth-personal"}]
+    assert not any(method == "authenticate" for method, _ in replacement.calls)
     assert deserialize(serialize(signin)) == signin
 
 
