@@ -626,23 +626,46 @@ async def test_gemini_sign_in_refreshes_existing_session_models(wire, monkeypatc
     monkeypatch.setattr(runtime, "connection", connect)
     if pending_read:
         read = asyncio.get_running_loop().create_future()
+        reading_started = asyncio.Event()
         native_call = client.call
 
         async def call(method, args, *, timeout=30):
-            if method == "authenticate":
+            if method == "session/list":
                 client.pending[1] = read
+                reading_started.set()
+                try:
+                    await read
+                finally:
+                    client.pending.pop(1, None)
             return await native_call(method, args, timeout=timeout)
 
         monkeypatch.setattr(client, "call", call)
+        reading = asyncio.create_task(machine._handle(ListSessions(engine="antigravity")))
+        await asyncio.wait_for(reading_started.wait(), 2)
 
     signin = await machine._handle(cmd)
     assert signin.signed_in and signin.to == "browser"
     assert client.running == pending_read
     if pending_read:
-        assert [row["id"] for row in (await machine._handle(models)).models] == ["flash"]
-        read.set_result({})
+        refresh_checked = asyncio.Event()
+        refresh_connection = runtime.refresh_catalog_connection
 
-    refreshed = await machine._handle(models)
+        async def check_refresh():
+            result = await refresh_connection()
+            refresh_checked.set()
+            return result
+
+        monkeypatch.setattr(runtime, "refresh_catalog_connection", check_refresh)
+        request = asyncio.create_task(machine._handle(models))
+        try:
+            await asyncio.wait_for(refresh_checked.wait(), 2)
+            assert not request.done(), "The sole post-login request must wait for the native read"
+        finally:
+            read.set_result({})
+            listing, refreshed = await asyncio.wait_for(asyncio.gather(reading, request), 2)
+        assert unread.key in {session.session_id for session in listing.sessions}
+    else:
+        refreshed = await machine._handle(models)
     assert {row["id"] for row in refreshed.models} == {"flash", "neon"}
     assert refreshed.sid == ctx.key and refreshed.to == "browser"
     assert not client.running and ctx.sdk.client is replacement

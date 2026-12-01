@@ -704,23 +704,28 @@ class AntigravityRuntime:
                 await self.send(SessionListInvalidated(engine=_ENGINE))
             return await self.send(AntigravityAuthResult(signed_in=True, **fields))
 
-    async def refresh_catalog_connection(self):
-        """Retire an authenticated agy's old model view once it can be reopened safely."""
+    async def refresh_catalog_connection(self) -> tuple[asyncio.Future[dict], ...]:
+        """Retire an idle authenticated agy, or return the reads still holding it."""
         client = self.catalog_refresh_client
         if client is None:
-            return
+            return ()
         async with self.setup_lock, self.connect_lock, client.write_lock:
             if client is self.client and client.running:
-                if (client.interactions or any(not reply.done() for reply in client.pending.values())
-                        or any(ctx.engine == _ENGINE and ctx.sdk.client is client
-                               and not self.machine._session_idle(key, ctx)
-                               for key, ctx in self.machine.sessions.items())):
-                    return
+                if client.interactions or any(
+                    ctx.engine == _ENGINE and ctx.sdk.client is client
+                    and not self.machine._session_idle(key, ctx)
+                    for key, ctx in self.machine.sessions.items()
+                ):
+                    return ()
+                pending = tuple(reply for reply in client.pending.values() if not reply.done())
+                if pending:
+                    return pending
                 await client.close()
                 await self.close_tools(client)
                 self.client = None
                 self.catalog.clear()
             self.catalog_refresh_client = None
+        return ()
 
     async def handle_get_antigravity_quota(self, cmd):
         launch = None if self.opted_out() else self.launch_factory()
@@ -908,9 +913,14 @@ class AntigravityRuntime:
         return handle, handle.model
 
     async def handle_get_models(self, cmd):
-        if self.catalog_refresh_client is not None and not self.auth_lock.locked():
+        while self.catalog_refresh_client is not None:
             async with self.auth_lock:
-                await self.refresh_catalog_connection()
+                pending = await self.refresh_catalog_connection()
+            if not pending:
+                break
+            # Keep the original picker request open while native reads settle.
+            # Other commands can finish and the original RPCs retain their own timeouts.
+            await asyncio.wait(pending)
         cwd = cmd.cwd
         native_default = None
         if cmd.sid:
