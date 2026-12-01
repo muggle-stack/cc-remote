@@ -1,0 +1,189 @@
+const HOST = 'com.cc_remote.browser';
+const CHANNEL = 'cc-remote-browser';
+const TOOL_PREFIX = 'browser_';
+const OWNERSHIP_TIMEOUT = 10 * 60_000;
+const pages = new Map();
+let host;
+let connection = 'disconnected';
+let inFlight = false;
+
+function validUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048) throw new Error('Invalid browser URL.');
+  const url = new URL(value);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Use an HTTP or HTTPS page URL.');
+  }
+  return url;
+}
+
+function pattern(url) {
+  return url.protocol + '//' + url.hostname + '/*';
+}
+
+async function approvedUrl(value) {
+  const url = validUrl(value);
+  const { allowedOrigins = [] } = await chrome.storage.local.get('allowedOrigins');
+  if (!allowedOrigins.includes(url.origin)
+      || !await chrome.permissions.contains({ origins: [pattern(url)] })) {
+    throw new Error('Approve this site in the cc-remote Browser extension first.');
+  }
+  return url;
+}
+
+function ensureCurrent(request, port, slot) {
+  if (port !== host || Date.now() > request.expires) {
+    throw new Error('Chrome operation expired.');
+  }
+  if (slot && pages.get(request.owner) !== slot) {
+    throw new Error('This page has been handed back to the user.');
+  }
+}
+
+function clearOverlay(slot) {
+  return chrome.tabs.sendMessage(slot.tabId, { channel: CHANNEL, action: 'clear', owner: slot.owner },
+    { frameId: 0 }).catch(() => {});
+}
+
+function release(slot) {
+  if (pages.get(slot.owner) === slot) pages.delete(slot.owner);
+  return clearOverlay(slot);
+}
+
+function disconnected(port) {
+  if (host !== port) return;
+  connection = 'disconnected';
+  host = undefined;
+  for (const slot of pages.values()) void release(slot);
+}
+
+function connect() {
+  if (host) return;
+  connection = 'connecting';
+  let port;
+  try {
+    port = chrome.runtime.connectNative(HOST);
+  } catch {
+    connection = 'disconnected';
+    return;
+  }
+  host = port;
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    disconnected(port);
+  });
+  port.onMessage.addListener(message => {
+    if (port !== host) return;
+    if (message.connected === true) {
+      connection = 'connected';
+      return;
+    }
+    if (connection === 'connected') void deliver(message, port);
+  });
+}
+
+async function deliver(message, port) {
+  if (!message || typeof message.id !== 'string') return;
+  if (inFlight) {
+    port.postMessage({ id: message.id, error: 'Chrome is finishing another operation.' });
+    return;
+  }
+  inFlight = true;
+  let reply;
+  try {
+    reply = { result: await handle(message, port) };
+  } catch (error) {
+    reply = { error: error.message };
+  } finally {
+    inFlight = false;
+  }
+  if (port === host) port.postMessage({ id: message.id, ...reply });
+}
+
+async function handle(request, port) {
+  ensureCurrent(request, port);
+  for (const slot of pages.values()) {
+    if (Date.now() - slot.used > OWNERSHIP_TIMEOUT) void release(slot);
+  }
+  const action = request.tool.slice(TOOL_PREFIX.length);
+  if (action === 'open') {
+    if (pages.has(request.owner)) throw new Error('A task page is open. Navigate or release that page first.');
+    if (pages.size >= 12) throw new Error('Too many task pages are open.');
+    const url = await approvedUrl(request.args.url);
+    const window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+    if (window?.id === undefined || window.type !== 'normal') throw new Error('Open a normal Chrome window first.');
+    ensureCurrent(request, port);
+    // Never create a window or select the new tab.
+    const tab = await chrome.tabs.create({ windowId: window.id, url: url.href, active: false });
+    const slot = { owner: request.owner, tabId: tab.id, used: Date.now() };
+    ensureCurrent(request, port);
+    pages.set(request.owner, slot);
+    return { url: url.href, status: 'opened' };
+  }
+  const slot = pages.get(request.owner);
+  if (!slot) throw new Error('No background page is owned by this session. Use browser_open.');
+  if (action === 'release') {
+    await release(slot);
+    return { status: 'released' };
+  }
+
+  const tab = await chrome.tabs.get(slot.tabId).catch(() => null);
+  ensureCurrent(request, port, slot);
+  if (!tab || tab.discarded || !tab.url) {
+    throw new Error('The task page is closed, suspended, or loading an unapproved site.');
+  }
+  const current = await approvedUrl(tab.url);
+  ensureCurrent(request, port, slot);
+  slot.used = Date.now();
+
+  if (action === 'navigate') {
+    const target = await approvedUrl(request.args.url);
+    ensureCurrent(request, port, slot);
+    await chrome.tabs.update(slot.tabId, { url: target.href });
+    return { url: target.href, status: 'navigating' };
+  }
+  if (!['read', 'click', 'fill', 'scroll'].includes(action)) throw new Error('Unknown browser action.');
+  if (tab.status === 'loading' || tab.pendingUrl) {
+    throw new Error('The task page is still loading. Read it again when ready.');
+  }
+  const [injection] = await chrome.scripting.executeScript({
+    target: { tabId: slot.tabId, frameIds: [0] }, files: ['content.js'],
+  });
+  ensureCurrent(request, port, slot);
+  if (!injection?.documentId) throw new Error('No task document available.');
+  const response = await chrome.tabs.sendMessage(slot.tabId, {
+    channel: CHANNEL, action, owner: slot.owner, origin: current.origin,
+    args: request.args, expires: request.expires,
+  }, { documentId: injection.documentId });
+  if (!response?.ok) throw new Error(response?.error ?? 'The page did not confirm the operation.');
+  return response.result;
+}
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  for (const slot of pages.values()) if (slot.tabId === tabId) pages.delete(slot.owner);
+});
+chrome.runtime.onStartup.addListener(async () => {
+  if ((await chrome.storage.local.get('enabled')).enabled) connect();
+});
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return false;
+  if (message.action === 'takeover') {
+    const slot = pages.get(message.owner);
+    if (slot && sender.tab?.id === slot.tabId && sender.frameId === 0) void release(slot);
+    return false;
+  }
+  if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+
+  if (message.action === 'connect') {
+    void chrome.storage.local.set({ enabled: true });
+    connect();
+  } else if (message.action === 'disconnect') {
+    void chrome.storage.local.set({ enabled: false });
+    if (host) {
+      const port = host;
+      disconnected(port);
+      port.disconnect();
+    }
+  }
+  respond({ connection });
+  return false;
+});

@@ -283,6 +283,8 @@ def build_bundle(
                 (staging / "deploy" / filename).chmod(0o755)
         if role == "wrapper":
             _copy_tree(root / "integrations" / "dsh", staging / "integrations" / "dsh")
+            if system == "darwin":
+                _copy_tree(root / "integrations" / "chrome-browser", staging / "integrations" / "chrome-browser")
             _copy_file(
                 web_dist / "presentation-preview.html",
                 staging / "share" / "cc-remote" / "presentation-preview.html",

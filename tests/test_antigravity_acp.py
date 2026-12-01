@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+from contextlib import AsyncExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,8 +12,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
-from cc_remote import protocol
+from cc_remote import chrome_browser, protocol
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
@@ -202,6 +205,7 @@ class ScriptedAcp:
 @pytest_asyncio.fixture
 async def wire(tmp_path, monkeypatch):
     monkeypatch.setenv("CC_REMOTE_ANTIGRAVITY", "1")
+    monkeypatch.setattr(chrome_browser, "installed_state", lambda: None)
     machine, transport = _mk_machine()
     machine.cfg.cc_cwd = str(tmp_path)
     trust_workspaces(machine, tmp_path)
@@ -1869,6 +1873,50 @@ async def test_native_elicitation_uses_form_answers_and_explicit_actions(wire, a
 
 
 @pytest.mark.asyncio
+async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypatch, tmp_path):
+    machine, _, _, acp = wire
+    monkeypatch.setattr(chrome_browser, "installed_state", lambda: tmp_path)
+    owned = set()
+
+    async def browser_call(state, owner, tool, args):
+        assert state == tmp_path
+        if tool == "browser_open":
+            owned.add(owner)
+            return {"url": args["url"]}
+        if owner not in owned:
+            raise ValueError("No owned task tab")
+        return {"title": "Signed-in fixture page"}
+
+    monkeypatch.setattr(chrome_browser, "browser_call", browser_call)
+    first, second = await new_session(machine), await new_session(machine)
+    mounts = [next(s for s in params["mcpServers"] if s["name"] == "cc_remote_browser")
+              for method, params in acp.calls if method == "session/new"]
+    assert len(mounts) == 2 and mounts[0]["args"][-1] != mounts[1]["args"][-1]
+
+    async with AsyncExitStack() as stack, asyncio.timeout(8):
+        clients = []
+        for mount in mounts:
+            reader, writer = await stack.enter_async_context(stdio_client(
+                StdioServerParameters(command=mount["command"], args=mount["args"])))
+            client = await stack.enter_async_context(ClientSession(reader, writer))
+            await client.initialize()
+            assert {t.name for t in (await client.list_tools()).tools} == chrome_browser.TOOL_NAMES
+            clients.append(client)
+        owner, other = clients
+        assert (await owner.call_tool("browser_open", {"url": "https://example.test"})).isError
+        for idx, ctx in enumerate((first, second)):
+            await machine._handle(Query(sid=ctx.key, msg_id=f"browse-{idx}", prompt="Read my task tab"))
+        assert not (await owner.call_tool("browser_open", {"url": "https://example.test"})).isError
+        snapshot = await owner.call_tool("browser_read")
+        assert json.loads(snapshot.content[0].text) == {"title": "Signed-in fixture page"}
+        assert (await other.call_tool("browser_read")).isError
+        for (_, response), ctx in zip(acp.prompts, (first, second), strict=True):
+            response.set_result({"stopReason": "end_turn"})
+            await ctx.turn_task
+        assert (await owner.call_tool("browser_read")).isError
+
+
+@pytest.mark.asyncio
 async def test_cc_remote_mcp_question_is_bound_to_its_session_and_closes_on_disconnect(wire):
     machine, transport, runtime, client = wire
     source = await new_session(machine)
@@ -1914,7 +1962,8 @@ async def test_cc_remote_mcp_question_is_bound_to_its_session_and_closes_on_disc
         assert direct == {"outcome": {"outcome": "selected", "optionId": "once"}}
         assert not source.pending_asks
         for mode_tool in (f"mcp_{owned}_set_mode", f"mcp_{other.sdk.tools.ask_server_name}_ask_user",
-                          "mcp_cc_remote_artifact_preview_inspect_file", "mcp_cc_remote_messages_send_message"):
+                          "mcp_cc_remote_artifact_preview_inspect_file", "mcp_cc_remote_messages_send_message",
+                          "mcp_cc_remote_browser_browser_click"):
             requiring_approval = asyncio.create_task(runtime.on_request("session/request_permission", mode_tool, {
                 **approval, "toolCall": {"name": mode_tool, "title": f"mcp_{owned}_ask_user"},
             }))

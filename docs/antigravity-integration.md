@@ -52,7 +52,8 @@ JSON 数组，例如 `["/Users/me/projects/app","/Users/me/worktrees/app-fix"]`�
 `/model` 和 `/permissions` 打开相应选择器。带参数时可用 agy 返回的
 模型 ID、当前模型的思考档位，或对应的权限模式。已有会话中，
 `/context` 打开只读的上下文用量面板，`/plan` 交给 agy 执行原生规划命令。
-`/extensions` 查看本机和当前项目配置的 Skills、Plugins、MCP 与 Hooks。
+`/extensions` 查看本机和当前项目配置的 Skills、Plugins、MCP 与 Hooks。macOS 上可选的
+[后台 Chrome MCP](chrome-browser.md) 通过 ACP 挂载到 Gemini Code 会话。
 从命令建议选中 `/goal`，或提交空的 `/goal`，打开新目标面板。
 `/goal <目标描述>` 可直接发送给 agy，面板里的「开始目标」也使用同一条原生命令。
 仍在执行的原生命令和定时任务会显示在后台任务列表。收到原生终态后，
