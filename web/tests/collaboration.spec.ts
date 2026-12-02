@@ -107,7 +107,7 @@ async function mockRooms(page: Page, nativeEngine: "claude" | "codex" = "codex")
     localStorage.setItem("cc_remote_theme", "dark");
   }, nativeEngine);
   await page.route("**/api/**", (route) => route.fulfill({ status: 404 }));
-  await page.route("**/api/session", (route) => route.fulfill({ json: {} }));
+  await page.route("**/api/session", (route) => route.fulfill({ json: { username: null } }));
   await page.route("**/api/viewers/pages", (route) =>
     route.fulfill({ json: { pages: [] } }),
   );

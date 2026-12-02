@@ -1,14 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
-import { assistantContinuations } from "./assistant-continuations";
+import { assistantContinuations } from "./assistant-continuations.ts";
 import type { Turn } from "./domain/conversation";
-import { finalTextBlocks } from "./process-blocks";
+import { finalTextBlocks } from "./process-blocks.ts";
 import type { Engine, Space } from "./protocol";
 
-const STORAGE_PREFIX = "ccr:pinned-qa:v1:";
 const EMPTY: PinnedTurn[] = [];
 
-export function turnPinScope(machineId: string, space: Space, engine: Engine, sid: string): string {
-  return JSON.stringify([machineId, space, engine, sid]);
+function accountPrefix(account: string | null): string {
+  // A relay that uses one shared password retains its original bookmarks.
+  return account === null ? "ccr:pinned-qa:v1:" : `ccr:pinned-qa:v2:${JSON.stringify(account)}:`;
+}
+
+export function turnPinScope(
+  machineId: string, space: Space, engine: Engine, sid: string, account: string | null,
+): string {
+  return accountPrefix(account) + JSON.stringify([machineId, space, engine, sid]);
 }
 
 export interface PinnedTurn {
@@ -58,10 +64,10 @@ function samePin(left: PinnedTurn, right: PinnedTurn): boolean {
     && left.ids.every((id, index) => id === right.ids[index]);
 }
 
-function read(scope: string | null): PinnedTurn[] {
+export function readPinnedTurns(scope: string | null, storage?: Pick<Storage, "getItem">): PinnedTurn[] {
   if (!scope) return EMPTY;
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(STORAGE_PREFIX + scope) ?? "[]");
+    const raw: unknown = JSON.parse((storage ?? localStorage).getItem(scope) ?? "[]");
     return Array.isArray(raw) ? raw.filter((pin): pin is PinnedTurn =>
       pin && typeof pin.key === "string" && typeof pin.prompt === "string"
       && typeof pin.reply === "string" && typeof pin.done === "boolean"
@@ -74,31 +80,35 @@ function read(scope: string | null): PinnedTurn[] {
 }
 
 function write(scope: string, pins: PinnedTurn[]): void {
-  if (pins.length) localStorage.setItem(STORAGE_PREFIX + scope, JSON.stringify(pins));
-  else localStorage.removeItem(STORAGE_PREFIX + scope);
+  if (pins.length) localStorage.setItem(scope, JSON.stringify(pins));
+  else localStorage.removeItem(scope);
 }
 
-export function clearPinnedTurns(scope?: string): void {
+export function clearPinnedTurns(scope: string): void {
   try {
-    if (scope) {
-      localStorage.removeItem(STORAGE_PREFIX + scope);
-      return;
-    }
-    for (const key of Object.keys(localStorage)) {
-      if (key.startsWith(STORAGE_PREFIX)) localStorage.removeItem(key);
+    localStorage.removeItem(scope);
+  } catch { /* Storage may be unavailable in a private window. */ }
+}
+
+export function clearAccountPinnedTurns(account: string | null, storage?: Pick<Storage, "removeItem">): void {
+  try {
+    const local = storage ?? localStorage;
+    const prefix = accountPrefix(account);
+    for (const key of Object.keys(local)) {
+      if (key.startsWith(prefix)) local.removeItem(key);
     }
   } catch { /* Storage may be unavailable in a private window. */ }
 }
 
 export function usePinnedTurns(scope: string | null, turns: Turn[], engine: Engine) {
-  const [saved, setSaved] = useState(() => ({ scope, pins: read(scope) }));
-  if (saved.scope !== scope) setSaved({ scope, pins: read(scope) });
+  const [saved, setSaved] = useState(() => ({ scope, pins: readPinnedTurns(scope) }));
+  if (saved.scope !== scope) setSaved({ scope, pins: readPinnedTurns(scope) });
   const pins = saved.scope === scope ? saved.pins : EMPTY;
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (scope && (event.key === STORAGE_PREFIX + scope || event.key === null)) {
-        setSaved({ scope, pins: read(scope) });
+      if (scope && (event.key === scope || event.key === null)) {
+        setSaved({ scope, pins: readPinnedTurns(scope) });
       }
     };
     window.addEventListener("storage", onStorage);
@@ -124,7 +134,7 @@ export function usePinnedTurns(scope: string | null, turns: Turn[], engine: Engi
     if (next.every((pin, index) => pin === pins[index])) return;
     try {
       // Another tab may have removed or added a pin before this render settled.
-      const latest = read(scope);
+      const latest = readPinnedTurns(scope);
       const merged = latest.map(pin => {
         const at = pins.findIndex(before => before.key === pin.key);
         return at >= 0 && next[at] !== pins[at] && samePin(pins[at], pin) ? next[at] : pin;
@@ -137,7 +147,7 @@ export function usePinnedTurns(scope: string | null, turns: Turn[], engine: Engi
   const update = (mutate: (current: PinnedTurn[]) => PinnedTurn[]): boolean => {
     if (!scope) return false;
     try {
-      const next = mutate(read(scope));
+      const next = mutate(readPinnedTurns(scope));
       write(scope, next);
       setSaved({ scope, pins: next });
       return true;
