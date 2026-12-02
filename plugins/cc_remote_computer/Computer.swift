@@ -2,14 +2,6 @@ import AppKit
 import ApplicationServices
 import ScreenCaptureKit
 
-struct ComputerError: LocalizedError {
-    let errorDescription: String?
-
-    init(_ message: String) {
-        errorDescription = message
-    }
-}
-
 struct Request: Decodable {
     let action: String
     let app_id: String?
@@ -192,21 +184,23 @@ final class Computer {
     private let cursor = CursorOverlay()
     private var snapshot: Snapshot?
 
-    init(allowedApps: Set<String>, appRequests: Bool) {
-        access = AppAccess(configured: allowedApps, requestsEnabled: appRequests)
+    init(restrictedApps: Set<String>, connection: ControllerConnection) {
+        access = AppAccess(restrictedApps: restrictedApps, connection: connection)
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.4)
     }
 
     func handle(_ request: Request) async throws -> [String: Any] {
         switch request.action {
         case "status":
+            try await access.refreshGrants()
             return ["accessibility": AXIsProcessTrusted(),
                     "screen_recording": CGPreflightScreenCaptureAccess(),
                     "key_events": CGPreflightPostEventAccess(),
                     "pointer_events": DesktopInput.supportsPointerEvents,
                     "desktop": DesktopSession.current.rawValue,
-                    "app_requests_enabled": access.requestsEnabled,
-                    "allowed_apps": access.configured.sorted()]
+                    "controller": access.connection.identity?.name as Any? ?? NSNull(),
+                    "remembered_approvals_available": access.storeAvailable,
+                    "restricted_apps": access.restrictedApps.sorted()]
         case "list_apps":
             return ["apps": access.list(query: request.query ?? "")]
         case "open_app":
@@ -235,6 +229,8 @@ final class Computer {
             throw ComputerError("Grant Screen Recording to this helper and start it again.")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        try await access.refreshGrants()
+        try DesktopSession.requireActive()
         let visible = content.windows.filter { window in
             window.windowLayer == 0 && window.frame.width >= 1 && window.frame.height >= 1
         }
@@ -282,6 +278,7 @@ final class Computer {
             imageSize = CGSize(width: image.width, height: image.height)
         }
 
+        try await access.refreshGrants()
         try DesktopSession.requireActive()
         guard access.permits(window.app) else {
             throw ComputerError("The observed app closed or its access changed during inspection.")
@@ -602,37 +599,43 @@ struct Main {
             }
             return
         }
-        if arguments.count == 2, arguments[0] == "--revoke-app", !arguments[1].isEmpty {
-            UserDefaults.standard.removeObject(forKey: AppAccess.approvalKey(arguments[1]))
-            return
+        if arguments.count == 2, arguments[0] == "--revoke-app", validAppID(arguments[1]) {
+            do {
+                try await ApprovalStoreClient.revoke(arguments[1])
+                return
+            } catch {
+                fail(error)
+            }
         }
         guard !arguments.isEmpty, arguments.count.isMultiple(of: 2) else { usage() }
         var apps: Set<String> = []
-        var appRequests = false
-        var connection: String?
+        var socketPath: String?
         for index in stride(from: 0, to: arguments.count, by: 2) {
             let value = arguments[index + 1]
             switch arguments[index] {
-            case "--connect" where connection == nil: connection = value
-            case "--allow-app" where !value.isEmpty && !value.contains("*"): apps.insert(value)
-            case "--app-requests" where value == "enabled": appRequests = true
+            case "--connect" where socketPath == nil: socketPath = value
+            case "--restrict-app" where validAppID(value): apps.insert(value)
             default: usage()
             }
         }
-        guard !apps.isEmpty || appRequests, let connection else { usage() }
+        guard let socketPath else { usage() }
+        let connection: ControllerConnection
         do {
-            try connectToBridge(connection)
+            connection = try connectToBridge(socketPath)
         } catch {
-            exit(1)
+            fail(error)
         }
-        let computer = Computer(allowedApps: apps, appRequests: appRequests)
+        let computer = Computer(restrictedApps: apps, connection: connection)
         do {
             // Leave the main run loop available for the cursor window while MCP is idle.
             for try await line in FileHandle.standardInput.bytes.lines {
                 let reply: [String: Any]
                 do {
+                    try connection.requireLive()
                     let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
-                    reply = ["result": try await computer.handle(request)]
+                    let result = try await computer.handle(request)
+                    try connection.requireLive()
+                    reply = ["result": result]
                 } catch is DecodingError {
                     reply = ["error": "Invalid computer request."]
                 } catch {
@@ -643,11 +646,11 @@ struct Main {
                 try FileHandle.standardOutput.write(contentsOf: data)
             }
         } catch {
-            exit(1)
+            fail(error)
         }
     }
 
-    private static func connectToBridge(_ path: String) throws {
+    private static func connectToBridge(_ path: String) throws -> ControllerConnection {
         var address = sockaddr_un()
         let name = path.utf8CString
         guard name.count <= MemoryLayout.size(ofValue: address.sun_path) else {
@@ -669,10 +672,18 @@ struct Main {
                 connect(descriptor, $0, addressLength)
             }
         }
-        guard connected == 0, dup2(descriptor, STDIN_FILENO) >= 0,
+        guard connected == 0 else { throw ComputerError("Unable to connect to the local MCP process.") }
+        let connection = try ControllerConnection(socket: descriptor)
+        guard dup2(descriptor, STDIN_FILENO) >= 0,
               dup2(descriptor, STDOUT_FILENO) >= 0 else {
             throw ComputerError("Unable to connect to the local MCP process.")
         }
+        return connection
+    }
+
+    private static func fail(_ error: Error) -> Never {
+        FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+        exit(1)
     }
 
     private static func usage() -> Never {

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import re
 import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -214,10 +215,8 @@ def mcp_server(bridge):
 
 
 @asynccontextmanager
-async def launch_helper(helper, allowed_apps, app_requests=False):
-    native_arguments = [arg for app in allowed_apps for arg in ("--allow-app", app)]
-    if app_requests:
-        native_arguments.extend(("--app-requests", "enabled"))
+async def launch_helper(helper, restricted_apps):
+    native_arguments = [arg for app in restricted_apps for arg in ("--restrict-app", app)]
     # LaunchServices makes the helper the macOS permission subject. A child
     # process spawned directly would inherit the invoking harness's identity.
     # Keep it inactive with -g. Launching it hidden would suppress its cursor window.
@@ -254,8 +253,8 @@ async def launch_helper(helper, allowed_apps, app_requests=False):
             await listener.wait_closed()
 
 
-async def serve(helper, allowed_apps, app_requests):
-    async with launch_helper(helper, allowed_apps, app_requests) as bridge:
+async def serve(helper, restricted_apps):
+    async with launch_helper(helper, restricted_apps) as bridge:
         server = mcp_server(bridge)
         async with stdio_server() as (reader, writer):
             await server.run(reader, writer, server.create_initialization_options())
@@ -263,7 +262,8 @@ async def serve(helper, allowed_apps, app_requests):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-app", action="append", default=[], metavar="BUNDLE_ID")
+    parser.add_argument("--allow-app", action="append", default=[], metavar="BUNDLE_ID",
+                        help="Restrict requests to these apps. Each app still needs approval on the Mac.")
     parser.add_argument("--allow-app-requests", action="store_true",
                         help="Ask on the Mac when a task needs access to a new app.")
     parser.add_argument("--helper", type=Path, default=HELPER)
@@ -272,11 +272,14 @@ def main():
         parser.error("The computer helper requires macOS.")
     if not (args.helper / "Contents/MacOS/cc-remote-computer").is_file():
         parser.error("Build the helper first with sh plugins/cc_remote_computer/build.sh.")
-    if any(not app or "*" in app for app in args.allow_app):
+    if not (args.helper / "Contents/XPCServices/io.cc-remote.computer.approvals.xpc").is_dir():
+        parser.error("Rebuild the helper with sh plugins/cc_remote_computer/build.sh to enable app approvals.")
+    if any(re.fullmatch(APP_ID["pattern"], app) is None
+           or len(app) > APP_ID["maxLength"] or app in {".", ".."} for app in args.allow_app):
         parser.error("Provide explicit macOS app bundle identifiers.")
     if not args.allow_app and not args.allow_app_requests:
         parser.error("Configure --allow-app or opt in to --allow-app-requests.")
-    asyncio.run(serve(args.helper.resolve(), args.allow_app, args.allow_app_requests))
+    asyncio.run(serve(args.helper.resolve(), args.allow_app))
 
 
 if __name__ == "__main__":

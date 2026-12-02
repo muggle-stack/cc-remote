@@ -28,12 +28,16 @@ claude mcp add --scope user cc_remote_computer -- "$computer_python" -B "$comput
 agy mcp add cc_remote_computer -- "$computer_python" -B "$computer_server" --allow-app-requests
 ```
 
-`--allow-app-requests` 启用 App 发现及首次使用授权。请求在 Mac 上弹出，可以仅授权本次 MCP 连接或记住授权。记住的授权绑定到 App 的安装位置和代码签名。固定范围也可用 `--allow-app com.electron.lark --allow-app com.apple.calculator` 预先配置。
+`--allow-app-requests` 让 harness 发现并请求使用 App。用 `--allow-app com.electron.lark --allow-app com.apple.calculator` 可以把请求范围限制为指定的 App。首次使用范围内的 App 时，Mac 会弹出确认。
 
-撤销记住的授权时，将对应 Bundle ID 传给 helper。
+「仅允许一次」在当前 MCP 连接内有效。直接启动 MCP 的 Antigravity、Codex 或 Claude Code 通过系统签名验证后，可以选「始终允许」。授权记录保存在 macOS 保护的 App 容器中。同一 harness 之后的连接和会话可沿用这份授权，前提是目标 App 仍符合授权时的安装位置与代码签名要求。未经验证的调用方可申请本次连接的授权。升级前保存的授权需要重新确认一次。
+
+`computer_status` 会显示识别到的调用方、能否使用已保存的授权，以及命令行配置的 App 范围。更新插件时请一起重新构建 helper。
+
+撤销某个 App 在所有 harness 中保存的授权时，将 Bundle ID 传给 helper。当前 MCP 连接获准的「仅允许一次」授权会在连接结束时过期。
 
 ```sh
-open -g -j -n -a "$helper_app" --args --revoke-app com.electron.lark
+"$helper_app/Contents/MacOS/cc-remote-computer" --revoke-app com.electron.lark
 ```
 
 ## 操作窗口

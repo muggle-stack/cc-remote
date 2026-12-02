@@ -4,7 +4,7 @@ import json
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from plugins.cc_remote_computer.server import Bridge, mcp_server
+from plugins.cc_remote_computer.server import Bridge, launch_helper, mcp_server
 
 
 @pytest.mark.asyncio
@@ -80,3 +80,34 @@ async def test_window_actions_require_an_observation_and_validate_coordinates():
         assert not result.isError
         assert json.loads(result.content[0].text) == {"status": "dispatched"}
         assert calls == [("drag", arguments)]
+
+
+@pytest.mark.asyncio
+async def test_configured_apps_are_forwarded_only_as_request_filters(monkeypatch, tmp_path):
+    launches = []
+    client = None
+
+    class Launcher:
+        async def wait(self):
+            return 0
+
+    async def launch(*argv):
+        nonlocal client
+        launches.append(argv)
+        socket_path = argv[argv.index("--connect") + 1]
+        _, client = await asyncio.open_unix_connection(socket_path)
+        return Launcher()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    try:
+        async with launch_helper(tmp_path, ["com.apple.calculator", "com.apple.TextEdit"]):
+            assert len(launches) == 1
+            argv = launches[0]
+            trailing_arguments = argv[argv.index("--connect") + 2:]
+            assert trailing_arguments == (
+                "--restrict-app", "com.apple.calculator", "--restrict-app", "com.apple.TextEdit",
+            )
+    finally:
+        if client is not None:
+            client.close()
+            await client.wait_closed()

@@ -2,6 +2,14 @@ import AppKit
 import ApplicationServices
 import Security
 
+struct ComputerError: LocalizedError {
+    let errorDescription: String?
+
+    init(_ message: String) {
+        errorDescription = message
+    }
+}
+
 enum DesktopSession: String {
     case active, locked, unavailable
 
@@ -26,7 +34,12 @@ enum DesktopSession: String {
     }
 }
 
-private struct DesktopApp {
+func validAppID(_ id: String) -> Bool {
+    !id.isEmpty && id.utf8.count <= 255 && id != "." && id != ".." &&
+        id.range(of: #"\A[A-Za-z0-9._-]+\z"#, options: .regularExpression) != nil
+}
+
+struct DesktopApp {
     let id: String
     let name: String
     let url: URL
@@ -34,7 +47,7 @@ private struct DesktopApp {
     init?(_ url: URL) {
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         guard resolved.pathExtension.lowercased() == "app",
-              let bundle = Bundle(url: resolved), let id = bundle.bundleIdentifier,
+              let bundle = Bundle(url: resolved), let id = bundle.bundleIdentifier, validAppID(id),
               bundle.executableURL != nil, bundle.object(forInfoDictionaryKey: "CFBundlePackageType") as? String == "APPL"
         else { return nil }
         self.id = id
@@ -45,7 +58,7 @@ private struct DesktopApp {
     }
 }
 
-private struct AppGrant {
+struct AppGrant: Codable, Equatable {
     let path: String
     let requirement: Data
 
@@ -60,17 +73,6 @@ private struct AppGrant {
               let data else { return nil }
         path = app.url.path
         self.requirement = data as Data
-    }
-
-    init?(_ stored: [String: Any]?) {
-        guard let path = stored?["path"] as? String,
-              let requirement = stored?["requirement"] as? Data else { return nil }
-        self.path = path
-        self.requirement = requirement
-    }
-
-    var stored: [String: Any] {
-        ["path": path, "requirement": requirement]
     }
 
     func permits(_ app: NSRunningApplication) -> Bool {
@@ -96,41 +98,86 @@ private struct AppGrant {
     }
 }
 
-private enum AppApproval {
-    case once, always, denied, unavailable
+enum AppApproval: Codable {
+    case once(AppGrant)
+    case always(AppGrant)
+    case denied
+    case unavailable
+
+    static func request(_ app: DesktopApp, controller: ControllerIdentity?, remember: Bool) async throws -> Self {
+        guard let grant = AppGrant(for: app) else {
+            throw ComputerError("macOS could not verify this application’s code signature.")
+        }
+        let title = "Allow Computer Use in \(app.name)?"
+        let caller = controller?.name ?? "An unverified local MCP client"
+        let message = "\(caller) requested access to this app on your Mac.\n\(app.id)\n\(app.url.path)"
+        // Leave the main run loop available while the user responds to the system alert.
+        let selected: Self = await Task.detached {
+            var response: CFOptionFlags = 0
+            let error = CFUserNotificationDisplayAlert(30, kCFUserNotificationNoteAlertLevel,
+                nil, nil, nil, title as CFString, message as CFString,
+                "Deny" as CFString, "Allow Once" as CFString,
+                remember ? "Always Allow" as CFString : nil, &response)
+            guard error == 0 else { return .unavailable }
+            switch response {
+            case kCFUserNotificationAlternateResponse: return .once(grant)
+            case kCFUserNotificationOtherResponse where remember: return .always(grant)
+            case kCFUserNotificationDefaultResponse: return .denied
+            default: return .unavailable
+            }
+        }.value
+        guard grant.permits(app) else {
+            throw ComputerError("The application changed while waiting for approval.")
+        }
+        return selected
+    }
 }
 
+#if !APPROVAL_SERVICE
 @MainActor
 final class AppAccess {
-    let configured: Set<String>
-    let requestsEnabled: Bool
+    let restrictedApps: Set<String>
+    let connection: ControllerConnection
+    private var rememberedGrants: [String: AppGrant] = [:]
+    private(set) var storeAvailable = false
     private var sessionGrants: [String: AppGrant] = [:]
     private var declined: Set<String> = []
     private let workspace = NSWorkspace.shared
-    private let defaults = UserDefaults.standard
     private let systemApps: Set<String> = [
         "com.apple.loginwindow", "com.apple.SecurityAgent", "com.apple.CoreServicesUIAgent",
         "com.apple.Terminal", "com.googlecode.iterm2", "com.openai.chat",
     ]
 
-    init(configured: Set<String>, requestsEnabled: Bool) {
-        self.configured = configured
-        self.requestsEnabled = requestsEnabled
+    init(restrictedApps: Set<String>, connection: ControllerConnection) {
+        self.restrictedApps = restrictedApps
+        self.connection = connection
     }
 
-    static func approvalKey(_ id: String) -> String { "approvedApp." + id }
+    func refreshGrants() async throws {
+        try connection.requireLive()
+        let grants: [String: AppGrant]?
+        if let controller = connection.identity {
+            grants = try? await ApprovalStoreClient.list(controller)
+        } else {
+            grants = nil
+        }
+        try connection.requireLive()
+        storeAvailable = grants != nil
+        rememberedGrants = grants ?? [:]
+    }
 
-    private func excluded(_ id: String) -> Bool {
-        id == Bundle.main.bundleIdentifier || systemApps.contains(id)
+    private func eligible(_ id: String) -> Bool {
+        id != Bundle.main.bundleIdentifier && !systemApps.contains(id) &&
+            (restrictedApps.isEmpty || restrictedApps.contains(id))
     }
 
     private func grant(for id: String) -> AppGrant? {
-        sessionGrants[id] ?? AppGrant(defaults.dictionary(forKey: Self.approvalKey(id)))
+        sessionGrants[id] ?? rememberedGrants[id]
     }
 
     func permits(_ app: NSRunningApplication) -> Bool {
-        guard let id = app.bundleIdentifier, !excluded(id), !app.isTerminated else { return false }
-        return configured.contains(id) || (requestsEnabled && grant(for: id)?.permits(app) == true)
+        guard let id = app.bundleIdentifier, eligible(id) else { return false }
+        return grant(for: id)?.permits(app) == true
     }
 
     private func catalog() -> [DesktopApp] {
@@ -148,10 +195,7 @@ final class AppAccess {
             }
         }
         var seen: Set<String> = []
-        return urls.compactMap(DesktopApp.init).filter {
-            !excluded($0.id) && (requestsEnabled || configured.contains($0.id))
-                && seen.insert($0.id).inserted
-        }
+        return urls.compactMap(DesktopApp.init).filter { eligible($0.id) && seen.insert($0.id).inserted }
     }
 
     func list(query: String) -> [[String: Any]] {
@@ -170,9 +214,10 @@ final class AppAccess {
 
     func open(_ id: String) async throws -> [String: Any] {
         try DesktopSession.requireActive()
-        guard !excluded(id), configured.contains(id) || requestsEnabled else {
+        guard validAppID(id), eligible(id) else {
             throw ComputerError("This application is outside the configured access policy.")
         }
+        try await refreshGrants()
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: id)
         if let permitted = running.first(where: permits) {
             return ["app_id": id, "pid": permitted.processIdentifier, "status": "already_running"]
@@ -183,26 +228,24 @@ final class AppAccess {
         guard let url, let app = DesktopApp(url), app.id == id else {
             throw ComputerError("No installed application matches this app id.")
         }
-        if !configured.contains(id), grant(for: id)?.permits(app) != true {
+        if grant(for: id)?.permits(app) != true {
             guard !declined.contains(id) else {
                 throw ComputerError("Access to this application was declined for this connection.")
             }
-            guard let verified = AppGrant(for: app) else {
-                throw ComputerError("macOS could not verify this application’s code signature.")
+            try DesktopSession.requireActive()
+            let response: AppApproval
+            if let controller = connection.identity, storeAvailable {
+                response = try await ApprovalStoreClient.authorize(controller, app: app)
+            } else {
+                response = try await AppApproval.request(app, controller: connection.identity, remember: false)
             }
-            let response = await approval(for: app)
+            try connection.requireLive()
             switch response {
-            case .once, .always:
-                try DesktopSession.requireActive()
-                guard verified.permits(app) else {
-                    throw ComputerError("The application changed while waiting for approval.")
-                }
-                if response == .once {
-                    sessionGrants[id] = verified
-                } else {
-                    sessionGrants.removeValue(forKey: id)
-                    defaults.set(verified.stored, forKey: Self.approvalKey(id))
-                }
+            case .once(let grant):
+                sessionGrants[id] = grant
+            case .always:
+                sessionGrants.removeValue(forKey: id)
+                try await refreshGrants()
             case .denied:
                 declined.insert(id)
                 throw ComputerError("Access to this application was declined on the Mac.")
@@ -211,7 +254,8 @@ final class AppAccess {
             }
         }
         try DesktopSession.requireActive()
-        guard configured.contains(id) || grant(for: id)?.permits(app) == true else {
+        try connection.requireLive()
+        guard grant(for: id)?.permits(app) == true else {
             throw ComputerError("The application changed after access was approved.")
         }
         if let permitted = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: permits) {
@@ -223,28 +267,11 @@ final class AppAccess {
         config.allowsRunningApplicationSubstitution = false
         config.promptsUserIfNeeded = false
         let result = try await workspace.openApplication(at: app.url, configuration: config)
+        try await refreshGrants()
         guard result.bundleIdentifier == id, permits(result) else {
             throw ComputerError("The running application no longer matches the approved application.")
         }
         return ["app_id": id, "pid": result.processIdentifier, "status": "opened"]
     }
-
-    private func approval(for app: DesktopApp) async -> AppApproval {
-        let title = "Allow Computer Use in \(app.name)?"
-        let message = "cc-remote requested access to this app on your Mac.\n\(app.id)"
-        // A system alert keeps this helper in the background and does not enter a nested AppKit event loop.
-        return await Task.detached {
-            var response: CFOptionFlags = 0
-            let error = CFUserNotificationDisplayAlert(30, kCFUserNotificationNoteAlertLevel,
-                nil, nil, nil, title as CFString, message as CFString,
-                "Deny" as CFString, "Allow Once" as CFString, "Always Allow" as CFString, &response)
-            guard error == 0 else { return .unavailable }
-            switch response {
-            case kCFUserNotificationAlternateResponse: return .once
-            case kCFUserNotificationOtherResponse: return .always
-            case kCFUserNotificationDefaultResponse: return .denied
-            default: return .unavailable
-            }
-        }.value
-    }
 }
+#endif
