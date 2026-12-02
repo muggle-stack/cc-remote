@@ -1,11 +1,15 @@
 {
   "manifest_version": 3,
   "name": "cc-remote Browser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Use a dedicated background tab in your signed-in Chrome.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuhX5j4FY6aY2Ro6n0I5FrLdSR/0n9AUjBf6HStQZX3KZAMrnGZ2FyBElDnERLpt8O+oSGyVTyd+Hi2KBs8rXe73/SXW2EIKmoULmEmO/3jdngCAOddXUHA0YG6sOY1huEO2MXAj98Pcgw5wDnLjHQR2v1rB3rc5Yg6Z2+vCKvqI7SB8GnTN2lDTEkZpMJv3yw8RMlnrfKrtYjBxb95z0QL0tL+MaYjLdFAPar0fKoysxwlfoZitN+t9hHhvemZBdKrco6x5bipSNthekMecsahUGxL/qqyGCAOOYqsFlIQLoqPEjG4pzp6qkIcw/rzBQ5fwg8rVSBkiDvBpY3MN99QIDAQAB",
   "minimum_chrome_version": "106",
   "incognito": "not_allowed",
+  "icons": {
+    "32": "icon-32.png",
+    "128": "icon-128.png"
+  },
   "permissions": [
     "nativeMessaging",
     "scripting",
@@ -19,6 +23,7 @@
     "service_worker": "worker.js"
   },
   "action": {
+    "default_icon": "icon-32.png",
     "default_popup": "popup.html",
     "default_title": "cc-remote Browser"
   }

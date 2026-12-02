@@ -1,8 +1,12 @@
+importScripts('site-access.js');
+
 const HOST = 'com.cc_remote.browser';
 const CHANNEL = 'cc-remote-browser';
 const PAGE_MONITOR = 'cc-remote-browser-page';
 const TOOL_PREFIX = 'browser_';
 const OWNERSHIP_TIMEOUT = 10 * 60_000;
+const SITE_ACCESS_ERROR = 'Allow all websites or approve this site in the cc-remote Browser extension.';
+const HANDED_BACK = 'The user took over by navigating the task tab. Pause browser actions and ask before continuing. A new task tab can be opened after the user closes this one.';
 const pages = new Map();
 let host;
 let connection = 'disconnected';
@@ -17,27 +21,28 @@ function validUrl(value) {
   return url;
 }
 
-function pattern(url) {
-  return url.protocol + '//' + url.hostname + '/*';
-}
-
 async function approvedUrl(value) {
   const url = validUrl(value);
   const { allowedOrigins = [] } = await chrome.storage.local.get('allowedOrigins');
-  if (!allowedOrigins.includes(url.origin)
-      || !await chrome.permissions.contains({ origins: [pattern(url)] })) {
-    throw new Error('Approve this site in the cc-remote Browser extension first.');
+  if ((!allowedOrigins.includes(url.origin) && !await allSitesGranted())
+      || !await chrome.permissions.contains({ origins: [sitePattern(url)] })) {
+    throw new Error(SITE_ACCESS_ERROR);
   }
   return url;
 }
 
-async function registerPageMonitor() {
+async function grantedSitePatterns() {
+  if (await allSitesGranted()) return ALL_SITE_PATTERNS;
   const { allowedOrigins = [] } = await chrome.storage.local.get('allowedOrigins');
-  const matches = [...new Set(allowedOrigins.map(origin => pattern(validUrl(origin))))];
-  const granted = (await Promise.all(matches.map(async match =>
+  const matches = [...new Set(allowedOrigins.map(origin => sitePattern(validUrl(origin))))];
+  return (await Promise.all(matches.map(async match =>
     await chrome.permissions.contains({ origins: [match] }) ? match : null
   ))).filter(Boolean);
-  if (!granted.length) throw new Error('Approve this site in the cc-remote Browser extension first.');
+}
+
+async function registerPageMonitor() {
+  const granted = await grantedSitePatterns();
+  if (!granted.length) throw new Error(SITE_ACCESS_ERROR);
   const monitor = {
     id: PAGE_MONITOR, matches: granted, js: ['content.js'], allFrames: true,
     runAt: 'document_start', persistAcrossSessions: false,
@@ -59,8 +64,8 @@ function ensureCurrent(request, port, slot) {
   if (port !== host || Date.now() > request.expires) {
     throw new Error('Chrome operation expired.');
   }
-  if (slot && pages.get(request.owner) !== slot) {
-    throw new Error('This page has been handed back to the user.');
+  if (slot && (slot.handedBack || pages.get(request.owner) !== slot)) {
+    throw new Error(HANDED_BACK);
   }
 }
 
@@ -72,6 +77,18 @@ function clearOverlay(slot) {
 function release(slot) {
   if (pages.get(slot.owner) === slot) pages.delete(slot.owner);
   return clearOverlay(slot);
+}
+
+function handBack(slot) {
+  if (pages.get(slot.owner) !== slot || slot.handedBack) return;
+  slot.handedBack = true;
+  return clearOverlay(slot);
+}
+
+function confirmUserNavigation(slot, url) {
+  if (slot.userNavigation && url && url.split('#', 1)[0] !== slot.userNavigation.from) {
+    void handBack(slot);
+  }
 }
 
 function disconnected(port) {
@@ -127,11 +144,17 @@ async function deliver(message, port) {
 async function handle(request, port) {
   ensureCurrent(request, port);
   for (const slot of pages.values()) {
-    if (Date.now() - slot.used > OWNERSHIP_TIMEOUT) void release(slot);
+    if (!slot.handedBack && Date.now() - slot.used > OWNERSHIP_TIMEOUT) void release(slot);
   }
-  const action = request.tool.slice(TOOL_PREFIX.length);
-  if (action === 'open') {
-    if (pages.has(request.owner)) throw new Error('A task page is open. Navigate or release that page first.');
+  const wireAction = request.tool.slice(TOOL_PREFIX.length);
+  const requestedAction = wireAction === 'read_scoped' ? 'read'
+    : wireAction === 'scroll_scoped' ? 'scroll' : wireAction;
+  const slot = pages.get(request.owner);
+  if (slot?.handedBack) throw new Error(HANDED_BACK);
+  if (requestedAction === 'open' && !slot) {
+    if (request.args.reuse_existing_tab) {
+      throw new Error('The task tab was lost or closed. Stop browsing and report it to the user.');
+    }
     if (pages.size >= 12) throw new Error('Too many task pages are open.');
     const url = await approvedUrl(request.args.url);
     await registerPageMonitor();
@@ -140,25 +163,28 @@ async function handle(request, port) {
     ensureCurrent(request, port);
     // Never create a window or select the new tab.
     const tab = await chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false });
-    const slot = { owner: request.owner, tabId: tab.id, used: Date.now() };
+    const newSlot = { owner: request.owner, tabId: tab.id, used: Date.now(), handedBack: false };
     ensureCurrent(request, port);
-    pages.set(request.owner, slot);
+    pages.set(request.owner, newSlot);
     try {
-      await chrome.tabs.update(slot.tabId, { url: url.href });
+      await chrome.tabs.update(newSlot.tabId, { url: url.href });
     } catch (error) {
-      await release(slot);
+      await release(newSlot);
       throw error;
     }
     return { url: url.href, status: 'opened' };
   }
-  const slot = pages.get(request.owner);
-  if (!slot) throw new Error('No background page is owned by this session. Use browser_open.');
+  if (!slot) {
+    throw new Error('No task tab belongs to this session. If it previously opened one, stop and ask the user before opening another.');
+  }
+  const action = requestedAction === 'open' ? 'navigate' : requestedAction;
   if (action === 'release') {
     await release(slot);
     return { status: 'released' };
   }
 
   const tab = await chrome.tabs.get(slot.tabId).catch(() => null);
+  confirmUserNavigation(slot, tab?.url);
   ensureCurrent(request, port, slot);
   if (!tab || tab.discarded || !tab.url) {
     throw new Error('The task page is closed, suspended, or loading an unapproved site.');
@@ -167,13 +193,17 @@ async function handle(request, port) {
   ensureCurrent(request, port, slot);
   slot.used = Date.now();
 
-  if (!['read', 'click', 'fill', 'scroll', 'navigate'].includes(action)) throw new Error('Unknown browser action.');
+  if (!['read', 'click', 'fill', 'scroll', 'navigate', 'back'].includes(action)) throw new Error('Unknown browser action.');
   if (tab.status === 'loading' || tab.pendingUrl) {
     throw new Error('The task page is still loading. Read it again when ready.');
   }
   let args = request.args;
   if (action === 'navigate') {
     const target = await approvedUrl(args.url);
+    ensureCurrent(request, port, slot);
+    if (requestedAction === 'open' && target.href === current.href) {
+      return { url: current.href, status: 'opened' };
+    }
     await registerPageMonitor();
     args = { url: target.href };
   }
@@ -186,17 +216,37 @@ async function handle(request, port) {
   if (!document?.documentId || document.result !== true) {
     throw new Error('This document lacks a takeover monitor. Release it and open a new task page.');
   }
-  const response = await chrome.tabs.sendMessage(slot.tabId, {
-    channel: CHANNEL, action, owner: slot.owner, origin: current.origin,
-    args, expires: request.expires,
-  }, { documentId: document.documentId });
-  if (response?.handedBack) await release(slot);
+  const run = (action, args) => {
+    ensureCurrent(request, port, slot);
+    return chrome.tabs.sendMessage(slot.tabId, {
+      channel: CHANNEL, action, owner: slot.owner, url: current.href,
+      args, expires: request.expires,
+    }, { documentId: document.documentId });
+  };
+  let response = await run(action, args);
+  if (action === 'click' && response?.ok && response.result?.navigateTo) {
+    const target = await approvedUrl(response.result.navigateTo);
+    await registerPageMonitor();
+    response = await run('navigate', { url: target.href });
+  }
+  if (response?.handedBack) {
+    await handBack(slot);
+    throw new Error(HANDED_BACK);
+  }
   if (!response?.ok) throw new Error(response?.error ?? 'The page did not confirm the operation.');
   return response.result;
 }
 
 chrome.tabs.onRemoved.addListener(tabId => {
   for (const slot of pages.values()) if (slot.tabId === tabId) pages.delete(slot.owner);
+});
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (!change.url && change.status !== 'complete') return;
+  const slot = [...pages.values()].find(page => page.tabId === tabId);
+  if (!slot?.userNavigation) return;
+  if (!tab.url) void handBack(slot); // The new document can be outside the extension's grants.
+  else confirmUserNavigation(slot, tab.url);
+  if (change.status === 'complete') slot.userNavigation = undefined;
 });
 chrome.runtime.onStartup.addListener(async () => {
   if ((await chrome.storage.local.get('enabled')).enabled) connect();
@@ -205,12 +255,23 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return false;
   if (message.action === 'watch') {
     const slot = [...pages.values()].find(page => page.tabId === sender.tab?.id);
-    respond({ owner: slot?.owner });
+    if (slot) confirmUserNavigation(slot, sender.url);
+    respond({ owner: slot?.handedBack ? undefined : slot?.owner });
     return false;
   }
-  if (message.action === 'takeover') {
+  if (message.action === 'user-navigation' || message.action === 'navigation-cancelled') {
     const slot = pages.get(message.owner);
-    if (slot && sender.tab?.id === slot.tabId) void release(slot);
+    if (!slot || slot.handedBack || sender.frameId !== 0 || sender.tab?.id !== slot.tabId) return false;
+    if (message.action === 'user-navigation') {
+      const attempt = { from: message.from, document: sender.documentId, id: message.id };
+      slot.userNavigation = attempt;
+      // A same-document navigation can commit before this message reaches the worker.
+      void chrome.tabs.get(slot.tabId).then(tab => {
+        if (slot.userNavigation === attempt) confirmUserNavigation(slot, tab.url);
+      }).catch(() => {});
+    } else if (slot.userNavigation?.document === sender.documentId && slot.userNavigation?.id === message.id) {
+      slot.userNavigation = undefined;
+    }
     return false;
   }
   if (sender.url !== chrome.runtime.getURL('popup.html')) return false;

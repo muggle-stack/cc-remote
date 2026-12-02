@@ -1828,8 +1828,14 @@ class AntigravityRuntime:
     async def permission(self, ctx, identity, params):
         tool = params.get("toolCall")
         tool = tool if isinstance(tool, dict) else {}
-        tools = ctx.sdk.tools
-        direct_question = tools is not None and tools.owns_question(tool.get("name"))
+        handle = ctx.sdk
+        tools = handle.tools
+        tool_name = tool.get("name")
+        direct_question = tools is not None and tools.owns_question(tool_name)
+        # The extension requires a user-connected Chrome profile, a granted
+        # site and an owned task tab. Only this session's built-in MCP mount
+        # can use that approval path in Auto mode.
+        direct_browser = handle.permission_mode == "auto" and tools is not None and tools.owns_browser_tool(tool_name)
         labels = {}
         options = []
         for option in records(params.get("options")):
@@ -1837,7 +1843,7 @@ class AntigravityRuntime:
             kind = text(option.get("kind"), 32)
             if not option_id or kind not in {"allow_once", "allow_always", "reject_once", "reject_always"}:
                 continue
-            if direct_question and kind == "allow_once":
+            if kind == "allow_once" and (direct_question or direct_browser):
                 return {"outcome": {"outcome": "selected", "optionId": option_id}}
             label = text(option.get("name"), 480) or kind
             if label in labels:
