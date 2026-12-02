@@ -1,7 +1,7 @@
 import type { Engine } from "./protocol";
 import type { ResponseProcessSummary } from "./protocol";
 import type { Block, ProcessBlock, TextBlock, Turn } from "./domain/conversation";
-import { finalTextBlocks } from "./process-blocks";
+import { finalTextBlocks } from "./process-blocks.ts";
 import { isReturnReceipt, isSyntheticReturnReceipt, returnedAgents, hasParentContinuation, returnAnchorIds } from "./agent-returns.ts";
 
 export interface AssistantContinuation {

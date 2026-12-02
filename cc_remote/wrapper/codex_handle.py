@@ -6563,9 +6563,11 @@ class CodexHandle:
                     return
                 await self._respond_error(rid, -32000, "remote interaction callback unavailable")
                 return
+            # A native question remains answerable while app-server owns the
+            # request. Its resolution or disconnect cancels this callback.
+            timeout = None if method == "item/tool/requestUserInput" else _APPROVAL_TIMEOUT
             try:
-                result = await asyncio.wait_for(
-                    callback(method, params), timeout=_APPROVAL_TIMEOUT)
+                result = await asyncio.wait_for(callback(method, params), timeout=timeout)
             except asyncio.TimeoutError:
                 if self._using_daemon_proxy:
                     return

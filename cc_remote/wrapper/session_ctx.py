@@ -92,7 +92,8 @@ class PendingAskState:
     ``event`` is an unsequenced template: it never enters the replay ring and
     is copied independently for the original live emit and every eligible
     client Hello.  ``deadline`` is the original monotonic deadline and is never
-    recomputed by reconnects.
+    recomputed by reconnects. Native Codex questions follow app-server
+    resolution and carry no local deadline.
     """
 
     event: AskUser
@@ -101,7 +102,7 @@ class PendingAskState:
     allow_text: bool
     multi_select: bool
     created_at: float
-    deadline: float
+    deadline: float | None
     target: Optional[str] = None
 
 

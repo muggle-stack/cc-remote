@@ -1,8 +1,12 @@
 export type SessionAuthResult = "authenticated" | "unauthorized" | "unavailable";
+export type SessionIdentity =
+  | { status: "authenticated"; username: string | null | undefined }
+  | { status: "unauthorized" | "unavailable" };
 
 export interface SessionResponse {
   readonly ok: boolean;
   readonly status: number;
+  json?: () => Promise<unknown>;
 }
 
 export type SessionFetch = (
@@ -59,6 +63,25 @@ export async function probeSession(
 
 export function shouldReconnectAfterSessionProbe(result: SessionAuthResult): boolean {
   return result !== "unauthorized";
+}
+
+export async function probeSessionIdentity(
+  fetchSession: SessionFetch = (input, init) => fetch(input, init),
+  timeoutMs = SESSION_CHECK_TIMEOUT_MS,
+): Promise<SessionIdentity> {
+  let username: string | null | undefined;
+  const status = await probeSession(async (input, init) => {
+    const response = await fetchSession(input, init);
+    if (response.ok && response.json) {
+      const session = await response.json().catch(() => undefined);
+      if (session && typeof session === "object" && "username" in session
+          && (session.username === null || typeof session.username === "string")) {
+        username = session.username;
+      }
+    }
+    return response;
+  }, timeoutMs);
+  return status === "authenticated" ? { status, username } : { status };
 }
 
 export function clearLegacyAuthMarkers(
