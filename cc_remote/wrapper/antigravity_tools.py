@@ -14,6 +14,7 @@ from mcp import types
 from mcp.shared.message import SessionMessage
 from pydantic import ValidationError
 
+from cc_remote import chrome_browser
 from cc_remote.session_messages import make_server, reference
 from cc_remote.wrapper.artifact_inspection import make_artifact_server
 from cc_remote.wrapper.ask import ASK_USER_TOOL, make_ask_server
@@ -60,6 +61,9 @@ class AntigravityTools:
         ]
         if self.machine._session_messages is not None and self.machine._session_messages.enabled:
             servers.append(make_server(self.message))
+        browser_state = chrome_browser.installed_state()
+        if browser_state is not None:
+            servers.append(chrome_browser.mcp_server(browser_state, authorize=self.active_context))
         commands = []
         for server in servers:
             path = Path(self.directory.name) / f"{server.name}.sock"

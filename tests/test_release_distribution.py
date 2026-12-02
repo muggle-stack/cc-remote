@@ -167,6 +167,13 @@ def test_release_bundles_are_deterministic_and_role_scoped(
     assert not any("/tests/" in name for name in members)
     assert not any(name.endswith("/.env") for name in members)
     assert not any("/node_modules/" in name for name in members)
+    chrome = f"{prefix}/integrations/chrome-browser"
+    if role == "wrapper" and system == "darwin":
+        assert {name for name in members if name.startswith(f"{chrome}/")} == {
+            f"{chrome}/{name}" for name in ("manifest.json", "worker.js", "content.js", "popup.html", "popup.js")
+        }
+    else:
+        assert not any(name.startswith(f"{chrome}/") for name in members)
 
     if role == "relay":
         assert f"{prefix}/web/dist/index.html" in members

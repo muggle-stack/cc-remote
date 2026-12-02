@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>cc-remote Browser</title>
+<style>
+  :root { color-scheme: dark; font: 14px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; }
+  body { width: 320px; margin: 0; padding: 14px; background: #171821; color: #ececf8; }
+  h1, h2 { margin: 0; font-size: 14px; }
+  h2 { margin-top: 16px; }
+  header, form, li { display: flex; gap: 6px; align-items: center; }
+  header, li { justify-content: space-between; }
+  #status, #message { margin: 7px 0; color: #b3b3c9; }
+  button, input { color: inherit; font: inherit; border: 1px solid #3a3c55; border-radius: 7px; background: #232534; padding: 5px 8px; }
+  button { cursor: pointer; white-space: nowrap; }
+  input { flex: 1; min-width: 0; }
+  form, ul { margin: 6px 0 0; }
+  ul { padding: 0; }
+  li { font-size: 12px; overflow-wrap: anywhere; margin: 4px 0; }
+</style>
+<header><h1>cc-remote Browser</h1><button id="connect">连接</button></header>
+<p id="status" role="status">未连接</p>
+<h2>已授权站点</h2>
+<form id="grant"><input id="site" type="url" placeholder="https://example.com" aria-label="站点网址" required><button>授权</button></form>
+<ul id="sites"></ul>
+<p id="message" role="status"></p>
+<script src="popup.js"></script>
+</html>
