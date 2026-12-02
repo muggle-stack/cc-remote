@@ -754,6 +754,9 @@ async function mockRightPanelRelay(
   let emit: (message: PanelRelayEvent) => void = () => {
     throw new Error("layout relay has not connected");
   };
+  let closeSocket = (_code: number): void => {
+    throw new Error("layout relay has not connected");
+  };
   await page.addInitScript(({ visible, engine, parentSid }) => {
     localStorage.setItem("cc_remote_engine", engine);
     localStorage.setItem("cc_remote_machine", "layout-machine");
@@ -767,13 +770,14 @@ async function mockRightPanelRelay(
     }
   }, { visible, engine, parentSid });
   await page.route("**/api/**", (route) => route.fulfill({ status: 404 }));
-  await page.route("**/api/session", (route) => route.fulfill({ json: {} }));
+  await page.route("**/api/session", (route) => route.fulfill({ json: { username: null } }));
   await page.route("**/api/viewers/pages", (route) => route.fulfill({ json: { pages: [] } }));
   await page.route("**/api/devices", (route) => route.fulfill({ json: {
     devices,
   } }));
   await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
     connections.push(socket.url());
+    closeSocket = code => { void socket.close({ code }); };
     const machineId = new URL(socket.url()).searchParams.get("machine") ?? "default";
     const machineParentSid = sessionIdForMachine?.(machineId) ?? parentSid;
     emit = (message) => socket.send(JSON.stringify({
@@ -885,7 +889,8 @@ async function mockRightPanelRelay(
         client_id: String(command.client_id), cmd_id: String(command.cmd_id) });
     });
   });
-  return { commands, connections, emit: (message: PanelRelayEvent) => emit(message) };
+  return { commands, connections, emit: (message: PanelRelayEvent) => emit(message),
+    disconnect: (code: number) => closeSocket(code) };
 }
 
 test("running Codex shows progress before its current turn binding is restored", async ({ page }) => {
@@ -5073,6 +5078,71 @@ test(`manual compact stays inline, keeps the existing spark and accepts the next
 });
 }
 
+test("turn regressions keep the Codex working spark on a steer through a history gap", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
+  const sid = "layout-parent";
+  const generation = "layout-generation";
+  const task = "steered-native-task";
+  const firstId = "first-user-item";
+  const steeredId = "steered-user-item";
+  const firstPrompt = "Run the checks";
+  const steerPrompt = "Include the new checks";
+  const historyReads = () => relay.commands.filter(c =>
+    c.type === "get_history" && c.session_id === sid).length;
+  await page.goto("/");
+  await expect.poll(historyReads).toBeGreaterThan(0);
+  relay.emit({ type: "user_msg", sid, seq: 1, msg_id: firstId,
+    client_msg_id: "first-browser-input", prompt: firstPrompt });
+  relay.emit({ type: "state", sid, seq: 2, state: "running", msg_id: firstId });
+  relay.emit({ type: "turn_binding", sid, seq: 3,
+    turn_id: task, msg_id: "first-browser-input" });
+  const original = page.locator(`[data-turn-id="${firstId}"]`);
+  await expect(original.locator(".turn-working")).toBeVisible();
+
+  const steeredHistory = (
+    buildSeq: number, liveSeq: number,
+  ): PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> => ({
+    type: "history", sid, session_id: sid, revision: "steered-history", generation,
+    build_seq: buildSeq, live_seq: liveSeq, authoritative: true, in_progress: true,
+    detail: "summary", events: [], has_more: false, newest_id: steeredId,
+    turns: [{
+      id: firstId, clientMsgId: "first-browser-input", prompt: firstPrompt,
+      blocks: [], done: true, detailEventCount: 0, detailLoaded: false,
+    }, {
+      id: steeredId, clientMsgId: "steered-browser-input", prompt: steerPrompt,
+      forkPointId: task, blocks: [], done: false, detailEventCount: 0, detailLoaded: false,
+    }],
+  });
+  const steered = page.locator(`[data-turn-id="${steeredId}"]`);
+  const assertSteeredSpark = async () => {
+    await expect(steered.locator(".turn-working")).toBeVisible();
+    await expect(page.locator(".turn-working")).toHaveCount(1);
+  };
+  // The other browser accepted a steer while this client missed its receipt.
+  relay.emit(steeredHistory(1, 4));
+  await assertSteeredSpark();
+  const readsBeforeReplay = historyReads();
+  relay.emit({ type: "replay_start", sid, generation, from_seq: 5, to_seq: 9,
+    truncated: true });
+  relay.emit({ type: "replay_end", sid, to_seq: 9, truncated: true });
+  await expect.poll(historyReads).toBeGreaterThan(readsBeforeReplay);
+  await assertSteeredSpark();
+  const readsBeforeCandidate = historyReads();
+  relay.emit(steeredHistory(2, 9));
+  await expect.poll(historyReads).toBeGreaterThan(readsBeforeCandidate);
+  await assertSteeredSpark();
+  const confirmed = steeredHistory(3, 9);
+  confirmed.turns!.unshift({
+    id: "earlier-history", prompt: "Previously completed checks",
+    ts: 1000, blocks: [], done: true, detailEventCount: 0, detailLoaded: false,
+  });
+  relay.emit(confirmed);
+  await expect(page.getByText("Previously completed checks", { exact: true })).toBeVisible();
+  await assertSteeredSpark();
+  relay.emit({ type: "state", sid, seq: 10, state: "idle" });
+  await expect(page.locator(".turn-working")).toHaveCount(0);
+});
+
 for (const staleProcess of [false, true]) {
 test(`turn regressions compaction steer clears phantom detail failure across history and reload (${staleProcess ? "foreign process" : "clock only"})`, async ({ page }, testInfo) => {
   const seedTurns: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]> = [{
@@ -7855,6 +7925,46 @@ test("native question keeps custom headings and text-only Codex answers", async 
     ]);
 });
 
+test("native Codex question lets users change their choice before submitting", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", parentState: "running" });
+  await page.goto("/");
+  await expect(page.locator(".composer textarea")).toBeEnabled();
+  const question = {
+    header: "部署环境", question: "选哪个环境？", allow_text: true,
+    options: [{ label: "开发" }, { label: "测试" }],
+  };
+  relay.emit({ type: "ask_user", sid: "layout-parent", seq: 1, ask_id: "codex-ask",
+    ...question, questions: [question] });
+  const dialog = page.getByRole("dialog", { name: "操作确认" });
+  const first = dialog.getByRole("button", { name: "开发", exact: true });
+  const second = dialog.getByRole("button", { name: "测试", exact: true });
+  const input = dialog.getByRole("textbox", { name: "输入回答" });
+  const submit = dialog.getByRole("button", { name: "提交回答", exact: true });
+  const answers = () => relay.commands.filter(command => command.type === "answer_question");
+
+  await first.click();
+  await expect(first).toHaveAttribute("aria-pressed", "true");
+  await second.click();
+  await expect(first).toHaveAttribute("aria-pressed", "false");
+  await expect(second).toHaveAttribute("aria-pressed", "true");
+  expect(answers()).toEqual([]);
+
+  await input.click();
+  await expect(second).toHaveAttribute("aria-pressed", "false");
+  await expect(submit).toBeDisabled();
+  await input.fill("其他环境");
+  await first.click();
+  await expect(input).toHaveValue("");
+  await expect(first).toHaveAttribute("aria-pressed", "true");
+  expect(answers()).toEqual([]);
+  await submit.click();
+  await expect.poll(() => answers().map(({ sid, ask_id, answers }) => ({ sid, ask_id, answers })))
+    .toEqual([{ sid: "layout-parent", ask_id: "codex-ask", answers: ["开发"] }]);
+  await expect(dialog).toBeVisible();
+  relay.emit({ type: "ask_user_closed", sid: "layout-parent", seq: 2, ask_id: "codex-ask", reason: "answered" });
+  await expect(dialog).toHaveCount(0);
+});
+
 for (const cover of ["agent", "diff"] as const) {
   test(`right panel visibility keeps parent questions answerable behind ${cover}`, async ({
     page,
@@ -9322,7 +9432,7 @@ test("Claude settings does not expose Codex usage activity", async ({ page }) =>
   await expect(page.getByRole("button", { name: /通知/ })).toBeVisible();
 });
 
-test("compact settings and pinned question open, persist and jump to older history", async ({ page, isMobile }, testInfo) => {
+test("compact settings and pinned question survive re-login and jump to older history", async ({ page, isMobile }, testInfo) => {
   if (!isMobile) await page.setViewportSize({ width: 1280, height: 800 });
   const sid = "layout-parent";
   const turnId = "pinned-original";
@@ -9337,6 +9447,7 @@ test("compact settings and pinned question open, persist and jump to older histo
   ] };
   const recent = { id: "recent-question", prompt: "稍后提交的新任务", done: true, blocks: [] };
   let advanced = false;
+  let authenticated = true;
   const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true,
     historyReply: command => {
       const target = String(command.session_id);
@@ -9347,6 +9458,13 @@ test("compact settings and pinned question open, persist and jump to older histo
         events: [], turns: target === sid ? [data] : [], authoritative: true,
         oldest_id: data.id, newest_id: data.id, has_more: target === sid && advanced && !before };
     },
+  });
+  await page.route("**/api/session", route => authenticated
+    ? route.fulfill({ json: { username: null } })
+    : route.fulfill({ status: 401, json: { ok: false } }));
+  await page.route("**/api/login", route => {
+    authenticated = true;
+    return route.fulfill({ json: { ok: true } });
   });
   await page.addInitScript(platform => Object.defineProperty(navigator, "platform", { configurable: true, value: platform }),
     isMobile ? "Linux x86_64" : "MacIntel");
@@ -9381,8 +9499,13 @@ test("compact settings and pinned question open, persist and jump to older histo
   }
 
   advanced = true;
-  await page.evaluate(async () => { await (await import("/src/cache.ts")).clearCache(); });
+  authenticated = false;
+  const password = page.getByPlaceholder("访问密码");
+  relay.disconnect(1008);
+  await expect(password).toBeVisible();
   await page.reload();
+  await password.fill("test-password");
+  await password.press("Enter");
   await expect(page.getByText(recent.prompt, { exact: true })).toBeVisible();
   await expect(row).toHaveCount(0);
   await page.keyboard.press(shortcut);

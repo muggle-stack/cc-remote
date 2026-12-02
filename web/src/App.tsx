@@ -51,7 +51,7 @@ import {
   type PreviewAuthorizationState,
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
-import { clearPinnedTurns, matchesPinnedTurn, pinnedTurnsShortcut, turnPinScope, usePinnedTurns, type PinnedTurn } from "./turn-pins";
+import { clearAccountPinnedTurns, clearPinnedTurns, matchesPinnedTurn, pinnedTurnsShortcut, turnPinScope, usePinnedTurns, type PinnedTurn } from "./turn-pins";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
 import { Icon } from "./icons";
@@ -121,7 +121,7 @@ import {
   shortSessionId,
   updateScopedSessionLifecycle,
 } from "./session-list";
-import { clearLegacyAuthMarkers, probeSession } from "./session-auth";
+import { clearLegacyAuthMarkers, probeSessionIdentity } from "./session-auth";
 import {
   nextActiveDetailRequest,
   nextAutoLoadDetailTurn,
@@ -396,6 +396,8 @@ export default function App() {
   const [space, setSpace] = useState<Space>(initialSpacesRef.current[initialEngineRef.current]);
   const spacesByEngineRef = useRef<Record<Engine, Space>>(initialSpacesRef.current);
   const [authed, setAuthed] = useState(false);
+  const [pinAccount, setPinAccount] = useState<string | null>();
+  const [authCheck, recheckAuth] = useReducer((value: number) => value + 1, 0);
   const [voiceConfig, setVoiceConfig] = useState<{ transcription: boolean; speech: boolean } | null>(null);
   useEffect(() => {
     setVoiceConfig(null);
@@ -1087,8 +1089,8 @@ export default function App() {
   const focusedSid = state.focusedSid;
   const visibleParentSid = state.newChat || previousMachineRef.current !== machineId
     ? null : focusedSid;
-  const pinScope = authed && visibleParentSid && !visibleParentSid.startsWith("tmp-")
-    ? turnPinScope(machineId, space, engine, visibleParentSid) : null;
+  const pinScope = authed && pinAccount !== undefined && visibleParentSid && !visibleParentSid.startsWith("tmp-")
+    ? turnPinScope(machineId, space, engine, visibleParentSid, pinAccount) : null;
   const pinsShowing = !!pinScope && pinnedPanel?.scope === pinScope && rightView === "pins";
   // DSH forks persist natively and cannot yet be deleted. Keep the side-chat
   // implementation dormant, including any retained panel visibility.
@@ -1845,24 +1847,24 @@ export default function App() {
     let timer: number | null = null;
     let backoff = 1000;
     const check = async () => {
-      const result = await probeSession();
+      const result = await probeSessionIdentity();
       if (cancelled) return;
-      if (result === "unavailable") {
+      if (result.status === "unavailable") {
         setAuthReady(false);
         timer = window.setTimeout(check, backoff);
         backoff = Math.min(backoff * 2, 5000);
         return;
       }
-      if (result === "unauthorized") {
+      if (result.status === "unauthorized") {
         clearLegacyAuthMarkers(localStorage);
-        // Do not expose the login form until prior-session prompts and
-        // attachments are gone. A fast login must not race cache hydration.
-        clearPinnedTurns();
+        // Clear transient history and attachments before a new login can
+        // hydrate the cache. Account-scoped bookmarks survive reauthentication.
         try { await import("./cache").then((module) => module.clearCache()); }
         catch { /* best-effort local cleanup */ }
         if (cancelled) return;
       }
-      setAuthed(result === "authenticated");
+      setPinAccount(result.status === "authenticated" ? result.username : undefined);
+      setAuthed(result.status === "authenticated");
       setAuthReady(true);
     };
     void check();
@@ -1870,7 +1872,7 @@ export default function App() {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, []);
+  }, [authCheck]);
 
   useEffect(() => {
     if (!authed) {
@@ -3853,7 +3855,9 @@ export default function App() {
               composerDraftsRef.current.delete(composerDraftKey(
                 machineId, listedSpace, msg.engine, deletion.sid,
               ));
-              clearPinnedTurns(turnPinScope(machineId, listedSpace, msg.engine, deletion.sid));
+              if (pinAccount !== undefined) {
+                clearPinnedTurns(turnPinScope(machineId, listedSpace, msg.engine, deletion.sid, pinAccount));
+              }
               invalidateHistoryPageScopes(deletion.sid);
               if (forkFocusLeaseRef.current?.childSessionId === deletion.sid) {
                 clearForkFocusLease(false);
@@ -4255,9 +4259,9 @@ export default function App() {
           setCompletionReceipts({});
           btwCompletionsRef.current.clear();
           dispatch({ type: "reset" });
+          setPinAccount(undefined);
           setAuthed(false);
           void (async () => {
-            clearPinnedTurns();
             try { await import("./cache").then((module) => module.clearCache()); }
             catch { /* best-effort local cleanup */ }
             setAuthReady(true);
@@ -4355,6 +4359,7 @@ export default function App() {
     installBrowseHistoryPage,
     invalidateHistoryPageScopes,
     machineId,
+    pinAccount,
     persistGoalUiPreferences,
     requestHistory,
     requestSkillCatalog,
@@ -5021,7 +5026,11 @@ export default function App() {
 
   if (!authed) {
     return <Suspense fallback={<div className="login" aria-busy="true">正在加载登录页面…</div>}><LoginForm
-      onLogin={() => { dispatch({ type: "reset" }); setAuthed(true); }} theme={theme} onToggleTheme={toggleTheme} /></Suspense>;
+      onLogin={() => {
+        dispatch({ type: "reset" });
+        setAuthReady(false);
+        recheckAuth();
+      }} theme={theme} onToggleTheme={toggleTheme} /></Suspense>;
   }
 
   const runtimeIsReadOnly = (sid: string): boolean => {
@@ -6177,7 +6186,7 @@ export default function App() {
       // logout. The native shell retains a failed invalidation for next login.
       if (hasHarmonyPush()) void disableRemotePush();
       try { localStorage.removeItem(MANUAL_UNREAD_STORAGE); } catch { /* Private browsing. */ }
-      clearPinnedTurns();
+      if (pinAccount !== undefined) clearAccountPinnedTurns(pinAccount);
       await import("./cache").then((module) => module.clearCache());
       await historyPageCacheRef.current.clear();
       wsRef.current?.stop();
@@ -6216,6 +6225,7 @@ export default function App() {
       btwCompletionsRef.current.clear();
       dispatch({ type: "reset" });
       setRestoringSurfaceScope(null);
+      setPinAccount(undefined);
       setAuthed(false);
     } catch {
       dispatch({ type: "command_error", detail: "退出失败：服务暂不可用，请稍后重试" });
