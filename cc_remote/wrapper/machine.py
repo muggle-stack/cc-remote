@@ -12880,7 +12880,7 @@ class WrapperMachine:
                 # race under the same lock used by answers and close events.
                 now = asyncio.get_running_loop().time()
                 for ask_id, ask_state in tuple(ctx.pending_asks.items()):
-                    if now >= ask_state.deadline:
+                    if ask_state.deadline is not None and now >= ask_state.deadline:
                         await self._close_pending_ask_locked(
                             ctx,
                             ask_id,
@@ -21950,7 +21950,7 @@ class WrapperMachine:
         async with ctx.emit_lock:
             now = asyncio.get_running_loop().time()
             for ask_id, ask_state in tuple(ctx.pending_asks.items()):
-                if now >= ask_state.deadline:
+                if ask_state.deadline is not None and now >= ask_state.deadline:
                     await self._close_pending_ask_locked(
                         ctx, ask_id, reason="timeout")
 
@@ -26930,7 +26930,7 @@ class WrapperMachine:
             )
 
     async def _cancel_pending_asks(self, ctx: SessionContext) -> None:
-        """Wake prompt handlers so interrupt can drain instead of waiting 30m."""
+        """Wake prompt handlers so interrupt can drain."""
         async with ctx.emit_lock:
             for ask_id in tuple(ctx.pending_asks):
                 await self._close_pending_ask_locked(
@@ -27036,7 +27036,7 @@ class WrapperMachine:
         secret: bool = False,
         multi_select: bool = False,
         plan_document: str | None = None,
-        timeout: float = 30 * 60,
+        timeout: float | None = 30 * 60,
         ask_id: str | None = None,
         to: str | None = None,
         questions: list[AskQuestion] | None = None,
@@ -27101,7 +27101,7 @@ class WrapperMachine:
             else:
                 return cached_answer
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, timeout)
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
         fut: asyncio.Future[PendingAskResolution] = loop.create_future()
         state = PendingAskState(
             event=event.model_copy(deep=True),
@@ -27143,10 +27143,8 @@ class WrapperMachine:
                 multi_select=multi_select,
             )
             try:
-                resolution = await asyncio.wait_for(
-                    asyncio.shield(fut),
-                    timeout=max(0.0, deadline - loop.time()),
-                )
+                remaining = None if deadline is None else max(0.0, deadline - loop.time())
+                resolution = await asyncio.wait_for(asyncio.shield(fut), remaining)
             except asyncio.TimeoutError:
                 await self._close_pending_ask(
                     ctx,
@@ -27266,7 +27264,8 @@ class WrapperMachine:
         questions = params.get("questions")
         if not isinstance(questions, list) or not 1 <= len(questions) <= 3:
             raise ValueError("requestUserInput requires 1-3 questions")
-        answers: dict[str, dict[str, list[str]]] = {}
+        question_ids: list[str] = []
+        card_questions: list[AskQuestion] = []
         for question in questions:
             if not isinstance(question, dict):
                 raise ValueError("invalid requestUserInput question")
@@ -27285,17 +27284,20 @@ class WrapperMachine:
             # The wire question card requires either 2+ choices or a text box.
             # A one-option server payload is still answerable through text.
             allow_text = bool(question.get("isOther")) or len(options) < 2
-            answer = await self._on_ask_optional(
-                ctx, prompt, options, header=str(question.get("header") or "")[:512] or None,
-                allow_text=allow_text, secret=bool(question.get("isSecret")))
-            if answer is None:
-                return {"answers": {}}
-            if isinstance(answer, list):
-                answer_values = answer
-            else:
-                answer_values = [answer]
-            answers[question_id] = {"answers": answer_values}
-        return {"answers": answers}
+            question_ids.append(question_id)
+            card_questions.append(AskQuestion(
+                question=prompt, options=options,
+                header=str(question.get("header") or "")[:512] or None,
+                allow_text=allow_text, secret=bool(question.get("isSecret")),
+            ))
+        try:
+            answers = await self._on_ask_batch(ctx, card_questions, timeout=None)
+        except AskUnavailable:
+            return {"answers": {}}
+        return {"answers": {
+            question_id: {"answers": answer if isinstance(answer, list) else [answer]}
+            for question_id, answer in zip(question_ids, answers, strict=True)
+        }}
 
     async def _on_codex_mcp_elicitation(self, ctx: SessionContext,
                                         params: dict) -> dict:
@@ -27518,7 +27520,7 @@ class WrapperMachine:
                 )
                 return await reject_locked(
                     ERR_AUTH, "该交互问题不属于当前客户端")
-            if asyncio.get_running_loop().time() >= state.deadline:
+            if state.deadline is not None and asyncio.get_running_loop().time() >= state.deadline:
                 await self._close_pending_ask_locked(
                     ctx,
                     cmd.ask_id,

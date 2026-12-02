@@ -578,7 +578,7 @@ async def test_a_slow_snapshot_does_not_reopen_an_answered_question():
         await asyncio.wait_for(read.wait(), 2)
         assert (
             await machine._handle_answer_question(
-                AnswerQuestion(sid=ctx.key, ask_id=pending.ask_id, answer="项目目录")
+                AnswerQuestion(sid=ctx.key, ask_id=pending.ask_id, answers=["项目目录"])
             )
             is None
         )
@@ -1050,7 +1050,7 @@ async def test_question_receipts_stay_visible_after_the_question_leaves_the_late
                     AnswerQuestion(
                         sid=ctx.key,
                         ask_id=ask_id,
-                        answer="项目目录",
+                        answers=["项目目录"],
                     )
                 )
                 is None
