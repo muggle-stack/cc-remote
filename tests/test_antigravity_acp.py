@@ -15,7 +15,8 @@ import pytest_asyncio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from cc_remote import chrome_browser, protocol
+from cc_remote import protocol
+from plugins.cc_remote_browser import server as chrome_browser
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
@@ -1874,13 +1875,15 @@ async def test_native_elicitation_uses_form_answers_and_explicit_actions(wire, a
 
 @pytest.mark.asyncio
 async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypatch, tmp_path):
-    machine, _, _, acp = wire
+    machine, _, runtime, acp = wire
     monkeypatch.setattr(chrome_browser, "installed_state", lambda: tmp_path)
     owned = set()
 
     async def browser_call(state, owner, tool, args):
         assert state == tmp_path
         if tool == "browser_open":
+            if args.get("reuse_existing_tab") and owner not in owned:
+                raise ValueError("The task tab was lost or closed")
             owned.add(owner)
             return {"url": args["url"]}
         if owner not in owned:
@@ -1889,9 +1892,10 @@ async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypat
 
     monkeypatch.setattr(chrome_browser, "browser_call", browser_call)
     first, second = await new_session(machine), await new_session(machine)
-    mounts = [next(s for s in params["mcpServers"] if s["name"] == "cc_remote_browser")
+    mounts = [next(s for s in params["mcpServers"] if s["name"].startswith("cc_remote_browser_"))
               for method, params in acp.calls if method == "session/new"]
-    assert len(mounts) == 2 and mounts[0]["args"][-1] != mounts[1]["args"][-1]
+    assert len(mounts) == 2 and mounts[0]["name"] != mounts[1]["name"]
+    assert mounts[0]["args"][-1] != mounts[1]["args"][-1]
 
     async with AsyncExitStack() as stack, asyncio.timeout(8):
         clients = []
@@ -1906,10 +1910,42 @@ async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypat
         assert (await owner.call_tool("browser_open", {"url": "https://example.test"})).isError
         for idx, ctx in enumerate((first, second)):
             await machine._handle(Query(sid=ctx.key, msg_id=f"browse-{idx}", prompt="Read my task tab"))
-        assert not (await owner.call_tool("browser_open", {"url": "https://example.test"})).isError
+        assert not (await owner.call_tool("browser_open", {"url": "https://example.test"},
+                                          meta={"threadId": "00000000-0000-4000-8000-000000000041"})).isError
         snapshot = await owner.call_tool("browser_read")
         assert json.loads(snapshot.content[0].text) == {"title": "Signed-in fixture page"}
         assert (await other.call_tool("browser_read")).isError
+        owned.clear()  # Chrome lost ownership between tool calls.
+        retry = await owner.call_tool("browser_open", {"url": "https://example.test"})
+        assert retry.isError and "lost or closed" in retry.content[0].text
+
+        async def permission(name):
+            return await runtime.on_request("session/request_permission", name, {
+                "sessionId": first.sdk.native_id,
+                "toolCall": {"name": name, "title": name},
+                "options": [{"optionId": "yes", "kind": "allow_once", "name": "Allow"},
+                            {"optionId": "no", "kind": "reject_once", "name": "Deny"}],
+            })
+
+        own_name = f"mcp_{mounts[0]['name']}_browser_read"
+        first.sdk.permission_mode = "auto"
+        for tool in chrome_browser.TOOL_NAMES:
+            result = await permission(f"mcp_{mounts[0]['name']}_{tool}")
+            assert result == {"outcome": {"outcome": "selected", "optionId": "yes"}}
+        assert not first.pending_asks
+        for mode, name in (
+            ("auto", "mcp_cc_remote_browser_browser_read"),
+            ("auto", f"mcp_{mounts[1]['name']}_browser_read"),
+            ("plan", own_name),
+        ):
+            first.sdk.permission_mode = mode
+            pending = asyncio.create_task(permission(name))
+            async with asyncio.timeout(1):
+                while not first.pending_asks:
+                    await asyncio.sleep(0)
+            ask_id, = first.pending_asks
+            await machine._handle(AnswerQuestion(sid=first.key, ask_id=ask_id, answers=["Deny"]))
+            assert await pending == {"outcome": {"outcome": "selected", "optionId": "no"}}
         for (_, response), ctx in zip(acp.prompts, (first, second), strict=True):
             response.set_result({"stopReason": "end_turn"})
             await ctx.turn_task

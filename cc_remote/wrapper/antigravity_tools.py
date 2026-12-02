@@ -14,10 +14,10 @@ from mcp import types
 from mcp.shared.message import SessionMessage
 from pydantic import ValidationError
 
-from cc_remote import chrome_browser
 from cc_remote.session_messages import make_server, reference
 from cc_remote.wrapper.artifact_inspection import make_artifact_server
 from cc_remote.wrapper.ask import ASK_USER_TOOL, make_ask_server
+from plugins.cc_remote_browser import server as chrome_browser
 
 _STDIO = Path(__file__).resolve().with_name("antigravity_mcp_stdio.py")
 _MAX_FRAME = 4 * 1024 * 1024
@@ -36,6 +36,7 @@ class AntigravityTools:
         # The permission exception must point to this mount, even when the
         # local agy settings define a server with the standard name.
         self.ask_server_name = f"cc-remote-ask-{uuid4().hex[:16]}"
+        self.browser_server_name: str | None = None
         # A short path fits the Unix socket address limit on macOS.
         self.directory = TemporaryDirectory(dir="/tmp", prefix="ccr-agy-")
         self.listeners: list[asyncio.Server] = []
@@ -63,7 +64,11 @@ class AntigravityTools:
             servers.append(make_server(self.message))
         browser_state = chrome_browser.installed_state()
         if browser_state is not None:
+            self.browser_server_name = f"cc_remote_browser_{uuid4().hex[:16]}"
             servers.append(chrome_browser.mcp_server(browser_state, authorize=self.active_context))
+        mount_names = {"cc-remote-ask": self.ask_server_name}
+        if self.browser_server_name is not None:
+            mount_names["cc_remote_browser"] = self.browser_server_name
         commands = []
         for server in servers:
             path = Path(self.directory.name) / f"{server.name}.sock"
@@ -76,7 +81,7 @@ class AntigravityTools:
             self.listeners.append(listener)
             path.chmod(0o600)
             commands.append({
-                "name": self.ask_server_name if server.name == "cc-remote-ask" else server.name,
+                "name": mount_names.get(server.name, server.name),
                 "command": sys.executable,
                 "args": ["-I", "-B", str(_STDIO), str(path)], "env": [],
             })
@@ -175,7 +180,16 @@ class AntigravityTools:
         return self.ctx, turn
 
     def owns_question(self, tool: object) -> bool:
-        if self.handle is None or tool != f"mcp_{self.ask_server_name}_{ASK_USER_TOOL}":
+        return tool == f"mcp_{self.ask_server_name}_{ASK_USER_TOOL}" and self._active()
+
+    def owns_browser_tool(self, tool: object) -> bool:
+        if self.browser_server_name is None or not isinstance(tool, str):
+            return False
+        prefix = f"mcp_{self.browser_server_name}_"
+        return tool.startswith(prefix) and tool[len(prefix):] in chrome_browser.TOOL_NAMES and self._active()
+
+    def _active(self) -> bool:
+        if self.handle is None:
             return False
         try:
             self.require_active(self.handle.turn)
