@@ -1330,6 +1330,41 @@ function remapExplicitLiveTaskOwner(
     : null;
 }
 
+/** Recover a missed steer receipt from two distinct user rows in one current
+ * Codex task. The native task id alone cannot identify the visible segment. */
+function recoverCodexSteeredHistoryOwner(
+  runtime: SessionRuntime,
+  sourceTurns: Turn[],
+  turns: Turn[],
+  newestId: string | null | undefined,
+  seq: number,
+): SessionRuntime["liveOwner"] {
+  const owner = runtime.liveOwner;
+  const pending = runtime.pendingLiveBinding;
+  const binding = pending?.generation === runtimeOrderingGeneration(runtime)
+    ? pending : null;
+  if (!owner || !newestId
+      || seq < Math.max(owner.seq, runtime.historyLiveSeq, binding?.seq ?? 0)) return null;
+  const predecessors = sourceTurns.filter(turn =>
+    turnHasIdentityAlias(turn, owner.turnId));
+  const heads = sourceTurns.filter(turn => turnHasIdentityAlias(turn, newestId));
+  if (predecessors.length !== 1 || heads.length !== 1) return null;
+  const [previous] = predecessors;
+  const [head] = heads;
+  const task = head.forkPointId;
+  if (!task || !head.clientMsgId || head.done || !previous.done
+      || turnsShareIdentityAlias(previous, head)
+      || sourceTurns.indexOf(previous) >= sourceTurns.indexOf(head)) return null;
+  if (binding && (binding.turnId !== task
+      || !turnHasIdentityAlias(previous, binding.msgId))) return null;
+  if (!binding && !turnHasExactNativeTerminalId(previous, task)
+      && !runtime.turns.some(turn => turnHasIdentityAlias(turn, owner.turnId)
+        && turnHasExactNativeTerminalId(turn, task))) return null;
+  const resolved = turns.filter(turn => turnHasIdentityAlias(turn, newestId));
+  return resolved.length === 1 && !resolved[0].done
+    ? { turnId: resolved[0].id, seq } : null;
+}
+
 function remapTurnProvenanceIds(
   ids: readonly string[],
   previousTurns: readonly Turn[],
@@ -2078,34 +2113,42 @@ function unfinishedLiveTail(turns: Turn[], hydratedCacheTurnIds: string[]): Turn
 /** Preserve the one browser-owned row which a later replay gap cannot rebuild.
  *
  * A truncated suffix is authoritative for neither completed history nor the
- * user boundary which may already have fallen out of the ring. The browser's
- * still-pending Query id, or the wrapper's same-generation TurnBinding, is an
- * exact connection-local proof for that one unfinished row. Carrying anything
- * else across the destructive recovery boundary would resurrect rolled-back
- * cache rows or conflate separate steer segments which share a native task. */
+ * user boundary which may already have fallen out of the ring. Keep the exact
+ * pending query/binding or the confirmed Codex user segment of the same native
+ * task. A confirmed steer often no longer has a pending TurnBinding. */
 function recoverableSubmittedTurn(
   runtime: SessionRuntime,
   generation: string | null | undefined,
+  isCodex: boolean,
 ): Turn | undefined {
   const currentGeneration = runtimeOrderingGeneration(runtime);
   if (generation && currentGeneration && generation !== currentGeneration) {
     return undefined;
   }
   let ownerId = runtime.acceptancePending;
+  let confirmedCodexOwner = false;
   if (!ownerId) {
     const binding = runtime.pendingLiveBinding;
     const expectedGeneration = generation ?? currentGeneration;
-    if (!binding || runtime.state === "idle"
-        || binding.generation !== expectedGeneration
-        || binding.generation !== currentGeneration) {
-      return undefined;
+    if (binding && runtime.state !== "idle"
+        && binding.generation === expectedGeneration
+        && binding.generation === currentGeneration) {
+      ownerId = binding.msgId;
+    } else if (isCodex && generation != null && currentGeneration === generation
+        && runtime.state === "running" && !runtime.pendingHistoryRevision
+        && runtime.liveOwner && runtime.liveOwner.seq > 0) {
+      ownerId = runtime.liveOwner.turnId;
+      confirmedCodexOwner = true;
     }
-    ownerId = binding.msgId;
   }
   const owners = runtime.turns.filter((turn) =>
     !turn.done && turnHasIdentityAlias(turn, ownerId));
   if (owners.length !== 1) return undefined;
   const owner = owners[0];
+  if (confirmedCodexOwner
+      && (!owner.clientMsgId || !(owner.forkPointId || owner.liveTaskId))) {
+    return undefined;
+  }
   if (!owner.prompt && !owner.images?.length && !owner.files?.length) {
     return undefined;
   }
@@ -2175,10 +2218,10 @@ function findAuthoritativeActiveHistoryHead(
 
 function markTurnAsLive(
   runtime: SessionRuntime, turnId: string, liveEvent: boolean,
-  eventSeq?: number | null,
+  eventSeq?: number | null, updateOwner = true,
 ): void {
   if (!liveEvent) return;
-  if (runtime.legacyLiveFallbackBlocked) {
+  if (updateOwner && runtime.legacyLiveFallbackBlocked) {
     runtime.liveOwner = {
       turnId,
       seq: eventSeq != null
@@ -4821,6 +4864,12 @@ function reduceEvent(
           );
           boundHistoryOwner = bindingRuntime.liveOwner;
         }
+        if (!boundHistoryOwner && !compactBridgeOwner
+            && isCodexHistory && runningGeneration != null
+            && !e.error && !e.reset && !e.external && !base.external) {
+          boundHistoryOwner = recoverCodexSteeredHistoryOwner(
+            base, built.turns, turns, e.newest_id, e.live_seq);
+        }
       }
       // A later canonical terminal is sufficient to settle a shell which an
       // earlier running History reopened across a compact boundary. Do not
@@ -6028,6 +6077,8 @@ function reduceEvent(
         ? recoverableSubmittedTurn(
             state.runtimes[replaySid ?? ""] ?? createRuntime(),
             e.generation,
+            ownership?.engine === "codex" || state.sessions.some(session =>
+              session.session_id === replaySid && session.engine === "codex"),
           )
         : undefined;
       const pendingRuntime = state.runtimes[replaySid ?? ""];
@@ -6870,7 +6921,14 @@ function reduceEvent(
         }
         const detachedBackground = e.background === true && owner.done;
         if (!detachedBackground) {
-          markTurnAsLive(rt, owner.id, boundCompletedTurns, e.seq);
+          // A process item can keep reporting to its original segment after a
+          // steer. Update that item without moving the running task back there.
+          const active = owner.done && e.turn_id && rt.legacyLiveFallbackBlocked
+            ? findExplicitLiveTaskOwner(rt, turns) : undefined;
+          const updatesPredecessor = !!active && (active.forkPointId === e.turn_id
+            || active.liveTaskId === e.turn_id);
+          markTurnAsLive(rt, owner.id, boundCompletedTurns, e.seq,
+            !updatesPredecessor);
         }
         markTurnDetailAsLive(rt, owner.id, boundCompletedTurns);
         if (!block) {

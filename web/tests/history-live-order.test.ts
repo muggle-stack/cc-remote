@@ -653,6 +653,117 @@ try {
     v: 22, ts: 10, ...body,
   } as ServerEvent);
 
+  {
+    const sid = "codex-steer-recovery";
+    const generation = "steer-generation";
+    const revision = "steer-revision";
+    const task = "native-task";
+    const first: Turn = {
+      id: "native-first", clientMsgId: "browser-first", prompt: "Run the checks",
+      blocks: [{ kind: "process", item_id: "first-command", turn_id: task,
+        processKind: "command", title: "Run checks", phase: "start",
+        status: "running", done: false }],
+      done: true, ts: 1000, doneTs: 2000,
+    };
+    const steered: Turn = {
+      id: "native-steer", clientMsgId: "browser-steer",
+      prompt: "Include the new checks", blocks: [], done: false,
+      forkPointId: task, ts: 2000,
+    };
+    const base = {
+      ...initialState, focusedSid: sid,
+      sessions: [{ session_id: sid, engine: "codex" as const }],
+      runtimes: { [sid]: {
+        ...createRuntime(), state: "running", syncReady: true,
+        controlGeneration: generation, historyGeneration: generation,
+        historyRevision: revision, historyBuildSeq: 1, historyLiveSeq: 20,
+        historyNewestId: steered.id, historyHeadKnown: true,
+        lastLiveSeq: 20, lastNarrativeSeq: 20, lastLifecycleSeq: 20,
+        legacyLiveFallbackBlocked: true,
+        liveOwner: { turnId: first.clientMsgId!, seq: 20 },
+        pendingLiveBinding: {
+          msgId: first.clientMsgId!, turnId: task, seq: 20, generation,
+        },
+        turns: [first, steered],
+      } },
+    };
+    const history = (buildSeq: number, liveSeq: number, overrides = {}) => ({
+      type: "history", session_id: sid, revision, generation,
+      build_seq: buildSeq, live_seq: liveSeq, in_progress: true,
+      authoritative: true, detail: "summary", has_more: false, events: [],
+      oldest_id: first.id, newest_id: steered.id,
+      turns: [first, steered].map(turn => ({
+        ...turn, detailLoaded: false, detailEventCount: turn.blocks.length,
+      })),
+      ...overrides,
+    });
+    const update = (state: typeof base, body: Record<string, unknown>) =>
+      reduce(state, { type: "event", event: event({ sid, ...body }) });
+    const activeRows = (state: typeof base) => {
+      const runtime = state.runtimes[sid];
+      const view = displayHistoryProjection(state.historyRecovery, sid, runtime);
+      return activeTurnCandidateIds(view.turns, view.recovering
+        ? view.activeOwnerId : displayActiveTurnOwnerId(
+          runtime.liveOwner?.turnId, runtime.acceptancePending),
+      runtime.state === "running");
+    };
+    assert.deepEqual(activeRows(update(base, history(2, 19))), [first.id],
+      "a running page built before the live owner cannot move it");
+    assert.deepEqual(activeRows(update(base, history(2, 22, {
+      turns: [first, { ...steered, forkPointId: "different-task" }].map(turn => ({
+        ...turn, detailLoaded: false, detailEventCount: 0,
+      })),
+    }))), [first.id], "an unrelated open history row cannot claim an owner");
+
+    const withoutPendingBinding = {
+      ...base, runtimes: { [sid]: {
+        ...base.runtimes[sid], pendingLiveBinding: null,
+      } },
+    };
+    assert.deepEqual(activeRows(update(withoutPendingBinding, history(2, 22))),
+      [steered.id], "the two source rows can prove the steer without a pending binding");
+    let state = update(base, history(2, 22));
+    assert.deepEqual(activeRows(state), [steered.id],
+      "running History can confirm a newer steer when the live receipt was missed");
+    assert.equal(state.runtimes[sid].pendingLiveBinding, null,
+      "the old submitted binding cannot later re-open the predecessor");
+    state = update(state, {
+      type: "process", seq: 23, item_id: "first-command", turn_id: task,
+      kind: "command", phase: "end", status: "succeeded", title: "Run checks",
+    });
+    assert.deepEqual(activeRows(state), [steered.id],
+      "a late completion still updates its original item without reclaiming the spark");
+    assert.equal(state.runtimes[sid].turns[0].blocks[0].status, "succeeded");
+    const replayStart = {
+      type: "replay_start", generation, truncated: true, from_seq: 24, to_seq: 30,
+    };
+    state = update(state, replayStart);
+    assert.deepEqual(activeRows(state), [steered.id],
+      "truncated same-generation replay keeps the spark in the frozen steer row");
+    assert.deepEqual(state.runtimes[sid].turns.map((turn: Turn) => turn.id), [steered.id],
+      "the replay suffix retains just the exact active segment");
+    assert.deepEqual(activeRows(update(state, replayStart)), [steered.id]);
+    assert.deepEqual(activeRows(update(state, { ...replayStart, rebuild: true })), [],
+      "a rebuild does not retain the old owner");
+    state = update(state, {
+      type: "process", seq: 30, item_id: "steered-command", turn_id: task,
+      kind: "command", phase: "start", status: "running", title: "Run new checks",
+    });
+    assert.deepEqual(state.runtimes[sid].turns.map((turn: Turn) => turn.id), [steered.id],
+      "a replayed tool binds to the accepted steer instead of creating a new row");
+    state = update(state, { type: "replay_end", truncated: true, to_seq: 30 });
+    state = update(state, history(3, 31));
+    assert.equal(state.historyRecovery?.turns?.length, 2);
+    assert.deepEqual(activeRows(state), [steered.id],
+      "the first unconfirmed build leaves the frozen owner in place");
+    state = update(state, history(4, 32));
+    assert.equal(state.historyRecovery?.turns, null);
+    assert.deepEqual(activeRows(state), [steered.id],
+      "installing the confirmed page keeps the same spark");
+    state = update(state, { type: "state", state: "idle", seq: 33 });
+    assert.deepEqual(activeRows(state), [], "idle clears the working spark");
+  }
+
   for (const block of [asyncNotice, asyncQuestionBlock, finalAnswerBlock]) {
     const sid = `idle-repair-${block.message_id}`;
     const turn = { id: "unfinished-turn", prompt: "check progress", done: false, blocks: [block] };

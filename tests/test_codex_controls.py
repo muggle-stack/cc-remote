@@ -15,8 +15,8 @@ from pydantic import ValidationError
 from cc_remote import __version__
 from cc_remote.protocol import (
     ERR_NOT_STEERABLE, ERR_STEER_UNKNOWN,
-    AnswerQuestion, CollaborationMode, CommandAck, Delta, Effort, Error,
-    GoalState, Interrupt, Model,
+    AnswerQuestion, AskUser, AskUserClosed, CollaborationMode, CommandAck,
+    Delta, Effort, Error, GoalState, Hello, Interrupt, Model,
     NewSession, PinSession, StateEvent, Steer, ThreadGoal, TurnBinding, TurnEnd,
     TurnSteered, UserMsg, PermissionProfile, PermissionProfiles,
     SetPermissionProfile, SetWebSearch, WebSearch,
@@ -7336,27 +7336,76 @@ def test_codex_request_user_input_round_trips_all_answers():
     asyncio.run(run())
 
 
-def test_machine_codex_request_user_input_supports_choice_text_and_secret():
+@pytest.mark.parametrize("resolved_elsewhere", [False, True])
+def test_codex_request_user_input_keeps_one_batch_until_native_resolution(
+    monkeypatch, resolved_elsewhere,
+):
     async def run():
-        machine, _ = _mk_machine()
+        monkeypatch.setattr(codex_handle_module, "_APPROVAL_TIMEOUT", 0)
+        machine, transport = _mk_machine()
         ctx = _mk_ctx("codex-input", "codex-input")
-        calls = []
-        replies = iter(["A", "s3cr3t"])
+        ctx.engine = "codex"
+        ctx.state = "running"
+        machine.sessions[ctx.key] = ctx
+        handle = CodexHandle(
+            _Cfg(), daemon_mode="off",
+            interaction_callback=lambda method, params: machine._on_codex_interaction(
+                ctx, method, params),
+        )
+        handle._using_daemon_proxy = True
+        replies = []
 
-        async def ask(_ctx, question, options, **kwargs):
-            calls.append((question, options, kwargs))
-            return next(replies)
+        async def send(message):
+            replies.append(message)
 
-        machine._on_ask = ask  # type: ignore[method-assign]
-        result = await machine._on_codex_interaction(ctx, "item/tool/requestUserInput", {
-            "questions": [
-                {"id": "pick", "header": "选择", "question": "选哪个？", "options": [{"label": "A", "description": "first"}]},
-                {"id": "token", "header": "密钥", "question": "请输入", "isSecret": True},
-            ],
+        handle._send = send  # type: ignore[method-assign]
+        await handle._dispatch({
+            "id": 7, "method": "item/tool/requestUserInput",
+            "params": {"questions": [
+                {"id": "pick", "header": "选择", "question": "选哪个？",
+                 "options": [{"label": "A", "description": "first"}]},
+                {"id": "token", "header": "密钥", "question": "请输入",
+                 "isSecret": True},
+            ]},
         })
-        assert result == {"answers": {"pick": {"answers": ["A"]}, "token": {"answers": ["s3cr3t"]}}}
-        assert calls[0][2]["allow_text"] is True
-        assert calls[1][2]["allow_text"] is True and calls[1][2]["secret"] is True
+        task, = handle._server_request_tasks
+        async with asyncio.timeout(2):
+            while not ctx.pending_asks and not task.done():
+                await asyncio.sleep(0)
+        ask = next(event for event in transport.sent if isinstance(event, AskUser))
+        assert ctx.pending_asks[ask.ask_id].deadline is None
+        assert ask.questions is not None
+        assert len(ask.questions) == 2
+        assert ask.questions[0].allow_text
+        assert ask.questions[0].options == [{"label": "A", "ds": "first"}]
+        assert ask.questions[1].allow_text and ask.questions[1].secret
+        assert not task.done() and not replies
+
+        await machine._handle_client_hello(Hello(role="client", client_id="reconnect"))
+        restored = next(event for event in transport.sent
+                        if isinstance(event, AskUser) and event.to == "reconnect")
+        assert restored.ask_id == ask.ask_id and restored.questions == ask.questions
+        if resolved_elsewhere:
+            await handle._dispatch({"method": "serverRequest/resolved", "params": {"requestId": 7}})
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            assert not replies
+        else:
+            assert await machine._handle_answer_question(AnswerQuestion(
+                sid=ctx.key, ask_id=ask.ask_id, client_id="reconnect",
+                answers=["A", "sample-secret"],
+            )) is None
+            await asyncio.wait_for(task, 2)
+            reply, = replies
+            assert reply["id"] == 7
+            assert reply["result"] == {"answers": {
+                "pick": {"answers": ["A"]},
+                "token": {"answers": ["sample-secret"]},
+            }}
+        closed, = [event for event in transport.sent if isinstance(event, AskUserClosed)]
+        assert closed.ask_id == ask.ask_id
+        assert closed.reason == ("cancelled" if resolved_elsewhere else "answered")
+        assert not ctx.pending_asks and not ctx.ask_lock.locked()
 
     asyncio.run(run())
 
