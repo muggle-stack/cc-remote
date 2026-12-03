@@ -536,6 +536,69 @@ def test_lowering_window_compacts_before_reconnecting_with_new_threshold():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("task_finishes_before_launch", [False, True])
+def test_query_uses_applied_threshold_during_deferred_autocompact(task_finishes_before_launch):
+    class RecordingSdk(_CompactingAutoCompactSdk):
+        def __init__(self):
+            super().__init__()
+            self.thresholds_at_query: list[int | None] = []
+
+        async def query(self, prompt):
+            self.thresholds_at_query.append(self.applied_auto_compact_threshold_tokens)
+            self.boundary = prompt == "/compact"
+            await super().query(prompt)
+
+        async def refresh_goal(self, _sid):
+            return None
+
+    async def run():
+        sdk = RecordingSdk()
+        machine, transport, ctx = _machine_with_sdk(sdk)
+        ctx.claude_active_tasks.add("background-bash")
+        pending = await machine._handle_set_auto_compact(SetAutoCompact(
+            sid=SESSION_ID, mode="custom", threshold_tokens=500_000,
+        ))
+        assert pending.pending and pending.phase == "waiting_terminal"
+
+        if task_finishes_before_launch:
+            run_turn = machine._run_turn
+
+            async def launch_after_task_exit(*args, **kwargs):
+                ctx.claude_active_tasks.remove("background-bash")
+                await run_turn(*args, **kwargs)
+
+            machine._run_turn = launch_after_task_exit
+
+        result = await machine._handle_query(Query(
+            sid=SESSION_ID, prompt="Still available?", msg_id="query-with-pending-threshold",
+        ))
+        assert result is None
+        turn = ctx.turn_task
+        assert turn is not None
+        await asyncio.wait_for(turn, timeout=1)
+        assert ctx.state == "idle"
+        assert [item.prompt for item in transport.sent if isinstance(item, UserMsg)] == ["Still available?"]
+        assert not any(isinstance(item, Error) for item in transport.sent)
+
+        if not task_finishes_before_launch:
+            assert sdk.queries == ["Still available?"]
+            assert sdk.reconnects == []
+            assert machine._claude_auto_compact_event(ctx).pending is True
+            ctx.claude_active_tasks.remove("background-bash")
+            machine._schedule_pending_claude_auto_compact(ctx)
+
+        apply_task = ctx.auto_compact_apply_task
+        if apply_task is not None:
+            await asyncio.wait_for(apply_task, timeout=1)
+
+        assert sdk.queries == ["Still available?", "/compact"]
+        assert sdk.thresholds_at_query == [800_000, 800_000]
+        assert [(mode, threshold) for mode, threshold, _ in sdk.reconnects] == [("custom", 500_000)]
+        assert machine._claude_auto_compact_event(ctx).pending is False
+
+    asyncio.run(run())
+
+
 def test_manual_compact_does_not_repeat_background_compact_while_waiting():
     async def run():
         sdk = _CompactingAutoCompactSdk(context_total=8_000)
