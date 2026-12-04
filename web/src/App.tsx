@@ -390,9 +390,13 @@ function catalogForEngineProfile(
   };
 }
 
-function codexComposerState(runtime: SessionRuntime | undefined) {
+function retainedCodexComposerState(runtime: SessionRuntime | undefined) {
   return runtime && !runtime.replaying && !runtime.mirroredRunning
     ? runtime.confirmedState : null;
+}
+
+function codexComposerState(runtime: SessionRuntime | undefined) {
+  return runtime?.awaitingFocusState ? null : retainedCodexComposerState(runtime);
 }
 
 export default function App() {
@@ -6997,6 +7001,8 @@ export default function App() {
               </Suspense> : null}
           surface={space}
           state={focusedEngine === "codex" ? codexComposerState(rt) : rt.state}
+          retainedState={focusedEngine === "codex" && rt.awaitingFocusState
+            ? retainedCodexComposerState(rt) : undefined}
           waitingForSubagents={waitingForSubagents}
           protectBackgroundSubagents={protectBackgroundSubagents}
           catalog={focusedCatalog}
