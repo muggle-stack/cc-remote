@@ -182,6 +182,16 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   });
   return {
     seen,
+    startThinking: () => {
+      const turn = "gemini-thinking-turn";
+      const thought = { sid, turn_id: turn, message_id: "gemini-thought", channel: "thinking" };
+      state = "running";
+      emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "检查项目设置" });
+      emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
+      emit({ type: "state", sid, seq: ++seq, state, msg_id: turn });
+      emit({ type: "assistant_msg_start", seq: ++seq, ...thought });
+      return (text: string) => emit({ type: "delta", seq: ++seq, ...thought, text });
+    },
     waitForSubagent: () => {
       const turn = "browser-launch";
       state = "running";
@@ -307,6 +317,28 @@ test("a session message opens its original Gemini Code session", async ({ page }
   const pins = page.getByRole("region", { name: "置顶问答", exact: true });
   await expect(pins.getByRole("button", { name: "验证 Gemini 接入", exact: true })).toBeVisible();
   await expect(pins.locator("[data-pinned-reply]")).toHaveText("Gemini 已就绪。");
+});
+
+test("Gemini expands streaming thoughts by default and honors manual collapse", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+
+  const appendThought = relay.startThinking();
+  appendThought("先检查项目。");
+  const reasoning = page.locator(".process-reasoning");
+  const body = reasoning.locator(".process-reasoning-body");
+  await expect(reasoning).toHaveAttribute("open", "");
+  await expect(body).toBeVisible();
+
+  const toggle = reasoning.locator(":scope > summary");
+  await (hasTouch ? toggle.tap() : toggle.click());
+  appendThought("接着读取配置。");
+  await expect(body).toContainText("接着读取配置。");
+  await expect(reasoning).not.toHaveAttribute("open", "");
+  await (hasTouch ? toggle.tap() : toggle.click());
+  await expect(body).toBeVisible();
 });
 
 test("Gemini replays the completion spark once on click or tap", async ({ page, hasTouch }) => {

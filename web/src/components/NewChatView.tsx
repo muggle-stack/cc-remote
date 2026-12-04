@@ -384,11 +384,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       ...patch,
     }));
   };
-  const accountProfiles = engine === "dsh" ? [] : engine === "codex" ? codexProfiles : claudeProfiles;
-  const defaultAccountProfileId = engine === "codex"
-    ? defaultCodexProfileId : defaultClaudeProfileId;
-  const accountProfileId = engine === "codex"
-    ? codexProfileId : claudeProfileId;
+  const accountProfiles = engine === "codex" ? codexProfiles
+    : engine === "claude" ? claudeProfiles : [];
+  const defaultAccountProfileId = engine === "codex" ? defaultCodexProfileId
+    : engine === "claude" ? defaultClaudeProfileId : null;
+  const accountProfileId = engine === "codex" ? codexProfileId
+    : engine === "claude" ? claudeProfileId : null;
   const selectedAccountProfile = accountProfiles.find(
     (profile) => profile.id === accountProfileId) ?? null;
   const selectedProfileMissing = !!accountProfileId

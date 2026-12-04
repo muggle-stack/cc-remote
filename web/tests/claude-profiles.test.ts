@@ -99,25 +99,36 @@ try {
     workProfileDisplayName(profiles, "personal", "retired"),
     "账号已移除",
   );
-  const newChatMarkup = renderToStaticMarkup(createElement(NewChatView, {
+  const newChatProps = {
     cwd: "~",
-    engine: "claude",
-    controlScopeKey: "machine-a:code:claude\0company",
     model: null,
     effort: null,
     claudeProfiles: profiles,
     defaultClaudeProfileId: "personal",
-    claudeProfileId: "company",
     onPickClaudeProfile: () => {},
     onPickModel: () => {},
     onPickEffort: () => {},
     onPickCwd: () => {},
     onSend: () => true,
+  };
+  const newChatMarkup = renderToStaticMarkup(createElement(NewChatView, {
+    ...newChatProps,
+    engine: "claude",
+    controlScopeKey: "machine-a:code:claude\0company",
+    claudeProfileId: "company",
   }));
   assert.match(newChatMarkup, /aria-label="选择 Claude 账号"/);
   assert.doesNotMatch(newChatMarkup, /<select/,
     "the account trigger opens our shared picker instead of a native select");
   assert.match(newChatMarkup, />nyx · Company</);
+
+  const geminiNewChatMarkup = renderToStaticMarkup(createElement(NewChatView, {
+    ...newChatProps,
+    engine: "antigravity",
+    controlScopeKey: "machine-a:code:antigravity",
+  }));
+  assert.doesNotMatch(geminiNewChatMarkup, /aria-label="选择 (Claude|Codex) 账号"/,
+    "Gemini must not show the device's Claude or Codex accounts");
 
   const sidebarMarkup = renderToStaticMarkup(createElement(SessionsSidebar, {
     open: true,

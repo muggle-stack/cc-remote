@@ -727,7 +727,8 @@ type PanelRelayEvent<T = ServerEvent> = T extends ServerEvent
 async function mockRightPanelRelay(
   page: import("@playwright/test").Page,
   { visible = false, retained = true, engine = "codex", seedTurns = [], parentSid = "layout-parent",
-    secondParent = false, parentState = "idle", btwReadOnly = false, imageAssets = false, imageData, externalPreview, historyReply, listReply, capabilityReply,
+    secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
+    imageAssets = false, imageData, externalPreview, historyReply, listReply, capabilityReply,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
@@ -738,6 +739,7 @@ async function mockRightPanelRelay(
     seedTurns?: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]>;
     secondParent?: boolean;
     parentState?: "idle" | "running";
+    deferParentState?: boolean;
     btwReadOnly?: boolean;
     imageAssets?: boolean;
     imageData?: { data: string; width: number; height: number };
@@ -804,7 +806,7 @@ async function mockRightPanelRelay(
         emit({ type: "btw_sync", generation: "layout-generation", revision: 1,
           sessions: retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
             engine, created_at: 1, state: "running" }] : [] });
-        snapshot(machineParentSid);
+        snapshot(deferParentState ? "layout-other" : machineParentSid);
       } else if (command.type === "list_sessions") {
         const response = listReply?.(command, machineId);
         if (response === null) return; // Allow a test to release restoration explicitly.
@@ -820,8 +822,9 @@ async function mockRightPanelRelay(
             space: "code" as const, summary: "Second parent", cwd: "/tmp/other",
             state: "idle" as const, last_modified: "50" }] : [])] });
       } else if (command.type === "switch_session") {
-        emit({ type: "session_focus", session_id: String(command.session_id) });
-        snapshot(String(command.session_id));
+        const sid = String(command.session_id);
+        emit({ type: "session_focus", session_id: sid });
+        if (!deferParentState || sid !== machineParentSid) snapshot(sid);
       } else if (command.type === "get_history") {
         const response = historyReply ? historyReply(command, machineId) : { type: "history" as const, session_id: String(command.session_id),
           sid: String(command.session_id),
@@ -928,6 +931,170 @@ test("running Codex shows progress before its current turn binding is restored",
 
   relay.emit({ type: "state", sid, seq: 2, state: "idle" });
   await expect(working).toHaveCount(0);
+});
+
+test("turn regressions wait for the focused Codex state before sending a draft", async ({ page }) => {
+  await page.setViewportSize({ width: 1300, height: 900 });
+  const sid = "layout-parent";
+  const draft = "Include the latest checks";
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, parentState: "running", secondParent: true, deferParentState: true,
+    historyReply: command => command.session_id !== sid ? null : ({
+      type: "history", sid, session_id: sid, revision: "layout-history",
+      generation: "layout-generation", live_seq: 1, detail: "summary",
+      authoritative: false, in_progress: true, events: [], has_more: false,
+      turns: [{ id: "visible-preview", prompt: "Current task preview", done: false, blocks: [] }],
+    }),
+  });
+  const composer = page.locator(".composer");
+  const input = composer.locator("textarea");
+  const sends = () => relay.commands.filter(c => c.type === "query" || c.type === "steer");
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "switch_session" && c.session_id === sid)).toBe(true);
+  await expect(page.getByText("Current task preview", { exact: true })).toBeVisible();
+  await expect(input).toBeEnabled();
+  await input.fill(draft);
+  await input.press("Enter");
+  await expect(input).toHaveValue(draft);
+  await expect(composer.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
+  expect(sends()).toHaveLength(0);
+
+  relay.emit({ type: "state", sid: "layout-other", state: "idle", seq: 2 });
+  await expect(input).toHaveAttribute("placeholder", "正在同步会话状态…");
+  relay.emit({ type: "state", sid, state: "running", seq: 2 });
+  await expect(input).toHaveAttribute("placeholder", "补充当前任务…");
+  await input.press("Enter");
+  await expect.poll(sends).toEqual([expect.objectContaining({ type: "steer", sid, prompt: draft })]);
+  relay.emit({ type: "turn_steered", sid, seq: 3, msg_id: String(sends()[0].msg_id),
+    turn_id: "native-current", prompt: draft });
+  relay.emit({ type: "turn_end", sid, seq: 4, turn_id: "native-current",
+    result: { subtype: "success", duration_ms: 100, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle", seq: 5 });
+  await expect(input).toHaveAttribute("placeholder", "输入 / 命令，$ Skill");
+  const nextDraft = "Start the next task";
+  await input.fill(nextDraft);
+  const showSidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+  if (await showSidebar.isVisible()) await showSidebar.click();
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect(input).toHaveValue("");
+  await page.getByText("Layout parent", { exact: true }).click();
+  await expect(input).toHaveAttribute("placeholder", "输入 / 命令，$ Skill");
+  await expect(composer.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
+  await input.press("Enter");
+  await expect(input).toHaveValue(nextDraft);
+  expect(sends()).toHaveLength(1);
+
+  relay.emit({ type: "state", sid, state: "idle", seq: 6 });
+  await expect(input).toHaveAttribute("placeholder", "输入 / 命令，$ Skill");
+  await input.press("Enter");
+  await expect.poll(sends).toEqual([
+    expect.objectContaining({ type: "steer", sid }),
+    expect.objectContaining({ type: "query", sid, prompt: nextDraft }),
+  ]);
+});
+
+test("turn regressions keep the running Codex composer steady across refocus", async ({ page }) => {
+  await page.setViewportSize({ width: 1300, height: 900 });
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, parentState: "running", secondParent: true, deferParentState: true,
+    seedTurns: [{ id: "running-turn", prompt: "Current Codex task", done: false, blocks: [] }],
+    listReply: command => command.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code", request_id: String(command.cmd_id),
+      sessions: [{ session_id: "claude-peer", engine: "claude", space: "code",
+        summary: "Claude peer", cwd: "/tmp/claude", state: "idle" }],
+    } : undefined,
+  });
+  await page.route("**/api/voice-config", route => route.fulfill({
+    json: { transcription: true, speech: false },
+  }));
+  const composer = page.locator(".composer");
+  const input = composer.locator("textarea");
+  const stop = composer.getByRole("button", { name: "停止", exact: true });
+  const voice = composer.locator(".voice-input");
+  const engine = page.getByRole("button", { name: "切换新会话引擎" });
+
+  await page.goto("/");
+  await expect(page.getByText("Current Codex task", { exact: true })).toBeVisible();
+  await expect(input).toHaveAttribute("placeholder", "正在同步会话状态…");
+  relay.emit({ type: "state", sid, state: "running", seq: 1 });
+  await expect(stop).toBeEnabled();
+
+  const showSidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+  if (await showSidebar.isVisible()) await showSidebar.click();
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect.poll(() => relay.commands.some(c => c.type === "switch_session"
+    && c.session_id === "layout-other")).toBe(true);
+  relay.emit({ type: "state", sid: "layout-other", state: "idle", seq: 2 });
+  await expect(voice).toBeEnabled();
+  await page.getByText("Layout parent", { exact: true }).click();
+  await expect(voice).toHaveCount(0);
+  await expect(stop).toBeDisabled();
+  await expect(input).toHaveAttribute("placeholder", "补充当前任务…");
+  relay.emit({ type: "state", sid, state: "running", seq: 2 });
+  await expect(stop).toBeEnabled();
+
+  await engine.click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  await expect(page.getByText("Claude peer", { exact: true })).toBeVisible();
+  await expect(engine).toContainText("Claude");
+  await engine.click();
+  await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+  await expect(voice).toHaveCount(0);
+  await expect(stop).toBeDisabled();
+  await expect(input).toHaveAttribute("placeholder", "补充当前任务…");
+  relay.emit({ type: "state", sid, state: "running", seq: 3 });
+  await expect(stop).toBeEnabled();
+  expect(relay.commands.some(c => ["query", "steer", "interrupt"].includes(String(c.type)))).toBe(false);
+});
+
+test("turn regressions keep the Codex side-chat spark on the latest accepted steer after sync", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { visible: true });
+  const sid = "btw-layout-child";
+  const task = "side-native-task";
+  const latest = "side-latest-steer";
+  const panel = page.locator(".btw-panel:visible");
+  const row = (id: string) => panel.locator(`[data-turn-id="${id}"]`);
+  const narrative: PanelRelayEvent[] = [
+    { type: "user_msg", msg_id: "side-original", prompt: "Run the first check" },
+    { type: "turn_binding", msg_id: "side-original", turn_id: task },
+    { type: "tool_use", tool_use_id: "side-first-check", message_id: "side-first-tool",
+      tool: "commandExecution", input: {}, category: "command" },
+    { type: "tool_result", tool_use_id: "side-first-check", content: "first result", is_error: false },
+    { type: "turn_steered", msg_id: "side-first-steer", turn_id: task, prompt: "Check the follow-up" },
+    { type: "turn_steered", msg_id: latest, turn_id: task, prompt: "Also check the newest case" },
+    { type: "tool_use", tool_use_id: "side-last-check", message_id: "side-last-tool",
+      tool: "commandExecution", input: {}, category: "command" },
+    { type: "tool_result", tool_use_id: "side-last-check", content: "latest result", is_error: false },
+  ];
+  const expectLatest = async () => {
+    await expect(row(latest).locator(".turn-working")).toBeVisible();
+    await expect(row(latest).locator(".turn-process-label")).toContainText("正在处理");
+    await expect(panel.locator(".turn-working")).toHaveCount(1);
+    await expect(row("side-original").locator(".turn-process-label")).toContainText("已处理");
+  };
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "sync_btw" && c.sid === sid)).toBe(true);
+  narrative.forEach((event, i) => relay.emit({ ...event, sid, seq: i + 1 }));
+  await expectLatest();
+
+  relay.emit({ type: "replay_start", sid, generation: "layout-generation",
+    from_seq: 0, to_seq: narrative.length, rebuild: true, truncated: false });
+  narrative.forEach(event => relay.emit({ ...event, sid }));
+  relay.emit({ type: "state", sid, state: "running", msg_id: latest });
+  relay.emit({ type: "replay_end", sid, to_seq: narrative.length, truncated: false });
+  relay.emit({ type: "snapshot", sid, state: "running", tail_text: "", generation: "layout-generation" });
+  // A new live block after ReplayEnd is visible only once the rebuilt view is installed.
+  relay.emit({ type: "delta", sid, seq: narrative.length + 1,
+    message_id: "side-after-sync", channel: "commentary", text: "Still working after sync" });
+  await expect(row(latest).getByText("Still working after sync")).toBeVisible();
+  await expectLatest();
+
+  relay.emit({ type: "turn_end", sid, seq: narrative.length + 2, turn_id: task,
+    result: { subtype: "success", duration_ms: 100, is_error: false } });
+  relay.emit({ type: "state", sid, seq: narrative.length + 3, state: "idle" });
+  await expect(panel.locator(".turn-working")).toHaveCount(0);
+  await expect(row(latest).locator(".turn-process-label")).toContainText("已处理");
 });
 
 for (const width of [390, 1280]) {

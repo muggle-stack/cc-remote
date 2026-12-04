@@ -355,6 +355,50 @@ def test_btw_overflow_and_sync_use_private_snapshots_without_native_history():
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["active", "terminal", "idle"])
+async def test_codex_btw_sync_reseeds_latest_steer_owner(phase):
+    machine, transport = _mk_machine()
+    ctx = _mk_ctx("btw-codex-steered")
+    ctx.engine = "codex"
+    ctx.btw = ctx.btw_announced = True
+    ctx.owner_client_id = "owner"
+    machine.sessions[ctx.key] = ctx
+    ctx.state = "running"
+    for frame in [
+        StateEvent(state="running"),
+        UserMsg(msg_id="original", prompt="inspect"),
+        TurnBinding(msg_id="original", turn_id="native"),
+        TurnSteered(msg_id="first-steer", turn_id="native", prompt="check this"),
+        TurnSteered(msg_id="latest-steer", turn_id="native", prompt="check this too"),
+    ]:
+        await machine._emit(ctx, frame)
+    if phase != "active":
+        await machine._emit(ctx, TurnEnd(turn_id="native", result=TurnResult(
+            subtype="success", duration_ms=1, is_error=False)))
+    if phase == "idle":
+        # Sync can run after the state change and before its live event is sent.
+        ctx.state = "idle"
+
+    tail = ctx.buffer.tail_seq
+    transport.sent.clear()
+    await machine._handle_sync_btw(SyncBtw(
+        sid=ctx.key, client_id="new-tab", owner_id="owner",
+        generation=machine.instance_id))
+
+    frames = transport.sent
+    end_index = next(i for i, e in enumerate(frames) if e.type == "replay_end")
+    state = frames[end_index - 1]
+    assert isinstance(state, StateEvent)
+    assert state.state == ctx.state
+    assert state.msg_id == ("latest-steer" if phase == "active" else None)
+    assert state.seq is None
+    assert frames[end_index + 1].type == "snapshot"
+    assert frames[end_index + 1].state == state.state
+    assert ctx.buffer.tail_seq == tail
+    assert all(e.to == "new-tab" and e.owner_id == "owner" for e in frames)
+
+
 @pytest.mark.parametrize("state", ["running", "interrupting", "draining", "idle"])
 @pytest.mark.parametrize("continuation", [False, True])
 @pytest.mark.parametrize("unwinding", [False, True])

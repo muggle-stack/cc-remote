@@ -97,7 +97,9 @@ interface Props {
   waitingForSubagents?: boolean;
   protectBackgroundSubagents?: boolean;
   surface?: "code" | "work";
-  state: State;
+  state: State | null;
+  /** Last state for rendering while the focused Wrapper confirms its state. */
+  retainedState?: State | null;
   connState: ConnState;
   wrapperOnline: boolean;
   queue: PendingQuery[];
@@ -309,7 +311,10 @@ export function Composer(p: Props) {
     }
   }, []);
 
-  const inputState = p.waitingForSubagents && p.state === "running" ? "idle" : p.state;
+  const stateSyncing = p.state === null;
+  const displayedState = p.state ?? p.retainedState ?? null;
+  const state = displayedState ?? "idle";
+  const inputState = p.waitingForSubagents && state === "running" ? "idle" : state;
   const busy = isComposerBusy(inputState);
   const offline = !p.wrapperOnline || p.connState !== "connected";
   const legacyControl = !p.control && p.external
@@ -375,9 +380,9 @@ export function Composer(p: Props) {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(null), duration);
   };
-  const canTalk = p.voiceEnabled === true && !busy && !locked && !importing
+  const showVoice = displayedState !== null && p.voiceEnabled === true && !busy && !locked && !importing
     && !hasText && !hasAttachments && voiceInputAvailable();
-  const voice = useVoiceInput(canTalk, p.draftKey, setInput, flash);
+  const voice = useVoiceInput(showVoice && !stateSyncing, p.draftKey, setInput, flash);
   const voiceActive = voice.stage !== "idle";
   const displayedInput = voiceActive ? voice.transcript : input;
   useLayoutEffect(() => {
@@ -506,6 +511,7 @@ export function Composer(p: Props) {
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
+    if (stateSyncing) { flash("正在同步会话状态，草稿已保留"); return false; }
     if (locked || importing) return false;
     const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt));
     if (!composed.ok) {
@@ -796,12 +802,12 @@ export function Composer(p: Props) {
   };
 
   const stopping = busy && !hasText && !hasAttachments;
-  const interruptSettling = isInterruptSettling(p.state);
+  const interruptSettling = isInterruptSettling(state);
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "sendbtn" + (stopping ? " interrupt" : "");
-  const disabled = locked || importing || (!busy && !hasText && !hasAttachments)
+  const disabled = locked || stateSyncing || importing || (!busy && !hasText && !hasAttachments)
     || (stopping && p.protectBackgroundSubagents === true)
-    || (!forceGeminiStop && isSettlingStopDisabled(p.state, hasText || hasAttachments));
+    || (!forceGeminiStop && isSettlingStopDisabled(state, hasText || hasAttachments));
   // Fall back to the raw id (not MODELS[0]) so a hidden model set via
   // "/model <id>" shows its actual id on the chip instead of "Mythos 5".
   const MODELS_E = modelsFor(p.engine, p.catalog), PERMS_E = p.engine === "dsh"
@@ -880,7 +886,7 @@ export function Composer(p: Props) {
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
         : (controlUi?.placeholder
-          ?? (busy
+          ?? (displayedState === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
             : placeholder))}
       disabled={locked}
@@ -952,8 +958,8 @@ export function Composer(p: Props) {
     />
   );
 
-  const sendControl = canTalk || voiceActive ? (
-    <VoiceInputButton stage={voice.stage}
+  const sendControl = showVoice || voiceActive ? (
+    <VoiceInputButton stage={voice.stage} disabled={stateSyncing}
       start={voice.start} release={voice.release} cancel={voice.cancel} />
   ) : (
     <button className={sendClass}
@@ -962,9 +968,11 @@ export function Composer(p: Props) {
       }}
       onClick={requestButtonSend}
       disabled={disabled}
+      aria-busy={stateSyncing || undefined}
       aria-label={stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送"}
-      title={stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
-        : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
+      title={stateSyncing ? "正在同步会话状态"
+        : stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
+          : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
       <Icon name={sendIcon} size={19} />
     </button>
   );
@@ -1127,8 +1135,9 @@ export function Composer(p: Props) {
                   )}
                 </div>
               </details>
-              <span className={`work-run-state ${p.state}`}><i />{
-                p.state === "idle" ? "可以继续" : p.state === "running" ? "正在工作" : stateZh[p.state]
+              <span className={`work-run-state ${displayedState ?? ""}`}><i />{
+                displayedState === null ? "正在同步" : displayedState === "idle" ? "可以继续"
+                  : displayedState === "running" ? "正在工作" : stateZh[displayedState]
               }</span>
             </div>
           </div>

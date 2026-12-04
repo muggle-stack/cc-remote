@@ -18,6 +18,7 @@ from cc_remote.session_messages import make_server, reference
 from cc_remote.wrapper.artifact_inspection import make_artifact_server
 from cc_remote.wrapper.ask import ASK_USER_TOOL, make_ask_server
 from plugins.cc_remote_browser import server as chrome_browser
+from plugins.cc_remote_computer import server as desktop_computer
 
 _STDIO = Path(__file__).resolve().with_name("antigravity_mcp_stdio.py")
 _MAX_FRAME = 4 * 1024 * 1024
@@ -37,10 +38,12 @@ class AntigravityTools:
         # local agy settings define a server with the standard name.
         self.ask_server_name = f"cc-remote-ask-{uuid4().hex[:16]}"
         self.browser_server_name: str | None = None
+        self.computer_server_name: str | None = None
         # A short path fits the Unix socket address limit on macOS.
         self.directory = TemporaryDirectory(dir="/tmp", prefix="ccr-agy-")
         self.listeners: list[asyncio.Server] = []
         self.connections: set[asyncio.Task] = set()
+        self.cursor_watches: dict[asyncio.StreamWriter, object] = {}
         self.closed = False
 
     def workspace_matches(self) -> bool:
@@ -85,7 +88,55 @@ class AntigravityTools:
                 "command": sys.executable,
                 "args": ["-I", "-B", str(_STDIO), str(path)], "env": [],
             })
+        helper = desktop_computer.installed_helper()
+        if helper is not None:
+            self.computer_server_name = f"cc_remote_computer_{uuid4().hex[:16]}"
+            cursor_socket = Path(self.directory.name) / "computer-cursor.sock"
+            listener = await asyncio.start_unix_server(self.watch_computer_cursor, path=str(cursor_socket))
+            self.listeners.append(listener)
+            cursor_socket.chmod(0o600)
+            # Launch directly from agy so the helper can verify its native controller.
+            commands.append({
+                "name": self.computer_server_name,
+                "command": sys.executable,
+                "args": ["-I", "-B", desktop_computer.__file__, "--helper", str(helper),
+                         "--allow-app-requests", "--cursor-socket", str(cursor_socket)],
+                "env": [],
+            })
         return commands
+
+    async def watch_computer_cursor(self, reader, writer) -> None:
+        task = asyncio.current_task()
+        try:
+            if self.closed or self.handle is None or len(self.connections) >= 8:
+                return
+            self.connections.add(task)
+            async with asyncio.timeout(1):
+                await self.handle.wait_for_input()
+                _, turn = await self.active_context()
+            if turn.cursor_run_id is None:
+                return
+            # EOF ends this exact run even when the Wrapper disconnects.
+            self.cursor_watches[writer] = turn
+            writer.write(turn.cursor_run_id.encode("ascii") + b"\n")
+            await writer.drain()
+            await reader.read(1)
+        except (OSError, TimeoutError, ValueError):
+            pass
+        finally:
+            self.cursor_watches.pop(writer, None)
+            self.connections.discard(task)
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    def end_computer_cursor(self, turn) -> None:
+        if turn.cursor_run_id is None:
+            return
+        turn.cursor_run_id = None
+        for writer, owner in self.cursor_watches.items():
+            if owner is turn:
+                writer.close()
 
     async def close(self) -> None:
         if self.closed:
@@ -187,6 +238,12 @@ class AntigravityTools:
             return False
         prefix = f"mcp_{self.browser_server_name}_"
         return tool.startswith(prefix) and tool[len(prefix):] in chrome_browser.TOOL_NAMES and self._active()
+
+    def owns_computer_tool(self, tool: object) -> bool:
+        if self.computer_server_name is None or not isinstance(tool, str):
+            return False
+        prefix = f"mcp_{self.computer_server_name}_"
+        return tool.startswith(prefix) and tool[len(prefix):] in desktop_computer.TOOL_NAMES and self._active()
 
     def _active(self) -> bool:
         if self.handle is None:

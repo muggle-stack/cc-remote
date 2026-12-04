@@ -8043,31 +8043,38 @@ class WrapperMachine:
         ctx: SessionContext,
         *,
         msg_id: str | None,
+        turn_reserved: bool = False,
     ) -> Error | None:
-        """Finish a pending native spawn-option change before a prompt."""
+        """Apply a pending spawn option when there is a safe boundary."""
         auto = self._claude_auto_compact_event(ctx)
-        if auto.pending:
-            if auto.phase == "blocked":
-                return Error(
-                    code=ERR_BUSY,
-                    message=(
-                        auto.error
-                        or "自动压缩阈值切换被阻止；请重新选择阈值后重试。"
-                    ),
-                    msg_id=msg_id,
-                )
-            auto, _ = await self._apply_pending_claude_auto_compact(
-                ctx, reason="autocompact before query acceptance")
-            if auto.pending:
-                return Error(
-                    code=ERR_BUSY,
-                    message=(
-                        auto.error
-                        or "自动压缩设置尚未到达安全生效边界，本次消息未发送。"
-                    ),
-                    msg_id=msg_id,
-                )
+        if not auto.pending:
+            return None
+        if auto.phase == "blocked":
+            return Error(
+                code=ERR_BUSY,
+                message=auto.error or "自动压缩阈值切换被阻止；请重新选择阈值后重试。",
+                msg_id=msg_id,
+            )
+        if (auto.phase == "waiting_terminal"
+                and auto.applied_mode is not None
+                and auto.error is None
+                and not ctx.needs_reload
+                and not self._claude_autonomous_followup_pending(ctx)
+                and (turn_reserved or self._claude_has_background_work(ctx))):
+            # Keep the applied setting for this turn. A reserved turn may
+            # reach launch just after the last background task exits. The
+            # terminal path can apply the new setting after its native Result.
+            return None
 
+        reason = ("autocompact before next turn" if turn_reserved
+                  else "autocompact before query acceptance")
+        auto, _ = await self._apply_pending_claude_auto_compact(ctx, reason=reason)
+        if auto.pending:
+            return Error(
+                code=ERR_BUSY,
+                message=auto.error or "自动压缩设置尚未到达安全生效边界，本次消息未发送。",
+                msg_id=msg_id,
+            )
         return None
 
     def _schedule_pending_claude_auto_compact(
@@ -21871,7 +21878,17 @@ class WrapperMachine:
             max_events=self.BTW_REPLAY_MAX_EVENTS,
             turn_usage=ctx.buffer.latest_turn_usage(),
         )
-        if ctx.engine == "claude":
+        if ctx.engine == "codex":
+            # One native task can span several accepted steer rows. The item
+            # replay drops live sequence numbers, so seed its exact current
+            # browser row before ReplayEnd installs the reconstructed view.
+            binding = ctx.active_turn_binding
+            owner = (
+                binding.msg_id if ctx.state != "idle" and binding is not None
+                and binding.generation == self.instance_id else None
+            )
+            frames.insert(-1, StateEvent(state=ctx.state, msg_id=owner))
+        elif ctx.engine == "claude":
             # Claude BTW deliberately has no native TurnBinding. Its compacted
             # narrative also drops wire sequence numbers, so replaying UserMsg
             # cannot restore the browser's exact live owner. Publish the current
@@ -21948,7 +21965,7 @@ class WrapperMachine:
                     continue
                 await send(frame)
 
-            state = ctx.buffer.latest_state() or ctx.state
+            state = ctx.state if ctx.engine == "codex" else (ctx.buffer.latest_state() or ctx.state)
             await send(Snapshot(
                 cc_session_id=None,
                 state=state,
@@ -41191,17 +41208,10 @@ class WrapperMachine:
                 if (not is_codex and not manual_compact
                         and self._claude_auto_compact_event(ctx).pending):
                     async with ctx.query_lock:
-                        auto_event, _ = await self._apply_pending_claude_auto_compact(
-                            ctx, reason="autocompact before next turn")
-                    if auto_event.pending:
-                        await self._emit(ctx, Error(
-                            code=ERR_BUSY,
-                            message=(
-                                auto_event.error
-                                or "自动压缩设置尚未安全生效，本次消息未发送。"
-                            ),
-                            msg_id=ctx.active_msg_id,
-                        ))
+                        context_error = await self._prepare_claude_context_before_query(
+                            ctx, msg_id=ctx.active_msg_id, turn_reserved=True)
+                    if context_error is not None:
+                        await self._emit(ctx, context_error)
                         await close_unsubmitted_turn()
                         return
                 # apply a pending effort change: --effort is spawn-time, so respawn the
