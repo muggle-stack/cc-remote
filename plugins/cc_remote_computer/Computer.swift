@@ -267,6 +267,15 @@ private func columnIndex(_ element: AXUIElement) -> Int? {
     return range.location
 }
 
+private func selectedTextRange(_ element: AXUIElement) -> NSRange? {
+    guard let value: CFTypeRef = attribute(element, kAXSelectedTextRangeAttribute),
+          CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var range = CFRange()
+    guard AXValueGetValue(value as! AXValue, .cfRange, &range),
+          range.location >= 0, range.length >= 0 else { return nil }
+    return NSRange(location: range.location, length: range.length)
+}
+
 private struct FocusChanged: LocalizedError {
     let before: AXUIElement?
     let after: AXUIElement?
@@ -991,55 +1000,52 @@ final class Computer {
             return attribute(target, kAXValueAttribute)
         }
         func checkOriginal() throws {
-            guard try currentValue().map(comparableText) == expected else {
+            guard try currentValue() == original else {
                 throw ComputerError("The field changed before replacing its text.")
             }
         }
         func isSelected() -> Bool {
             if original.isEmpty { return true }
             if (attribute(target, kAXSelectedTextAttribute) as String?) == original { return true }
-            guard let raw: CFTypeRef = attribute(target, kAXSelectedTextRangeAttribute),
-                  CFGetTypeID(raw) == AXValueGetTypeID() else { return false }
-            var range = CFRange()
-            return AXValueGetValue(raw as! AXValue, .cfRange, &range) && range.location == 0
-                && range.length == original.utf16.count
+            return selectedTextRange(target) == NSRange(location: 0, length: original.utf16.count)
         }
         func checkSelection() throws {
             _ = try requireControl(id, in: saved, window: root)
             try checkOriginal()
             guard isSelected() else { throw ComputerError("The selection changed before replacing text.") }
         }
+        func replacementObserved() throws -> Bool {
+            guard let value = try currentValue() else { return false }
+            return text.isEmpty ? comparableText(value).isEmpty : value == text
+        }
 
         try checkOriginal()
-        if !original.isEmpty {
-            try input.press(AppShortcut("Command+a"))
-            steps.append("select_all")
-            try await awaitEditorChange("Could not confirm that the full value was selected.") {
-                try checkOriginal()
-                return isSelected()
-            }
-        }
-        if text.isEmpty {
+        if original != text {
             if !original.isEmpty {
+                try input.press(AppShortcut("Command+a"))
+                steps.append("select_all")
+                try await awaitEditorChange("Could not confirm that the full value was selected.") {
+                    try checkOriginal()
+                    return isSelected()
+                }
+            }
+            if text.isEmpty {
                 try checkSelection()
                 try input.press(AppShortcut("Backspace"))
                 steps.append("clear")
+                try await awaitEditorChange("The clear was dispatched but the field value is unconfirmed.",
+                                            ready: replacementObserved)
+            } else {
+                let paste = try AppShortcut("Command+v")
+                try await ClipboardPaste.send(text, on: .general, verifyTarget: checkSelection, pressPaste: {
+                    try input.press(paste)
+                    steps.append("paste")
+                }, confirmPaste: replacementObserved)
             }
-        } else {
-            let paste = try AppShortcut("Command+v")
-            try await ClipboardPaste.send(text, on: .general) {
-                try checkSelection()
-                try input.press(paste)
-                steps.append("paste")
-            }
-        }
-        let replacement = comparableText(text)
-        try await awaitEditorChange("The replacement was dispatched but the field value is unconfirmed.") {
-            try currentValue().map(comparableText) == replacement
         }
         verified = true
         if request.blur == true {
-            guard try currentValue().map(comparableText) == replacement else {
+            guard try replacementObserved() else {
                 throw ComputerError("The field changed before moving focus to the next control.")
             }
             try input.press(AppShortcut("Tab"))
@@ -1199,6 +1205,7 @@ final class Computer {
         let input = try DesktopInput(pid: current.app.processIdentifier, windowID: current.id,
                                      frame: current.captured.frame)
         var cursorControl = focused
+        var status = "dispatched"
         if request.action == "press_key", let key = request.key {
             let shortcut = try AppShortcut(key)
             if saved.interactive, shortcut.isReturn, let focused, let control = Control(focused),
@@ -1213,20 +1220,45 @@ final class Computer {
             try input.type(text)
         } else if let text = request.text, request.action == "paste" || request.action == "type_text" {
             try ClipboardPaste.validateText(text)
-            let target = try await focusForPaste(request.control_id, in: saved, current: focused,
-                                                 application: application, window: root)
-            let shortcut = try AppShortcut("Command+v")
-            try await ClipboardPaste.send(text, on: .general) {
+            guard let target = try await focusForPaste(request.control_id, in: saved, current: focused,
+                                                        application: application, window: root),
+                  let control = Control(target), control.signature.textInput, let value = control.value else {
+                throw ComputerError("Paste needs a focused text field with a readable value. Inspect the window first.")
+            }
+            func selection() -> NSRange? {
+                selectedTextRange(target) ?? (value.isEmpty ? NSRange(location: 0, length: 0) : nil)
+            }
+            guard let range = selection(), let edit = ClipboardPaste.TextInsertion(text: text, value: value,
+                                                                                   selection: range) else {
+                throw ComputerError("Could not verify the editor selection. Paste was not sent.")
+            }
+            func currentValue() throws -> String? {
                 try DesktopSession.requireActive()
                 try access.connection.requireLive()
                 _ = try checkFocus(target, in: application, window: root)
+                return attribute(target, kAXValueAttribute)
+            }
+            let shortcut = try AppShortcut("Command+v")
+            func verifyTarget() throws {
                 if let id = request.control_id {
                     let (observed, live) = try requireControl(id, in: saved, window: root)
                     guard live.value == observed.value else {
                         throw ComputerError("The text field changed before pasting. Check the new state.")
                     }
                 }
-                try input.press(shortcut)
+                guard try currentValue() == edit.value, selection() == edit.selection else {
+                    throw ComputerError("The editor value or selection changed. Paste was not sent.")
+                }
+            }
+            if edit.changesValue {
+                try await ClipboardPaste.send(text, on: .general, verifyTarget: verifyTarget, pressPaste: {
+                    try input.press(shortcut)
+                }, confirmPaste: {
+                    edit.confirmed(value: try currentValue())
+                })
+            } else {
+                try verifyTarget()
+                status = "value_observed"
             }
             cursorControl = target
         } else {
@@ -1234,7 +1266,7 @@ final class Computer {
         }
         cursor.show(at: cursorPosition(near: cursorControl, in: current),
                     in: current.captured.frame, windowID: current.id)
-        return "dispatched"
+        return status
     }
 
     private func focusForPaste(_ id: Int?, in saved: Snapshot, current: AXUIElement?,

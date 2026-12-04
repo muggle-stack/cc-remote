@@ -35,9 +35,9 @@ struct ClipboardTests {
 
         let text = "你好 🙂\n第二行\n" + String(repeating: "abcdefghijklmnopqrstuvwxyz", count: 160)
         let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 120))
-        try await ClipboardPaste.send(text, on: board) {
+        try await ClipboardPaste.send(text, on: board, pressPaste: {
             precondition(view.readSelection(from: board, type: .string))
-        }
+        }, confirmPaste: { view.string == text })
         precondition(view.string == text)
         let restored = board.pasteboardItems ?? []
         precondition(restored.count == 2)
@@ -45,43 +45,107 @@ struct ClipboardTests {
         precondition(restored[0].data(forType: binaryType) == binary)
         precondition(restored[1].string(forType: .string) == "Second item")
 
-        let reader = Process()
-        let output = Pipe()
-        reader.executableURL = URL(fileURLWithPath: arguments[0])
-        reader.arguments = ["--read", board.name.rawValue]
-        reader.standardOutput = output
+        let (reader, output) = makeReader(for: board)
         defer { if reader.isRunning { reader.terminate() } }
         _ = board.clearContents()
-        try await ClipboardPaste.send(text, on: board) { try reader.run() }
-        let received = output.fileHandleForReading.readDataToEndOfFile()
-        reader.waitUntilExit()
-        precondition(reader.terminationStatus == 0 && String(data: received, encoding: .utf8) == text)
+        try await ClipboardPaste.send(text, on: board, pressPaste: { try reader.run() }, confirmPaste: {
+            guard !reader.isRunning else { return false }
+            let received = output.fileHandleForReading.readDataToEndOfFile()
+            precondition(reader.terminationStatus == 0 && String(data: received, encoding: .utf8) == text)
+            return true
+        })
         precondition(board.pasteboardItems?.isEmpty == true)
 
-        try await ClipboardPaste.send("Agent text", on: board) {
-            precondition(board.string(forType: .string) == "Agent text")
+        try await checkUnrelatedReader(on: board)
+        checkInsertionReceipt()
+
+        let copiedInto = NSTextView()
+        try await ClipboardPaste.send("Agent text", on: board, pressPaste: {
+            precondition(copiedInto.readSelection(from: board, type: .string))
             _ = board.clearContents()
             precondition(board.setString("New user copy", forType: .string))
-        }
+        }, confirmPaste: { copiedInto.string == "Agent text" })
         precondition(board.string(forType: .string) == "New user copy")
 
         do {
-            try await ClipboardPaste.send("Do not send", on: board) {
+            try await ClipboardPaste.send("Do not send", on: board, verifyTarget: {
+                _ = board.clearContents()
+                precondition(board.setString("Copy during validation", forType: .string))
+            }, pressPaste: { preconditionFailure("Paste was sent with a newer clipboard.") },
+                confirmPaste: { false })
+            preconditionFailure("A new copy during validation must stop the paste.")
+        } catch {
+            precondition(error.localizedDescription.contains("Paste was not sent"))
+        }
+        precondition(board.string(forType: .string) == "Copy during validation")
+
+        do {
+            try await ClipboardPaste.send("Do not send", on: board, verifyTarget: {
                 throw ComputerError("The target lost focus.")
-            }
+            }, pressPaste: { preconditionFailure("Paste was dispatched after a focus error.") },
+                confirmPaste: { false })
             preconditionFailure("A focus error must propagate.")
         } catch {
             precondition(error.localizedDescription == "The target lost focus.")
         }
-        precondition(board.string(forType: .string) == "New user copy")
+        precondition(board.string(forType: .string) == "Copy during validation")
 
         do {
-            try await ClipboardPaste.send("Unconfirmed", on: board) {}
-            preconditionFailure("An unread clipboard must not be reported as consumed.")
+            try await ClipboardPaste.send("Unconfirmed", on: board, pressPaste: {
+                precondition(board.string(forType: .string) == "Unconfirmed")
+            }, confirmPaste: { false })
+            preconditionFailure("Reading the pasteboard must not confirm the edit.")
         } catch {
             precondition(error.localizedDescription.contains("consumption is unconfirmed"))
         }
-        precondition(board.string(forType: .string) == "New user copy")
-        print("PASS native editor paste across processes, clipboard restore, external copy, focus error and missing receipt")
+        precondition(board.string(forType: .string) == "Copy during validation")
+        print("PASS editor-confirmed paste, unrelated reader, UTF-16 selection, clipboard restoration and timeout")
+    }
+
+    private static func makeReader(for board: NSPasteboard) -> (Process, Pipe) {
+        let reader = Process()
+        let output = Pipe()
+        reader.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        reader.arguments = ["--read", board.name.rawValue]
+        reader.standardOutput = output
+        return (reader, output)
+    }
+
+    @MainActor
+    private static func checkUnrelatedReader(on board: NSPasteboard) async throws {
+        let old = "Previous clipboard"
+        let text = "Delayed target text"
+        precondition(board.setString(old, forType: .string))
+        let (observer, output) = makeReader(for: board)
+        let editor = NSTextView()
+        var target: Task<Void, Error>?
+        defer {
+            target?.cancel()
+            if observer.isRunning { observer.terminate() }
+        }
+        try await ClipboardPaste.send(text, on: board, pressPaste: {
+            try observer.run()
+            target = Task { @MainActor in
+                while observer.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+                try await Task.sleep(for: .milliseconds(150))
+                precondition(editor.readSelection(from: board, type: .string))
+            }
+        }, confirmPaste: { editor.string == text })
+        try await target?.value
+        let readByObserver = output.fileHandleForReading.readDataToEndOfFile()
+        precondition(observer.terminationStatus == 0 && String(data: readByObserver, encoding: .utf8) == text)
+        precondition(editor.string == text)
+        precondition(board.string(forType: .string) == old)
+    }
+
+    @MainActor
+    private static func checkInsertionReceipt() {
+        let selection = NSRange(location: 1, length: 2)
+        let unchanged = ClipboardPaste.TextInsertion(text: "🌿", value: "A🌿B", selection: selection)!
+        precondition(!unchanged.changesValue && !unchanged.confirmed(value: "A🌿B"))
+        let replaced = ClipboardPaste.TextInsertion(text: "中文", value: "A🌿B", selection: selection)!
+        precondition(replaced.changesValue && !replaced.confirmed(value: "A🌿B"))
+        precondition(replaced.confirmed(value: "A中文B"))
+        precondition(ClipboardPaste.TextInsertion(text: "X", value: "A", selection: selection) == nil)
     }
 }

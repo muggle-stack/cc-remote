@@ -1,34 +1,37 @@
 import AppKit
 import Darwin
 
-private final class PasteText: NSObject, NSPasteboardItemDataProvider {
-    let text: String
-    private let lock = NSLock()
-    private var delivered = false
-
-    var supplied: Bool { lock.withLock { delivered } }
-
-    init(_ text: String) {
-        self.text = text
-    }
-
-    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
-                    provideDataForType type: NSPasteboard.PasteboardType) {
-        if item.setString(text, forType: type) {
-            lock.withLock { delivered = true }
-        }
-    }
-}
-
 @MainActor
 enum ClipboardPaste {
+    struct TextInsertion {
+        let value: String
+        let selection: NSRange
+        private let expectedValue: String
+
+        init?(text: String, value: String, selection: NSRange) {
+            let content = value as NSString
+            guard selection.location >= 0, selection.length >= 0, selection.location <= content.length,
+                  selection.length <= content.length - selection.location else { return nil }
+            self.value = value
+            self.selection = selection
+            expectedValue = content.replacingCharacters(in: selection, with: text)
+        }
+
+        var changesValue: Bool { expectedValue != value }
+
+        func confirmed(value: String?) -> Bool {
+            changesValue && value == expectedValue
+        }
+    }
+
     static func validateText(_ text: String) throws {
         guard !text.isEmpty, text.utf8.count <= 64 * 1024 else {
             throw ComputerError("Paste between 1 and 65536 bytes of text.")
         }
     }
 
-    static func send(_ text: String, on board: NSPasteboard, pressPaste: () throws -> Void) async throws {
+    static func send(_ text: String, on board: NSPasteboard, verifyTarget: () throws -> Void = {},
+                     pressPaste: () throws -> Void, confirmPaste: () throws -> Bool) async throws {
         try validateText(text)
         // Every MCP connection launches a separate helper. Serialize access to the shared board.
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("cc-remote-computer-paste.lock")
@@ -44,30 +47,36 @@ enum ClipboardPaste {
         }
         let original = board.changeCount
         let previous = try copyItems(on: board)
-        let provider = PasteText(text)
         let item = NSPasteboardItem()
-        guard item.setDataProvider(provider, forTypes: [.string]) else {
+        guard item.setString(text, forType: .string) else {
             throw ComputerError("Could not prepare the text to paste.")
         }
         guard board.changeCount == original else {
             throw ComputerError("The clipboard changed before pasting. Inspect the window before retrying.")
         }
         let staged = board.prepareForNewContents(with: [.currentHostOnly])
-        // Keep the provider alive until the pasteboard item is retired.
-        defer { withExtendedLifetime(provider) {} }
         let failure: Error?
         do {
             guard board.writeObjects([item]), board.changeCount == staged else {
                 throw ComputerError("Could not stage text on the clipboard.")
             }
+            try verifyTarget()
+            guard board.changeCount == staged else {
+                throw ComputerError("The clipboard changed before pasting. Paste was not sent.")
+            }
             try pressPaste()
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(2))
-            while !provider.supplied, board.changeCount == staged, clock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            guard provider.supplied else {
-                throw ComputerError("Paste was dispatched, but clipboard consumption is unconfirmed. Inspect before retrying.")
+            do {
+                // The pasteboard cannot identify its readers. Only the target editor can confirm the edit.
+                while try !confirmPaste() {
+                    guard board.changeCount == staged else { throw ComputerError("The clipboard changed.") }
+                    guard clock.now < deadline else { throw ComputerError("The editor did not confirm the text in time.") }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            } catch {
+                throw ComputerError("Paste was dispatched, but target consumption is unconfirmed. "
+                                    + "\(error.localizedDescription) Inspect before retrying.")
             }
             failure = nil
         } catch {

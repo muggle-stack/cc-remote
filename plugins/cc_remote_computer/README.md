@@ -57,7 +57,7 @@ Auto 模式对该会话挂载的 Computer Use 工具免去逐次 Gemini 审批�
 
 1. `computer_get_app_state` 接收 `app` 名称或 Bundle ID。默认观察已获准 App 的焦点窗口。多个窗口无法区分时，返回可选的 `window_id`。`open: true` 可在后台启动 App，或在首次需要时请求 Mac 本机授权。
 2. `query` 可查找按钮文字、列表项等目标。命中标签时，工具会返回该标签对应的可点击父控件。用 `computer_click` 和 `control_id` 点击，响应中的 `state` 带回新窗口、焦点和 `snapshot_id`。
-3. `computer_type_text` 可用最新 `state` 中的 `control_id` 向未变化的输入框插入中文或多行文本。它使用 macOS 粘贴并恢复剪贴板，期间的新复制内容会保留。macOS 可能提示授权读取剪贴板。
+3. `computer_type_text` 可用最新 `state` 中的 `control_id` 向未变化的输入框插入中文或多行文本。`computer_paste` 也可使用已有焦点。新版 helper 需要能读取编辑器的文本和选区，并在恢复剪贴板前核对插入结果。目标文本已经相同时直接返回回读状态。2 秒内没有确认会恢复原内容并报告未确认。期间有新的复制时，会保留新内容。遇到未确认先观察再决定下一步。macOS 可能提示授权读取剪贴板。
 4. `computer_press_key` 使用回读出的 `snapshot_id` 发送 `Return`。helper 在本机核对输入框的焦点和原始文本。提交后检查响应里的 `state`，例如输入框是否清空、新文本是否出现。`dispatched` 表示按键已交给系统。
 
 每次操作消耗一次快照。如果焦点或目标变化，响应会停止操作并尽可能带回最新状态。用最新的 `state` 继续操作，遇到缺失状态时重新调用 `computer_get_app_state`。

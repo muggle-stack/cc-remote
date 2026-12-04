@@ -207,10 +207,9 @@ TOOLS = [
     ),
     tool(
         "paste",
-        "Paste plain text in the target window using macOS paste. "
-        "When the inspection shows an editable text field, pass its control_id to focus it and confirm focus before pasting. "
-        "Without a control_id, paste at the current keyboard focus. "
-        "The helper preserves the existing clipboard. Inspect the result before submitting.",
+        "Paste plain text into an observed editor with readable text and selection. "
+        "Pass control_id to focus the chosen editable field, or use the current focused editor. "
+        "The helper preserves the existing clipboard. If the result is unconfirmed, inspect before retrying.",
         {**CONTROL, "text": {"type": "string", "minLength": 1, "maxLength": 65536}, **VIEW},
         (*SNAPSHOT, "text"),
     ),
