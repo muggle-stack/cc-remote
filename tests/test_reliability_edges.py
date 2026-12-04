@@ -180,10 +180,13 @@ def test_client_hello_restores_btw_catalog_then_hydrates_only_selected_chat():
             client_id="owner-tab-2",
             owner_id="owner",
         ))
-        assert [event.type for event in transport.sent[:6]] == [
-            "replay_start", "user_msg", "delta", "turn_end", "replay_end",
+        assert [event.type for event in transport.sent[:7]] == [
+            "replay_start", "user_msg", "delta", "turn_end", "state", "replay_end",
             "snapshot",
         ]
+        replay_state = transport.sent[4]
+        assert isinstance(replay_state, StateEvent)
+        assert (replay_state.state, replay_state.msg_id, replay_state.seq) == ("idle", None, None)
         assert all(event.to == "owner-tab-2" for event in transport.sent)
         assert all(event.owner_id == "owner" for event in transport.sent)
 
