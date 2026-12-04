@@ -3,6 +3,7 @@ import asyncio
 import base64
 from functools import partial
 from http.cookies import SimpleCookie
+import os
 from pathlib import Path
 
 import httpx
@@ -52,9 +53,12 @@ def test_video_descriptor_owner_expiry_file_identity_and_deletion(tmp_path):
         store.open(key, "owner-b")
     with store.open(key, "owner-a")[0] as stream:
         store.validate(key, "owner-a", stream)
+        original = path.stat()
         with path.open("r+b") as writer:
             writer.seek(20)
             writer.write(b"changed")
+        # Preserve a detectable same-size edit on filesystems with coarse clocks.
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000))
         with pytest.raises(PermissionError):
             store.validate(key, "owner-a", stream)
     with pytest.raises(PermissionError):
