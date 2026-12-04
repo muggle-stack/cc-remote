@@ -21890,7 +21890,17 @@ class WrapperMachine:
             max_events=self.BTW_REPLAY_MAX_EVENTS,
             turn_usage=ctx.buffer.latest_turn_usage(),
         )
-        if ctx.engine == "claude":
+        if ctx.engine == "codex":
+            # One native task can span several accepted steer rows. The item
+            # replay drops live sequence numbers, so seed its exact current
+            # browser row before ReplayEnd installs the reconstructed view.
+            binding = ctx.active_turn_binding
+            owner = (
+                binding.msg_id if ctx.state != "idle" and binding is not None
+                and binding.generation == self.instance_id else None
+            )
+            frames.insert(-1, StateEvent(state=ctx.state, msg_id=owner))
+        elif ctx.engine == "claude":
             # Claude BTW deliberately has no native TurnBinding. Its compacted
             # narrative also drops wire sequence numbers, so replaying UserMsg
             # cannot restore the browser's exact live owner. Publish the current
@@ -21967,7 +21977,7 @@ class WrapperMachine:
                     continue
                 await send(frame)
 
-            state = ctx.buffer.latest_state() or ctx.state
+            state = ctx.state if ctx.engine == "codex" else (ctx.buffer.latest_state() or ctx.state)
             await send(Snapshot(
                 cc_session_id=None,
                 state=state,

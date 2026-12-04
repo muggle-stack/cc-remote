@@ -220,6 +220,9 @@ export interface SessionRuntime {
   dshCommandResult?: DshCommandResult;
   turns: Turn[];
   state: State;
+  /** Live Wrapper state for input routing. History and the catalog can only
+   * influence the display projection above. */
+  confirmedState: State | null;
   // Display-only activity observed from a native/external client. It must not
   // grant Stop/Interrupt semantics to a turn this wrapper does not own.
   mirroredRunning: boolean;
@@ -500,7 +503,7 @@ export function createRuntime(): SessionRuntime {
     // These are authoritative engine settings.  A newly-created browser runtime
     // has not heard them yet, so keep them unknown instead of briefly claiming a
     // model, effort, or permission policy that may not match the native CLI.
-    turns: [], state: "idle", mirroredRunning: false,
+    turns: [], state: "idle", confirmedState: null, mirroredRunning: false,
     backgroundProcesses: [],
     backgroundLevelEmpty: false,
     backgroundLevelTs: undefined,
@@ -2401,6 +2404,12 @@ function clearSessionControl(runtime: SessionRuntime): void {
   runtime.takeoverMessage = null;
 }
 
+function resetRuntimeSync(runtimes: AppState["runtimes"]): AppState["runtimes"] {
+  return Object.fromEntries(Object.entries(runtimes).map(([sid, runtime]) => [sid, {
+    ...runtime, syncReady: false, replaying: false, confirmedState: null,
+  }]));
+}
+
 function switchControlGeneration(
   runtime: SessionRuntime, generation: string | null | undefined,
 ): void {
@@ -2408,6 +2417,7 @@ function switchControlGeneration(
   const orderingGeneration = runtime.controlGeneration
     ?? runtime.historyGeneration;
   if (orderingGeneration != null && orderingGeneration !== generation) {
+    runtime.confirmedState = null;
     runtime.historyFence = null;
     runtime.liveOwner = null;
     runtime.pendingLiveBinding = null;
@@ -2604,10 +2614,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
       }
       const runtimes = action.connState === "connected"
         ? state.runtimes
-        : Object.fromEntries(Object.entries(state.runtimes).map(
-            ([sid, runtime]) => [sid, {
-              ...runtime, syncReady: false, replaying: false,
-            }]));
+        : resetRuntimeSync(state.runtimes);
       return {
         ...state,
         runtimes,
@@ -3022,6 +3029,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
       // must not flash the same loader on every focus round-trip.
       const runtimes = { ...state.runtimes, [sid]: {
         ...rt,
+        confirmedState: null,
         loading: rt.turns.length === 0 && !rt.historyHeadKnown,
       } };
       return {
@@ -3729,6 +3737,7 @@ function reduceEvent(
           rt.turnUsage = rememberTurnUsage(rt.turnUsage, usage);
         }
         rt.state = e.state;
+        rt.confirmedState = e.state;
         rt.syncReady = true;
         rt.ccSessionId = e.cc_session_id ?? rt.ccSessionId;
         if (e.control && sessionControlTargetsSid(e.control, key)) {
@@ -3890,6 +3899,7 @@ function reduceEvent(
                 ? source.hasRevisionedControl
                 : target.hasRevisionedControl || source.hasRevisionedControl,
             state: lifecycleRuntime.state,
+            confirmedState: lifecycleRuntime.confirmedState,
             mirroredRunning: lifecycleRuntime.mirroredRunning,
             syncReady: mergeTarget.syncReady || source.syncReady,
             loading: mergedHistoryInvalidated
@@ -5421,10 +5431,7 @@ function reduceEvent(
     case "wrapper_disconnected":
       return {
         ...state,
-        runtimes: Object.fromEntries(Object.entries(state.runtimes).map(
-          ([sid, runtime]) => [sid, {
-            ...runtime, syncReady: false, replaying: false,
-          }])),
+        runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false,
         banner: "machine offline — waiting for reconnect",
         wrapperConnection: "offline",
@@ -5435,7 +5442,8 @@ function reduceEvent(
     case "wrapper_reconnected":
       // The event only proves a process connected to the relay. Wait for this
       // client's Hello replay/snapshot before draining any queued turns.
-      return { ...state, wrapperOnline: false, wrapperConnection: "syncing",
+      return { ...state, runtimes: resetRuntimeSync(state.runtimes),
+        wrapperOnline: false, wrapperConnection: "syncing",
         banner: "machine reconnected — syncing…" };
     case "diff_report":
       if (!state.artifact || state.artifact.file !== e.file
@@ -5623,6 +5631,7 @@ function reduceEvent(
     case "state": {
       const next = patch(state, e.sid, (rt) => {
         rt.state = e.state;
+        if (boundCompletedTurns && e.sid) rt.confirmedState = e.state;
         const seq = e.seq;
         if (typeof seq === "number") {
           rt.lastLifecycleSeq = Math.max(rt.lastLifecycleSeq, seq);
@@ -5643,7 +5652,7 @@ function reduceEvent(
         // drives current activity until the next idle boundary.
         if (boundCompletedTurns && e.sid?.startsWith("btw-")
             && rt.replaying && seq == null) {
-          // SyncBtw seeds current Claude ownership after the unsequenced
+          // SyncBtw seeds current ownership after the unsequenced
           // narrative and before ReplayEnd swaps the retained view. Never
           // infer this from the last row or revive a completed historical turn.
           const owners = e.msg_id ? turns.filter((candidate) =>
@@ -6131,6 +6140,7 @@ function reduceEvent(
         switchControlGeneration(rt, e.generation);
         rt.replaying = true;
         rt.syncReady = false;
+        if (e.truncated || e.rebuild) rt.confirmedState = null;
         rt.truncated = e.truncated;
         if (isSideChat && e.rebuild) {
           rt.btwReplayPending = [...new Map([...rt.turns, ...(rt.btwReplayPending ?? [])]
@@ -6235,10 +6245,7 @@ function reduceEvent(
       if (e.code === "wrapper_offline") {
         return {
           ...state,
-          runtimes: Object.fromEntries(Object.entries(state.runtimes).map(
-            ([sid, runtime]) => [sid, {
-              ...runtime, syncReady: false, replaying: false,
-            }])),
+          runtimes: resetRuntimeSync(state.runtimes),
           wrapperOnline: false,
           banner: "设备离线，正在等待重新连接…",
           wrapperConnection: "offline",
