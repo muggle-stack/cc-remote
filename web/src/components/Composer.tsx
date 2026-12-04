@@ -90,7 +90,7 @@ interface Props {
   draftStore: ComposerDraftStore;
   backgroundTasks?: ReactNode;
   surface?: "code" | "work";
-  state: State;
+  state: State | null;
   connState: ConnState;
   wrapperOnline: boolean;
   queue: PendingQuery[];
@@ -299,7 +299,8 @@ export function Composer(p: Props) {
     }
   }, []);
 
-  const busy = isComposerBusy(p.state);
+  const state = p.state ?? "idle";
+  const busy = isComposerBusy(state);
   const offline = !p.wrapperOnline || p.connState !== "connected";
   const legacyControl = !p.control && p.external
     ? presentLegacyExternalControl(
@@ -494,6 +495,7 @@ export function Composer(p: Props) {
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = (prompt: string, mode: SendMode = "steer") => {
+    if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return; }
     if (importing) { flash("请等待附件导入完成"); return; }
     const composed = composePastePrompt(pastes, prompt);
     if (!composed.ok) {
@@ -765,11 +767,11 @@ export function Composer(p: Props) {
   };
 
   const stopping = busy && !hasText && !hasAttachments;
-  const interruptSettling = isInterruptSettling(p.state);
+  const interruptSettling = isInterruptSettling(state);
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "sendbtn" + (stopping ? " interrupt" : "");
-  const disabled = locked || importing || (!busy && !hasText && !hasAttachments)
-    || isSettlingStopDisabled(p.state, hasText || hasAttachments);
+  const disabled = locked || p.state === null || importing || (!busy && !hasText && !hasAttachments)
+    || isSettlingStopDisabled(state, hasText || hasAttachments);
   // Fall back to the raw id (not MODELS[0]) so a hidden model set via
   // "/model <id>" shows its actual id on the chip instead of "Mythos 5".
   const MODELS_E = modelsFor(p.engine, p.catalog), PERMS_E = p.engine === "dsh"
@@ -845,7 +847,7 @@ export function Composer(p: Props) {
         : offline ? "机器离线 — 等待重连…"
         : p.archived ? "会话已归档 — 取消归档后可继续对话"
         : (controlUi?.placeholder
-          ?? (busy
+          ?? (p.state === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
             : placeholder))}
       disabled={locked}
@@ -891,7 +893,7 @@ export function Composer(p: Props) {
           return;
         }
         if (e.key === "Tab" && refs.open) return;
-        if (shouldQueueOnTab(e, p.state,
+        if (shouldQueueOnTab(e, state,
             !!e.currentTarget.value.trim() || hasAttachments || pastes.length > 0)) {
           e.preventDefault();
           send(e.currentTarget.value, "queue");
@@ -1090,8 +1092,9 @@ export function Composer(p: Props) {
                   )}
                 </div>
               </details>
-              <span className={`work-run-state ${p.state}`}><i />{
-                p.state === "idle" ? "可以继续" : p.state === "running" ? "正在工作" : stateZh[p.state]
+              <span className={`work-run-state ${p.state ?? ""}`}><i />{
+                p.state === null ? "正在同步" : p.state === "idle" ? "可以继续"
+                  : p.state === "running" ? "正在工作" : stateZh[p.state]
               }</span>
             </div>
           </div>
