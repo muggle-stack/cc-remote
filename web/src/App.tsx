@@ -50,6 +50,7 @@ import {
   reduce,
   type PendingQuery,
   type PreviewAuthorizationState,
+  type SessionRuntime,
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
 import { clearAccountPinnedTurns, clearPinnedTurns, matchesPinnedTurn, pinnedTurnsShortcut, turnPinScope, usePinnedTurns, type PinnedTurn } from "./turn-pins";
@@ -387,6 +388,11 @@ function catalogForEngineProfile(
     ...catalog,
     [engine]: scoped ?? [],
   };
+}
+
+function codexComposerState(runtime: SessionRuntime | undefined) {
+  return runtime && !runtime.replaying && !runtime.mirroredRunning
+    ? runtime.confirmedState : null;
 }
 
 export default function App() {
@@ -5097,6 +5103,14 @@ export default function App() {
     return runtime?.control
       ? sessionControlLocksInput(runtime.control) : !!runtime?.external;
   };
+  const currentCodexComposerState = (sid: string) => {
+    const current = stateRef.current;
+    if (current.focusedSid !== sid || current.newChat
+        || previousMachineRef.current !== machineId
+        || current.connState !== "connected" || !current.wrapperOnline
+        || runtimeIsReadOnly(sid)) return null;
+    return codexComposerState(current.runtimes[sid]);
+  };
   const sendDeferredQuery = (
     sid: string,
     query: PendingQuery,
@@ -5261,6 +5275,7 @@ export default function App() {
   const sendQuery = (prompt: string, images?: QueryImg[], files?: QueryFile[]): boolean => {
     const ws = wsRef.current;
     if (!ws || !focusedSid) return false;
+    if (focusedEngine === "codex" && currentCodexComposerState(focusedSid) !== "idle") return false;
     const query = { prompt, images, files };
     const currentState = stateRef.current;
     const currentRuntime = currentState.runtimes[focusedSid];
@@ -5312,6 +5327,7 @@ export default function App() {
   ): boolean => {
     const ws = wsRef.current;
     if (!ws || !focusedSid || runtimeIsReadOnly(focusedSid)) return false;
+    if (focusedEngine === "codex" && currentCodexComposerState(focusedSid) !== "running") return false;
     const runtime = stateRef.current.runtimes[focusedSid];
     if (!runtime || !canSubmitSteer(runtime, focusedEngine)) {
       dispatch({ type: "command_error", detail: "引导仍在等待确认或已达到上限，请稍后再试。" });
@@ -5658,7 +5674,11 @@ export default function App() {
       profileId,
     });
   };
-  const interrupt = () => wsRef.current?.sendInterrupt();
+  const interrupt = () => {
+    if (focusedEngine === "codex"
+        && (!focusedSid || currentCodexComposerState(focusedSid) !== "running")) return;
+    wsRef.current?.sendInterrupt();
+  };
   const setModel = (model: string) => {
     if (focusedEngine === "antigravity" && focusedSid) wsRef.current?.sendAntigravityOption(focusedSid, "model", model);
     else wsRef.current?.sendSetModel(model);
@@ -6976,7 +6996,7 @@ export default function App() {
                     : undefined} />
               </Suspense> : null}
           surface={space}
-          state={rt.state}
+          state={focusedEngine === "codex" ? codexComposerState(rt) : rt.state}
           waitingForSubagents={waitingForSubagents}
           protectBackgroundSubagents={protectBackgroundSubagents}
           catalog={focusedCatalog}

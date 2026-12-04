@@ -97,7 +97,7 @@ interface Props {
   waitingForSubagents?: boolean;
   protectBackgroundSubagents?: boolean;
   surface?: "code" | "work";
-  state: State;
+  state: State | null;
   connState: ConnState;
   wrapperOnline: boolean;
   queue: PendingQuery[];
@@ -309,7 +309,8 @@ export function Composer(p: Props) {
     }
   }, []);
 
-  const inputState = p.waitingForSubagents && p.state === "running" ? "idle" : p.state;
+  const state = p.state ?? "idle";
+  const inputState = p.waitingForSubagents && state === "running" ? "idle" : state;
   const busy = isComposerBusy(inputState);
   const offline = !p.wrapperOnline || p.connState !== "connected";
   const legacyControl = !p.control && p.external
@@ -506,6 +507,7 @@ export function Composer(p: Props) {
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
+    if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return false; }
     if (locked || importing) return false;
     const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt));
     if (!composed.ok) {
@@ -796,12 +798,12 @@ export function Composer(p: Props) {
   };
 
   const stopping = busy && !hasText && !hasAttachments;
-  const interruptSettling = isInterruptSettling(p.state);
+  const interruptSettling = isInterruptSettling(state);
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "sendbtn" + (stopping ? " interrupt" : "");
-  const disabled = locked || importing || (!busy && !hasText && !hasAttachments)
+  const disabled = locked || p.state === null || importing || (!busy && !hasText && !hasAttachments)
     || (stopping && p.protectBackgroundSubagents === true)
-    || (!forceGeminiStop && isSettlingStopDisabled(p.state, hasText || hasAttachments));
+    || (!forceGeminiStop && isSettlingStopDisabled(state, hasText || hasAttachments));
   // Fall back to the raw id (not MODELS[0]) so a hidden model set via
   // "/model <id>" shows its actual id on the chip instead of "Mythos 5".
   const MODELS_E = modelsFor(p.engine, p.catalog), PERMS_E = p.engine === "dsh"
@@ -880,7 +882,7 @@ export function Composer(p: Props) {
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
         : (controlUi?.placeholder
-          ?? (busy
+          ?? (p.state === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
             : placeholder))}
       disabled={locked}
@@ -1127,8 +1129,9 @@ export function Composer(p: Props) {
                   )}
                 </div>
               </details>
-              <span className={`work-run-state ${p.state}`}><i />{
-                p.state === "idle" ? "可以继续" : p.state === "running" ? "正在工作" : stateZh[p.state]
+              <span className={`work-run-state ${p.state ?? ""}`}><i />{
+                p.state === null ? "正在同步" : p.state === "idle" ? "可以继续"
+                  : p.state === "running" ? "正在工作" : stateZh[p.state]
               }</span>
             </div>
           </div>
