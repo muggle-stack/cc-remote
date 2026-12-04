@@ -304,6 +304,57 @@ async def test_keyboard_sequence_validates_the_entire_batch_and_preserves_a_part
 
 
 @pytest.mark.asyncio
+async def test_form_workflow_scopes_observations_and_keeps_replacement_receipts():
+    calls = []
+    table = {"row_text": ["Wednesday", "Robotics"], "column": "Hours"}
+    ready = {
+        "status": "ready", "snapshot_id": "scoped-window",
+        "controls": [{"control_id": 0, "editable": True, "value": "0.0",
+                      "table": {"table_index": 0, "row_index": 1, "column_index": 2,
+                                "column": "Hours", "row_text": ["Wednesday", "Robotics"]}}],
+    }
+    stopped = {
+        "status": "stopped", "steps": ["select_all", "paste"], "value_observed": False,
+        "failure": {"reason": "focus_changed", "dispatch_status": "not_dispatched",
+                    "previous_focus": {"role": "AXTextField"},
+                    "current_focus": {"role": "AXButton", "label": "Apply"}},
+        "state": {**ready, "snapshot_id": "new-window"},
+    }
+
+    class Helper:
+        async def call(self, action, arguments):
+            calls.append((action, arguments))
+            return stopped if action == "replace_text" else ready
+
+    observe = {"app": "Editor", "query": "AXTextField", "table": table, "screenshot": False}
+    wait = {"control": {"scope": "window", "text": "Robotics total: 3"}, "timeout_ms": 800}
+    replace = {"snapshot_id": "scoped-window", "control_id": 0, "expected_text": "0.0", "text": "3",
+               "blur": True, "table": table, "wait_for": wait}
+    batch = {"snapshot_id": "new-window", "actions": [{"action": "press_key", "key": "Tab"}],
+             "query": "AXStaticText", "table": table, "wait_for": wait, "screenshot": False}
+
+    async with create_connected_server_and_client_session(mcp_server(Helper(), form_workflow=True)) as session:
+        for unsupported in ({}, {"row_text": []}, {"row_text": [" "]}, {"table_index": -1}):
+            result = await session.call_tool("computer_get_app_state", {**observe, "table": unsupported})
+            assert result.isError
+        assert calls == []
+
+        for name, args, expected in (("get_app_state", observe, ready), ("replace_text", replace, stopped),
+                                     ("actions", batch, ready)):
+            result = await session.call_tool("computer_" + name, args)
+            assert not result.isError
+            assert json.loads(result.content[0].text) == expected
+        assert calls == [("get_app_state", observe), ("replace_text", replace), ("actions", batch)]
+
+    calls.clear()
+    async with create_connected_server_and_client_session(mcp_server(Helper())) as session:
+        assert (await session.call_tool("computer_get_app_state", observe)).isError
+        assert (await session.call_tool("computer_replace_text", replace)).isError
+        assert (await session.call_tool("computer_actions", batch)).isError
+        assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_configured_apps_are_forwarded_only_as_request_filters(monkeypatch, tmp_path):
     launches = []
     client = None

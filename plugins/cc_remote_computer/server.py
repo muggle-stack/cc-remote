@@ -24,6 +24,19 @@ CONTROL = {
 EXPECTED = {"type": "string", "maxLength": 4096}
 QUERY = {"type": "string", "maxLength": 200}
 VIEW = {"query": QUERY, "screenshot": {"type": "boolean"}}
+TABLE = {
+    "type": "object",
+    "properties": {
+        "table_index": {"type": "integer", "minimum": 0},
+        "row_text": {
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "items": {**QUERY, "minLength": 1, "pattern": r"\S"},
+        },
+        "column": {**QUERY, "minLength": 1, "pattern": r"\S"},
+    },
+    "minProperties": 1,
+    "additionalProperties": False,
+}
 CLICK_WAIT = {
     "type": "object",
     "properties": {
@@ -237,20 +250,46 @@ TOOLS.append(tool(
     },
     (*SNAPSHOT, "actions"),
 ))
-TOOL_NAMES = frozenset(item.name for item in TOOLS)
+REPLACE_TEXT = tool(
+    "replace_text",
+    "Replace the expected old value in a specific editable control with normal keyboard input. "
+    "Use blur=true to move focus with Tab after verifying the new field value. "
+    "Use wait_for to verify a unique visible result and use the returned state to continue. "
+    "Dispatched steps are reported even if a later step stops.",
+    {
+        **CONTROL, "expected_text": EXPECTED, "text": EXPECTED, "blur": {"type": "boolean"},
+        **VIEW, "table": TABLE, "wait_for": CLICK_WAIT,
+    },
+    (*CONTROL, "expected_text", "text"),
+)
+TOOL_NAMES = frozenset(item.name for item in (*TOOLS, REPLACE_TEXT))
 
 
-def tool_catalog(workflow, click_wait=True):
+def tool_catalog(workflow, click_wait=True, form_workflow=False):
     if workflow:
-        if click_wait:
-            return TOOLS
-        catalog = list(TOOLS)
-        index = next(i for i, item in enumerate(catalog) if item.name == "computer_click")
-        click = catalog[index]
-        properties = {key: value for key, value in click.inputSchema["properties"].items() if key != "wait_for"}
-        catalog[index] = click.model_copy(update={
-            "inputSchema": {**click.inputSchema, "properties": properties}, "description": CLICK_DESCRIPTION,
-        })
+        catalog = []
+        for item in TOOLS:
+            name = item.name
+            description = item.description
+            schema = dict(item.inputSchema)
+            properties = dict(schema["properties"])
+            if name == "computer_click" and not click_wait:
+                properties.pop("wait_for")
+                description = CLICK_DESCRIPTION
+            if form_workflow:
+                if name in {"computer_get_app_state", "computer_click", "computer_actions"}:
+                    properties["table"] = TABLE
+                if name == "computer_get_app_state":
+                    description += " On dense tables, query by role and use table.row_text and table.column."
+                if name == "computer_actions":
+                    properties.update(VIEW, wait_for=CLICK_WAIT)
+                if name == "computer_set_text":
+                    description += " For forms that react to normal typing, use computer_replace_text."
+            catalog.append(item.model_copy(update={
+                "inputSchema": {**schema, "properties": properties}, "description": description,
+            }))
+        if form_workflow:
+            catalog.append(REPLACE_TEXT)
         return catalog
 
     catalog = []
@@ -391,14 +430,17 @@ class CursorLifecycle:
         self.watches.clear()
 
 
-def mcp_server(bridge, *, workflow=True, click_wait=True):
-    catalog = tool_catalog(workflow, click_wait)
+def mcp_server(bridge, *, workflow=True, click_wait=True, form_workflow=False):
+    catalog = tool_catalog(workflow, click_wait, form_workflow)
     available = {item.name for item in catalog}
     guide = (
         "Start with computer_get_app_state. Use the new state returned by each action. "
         if workflow else
         "Choose an app with computer_list_apps and computer_open_app, then use computer_windows and computer_inspect. "
     )
+    if workflow and form_workflow:
+        guide += ("For forms, find an editable control by table row text and column, then use "
+                  "computer_replace_text and verify the returned page state. ")
     server = Server(
         "cc_remote_computer",
         instructions=guide + (
@@ -475,7 +517,8 @@ async def serve(helper, restricted_apps, cursor_socket=None):
                 raise
             capabilities = {}
         server = mcp_server(bridge, workflow=capabilities.get("app_state") is True,
-                            click_wait=capabilities.get("click_wait_for") is True)
+                            click_wait=capabilities.get("click_wait_for") is True,
+                            form_workflow=capabilities.get("form_workflow") is True)
         if cursor_socket is not None and capabilities.get("cursor_lifecycle") is True:
             bridge.cursor = CursorLifecycle(bridge, cursor_socket)
         try:

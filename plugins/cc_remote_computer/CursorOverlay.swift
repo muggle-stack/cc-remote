@@ -20,14 +20,14 @@ final class CursorOverlay {
             self.frame = frame
         }
 
-        func matches(_ other: TargetWindow) -> Bool {
-            id == other.id && owner == other.owner && sameBounds(frame, other.frame)
+        func isSameWindow(as other: TargetWindow) -> Bool {
+            id == other.id && owner == other.owner
         }
     }
 
     private struct Placement {
-        let window: TargetWindow
-        let offset: CGPoint
+        var window: TargetWindow?
+        var point: CGPoint
         let deadline: ContinuousClock.Instant?
     }
 
@@ -39,7 +39,7 @@ final class CursorOverlay {
     // nil is standalone MCP. An empty string means there is no active Wrapper turn.
     private var run: String?
 
-    init(idleTimeout: Duration = .seconds(20)) {
+    init(idleTimeout: Duration = .seconds(60)) {
         self.idleTimeout = idleTimeout
     }
 
@@ -54,39 +54,27 @@ final class CursorOverlay {
     }
 
     func show(at point: CGPoint? = nil, in frame: CGRect, windowID: CGWindowID) {
-        let displayTop = CGDisplayBounds(CGMainDisplayID()).maxY
-        let screens = NSScreen.screens.map { screen in
-            CGRect(x: screen.frame.minX, y: displayTop - screen.frame.maxY,
-                   width: screen.frame.width, height: screen.frame.height)
-        }
-        guard run != "", DesktopSession.current == .active, let window = TargetWindow(windowID),
-              let visible = screens.lazy.map({ $0.intersection(frame) }).first(where: { !$0.isEmpty }) else {
+        guard run != "", DesktopSession.current == .active else {
             hide()
             return
         }
+        let screens = displayFrames()
+        guard let window = TargetWindow(windowID),
+              let visible = screens.lazy.map({ $0.intersection(frame) }).first(where: { !$0.isEmpty }) else {
+            return
+        }
 
-        let offset = placement.flatMap { $0.window.matches(window) ? $0.offset : nil }
-        let previousPoint = offset.map { CGPoint(x: frame.minX + $0.x, y: frame.minY + $0.y) }
-        let fallback = CGPoint(x: visible.minX + min(24, visible.width / 2),
-                               y: visible.minY + min(24, visible.height / 2))
+        let previousPoint = placement.flatMap { prior -> CGPoint? in
+            guard let previous = prior.window, previous.isSameWindow(as: window) else { return nil }
+            return shifted(prior.point, from: previous.frame, to: window.frame)
+        }
         let location = [point, previousPoint].compactMap { $0 }.first { candidate in
             frame.contains(candidate) && screens.contains(where: { $0.contains(candidate) })
-        } ?? fallback
-        let canvas = CGRect(x: location.x - 9, y: location.y - 9, width: 36, height: 36)
-        let clipped = canvas.intersection(frame)
-        let panel = self.panel ?? CursorPanel()
-        self.panel = panel
-        let cocoaFrame = CGRect(x: clipped.minX, y: displayTop - clipped.maxY,
-                                width: clipped.width, height: clipped.height)
-        panel.setFrame(cocoaFrame, display: false)
-        panel.cursor.tip = CGPoint(x: location.x - clipped.minX, y: location.y - clipped.minY)
-        panel.cursor.needsDisplay = true
-        // Keep the cursor between the target and any windows covering it.
-        panel.order(.above, relativeTo: Int(windowID))
-        panel.displayIfNeeded()
+        } ?? fallback(in: visible)
+        guard let display = screens.first(where: { $0.contains(location) }) else { return }
+        render(at: location, on: display)
 
-        placement = Placement(window: window, offset: CGPoint(x: location.x - frame.minX,
-                                                                y: location.y - frame.minY),
+        placement = Placement(window: window, point: location,
                               deadline: run == nil ? clock.now.advanced(by: idleTimeout) : nil)
         guard visibilityTask == nil else { return }
         visibilityTask = Task { [weak self] in
@@ -99,14 +87,64 @@ final class CursorOverlay {
     }
 
     private func checkVisibility() -> Bool {
-        // Once the target moves or goes away, the old position is no longer valid.
-        guard let placement, placement.deadline.map({ clock.now < $0 }) ?? true,
-              DesktopSession.current == .active,
-              let window = TargetWindow(placement.window.id), placement.window.matches(window) else {
+        guard var placement, placement.deadline.map({ clock.now < $0 }) ?? true,
+              DesktopSession.current == .active else {
             hide()
             return false
         }
+        var location = placement.point
+        let screens = displayFrames()
+        if let previous = placement.window, let window = TargetWindow(previous.id),
+           previous.isSameWindow(as: window) {
+            if !sameBounds(previous.frame, window.frame),
+               let visible = screens.lazy.map({ $0.intersection(window.frame) }).first(where: { !$0.isEmpty }) {
+                let moved = shifted(location, from: previous.frame, to: window.frame)
+                let onScreen = window.frame.contains(moved) && screens.contains { $0.contains(moved) }
+                location = onScreen ? moved : fallback(in: visible)
+            }
+            placement.window = window
+        } else {
+            placement.window = nil
+        }
+        if !screens.contains(where: { $0.contains(location) }), let screen = screens.first {
+            location = fallback(in: screen)
+        }
+        if location != placement.point, let display = screens.first(where: { $0.contains(location) }) {
+            render(at: location, on: display)
+        }
+        placement.point = location
+        self.placement = placement
         return true
+    }
+
+    private func displayFrames() -> [CGRect] {
+        let displayTop = CGDisplayBounds(CGMainDisplayID()).maxY
+        return NSScreen.screens.map {
+            CGRect(x: $0.frame.minX, y: displayTop - $0.frame.maxY,
+                   width: $0.frame.width, height: $0.frame.height)
+        }
+    }
+
+    private func fallback(in frame: CGRect) -> CGPoint {
+        CGPoint(x: frame.minX + min(24, frame.width / 2), y: frame.minY + min(24, frame.height / 2))
+    }
+
+    private func shifted(_ point: CGPoint, from original: CGRect, to next: CGRect) -> CGPoint {
+        CGPoint(x: point.x + next.minX - original.minX, y: point.y + next.minY - original.minY)
+    }
+
+    private func render(at location: CGPoint, on display: CGRect) {
+        let canvas = CGRect(x: location.x - 9, y: location.y - 9, width: 36, height: 36)
+        let clipped = canvas.intersection(display)
+        let panel = self.panel ?? CursorPanel()
+        self.panel = panel
+        let displayTop = CGDisplayBounds(CGMainDisplayID()).maxY
+        panel.setFrame(CGRect(x: clipped.minX, y: displayTop - clipped.maxY,
+                             width: clipped.width, height: clipped.height), display: false)
+        panel.cursor.tip = CGPoint(x: location.x - clipped.minX, y: location.y - clipped.minY)
+        panel.cursor.needsDisplay = true
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
     }
 
     func hide() {
@@ -128,12 +166,12 @@ private final class CursorPanel: NSPanel {
         backgroundColor = .clear
         isOpaque = false
         hasShadow = false
-        level = .normal
+        level = .statusBar
         animationBehavior = .none
         ignoresMouseEvents = true
         hidesOnDeactivate = false
         isExcludedFromWindowsMenu = true
-        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         cursor.autoresizingMask = [.width, .height]
         contentView = cursor
     }

@@ -3,7 +3,16 @@ import AppKit
 @main
 struct CursorTests {
     @MainActor
-    static func main() async throws {
+    static func main() async {
+        do { try await run() }
+        catch {
+            FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
+    }
+
+    @MainActor
+    private static func run() async throws {
         try DesktopSession.requireActive()
         guard let screen = NSScreen.screens.first else { throw ComputerError("No test display.") }
         let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -12,12 +21,16 @@ struct CursorTests {
                            width: 180, height: 88)
         let window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
+        let cover = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
         window.ignoresMouseEvents = true
+        cover.ignoresMouseEvents = true
         window.orderFrontRegardless()
         let cursor = CursorOverlay(idleTimeout: .seconds(2))
         defer {
             cursor.hide()
             window.orderOut(nil)
+            cover.orderOut(nil)
         }
         let target = CGWindowID(window.windowNumber)
         try await waitUntil("Target appeared on screen") {
@@ -34,15 +47,27 @@ struct CursorTests {
             throw ComputerError("The cursor disappeared during a pause between calls.")
         }
 
-        cursor.show(at: CGPoint(x: windowFrame.midX, y: windowFrame.midY), in: windowFrame, windowID: target)
-        try await waitUntil("The cursor moved to the last action") {
-            overlayFrame(excluding: target).map { $0 != initial } == true
+        cover.orderFrontRegardless()
+        let coverID = CGWindowID(cover.windowNumber)
+        try await waitUntil("The cursor stays above the covering window") {
+            isAboveCover(coverID, excluding: target)
         }
-        let actionFrame = overlayFrame(excluding: target)
-        cursor.show(in: windowFrame, windowID: target)
-        try await Task.sleep(for: .milliseconds(1_250))
-        guard overlayFrame(excluding: target) == actionFrame, actionFrame != nil else {
-            throw ComputerError("An observation lost the action position or failed to extend visibility.")
+        cover.orderOut(nil)
+        let point = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+        let expected = CGRect(x: point.x - 9, y: point.y - 9, width: 36, height: 36)
+        let clock = ContinuousClock()
+        let beforeAction = clock.now
+        cursor.show(at: point, in: windowFrame, windowID: target)
+        try await waitUntil("The cursor moved to the last action") {
+            overlayFrame(excluding: target) == expected && expected != initial
+        }
+        try await Task.sleep(for: .milliseconds(950))
+        // Use an observation frame that differs slightly from the WindowServer frame.
+        cursor.show(in: windowFrame.insetBy(dx: 2, dy: 2), windowID: target)
+        try await clock.sleep(until: beforeAction.advanced(by: .milliseconds(2_350)))
+        let actual = overlayFrame(excluding: target)
+        guard actual == expected else {
+            throw ComputerError("The refreshed cursor is at \(String(describing: actual)); expected \(expected).")
         }
         try await waitUntil("The cursor cleared after inactivity") {
             overlayFrame(excluding: target) == nil
@@ -73,23 +98,24 @@ struct CursorTests {
         try await waitUntil("The cursor reappeared before moving the target") {
             overlayFrame(excluding: target) != nil
         }
+        let beforeMove = overlayFrame(excluding: target)
         window.setFrameOrigin(CGPoint(x: frame.minX + 20, y: frame.minY))
-        try await waitUntil("The cursor cleared after the target moved") {
-            overlayFrame(excluding: target) == nil
-        }
-        guard let movedFrame = onScreenFrame(target) else { throw ComputerError("No moved target frame.") }
-        cursor.show(in: movedFrame, windowID: target)
-        try await waitUntil("The cursor reappeared on the moved target") {
-            overlayFrame(excluding: target) != nil
+        try await waitUntil("The cursor follows the moved target without another tool call") {
+            overlayFrame(excluding: target).map { $0 != beforeMove } == true
         }
         window.orderOut(nil)
-        try await waitUntil("The cursor cleared after the target disappeared") {
+        try await Task.sleep(for: .milliseconds(600))
+        guard overlayFrame(excluding: target) != nil else {
+            throw ComputerError("The active turn lost its cursor during a window transition.")
+        }
+        cursor.end(run: "turn-b")
+        try await waitUntil("Turn end clears the cursor after window transitions") {
             overlayFrame(excluding: target) == nil
         }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground else {
             throw ComputerError("The overlay or fixture changed the foreground application.")
         }
-        print("PASS native cursor placement, standalone timeout, turn lifecycle, movement, close and foreground retention")
+        print("PASS native cursor stacking, standalone timeout, turn lifecycle, window transitions and foreground retention")
     }
 
     private static func frame(_ row: [String: Any]) -> CGRect? {
@@ -109,6 +135,17 @@ struct CursorTests {
             ($0[kCGWindowOwnerPID as String] as? pid_t) == getpid()
                 && ($0[kCGWindowNumber as String] as? CGWindowID) != target
         }.compactMap(frame).first(where: { $0.width <= 36 && $0.height <= 36 })
+    }
+
+    private static func isAboveCover(_ cover: CGWindowID, excluding target: CGWindowID) -> Bool {
+        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+        guard let coverIndex = windows.firstIndex(where: { $0[kCGWindowNumber as String] as? CGWindowID == cover }),
+              let cursorIndex = windows.firstIndex(where: {
+                  ($0[kCGWindowOwnerPID as String] as? pid_t) == getpid()
+                      && ($0[kCGWindowNumber as String] as? CGWindowID) != target
+                      && frame($0).map { $0.width <= 36 && $0.height <= 36 } == true
+              }) else { return false }
+        return cursorIndex < coverIndex
     }
 
     @MainActor

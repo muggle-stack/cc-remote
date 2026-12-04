@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>cc-remote Computer 表格测试</title>
+<h1>Computer Use 表格测试</h1>
+<div id="unrelated" aria-label="其他控件"></div>
+<table>
+    <caption>每周项目工时</caption>
+    <tbody id="entries">
+        <tr><td>日期</td><td>项目</td><td>工时时长</td></tr>
+    </tbody>
+</table>
+<p id="result" role="status">等待提交一条测试输入</p>
+<button id="done">查看结果</button>
+<script>
+    const entries = document.querySelector("#entries");
+    const result = document.querySelector("#result");
+    for (let i = 0; i < 55; i += 1) {
+        const button = document.createElement("button");
+        button.textContent = "菜单 " + (i + 1);
+        document.querySelector("#unrelated").append(button);
+    }
+    for (const day of ["周一", "周二", "周三", "周四", "周五"]) {
+        for (const project of ["机器人", "SDK"]) {
+            const row = entries.insertRow();
+            row.insertCell().textContent = day;
+            row.insertCell().textContent = project;
+            const input = document.createElement("input");
+            input.type = "text";
+            input.inputMode = "decimal";
+            input.value = "0.0";
+            input.addEventListener("change", () => {
+                result.textContent = day + " " + project + " 已更新 " + input.value;
+            });
+            row.insertCell().append(input);
+        }
+    }
+    document.querySelector("#done").addEventListener("click", () => {
+        result.textContent = "已查看";
+    });
+</script>
+</html>

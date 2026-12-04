@@ -10,12 +10,14 @@ struct Request: Decodable {
     let window_id: UInt32?
     let open: Bool?
     let query: String?
+    let table: TableFilter?
     let screenshot: Bool?
     let wait_for: ClickExpectation?
     let snapshot_id: String?
     let control_id: Int?
     let expected_text: String?
     let text: String?
+    let blur: Bool?
     let point: WindowPoint?
     let to: WindowPoint?
     let coordinate_space: CoordinateSpace?
@@ -33,6 +35,20 @@ struct Request: Decodable {
 
 enum TextSelection: String, Decodable {
     case text, cursor_before, cursor_after
+}
+
+struct TableFilter: Decodable {
+    let table_index: Int?
+    let row_text: [String]?
+    let column: String?
+
+    func matches(index: Int, labels: [String], heading: String?) -> Bool {
+        (table_index == nil || table_index == index)
+            && (row_text ?? []).allSatisfy { query in
+                labels.contains { $0.localizedCaseInsensitiveContains(query) }
+            }
+            && (column.map { heading?.localizedCaseInsensitiveContains($0) == true } ?? true)
+    }
 }
 
 private func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
@@ -114,6 +130,8 @@ private struct Control {
     let actions: [String]
     let editable: Bool
     var caption: Caption?
+    var tablePath: AXTablePath?
+    var cellContext: AXCellContext?
 
     struct Caption {
         let element: AXUIElement
@@ -166,7 +184,107 @@ private struct Control {
         if let value {
             row["value"] = String(comparableText(value).prefix(2_000))
         }
+        if let cellContext { row["table"] = cellContext.output }
         return row
+    }
+}
+
+private struct AXTablePath {
+    let table: Int
+    var row: Int? = nil
+    var column: Int? = nil
+}
+
+private struct AXCellContext {
+    let path: AXTablePath
+    let rowIndex: Int
+    let row: AXUIElement
+    let cell: AXUIElement?
+    let labels: [Control.Caption]
+    let heading: Control.Caption?
+    let inferredHeading: Bool
+
+    var output: [String: Any] {
+        var result: [String: Any] = [
+            "table_index": path.table,
+            "row_index": rowIndex,
+            "row_text": labels.map { String($0.text.prefix(180)) },
+        ]
+        if let column = path.column { result["column_index"] = column }
+        if let heading {
+            result["column"] = String(heading.text.prefix(180))
+            if inferredHeading { result["column_inferred"] = true }
+        }
+        return result
+    }
+}
+
+private struct AXTableObservation {
+    struct Cell {
+        let element: AXUIElement
+        var labels: [Control.Caption] = []
+        let isHeader: Bool
+        var editable = false
+    }
+
+    struct Row {
+        let element: AXUIElement
+        var cells: [Int: Cell] = [:]
+    }
+
+    var rows: [Row] = []
+
+    func context(at path: AXTablePath) -> AXCellContext? {
+        guard let index = path.row else { return nil }
+        let row = rows[index]
+        let labels = row.cells.keys.sorted().flatMap { column in
+            guard let cell = row.cells[column], !cell.editable, column != path.column else { return [Control.Caption]() }
+            return cell.labels
+        }
+        let cell = path.column.flatMap { row.cells[$0] }
+        var heading: Control.Caption?
+        var inferred = false
+        if let column = path.column, let first = rows.first, index > 0,
+           let header = first.cells[column], let label = header.labels.first {
+            let simpleHeadingRow = row.cells.count >= 2 && first.cells.keys == row.cells.keys
+                && first.cells.values.allSatisfy { !$0.editable && !$0.labels.isEmpty }
+                && row.cells.values.contains(where: \.editable)
+            if header.isHeader || simpleHeadingRow {
+                heading = label
+                inferred = !header.isHeader
+            }
+        }
+        return AXCellContext(path: path, rowIndex: index, row: row.element, cell: cell?.element,
+                             labels: Array(labels.prefix(8)), heading: heading, inferredHeading: inferred)
+    }
+}
+
+private func columnIndex(_ element: AXUIElement) -> Int? {
+    guard let value: CFTypeRef = attribute(element, kAXColumnIndexRangeAttribute),
+          CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var range = CFRange()
+    guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0 else { return nil }
+    return range.location
+}
+
+private struct FocusChanged: LocalizedError {
+    let before: AXUIElement?
+    let after: AXUIElement?
+
+    var errorDescription: String? { "The focused control changed. Use the returned state before continuing." }
+
+    var details: [String: Any] {
+        func describe(_ element: AXUIElement?) -> Any {
+            guard let element, let role: String = attribute(element, kAXRoleAttribute) else { return NSNull() }
+            var result = ["role": role]
+            if (attribute(element, kAXSubroleAttribute) as String?) != kAXSecureTextFieldSubrole,
+               let title: String = attribute(element, kAXTitleAttribute), !title.isEmpty {
+                result["label"] = String(title.prefix(120))
+            }
+            return result
+        }
+        return ["reason": "focus_changed", "dispatch_status": "not_dispatched",
+                "previous_focus": describe(before), "current_focus": describe(after)]
     }
 }
 
@@ -263,15 +381,15 @@ final class Computer {
     }
 
     func handle(_ request: Request) async throws -> [String: Any] {
-        guard request.wait_for == nil || request.action == "click" else {
-            throw ComputerError("Only computer_click accepts wait_for.")
+        guard request.wait_for == nil || ["click", "actions", "replace_text"].contains(request.action) else {
+            throw ComputerError("Only click, actions, and replace_text accept wait_for.")
         }
         if request.action != "cursor_end" {
             cursor.bind(run: request.cursor_run)
         }
         switch request.action {
         case "capabilities":
-            return ["app_state": true, "cursor_lifecycle": true, "click_wait_for": true]
+            return ["app_state": true, "cursor_lifecycle": true, "click_wait_for": true, "form_workflow": true]
         case "cursor_end":
             if let run = request.cursor_run { cursor.end(run: run) }
             return [:]
@@ -303,7 +421,7 @@ final class Computer {
             return try await inspect(window, query: request.query ?? "", screenshot: request.screenshot ?? true)
         case "actions":
             return try await performSequence(request)
-        case "click", "set_text", "press_return", "perform_action", "select_text",
+        case "click", "set_text", "replace_text", "press_return", "perform_action", "select_text",
              "click_at", "scroll", "drag", "press_key", "type_text", "paste":
             return try await act(request)
         default:
@@ -342,8 +460,8 @@ final class Computer {
                     "app": app.id, "running": running, "remembered_approvals_available": access.storeAvailable,
                     "controller": access.connection.identity?.name as Any? ?? NSNull()]
         }
-        return try await observe(visible, requested: request.window_id,
-                                 query: request.query ?? "", screenshot: request.screenshot)
+        return try await observe(visible, requested: request.window_id, query: request.query ?? "",
+                                 screenshot: request.screenshot, table: request.table)
     }
 
     private func windows(appID: String? = nil, pid: pid_t? = nil) async throws -> [Window] {
@@ -391,7 +509,8 @@ final class Computer {
     }
 
     private func observe(_ visible: [Window], requested: UInt32? = nil, previous: UInt32? = nil,
-                         query: String, screenshot: Bool?, receipt: String? = nil) async throws -> [String: Any] {
+                         query: String, screenshot: Bool?, table: TableFilter? = nil,
+                         receipt: String? = nil) async throws -> [String: Any] {
         guard !visible.isEmpty else { return ["status": "no_window"] }
         let selected: Window?
         if let requested {
@@ -406,7 +525,8 @@ final class Computer {
             return ["status": requested == nil ? "choose_window" : "window_unavailable",
                     "windows": visible.prefix(40).map(\.row)]
         }
-        return try await inspect(selected, query: query, screenshot: screenshot, interactive: true, receipt: receipt)
+        return try await inspect(selected, query: query, screenshot: screenshot, interactive: true,
+                                 table: table, receipt: receipt)
     }
 
     private func matchingWindow(_ visible: [Window], attribute key: String) -> Window? {
@@ -423,7 +543,7 @@ final class Computer {
     }
 
     private func inspect(_ window: Window, query: String, screenshot: Bool?, interactive: Bool = false,
-                         receipt: String? = nil) async throws -> [String: Any] {
+                         table: TableFilter? = nil, receipt: String? = nil) async throws -> [String: Any] {
         cursor.show(in: window.captured.frame, windowID: window.id)
         var result = window.row
         let trusted = AXIsProcessTrusted()
@@ -436,7 +556,7 @@ final class Computer {
             root.map { belongs(element, to: $0) } == true ? element : nil
         }
         let (controls, truncated) = root.map {
-            inspectControls($0, query: query, focused: focused, interactive: interactive, receipt: receipt)
+            inspectControls($0, query: query, focused: focused, interactive: interactive, table: table, receipt: receipt)
         } ?? ([], false)
         var imageSize: CGSize?
         let usable = controls.contains { ($0.pressable || $0.editable) && (query.isEmpty || $0.matches(query)) }
@@ -500,14 +620,15 @@ final class Computer {
     }
 
     private func inspectControls(_ root: AXUIElement, query: String, focused: AXUIElement?, interactive: Bool,
-                                 receipt: String?) -> ([Control], Bool) {
+                                 table: TableFilter?, receipt: String?) -> ([Control], Bool) {
         let deadline = ProcessInfo.processInfo.systemUptime + 3
-        var pending: [(element: AXUIElement, parent: Int?)] = [(root, nil)]
+        var pending: [(element: AXUIElement, parent: Int?, path: AXTablePath?)] = [(root, nil, nil)]
+        var tables: [AXTableObservation] = []
         var visited = Set<AXUIElement>()
         var controls: [Control] = []
         var truncated = false
-        let maximum = interactive ? (query.isEmpty && receipt == nil ? 240 : 4_000) : 160
-        while let (element, parent) = pending.popLast() {
+        let maximum = interactive ? (query.isEmpty && table == nil && receipt == nil ? 240 : 4_000) : 160
+        while let (element, parent, parentPath) = pending.popLast() {
             if visited.count >= 4_000 || controls.count >= maximum ||
                 ProcessInfo.processInfo.systemUptime >= deadline {
                 truncated = true
@@ -515,7 +636,12 @@ final class Computer {
             }
             guard visited.insert(element).inserted else { continue }
             var pressableParent = parent
-            if let control = Control(element) {
+            var path = parentPath
+            if var control = Control(element) {
+                if table != nil {
+                    path = observeTable(control, parent: path, tables: &tables)
+                    control.tablePath = path
+                }
                 let relevant = !control.actions.isEmpty || control.editable ||
                     !comparableText(control.value ?? "").isEmpty
                 if interactive, control.pressable {
@@ -536,13 +662,27 @@ final class Computer {
                 }
             }
             let children: [AXUIElement] = attribute(element, kAXChildrenAttribute) ?? []
-            pending.append(contentsOf: children.reversed().map { ($0, pressableParent) })
+            pending.append(contentsOf: children.reversed().map { ($0, pressableParent, path) })
         }
         guard interactive else { return (controls, truncated) }
 
+        if let table {
+            controls = controls.compactMap { control in
+                guard query.isEmpty || control.matches(query), let path = control.tablePath,
+                      let cell = tables[path.table].context(at: path),
+                      table.matches(index: path.table, labels: cell.labels.map(\.text), heading: cell.heading?.text)
+                else { return nil }
+                var scoped = control
+                scoped.cellContext = cell
+                return scoped
+            }
+            return (Array(controls.prefix(160)), truncated || controls.count > 160)
+        }
         // A large sidebar can fill the result before traversal reaches the editor.
         // Keep the focused control and any matching readback visible regardless of tree order.
-        let focusedControl = focused.flatMap(Control.init)
+        let focusedControl = focused.flatMap { element in
+            controls.first(where: { CFEqual($0.element, element) }) ?? Control(element)
+        }
         if let focusedControl {
             controls.removeAll { CFEqual($0.element, focusedControl.element) }
         }
@@ -553,6 +693,40 @@ final class Computer {
         }
         if let focusedControl { controls.insert(focusedControl, at: 0) }
         return (Array(controls.prefix(160)), truncated || controls.count > 160)
+    }
+
+    private func observeTable(_ control: Control, parent: AXTablePath?,
+                              tables: inout [AXTableObservation]) -> AXTablePath? {
+        let role = control.signature.role
+        if role == kAXTableRole {
+            let path = AXTablePath(table: tables.count)
+            tables.append(AXTableObservation())
+            return path
+        }
+        guard var path = parent else { return nil }
+        if role == kAXRowRole, path.row == nil {
+            path.row = tables[path.table].rows.count
+            tables[path.table].rows.append(AXTableObservation.Row(element: control.element))
+        }
+        guard let row = path.row else { return path }
+        if [kAXCellRole, "AXColumnHeader", "AXRowHeader"].contains(role), path.column == nil {
+            let next = (tables[path.table].rows[row].cells.keys.max() ?? -1) + 1
+            let column = columnIndex(control.element) ?? next
+            path.column = column
+            tables[path.table].rows[row].cells[column] = AXTableObservation.Cell(
+                element: control.element, isHeader: role == "AXColumnHeader"
+            )
+        }
+        if let column = path.column {
+            if control.editable { tables[path.table].rows[row].cells[column]?.editable = true }
+            let label = displayText(control.staticText)
+            if !label.isEmpty, let cell = tables[path.table].rows[row].cells[column], cell.labels.count < 3 {
+                tables[path.table].rows[row].cells[column]?.labels.append(
+                    Control.Caption(element: control.element, text: label)
+                )
+            }
+        }
+        return path
     }
 
     private func takeSnapshot(_ id: String?) throws -> Snapshot {
@@ -570,15 +744,16 @@ final class Computer {
             throw ComputerError("Provide one control_id or one screenshot point.")
         }
         let saved = try takeSnapshot(request.snapshot_id)
-        guard request.wait_for == nil || saved.interactive else {
-            throw ComputerError("Click wait requires a snapshot from computer_get_app_state.")
+        guard saved.interactive || (request.wait_for == nil && request.action != "replace_text") else {
+            throw ComputerError("Waiting or replacing text requires a snapshot from computer_get_app_state.")
         }
+        if request.action == "replace_text" { return await replaceText(request, after: saved) }
         var result: [String: Any]
         do {
             result = ["status": try await perform(request, observed: saved)]
         } catch {
             guard saved.interactive else { throw error }
-            result = ["status": "stopped", "error": error.localizedDescription]
+            result = stopped(error)
         }
         let isReturn = request.key.flatMap { try? AppShortcut($0) }?.isReturn == true
         let receivedReturn = (isReturn || request.action == "press_return") &&
@@ -588,13 +763,21 @@ final class Computer {
         return await withObservation(result, after: saved, request: request, receipt: shortReceipt)
     }
 
+    private func stopped(_ error: Error) -> [String: Any] {
+        var result: [String: Any] = ["status": "stopped", "error": error.localizedDescription]
+        if let change = error as? FocusChanged { result["failure"] = change.details }
+        return result
+    }
+
     private func withObservation(_ action: [String: Any], after saved: Snapshot, request: Request,
                                  receipt: String? = nil) async -> [String: Any] {
         guard saved.interactive else { return action }
         var result = action
-        let expectation = request.wait_for
+        let expectation = action["status"] as? String == "dispatched" ? request.wait_for : nil
         var match: ClickMatch?
-        if expectation != nil { result["wait_for"] = ["status": "unconfirmed"] }
+        if request.wait_for != nil {
+            result["wait_for"] = ["status": expectation == nil ? "not_started" : "unconfirmed"]
+        }
         do {
             if action["status"] as? String == "dispatched" {
                 if let expectation {
@@ -616,7 +799,7 @@ final class Computer {
             let visible = try await windows(appID: original.bundleID, pid: original.app.processIdentifier)
                 .filter { $0.launchedAt == original.launchedAt }
             var state = try await observe(visible, previous: original.id, query: request.query ?? "",
-                                          screenshot: request.screenshot, receipt: receipt)
+                                          screenshot: request.screenshot, table: request.table, receipt: receipt)
             if let expectation {
                 if let match, let snapshot,
                    clickMatchIsCurrent(match, expectation: expectation, beforeClick: saved, in: snapshot) {
@@ -715,20 +898,24 @@ final class Computer {
             throw ComputerError("Supply one to six keyboard or paste actions for the observed window.")
         }
         let saved = try takeSnapshot(request.snapshot_id)
+        guard request.wait_for == nil || saved.interactive else {
+            throw ComputerError("Waiting requires a snapshot from computer_get_app_state.")
+        }
         var results: [String] = []
         for action in actions {
             do {
                 results.append(try await perform(action, observed: saved))
             } catch {
-                return await withObservation(["status": "stopped", "actions": results,
-                                              "failed_action_index": results.count, "error": error.localizedDescription],
-                                             after: saved, request: request)
+                var failure = stopped(error)
+                failure["actions"] = results
+                failure["failed_action_index"] = results.count
+                return await withObservation(failure, after: saved, request: request)
             }
         }
         return await withObservation(["status": "dispatched", "actions": results], after: saved, request: request)
     }
 
-    private func perform(_ request: Request, observed saved: Snapshot) async throws -> String {
+    private func currentWindow(_ saved: Snapshot) async throws -> Window {
         try DesktopSession.requireActive()
         guard AXIsProcessTrusted() else {
             throw ComputerError("Grant Accessibility to this helper and start it again.")
@@ -742,6 +929,11 @@ final class Computer {
         try DesktopSession.requireActive()
         try access.connection.requireLive()
         cursor.show(in: current.captured.frame, windowID: current.id)
+        return current
+    }
+
+    private func perform(_ request: Request, observed saved: Snapshot) async throws -> String {
+        let current = try await currentWindow(saved)
         let application = AXUIElementCreateApplication(current.app.processIdentifier)
         switch request.action {
         case "click" where request.point != nil:
@@ -757,6 +949,113 @@ final class Computer {
         }
     }
 
+    private func replaceText(_ request: Request, after saved: Snapshot) async -> [String: Any] {
+        var steps: [String] = []
+        var verified = false
+        var result: [String: Any]
+        do {
+            try await replaceText(request, in: saved, steps: &steps, verified: &verified)
+            result = ["status": "dispatched"]
+        } catch {
+            result = stopped(error)
+        }
+        result["steps"] = steps
+        result["value_observed"] = verified
+        return await withObservation(result, after: saved, request: request)
+    }
+
+    private func replaceText(_ request: Request, in saved: Snapshot,
+                             steps: inout [String], verified: inout Bool) async throws {
+        guard let text = request.text, text.utf8.count <= 4_096,
+              let id = request.control_id, let expected = request.expected_text else {
+            throw ComputerError("Choose an editable control, its previous value, and up to 4096 bytes of text.")
+        }
+        let current = try await currentWindow(saved)
+        let application = AXUIElementCreateApplication(current.app.processIdentifier)
+        let root = try requireWindow(saved, current: current, application: application)
+        let (observed, live) = try requireControl(id, in: saved, window: root)
+        guard live.editable, let original = live.value else { throw ComputerError("The control is no longer editable.") }
+        try checkText(observed, expected: expected)
+        try checkText(live, expected: expected)
+        let initialFocus = try checkFocus(saved.focusedControl, in: application, window: root)
+        let target = live.element
+        _ = try await focusForPaste(id, in: saved, current: initialFocus, application: application, window: root)
+        let input = try DesktopInput(pid: current.app.processIdentifier, windowID: current.id,
+                                     frame: current.captured.frame)
+        cursor.show(at: cursorPosition(near: target, in: current), in: current.captured.frame, windowID: current.id)
+
+        func currentValue() throws -> String? {
+            try DesktopSession.requireActive()
+            try access.connection.requireLive()
+            _ = try checkFocus(target, in: application, window: root)
+            return attribute(target, kAXValueAttribute)
+        }
+        func checkOriginal() throws {
+            guard try currentValue().map(comparableText) == expected else {
+                throw ComputerError("The field changed before replacing its text.")
+            }
+        }
+        func isSelected() -> Bool {
+            if original.isEmpty { return true }
+            if (attribute(target, kAXSelectedTextAttribute) as String?) == original { return true }
+            guard let raw: CFTypeRef = attribute(target, kAXSelectedTextRangeAttribute),
+                  CFGetTypeID(raw) == AXValueGetTypeID() else { return false }
+            var range = CFRange()
+            return AXValueGetValue(raw as! AXValue, .cfRange, &range) && range.location == 0
+                && range.length == original.utf16.count
+        }
+        func checkSelection() throws {
+            _ = try requireControl(id, in: saved, window: root)
+            try checkOriginal()
+            guard isSelected() else { throw ComputerError("The selection changed before replacing text.") }
+        }
+
+        try checkOriginal()
+        if !original.isEmpty {
+            try input.press(AppShortcut("Command+a"))
+            steps.append("select_all")
+            try await awaitEditorChange("Could not confirm that the full value was selected.") {
+                try checkOriginal()
+                return isSelected()
+            }
+        }
+        if text.isEmpty {
+            if !original.isEmpty {
+                try checkSelection()
+                try input.press(AppShortcut("Backspace"))
+                steps.append("clear")
+            }
+        } else {
+            let paste = try AppShortcut("Command+v")
+            try await ClipboardPaste.send(text, on: .general) {
+                try checkSelection()
+                try input.press(paste)
+                steps.append("paste")
+            }
+        }
+        let replacement = comparableText(text)
+        try await awaitEditorChange("The replacement was dispatched but the field value is unconfirmed.") {
+            try currentValue().map(comparableText) == replacement
+        }
+        verified = true
+        if request.blur == true {
+            guard try currentValue().map(comparableText) == replacement else {
+                throw ComputerError("The field changed before moving focus to the next control.")
+            }
+            try input.press(AppShortcut("Tab"))
+            steps.append("tab")
+        }
+    }
+
+    private func awaitEditorChange(_ message: String, ready: () throws -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(650))
+        while try !ready() {
+            guard clock.now < deadline else { throw ComputerError(message) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     private func requireWindow(_ saved: Snapshot, current: Window, application: AXUIElement) throws -> AXUIElement {
         guard let observed = saved.accessibilityWindow else {
             throw ComputerError("Accessibility did not identify this window in the last inspection.")
@@ -768,8 +1067,7 @@ final class Computer {
         return root
     }
 
-    private func requireControl(_ id: Int?, in saved: Snapshot,
-                                window: AXUIElement) throws -> (observed: Control, live: Control) {
+    private func requireControl(_ id: Int?, in saved: Snapshot, window: AXUIElement) throws -> (observed: Control, live: Control) {
         guard let id, saved.controls.indices.contains(id) else {
             throw ComputerError("Choose a control from the latest inspection.")
         }
@@ -785,7 +1083,26 @@ final class Computer {
                 throw ComputerError("The text identifying this clickable control changed. Choose it from the new state.")
             }
         }
+        if let context = observed.cellContext {
+            guard belongs(target, to: context.row), context.labels.allSatisfy({ label in
+                matchesCaption(label, in: context.row)
+            }) else {
+                throw ComputerError("The table row changed. Choose the control from the new state.")
+            }
+            if let cell = context.cell {
+                guard belongs(target, to: cell), columnIndex(cell).map({ $0 == context.path.column }) ?? true,
+                      context.heading.map({ matchesCaption($0, in: window) }) ?? true else {
+                    throw ComputerError("The table column changed. Choose the control from the new state.")
+                }
+            }
+        }
         return (observed, live)
+    }
+
+    private func matchesCaption(_ caption: Control.Caption, in ancestor: AXUIElement) -> Bool {
+        guard belongs(caption.element, to: ancestor) else { return false }
+        let text: String? = attribute(caption.element, kAXValueAttribute) ?? Control(caption.element)?.staticText
+        return text.map(displayText) == caption.text
     }
 
     private func actOnControl(_ request: Request, saved: Snapshot, current: Window,
@@ -943,7 +1260,7 @@ final class Computer {
             if let focused = try requireFocus(application, window: window) {
                 if CFEqual(focused, target) { return target }
                 guard let current, CFEqual(current, focused) else {
-                    throw ComputerError("The focused control changed. Inspect the window again.")
+                    throw FocusChanged(before: current, after: focused)
                 }
             }
             try await Task.sleep(for: .milliseconds(25))
@@ -959,7 +1276,7 @@ final class Computer {
         switch (observed, focused) {
         case (nil, nil): break
         case let (previous?, live?) where CFEqual(previous, live): break
-        default: throw ComputerError("The focused control changed. Inspect the window again.")
+        default: throw FocusChanged(before: observed, after: focused)
         }
         return focused
     }

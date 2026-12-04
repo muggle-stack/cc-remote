@@ -71,8 +71,12 @@ Auto 模式对该会话挂载的 Computer Use 工具免去逐次 Gemini 审批�
 
 需要看图时传 `screenshot: true`。没有可用辅助功能控件时会自动附图。`computer_click` 的 `point` 使用截图内的相对比例，左上角为 `(0, 0)`，两个值均小于 `1`。`computer_click_at`、`computer_scroll` 和 `computer_drag` 默认使用截图像素，设置 `coordinate_space: "normalized"` 后可传相对比例。
 
-CC Remote 的 Gemini 在开始观察已授权窗口时显示独立光标，同一回合的多次桌面工具调用之间会保留光标，回合结束或停止后自动收起。窗口移动或关闭、连接断开也会清除光标。直接注册的 stdio MCP 使用 20 秒无更新超时。
+用 `query: "AXTextField"` 和 `table: {"row_text":["2026-12-02","机器人"],"column":"工时时长"}` 可以在一次观察中定位输入框。每个行文字条件都须命中。传入 `table` 时，返回的控件包含行文字、表格和行列序号，以及可识别的列名。`column_inferred` 表示列名来自匹配的首行文字。操作前会检查观察到的行和列是否仍然对应目标。
 
-已有的 `computer_list_apps`、`computer_open_app`、`computer_windows` 和 `computer_inspect` 可用于逐步诊断。`computer_actions` 可把同一焦点下最多六个键盘或粘贴动作放进一次请求。`computer_set_text` 和 `computer_press_return` 也支持传入 `expected_text` 做显式核对。
+`computer_replace_text` 接受最新快照、`control_id`、`expected_text` 和新 `text`。它用普通键盘输入替换文字，并确认输入框回读值。`blur: true` 在确认值后按 Tab，让页面处理失焦。`wait_for` 可等待一个唯一的页面反馈。`value_observed` 和 `wait_for.status` 分别表示输入框回读、页面反馈，`steps` 列出已发送的操作。焦点发生变化时，`failure` 会说明原焦点、当前焦点和被拦截的操作，并带回可用的新状态。
+
+独立光标位于普通 App 窗口上方，并随操作位置和目标窗口移动。目标窗口关闭后，保留最近位置直到回合结束或超时。CC Remote 的 Gemini 按回合收起光标。直接注册的 stdio MCP 在 60 秒没有位置更新后收起光标。锁屏或连接断开也会清除光标。
+
+已有的 `computer_list_apps`、`computer_open_app`、`computer_windows` 和 `computer_inspect` 可用于逐步诊断。`computer_actions` 可把同一焦点下最多六个键盘或粘贴动作放进一次请求，并用 `query`、`table` 或 `wait_for` 控制回读。`computer_set_text` 和 `computer_press_return` 也支持传入 `expected_text` 做显式核对。
 
 `computer_status` 会区分系统权限和桌面状态。坐标操作依赖 macOS 的窗口事件 SPI。系统缺少该接口时，可以操作辅助功能控件。检测到锁屏或桌面不可用时，窗口操作会返回错误，解锁后再观察。Mac 的锁屏使用需要独立的系统授权能力。
