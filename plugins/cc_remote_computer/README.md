@@ -40,16 +40,39 @@ agy mcp add cc_remote_computer -- "$computer_python" -B "$computer_server" --all
 "$helper_app/Contents/MacOS/cc-remote-computer" --revoke-app com.electron.lark
 ```
 
+### CC Remote 中的 Gemini
+
+将 helper 构建到当前用户的私有安装目录，CC Remote 会为新建或重新打开的 Gemini Code 会话挂载本机版本。
+
+```sh
+install -d -m 700 "$HOME/.cc-remote/computer-use"
+helper_app=$(sh plugins/cc_remote_computer/build.sh "$HOME/.cc-remote/computer-use")
+```
+
+Auto 模式对该会话挂载的 Computer Use 工具免去逐次 Gemini 审批。目标 App 的首次访问和已保存授权由 helper 管理。独立的 agy MCP 注册仍可用于终端会话。若只通过 CC Remote 使用，可以移除旧的同名独立注册，避免工具重复出现。
+
 ## 操作窗口
 
-1. 用 `computer_list_apps` 查找可用 App，再用 `computer_open_app` 在后台启动它。
-2. 用 `computer_windows` 找到窗口，再用 `computer_inspect` 获取截图、控件和 `snapshot_id`。
-3. 优先操作辅助功能控件。可以按按钮、调用控件列出的动作、设置文本或选择文本。需要按视觉位置操作时，用 `computer_click_at`、`computer_scroll` 或 `computer_drag`，坐标以最新截图的左上角为起点。
-4. 用 `computer_press_key`、`computer_type_text` 或 `computer_paste` 给观察到的窗口发送输入。键盘输入要求窗口在目标 App 内具有焦点。粘贴通过辅助功能替换所选文本，支持纯文本和 Markdown 源码，无需使用系统剪贴板。
-5. 每次操作消耗一次快照。用新的观察确认效果。`dispatched` 表示输入已提交给系统，应用是否处理需要回读。
+新版操作入口随新版 helper 启用。旧版 helper 继续提供逐步操作入口。
 
-点击、滚动和拖拽会在窗口内短暂显示独立光标。光标位于目标窗口上方，跟随拖拽并自动隐藏。坐标来自完整窗口截图，窗口移动或缩放后要重新观察。
+1. `computer_get_app_state` 接收 `app` 名称或 Bundle ID。默认观察已获准 App 的焦点窗口。多个窗口无法区分时，返回可选的 `window_id`。`open: true` 可在后台启动 App，或在首次需要时请求 Mac 本机授权。
+2. `query` 可查找按钮文字、列表项等目标。命中标签时，工具会返回该标签对应的可点击父控件。用 `computer_click` 和 `control_id` 点击，响应中的 `state` 带回新窗口、焦点和 `snapshot_id`。
+3. `computer_type_text` 可用最新 `state` 中的 `control_id` 向未变化的输入框插入中文或多行文本。它使用 macOS 粘贴并恢复剪贴板，期间的新复制内容会保留。macOS 可能提示授权读取剪贴板。
+4. `computer_press_key` 使用回读出的 `snapshot_id` 发送 `Return`。helper 在本机核对输入框的焦点和原始文本。提交后检查响应里的 `state`，例如输入框是否清空、新文本是否出现。`dispatched` 表示按键已交给系统。
 
-`computer_set_text` 仍会用 `expected_text` 校验当前值。`computer_press_return` 还会核对提交的文本和焦点。目标窗口或控件变化时需要重新观察。
+每次操作消耗一次快照。如果焦点或目标变化，响应会停止操作并尽可能带回最新状态。用最新的 `state` 继续操作，遇到缺失状态时重新调用 `computer_get_app_state`。
+
+在点击后会异步更新的界面上，可以用 `computer_click` 的 `wait_for` 把点击和确认放在同一次调用中。先用 `computer_get_app_state` 获取快照，然后按目标选择一种条件。
+
+- `{"window_changed": true}` 等待同一 App 的另一个焦点窗口。
+- `{"control": {"scope": "focused", "role": "AXTextArea", "text": "当前任务"}}` 等待焦点控件的可访问文本包含指定内容。`scope` 可以选 `selected` 来检查已选中控件，或选 `window` 在当前窗口内查找。`role` 可省略。
+
+`timeout_ms` 设置查找条件的等待预算，默认 1200 ms，范围 50–2000 ms。匹配时返回 `wait_for.status: "matched"` 和可继续使用的 `state.snapshot_id`。超时或回读时目标又有变化，返回 `timed_out` 或 `unconfirmed`，并省去可操作的快照 ID。此时重新观察界面后再决定下一步。每次调用只派发一次点击。
+
+需要看图时传 `screenshot: true`。没有可用辅助功能控件时会自动附图。`computer_click` 的 `point` 使用截图内的相对比例，左上角为 `(0, 0)`，两个值均小于 `1`。`computer_click_at`、`computer_scroll` 和 `computer_drag` 默认使用截图像素，设置 `coordinate_space: "normalized"` 后可传相对比例。
+
+CC Remote 的 Gemini 在开始观察已授权窗口时显示独立光标，同一回合的多次桌面工具调用之间会保留光标，回合结束或停止后自动收起。窗口移动或关闭、连接断开也会清除光标。直接注册的 stdio MCP 使用 20 秒无更新超时。
+
+已有的 `computer_list_apps`、`computer_open_app`、`computer_windows` 和 `computer_inspect` 可用于逐步诊断。`computer_actions` 可把同一焦点下最多六个键盘或粘贴动作放进一次请求。`computer_set_text` 和 `computer_press_return` 也支持传入 `expected_text` 做显式核对。
 
 `computer_status` 会区分系统权限和桌面状态。坐标操作依赖 macOS 的窗口事件 SPI。系统缺少该接口时，可以操作辅助功能控件。检测到锁屏或桌面不可用时，窗口操作会返回错误，解锁后再观察。Mac 的锁屏使用需要独立的系统授权能力。

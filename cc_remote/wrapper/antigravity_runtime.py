@@ -102,6 +102,7 @@ class PromptTurn:
     interactions: int = 0
     waiting_for_subagents: bool = False
     offered_background_wait: bool = False
+    cursor_run_id: str | None = field(default_factory=lambda: uuid4().hex)
 
     @property
     def responses_done(self):
@@ -498,7 +499,13 @@ class AntigravityRuntime:
                 extension = metadata.get("antigravity") if isinstance(metadata, dict) else None
                 prompt = extension.get("systemPrompt") if isinstance(extension, dict) else None
                 if isinstance(prompt, dict) and prompt.get("append") is True:
-                    params["_meta"] = {"antigravity": {"systemPrompt": {"append": _CODE_PROMPT_APPEND}}}
+                    append = _CODE_PROMPT_APPEND
+                    if tools.computer_server_name:
+                        append += (
+                            f"\nFor desktop GUI tasks, use MCP server {tools.computer_server_name}. "
+                            "When available, start with computer_get_app_state and use the new state returned by each action."
+                        )
+                    params["_meta"] = {"antigravity": {"systemPrompt": {"append": append}}}
             method = "session/new"
             if sid:
                 if not client.capabilities.get("loadSession"):
@@ -1564,6 +1571,8 @@ class AntigravityRuntime:
                 await self.release_turn(ctx, handle, turn)
 
     async def finish_turn(self, ctx, handle, turn, subtype, failed, *, release=True):
+        if handle.tools:
+            handle.tools.end_computer_cursor(turn)
         try:
             await self.machine._cancel_pending_asks(ctx)
             active_tasks = len(handle.transcript.background)
@@ -1580,6 +1589,8 @@ class AntigravityRuntime:
                 await self.release_turn(ctx, handle, turn)
 
     async def release_turn(self, ctx, handle, turn):
+        if handle.tools:
+            handle.tools.end_computer_cursor(turn)
         ctx.active_msg_id = None
         ctx.active_turn_binding = None
         ctx.turn_task = None
@@ -1832,10 +1843,11 @@ class AntigravityRuntime:
         tools = handle.tools
         tool_name = tool.get("name")
         direct_question = tools is not None and tools.owns_question(tool_name)
-        # The extension requires a user-connected Chrome profile, a granted
-        # site and an owned task tab. Only this session's built-in MCP mount
-        # can use that approval path in Auto mode.
-        direct_browser = handle.permission_mode == "auto" and tools is not None and tools.owns_browser_tool(tool_name)
+        # Each local helper enforces its own site or app grants. Auto mode
+        # trusts only the exact tools mounted by this active Code session.
+        direct_local = handle.permission_mode == "auto" and tools is not None and (
+            tools.owns_browser_tool(tool_name) or tools.owns_computer_tool(tool_name)
+        )
         labels = {}
         options = []
         for option in records(params.get("options")):
@@ -1843,7 +1855,7 @@ class AntigravityRuntime:
             kind = text(option.get("kind"), 32)
             if not option_id or kind not in {"allow_once", "allow_always", "reject_once", "reject_always"}:
                 continue
-            if kind == "allow_once" and (direct_question or direct_browser):
+            if kind == "allow_once" and (direct_question or direct_local):
                 return {"outcome": {"outcome": "selected", "optionId": option_id}}
             label = text(option.get("name"), 480) or kind
             if label in labels:

@@ -17,6 +17,7 @@ from mcp.client.stdio import stdio_client
 
 from cc_remote import protocol
 from plugins.cc_remote_browser import server as chrome_browser
+from plugins.cc_remote_computer import server as desktop_computer
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
@@ -207,6 +208,7 @@ class ScriptedAcp:
 async def wire(tmp_path, monkeypatch):
     monkeypatch.setenv("CC_REMOTE_ANTIGRAVITY", "1")
     monkeypatch.setattr(chrome_browser, "installed_state", lambda: None)
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: None)
     machine, transport = _mk_machine()
     machine.cfg.cc_cwd = str(tmp_path)
     trust_workspaces(machine, tmp_path)
@@ -1950,6 +1952,105 @@ async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypat
             response.set_result({"stopReason": "end_turn"})
             await ctx.turn_task
         assert (await owner.call_tool("browser_read")).isError
+
+
+@pytest.mark.asyncio
+async def test_computer_mcp_skips_duplicate_permission_only_for_its_owned_mount_in_auto(wire, monkeypatch, tmp_path):
+    machine, _, runtime, acp = wire
+    helper = tmp_path / "cc-remote Computer.app"
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: helper)
+    source, other = await new_session(machine), await new_session(machine)
+    name = source.sdk.tools.computer_server_name
+    assert name and name != other.sdk.tools.computer_server_name
+    params = next(params for method, params in acp.calls if method == "session/new")
+    mount = next(mount for mount in params["mcpServers"] if mount["name"] == name)
+    cursor_socket = str(Path(source.sdk.tools.directory.name) / "computer-cursor.sock")
+    assert mount["args"] == ["-I", "-B", desktop_computer.__file__, "--helper", str(helper),
+                             "--allow-app-requests", "--cursor-socket", cursor_socket]
+    assert not source.sdk.tools.owns_computer_tool(f"mcp_{name}_computer_status")
+    await machine._handle(Query(sid=source.key, msg_id="desktop", prompt="Inspect the running desktop"))
+
+    async def permission(tool):
+        return await runtime.on_request("session/request_permission", tool, {
+            "sessionId": source.sdk.native_id,
+            "toolCall": {"name": tool, "title": "MCP Tool computer_status"},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once", "name": "Allow"},
+                {"optionId": "deny", "kind": "reject_once", "name": "Deny"},
+            ],
+        })
+
+    source.sdk.permission_mode = "auto"
+    for tool in desktop_computer.TOOL_NAMES:
+        assert await permission(f"mcp_{name}_{tool}") == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    assert not source.pending_asks
+    for mode, tool in (
+        ("auto", "mcp_cc_remote_computer_computer_status"),
+        ("auto", f"mcp_{other.sdk.tools.computer_server_name}_computer_status"),
+        ("auto", f"mcp_{name}_unexpected_tool"),
+        ("default", f"mcp_{name}_computer_status"),
+    ):
+        source.sdk.permission_mode = mode
+        pending = asyncio.create_task(permission(tool))
+        async with asyncio.timeout(1):
+            while not source.pending_asks:
+                await asyncio.sleep(0)
+        ask_id, = source.pending_asks
+        await machine._handle(AnswerQuestion(sid=source.key, ask_id=ask_id, answers=["Deny"]))
+        assert await pending == {"outcome": {"outcome": "selected", "optionId": "deny"}}
+
+    _, response = acp.prompts[0]
+    response.set_result({"stopReason": "end_turn"})
+    await source.turn_task
+    assert not source.sdk.tools.owns_computer_tool(f"mcp_{name}_computer_status")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["completed", "interrupted", "disconnected"])
+async def test_computer_cursor_follows_the_owning_gemini_turn(wire, monkeypatch, tmp_path, terminal):
+    machine, _, runtime, acp = wire
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: tmp_path / "cc-remote Computer.app")
+    source, other = await new_session(machine), await new_session(machine)
+
+    async with AsyncExitStack() as cleanup:
+        async def subscribe(ctx):
+            endpoint = Path(ctx.sdk.tools.directory.name) / "computer-cursor.sock"
+            reader, writer = await asyncio.open_unix_connection(endpoint)
+            cleanup.callback(writer.close)
+            run = await asyncio.wait_for(reader.readline(), timeout=2)
+            return reader, run
+
+        _, idle = await subscribe(source)
+        assert idle == b""
+        await machine._handle(Query(sid=source.key, msg_id="desktop", prompt="Run desktop actions"))
+        first, run = await subscribe(source)
+        assert run
+        await acp.update(source.sdk.native_id, "tool_call", toolCallId="window-read", title="Inspect")
+        await acp.update(source.sdk.native_id, "tool_call_update", toolCallId="window-read", status="completed")
+        second, same_run = await subscribe(source)
+        _, other_run = await subscribe(other)
+        assert same_run == run and not other_run
+        assert not first.at_eof() and not second.at_eof()
+
+        task = source.turn_task
+        if terminal == "interrupted":
+            await machine._handle(Interrupt(sid=source.key))
+        elif terminal == "disconnected":
+            await acp.close()
+            await runtime.on_disconnect(acp)
+        else:
+            acp.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await asyncio.wait_for(task, timeout=2)
+        for reader in (first, second):
+            assert await asyncio.wait_for(reader.read(), timeout=2) == b""
+
+        if terminal != "disconnected":
+            await machine._handle(Query(sid=source.key, msg_id="next", prompt="Inspect another window"))
+            _, next_run = await subscribe(source)
+            assert next_run and next_run != run
+            task = source.turn_task
+            acp.prompts[-1][1].set_result({"stopReason": "end_turn"})
+            await asyncio.wait_for(task, timeout=2)
 
 
 @pytest.mark.asyncio

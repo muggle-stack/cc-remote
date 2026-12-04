@@ -170,6 +170,7 @@ def test_release_bundles_are_deterministic_and_role_scoped(
     browser_plugin = f"{prefix}/plugins/cc_remote_browser"
     for name in ("__init__.py", "__main__.py", "server.py", "LICENSE"):
         assert (f"{browser_plugin}/{name}" in members) == (role == "wrapper")
+    assert (f"{prefix}/plugins/cc_remote_computer/server.py" in members) == (role == "wrapper")
     chrome = f"{browser_plugin}/extension"
     if role == "wrapper" and system == "darwin":
         assert {name for name in members if name.startswith(f"{chrome}/")} == {

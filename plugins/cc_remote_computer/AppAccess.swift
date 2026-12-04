@@ -180,6 +180,29 @@ final class AppAccess {
         return grant(for: id)?.permits(app) == true
     }
 
+    func permits(_ app: DesktopApp) -> Bool {
+        eligible(app.id) && grant(for: app.id)?.permits(app) == true
+    }
+
+    func resolve(_ name: String) -> [DesktopApp] {
+        if validAppID(name), let url = workspace.urlForApplication(withBundleIdentifier: name),
+           let app = DesktopApp(url), app.id == name, eligible(app.id) {
+            return [app]
+        }
+        let running = workspace.runningApplications.filter {
+            !$0.isTerminated && $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame
+        }.compactMap { $0.bundleURL.flatMap(DesktopApp.init) }.filter { eligible($0.id) }
+        if !running.isEmpty { return running }
+
+        let apps = catalog()
+        let exact = apps.filter {
+            $0.id.caseInsensitiveCompare(name) == .orderedSame ||
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+        if !exact.isEmpty { return exact }
+        return apps.filter { $0.name.localizedCaseInsensitiveContains(name) || $0.id.localizedCaseInsensitiveContains(name) }
+    }
+
     private func catalog() -> [DesktopApp] {
         var urls = workspace.runningApplications
             .filter { $0.activationPolicy != .prohibited && !$0.isTerminated }

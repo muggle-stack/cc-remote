@@ -2,17 +2,27 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+func sameBounds(_ left: CGRect, _ right: CGRect) -> Bool {
+    abs(left.minX - right.minX) <= 2 && abs(left.minY - right.minY) <= 2 &&
+        abs(left.width - right.width) <= 2 && abs(left.height - right.height) <= 2
+}
+
+enum CoordinateSpace: String, Decodable {
+    case screenshot, normalized
+}
+
 struct WindowPoint: Decodable {
     let x: Double
     let y: Double
 
-    func local(in windowSize: CGSize, imageSize: CGSize) throws -> CGPoint {
+    func local(in windowSize: CGSize, imageSize: CGSize, space: CoordinateSpace = .screenshot) throws -> CGPoint {
+        let reference = space == .normalized ? CGSize(width: 1, height: 1) : imageSize
         guard x.isFinite, y.isFinite, x >= 0, y >= 0,
-              x < imageSize.width, y < imageSize.height else {
+              x < reference.width, y < reference.height else {
             throw ComputerError("The point is outside the latest window screenshot.")
         }
-        return CGPoint(x: x * windowSize.width / imageSize.width,
-                       y: y * windowSize.height / imageSize.height)
+        return CGPoint(x: x * windowSize.width / reference.width,
+                       y: y * windowSize.height / reference.height)
     }
 }
 
@@ -44,6 +54,8 @@ enum ScrollDirection: String, Decodable {
 struct AppShortcut {
     let key: CGKeyCode
     let flags: CGEventFlags
+
+    var isReturn: Bool { key == CGKeyCode(kVK_Return) || key == CGKeyCode(kVK_ANSI_KeypadEnter) }
 
     init(_ input: String) throws {
         let tokens = input.lowercased().split(separator: "+", omittingEmptySubsequences: false)
@@ -120,6 +132,22 @@ struct DesktopInput {
     }()
 
     static var supportsPointerEvents: Bool { setWindowLocation != nil && CGPreflightPostEventAccess() }
+
+    static func unchangedEditorText(observed: String?, current: String?) -> Bool {
+        guard let observed, let current else { return false }
+        return observed.utf8.elementsEqual(current.utf8)
+    }
+
+    static func matchesSubmissionText(observed: String?, current: String?, expected: String?) -> Bool {
+        guard let current, unchangedEditorText(observed: observed, current: current),
+              let expected, expected.utf8.count <= 4_096 else { return false }
+        // Compare the live field to the snapshot before allowing for editor placeholders
+        // that a harness may omit from its tool argument.
+        let visible = current.replacingOccurrences(of: "\u{200B}", with: "")
+                             .replacingOccurrences(of: "\u{FEFF}", with: "")
+        guard visible.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil else { return false }
+        return expected == current || expected == visible
+    }
 
     init(pid: pid_t, windowID: CGWindowID, frame: CGRect) throws {
         guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState) else {
@@ -198,7 +226,8 @@ struct DesktopInput {
         post(event)
     }
 
-    func drag(from start: CGPoint, to end: CGPoint, didMove: (CGPoint) -> Void) async throws {
+    func drag(from start: CGPoint, to end: CGPoint, beforeEvent: () throws -> Void,
+              didMove: (CGPoint) -> Void) async throws {
         let number = eventNumber
         let press = try mouse(.leftMouseDown, at: start, button: .left, number: number, clicks: 1, pressure: 1)
         post(press)
@@ -214,6 +243,7 @@ struct DesktopInput {
         for step in 1...12 {
             try await Task.sleep(for: .milliseconds(16))
             try DesktopSession.requireActive()
+            try beforeEvent()
             let fraction = CGFloat(step) / 12
             let point = CGPoint(x: start.x + (end.x - start.x) * fraction,
                                 y: start.y + (end.y - start.y) * fraction)

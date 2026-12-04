@@ -30,6 +30,7 @@ printf 'let approvalServiceHash = "%s"\n' "$approval_hash" > "$stage/ApprovalSer
 
 xcrun swiftc -target "$target" -j 4 -parse-as-library \
   "$plugin/Computer.swift" "$plugin/AppAccess.swift" "$plugin/DesktopInput.swift" "$plugin/CursorOverlay.swift" \
+  "$plugin/ClipboardPaste.swift" "$plugin/ClickExpectation.swift" \
   "$plugin/ControllerIdentity.swift" "$plugin/ApprovalStore.swift" "$stage/ApprovalServiceHash.swift" \
   -o "$candidate/Contents/MacOS/cc-remote-computer"
 codesign --force --sign "$identity" --options runtime "$candidate"
