@@ -303,7 +303,7 @@ def tool_catalog(workflow, click_wait=True, form_workflow=False):
         "computer_paste": "Paste text into the observed window and inspect the result.",
     }
     for item in TOOLS:
-        if item.name == "computer_get_app_state":
+        if item.name in {"computer_get_app_state", "computer_actions"}:
             continue
         if item.name not in legacy_descriptions:
             catalog.append(item)

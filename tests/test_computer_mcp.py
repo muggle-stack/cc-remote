@@ -254,6 +254,7 @@ async def test_older_helper_keeps_pixel_coordinates_and_the_legacy_catalog():
     async with create_connected_server_and_client_session(mcp_server(Helper(), workflow=False)) as session:
         names = {item.name for item in (await session.list_tools()).tools}
         assert "computer_get_app_state" not in names
+        assert "computer_actions" not in names
         assert "computer_inspect" in names
 
         args = {"snapshot_id": "observed", "point": {"x": 0.25, "y": 0.5}}
@@ -262,6 +263,8 @@ async def test_older_helper_keeps_pixel_coordinates_and_the_legacy_catalog():
                                                            "wait_for": {"window_changed": True}})).isError
         assert (await session.call_tool("computer_click_at", {**args, "coordinate_space": "normalized"})).isError
         assert (await session.call_tool("computer_get_app_state", {"app": "Editor"})).isError
+        batch = {"snapshot_id": "observed", "actions": [{"action": "press_key", "key": "Tab"}]}
+        assert (await session.call_tool("computer_actions", batch)).isError
         assert calls == []
 
         assert not (await session.call_tool("computer_click_at", args)).isError
