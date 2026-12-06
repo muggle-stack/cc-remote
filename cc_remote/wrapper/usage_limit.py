@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-
 USAGE_LIMIT_FAILURE = (
     "本轮使用的 Codex 账号额度已用完。"
     "可切换账号、补充额度，或等待恢复后重试。"
@@ -20,6 +19,16 @@ _MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 _SAFE_RETRY_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")
 
 
+def is_structured_usage_limit(error: dict) -> bool:
+    """Identify an app-server usage-limit error independently of its copy."""
+    tags = {"usageLimitExceeded", "usage_limit_exceeded"}
+    return any(
+        (isinstance(info, str) and info in tags)
+        or (isinstance(info, dict) and any(tag in info for tag in tags))
+        for info in (error.get("codexErrorInfo"), error.get("codex_error_info"))
+    )
+
+
 def usage_limit_failure(error: dict) -> str | None:
     """Recognize live camelCase and durable snake_case native errors.
 
@@ -27,15 +36,9 @@ def usage_limit_failure(error: dict) -> str | None:
     Preserve that date without guessing a timezone or consulting a newer quota
     snapshot, which could already belong to a different account.
     """
-    tags = {"usageLimitExceeded", "usage_limit_exceeded"}
     message = error.get("message")
     message = message[:8192] if isinstance(message, str) else ""
-    explicit = any(
-        (isinstance(info, str) and info in tags)
-        or (isinstance(info, dict) and any(tag in info for tag in tags))
-        for info in (error.get("codexErrorInfo"), error.get("codex_error_info"))
-    )
-    if not explicit and not message.lower().startswith("you've hit your usage limit."):
+    if not is_structured_usage_limit(error) and not message.lower().startswith("you've hit your usage limit."):
         return None
     match = _RETRY_TIME.search(message)
     if match is None:

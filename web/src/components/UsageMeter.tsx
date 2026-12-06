@@ -25,6 +25,7 @@ interface Props {
   onToggle: () => void;
   onRefresh?: () => void;
   onOpenStatus?: () => void;
+  onSetAutoContinue?: (enabled: boolean) => void;
 }
 
 const EMPTY_RATE_LIMITS: StatusRateLimit[] = [];
@@ -94,6 +95,7 @@ export function UsageMeter({
   onToggle,
   onRefresh,
   onOpenStatus,
+  onSetAutoContinue,
 }: Props) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [expiryTick, setExpiryTick] = useState(0);
@@ -191,6 +193,7 @@ export function UsageMeter({
         ? `专项周额度${compactPercent(minimum)}`
         : "额度尚未同步";
   const popoverId = `${engine}-account-usage-popover`;
+  const autoContinueEnabled = visibleReport?.auto_continue_enabled;
 
   return <div className="usage-meter-wrap">
     <button
@@ -266,6 +269,15 @@ export function UsageMeter({
         {claudeReadNote} 当前显示上次同步数据。
       </div>}
       {queryNote && <p className="usage-query-note" role="status">{queryNote}</p>}
+      {autoContinueEnabled != null && onSetAutoContinue && (
+        <button type="button" className="header-menu-item" role="switch"
+          aria-label="额度重置后自动继续"
+          aria-checked={autoContinueEnabled}
+          onClick={() => onSetAutoContinue(!autoContinueEnabled)}>
+          <span><b>额度重置后自动继续</b><small>任务因五小时限额中断后，在额度恢复时自动发送“继续”</small></span>
+          <span className="header-menu-switch" aria-hidden="true" />
+        </button>
+      )}
       <div className="usage-pop-actions">
         <span>{error ? "旧账户数据已隐藏"
           : loading ? "正在更新…"

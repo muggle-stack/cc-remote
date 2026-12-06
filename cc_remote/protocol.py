@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 98
+PROTOCOL_VERSION = 99
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -2381,6 +2381,13 @@ class ConsumeRateLimitResetCredit(_Command):
     credit_id: Optional[ResetCreditId] = None
 
 
+class SetAutoContinue(_Command):
+    """client -> wrapper: set the selected engine account's auto-continue preference."""
+    type: Literal["set_auto_continue"] = "set_auto_continue"
+    sid: WireId
+    enabled: bool
+
+
 class _StatusPart(BaseModel):
     """Strict nested payload shared by StatusReport's allow-listed sections."""
     model_config = ConfigDict(extra="forbid")
@@ -2507,6 +2514,7 @@ class StatusReport(_Base):
     quota_query_state: Optional[Literal["disabled", "unconfigured", "enabled"]] = None
     reset_credits: Optional[StatusRateLimitResetCredits] = None
     usage: Optional[StatusUsage] = None
+    auto_continue_enabled: Optional[bool] = None
     # Entries are ``<component>: <generic reason>``. Raw RPC error text is never
     # allowed, because it may contain provider or account details.
     component_errors: list[StatusErrorText] = Field(default_factory=list, max_length=5)
@@ -3318,6 +3326,7 @@ AnyMessage = Union[
     UserMsg, TurnSteered, AssistantMsgStart, Delta, ToolUse, ToolDelta, ToolResult,
     AssistantMsgEnd, ProcessEvent, TurnPlan, TurnDiff, TurnFileChanges, TurnBinding,
     TurnUsage, TurnEnd, Error, WrapperDisconnected, WrapperReconnected,
+    SetAutoContinue,
 ]
 
 # Session-narrative events the wrapper seqs and buffers. Replay/snapshot/
@@ -3382,6 +3391,7 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "get_context": GetContext,
     "get_status": GetStatus,
     "consume_rate_limit_reset_credit": ConsumeRateLimitResetCredit,
+    "set_auto_continue": SetAutoContinue,
     "get_diff": GetDiff,
     "get_turn_file_changes": GetTurnFileChanges,
     "turn_file_changes_page": TurnFileChangesPage,

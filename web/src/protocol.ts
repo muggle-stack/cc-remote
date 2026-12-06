@@ -641,6 +641,7 @@ export interface DismissGoal extends Base { type: "dismiss_goal"; goal_id: strin
 export interface AcknowledgeCompletion extends Base { type: "acknowledge_completion"; completion_id: string }
 export interface GetStatus extends Base { type: "get_status" }
 export interface ConsumeRateLimitResetCredit extends Base { type: "consume_rate_limit_reset_credit"; sid: string; cmd_id: string; client_id: string; credit_id?: string | null }
+export interface SetAutoContinue extends Base { type: "set_auto_continue"; sid: string; enabled: boolean }
 export interface ThreadGoal {
   threadId: string;
   objective: string;
@@ -720,6 +721,7 @@ export interface StatusReport extends Base {
   quota_query_state?: "disabled" | "unconfigured" | "enabled" | null;
   reset_credits?: StatusRateLimitResetCredits | null;
   usage?: StatusUsage | null;
+  auto_continue_enabled?: boolean | null;
   component_errors: string[];
 }
 export interface RateLimitResetResult extends Base {
@@ -814,7 +816,7 @@ export type ServerEvent = SessionArtifacts | FilesListed | CodexContext
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 98;
+export const PROTOCOL_VERSION = 99;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

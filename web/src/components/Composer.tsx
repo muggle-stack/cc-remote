@@ -151,6 +151,7 @@ interface Props {
   onGoal?: (args: string) => void;
   onStatus?: () => void;
   onRefreshUsage?: () => void;
+  onSetAutoContinue?: (enabled: boolean) => void;
   onReview?: (
     target: "uncommittedChanges" | "baseBranch" | "commit" | "custom",
     value?: string,
@@ -1180,6 +1181,7 @@ export function Composer(p: Props) {
                   setUsageOpen(false);
                   p.onStatus?.();
                 } : undefined}
+                onSetAutoContinue={p.onSetAutoContinue}
               />
             )}
             <button

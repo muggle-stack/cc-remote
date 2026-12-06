@@ -6964,6 +6964,12 @@ export default function App() {
           onGoal={runGoal}
           onStatus={openStatus}
           onRefreshUsage={refreshStatus}
+          onSetAutoContinue={focusedSid && (focusedEngine === "claude" || focusedEngine === "codex")
+            ? (enabled) => {
+              // The wrapper persists the switch and republishes the status
+              // snapshot, so the popover never shows an unpersisted value.
+              wsRef.current?.sendSetAutoContinue(focusedSid, enabled);
+            } : undefined}
           onReview={(target, value) => {
             if (focusedSid) wsRef.current?.sendStartReview(focusedSid, target, value);
           }}

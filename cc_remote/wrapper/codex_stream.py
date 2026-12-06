@@ -50,7 +50,7 @@ from cc_remote.wrapper.sanitize import bounded_text, bounded_tool_input
 from cc_remote.wrapper.turn_changes import (
     MAX_FILES, MAX_DIFF, MAX_TURN_DIFF, turn_change_event_data,
 )
-from cc_remote.wrapper.usage_limit import usage_limit_failure
+from cc_remote.wrapper.usage_limit import is_structured_usage_limit, usage_limit_failure
 
 _TOOL_TYPES = {
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
@@ -2467,6 +2467,9 @@ class CodexStreamTranslator:
         self._final_output = False
         self._completed_plan: tuple[str, str] | None = None
         self._terminal_error = False
+        self._terminal_usage_limit = False
+        self._model_progress = False
+        self.quota_interrupted = False
         self._delta_chars: dict[tuple[str, str], int] = {}
         self._delta_events: dict[tuple[str, str], int] = {}
         self._truncated_delta_streams: set[tuple[str, str]] = set()
@@ -2987,6 +2990,7 @@ class CodexStreamTranslator:
                 ))
             else:
                 self._terminal_error = True
+                self._terminal_usage_limit = is_structured_usage_limit(err)
                 out.append(Error(
                     code=ERR_CC_CRASH,
                     message=_provider_failure_message(err),
@@ -3002,12 +3006,12 @@ class CodexStreamTranslator:
             # those on the local engine boundary and emit only stable product
             # copy (the error notification above may not fire for every mode).
             if st == "failed":
+                raw_error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
+                error_info = raw_error.get("codexErrorInfo") or raw_error.get("codex_error_info")
+                usage_limit = (is_structured_usage_limit(raw_error) if error_info is not None
+                               else self._terminal_usage_limit)
+                self.quota_interrupted = authoritative_terminal and self._model_progress and usage_limit
                 if not self._terminal_error:
-                    raw_error = (
-                        turn.get("error")
-                        if isinstance(turn.get("error"), dict)
-                        else {}
-                    )
                     out.append(Error(
                         code=ERR_CC_CRASH,
                         message=_provider_failure_message(raw_error),
@@ -3050,6 +3054,12 @@ class CodexStreamTranslator:
             self._completed_plan = None
             self._turn_closed = True
 
+        if not self._model_progress:
+            self._model_progress = any(
+                isinstance(event, ToolUse)
+                or (isinstance(event, Delta) and bool(event.text.strip()))
+                for event in out
+            )
         # everything else (raw reasoning, userMessage, mcpServer/startupStatus,
         # thread/status, account/rateLimits, remoteControl…) -> skip.
         return out

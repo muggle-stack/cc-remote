@@ -6329,6 +6329,19 @@ class CodexHandle:
             return "unknown"
         return outcome
 
+    def cached_rate_limits(self) -> list[dict]:
+        return _sanitize_rate_limits({
+            "rateLimits": self.last_rate_limits,
+            "rateLimitsByLimitId": self.last_rate_limits_by_id,
+        })
+
+    async def get_rate_limits(self) -> list[dict]:
+        response = await self._request("account/rateLimits/read")
+        if not isinstance(response, dict):
+            return []
+        self._remember_rate_limits(response)
+        return _sanitize_rate_limits(response)
+
     def _remember_rate_limits(self, response: dict) -> None:
         single = response.get("rateLimits")
         self.last_rate_limits = (

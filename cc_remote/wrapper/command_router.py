@@ -37,6 +37,7 @@ COMMAND_HANDLER_NAMES = MappingProxyType({
     "get_context": "_handle_get_context",
     "get_status": "_handle_get_status",
     "consume_rate_limit_reset_credit": "_handle_consume_rate_limit_reset_credit",
+    "set_auto_continue": "_handle_set_auto_continue",
     "get_diff": "_handle_get_diff",
     "get_turn_file_changes": "_handle_get_turn_file_changes",
     "get_file_preview": "_handle_get_file_preview",

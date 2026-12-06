@@ -1,0 +1,387 @@
+"""Resume Claude and Codex turns interrupted by their five-hour quotas."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    ResultMessage,
+    ServerToolUseBlock,
+    TextBlock,
+    ThinkingBlock,
+    ToolUseBlock,
+)
+
+from cc_remote.log import logger
+from cc_remote.protocol import (
+    ERR_INTERNAL,
+    ERR_PROTOCOL,
+    Error,
+    Query,
+    RateLimitUpdate,
+)
+from cc_remote.wrapper.claude_rate_limits import ClaudeRateLimitStoreError
+
+if TYPE_CHECKING:
+    from cc_remote.protocol import SetAutoContinue
+    from cc_remote.wrapper.machine import WrapperMachine
+    from cc_remote.wrapper.session_ctx import SessionContext
+
+log = logger("cc_remote.wrapper.auto_continue")
+_WINDOW = "five_hour"
+_CODEX_RECHECK_SECONDS = 30
+_CODEX_WINDOW_MINUTES = 300
+_QUOTA_ERROR_PREFIXES = (
+    "you've hit your limit", "you've hit your usage limit",
+    "claude usage limit", "usage limit reached", "rate limit reached",
+)
+
+
+@dataclass(frozen=True)
+class Reservation:
+    native_id: str
+    cwd: str
+    space: str
+    work_id: str | None
+    resets_at: int | None
+    daemon_epoch: str | None = None
+
+
+def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
+    """Use the account-wide 300-minute window, regardless of its slot."""
+    account = next((bucket for bucket in limits if bucket.get("limit_id") == "codex"), None)
+    if account is None:
+        return None
+    windows = [window for window in (account.get("primary"), account.get("secondary"))
+               if isinstance(window, dict) and window.get("window_duration_mins") == _CODEX_WINDOW_MINUTES]
+    return (account, windows[0]) if len(windows) == 1 else None
+
+
+def _codex_other_window_blocked(limits: Sequence[dict], short: dict) -> bool:
+    return any(
+        window is not short and isinstance(window, dict) and (window.get("used_percent") or 0) >= 100
+        for bucket in limits for window in (bucket.get("primary"), bucket.get("secondary"))
+    )
+
+
+def _codex_five_hour_rejection(limits: Sequence[dict], now: int) -> dict | None:
+    pair = codex_quota_window(limits)
+    if pair is None:
+        return None
+    account, short = pair
+    if (account.get("rate_limit_reached_type") not in (None, "", "rate_limit_reached", "rateLimitReached")
+            or (short.get("used_percent") or 0) < 100
+            or (short.get("resets_at") is not None and short["resets_at"] <= now)
+            or _codex_other_window_blocked(limits, short)):
+        return None
+    return short
+
+
+def _read_enabled(path: Path) -> bool:
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        log.warning("Auto-continue preference unavailable", file=path.name)
+        return False
+    return isinstance(settings, dict) and settings.get("enabled") is True
+
+
+def _write_enabled(path: Path, enabled: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump({"enabled": enabled}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+class QuotaAutoContinue:
+    """Persist the account preference. Pending messages belong to this process."""
+
+    def __init__(self, machine: WrapperMachine, profile_dirs: dict[str, Path],
+                 codex_dirs: dict[str, Path] | None = None) -> None:
+        self._machine = machine
+        self._paths = {
+            (engine, profile_id): directory / f"{engine}-auto-continue.json"
+            for engine, directories in (("claude", profile_dirs), ("codex", codex_dirs or {}))
+            for profile_id, directory in directories.items()
+        }
+        self._enabled = {
+            account for account, path in self._paths.items() if _read_enabled(path)
+        }
+        self._pending: dict[tuple[str, str, str], Reservation] = {}
+        self._lock = asyncio.Lock()
+
+    def enabled(self, profile_id: str, engine: str = "claude") -> bool:
+        return (engine, profile_id) in self._enabled
+
+    def _account(self, ctx: SessionContext) -> tuple[str, str]:
+        machine = self._machine
+        profile = (machine._codex_profile_for_ctx(ctx) if ctx.engine == "codex"
+                   else machine._claude_profile_for_ctx(ctx))
+        return ctx.engine, profile.id
+
+    async def handle_set(self, cmd: SetAutoContinue):
+        machine = self._machine
+        ctx = machine._ctx_for(cmd.sid)
+        if ctx is None:
+            return await machine._missing_session_error(cmd, "切换自动继续")
+        if ctx.engine not in {"claude", "codex"}:
+            error = Error(code=ERR_PROTOCOL, message="自动继续仅适用于 Claude 和 Codex 账户",
+                          request_id=cmd.cmd_id, to=cmd.client_id)
+            await machine._emit(ctx, error)
+            return error
+        account = self._account(ctx)
+        try:
+            async with self._lock:
+                await asyncio.to_thread(_write_enabled, self._paths[account], cmd.enabled)
+                if cmd.enabled:
+                    self._enabled.add(account)
+                else:
+                    self._enabled.discard(account)
+                    self._pending = {
+                        key: item for key, item in self._pending.items() if key[:2] != account
+                    }
+        except OSError:
+            log.exception("Auto-continue preference could not be saved", engine=ctx.engine)
+            error = Error(code=ERR_INTERNAL, message="自动继续开关保存失败，请重试",
+                          request_id=cmd.cmd_id, to=cmd.client_id)
+            await machine._emit(ctx, error)
+            return error
+        return await machine._handle_get_status(cmd)
+
+    @staticmethod
+    def begin_turn(ctx: SessionContext) -> None:
+        ctx.claude_auto_continue_rejection = None
+        ctx.claude_turn_progress_seen = False
+
+    @staticmethod
+    def note_message(ctx: SessionContext, message: object) -> None:
+        if (not isinstance(message, AssistantMessage) or message.parent_tool_use_id
+                or message.error or ctx.claude_auto_continue_rejection is not None):
+            return
+        ctx.claude_turn_progress_seen |= any(
+            isinstance(block, (ToolUseBlock, ServerToolUseBlock))
+            or (isinstance(block, ThinkingBlock) and bool(block.thinking.strip()))
+            or (isinstance(block, TextBlock) and bool(block.text.strip())
+                and not block.text.strip().casefold().startswith(_QUOTA_ERROR_PREFIXES))
+            for block in message.content
+        )
+
+    @staticmethod
+    def note_rejection(ctx: SessionContext, update: RateLimitUpdate) -> None:
+        if update.reached_type == _WINDOW:
+            ctx.claude_auto_continue_rejection = update
+
+    async def settle(self, ctx: SessionContext, result: ResultMessage) -> None:
+        rejection = ctx.claude_auto_continue_rejection
+        progress = ctx.claude_turn_progress_seen
+        self.begin_turn(ctx)
+        if not result.is_error:
+            await self.finished(ctx)
+            return
+        if (not progress or rejection is None or ctx.btw or not ctx.session_id
+                or not ctx.cwd or ctx.interrupt_event.is_set()):
+            return
+        detail = " ".join((result.result or "", *(result.errors or ()))).casefold()
+        if result.api_error_status != 429 and not (
+            "hit your limit" in detail or "usage limit" in detail
+        ):
+            return
+        profile_id = self._machine._claude_profile_for_ctx(ctx).id
+        async with self._lock:
+            if self.enabled(profile_id):
+                self._pending[("claude", profile_id, ctx.key)] = Reservation(
+                    ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
+                    rejection.primary.resets_at if rejection.primary is not None else None,
+                )
+
+    async def finished(self, ctx: SessionContext) -> None:
+        """A later successful turn makes any older reservation obsolete."""
+        key = (*self._account(ctx), ctx.key)
+        if key in self._pending:
+            async with self._lock:
+                self._pending.pop(key, None)
+
+    async def settle_codex(self, ctx: SessionContext) -> None:
+        """Bind an authoritative quota stop to the account's short window."""
+        _, profile_id = self._account(ctx)
+        if (not self.enabled(profile_id, "codex") or ctx.btw or not ctx.session_id
+                or not ctx.cwd or ctx.interrupt_event.is_set()):
+            return
+        sdk = ctx.sdk
+        epoch = ctx.codex_daemon_epoch
+        now = int(time.time())
+        window = _codex_five_hour_rejection(sdk.cached_rate_limits(), now)
+        if window is None:
+            try:
+                limits = await asyncio.wait_for(sdk.get_rate_limits(), timeout=5)
+            except (OSError, RuntimeError):
+                log.debug("Codex quota could not be confirmed at turn end", key=ctx.key)
+                return
+            window = _codex_five_hour_rejection(limits, now)
+        if (window is None or ctx.sdk is not sdk or ctx.codex_daemon_epoch != epoch
+                or ctx.interrupt_event.is_set()):
+            return
+        async with self._lock:
+            if self.enabled(profile_id, "codex"):
+                self._pending[("codex", profile_id, ctx.key)] = Reservation(
+                    ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
+                    window.get("resets_at"), daemon_epoch=epoch,
+                )
+
+    async def fire_due(self) -> None:
+        now = int(time.time())
+        for key, item in tuple(self._pending.items()):
+            if item.resets_at is not None and item.resets_at > now:
+                continue
+            try:
+                if key[0] == "codex":
+                    await self._fire_codex(key, item)
+                else:
+                    await self._fire_claude(key, item)
+            except Exception:
+                log.exception("quota auto-continue dispatch failed", key=key[2])
+
+    async def _fire_claude(self, key: tuple[str, str, str], item: Reservation) -> None:
+        _, profile_id, sid = key
+        machine = self._machine
+        rate_store = machine._claude_rate_limit_stores.get(profile_id)
+        if rate_store is None:
+            return
+        async with machine._claude_rate_limit_lock:
+            try:
+                updates = await asyncio.to_thread(rate_store.snapshot)
+            except ClaudeRateLimitStoreError:
+                return
+        account = next((update for update in updates if update.limit_id == "claude"), None)
+        primary = account.primary if account is not None else None
+        if account is not None and account.reached_type:
+            if account.reached_type == _WINDOW and primary is not None and primary.resets_at:
+                async with self._lock:
+                    if self._pending.get(key) is item:
+                        self._pending[key] = replace(item, resets_at=primary.resets_at)
+            return
+        # An expired native reset is sufficient. With no reset timestamp,
+        # require a fresh quota observation showing available capacity.
+        if item.resets_at is None and (
+            primary is None or primary.used_percent is None or primary.used_percent >= 100
+        ):
+            return
+        if self._pending.get(key) is not item:
+            return
+        ctx = machine._ctx_for(sid)
+        if ctx is None:
+            ctx = await machine._spawn(
+                resume_id=item.native_id, cwd=item.cwd, engine="claude",
+                claude_profile_id=profile_id, space=item.space, work_id=item.work_id,
+            )
+        async with self._lock:
+            if self._pending.get(key) is not item:
+                return
+            if (ctx is None or ctx.engine != "claude" or ctx.session_id != item.native_id
+                    or machine._claude_profile_for_ctx(ctx).id != profile_id):
+                del self._pending[key]
+                log.warning("Claude auto-continue session is unavailable", key=sid)
+                return
+            if ctx.state != "idle" or ctx.queued_queries:
+                return
+            del self._pending[key]
+            await self._queue(ctx)
+
+    async def _fire_codex(self, key: tuple[str, str, str], item: Reservation) -> None:
+        _, profile_id, sid = key
+        machine = self._machine
+        if self._pending.get(key) is not item:
+            return
+        ctx = machine._ctx_for(sid)
+        if ctx is None:
+            ctx = await machine._spawn(
+                resume_id=item.native_id, cwd=item.cwd, engine="codex",
+                codex_profile_id=profile_id, space=item.space, work_id=item.work_id,
+            )
+        if ctx is None:
+            await self._wait_codex(key, item)
+            return
+        if not self._same_codex_account(ctx, key, item):
+            async with self._lock:
+                if self._pending.get(key) is item:
+                    self._pending.pop(key)
+            return
+        if ctx.state != "idle" or ctx.queued_queries:
+            await self._wait_codex(key, item)
+            return
+
+        sdk = ctx.sdk
+        try:
+            limits = await asyncio.wait_for(sdk.get_rate_limits(), timeout=5)
+            pair = codex_quota_window(limits)
+            if (pair is None or pair[0].get("rate_limit_reached_type")
+                    or pair[1].get("used_percent") is None
+                    or pair[1]["used_percent"] >= 100
+                    or _codex_other_window_blocked(limits, pair[1])):
+                rejected = _codex_five_hour_rejection(limits, int(time.time()))
+                await self._wait_codex(key, item, rejected.get("resets_at") if rejected else None)
+                return
+        except (OSError, RuntimeError):
+            await self._wait_codex(key, item)
+            return
+
+        async with self._lock:
+            if self._pending.get(key) is not item:
+                return
+            if (machine._ctx_for(sid) is not ctx or ctx.sdk is not sdk
+                    or not self._same_codex_account(ctx, key, item)):
+                self._pending.pop(key)
+                return
+            if ctx.state != "idle" or ctx.queued_queries:
+                return
+            self._pending.pop(key)
+            await self._queue(ctx)
+
+    def _same_codex_account(self, ctx: SessionContext, key: tuple[str, str, str],
+                            item: Reservation) -> bool:
+        if (ctx.engine != "codex" or ctx.session_id != item.native_id
+                or self._account(ctx) != key[:2] or ctx.codex_daemon_epoch != item.daemon_epoch):
+            return False
+        if item.daemon_epoch is None:
+            return True
+        restart = self._machine._read_codex_restart_state_for_ctx(ctx)
+        return restart is None or restart.epoch == item.daemon_epoch
+
+    async def _wait_codex(self, key: tuple[str, str, str], item: Reservation,
+                          resets_at: int | None = None) -> None:
+        async with self._lock:
+            if self._pending.get(key) is item:
+                self._pending[key] = replace(
+                    item, resets_at=resets_at or int(time.time()) + _CODEX_RECHECK_SECONDS,
+                )
+
+    async def _queue(self, ctx: SessionContext) -> None:
+        message_id = f"auto-continue-{uuid4().hex}"
+        result = await self._machine._handle_query(Query(
+            sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
+            cmd_id=message_id, client_id="auto-continue",
+        ))
+        if isinstance(result, Error):
+            log.warning("auto-continue could not be queued", key=ctx.key, code=result.code)

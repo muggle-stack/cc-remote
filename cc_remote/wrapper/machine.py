@@ -176,6 +176,7 @@ from cc_remote.wrapper.session_presentation import (
     SessionPresentationStore,
     SessionPresentationStoreError,
 )
+from cc_remote.wrapper.auto_continue import QuotaAutoContinue, codex_quota_window
 from cc_remote.wrapper.claude_controls import (
     CLAUDE_DEFAULT_AUTO_COMPACT_MODE,
     ClaudeControlStore,
@@ -2296,6 +2297,7 @@ class WrapperMachine:
         self._claude_rate_limit_stores: dict[
             str, ClaudeRateLimitStore | None
         ] = {}
+        claude_profile_state_dirs: dict[str, Path] = {}
         for profile in self._claude_profiles:
             cache_root = (
                 Path(cfg.state_dir)
@@ -2305,6 +2307,7 @@ class WrapperMachine:
                     str(profile.config_dir).encode("utf-8")
                 ).hexdigest()
             )
+            claude_profile_state_dirs[profile.id] = cache_root
             try:
                 store = ClaudeRateLimitStore(cache_root)
             except ClaudeRateLimitStoreError:
@@ -2317,6 +2320,13 @@ class WrapperMachine:
         self._claude_rate_limits = self._claude_rate_limit_stores.get(
             self._claude_profiles.default.id)
         self._claude_usage_reader = ClaudeUsageReader(cfg.state_dir)
+        codex_profile_state_dirs = {
+            profile.id: Path(cfg.state_dir) / "codex-auto-continue" /
+            hashlib.sha256(str(profile.home).encode("utf-8")).hexdigest()
+            for profile in self._codex_profiles
+        }
+        self._quota_auto_continue = QuotaAutoContinue(
+            self, claude_profile_state_dirs, codex_profile_state_dirs)
         # A History token changes for every wrapper process and every local
         # destructive conversation mutation.  Browsers persist this token with
         # IndexedDB turns, so a fresh wrapper can never merge a pre-crash cache
@@ -14971,6 +14981,7 @@ class WrapperMachine:
                 await self._poll_codex_sidebar_archive_states()
                 await self._refresh_timed_tasks()
                 await self._refresh_codex_background_processes()
+                await self._quota_auto_continue.fire_due()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -23144,8 +23155,14 @@ class WrapperMachine:
                 await self._emit(ctx, error)
                 return error
             try:
+                status = await ctx.sdk.get_status()
                 event = StatusReport(
-                    **await ctx.sdk.get_status(),
+                    **status,
+                    auto_continue_enabled=(
+                        self._quota_auto_continue.enabled(
+                            self._codex_profile_for_ctx(ctx).id, "codex")
+                        if codex_quota_window(status.get("rate_limits", [])) is not None else None
+                    ),
                     request_id=getattr(cmd, "cmd_id", None),
                     to=getattr(cmd, "client_id", None),
                 )
@@ -23216,11 +23233,16 @@ class WrapperMachine:
             } for update in windows],
             quota_query_state=query_state,
             component_errors=[f"rate_limits: {failure}"] if failure else [],
+            auto_continue_enabled=self._quota_auto_continue.enabled(profile.id),
             request_id=getattr(cmd, "cmd_id", None),
             to=getattr(cmd, "client_id", None),
         )
         await self._emit(ctx, report)
         return report
+
+    async def _handle_set_auto_continue(self, cmd):
+        """Arm or disarm the account switch, then republish the visible state."""
+        return await self._quota_auto_continue.handle_set(cmd)
 
     async def _handle_consume_rate_limit_reset_credit(self, cmd):
         """Redeem one native account reset credit and refresh its snapshot."""
@@ -23453,6 +23475,8 @@ class WrapperMachine:
                 return True
             if not updates:
                 return True
+            for update in updates:
+                self._quota_auto_continue.note_rejection(ctx, update)
         # Each CLAUDE_CONFIG_DIR is an authentication boundary. Seed only
         # resident normal sessions from the same profile;
         # cold/evicted sessions receive the same cache on focus/Hello. Keep
@@ -23657,7 +23681,15 @@ class WrapperMachine:
             return
         await self._observe_claude_permission(ctx, message)
         await self._observe_claude_model_fallback(ctx, message)
+        if (self._claude_injected_user_boundary(message)
+                or getattr(message, "_cc_background_start", None)):
+            self._quota_auto_continue.begin_turn(ctx)
+        self._quota_auto_continue.note_message(ctx, message)
         is_result = isinstance(message, ResultMessage)
+        if is_result:
+            # A turn the quota wall cut short is the stop this feature resumes
+            # from; a turn that finished is not.
+            await self._quota_auto_continue.settle(ctx, message)
         followup_was_pending = self._claude_autonomous_followup_pending(ctx)
         try:
             thread_id = self._ctx_wire_sid(ctx)
@@ -24724,6 +24756,12 @@ class WrapperMachine:
                             event.msg_id = logical_msg_id
                     await self._emit(ctx, event)
                 if terminal:
+                    if translator.quota_interrupted:
+                        await self._quota_auto_continue.settle_codex(ctx)
+                    elif completed_after_overflow or any(
+                        isinstance(event, TurnEnd) and not event.result.is_error for event in events
+                    ):
+                        await self._quota_auto_continue.finished(ctx)
                     if completed_after_overflow:
                         await self._emit(
                             ctx, _codex_success_terminal(
@@ -40507,6 +40545,7 @@ class WrapperMachine:
                           ))
         if not is_codex:
             ctx.claude_client_alias_bound_msg_id = None
+            self._quota_auto_continue.begin_turn(ctx)
         # Backpressure the SDK reader if downstream handling stalls. Without a
         # bound, a slow relay/client could make one verbose model turn grow this
         # process until OOM even though transport queues themselves are bounded.
@@ -41554,6 +41593,12 @@ class WrapperMachine:
                     for ev in events:
                         await emit_codex_event(ev)
                     if terminal:
+                        if ctx.translator.quota_interrupted:
+                            await self._quota_auto_continue.settle_codex(ctx)
+                        elif completed_after_overflow or any(
+                            isinstance(event, TurnEnd) and not event.result.is_error for event in events
+                        ):
+                            await self._quota_auto_continue.finished(ctx)
                         if ctx.work_context_baseline_pending:
                             await self._persist_fresh_work_context_baseline(
                                 ctx, await ctx.sdk.get_context_usage())
@@ -41604,12 +41649,15 @@ class WrapperMachine:
                 if route.target == "detail":
                     continue
                 self._observe_claude_task_lifecycle(ctx, msg)
+                self._quota_auto_continue.note_message(ctx, msg)
 
                 native_user_id = replayed_user_message_id(msg)
                 from cc_remote.wrapper import claude_steer
 
                 steer_event = await claude_steer.apply_echo(
                     self, ctx, msg, native_user_id)
+                if isinstance(steer_event, TurnSteered):
+                    self._quota_auto_continue.begin_turn(ctx)
                 if native_user_id is not None:
                     await self._remember_claude_client_message_id(
                         ctx, native_user_id)
@@ -41655,12 +41703,17 @@ class WrapperMachine:
                 if isinstance(msg, ResultMessage):
                     await self._flush_claude_client_message_ids(ctx)
                     if result_before_steer:
+                        self._quota_auto_continue.begin_turn(ctx)
                         # Close this visible response and leave the native reader
                         # and its commit open for the already accepted input.
                         ctx.interrupt_deadline = None
                         ctx.interrupt_event.clear()
                         await self._set_state(ctx, "draining")
                         continue
+                    if not is_codex:
+                        # The authoritative terminal of an ordinary browser turn:
+                        # the stop auto-continue resumes from.
+                        await self._quota_auto_continue.settle(ctx, msg)
                     ack = getattr(ctx.sdk, "ack_service_message", None)
                     if ack is not None:
                         await ack(msg, turn_id=ctx.active_msg_id)

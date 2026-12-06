@@ -1377,6 +1377,17 @@ export class RelayWs {
     });
   }
 
+  sendSetAutoContinue(sid: string, enabled: boolean): string | null {
+    return this.sendTracked({
+      v: PROTOCOL_VERSION,
+      type: "set_auto_continue",
+      sid,
+      enabled,
+      client_id: this.clientId,
+      ts: nowTs(),
+    });
+  }
+
   sendSetGoal(objective: string | null, status: GoalStatus | null, tokenBudget: number | null, sid?: string): string | null {
     const obj: Record<string, unknown> = { v: PROTOCOL_VERSION, type: "set_goal", ts: nowTs(), ...(sid ? { sid } : this.sidObj()) };
     if (objective !== null) obj.objective = objective;
