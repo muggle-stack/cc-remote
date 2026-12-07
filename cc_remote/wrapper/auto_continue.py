@@ -234,14 +234,17 @@ class QuotaAutoContinue:
         key = ("claude", profile_id, ctx.key)
         async with self._lock:
             # An autonomous continuation cannot supersede an existing task.
-            if self.enabled(profile_id) and (turn.background_id is None or key not in self._pending):
+            if (not ctx.interrupt_event.is_set() and self.enabled(profile_id)
+                    and (turn.background_id is None or key not in self._pending)):
                 self._pending[key] = Reservation(
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     rejection.primary.resets_at if rejection.primary is not None else None,
                 )
 
     async def discard_reservation(self, ctx: SessionContext) -> None:
-        """Retire a continuation after newer work or a conversation rewind."""
+        """Retire a waiting continuation for this session."""
+        if not self._pending or ctx.engine not in {"claude", "codex"}:
+            return
         key = (*self._account(ctx), ctx.key)
         if key in self._pending:
             async with self._lock:
@@ -275,11 +278,11 @@ class QuotaAutoContinue:
                 log.debug("Codex quota could not be confirmed at turn end", key=ctx.key)
                 return
             window = _codex_five_hour_rejection(limits, now)
-        if (window is None or ctx.sdk is not sdk or ctx.codex_daemon_epoch != epoch
-                or ctx.interrupt_event.is_set()):
+        if window is None:
             return
         async with self._lock:
-            if self.enabled(profile_id, "codex"):
+            if (not ctx.interrupt_event.is_set() and ctx.sdk is sdk
+                    and ctx.codex_daemon_epoch == epoch and self.enabled(profile_id, "codex")):
                 self._pending[("codex", profile_id, ctx.key)] = Reservation(
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     window.get("resets_at"), daemon_epoch=epoch,
@@ -360,7 +363,7 @@ class QuotaAutoContinue:
                 del self._pending[key]
                 log.warning("Claude auto-continue session is unavailable", key=sid)
                 return
-            if ctx.state != "idle" or ctx.queued_queries:
+            if ctx.state != "idle" or ctx.interrupt_event.is_set() or ctx.queued_queries:
                 return
             if machine._ctx_for(sid) is not ctx:
                 self._retry_locked(key, item)
@@ -411,7 +414,7 @@ class QuotaAutoContinue:
                     or not self._same_codex_account(ctx, key, item)):
                 self._pending.pop(key)
                 return
-            if ctx.state != "idle" or ctx.queued_queries:
+            if ctx.state != "idle" or ctx.interrupt_event.is_set() or ctx.queued_queries:
                 return
             await self._queue_locked(key, item, ctx)
 

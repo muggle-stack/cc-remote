@@ -20186,6 +20186,8 @@ class WrapperMachine:
                     ask_id,
                     reason="cancelled",
                 )
+        # Dispatch can hold the quota lock while taking emit_lock to enqueue.
+        await self._quota_auto_continue.discard_reservation(ctx)
         log.info(
             "interrupt accepted",
             session_id=self._ctx_wire_sid(ctx),
@@ -24785,8 +24787,10 @@ class WrapperMachine:
                 if terminal:
                     if translator.quota_interrupted:
                         await self._quota_auto_continue.settle_codex(ctx)
-                    elif completed_after_overflow or any(
-                        isinstance(event, TurnEnd) and not event.result.is_error for event in events
+                    elif (
+                        _codex_terminal_status(raw) == "interrupted"
+                        or completed_after_overflow
+                        or any(isinstance(event, TurnEnd) and not event.result.is_error for event in events)
                     ):
                         await self._quota_auto_continue.discard_reservation(ctx)
                     if completed_after_overflow:
@@ -41650,8 +41654,10 @@ class WrapperMachine:
                     if terminal:
                         if ctx.translator.quota_interrupted:
                             await self._quota_auto_continue.settle_codex(ctx)
-                        elif completed_after_overflow or any(
-                            isinstance(event, TurnEnd) and not event.result.is_error for event in events
+                        elif (
+                            _codex_terminal_status(msg) == "interrupted"
+                            or completed_after_overflow
+                            or any(isinstance(event, TurnEnd) and not event.result.is_error for event in events)
                         ):
                             await self._quota_auto_continue.discard_reservation(ctx)
                         if ctx.work_context_baseline_pending:

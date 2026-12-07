@@ -11,7 +11,7 @@ from claude_agent_sdk.types import ResultMessage
 
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
-    ConsumeRateLimitResetCredit, Error, History, Interrupt, RateLimitResetResult,
+    ConsumeRateLimitResetCredit, Error, History, Interrupt, Query, RateLimitResetResult,
     RateLimitUpdate, RollbackResult, RollbackSession, SetAutoContinue, SwitchSession,
 )
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
@@ -561,6 +561,94 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.parametrize("enrollment_in_flight", [False, True], ids=["waiting", "enrolling"])
+async def test_stop_discards_only_the_target_session_reservation(
+    monkeypatch, engine, enrollment_in_flight,
+):
+    machine, _ = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    ctx = _mk_ctx("stopped-session", "stopped-session")
+    other = _mk_ctx("other-session", "other-session")
+    for session in (ctx, other):
+        session.engine = engine
+        session.sdk = _QuotaCodexSdk(now, "limit") if engine == "codex" else SimpleNamespace()
+        machine.sessions[session.key] = session
+    ctx.sdk.interrupt = AsyncMock()
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+
+    async def reserve(session):
+        if engine == "codex":
+            await feature.settle_codex(session)
+        else:
+            await _reserve_claude(feature, session, now + 60)
+
+    await reserve(other)
+    other_reservation = feature._pending.copy()
+    assert len(other_reservation) == 1
+    ctx.state = "running"
+    queued = Query(sid=ctx.key, prompt="手动排队", msg_id="queued", delivery="queue",
+                   cmd_id="queue", client_id="browser")
+    assert await machine._handle_query(queued) is None
+    stop = Interrupt(sid=ctx.key, cmd_id="stop", client_id="browser")
+    if enrollment_in_flight:
+        # The stop arrives after the quota result starts settling, but before
+        # settlement can acquire the lock and register the reservation.
+        async with feature._lock:
+            settling = asyncio.create_task(reserve(ctx))
+            await asyncio.sleep(0)
+            assert not settling.done()
+            await asyncio.wait_for(machine._handle_interrupt(stop), 3)
+        await asyncio.wait_for(settling, 3)
+    else:
+        await reserve(ctx)
+        assert len(feature._pending) == 2
+        await machine._handle_interrupt(stop)
+
+    ctx.sdk.interrupt.assert_awaited_once()
+    assert feature._pending == other_reservation
+    assert ctx.queued_queries == [queued]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spontaneous", [False, True], ids=["managed", "spontaneous"])
+@pytest.mark.parametrize("mode", ["interrupted", "pre-exhausted"])
+async def test_codex_continuation_reservation_after_native_stop_or_quota_failure(
+    monkeypatch, spontaneous, mode,
+):
+    machine, _ = _mk_machine()
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, mode)
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    feature = machine._quota_auto_continue
+    monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
+    monkeypatch.setattr(machine, "_read_codex_restart_state_for_ctx", lambda _ctx: None)
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx)
+    assert feature._pending
+
+    ctx.state = "running"
+    ctx.active_msg_id = "manual-retry"
+    if spontaneous:
+        ctx.codex_spontaneous_turn_id = "native-0"
+        ctx.codex_spontaneous_anchor_id = ctx.active_msg_id
+        task = ctx.codex_spontaneous_task = asyncio.create_task(machine._run_codex_spontaneous_turn(
+            ctx, "native-0", announce_running=False, raw_stream=sdk.receive_response(),
+        ))
+    else:
+        task = ctx.turn_task = asyncio.create_task(machine._run_turn(ctx, "继续之前的任务"))
+    await asyncio.wait_for(task, 5)
+
+    assert ctx.state == "idle"
+    assert not ctx.interrupt_event.is_set()
+    assert bool(feature._pending) is (mode == "pre-exhausted")
 
 
 @pytest.mark.asyncio
