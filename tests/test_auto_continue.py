@@ -13,8 +13,9 @@ from claude_agent_sdk.types import ResultMessage
 from cc_remote import activation
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
-    ConsumeRateLimitResetCredit, Error, History, Interrupt, Query, RateLimitResetResult,
-    RateLimitUpdate, RollbackResult, RollbackSession, SetAutoContinue, SwitchSession,
+    ArchiveSession, CommandAck, ConsumeRateLimitResetCredit, Error, History,
+    Interrupt, Query, RateLimitResetResult, RateLimitUpdate, RollbackResult,
+    RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd,
 )
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
 from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
@@ -668,6 +669,164 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+async def test_manual_retry_cancels_only_the_queued_automatic_prompt(monkeypatch):
+    machine, transport = _mk_machine()
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "natural")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
+    feature = machine._quota_auto_continue
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx)
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+
+    drain_entered, release_drain = asyncio.Event(), asyncio.Event()
+    original_refresh = machine._refresh_btw_availability
+
+    async def pause_queue_worker(target):
+        if asyncio.current_task() is target.queued_query_drain_task:
+            drain_entered.set()
+            await release_drain.wait()
+        return await original_refresh(target)
+
+    monkeypatch.setattr(machine, "_refresh_btw_availability", pause_queue_worker)
+    await feature.fire_due()
+    drain = ctx.queued_query_drain_task
+    assert drain is not None
+    try:
+        await asyncio.wait_for(drain_entered.wait(), 3)
+        assert [entry.prompt for entry in ctx.queued_queries] == ["继续"]
+        assert not feature._pending and not sdk.prompts
+
+        manual = Query(sid=ctx.key, prompt="继续", msg_id="user-queued", delivery="queue",
+                       cmd_id="user-queued", client_id="browser")
+        assert await machine._handle_query(manual) is None
+        assert await machine._handle_query(Query(
+            sid=ctx.key, prompt="手动重试", msg_id="manual-retry",
+        )) is None
+        await asyncio.wait_for(ctx.turn_task, 3)
+        assert any(isinstance(event, TurnEnd) and not event.result.is_error
+                   for event in transport.sent)
+        assert sdk.prompts == ["手动重试"]
+        assert ctx.queued_queries == [manual]
+        assert machine._queued_query_count == 1
+        assert machine._queued_query_bytes == ctx.queued_query_bytes == machine._queued_query_size(manual)
+
+        release_drain.set()
+        await asyncio.wait_for(drain, 3)
+        await until(lambda: ctx.turn_task is None)
+        assert sdk.prompts == ["手动重试", "继续"]
+        assert not ctx.queued_queries and machine._queued_query_count == 0
+    finally:
+        release_drain.set()
+        for task in (ctx.turn_task, drain):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_preference_status_refresh_does_not_delay_stop(monkeypatch):
+    machine, transport = _mk_machine()
+    sdk = _QuotaCodexSdk(int(time.time()), "natural")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk, ctx.state = "codex", sdk, "running"
+    ctx.active_msg_id = "running"
+    machine.sessions[ctx.key] = ctx
+    read_entered, release_read, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    native_get_status = sdk.get_status
+
+    async def blocked_status():
+        read_entered.set()
+        await release_read.wait()
+        return await native_get_status()
+
+    async def interrupt():
+        stopped.set()
+
+    monkeypatch.setattr(sdk, "get_status", AsyncMock(side_effect=blocked_status))
+    monkeypatch.setattr(sdk, "interrupt", AsyncMock(side_effect=interrupt), raising=False)
+    cmd = SetAutoContinue(sid=ctx.key, enabled=True, cmd_id="preference", client_id="browser")
+    await machine._dispatch_incoming_command(cmd)
+    try:
+        await asyncio.wait_for(read_entered.wait(), 3)
+        assert machine._quota_auto_continue.enabled(machine._codex_profile_for_ctx(ctx).id, "codex")
+        await machine._dispatch_incoming_command(cmd)
+        await machine._dispatch_incoming_command(Interrupt(
+            sid=ctx.key, cmd_id="stop", client_id="browser",
+        ))
+        await asyncio.wait_for(stopped.wait(), 3)
+        assert ctx.state == "interrupting"
+        assert not any(isinstance(event, StatusReport) for event in transport.sent)
+    finally:
+        release_read.set()
+        await machine._command_scheduler.drain()
+        await asyncio.gather(*machine._interactive_control_tasks.values())
+
+    sdk.get_status.assert_awaited_once()
+    assert any(isinstance(event, StatusReport) and event.request_id == cmd.cmd_id
+               and event.auto_continue_enabled is True for event in transport.sent)
+    assert any(isinstance(event, CommandAck) and event.cmd_id == cmd.cmd_id
+               for event in transport.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["resident", "cold", "queued", "native"])
+async def test_claude_archive_cancels_waiting_and_queued_continuations(monkeypatch, tmp_path, stage):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx(SESSION_ID, SESSION_ID)
+    machine.sessions[ctx.key] = ctx
+    catalog = tmp_path / "claude"
+    project = catalog / "projects" / "-tmp-cc-remote-test-cwd"
+    project.mkdir(parents=True)
+    transcript = project / f"{SESSION_ID}.jsonl"
+    transcript.write_text(json.dumps({
+        "type": "user", "sessionId": SESSION_ID, "uuid": "user-one",
+        "cwd": ctx.cwd, "message": {"role": "user", "content": "任务"},
+    }) + "\n")
+    monkeypatch.setattr(machine, "_claude_config_root", lambda _profile: str(catalog))
+    monkeypatch.setattr(machine, "_claude_catalog_root", lambda _profile: catalog)
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: None)
+    monkeypatch.setattr(machine, "_handle_list_sessions", AsyncMock())
+    monkeypatch.setattr(machine, "_resync_watch", Mock())
+    monkeypatch.setattr(machine, "_spawn", AsyncMock())
+    feature = machine._quota_auto_continue
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await _reserve_claude(feature, ctx, int(time.time()) - 1)
+    assert feature._pending
+    archive = ArchiveSession(session_id=ctx.key, engine="claude", archived=True)
+    if stage == "queued":
+        monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+        await feature.fire_due()
+        assert [entry.prompt for entry in ctx.queued_queries] == ["继续"]
+        immediate = AsyncMock(side_effect=AssertionError("archived continuation was launched"))
+        monkeypatch.setattr(machine, "_handle_immediate_query", immediate)
+        async with machine._conversation_tree_mutation_lock("claude", ctx.key):
+            drain = asyncio.create_task(machine._drain_query_queue(ctx))
+            await asyncio.sleep(0)
+            assert not drain.done()
+            await machine._handle_archive_session_locked(archive)
+        await asyncio.wait_for(drain, 3)
+        immediate.assert_not_awaited()
+    elif stage == "native":
+        machine._claude_catalog_tag_session(machine._claude_profile_for_ctx(ctx), ctx.session_id, "archived")
+    else:
+        if stage == "cold":
+            machine.sessions.pop(ctx.key)
+        await machine._handle_archive_session(archive)
+
+    assert json.loads(transcript.read_text().splitlines()[-1])["tag"] == "archived"
+    await feature.fire_due()
+    assert not feature._pending and not ctx.queued_queries
+    assert machine._queued_query_count == 0
+    machine._spawn.assert_not_awaited()
 
 
 @pytest.mark.asyncio

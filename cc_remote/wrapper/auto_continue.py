@@ -86,7 +86,7 @@ class Reservation:
     retry_at: int | None = None
 
 
-class _ContinuationQuery(Query):
+class ContinuationQuery(Query):
     """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
 
 
@@ -246,24 +246,37 @@ class QuotaAutoContinue:
                 )
 
     async def discard_reservation(self, ctx: SessionContext) -> None:
-        """Retire a waiting continuation for this session."""
-        if not self._pending or ctx.engine not in {"claude", "codex"}:
+        """Retire a waiting or queued continuation for this session."""
+        if ctx.engine not in {"claude", "codex"}:
             return
-        key = (*self._account(ctx), ctx.key)
-        if key in self._pending:
-            async with self._lock:
-                self._pending.pop(key, None)
+        if self._pending:
+            key = (*self._account(ctx), ctx.key)
+            if key in self._pending:
+                async with self._lock:
+                    self._pending.pop(key, None)
+        await self._cancel_queued_continuation(ctx)
 
     @staticmethod
-    def has_queued_continuation(ctx: SessionContext) -> bool:
-        return any(isinstance(query, _ContinuationQuery) for query in ctx.queued_queries)
+    def queued_continuation(ctx: SessionContext) -> ContinuationQuery | None:
+        return next((query for query in ctx.queued_queries
+                     if isinstance(query, ContinuationQuery)), None)
 
-    async def discard_deleted_sessions(self, engine: str, sids: Sequence[str]) -> None:
-        deleted = set(sids)
+    async def _cancel_queued_continuation(self, ctx: SessionContext) -> None:
+        queued = self.queued_continuation(ctx)
+        if queued is not None:
+            await self._machine._cancel_queued_query(ctx, queued.msg_id)
+
+    async def discard_sessions(self, engine: str, sids: Sequence[str]) -> None:
+        """Retire continuations when sessions are archived or deleted."""
+        targets = set(sids)
         async with self._lock:
             for key in tuple(self._pending):
-                if key[0] == engine and key[2] in deleted:
+                if key[0] == engine and key[2] in targets:
                     del self._pending[key]
+        for sid in targets:
+            ctx = self._machine._ctx_for(sid)
+            if ctx is not None and ctx.engine == engine:
+                await self._cancel_queued_continuation(ctx)
 
     async def settle_codex(self, ctx: SessionContext) -> None:
         """Bind an authoritative quota stop to the account's short window."""
@@ -313,10 +326,14 @@ class QuotaAutoContinue:
             try:
                 if self._machine._ui_updates.guarded():
                     return
-                if key[0] == "codex":
-                    await self._fire_codex(key, item)
-                else:
-                    await self._fire_claude(key, item)
+                lifecycle = self._machine._conversation_tree_mutation_lock(key[0], key[2])
+                if lifecycle.locked():
+                    continue
+                async with lifecycle:
+                    if key[0] == "codex":
+                        await self._fire_codex(key, item)
+                    else:
+                        await self._fire_claude(key, item)
             except Exception:
                 log.exception("quota auto-continue dispatch failed", key=key[2])
 
@@ -344,6 +361,13 @@ class QuotaAutoContinue:
         if item.resets_at is None and (
             primary is None or primary.used_percent is None or primary.used_percent >= 100
         ):
+            return
+        if self._pending.get(key) is not item:
+            return
+        # A native archive, or a Claude turn that hit quota after an archive,
+        # may not have passed through the normal reservation cleanup.
+        if await machine._native_session_archived_state("claude", sid) is True:
+            await self.discard_sessions("claude", (sid,))
             return
         if self._pending.get(key) is not item:
             return
@@ -457,7 +481,7 @@ class QuotaAutoContinue:
         if self._machine._ui_updates.guarded():
             return
         message_id = f"auto-continue-{uuid4().hex}"
-        result = await self._machine._handle_query(_ContinuationQuery(
+        result = await self._machine._handle_query(ContinuationQuery(
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
             cmd_id=message_id, client_id="auto-continue",
         ))

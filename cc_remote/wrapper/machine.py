@@ -177,7 +177,9 @@ from cc_remote.wrapper.session_presentation import (
     SessionPresentationStore,
     SessionPresentationStoreError,
 )
-from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn, QuotaAutoContinue, codex_quota_window
+from cc_remote.wrapper.auto_continue import (
+    ClaudeQuotaTurn, ContinuationQuery, QuotaAutoContinue, codex_quota_window,
+)
 from cc_remote.wrapper.claude_controls import (
     CLAUDE_DEFAULT_AUTO_COMPACT_MODE,
     ClaudeControlStore,
@@ -11595,12 +11597,15 @@ class WrapperMachine:
         ctx = self._ctx_for(getattr(cmd, "sid", None))
         if ctx is None:
             return await self._missing_session_error(cmd, "取消排队消息")
+        await self._cancel_queued_query(ctx, cmd.msg_id)
+
+    async def _cancel_queued_query(self, ctx: SessionContext, msg_id: str) -> None:
         removed = None
         async with ctx.emit_lock:
             async with ctx.queued_query_lock:
                 index = next((
                     index for index, queued in enumerate(ctx.queued_queries)
-                    if queued.msg_id == cmd.msg_id
+                    if queued.msg_id == msg_id
                 ), None)
                 if index is not None:
                     candidate = ctx.queued_queries[index]
@@ -11626,11 +11631,10 @@ class WrapperMachine:
                     )
         if removed is not None:
             ctx.queued_query_wakeup.set()
-        if removed is not None:
             log.info(
                 "deferred query cancelled",
                 session_id=self._ctx_wire_sid(ctx),
-                msg_id=cmd.msg_id,
+                msg_id=msg_id,
             )
 
     async def _handle_get_queued_query(self, cmd) -> QueuedQueryDetail:
@@ -11850,7 +11854,15 @@ class WrapperMachine:
                     # retries nor unrelated terminal/wakeup events may repeat them.
                     await ctx.queued_query_wakeup.wait()
                     continue
+                automatic_launch = bool(ctx.queued_queries) and isinstance(
+                    ctx.queued_queries[0], ContinuationQuery)
+                launch_scope = AsyncExitStack()
                 try:
+                    if automatic_launch:
+                        # An archive can cancel the queued continuation until
+                        # this launch owns the same catalog lane.
+                        await launch_scope.enter_async_context(
+                            self._conversation_tree_mutation_lock(ctx.engine, ctx.key))
                     # The browser command lane and this worker share query_lock:
                     # once an item starts preflight, no later immediate query can
                     # claim the same idle boundary first.  The item deliberately
@@ -11871,10 +11883,15 @@ class WrapperMachine:
                             continue
                         async with ctx.queued_query_lock:
                             if ctx.queued_queries:
-                                command = ctx.queued_queries[0]
+                                head = ctx.queued_queries[0]
+                                if isinstance(head, ContinuationQuery) and not automatic_launch:
+                                    continue
+                                command = head
                                 ctx.queued_query_starting_msg_id = (
                                     command.msg_id)
                         if command is not None:
+                            if automatic_launch and not isinstance(command, ContinuationQuery):
+                                await launch_scope.aclose()
                             immediate = command.model_copy(
                                 deep=True, update={"delivery": "immediate"})
                             launch_receipt = (
@@ -11960,6 +11977,13 @@ class WrapperMachine:
                             session_id=self._ctx_wire_sid(ctx),
                             error_type=type(emit_exc).__name__,
                         )
+                finally:
+                    if (isinstance(command, ContinuationQuery)
+                            and (isinstance(result, Error) or launch_error is not None)):
+                        # Make a rejected preflight cancellable before an
+                        # archive waiting on the catalog lane can proceed.
+                        ctx.queued_query_starting_msg_id = None
+                    await launch_scope.aclose()
                 if command is None:
                     continue
                 if isinstance(result, Error):
@@ -12257,6 +12281,12 @@ class WrapperMachine:
         if cmd.type in {"get_status", "consume_rate_limit_reset_credit"}:
             self._start_status_command(cmd)
             return
+        if cmd.type == "set_auto_continue":
+            # Persistence is ordered by the quota controller. The independent
+            # control task retains update admission and the reliable reply
+            # while the follow-up status RPC is allowed to outlive Stop.
+            self._start_interactive_control_command(cmd)
+            return
         if cmd.type in {
             "get_engine_capabilities", "manage_engine_plugin",
             "manage_engine_skill", "manage_engine_hook",
@@ -12382,11 +12412,10 @@ class WrapperMachine:
         task.add_done_callback(forget)
 
     def _start_interactive_control_command(self, cmd) -> None:
-        """Run one answerable control without blocking the receive loop.
+        """Run one interactive control outside the ordered command lane.
 
-        Reliable command ids coalesce reconnect retries while the question is
-        open.  The normal command processor still owns the final ACK/cache
-        boundary after the user answers and the native TUI confirms the change.
+        Reliable command ids coalesce reconnect retries until the normal
+        command processor completes the operation and sends its ACK.
         """
         client_id = getattr(cmd, "client_id", None) or ""
         cmd_id = getattr(cmd, "cmd_id", None) or f"untracked-{id(cmd)}"
@@ -31258,6 +31287,7 @@ class WrapperMachine:
             if isinstance(archive_result, _CodexArchiveRejection):
                 listing = await self._list_codex_sessions(cmd)
                 return archive_result.error, listing
+            await self._quota_auto_continue.discard_sessions(engine, archive_result)
             await self._update_codex_work_archive_projection(
                 archive_result,
                 True,
@@ -31278,6 +31308,8 @@ class WrapperMachine:
                 tag,
                 directory=(work_record.cwd if work_record else None),
             )
+            if cmd.archived:
+                await self._quota_auto_continue.discard_sessions(engine, (sid,))
             if work_record is not None:
                 await asyncio.to_thread(
                     self._work.for_engine(engine).update_archived,
@@ -31567,7 +31599,7 @@ class WrapperMachine:
                     directory=record.cwd,
                 )
             if not codex_deleted:
-                await self._quota_auto_continue.discard_deleted_sessions(engine, (sid,))
+                await self._quota_auto_continue.discard_sessions(engine, (sid,))
             await asyncio.to_thread(
                 store.delete,
                 native_sid,
@@ -32706,7 +32738,7 @@ class WrapperMachine:
                 )
 
             # The quota dispatcher can be waiting to acquire a queue lock.
-            await self._quota_auto_continue.discard_deleted_sessions("codex", deleted_sids)
+            await self._quota_auto_continue.discard_sessions("codex", deleted_sids)
             for deleted_ctx in deleted_contexts:
                 deleted_sid = self._ctx_wire_sid(deleted_ctx)
                 await self._discard_query_queue(deleted_ctx)
@@ -33780,7 +33812,7 @@ class WrapperMachine:
                                     session_id=sid)
                         return False
                     self.sessions.pop(ctx.key, None)
-            await self._quota_auto_continue.discard_deleted_sessions("codex", (sid,))
+            await self._quota_auto_continue.discard_sessions("codex", (sid,))
             if self.focused_sid in {ctx.key, sid}:
                 self.focused_sid = None
             self._watch.pop(sid, None)
@@ -34108,7 +34140,7 @@ class WrapperMachine:
                     "会话删除失败，请刷新后重试",
                 )
             deleted_sids = (sid,)
-            await self._quota_auto_continue.discard_deleted_sessions("claude", deleted_sids)
+            await self._quota_auto_continue.discard_sessions("claude", deleted_sids)
 
         if fork_delete_state is not None:
             try:
@@ -34735,7 +34767,7 @@ class WrapperMachine:
             rollback_busy = (
                 self._claude_rewind_busy(ctx) if ctx.engine == "claude"
                 else getattr(cmd, "restore", "conversation") != "files" and (
-                    ctx.state != "idle" or self._quota_auto_continue.has_queued_continuation(ctx)
+                    ctx.state != "idle" or self._quota_auto_continue.queued_continuation(ctx) is not None
                 )
             )
             if rollback_busy:
