@@ -628,8 +628,15 @@ def _native_claude_row(role, uid, content, parent=None, stop=None, **fields):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "api-error", "interrupt", "background", "old-turn"])
-async def test_native_claude_success_retires_only_the_old_reservation(claude_quota_transcript, outcome):
+@pytest.mark.parametrize(("outcome", "retires"), [
+    ("success", True), ("api-error", False), ("interrupt", True),
+    ("interrupt-without-parent", True), ("interrupt-other-turn", False),
+    ("interrupt-sdk", False), ("interrupt-without-retry", False),
+    ("background", False), ("old-turn", False),
+])
+async def test_native_claude_foreground_boundary_retires_only_the_old_reservation(
+    claude_quota_transcript, outcome, retires,
+):
     machine, ctx, path, watch = claude_quota_transcript
     feature = machine._quota_auto_continue
     now = int(time.time())
@@ -644,6 +651,18 @@ async def test_native_claude_success_retires_only_the_old_reservation(claude_quo
         terminal = _native_claude_row("assistant", "error", "限额", "result", "end_turn", isApiErrorMessage=True)
     elif outcome == "interrupt":
         terminal = _native_claude_row("user", "stop", "[Request interrupted by user]", "result")
+    elif outcome == "interrupt-without-parent":
+        terminal = _native_claude_row("user", "stop", [{
+            "type": "text", "text": "[Request interrupted by user for tool use]",
+        }])
+    elif outcome == "interrupt-other-turn":
+        terminal = _native_claude_row("user", "stop", "[Request interrupted by user]", "older-prompt")
+    elif outcome == "interrupt-sdk":
+        terminal = _native_claude_row("user", "stop", "[Request interrupted by user]", "result",
+                                      entrypoint="sdk-py", promptSource="sdk")
+    elif outcome == "interrupt-without-retry":
+        prompt = tool = result = b""
+        terminal = _native_claude_row("user", "stop", "[Request interrupted by user]")
     elif outcome == "background":
         terminal = _native_claude_row("user", "task", "<task-notification>完成</task-notification>", "result", isMeta=True)
         terminal += _native_claude_row("assistant", "done", "后台结束", "task", "end_turn")
@@ -658,14 +677,14 @@ async def test_native_claude_success_retires_only_the_old_reservation(claude_quo
         stream.write(terminal[30:])
     await machine._poll_claude_watch(ctx.key, watch, set(), now, ownership_scan_complete=True)
     assert ctx.write_state == "writable"
-    assert bool(feature._pending) is (outcome != "success")
+    assert bool(feature._pending) is not retires
     await feature.fire_due()
-    assert [query.prompt for query in ctx.queued_queries] == ([] if outcome == "success" else ["继续"])
+    assert [query.prompt for query in ctx.queued_queries] == ([] if retires else ["继续"])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("at", ["cold", "queued", "native-write"])
-@pytest.mark.parametrize("boundary", ["success", "rewind"])
+@pytest.mark.parametrize("boundary", ["success", "rewind", "stop"])
 async def test_cli_boundary_cancels_cold_or_queued_claude_resume(
     claude_quota_transcript, at, boundary, monkeypatch,
 ):
@@ -692,10 +711,11 @@ async def test_cli_boundary_cancels_cold_or_queued_claude_resume(
                 "type": "last-prompt", "explicit": True, "rewound": True, "leafUuid": None,
             }).encode() + b"\n")
         else:
-            stream.write(
-                _native_claude_row("user", "new", "手动继续")
-                + _native_claude_row("assistant", "done", "完成", "new", "end_turn")
-            )
+            stream.write(_native_claude_row("user", "new", "手动继续"))
+            if boundary == "stop":
+                stream.write(_native_claude_row("user", "stop", "[Request interrupted by user]", "new"))
+            else:
+                stream.write(_native_claude_row("assistant", "done", "完成", "new", "end_turn"))
     if at == "cold":
         await feature.fire_due()
         spawn.assert_not_awaited()
@@ -860,6 +880,71 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_stop", [False, True])
+async def test_codex_quota_retry_binds_final_native_turn_after_repeated_compaction(
+    monkeypatch, later_stop,
+):
+    machine, transport = _mk_machine()
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    feature = machine._quota_auto_continue
+    machine.cfg.turn_reader_queue_cap = 16
+    handle = CodexHandle(machine.cfg)
+    handle.thread_id = ctx.session_id
+    handle.turn_id, handle.turn_active = "native-1", True
+    handle.remember_owned_turn_id(handle.turn_id)
+    handle._open_managed_stream()
+
+    async def notify(method, turn_id, **params):
+        await handle._dispatch({
+            "method": method,
+            "params": {"threadId": handle.thread_id, "turnId": turn_id, **params},
+        })
+
+    async def native_stream():
+        for before, after in (("native-1", "native-2"), ("native-2", "native-3")):
+            await notify("thread/compacted", before)
+            await notify("turn/completed", before, turn={"id": before, "status": "interrupted"})
+            await notify("turn/started", after, turn={"id": after})
+            await notify("item/completed", after, item={
+                "id": f"answer-{after}", "type": "agentMessage", "text": "continued after compaction",
+            })
+        await notify("turn/completed", "native-3", turn={
+            "id": "native-3", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"},
+        })
+        async for frame in handle.receive_response():
+            yield frame
+
+    monkeypatch.setattr(sdk, "receive_response", native_stream)
+    monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
+    monkeypatch.setattr(machine, "_read_codex_restart_state_for_ctx", lambda _ctx: None)
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    ctx.state, ctx.active_msg_id = "running", "human"
+    await asyncio.wait_for(machine._run_turn(ctx, "任务"), 3)
+
+    terminal = next(event for event in transport.sent if isinstance(event, TurnEnd))
+    assert terminal.turn_id == "native-1" and terminal.result.is_error
+    reservation, = feature._pending.values()
+    assert reservation.codex_interrupted_turn_id == "native-3"
+    sdk.quota_turns = [
+        {"id": "native-3", "status": "failed"},
+        {"id": "native-2", "status": "interrupted"},
+        {"id": "native-1", "status": "interrupted"},
+    ]
+    if later_stop:
+        sdk.quota_turns.insert(0, {"id": "manual-stop", "status": "interrupted"})
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    await feature.fire_due()
+    assert [query.prompt for query in ctx.queued_queries] == ([] if later_stop else ["继续"])
+    assert not feature._pending
 
 
 @pytest.mark.asyncio

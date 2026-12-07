@@ -906,19 +906,7 @@ class _SpontaneousNotificationQueue:
                 or _notification_turn_id(item) != native_turn_id
             ):
                 return item, old_size
-            raw_params = item.get("params")
-            if not isinstance(raw_params, dict):
-                return item, old_size
-            mapped = dict(item)
-            params = dict(raw_params)
-            params["turnId"] = control_turn_id
-            raw_turn = raw_params.get("turn")
-            if (
-                isinstance(raw_turn, dict)
-                and raw_turn.get("id") == native_turn_id
-            ):
-                params["turn"] = {**raw_turn, "id": control_turn_id}
-            mapped["params"] = params
+            mapped = _project_notification_turn_id(item, native_turn_id, control_turn_id)
             try:
                 size = len(json.dumps(
                     mapped,
@@ -1188,7 +1176,11 @@ def _notification_thread_id(message: dict) -> Optional[str]:
     return None
 
 
-def _notification_turn_id(message: dict) -> Optional[str]:
+def _notification_turn_id(message: dict, *, native: bool = False) -> Optional[str]:
+    if native:
+        original = message.get("_cc_remote_native_turn_id")
+        if isinstance(original, str) and _STATUS_WIRE_ID.fullmatch(original):
+            return original
     params = message.get("params")
     if not isinstance(params, dict):
         return None
@@ -1201,6 +1193,21 @@ def _notification_turn_id(message: dict) -> Optional[str]:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _project_notification_turn_id(message: dict, source_id: str, logical_id: str) -> dict:
+    """Preserve the native terminal identity while projecting one logical turn."""
+    raw_params = message.get("params")
+    if not isinstance(raw_params, dict):
+        return message
+    params = {**raw_params, "turnId": logical_id}
+    raw_turn = raw_params.get("turn")
+    if isinstance(raw_turn, dict) and raw_turn.get("id") == source_id:
+        params["turn"] = {**raw_turn, "id": logical_id}
+    projected = {**message, "params": params}
+    if message.get("method") == "turn/completed":
+        projected["_cc_remote_native_turn_id"] = _notification_turn_id(message, native=True)
+    return projected
 
 
 def _server_request_key(value: Any) -> Optional[object]:
@@ -3747,26 +3754,14 @@ class CodexHandle:
         target_turn_id = _notification_turn_id(message)
         if (
             fence is None
+            or target_turn_id is None
             or not self._managed_compaction_fence_current(
                 fence, check_deadline=False)
             or target_turn_id != fence.native_turn_id
             or fence.logical_turn_id == target_turn_id
         ):
             return message
-        logical = dict(message)
-        raw_params = message.get("params")
-        if not isinstance(raw_params, dict):
-            return message
-        params = dict(raw_params)
-        params["turnId"] = fence.logical_turn_id
-        raw_turn = raw_params.get("turn")
-        if isinstance(raw_turn, dict) and raw_turn.get("id") == target_turn_id:
-            params["turn"] = {
-                **raw_turn,
-                "id": fence.logical_turn_id,
-            }
-        logical["params"] = params
-        return logical
+        return _project_notification_turn_id(message, target_turn_id, fence.logical_turn_id)
 
     def _logicalize_active_stream_notification(
         self, message: dict,
@@ -3775,22 +3770,13 @@ class CodexHandle:
         target_turn_id = _notification_turn_id(message)
         logical_turn_id = self.turn_id
         if (
-            target_turn_id not in self._active_stream_turn_ids
+            target_turn_id is None
+            or target_turn_id not in self._active_stream_turn_ids
             or not isinstance(logical_turn_id, str)
             or target_turn_id == logical_turn_id
         ):
             return message
-        raw_params = message.get("params")
-        if not isinstance(raw_params, dict):
-            return message
-        logical = dict(message)
-        params = dict(raw_params)
-        params["turnId"] = logical_turn_id
-        raw_turn = raw_params.get("turn")
-        if isinstance(raw_turn, dict) and raw_turn.get("id") == target_turn_id:
-            params["turn"] = {**raw_turn, "id": logical_turn_id}
-        logical["params"] = params
-        return logical
+        return _project_notification_turn_id(message, target_turn_id, logical_turn_id)
 
     def _open_managed_stream(self) -> None:
         """Create a bounded producer that can never block JSON-RPC stdout."""
@@ -3903,7 +3889,11 @@ class CodexHandle:
             out_params["threadId"] = thread_id
         if isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
             out_params["turnId"] = turn_id
-        return {"method": "turn/completed", "params": out_params}
+        terminal = {"method": "turn/completed", "params": out_params}
+        native_turn_id = message.get("_cc_remote_native_turn_id")
+        if isinstance(native_turn_id, str) and _STATUS_WIRE_ID.fullmatch(native_turn_id):
+            terminal["_cc_remote_native_turn_id"] = native_turn_id
+        return terminal
 
     def _retain_terminal_notification(
         self,

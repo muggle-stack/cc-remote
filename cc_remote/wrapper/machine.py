@@ -24850,7 +24850,9 @@ class WrapperMachine:
                     await self._emit(ctx, event)
                 if terminal:
                     if translator.quota_interrupted:
-                        await self._quota_auto_continue.settle_codex(ctx, _notification_turn_id(raw))
+                        await self._quota_auto_continue.settle_codex(
+                            ctx, _notification_turn_id(raw, native=True),
+                        )
                     elif (
                         _codex_terminal_status(raw) == "interrupted"
                         or completed_after_overflow
@@ -41744,7 +41746,9 @@ class WrapperMachine:
                         await emit_codex_event(ev)
                     if terminal:
                         if ctx.translator.quota_interrupted:
-                            await self._quota_auto_continue.settle_codex(ctx, _notification_turn_id(msg))
+                            await self._quota_auto_continue.settle_codex(
+                                ctx, _notification_turn_id(msg, native=True),
+                            )
                         elif (
                             _codex_terminal_status(msg) == "interrupted"
                             or completed_after_overflow

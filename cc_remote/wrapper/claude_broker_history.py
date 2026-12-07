@@ -92,7 +92,7 @@ def _is_real_user_message(row: dict, message: dict) -> bool:
 
 @dataclass
 class ClaudeCliTurnCursor:
-    """Detect a foreground CLI completion or explicit rewind after a quota stop."""
+    """Detect a foreground CLI completion, Stop, or rewind after a quota stop."""
 
     path: str
     file_id: tuple[int, int]
@@ -170,13 +170,19 @@ class ClaudeCliTurnCursor:
             return False
         if not isinstance(message, dict):
             return False
-        is_cli = row.get("entrypoint") == "cli" and row.get("promptSource") != "sdk"
+        entrypoint = row.get("entrypoint")
+        cli_source = entrypoint in (None, "cli") and row.get("promptSource") != "sdk"
         if kind == "user":
             content = message.get("content")
             if _is_real_user_message(row, message):
-                self._foreground = {uid} if is_cli else set()
-            elif _is_interrupt(content) and (parent is None or parent in self._foreground):
-                self._foreground.clear()
+                self._foreground = {uid} if entrypoint == "cli" and cli_source else set()
+            elif _is_interrupt(content):
+                return (
+                    bool(self._foreground)
+                    and cli_source
+                    and message.get("role") == "user"
+                    and (row.get("parentUuid") is None or parent in self._foreground)
+                )
             elif parent in self._foreground and (
                 row.get("isCompactSummary") is True or (
                     isinstance(content, list)
@@ -185,8 +191,7 @@ class ClaudeCliTurnCursor:
             ):
                 self._foreground.add(uid)
         elif (kind == "assistant" and message.get("role") == "assistant"
-              and parent in self._foreground and row.get("entrypoint") in (None, "cli")
-              and row.get("promptSource") != "sdk" and not row.get("isMeta")):
+              and parent in self._foreground and cli_source and not row.get("isMeta")):
             if row.get("isApiErrorMessage") is True or message.get("error"):
                 self._foreground.clear()
             elif message.get("stop_reason") == "end_turn":
