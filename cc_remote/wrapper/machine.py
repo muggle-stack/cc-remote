@@ -31535,6 +31535,8 @@ class WrapperMachine:
                     native_sid,
                     directory=record.cwd,
                 )
+            if not codex_deleted:
+                await self._quota_auto_continue.discard_deleted_sessions(engine, (sid,))
             await asyncio.to_thread(
                 store.delete,
                 native_sid,
@@ -32672,6 +32674,8 @@ class WrapperMachine:
                     deleted_native_ids,
                 )
 
+            # The quota dispatcher can be waiting to acquire a queue lock.
+            await self._quota_auto_continue.discard_deleted_sessions("codex", deleted_sids)
             for deleted_ctx in deleted_contexts:
                 deleted_sid = self._ctx_wire_sid(deleted_ctx)
                 await self._discard_query_queue(deleted_ctx)
@@ -33745,6 +33749,7 @@ class WrapperMachine:
                                     session_id=sid)
                         return False
                     self.sessions.pop(ctx.key, None)
+            await self._quota_auto_continue.discard_deleted_sessions("codex", (sid,))
             if self.focused_sid in {ctx.key, sid}:
                 self.focused_sid = None
             self._watch.pop(sid, None)
@@ -34072,6 +34077,7 @@ class WrapperMachine:
                     "会话删除失败，请刷新后重试",
                 )
             deleted_sids = (sid,)
+            await self._quota_auto_continue.discard_deleted_sessions("claude", deleted_sids)
 
         if fork_delete_state is not None:
             try:

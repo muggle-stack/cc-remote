@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+Claude and Codex can optionally continue work interrupted by the five-hour quota
+once capacity is available again. Wire protocol v99.
+
 ## v5.3.62
 
 Device updates can proceed when an accepted Codex side-chat callback has

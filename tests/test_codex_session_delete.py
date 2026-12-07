@@ -21,6 +21,7 @@ from cc_remote.protocol import (
     Query,
 )
 from cc_remote.wrapper import machine as machine_module
+from cc_remote.wrapper.auto_continue import Reservation
 from cc_remote.wrapper.codex_forks import ForkJournalError
 from cc_remote.wrapper.codex_handle import CodexAppServerError
 from cc_remote.wrapper.codex_external import HolderScan
@@ -651,9 +652,19 @@ def test_confirmed_descendant_delete_evicts_both_resident_contexts(
 
         monkeypatch.setattr(machine, "_codex_session_exists", session_exists)
 
+        profile_id = machine._codex_profile_for_ctx(root).id
+        pending = machine._quota_auto_continue._pending
+        for candidate in (root, child):
+            pending[("codex", profile_id, candidate.key)] = Reservation(
+                candidate.session_id, candidate.cwd, "code", None, None,
+            )
+        unrelated = ("codex", profile_id, "unrelated-thread")
+        pending[unrelated] = Reservation("unrelated-thread", root.cwd, "code", None, None)
+
         result = await machine._handle_delete_session(_delete_command())
 
         assert result is None
+        assert set(machine._quota_auto_continue._pending) == {unrelated}
         assert machine.sessions == {}
         assert root_handle.calls == [
             ("delete", "codex-thread"),

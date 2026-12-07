@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 log = logger("cc_remote.wrapper.auto_continue")
 _WINDOW = "five_hour"
-_CODEX_RECHECK_SECONDS = 30
+_RECHECK_SECONDS = 30
 _CODEX_WINDOW_MINUTES = 300
 _QUOTA_ERROR_PREFIXES = (
     "you've hit your limit", "you've hit your usage limit",
@@ -55,6 +55,7 @@ class Reservation:
     work_id: str | None
     resets_at: int | None
     daemon_epoch: str | None = None
+    retry_at: int | None = None
 
 
 def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
@@ -223,6 +224,13 @@ class QuotaAutoContinue:
             async with self._lock:
                 self._pending.pop(key, None)
 
+    async def discard_deleted_sessions(self, engine: str, sids: Sequence[str]) -> None:
+        deleted = set(sids)
+        async with self._lock:
+            for key in tuple(self._pending):
+                if key[0] == engine and key[2] in deleted:
+                    del self._pending[key]
+
     async def settle_codex(self, ctx: SessionContext) -> None:
         """Bind an authoritative quota stop to the account's short window."""
         _, profile_id = self._account(ctx)
@@ -253,7 +261,8 @@ class QuotaAutoContinue:
     async def fire_due(self) -> None:
         now = int(time.time())
         for key, item in tuple(self._pending.items()):
-            if item.resets_at is not None and item.resets_at > now:
+            if (item.resets_at is not None and item.resets_at > now
+                    or item.retry_at is not None and item.retry_at > now):
                 continue
             try:
                 if key[0] == "codex":
@@ -296,10 +305,14 @@ class QuotaAutoContinue:
                 resume_id=item.native_id, cwd=item.cwd, engine="claude",
                 claude_profile_id=profile_id, space=item.space, work_id=item.work_id,
             )
+        if ctx is None:
+            # The pool or service may be temporarily unavailable after reset.
+            await self._reschedule(key, item)
+            return
         async with self._lock:
             if self._pending.get(key) is not item:
                 return
-            if (ctx is None or ctx.engine != "claude" or ctx.session_id != item.native_id
+            if (ctx.engine != "claude" or ctx.session_id != item.native_id
                     or machine._claude_profile_for_ctx(ctx).id != profile_id):
                 del self._pending[key]
                 log.warning("Claude auto-continue session is unavailable", key=sid)
@@ -321,7 +334,7 @@ class QuotaAutoContinue:
                 codex_profile_id=profile_id, space=item.space, work_id=item.work_id,
             )
         if ctx is None:
-            await self._wait_codex(key, item)
+            await self._reschedule(key, item)
             return
         if not self._same_codex_account(ctx, key, item):
             async with self._lock:
@@ -329,7 +342,7 @@ class QuotaAutoContinue:
                     self._pending.pop(key)
             return
         if ctx.state != "idle" or ctx.queued_queries:
-            await self._wait_codex(key, item)
+            await self._reschedule(key, item)
             return
 
         sdk = ctx.sdk
@@ -341,10 +354,10 @@ class QuotaAutoContinue:
                     or pair[1]["used_percent"] >= 100
                     or _codex_other_window_blocked(limits, pair[1])):
                 rejected = _codex_five_hour_rejection(limits, int(time.time()))
-                await self._wait_codex(key, item, rejected.get("resets_at") if rejected else None)
+                await self._reschedule(key, item, rejected.get("resets_at") if rejected else None)
                 return
         except (OSError, RuntimeError):
-            await self._wait_codex(key, item)
+            await self._reschedule(key, item)
             return
 
         async with self._lock:
@@ -369,12 +382,12 @@ class QuotaAutoContinue:
         restart = self._machine._read_codex_restart_state_for_ctx(ctx)
         return restart is None or restart.epoch == item.daemon_epoch
 
-    async def _wait_codex(self, key: tuple[str, str, str], item: Reservation,
-                          resets_at: int | None = None) -> None:
+    async def _reschedule(self, key: tuple[str, str, str], item: Reservation,
+                          when: int | None = None) -> None:
         async with self._lock:
             if self._pending.get(key) is item:
                 self._pending[key] = replace(
-                    item, resets_at=resets_at or int(time.time()) + _CODEX_RECHECK_SECONDS,
+                    item, retry_at=when if when is not None else int(time.time()) + _RECHECK_SECONDS,
                 )
 
     async def _queue(self, ctx: SessionContext) -> None:

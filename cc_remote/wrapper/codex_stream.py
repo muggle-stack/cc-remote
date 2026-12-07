@@ -3058,6 +3058,21 @@ class CodexStreamTranslator:
             self._model_progress = any(
                 isinstance(event, ToolUse)
                 or (isinstance(event, Delta) and bool(event.text.strip()))
+                or (
+                    isinstance(event, ProcessEvent)
+                    and event.kind in {"reasoning", "plan"}
+                    and any(
+                        text and text.strip()
+                        for text in (event.delta, event.summary, event.detail)
+                    )
+                )
+                or (
+                    isinstance(event, TurnPlan)
+                    and (
+                        bool((event.explanation or "").strip())
+                        or any(step["step"].strip() for step in event.plan)
+                    )
+                )
                 for event in out
             )
         # everything else (raw reasoning, userMessage, mcpServer/startupStatus,

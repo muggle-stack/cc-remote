@@ -31,6 +31,7 @@ from cc_remote.protocol import (
     GetClaudePlan,
     GetContext,
     GetStatus,
+    SetAutoContinue,
     GetModels,
     GetEngineCapabilities,
     GetPermissionProfiles,
@@ -188,7 +189,7 @@ class WorkspaceClient(Tui):
             self.catalog_reads[message.cmd_id] = message.model_dump()
             self.catalog_reads = dict(list(self.catalog_reads.items())[-64:])
         if (
-            isinstance(message, (GetGoal, GetStatus, GetContext))
+            isinstance(message, (GetGoal, GetStatus, GetContext, SetAutoContinue))
             and message.sid
         ):
             message = message.model_copy(
@@ -198,6 +199,7 @@ class WorkspaceClient(Tui):
                 GetGoal: "goal_state",
                 GetStatus: "status_report",
                 GetContext: "context_report",
+                SetAutoContinue: "status_report",
             }[type(message)]
             revision = (
                 self.goal_versions.get(message.sid, 0)
@@ -219,14 +221,15 @@ class WorkspaceClient(Tui):
         if isinstance(message, GetQueuedQuery):
             self.queue_reads[message.cmd_id] = (message.sid, message.msg_id)
         accepted = await super()._send(message)
-        if isinstance(message, GetGoal) and message.sid and not accepted:
-            key = (message.sid, "goal_state")
+        if isinstance(message, (GetGoal, SetAutoContinue)) and message.sid and not accepted:
+            key = (message.sid, response)
             if self.read_tickets.get(key, (None,))[0] == message.cmd_id:
                 if previous_ticket is None:
                     self.read_tickets.pop(key, None)
                 else:
                     self.read_tickets[key] = previous_ticket
-            self.goal_read_requests.pop(message.cmd_id, None)
+            if isinstance(message, GetGoal):
+                self.goal_read_requests.pop(message.cmd_id, None)
         if isinstance(message, ListSessions):
             if self.session_catalog_requests.get(scope) == message.cmd_id:
                 if accepted:

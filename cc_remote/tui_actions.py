@@ -49,6 +49,7 @@ ACTION_CLASSES = (
     p.SetDshControl,
     p.GetStatus,
     p.ConsumeRateLimitResetCredit,
+    p.SetAutoContinue,
     p.GetGoal,
     p.SetGoal,
     p.ClearGoal,
@@ -150,6 +151,8 @@ def defaults(
             result[key] = presentation.settings.get("codex_context", {}).get(
                 "max_context_tokens"
             )
+        elif name == "set_auto_continue" and key == "enabled":
+            result[key] = presentation.status.get("auto_continue_enabled") is True
         elif not f.is_required():
             result[key] = f.get_default(call_default_factory=True)
         else:

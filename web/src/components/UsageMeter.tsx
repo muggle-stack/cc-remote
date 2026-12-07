@@ -274,7 +274,7 @@ export function UsageMeter({
           aria-label="额度重置后自动继续"
           aria-checked={autoContinueEnabled}
           onClick={() => onSetAutoContinue(!autoContinueEnabled)}>
-          <span><b>额度重置后自动继续</b><small>任务因五小时限额中断后，在额度恢复时自动发送“继续”</small></span>
+          <span><b>额度重置后自动继续</b></span>
           <span className="header-menu-switch" aria-hidden="true" />
         </button>
       )}

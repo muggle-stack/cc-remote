@@ -163,6 +163,47 @@ async def test_recovered_quota_resumes_both_sessions_once(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_claude_cold_resume_retries_after_transient_failure(monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("s1", "native-1")
+    machine.sessions[ctx.key] = ctx
+    profile = machine._claude_profile_for_ctx(ctx)
+    feature = machine._quota_auto_continue
+    monkeypatch.setattr(machine, "_handle_get_claude_status", AsyncMock())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    now = int(time.time())
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now))
+    ctx.claude_turn_progress_seen = True
+    feature.note_rejection(ctx, RateLimitUpdate(
+        limit_id="claude", reached_type="five_hour", primary={"resets_at": now},
+    ))
+    await feature.settle(
+        ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None),
+    )
+    rate_store = machine._claude_rate_limit_stores[profile.id]
+    monkeypatch.setattr(rate_store, "snapshot", lambda: ())
+    machine.sessions.pop(ctx.key)
+    spawn = AsyncMock(side_effect=[None, ctx])
+    sent = AsyncMock()
+    monkeypatch.setattr(machine, "_spawn", spawn)
+    monkeypatch.setattr(machine, "_handle_query", sent)
+
+    await feature.fire_due()
+    await feature.fire_due()
+    spawn.assert_awaited_once()
+    sent.assert_not_awaited()
+    assert feature._pending
+
+    now += 31
+    await feature.fire_due()
+    await feature.fire_due()
+    assert spawn.await_count == 2
+    sent.assert_awaited_once()
+    assert (sent.await_args.args[0].sid, sent.await_args.args[0].prompt) == (ctx.key, "继续")
+    assert not feature._pending
+
+
+@pytest.mark.asyncio
 async def test_disable_while_recovery_is_checking_quota(monkeypatch):
     machine, _ = _mk_machine()
     ctx = _mk_ctx("s1", "native-1")
@@ -280,8 +321,16 @@ class _QuotaCodexSdk(_RunTurnSdk):
     async def receive_response(self):
         turn_id = f"native-{len(self.prompts)}"
         if self.mode != "pre-exhausted":
-            yield {"method": "item/agentMessage/delta", "params": {
-                "turnId": turn_id, "itemId": f"answer-{turn_id}", "delta": "第一部分已完成",
+            method, content = {
+                "reasoning-only": ("item/reasoning/summaryTextDelta", {"delta": "已核对上下文"}),
+                "empty-reasoning": ("item/reasoning/summaryPartAdded", {}),
+                "plan-text-only": ("item/plan/delta", {"delta": "先检查项目"}),
+                "plan-only": ("turn/plan/updated", {"plan": [
+                    {"step": "先检查项目", "status": "inProgress"},
+                ]}),
+            }.get(self.mode, ("item/agentMessage/delta", {"delta": "第一部分已完成"}))
+            yield {"method": method, "params": {
+                "turnId": turn_id, "itemId": f"output-{turn_id}", **content,
             }}
         if self.mode == "retry-success":
             yield {"method": "error", "params": {
@@ -311,6 +360,10 @@ class _QuotaCodexSdk(_RunTurnSdk):
     ("natural", False),
     ("retry-success", False),
     ("pre-exhausted", False),
+    ("empty-reasoning", False),
+    ("reasoning-only", True),
+    ("plan-text-only", True),
+    ("plan-only", True),
     ("interrupted", False),
     ("unrelated", False),
     ("weekly", False),

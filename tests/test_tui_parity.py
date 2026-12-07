@@ -760,6 +760,28 @@ async def test_fresh_status_can_replace_quota_after_account_change_but_old_read_
     )
 
 
+@pytest.mark.asyncio
+async def test_auto_continue_action_refreshes_the_selected_account_status():
+    _, c = app_client()
+    sid = "s"
+    c._on_event({"type": "status_report", "sid": sid, "auto_continue_enabled": False})
+    view = c.workspace.view(sid)
+    row = c.workspace.catalog[sid]
+    assert defaults("set_auto_continue", sid, "codex", row, view.presentation) == {"enabled": False}
+    await c._send(p.GetStatus(sid=sid, cmd_id="previous-status"))
+    command = build_action("set_auto_continue", '{"enabled":true}', sid, c.client_id)
+    await c._send(command)
+    c._on_event({
+        "type": "status_report", "sid": sid, "request_id": command.cmd_id,
+        "auto_continue_enabled": True,
+    })
+    c._on_event({
+        "type": "status_report", "sid": sid, "request_id": "previous-status",
+        "auto_continue_enabled": False,
+    })
+    assert defaults("set_auto_continue", sid, "codex", row, view.presentation) == {"enabled": True}
+
+
 def test_restart_generation_accepts_fresh_completion_revision_and_distrusts_old_control():
     view = SessionView(write_state="writable")
     event(view, "snapshot", generation="old", state="running")
