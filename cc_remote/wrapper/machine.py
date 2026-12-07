@@ -65,6 +65,7 @@ from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from uuid import uuid4
 from typing import Literal, Optional
+from weakref import WeakValueDictionary
 
 from cc_remote.wrapper import codex_readiness
 from cc_remote.wrapper.artifact_service import ArtifactService
@@ -176,7 +177,7 @@ from cc_remote.wrapper.session_presentation import (
     SessionPresentationStore,
     SessionPresentationStoreError,
 )
-from cc_remote.wrapper.auto_continue import QuotaAutoContinue, codex_quota_window
+from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn, QuotaAutoContinue, codex_quota_window
 from cc_remote.wrapper.claude_controls import (
     CLAUDE_DEFAULT_AUTO_COMPACT_MODE,
     ClaudeControlStore,
@@ -2401,6 +2402,7 @@ class WrapperMachine:
         # ``tmp-<uuid>`` key until a brand-new session captures its native id).
         # Secondary Codex accounts therefore remain ``profile@native`` here.
         self.sessions: dict[str, SessionContext] = {}
+        self._cold_session_resumes: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.focused_sid: Optional[str] = None  # pool key of the viewed session
         # Sessions handed to another local process (see release_claude_session):
         # pool key -> (confirmed subprocess exit, cwd). False retains an
@@ -6779,6 +6781,7 @@ class WrapperMachine:
         ctx.claude_background_followup_nonce = 0
         ctx.claude_background_followup_overflow = False
         ctx.claude_background_translator = None
+        ctx.claude_background_quota_turn = None
         # A queue worker may be sleeping solely on the cleared autonomous latch.
         # Disconnect/reconnect and pump failure must always make it re-evaluate.
         ctx.queued_query_wakeup.set()
@@ -23155,17 +23158,7 @@ class WrapperMachine:
                 await self._emit(ctx, error)
                 return error
             try:
-                status = await ctx.sdk.get_status()
-                event = StatusReport(
-                    **status,
-                    auto_continue_enabled=(
-                        self._quota_auto_continue.enabled(
-                            self._codex_profile_for_ctx(ctx).id, "codex")
-                        if codex_quota_window(status.get("rate_limits", [])) is not None else None
-                    ),
-                    request_id=getattr(cmd, "cmd_id", None),
-                    to=getattr(cmd, "client_id", None),
-                )
+                event = await self._read_codex_status_report(ctx, cmd)
                 await self._emit(ctx, event)
                 return event
             except Exception:
@@ -23182,6 +23175,19 @@ class WrapperMachine:
                 )
                 await self._emit(ctx, error)
                 return error
+
+    async def _read_codex_status_report(self, ctx: SessionContext, cmd) -> StatusReport:
+        status = await ctx.sdk.get_status()
+        return StatusReport(
+            **status,
+            auto_continue_enabled=(
+                self._quota_auto_continue.enabled(
+                    self._codex_profile_for_ctx(ctx).id, "codex")
+                if codex_quota_window(status.get("rate_limits", [])) is not None else None
+            ),
+            request_id=getattr(cmd, "cmd_id", None),
+            to=getattr(cmd, "client_id", None),
+        )
 
     async def _handle_get_claude_status(self, ctx, cmd):
         """Read account quota without connecting or controlling a chat worker."""
@@ -23339,11 +23345,7 @@ class WrapperMachine:
 
             report = None
             try:
-                report = StatusReport(
-                    **await ctx.sdk.get_status(),
-                    request_id=cmd.cmd_id,
-                    to=cmd.client_id,
-                )
+                report = await self._read_codex_status_report(ctx, cmd)
                 await self._emit(ctx, report)
             except Exception:
                 log.exception(
@@ -23458,6 +23460,7 @@ class WrapperMachine:
         self,
         ctx: SessionContext,
         message: object,
+        quota_turn: ClaudeQuotaTurn | None = None,
     ) -> bool:
         """Consume one SDK quota event without turning it into transcript UI."""
         if not isinstance(message, RateLimitEvent):
@@ -23475,8 +23478,9 @@ class WrapperMachine:
                 return True
             if not updates:
                 return True
-            for update in updates:
-                self._quota_auto_continue.note_rejection(ctx, update)
+            if quota_turn is not None:
+                for update in updates:
+                    quota_turn.note_rejection(update)
         # Each CLAUDE_CONFIG_DIR is an authentication boundary. Seed only
         # resident normal sessions from the same profile;
         # cold/evicted sessions receive the same cache on focus/Hello. Keep
@@ -23665,6 +23669,9 @@ class WrapperMachine:
         if isinstance(message, ClaudeBackgroundBoundary):
             for identity in message.identities:
                 ctx.claude_background_followups.pop(identity, None)
+            quota_turn = ctx.claude_background_quota_turn
+            if quota_turn is not None and quota_turn.background_id in message.identities:
+                ctx.claude_background_quota_turn = None
             ctx.claude_background_translator = None
             await self._settle_claude_lifecycle_if_quiescent(ctx)
             self._schedule_pending_claude_auto_compact(ctx)
@@ -23677,19 +23684,23 @@ class WrapperMachine:
             await self._settle_claude_lifecycle_if_quiescent(ctx)
             self._schedule_query_queue_drain(ctx)
             return
-        if await self._observe_claude_rate_limit_message(ctx, message):
+        quota_turn = ctx.claude_background_quota_turn
+        boundary = getattr(message, "_cc_background_start", None)
+        if boundary and not boundary["managed"] and (
+            quota_turn is None or quota_turn.background_id != boundary["id"]
+            or ctx.claude_background_followups.get(boundary["id"]) != "active"
+        ):
+            quota_turn = ctx.claude_background_quota_turn = ClaudeQuotaTurn(
+                background_id=boundary["id"])
+        if await self._observe_claude_rate_limit_message(ctx, message, quota_turn):
             return
         await self._observe_claude_permission(ctx, message)
         await self._observe_claude_model_fallback(ctx, message)
-        if (self._claude_injected_user_boundary(message)
-                or getattr(message, "_cc_background_start", None)):
-            self._quota_auto_continue.begin_turn(ctx)
-        self._quota_auto_continue.note_message(ctx, message)
         is_result = isinstance(message, ResultMessage)
-        if is_result:
-            # A turn the quota wall cut short is the stop this feature resumes
-            # from; a turn that finished is not.
-            await self._quota_auto_continue.settle(ctx, message)
+        quota_terminal = (
+            is_result and quota_turn is not None
+            and quota_turn.background_id in getattr(message, "_cc_background_ends", ())
+        )
         followup_was_pending = self._claude_autonomous_followup_pending(ctx)
         try:
             thread_id = self._ctx_wire_sid(ctx)
@@ -23707,6 +23718,12 @@ class WrapperMachine:
                 await self._publish_claude_agent_route(ctx, route)
 
                 if route.target != "detail":
+                    if quota_turn is not None:
+                        quota_turn.note_message(message)
+                        if (quota_terminal
+                                and ctx.claude_background_followups.get(quota_turn.background_id) == "active"
+                                and (ctx.turn_task is None or ctx.turn_task.done())):
+                            await self._quota_auto_continue.settle(ctx, message, quota_turn)
                     self._observe_claude_task_lifecycle(
                         ctx, message, background=True)
                     followup_is_pending = self._claude_autonomous_followup_pending(ctx)
@@ -23777,6 +23794,8 @@ class WrapperMachine:
                         await self._emit(ctx, event)
         finally:
             if is_result:
+                if quota_terminal and ctx.claude_background_quota_turn is quota_turn:
+                    ctx.claude_background_quota_turn = None
                 # Keep the lifecycle claim through every Goal/Agent/narrative
                 # projection above. Even malformed presentation data must retire
                 # exactly this Result and restore a usable session state.
@@ -29905,7 +29924,7 @@ class WrapperMachine:
                 return error
             ctx = self.sessions.get(sid)
             newly_spawned = ctx is None
-        if ctx is None:
+        if ctx is None or sid in self._cold_session_resumes:
             spawn_kwargs = {
                 "resume_id": native_sid,
                 "engine": engine,
@@ -29916,7 +29935,7 @@ class WrapperMachine:
                 self._claude_spawn_profile_kwargs(claude_profile))
             spawn_kwargs.update(
                 self._codex_spawn_profile_kwargs(codex_profile))
-            ctx = await self._spawn(**spawn_kwargs)
+            ctx = await self._resume_cold_session(sid, **spawn_kwargs)
             if ctx is None:
                 # Surface it on the session the user switched INTO (not the stale
                 # focused one). _spawn has already emitted the specific cause;
@@ -34190,7 +34209,8 @@ class WrapperMachine:
             return error
         ctx = self._ctx_for(sid)
         if ctx is None:
-            ctx = await self._spawn(
+            ctx = await self._resume_cold_session(
+                sid,
                 resume_id=native_sid,
                 engine="codex",
                 space="code",
@@ -34300,7 +34320,8 @@ class WrapperMachine:
             return error
         ctx = self._ctx_for(sid)
         if ctx is None:
-            ctx = await self._spawn(
+            ctx = await self._resume_cold_session(
+                sid,
                 resume_id=native_sid,
                 engine="claude",
                 space="code",
@@ -37711,7 +37732,8 @@ class WrapperMachine:
                     sid=sid,
                 )
             try:
-                ctx = await self._spawn(
+                ctx = await self._resume_cold_session(
+                    sid,
                     resume_id=native_sid,
                     engine="codex",
                     space="code",
@@ -38087,6 +38109,7 @@ class WrapperMachine:
         if (ctx.state != "idle" or ctx.btw
                 or ctx.queued_queries or ctx.pending_asks
                 or self._query_queue_task_active(ctx)
+                or key in self._cold_session_resumes
                 or self._command_scheduler.owns_target(key)
                 or ctx.query_lock.locked()
                 or ctx.claude_control_persist_lock.locked()
@@ -38174,15 +38197,24 @@ class WrapperMachine:
             return ctx
         profile, native = self._claude_target(sid)
         try:
-            ctx = await self._spawn(resume_id=native, cwd=cwd, engine="claude",
-                                    raise_on_failure=True,
-                                    **self._claude_spawn_profile_kwargs(profile))
+            ctx = await self._resume_cold_session(
+                sid, resume_id=native, cwd=cwd, engine="claude", raise_on_failure=True,
+                **self._claude_spawn_profile_kwargs(profile))
         except Exception:
             log.warning("released session could not be resumed", key=sid)
             return None
         if ctx is not None:
             self._released_claude_sessions.pop(sid, None)
         return ctx
+
+    async def _resume_cold_session(self, sid: str, /, **spawn_options) -> Optional[SessionContext]:
+        """Reuse the resident installed by another cold resume of this route."""
+        lock = self._cold_session_resumes.setdefault(sid, asyncio.Lock())
+        async with lock:
+            ctx = self.sessions.get(sid)
+            if ctx is not None:
+                return ctx
+            return await self._spawn(**spawn_options)
 
     async def _spawn(self, resume_id: Optional[str], cwd: Optional[str] = None,
                      bootstrap: bool = False, engine: str = "claude",
@@ -40549,9 +40581,9 @@ class WrapperMachine:
                               item_commands=ctx.claude_item_commands,
                               manual_compact=manual_compact,
                           ))
+        claude_quota_turn = None if is_codex else ClaudeQuotaTurn()
         if not is_codex:
             ctx.claude_client_alias_bound_msg_id = None
-            self._quota_auto_continue.begin_turn(ctx)
         # Backpressure the SDK reader if downstream handling stalls. Without a
         # bound, a slow relay/client could make one verbose model turn grow this
         # process until OOM even though transport queues themselves are bounded.
@@ -41518,7 +41550,7 @@ class WrapperMachine:
                     continue
                 if (
                     not is_codex
-                    and await self._observe_claude_rate_limit_message(ctx, msg)
+                    and await self._observe_claude_rate_limit_message(ctx, msg, claude_quota_turn)
                 ):
                     continue
                 if notice_active or ctx.claude_progress_notice_active:
@@ -41655,7 +41687,8 @@ class WrapperMachine:
                 if route.target == "detail":
                     continue
                 self._observe_claude_task_lifecycle(ctx, msg)
-                self._quota_auto_continue.note_message(ctx, msg)
+                if claude_quota_turn is not None:
+                    claude_quota_turn.note_message(msg)
 
                 native_user_id = replayed_user_message_id(msg)
                 from cc_remote.wrapper import claude_steer
@@ -41663,7 +41696,7 @@ class WrapperMachine:
                 steer_event = await claude_steer.apply_echo(
                     self, ctx, msg, native_user_id)
                 if isinstance(steer_event, TurnSteered):
-                    self._quota_auto_continue.begin_turn(ctx)
+                    claude_quota_turn = ClaudeQuotaTurn()
                 if native_user_id is not None:
                     await self._remember_claude_client_message_id(
                         ctx, native_user_id)
@@ -41709,17 +41742,17 @@ class WrapperMachine:
                 if isinstance(msg, ResultMessage):
                     await self._flush_claude_client_message_ids(ctx)
                     if result_before_steer:
-                        self._quota_auto_continue.begin_turn(ctx)
+                        claude_quota_turn = ClaudeQuotaTurn()
                         # Close this visible response and leave the native reader
                         # and its commit open for the already accepted input.
                         ctx.interrupt_deadline = None
                         ctx.interrupt_event.clear()
                         await self._set_state(ctx, "draining")
                         continue
-                    if not is_codex:
+                    if claude_quota_turn is not None:
                         # The authoritative terminal of an ordinary browser turn:
                         # the stop auto-continue resumes from.
-                        await self._quota_auto_continue.settle(ctx, msg)
+                        await self._quota_auto_continue.settle(ctx, msg, claude_quota_turn)
                     ack = getattr(ctx.sdk, "ack_service_message", None)
                     if ack is not None:
                         await ack(msg, turn_id=ctx.active_msg_id)

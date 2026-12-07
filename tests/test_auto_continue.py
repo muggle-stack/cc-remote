@@ -4,18 +4,33 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from claude_agent_sdk.types import ResultMessage
 
 from cc_remote.config import WrapperConfig
-from cc_remote.protocol import Interrupt, RateLimitUpdate, SetAutoContinue
-from cc_remote.wrapper import auto_continue
+from cc_remote.protocol import Error, Interrupt, RateLimitUpdate, SetAutoContinue, SwitchSession
+from cc_remote.wrapper import auto_continue, sdk as sdk_module
+from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_claude_autocompact import _machine_with_sdk
+from tests.test_claude_permission_state import _FakeClaudeClient
+from tests.test_claude_service import environment
 from tests.test_claude_steering import NativeClient, assistant, result, until, user
 from tests.test_codex_external import _RunTurnSdk
 from tests.test_multisession import _mk_ctx, _mk_machine
+
+
+async def _reserve_claude(feature, ctx, resets_at=None):
+    turn = ClaudeQuotaTurn(progress=True)
+    turn.note_rejection(RateLimitUpdate(
+        limit_id="claude", reached_type="five_hour",
+        primary={"resets_at": resets_at} if resets_at is not None else None,
+    ))
+    await feature.settle(
+        ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None), turn,
+    )
 
 
 @pytest.mark.asyncio
@@ -42,7 +57,7 @@ async def test_claude_turn_through_the_native_queue(
     sdk.applied_auto_compact_mode = sdk.auto_compact_mode
     sdk.applied_effort = sdk.effort
     sdk.refresh_goal = AsyncMock(return_value=None)
-    machine, _, ctx = _machine_with_sdk(sdk)
+    machine, transport, ctx = _machine_with_sdk(sdk)
     machine._configure_claude_sdk_callbacks(ctx, sdk)
     sdk._start_message_pump()
     profile = machine._claude_profile_for_ctx(ctx)
@@ -76,7 +91,9 @@ async def test_claude_turn_through_the_native_queue(
         })
         await native.queue.put(quota)
         if manual_stop:
-            await until(lambda: ctx.claude_auto_continue_rejection is not None)
+            await until(lambda: any(
+                isinstance(event, RateLimitUpdate) and event.reached_type == window
+                for event in transport.sent))
             await machine._handle_interrupt(Interrupt(sid=ctx.key))
             assert native.interrupts == 1
         await native.queue.put({**result(), "session_id": ctx.session_id} if natural else stop)
@@ -112,6 +129,128 @@ async def test_claude_turn_through_the_native_queue(
         await sdk.detach_for_shutdown()
 
 
+@pytest.mark.asyncio
+async def test_task_result_does_not_settle_the_human_quota_turn():
+    async with environment() as (service, attach):
+        sdk = SdkHandle(WrapperConfig())
+        sdk.applied_auto_compact_mode = sdk.auto_compact_mode
+        sdk.applied_auto_compact_threshold_tokens = sdk.auto_compact_threshold_tokens
+        sdk.applied_effort = sdk.effort
+        sdk.refresh_goal = AsyncMock(return_value=None)
+        machine, transport, ctx = _machine_with_sdk(sdk)
+        client = sdk.client = await attach(session_id=ctx.session_id)
+        worker = service.sessions[client.id]
+        machine._configure_claude_sdk_callbacks(ctx, sdk)
+        project = sdk.background_message_callback
+        task_result_seen = asyncio.Event()
+
+        async def project_task_result(message, turn_id):
+            await project(message, turn_id)
+            if isinstance(message, ResultMessage) and (message.origin or {}).get("kind") == "task-notification":
+                task_result_seen.set()
+
+        sdk.background_message_callback = project_task_result
+        sdk._start_message_pump()
+        await machine._handle_set_auto_continue(SetAutoContinue(sid=ctx.key, enabled=True))
+        ctx.state, ctx.active_msg_id = "running", "human"
+        runner = ctx.turn_task = asyncio.create_task(machine._run_turn(ctx, "任务"))
+        pending = machine._quota_auto_continue._pending
+
+        async def finish_task(task_id):
+            task_result_seen.clear()
+            origin = {"kind": "task-notification", "taskId": task_id}
+            await worker.client.queue.put({
+                **user(f"{task_id}-input", "background task finished"), "origin": origin,
+            })
+            await worker.client.queue.put({
+                **result(), "uuid": f"{task_id}-result", "session_id": ctx.session_id,
+                "origin": origin,
+            })
+            await asyncio.wait_for(task_result_seen.wait(), 3)
+
+        try:
+            await until(lambda: worker.client.prompts == ["任务"])
+            await worker.client.queue.put(user("human-input", "任务"))
+            await worker.client.queue.put(assistant("answer", [{"type": "text", "text": "已有进度"}]))
+            await worker.client.queue.put({
+                "type": "rate_limit_event", "uuid": "quota", "session_id": ctx.session_id,
+                "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                    "resetsAt": int(time.time()) + 60},
+            })
+            await until(lambda: any(
+                isinstance(event, RateLimitUpdate) and event.reached_type == "five_hour"
+                for event in transport.sent))
+            await finish_task("during-human")
+            assert not runner.done()
+            await worker.client.queue.put({
+                **result(), "uuid": "human-result", "session_id": ctx.session_id,
+                "origin": {"kind": "human"}, "is_error": True, "api_error_status": 429,
+                "result": "You've hit your limit",
+            })
+            await asyncio.wait_for(runner, 5)
+            reservation, = pending.values()
+
+            await finish_task("after-human")
+            assert list(pending.values()) == [reservation]
+        finally:
+            if not runner.done():
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+            await sdk.detach_for_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_claude_autonomous_quota_waits_for_its_own_result():
+    native = NativeClient()
+    native.disconnect = AsyncMock()
+    sdk = SdkHandle(WrapperConfig())
+    sdk.client = native
+    sdk.applied_auto_compact_mode = sdk.auto_compact_mode
+    sdk.applied_auto_compact_threshold_tokens = sdk.auto_compact_threshold_tokens
+    sdk.applied_effort = sdk.effort
+    sdk.refresh_goal = AsyncMock(return_value=None)
+    sdk.force_reconnect = AsyncMock(side_effect=AssertionError("must retain the simulated native client"))
+    machine, _, ctx = _machine_with_sdk(sdk)
+    machine._configure_claude_sdk_callbacks(ctx, sdk)
+    project = sdk.background_message_callback
+    projected_results = asyncio.Queue()
+
+    async def project_result(message, turn_id):
+        await project(message, turn_id)
+        if isinstance(message, ResultMessage):
+            projected_results.put_nowait(message.origin)
+
+    sdk.background_message_callback = project_result
+    sdk._start_message_pump()
+    feature = machine._quota_auto_continue
+    await machine._handle_set_auto_continue(SetAutoContinue(sid=ctx.key, enabled=True))
+    owner = {"kind": "task-notification", "taskId": "own-task"}
+    try:
+        await native.queue.put({**user("own-task-input", "task finished"), "origin": owner})
+        await native.queue.put(assistant("own-answer", [{"type": "text", "text": "已有进度"}]))
+        await native.queue.put({
+            "type": "rate_limit_event", "uuid": "quota", "session_id": ctx.session_id,
+            "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                "resetsAt": int(time.time()) + 60},
+        })
+        await native.queue.put({
+            **result(), "session_id": ctx.session_id, "is_error": True, "api_error_status": 429,
+            "origin": {"kind": "task-notification", "taskId": "different-task"},
+        })
+        observed = await asyncio.wait_for(projected_results.get(), 3)
+        assert observed["taskId"] == "different-task"
+        assert not feature._pending
+        await native.queue.put({
+            **result(), "session_id": ctx.session_id, "is_error": True,
+            "api_error_status": 429, "origin": owner,
+        })
+        assert await asyncio.wait_for(projected_results.get(), 3) == owner
+        assert len(feature._pending) == 1
+        sdk.force_reconnect.assert_not_awaited()
+    finally:
+        await sdk.detach_for_shutdown()
+
+
 def test_only_the_account_switch_survives_restart(tmp_path):
     path = tmp_path / "claude-auto-continue.json"
     machine = object()
@@ -140,13 +279,7 @@ async def test_recovered_quota_resumes_both_sessions_once(monkeypatch):
         profile = machine._claude_profile_for_ctx(ctx)
         monkeypatch.setattr(machine, "_handle_get_claude_status", AsyncMock())
         await feature.handle_set(SetAutoContinue(sid=sid, enabled=True))
-        ctx.claude_turn_progress_seen = True
-        feature.note_rejection(ctx, RateLimitUpdate(
-            limit_id="claude", reached_type="five_hour", primary={"resets_at": now},
-        ))
-        await feature.settle(
-            ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None),
-        )
+        await _reserve_claude(feature, ctx, now)
 
     rate_store = machine._claude_rate_limit_stores[profile.id]
     monkeypatch.setattr(rate_store, "snapshot", lambda: (
@@ -173,17 +306,17 @@ async def test_claude_cold_resume_retries_after_transient_failure(monkeypatch):
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
     now = int(time.time())
     monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now))
-    ctx.claude_turn_progress_seen = True
-    feature.note_rejection(ctx, RateLimitUpdate(
-        limit_id="claude", reached_type="five_hour", primary={"resets_at": now},
-    ))
-    await feature.settle(
-        ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None),
-    )
+    await _reserve_claude(feature, ctx, now)
     rate_store = machine._claude_rate_limit_stores[profile.id]
     monkeypatch.setattr(rate_store, "snapshot", lambda: ())
     machine.sessions.pop(ctx.key)
-    spawn = AsyncMock(side_effect=[None, ctx])
+    async def spawn_once(**_options):
+        if spawn.await_count == 1:
+            return None
+        machine.sessions[ctx.key] = ctx
+        return ctx
+
+    spawn = AsyncMock(side_effect=spawn_once)
     sent = AsyncMock()
     monkeypatch.setattr(machine, "_spawn", spawn)
     monkeypatch.setattr(machine, "_handle_query", sent)
@@ -204,6 +337,85 @@ async def test_claude_cold_resume_retries_after_transient_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auto_first", [True, False])
+async def test_cold_auto_resume_and_web_switch_share_one_connection(monkeypatch, auto_first):
+    machine, _ = _mk_machine()
+    machine.cfg.claude_service_socket = ""
+    machine._claude_broker_enabled = False
+    sid = "11111111-1111-4111-8111-111111111111"
+    ctx = _mk_ctx(sid, sid)
+    ctx.cwd = str(machine.cfg.state_dir)
+    machine.sessions[sid] = ctx
+    feature = machine._quota_auto_continue
+    profile = machine._claude_profile_for_ctx(ctx)
+    monkeypatch.setattr(machine, "_handle_get_claude_status", AsyncMock())
+    await feature.handle_set(SetAutoContinue(sid=sid, enabled=True))
+    await _reserve_claude(feature, ctx, int(time.time()))
+    machine.sessions.pop(sid)
+    monkeypatch.setattr(machine._claude_rate_limit_stores[profile.id], "snapshot", lambda: ())
+    monkeypatch.setattr(machine, "_claude_catalog_session_info", lambda *args: SimpleNamespace(cwd=ctx.cwd))
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *args: None)
+    monkeypatch.setattr(machine, "_load_history", AsyncMock())
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_prime_claude_ownership", AsyncMock(return_value=False))
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    connect_started, release_connect, second_resume = (asyncio.Event() for _ in range(3))
+
+    class Client(_FakeClaudeClient):
+        created = []
+
+        async def connect(self):
+            connect_started.set()
+            await release_connect.wait()
+
+    monkeypatch.setattr(sdk_module, "ClaudeSDKClient", Client)
+    monkeypatch.setattr(SdkHandle, "preflight", staticmethod(lambda _path: None))
+    monkeypatch.setattr(SdkHandle, "refresh_goal", AsyncMock(return_value=None))
+    resume = machine._resume_cold_session
+    attempts = 0
+
+    async def track_resume(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            second_resume.set()
+        return await resume(*args, **kwargs)
+
+    monkeypatch.setattr(machine, "_resume_cold_session", track_resume)
+
+    async def web_switch():
+        await machine._dispatch_incoming_command(SwitchSession(
+            session_id=sid, engine="claude", cmd_id="switch", client_id="browser"))
+        await machine._command_scheduler.drain()
+
+    actions = (feature.fire_due, web_switch)
+    if not auto_first:
+        actions = actions[::-1]
+    first = asyncio.create_task(actions[0]())
+    second = None
+    try:
+        await asyncio.wait_for(connect_started.wait(), 3)
+        second = asyncio.create_task(actions[1]())
+        await asyncio.wait_for(second_resume.wait(), 3)
+        release_connect.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        assert len(Client.created) == 1
+        assert machine.focused_sid == sid
+        resident = machine.sessions[sid]
+        assert resident.sdk.client is Client.created[0]
+        assert [request.prompt for request in resident.queued_queries] == ["继续"]
+        assert not feature._pending
+    finally:
+        tasks = [task for task in (first, second) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await machine._command_scheduler.close()
+        if resident := machine.sessions.get(sid):
+            await resident.sdk.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_disable_while_recovery_is_checking_quota(monkeypatch):
     machine, _ = _mk_machine()
     ctx = _mk_ctx("s1", "native-1")
@@ -212,11 +424,7 @@ async def test_disable_while_recovery_is_checking_quota(monkeypatch):
     feature = machine._quota_auto_continue
     monkeypatch.setattr(machine, "_handle_get_claude_status", AsyncMock())
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    ctx.claude_turn_progress_seen = True
-    feature.note_rejection(ctx, RateLimitUpdate(limit_id="claude", reached_type="five_hour"))
-    await feature.settle(
-        ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None),
-    )
+    await _reserve_claude(feature, ctx)
     sent = AsyncMock()
     monkeypatch.setattr(machine, "_handle_query", sent)
 
@@ -255,20 +463,14 @@ async def test_claude_waits_for_later_human_turn_and_cancels_after_success(monke
     feature = machine._quota_auto_continue
     monkeypatch.setattr(machine, "_handle_get_claude_status", AsyncMock())
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    ctx.claude_turn_progress_seen = True
-    feature.note_rejection(ctx, RateLimitUpdate(
-        limit_id="claude", reached_type="five_hour", primary={"resets_at": int(time.time())},
-    ))
-    await feature.settle(
-        ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None),
-    )
+    await _reserve_claude(feature, ctx, int(time.time()))
     sent = AsyncMock()
     monkeypatch.setattr(machine, "_handle_query", sent)
     ctx.state = "running"
     await feature.fire_due()
     assert feature._pending
 
-    await feature.settle(ctx, SimpleNamespace(is_error=False))
+    await feature.settle(ctx, SimpleNamespace(is_error=False), ClaudeQuotaTurn())
     ctx.state = "idle"
     await feature.fire_due()
     sent.assert_not_awaited()
@@ -352,6 +554,52 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+async def test_quota_resume_retries_when_queue_rejects_a_read_only_session(monkeypatch, engine):
+    machine, transport = _mk_machine()
+    ctx = _mk_ctx("quota-session", "quota-session")
+    ctx.engine = engine
+    machine.sessions[ctx.key] = ctx
+    feature = machine._quota_auto_continue
+    monkeypatch.setattr(machine, "_handle_get_status", AsyncMock())
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    now = int(time.time())
+    check_at = now + 61
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: check_at))
+    owns_claude = Mock(return_value=True)
+    monkeypatch.setattr(machine, "_is_external", owns_claude)
+    if engine == "claude":
+        await _reserve_claude(feature, ctx, now + 60)
+        store = machine._claude_rate_limit_stores[machine._claude_profile_for_ctx(ctx).id]
+        monkeypatch.setattr(store, "snapshot", lambda: ())
+        await machine._sync_external_control(ctx, {})
+    else:
+        sdk = ctx.sdk = _QuotaCodexSdk(check_at, "limit")
+        await feature.settle_codex(ctx)
+        sdk.limits = codex_windows(check_at, short=3)
+        check_at += 61
+        await machine._sync_external_control(ctx, {"scan_complete": False})
+
+    assert ctx.state == "idle" and ctx.write_state == "read_only"
+    await feature.fire_due()
+    errors = [event for event in transport.sent if isinstance(event, Error)]
+    assert [event.code for event in errors] == ["busy"]
+    assert not ctx.queued_queries and feature._pending
+
+    owns_claude.return_value = False
+    await machine._sync_external_control(ctx, {"scan_complete": True})
+    assert ctx.write_state == "writable"
+    await feature.fire_due()
+    assert not ctx.queued_queries
+    check_at += 31
+    await feature.fire_due()
+    await feature.fire_due()
+    assert [request.prompt for request in ctx.queued_queries] == ["继续"]
+    assert not feature._pending
 
 
 @pytest.mark.asyncio

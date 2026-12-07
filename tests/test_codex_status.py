@@ -18,6 +18,7 @@ from cc_remote.protocol import (
     MAX_STATUS_RESET_CREDITS,
     MAX_STATUS_USAGE_BUCKETS,
     RateLimitResetResult,
+    SetAutoContinue,
     StatusContext,
     StatusDailyUsageBucket,
     StatusRateLimitResetCredit,
@@ -613,6 +614,10 @@ def test_machine_reset_credit_is_idle_only_targeted_and_at_most_once():
                 self.status_calls += 1
                 return {
                     **_minimal_status(),
+                    "rate_limits": [{
+                        "limit_id": "codex",
+                        "primary": {"used_percent": 0, "window_duration_mins": 300},
+                    }],
                     "reset_credits": {
                         "available_count": 0, "credits": [],
                     },
@@ -621,6 +626,11 @@ def test_machine_reset_credit_is_idle_only_targeted_and_at_most_once():
         sdk = ResetSdk()
         ctx.sdk = sdk
         machine.sessions[ctx.key] = ctx
+        baseline = await machine._handle_set_auto_continue(SetAutoContinue(
+            sid=ctx.key, enabled=True))
+        assert baseline.auto_continue_enabled is True
+        transport.sent.clear()
+        sdk.status_calls = 0
         command = ConsumeRateLimitResetCredit(
             sid="thread-1", cmd_id="reset-command-1",
             client_id="client-1", credit_id="opaque/credit",
@@ -644,6 +654,7 @@ def test_machine_reset_credit_is_idle_only_targeted_and_at_most_once():
         reports = [message for message in transport.sent
                    if isinstance(message, StatusReport)]
         assert len(reports) == 2
+        assert all(report.auto_continue_enabled is True for report in reports)
         assert all(report.reset_credits is not None
                    and report.reset_credits.available_count == 0
                    for report in reports)

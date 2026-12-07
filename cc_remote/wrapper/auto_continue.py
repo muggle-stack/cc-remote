@@ -24,8 +24,11 @@ from claude_agent_sdk.types import (
 
 from cc_remote.log import logger
 from cc_remote.protocol import (
+    ERR_BUSY,
     ERR_INTERNAL,
+    ERR_NOT_RUNNING,
     ERR_PROTOCOL,
+    ERR_QUEUE_FULL,
     Error,
     Query,
     RateLimitUpdate,
@@ -45,6 +48,31 @@ _QUOTA_ERROR_PREFIXES = (
     "you've hit your limit", "you've hit your usage limit",
     "claude usage limit", "usage limit reached", "rate limit reached",
 )
+
+
+@dataclass
+class ClaudeQuotaTurn:
+    """Quota and progress evidence from one Claude response stream."""
+
+    background_id: str | None = None
+    progress: bool = False
+    rejection: RateLimitUpdate | None = None
+
+    def note_message(self, message: object) -> None:
+        if (not isinstance(message, AssistantMessage) or message.parent_tool_use_id
+                or message.error or self.rejection is not None):
+            return
+        self.progress |= any(
+            isinstance(block, (ToolUseBlock, ServerToolUseBlock))
+            or (isinstance(block, ThinkingBlock) and bool(block.thinking.strip()))
+            or (isinstance(block, TextBlock) and bool(block.text.strip())
+                and not block.text.strip().casefold().startswith(_QUOTA_ERROR_PREFIXES))
+            for block in message.content
+        )
+
+    def note_rejection(self, update: RateLimitUpdate) -> None:
+        if update.reached_type == _WINDOW:
+            self.rejection = update
 
 
 @dataclass(frozen=True)
@@ -171,37 +199,13 @@ class QuotaAutoContinue:
             return error
         return await machine._handle_get_status(cmd)
 
-    @staticmethod
-    def begin_turn(ctx: SessionContext) -> None:
-        ctx.claude_auto_continue_rejection = None
-        ctx.claude_turn_progress_seen = False
-
-    @staticmethod
-    def note_message(ctx: SessionContext, message: object) -> None:
-        if (not isinstance(message, AssistantMessage) or message.parent_tool_use_id
-                or message.error or ctx.claude_auto_continue_rejection is not None):
-            return
-        ctx.claude_turn_progress_seen |= any(
-            isinstance(block, (ToolUseBlock, ServerToolUseBlock))
-            or (isinstance(block, ThinkingBlock) and bool(block.thinking.strip()))
-            or (isinstance(block, TextBlock) and bool(block.text.strip())
-                and not block.text.strip().casefold().startswith(_QUOTA_ERROR_PREFIXES))
-            for block in message.content
-        )
-
-    @staticmethod
-    def note_rejection(ctx: SessionContext, update: RateLimitUpdate) -> None:
-        if update.reached_type == _WINDOW:
-            ctx.claude_auto_continue_rejection = update
-
-    async def settle(self, ctx: SessionContext, result: ResultMessage) -> None:
-        rejection = ctx.claude_auto_continue_rejection
-        progress = ctx.claude_turn_progress_seen
-        self.begin_turn(ctx)
+    async def settle(self, ctx: SessionContext, result: ResultMessage, turn: ClaudeQuotaTurn) -> None:
         if not result.is_error:
-            await self.finished(ctx)
+            if turn.background_id is None:
+                await self.finished(ctx)
             return
-        if (not progress or rejection is None or ctx.btw or not ctx.session_id
+        rejection = turn.rejection
+        if (not turn.progress or rejection is None or ctx.btw or not ctx.session_id
                 or not ctx.cwd or ctx.interrupt_event.is_set()):
             return
         detail = " ".join((result.result or "", *(result.errors or ()))).casefold()
@@ -210,9 +214,11 @@ class QuotaAutoContinue:
         ):
             return
         profile_id = self._machine._claude_profile_for_ctx(ctx).id
+        key = ("claude", profile_id, ctx.key)
         async with self._lock:
-            if self.enabled(profile_id):
-                self._pending[("claude", profile_id, ctx.key)] = Reservation(
+            # An autonomous continuation cannot supersede an existing task.
+            if self.enabled(profile_id) and (turn.background_id is None or key not in self._pending):
+                self._pending[key] = Reservation(
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     rejection.primary.resets_at if rejection.primary is not None else None,
                 )
@@ -300,8 +306,9 @@ class QuotaAutoContinue:
         if self._pending.get(key) is not item:
             return
         ctx = machine._ctx_for(sid)
-        if ctx is None:
-            ctx = await machine._spawn(
+        if ctx is None or sid in machine._cold_session_resumes:
+            ctx = await machine._resume_cold_session(
+                sid,
                 resume_id=item.native_id, cwd=item.cwd, engine="claude",
                 claude_profile_id=profile_id, space=item.space, work_id=item.work_id,
             )
@@ -319,8 +326,10 @@ class QuotaAutoContinue:
                 return
             if ctx.state != "idle" or ctx.queued_queries:
                 return
-            del self._pending[key]
-            await self._queue(ctx)
+            if machine._ctx_for(sid) is not ctx:
+                self._retry_locked(key, item)
+                return
+            await self._queue_locked(key, item, ctx)
 
     async def _fire_codex(self, key: tuple[str, str, str], item: Reservation) -> None:
         _, profile_id, sid = key
@@ -328,8 +337,9 @@ class QuotaAutoContinue:
         if self._pending.get(key) is not item:
             return
         ctx = machine._ctx_for(sid)
-        if ctx is None:
-            ctx = await machine._spawn(
+        if ctx is None or sid in machine._cold_session_resumes:
+            ctx = await machine._resume_cold_session(
+                sid,
                 resume_id=item.native_id, cwd=item.cwd, engine="codex",
                 codex_profile_id=profile_id, space=item.space, work_id=item.work_id,
             )
@@ -369,8 +379,7 @@ class QuotaAutoContinue:
                 return
             if ctx.state != "idle" or ctx.queued_queries:
                 return
-            self._pending.pop(key)
-            await self._queue(ctx)
+            await self._queue_locked(key, item, ctx)
 
     def _same_codex_account(self, ctx: SessionContext, key: tuple[str, str, str],
                             item: Reservation) -> bool:
@@ -386,15 +395,25 @@ class QuotaAutoContinue:
                           when: int | None = None) -> None:
         async with self._lock:
             if self._pending.get(key) is item:
-                self._pending[key] = replace(
-                    item, retry_at=when if when is not None else int(time.time()) + _RECHECK_SECONDS,
-                )
+                self._retry_locked(key, item, when)
 
-    async def _queue(self, ctx: SessionContext) -> None:
+    def _retry_locked(self, key: tuple[str, str, str], item: Reservation,
+                      when: int | None = None) -> None:
+        self._pending[key] = replace(
+            item, retry_at=when if when is not None else int(time.time()) + _RECHECK_SECONDS,
+        )
+
+    async def _queue_locked(self, key: tuple[str, str, str], item: Reservation,
+                            ctx: SessionContext) -> None:
+        """Consume the reservation only after the queue accepts it."""
         message_id = f"auto-continue-{uuid4().hex}"
         result = await self._machine._handle_query(Query(
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
             cmd_id=message_id, client_id="auto-continue",
         ))
         if isinstance(result, Error):
+            if result.code in {ERR_BUSY, ERR_QUEUE_FULL, ERR_NOT_RUNNING}:
+                self._retry_locked(key, item)
+                return
             log.warning("auto-continue could not be queued", key=ctx.key, code=result.code)
+        del self._pending[key]

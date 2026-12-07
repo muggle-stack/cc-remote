@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
-from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, RateLimitUpdate, State
+from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, State
+from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.btw_history import BtwHistory
 from cc_remote.wrapper.sdk import SdkHandle
@@ -130,10 +131,6 @@ class SessionContext:
     claude_model_fallback_notice: Notice | None = None
     claude_model_fallback_model: str | None = None
     claude_model_fallback_probe: tuple[object, ...] | None = None
-    # Auto-continue's per-turn facts, consumed by that turn's own terminal.
-    # They live on the context because a pool re-key renames ctx.key mid-turn.
-    claude_auto_continue_rejection: RateLimitUpdate | None = None
-    claude_turn_progress_seen: bool = False
     turn_change_tracker: TurnChangeTracker | None = None
     # Codex's complete local account boundary. ``session_id`` remains the
     # native app-server UUID while ``key`` is the browser-facing routing id
@@ -245,6 +242,7 @@ class SessionContext:
     # tool blocks after its parent Result. Preserve translator state until that
     # injected turn's own Result so live rendering matches history translation.
     claude_background_translator: Optional[StreamTranslator] = None
+    claude_background_quota_turn: ClaudeQuotaTurn | None = None
     # An autonomous post-Result continuation has no managed turn consumer.
     # Stop therefore owns a bounded watchdog which reconnects the child if its
     # terminal Result never reaches the background pump.

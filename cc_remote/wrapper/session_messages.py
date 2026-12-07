@@ -429,8 +429,9 @@ class SessionMessages:
                 # takeover, focus change or replacement of native settings.
                 kwargs = (machine._codex_spawn_profile_kwargs(profile) if engine == "codex"
                           else machine._claude_spawn_profile_kwargs(profile))
-                ctx = await machine._spawn(resume_id=native, cwd=row["cwd"], engine=engine,
-                                           raise_on_failure=True, **kwargs)
+                ctx = await machine._resume_cold_session(
+                    cmd.sid, resume_id=native, cwd=row["cwd"], engine=engine,
+                    raise_on_failure=True, **kwargs)
             if (ctx is None or ctx.engine != engine or ctx.btw or ctx.space != "code"
                     or ctx.write_state != "writable"
                     or getattr(ctx.sdk, "is_claude_broker", False)):
