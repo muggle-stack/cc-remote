@@ -1034,23 +1034,19 @@ class StreamTranslator:
                 status="failed" if is_error else "succeeded", turn_id=tool_turn,
                 title="计划模式", summary="计划未批准" if is_error else "计划已批准",
             ))
-        if is_agent and agent_terminal is not False:
-            events.append(self._agent_tool_event(
-                tool_id, phase="end",
-                status=("failed" if is_error else agent_status or "succeeded"),
-                summary=summary, duration_ms=duration_ms,
-            ))
-        elif is_agent:
+        if is_agent:
             agent_id = (native_result or {}).get("agentId")
             if (isinstance(agent_id, str) and self.agent_task_tool_id
                 and self.agent_task_tool_id(agent_id) == tool_id):
-                # The launch receipt can prove the owner after the first
-                # snapshot. Replace that provisional row on this update.
+                # Either launch or completion can first prove the owner of a
+                # provisional row. Correlate it before emitting the lifecycle edge.
                 task_id = _wire_id(agent_id, "task")
                 if task_id in self.item_meta:
                     self.item_meta[task_id] = ("agent", tool_id)
+            terminal = agent_terminal is not False
             events.append(self._agent_tool_event(
-                tool_id, phase="update", status=agent_status or "running",
+                tool_id, phase="end" if terminal else "update",
+                status=result_status if terminal else (agent_status or "running"),
                 summary=summary, duration_ms=duration_ms,
             ))
         self._finish_tool_item(tool_id)

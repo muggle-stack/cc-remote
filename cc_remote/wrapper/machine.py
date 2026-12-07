@@ -18636,7 +18636,7 @@ class WrapperMachine:
                     through_seq=run.through_seq,
                     error="协作代理分页位置已失效，请重新打开",
                 )
-            if run.quota_notice is not None:
+            if getattr(cmd, "before", None) is None and run.quota_notice is not None:
                 page.append(agent_quota_event(run.quota_notice).model_dump(mode="json"))
             return await send(
                 page,

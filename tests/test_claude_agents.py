@@ -19,6 +19,7 @@ from claude_agent_sdk.types import (
     UserMessage,
 )
 
+from cc_remote.protocol import BackgroundProcessSync
 from cc_remote.wrapper import claude_agents as agent_module
 from cc_remote.wrapper.claude_agents import (
     _MAX_AGENT_SOURCE_BYTES,
@@ -243,6 +244,45 @@ def test_background_task_opens_the_registered_agent(binding, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("native_status", "run_status"), [
+    ("completed", "succeeded"),
+    ("failed", "failed"),
+])
+def test_terminal_agent_result_retires_provisional_background_task(
+    monkeypatch, native_status, run_status,
+):
+    async def run():
+        machine, transport = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        ctx.sdk = SimpleNamespace(observe_goal_message=lambda *_: (False, None))
+        machine.sessions[ctx.key] = ctx
+        registry = ctx.claude_agents = ClaudeAgentRegistry(64 * 1024)
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+
+        async def receive(message):
+            await machine._on_claude_background_message(ctx, message, "turn")
+
+        await receive(_assistant([ToolUseBlock(id="launcher", name="Agent", input={})]))
+        await receive(SystemMessage(subtype="background_tasks_changed", data={"tasks": [
+            {"task_id": "native-agent", "task_type": "local_agent"},
+            {"task_id": "native-command", "task_type": "local_bash"},
+        ]}))
+        assert ctx.claude_background_processes["native-agent"].kind == "task"
+
+        await receive(UserMessage(
+            content=[ToolResultBlock(
+                tool_use_id="launcher", content="Finished", is_error=native_status == "failed")],
+            tool_use_result={"agentId": "native-agent", "status": native_status},
+        ))
+        assert registry.snapshot(public_agent_run_id("launcher")).status == run_status
+        assert set(ctx.claude_background_processes) == {"native-command"}
+        latest = next(event for event in reversed(transport.sent)
+                      if isinstance(event, BackgroundProcessSync))
+        assert [item.item_id for item in latest.items] == ["native-command"]
+
+    asyncio.run(run())
+
+
 _QUOTA_TEXT = "You've hit your 5-hour limit · resets 6:20am (UTC)"
 
 
@@ -282,6 +322,12 @@ def test_agent_detail_returns_current_quota_state_outside_its_history_page(monke
         machine.sessions[ctx.key] = ctx
         registry = ctx.claude_agents = ClaudeAgentRegistry(64 * 1024)
         monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+        for index in range(2):
+            registry.route(AssistantMessage(
+                content=[TextBlock(text=f"Earlier output {index}")],
+                model="claude-test", parent_tool_use_id="launcher",
+                stop_reason="end_turn", uuid=f"earlier-{index}",
+            ))
         registry.route(AssistantMessage(
             content=[TextBlock(text=_QUOTA_TEXT)], model="<synthetic>",
             parent_tool_use_id="launcher", error="rate_limit",
@@ -291,8 +337,15 @@ def test_agent_detail_returns_current_quota_state_outside_its_history_page(monke
             request_id="detail", client_id="web", limit=1,
         )
         blocked = await machine._handle_get_agent_detail(command)
-        [notice] = blocked.events
+        [notice] = [event for event in blocked.events if event.get("tool") == "agent_rate_limit"]
         assert notice["summary"] == _QUOTA_TEXT and notice["phase"] == "snapshot"
+        assert blocked.has_more and blocked.oldest_cursor is not None
+        older = await machine._handle_get_agent_detail(SimpleNamespace(
+            **vars(command), before=blocked.oldest_cursor,
+        ))
+        assert older.error is None
+        assert any(event.get("text") == "Earlier output 0" for event in older.events)
+        assert not any(event.get("tool") == "agent_rate_limit" for event in older.events)
 
         recovery = registry.route(StreamEvent(
             uuid="resumed", session_id=ctx.key, parent_tool_use_id="launcher",
