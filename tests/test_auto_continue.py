@@ -14,6 +14,7 @@ from claude_agent_sdk.types import ResultMessage
 from cc_remote import activation
 from cc_remote.claude_broker.client import BrokerClient
 from cc_remote.claude_service.client import RemoteClient
+from cc_remote.codex_daemon_restart import write_restart_state
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
     ArchiveSession, CommandAck, ConsumeRateLimitResetCredit, Error, History,
@@ -677,6 +678,81 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_at", ["before-preflight", "before-write", "never"])
+async def test_codex_queued_continuation_stays_bound_to_original_account(monkeypatch, tmp_path, switch_at):
+    machine, transport = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "natural")
+    sdk.using_daemon_proxy = True
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    previous_epoch, replacement_epoch = "a" * 32, "b" * 32
+    ctx.codex_daemon_epoch = previous_epoch
+    machine.sessions[ctx.key] = ctx
+    marker = tmp_path / "codex-restart.json"
+    monkeypatch.setattr(machine, "_codex_daemon_restart_path", marker)
+    monkeypatch.setattr(machine, "_codex_legacy_daemon_restart_path", marker)
+    write_restart_state(marker, epoch=previous_epoch, phase="ready")
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
+
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx)
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    schedule = machine._schedule_query_queue_drain
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    await feature.fire_due()
+    assert not feature._pending and not sdk.prompts
+    assert [entry.prompt for entry in ctx.queued_queries] == ["继续"]
+
+    expected_prompts = ["继续"] if switch_at == "never" else []
+    if switch_at == "before-preflight":
+        write_restart_state(marker, epoch=replacement_epoch, phase="ready")
+        # A normal deferred query still runs after the same account handoff.
+        manual = Query(sid=ctx.key, prompt="手动消息", msg_id="manual", delivery="queue",
+                       cmd_id="manual", client_id="browser")
+        await machine._handle_query(manual)
+        expected_prompts = ["手动消息"]
+
+    waiting_to_write, release_write = asyncio.Event(), asyncio.Event()
+    native_query = sdk.query
+
+    async def block_before_write(*args, **kwargs):
+        waiting_to_write.set()
+        await release_write.wait()
+        return await native_query(*args, **kwargs)
+
+    if switch_at == "before-write":
+        monkeypatch.setattr(sdk, "query", block_before_write)
+    schedule(ctx)
+    drain = ctx.queued_query_drain_task
+    assert drain is not None
+    try:
+        if switch_at == "before-write":
+            await asyncio.wait_for(waiting_to_write.wait(), 3)
+            # The context still points to the old generation. The native-write
+            # guard must also consult the restart hook's current marker.
+            assert ctx.codex_daemon_epoch == previous_epoch
+            write_restart_state(marker, epoch=replacement_epoch, phase="restarting")
+            release_write.set()
+        await asyncio.wait_for(drain, 3)
+        await until(lambda: ctx.turn_task is None)
+        assert sdk.prompts == expected_prompts
+        assert [event.prompt for event in transport.sent if isinstance(event, UserMsg)] == expected_prompts
+        assert ctx.state == "idle" and not ctx.queued_queries and not feature._pending
+        assert not ctx.queued_query_starting_msg_id and machine._queued_query_count == 0
+        assert sdk.reconnects == int(switch_at == "before-preflight")
+    finally:
+        release_write.set()
+        for task in (ctx.turn_task, drain):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

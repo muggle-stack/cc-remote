@@ -19602,10 +19602,12 @@ class WrapperMachine:
                 collision = await self._handle_codex_query_collision(ctx, cmd)
                 if collision is not None:
                     return collision
-        if isinstance(cmd, ContinuationQuery) and cmd.cancelled_before_submit:
-            if launch_receipt is not None:
-                launch_receipt.set_result(False)
-            return
+        if isinstance(cmd, ContinuationQuery):
+            self._quota_auto_continue.validate_queued_account(ctx, cmd)
+            if cmd.cancelled_before_submit:
+                if launch_receipt is not None:
+                    launch_receipt.set_result(False)
+                return
         # All synchronous rejection paths have passed. A new conversation may
         # now finish before the next sidebar catalog read, so remember its first
         # accepted prompt under the temporary key; capture migrates it to the
@@ -19634,7 +19636,8 @@ class WrapperMachine:
         )
         if isinstance(cmd, ContinuationQuery):
             runner_coro = runner(
-                *runner_args, launch_receipt=launch_receipt, before_submit=cmd.begin_submission,
+                *runner_args, launch_receipt=launch_receipt,
+                before_submit=lambda: self._quota_auto_continue.begin_submission(ctx, cmd),
             )
         elif launch_receipt is not None:
             runner_coro = runner(*runner_args, launch_receipt=launch_receipt)

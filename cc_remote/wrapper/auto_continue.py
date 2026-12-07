@@ -94,6 +94,7 @@ class ContinuationCancelled(RuntimeError):
 class ContinuationQuery(Query):
     """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
 
+    _codex_reservation: tuple[tuple[str, str, str], Reservation] | None = PrivateAttr(default=None)
     _cancelled: bool = PrivateAttr(default=False)
     _submitting: bool = PrivateAttr(default=False)
 
@@ -498,6 +499,17 @@ class QuotaAutoContinue:
         restart = self._machine._read_codex_restart_state_for_ctx(ctx)
         return restart is None or restart.epoch == item.daemon_epoch
 
+    def validate_queued_account(self, ctx: SessionContext, query: ContinuationQuery) -> None:
+        reservation = query._codex_reservation
+        if (reservation is not None and not query.cancelled_before_submit
+                and not self._same_codex_account(ctx, *reservation)):
+            query.cancel()
+
+    def begin_submission(self, ctx: SessionContext, query: ContinuationQuery) -> None:
+        # The shared daemon can change while the launch waits for its writer.
+        self.validate_queued_account(ctx, query)
+        query.begin_submission()
+
     async def _reschedule(self, key: tuple[str, str, str], item: Reservation,
                           when: int | None = None) -> None:
         async with self._lock:
@@ -517,10 +529,13 @@ class QuotaAutoContinue:
         if self._machine._ui_updates.guarded():
             return
         message_id = f"auto-continue-{uuid4().hex}"
-        result = await self._machine._handle_query(ContinuationQuery(
+        query = ContinuationQuery(
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
             cmd_id=message_id, client_id="auto-continue",
-        ))
+        )
+        if key[0] == "codex":
+            query._codex_reservation = (key, item)
+        result = await self._machine._handle_query(query)
         if isinstance(result, Error):
             if result.code in {ERR_BUSY, ERR_QUEUE_FULL, ERR_NOT_RUNNING}:
                 self._retry_locked(key, item)
