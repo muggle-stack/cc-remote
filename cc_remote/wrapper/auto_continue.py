@@ -21,6 +21,7 @@ from claude_agent_sdk.types import (
     ThinkingBlock,
     ToolUseBlock,
 )
+from pydantic import PrivateAttr
 
 from cc_remote.log import logger
 from cc_remote.protocol import (
@@ -86,8 +87,34 @@ class Reservation:
     retry_at: int | None = None
 
 
+class ContinuationCancelled(RuntimeError):
+    """The wrapper cancelled a continuation before its native write."""
+
+
 class ContinuationQuery(Query):
     """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
+
+    _cancelled: bool = PrivateAttr(default=False)
+    _submitting: bool = PrivateAttr(default=False)
+
+    @property
+    def cancelled_before_submit(self) -> bool:
+        return self._cancelled and not self._submitting
+
+    def cancel(self) -> bool:
+        """Cancel future writes and report whether the queue entry can be removed now."""
+        self._cancelled = True
+        return self.cancelled_before_submit
+
+    def begin_submission(self) -> None:
+        if self._cancelled:
+            raise ContinuationCancelled()
+        self._submitting = True
+
+    def release_unsubmitted_attempt(self) -> None:
+        # The engine proved this attempt never reached native input. A prior
+        # cancellation still applies to all retries of the same queue entry.
+        self._submitting = False
 
 
 def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
@@ -202,6 +229,7 @@ class QuotaAutoContinue:
             await machine._emit(ctx, error)
             return error
         account = self._account(ctx)
+        cancelled: list[tuple[SessionContext, str]] = []
         try:
             async with self._lock:
                 await asyncio.to_thread(_write_enabled, self._paths[account], cmd.enabled)
@@ -212,12 +240,20 @@ class QuotaAutoContinue:
                     self._pending = {
                         key: item for key, item in self._pending.items() if key[:2] != account
                     }
+                    for session in machine.sessions.values():
+                        if session.engine != account[0]:
+                            continue
+                        queued = self.queued_continuation(session)
+                        if queued is not None and self._account(session) == account and queued.cancel():
+                            cancelled.append((session, queued.msg_id))
         except OSError:
             log.exception("Auto-continue preference could not be saved", engine=ctx.engine)
             error = Error(code=ERR_INTERNAL, message="自动继续开关保存失败，请重试",
                           request_id=cmd.cmd_id, to=cmd.client_id)
             await machine._emit(ctx, error)
             return error
+        for session, msg_id in cancelled:
+            await machine._cancel_queued_query(session, msg_id)
         return await machine._handle_get_status(cmd)
 
     async def settle(self, ctx: SessionContext, result: ResultMessage, turn: ClaudeQuotaTurn) -> None:
@@ -263,7 +299,7 @@ class QuotaAutoContinue:
 
     async def _cancel_queued_continuation(self, ctx: SessionContext) -> None:
         queued = self.queued_continuation(ctx)
-        if queued is not None:
+        if queued is not None and queued.cancel():
             await self._machine._cancel_queued_query(ctx, queued.msg_id)
 
     async def discard_sessions(self, engine: str, sids: Sequence[str]) -> None:

@@ -1178,7 +1178,7 @@ class SdkHandle:
         self._pending_turn_origin_id = None
         self._pending_compact = False
 
-    async def query(self, prompt) -> None:
+    async def query(self, prompt, *, before_submit: Callable[[], None] | None = None) -> None:
         """Send a request. `prompt` is a string, or an async iterable of user-
         message dicts (used for multimodal input — text + image blocks)."""
         async with self._control_request_lock:
@@ -1188,6 +1188,15 @@ class SdkHandle:
             client = self.client
             if client is None:
                 raise RuntimeError("Claude SDK is not connected")
+            submit_options = {}
+            if before_submit is not None:
+                from cc_remote.claude_service.client import RemoteClient
+
+                if isinstance(client, RemoteClient):
+                    # The persistent service may still be waiting for the IPC
+                    # writer. Claim submission where the command is sent.
+                    submit_options["before_submit"] = before_submit
+                    before_submit = None
             if self._message_pump_task is not None:
                 if self._message_pump_task.done():
                     raise RuntimeError("Claude SDK message pump is not running") from self._message_pump_error
@@ -1219,6 +1228,8 @@ class SdkHandle:
                     try:
                         if guard is not None:
                             guard()
+                        if before_submit is not None:
+                            before_submit()
                     except BaseException:
                         # This id belongs only to the rejected browser prompt.
                         # Keeping it would mis-attach later autonomous frames.
@@ -1249,7 +1260,7 @@ class SdkHandle:
                     try:
                         if self.fork_session_id is not None:
                             self.fork_query_started = True
-                        await client.query(prompt)
+                        await client.query(prompt, **submit_options)
                     except BaseException:
                         self._turn_active = False
                         self._discard_pending_turn_route()
@@ -1257,9 +1268,15 @@ class SdkHandle:
                 return
             # Compatibility for tests/custom clients that install a client without
             # going through connect(). Real SDK connections always use the sole pump.
+            if before_submit is not None:
+                try:
+                    before_submit()
+                except BaseException:
+                    self.next_turn_id = None
+                    raise
             if self.fork_session_id is not None:
                 self.fork_query_started = True
-            await client.query(prompt)
+            await client.query(prompt, **submit_options)
 
     @property
     def autonomous_steer_pending(self) -> bool:

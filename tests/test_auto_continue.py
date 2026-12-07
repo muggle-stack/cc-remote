@@ -6,19 +6,25 @@ import os
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from claude_agent_sdk.types import ResultMessage
 
 from cc_remote import activation
+from cc_remote.claude_broker.client import BrokerClient
+from cc_remote.claude_service.client import RemoteClient
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
     ArchiveSession, CommandAck, ConsumeRateLimitResetCredit, Error, History,
     Interrupt, Query, RateLimitResetResult, RateLimitUpdate, RollbackResult,
-    RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd,
+    RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd, UserMsg,
 )
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
-from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
+from cc_remote.wrapper.auto_continue import (
+    ClaudeQuotaTurn, ContinuationCancelled, ContinuationQuery,
+)
+from cc_remote.wrapper.codex_handle import CodexHandle
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.updates import UIUpdates
 from deploy.install_lock import acquire_install_lock
@@ -631,7 +637,9 @@ class _QuotaCodexSdk(_RunTurnSdk):
     async def set_goal(self, *, objective=None, status=None, token_budget=None):
         pytest.fail("Auto-continue must leave native Goal state alone")
 
-    async def query(self, prompt, images=None, *, client_user_message_id=None):
+    async def query(self, prompt, images=None, *, client_user_message_id=None, before_submit=None):
+        if before_submit is not None:
+            before_submit()
         self.prompts.append(prompt)
         return f"native-{len(self.prompts)}"
 
@@ -669,6 +677,183 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+async def test_disable_cancels_queued_automatic_prompts_only_for_the_account(monkeypatch, tmp_path):
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", json.dumps({
+        "primary": {"label": "Primary", "home": str(tmp_path / "primary"), "default": True},
+        "other": {"label": "Other", "home": str(tmp_path / "other")},
+    }))
+    machine, _ = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    targets = []
+    for profile in ("primary", "primary", "other"):
+        sdk = _QuotaCodexSdk(now, "natural")
+        sdk.thread_id = str(uuid4())
+        sid = machine._codex_profiles.wire_session_id(profile, sdk.thread_id)
+        ctx = _mk_ctx(sid, sdk.thread_id)
+        ctx.engine, ctx.sdk, ctx.codex_profile_id = "codex", sdk, profile
+        machine.sessions[sid] = ctx
+        targets.append(ctx)
+        await feature.handle_set(SetAutoContinue(sid=sid, enabled=True))
+        await feature.settle_codex(ctx)
+        sdk.limits = codex_windows(now + 61, short=3)
+
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    await feature.fire_due()
+    assert not feature._pending
+    assert all(isinstance(ctx.queued_queries[0], ContinuationQuery) for ctx in targets)
+    first, second, other = targets
+    ordinary = Query(sid=second.key, prompt="继续", msg_id="manual", delivery="queue",
+                     cmd_id="manual", client_id="browser")
+    await machine._handle_query(ordinary)
+    other_queued = other.queued_queries[0]
+
+    report = await feature.handle_set(SetAutoContinue(sid=first.key, enabled=False))
+    assert report.auto_continue_enabled is False
+    assert not first.queued_queries and second.queued_queries == [ordinary]
+    assert other.queued_queries == [other_queued] and feature.enabled("other", "codex")
+    assert machine._queued_query_count == 2
+    assert machine._queued_query_bytes == second.queued_query_bytes + other.queued_query_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["admission", "native-preflight", "awaiting-receipt"])
+async def test_disable_respects_the_native_submission_boundary(monkeypatch, stage):
+    machine, transport = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "natural")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx)
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    sdk.interrupt = AsyncMock()
+
+    paused, release = asyncio.Event(), asyncio.Event()
+    native_query = sdk.query
+
+    async def block_admission(_sid):
+        if stage == "admission" and asyncio.current_task() is ctx.queued_query_drain_task:
+            paused.set()
+            await release.wait()
+        return False
+
+    async def block_native_query(*args, **kwargs):
+        if stage == "native-preflight":
+            paused.set()
+            await release.wait()
+        turn_id = await native_query(*args, **kwargs)
+        if stage == "awaiting-receipt":
+            paused.set()
+            await release.wait()
+        return turn_id
+
+    monkeypatch.setattr(machine, "_prime_codex_ownership", block_admission)
+    monkeypatch.setattr(sdk, "query", block_native_query)
+    await feature.fire_due()
+    drain = ctx.queued_query_drain_task
+    assert drain is not None
+    submitted = stage == "awaiting-receipt"
+    try:
+        await asyncio.wait_for(paused.wait(), 3)
+        assert len(ctx.queued_queries) == 1 and ctx.queued_query_starting_msg_id
+        report = await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=False))
+        assert report.auto_continue_enabled is False
+        assert bool(ctx.queued_queries) is submitted
+        # Turning the preference back on cannot revive the cancelled input.
+        await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+        release.set()
+        await asyncio.wait_for(drain, 3)
+        await until(lambda: ctx.turn_task is None)
+        assert sdk.prompts == (["继续"] if submitted else [])
+        assert sum(isinstance(event, UserMsg) for event in transport.sent) == int(submitted)
+        assert ctx.state == "idle" and not ctx.queued_queries and not feature._pending
+        sdk.interrupt.assert_not_awaited()
+    finally:
+        release.set()
+        for task in (ctx.turn_task, drain):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy", [False, True], ids=["stdio", "proxy"])
+async def test_codex_drops_cancelled_continuation_after_waiting_for_write_lock(tmp_path, proxy):
+    handle = CodexHandle(WrapperConfig(), daemon_mode="off", codex_home=str(tmp_path))
+    handle.thread_id, handle.model = "test-thread", "gpt-test"
+    handle._using_daemon_proxy = proxy
+    handle.proc = SimpleNamespace(stdin=SimpleNamespace(write=Mock(), drain=AsyncMock()), returncode=None)
+    command = ContinuationQuery(sid=handle.thread_id, prompt="继续", msg_id="auto")
+
+    async with handle._send_lock:
+        query = asyncio.create_task(handle.query(command.prompt, before_submit=command.begin_submission))
+        await until(lambda: bool(handle._pending))
+        assert command.cancel()
+    with pytest.raises(ContinuationCancelled):
+        await asyncio.wait_for(query, 3)
+
+    handle.proc.stdin.write.assert_not_called()
+    assert not handle.turn_active and not handle.turn_start_pending and not handle._pending
+
+
+@pytest.mark.asyncio
+async def test_claude_service_drops_cancelled_continuation_before_ipc_write():
+    sdk = SdkHandle(WrapperConfig())
+    client = RemoteClient("unused.sock", options=None, metadata={})
+    client.id = "worker"
+    connection = client.connection
+    connection.writer = SimpleNamespace(write=Mock(), drain=AsyncMock())
+    connection.task = asyncio.get_running_loop().create_future()
+    sdk.client, sdk.next_turn_id = client, "auto"
+    sdk._start_message_pump()
+    command = ContinuationQuery(sid=SESSION_ID, prompt="继续", msg_id="auto")
+    try:
+        async with connection.lock:
+            query = asyncio.create_task(sdk.query(command.prompt, before_submit=command.begin_submission))
+            await until(lambda: bool(connection.pending))
+            assert command.cancel()
+        with pytest.raises(ContinuationCancelled):
+            await asyncio.wait_for(query, 3)
+        connection.writer.write.assert_not_called()
+        assert not connection.pending and not sdk._turn_active
+    finally:
+        connection.task.cancel()
+        sdk._message_pump_task.cancel()
+        await asyncio.gather(sdk._message_pump_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_claude_broker_drops_cancelled_continuation_before_command_write(monkeypatch):
+    client = BrokerClient("unused.sock")
+    writer = SimpleNamespace(write=Mock(), close=Mock(), wait_closed=AsyncMock())
+    connecting, connected = asyncio.Event(), asyncio.Event()
+    command = ContinuationQuery(sid=SESSION_ID, prompt="继续", msg_id="auto")
+
+    async def open_socket():
+        connecting.set()
+        await connected.wait()
+        return object(), writer
+
+    monkeypatch.setattr(client, "_connect", open_socket)
+    query = asyncio.create_task(client.send(SESSION_ID, command.prompt, before_submit=command.begin_submission))
+    try:
+        await asyncio.wait_for(connecting.wait(), 3)
+        assert command.cancel()
+    finally:
+        connected.set()
+    with pytest.raises(ContinuationCancelled):
+        await asyncio.wait_for(query, 3)
+    writer.write.assert_not_called()
+    writer.wait_closed.assert_awaited_once()
 
 
 @pytest.mark.asyncio

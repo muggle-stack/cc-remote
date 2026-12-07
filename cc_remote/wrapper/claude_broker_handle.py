@@ -8,7 +8,7 @@ must never terminate the user's terminal TUI.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from cc_remote.claude_broker.client import BrokerClient, BrokerClientError
 from cc_remote.wrapper.claude_controls import claude_auto_compact_from_cli
@@ -128,9 +128,12 @@ class ClaudeBrokerHandle:
             response = await self.client.status(self.session_id)
             return self._adopt_runtime_response(response, "status refresh")
 
-    async def submit(self, prompt: str) -> dict[str, Any]:
+    async def submit(
+        self, prompt: str, *, before_submit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         async with self._runtime_lock:
-            response = await self.client.send(self.session_id, prompt)
+            submit_options = {"before_submit": before_submit} if before_submit is not None else {}
+            response = await self.client.send(self.session_id, prompt, **submit_options)
             return self._adopt_runtime_response(response, "prompt submission")
 
     async def interrupt(self) -> None:

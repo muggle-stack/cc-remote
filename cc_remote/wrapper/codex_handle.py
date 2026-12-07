@@ -2705,6 +2705,7 @@ class CodexHandle:
         images=None,
         *,
         client_user_message_id: Optional[str] = None,
+        before_submit: Callable[[], None] | None = None,
     ) -> Optional[str]:
         if self.thread_id and (
             self.proc is None or self._dead or self.proc.returncode is not None
@@ -2780,14 +2781,12 @@ class CodexHandle:
         self.turn_active = True
         self.turn_start_pending = True
         try:
-            if response_boundary is None:
-                res = await self._request("turn/start", params)
-            else:
-                res = await self._request(
-                    "turn/start",
-                    params,
-                    response_boundary=response_boundary,
-                )
+            request_options: dict[str, Any] = {}
+            if response_boundary is not None:
+                request_options["response_boundary"] = response_boundary
+            if before_submit is not None:
+                request_options["before_submit"] = before_submit
+            res = await self._request("turn/start", params, **request_options)
         except BaseException as exc:
             proof = (
                 pending_identity.proof
@@ -6363,6 +6362,7 @@ class CodexHandle:
         response_boundary: Optional[
             _CodexSteerResponseBoundary | _CodexTurnStartResponseBoundary
         ] = None,
+        before_submit: Callable[[], None] | None = None,
     ):
         self._id += 1
         rid = self._id
@@ -6375,7 +6375,10 @@ class CodexHandle:
             obj["params"] = params
         completed = False
         try:
-            await self._send(obj)
+            if before_submit is None:
+                await self._send(obj)
+            else:
+                await self._send(obj, before_submit=before_submit)
             result = await asyncio.wait_for(fut, timeout=_REQ_TIMEOUT)
             if method in _HTTP_PROVIDER_PERSISTING_METHODS:
                 await self._restore_http_provider_state()
@@ -6675,7 +6678,9 @@ class CodexHandle:
             raise CodexProxyProtocolError("invalid WebSocket control frame")
         return fin, opcode, await self._proxy_read_exact(proc, length)
 
-    async def _send_proxy_frame(self, payload: bytes, opcode: int) -> None:
+    async def _send_proxy_frame(
+        self, payload: bytes, opcode: int, *, before_submit: Callable[[], None] | None = None,
+    ) -> None:
         if not self._using_daemon_proxy:
             raise CodexProxyProtocolError("proxy transport is not active")
         frame = _websocket_client_frame(payload, opcode=opcode)
@@ -6691,6 +6696,8 @@ class CodexHandle:
                     self.app_server_version,
                     self._generation,
                 )
+            if before_submit is not None:
+                before_submit()
             proc.stdin.write(frame)
             await proc.stdin.drain()
 
@@ -6758,14 +6765,19 @@ class CodexHandle:
                         "invalid fragmented WebSocket text") from exc
                 return complete
 
-    async def _send(self, obj: dict) -> None:
+    async def _send(self, obj: dict, *, before_submit: Callable[[], None] | None = None) -> None:
         payload = json.dumps(obj).encode("utf-8")
         if self._using_daemon_proxy:
-            await self._send_proxy_frame(payload, 0x1)
+            if before_submit is None:
+                await self._send_proxy_frame(payload, 0x1)
+            else:
+                await self._send_proxy_frame(payload, 0x1, before_submit=before_submit)
             return
         async with self._send_lock:
             proc = self.proc
             assert proc and proc.stdin
+            if before_submit is not None:
+                before_submit()
             proc.stdin.write(payload + b"\n")
             await proc.stdin.drain()
 

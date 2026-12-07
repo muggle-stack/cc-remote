@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import dataclasses
 import os
+from collections.abc import Callable
 from uuid import uuid4
 
 from cc_remote.claude_steering import ClaudeSteerRejected
@@ -74,7 +75,10 @@ class Connection:
                 if not future.done():
                     future.set_exception(ConnectionError("Claude service connection closed"))
 
-    async def call(self, method: str, params: dict | None = None, *, request_id=None, timeout=90):
+    async def call(
+        self, method: str, params: dict | None = None, *, request_id=None, timeout=90,
+        before_submit: Callable[[], None] | None = None,
+    ):
         if self.task is None or self.task.done():
             raise ConnectionError("Claude service is not connected")
         key = request_id or uuid4().hex
@@ -82,6 +86,8 @@ class Connection:
         self.pending[key] = future
         try:
             async with self.lock:
+                if before_submit is not None:
+                    before_submit()
                 await write_frame(self.writer, {"id": key, "method": method, "params": params or {}})
             return await asyncio.wait_for(future, timeout)
         finally:
@@ -250,14 +256,18 @@ class RemoteClient:
     async def call(self, method, params=None, **kwargs):
         return await self.connection.call(method, {"session": self.id, **(params or {})}, **kwargs)
 
-    async def query(self, prompt) -> None:
+    async def query(self, prompt, *, before_submit: Callable[[], None] | None = None) -> None:
         if not isinstance(prompt, str):
             prompt = [item async for item in prompt]
         turn = self.next_turn
         if not turn or not turn.get("id"):
             raise ValueError("persistent Claude query requires its original turn identity")
         self.next_turn = None
-        await self.call("query", {"prompt": prompt, "turn": turn}, request_id="query-" + turn["id"])
+        submit_options = {"before_submit": before_submit} if before_submit is not None else {}
+        await self.call(
+            "query", {"prompt": prompt, "turn": turn}, request_id="query-" + turn["id"],
+            **submit_options,
+        )
 
     async def receive_messages(self):
         await self.ready.wait()

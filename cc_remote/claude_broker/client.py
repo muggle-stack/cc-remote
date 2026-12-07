@@ -6,7 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 import stat
-from typing import Any
+from typing import Any, Callable
 
 from .paths import default_socket_path
 from .protocol import (
@@ -150,9 +150,13 @@ class BrokerClient:
             raise BrokerClientError("unsafe_socket", str(exc)) from exc
         return reader, writer
 
-    async def request(self, op: str, **payload: object) -> dict[str, Any]:
+    async def request(
+        self, op: str, *, before_submit: Callable[[], None] | None = None, **payload: object,
+    ) -> dict[str, Any]:
         reader, writer = await self._connect()
         try:
+            if before_submit is not None:
+                before_submit()
             await write_json(writer, FrameType.COMMAND, {"op": op, **payload})
             frame_type, raw = await read_frame(reader, max_size=MAX_CONTROL_BYTES)
             return _decode_response(frame_type, raw)
@@ -189,9 +193,12 @@ class BrokerClient:
     async def stop(self, session_id: str) -> dict[str, Any]:
         return await self.request("stop", session_id=session_id)
 
-    async def send(self, session_id: str, text: str) -> dict[str, Any]:
+    async def send(
+        self, session_id: str, text: str, *, before_submit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Atomically submit UTF-8 text plus Enter to one Claude session."""
-        return await self.request("send", session_id=session_id, text=text)
+        submit_options = {"before_submit": before_submit} if before_submit is not None else {}
+        return await self.request("send", session_id=session_id, text=text, **submit_options)
 
     async def interrupt(self, session_id: str) -> dict[str, Any]:
         """Deliver a real Ctrl-C through the broker's ordered PTY input queue."""

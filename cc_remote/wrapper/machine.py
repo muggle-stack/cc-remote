@@ -64,7 +64,7 @@ from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from uuid import uuid4
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 from weakref import WeakValueDictionary
 
 from cc_remote.wrapper import codex_readiness
@@ -178,7 +178,8 @@ from cc_remote.wrapper.session_presentation import (
     SessionPresentationStoreError,
 )
 from cc_remote.wrapper.auto_continue import (
-    ClaudeQuotaTurn, ContinuationQuery, QuotaAutoContinue, codex_quota_window,
+    ClaudeQuotaTurn, ContinuationCancelled, ContinuationQuery, QuotaAutoContinue,
+    codex_quota_window,
 )
 from cc_remote.wrapper.claude_controls import (
     CLAUDE_DEFAULT_AUTO_COMPACT_MODE,
@@ -11612,6 +11613,8 @@ class WrapperMachine:
                     if (
                         candidate.msg_id
                         != ctx.queued_query_starting_msg_id
+                        or (isinstance(candidate, ContinuationQuery)
+                            and candidate.cancelled_before_submit)
                     ):
                         removed = ctx.queued_queries.pop(index)
                         ctx.queued_query_errors.pop(removed.msg_id, None)
@@ -11892,8 +11895,10 @@ class WrapperMachine:
                         if command is not None:
                             if automatic_launch and not isinstance(command, ContinuationQuery):
                                 await launch_scope.aclose()
-                            immediate = command.model_copy(
-                                deep=True, update={"delivery": "immediate"})
+                            immediate = (
+                                command if isinstance(command, ContinuationQuery)
+                                else command.model_copy(deep=True, update={"delivery": "immediate"})
+                            )
                             launch_receipt = (
                                 asyncio.get_running_loop().create_future()
                             )
@@ -11910,8 +11915,12 @@ class WrapperMachine:
                         launched = await launch_receipt
                         if not launched:
                             # A reconnect/launch guard proved this prompt was
-                            # never written. Keep the complete Query owned here;
-                            # the loop rechecks background work before retrying.
+                            # never written. An automatic prompt can still have
+                            # been cancelled while that attempt was in flight.
+                            if isinstance(command, ContinuationQuery):
+                                command.release_unsubmitted_attempt()
+                                if command.cancelled_before_submit:
+                                    await self._cancel_queued_query(ctx, command.msg_id)
                             async with ctx.emit_lock:
                                 async with ctx.queued_query_lock:
                                     if (
@@ -19593,6 +19602,10 @@ class WrapperMachine:
                 collision = await self._handle_codex_query_collision(ctx, cmd)
                 if collision is not None:
                     return collision
+        if isinstance(cmd, ContinuationQuery) and cmd.cancelled_before_submit:
+            if launch_receipt is not None:
+                launch_receipt.set_result(False)
+            return
         # All synchronous rejection paths have passed. A new conversation may
         # now finish before the next sidebar catalog read, so remember its first
         # accepted prompt under the temporary key; capture migrates it to the
@@ -19619,11 +19632,14 @@ class WrapperMachine:
             getattr(cmd, "images", None),
             getattr(cmd, "files", None),
         )
-        runner_coro = (
-            runner(*runner_args)
-            if launch_receipt is None
-            else runner(*runner_args, launch_receipt=launch_receipt)
-        )
+        if isinstance(cmd, ContinuationQuery):
+            runner_coro = runner(
+                *runner_args, launch_receipt=launch_receipt, before_submit=cmd.begin_submission,
+            )
+        elif launch_receipt is not None:
+            runner_coro = runner(*runner_args, launch_receipt=launch_receipt)
+        else:
+            runner_coro = runner(*runner_args)
         turn_task = asyncio.create_task(runner_coro)
         ctx.turn_task = turn_task
         if launch_receipt is not None:
@@ -40339,6 +40355,7 @@ class WrapperMachine:
         files: Optional[list] = None,
         *,
         launch_receipt: asyncio.Future[bool] | None = None,
+        before_submit: Callable[[], None] | None = None,
     ) -> None:
         """Submit one atomic prompt to the broker-owned official Claude TUI.
 
@@ -40462,7 +40479,8 @@ class WrapperMachine:
                         materialize=True,
                     )
                     return
-                await ctx.sdk.submit(prompt)
+                submit_options = {"before_submit": before_submit} if before_submit is not None else {}
+                await ctx.sdk.submit(prompt, **submit_options)
                 settle_launch(True)
                 # The broker accepted one atomic prompt+Enter. Only now publish
                 # the authoritative echo: a terminal half-line can race the
@@ -40551,6 +40569,9 @@ class WrapperMachine:
                 await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             raise
+        except ContinuationCancelled:
+            settle_launch(False)
+            await self._set_idle_after_managed_turn(ctx)
         except BrokerClientError as exc:
             log.warning(
                 "Claude broker turn failed",
@@ -40605,10 +40626,12 @@ class WrapperMachine:
         files: Optional[list] = None,
         *,
         launch_receipt: asyncio.Future[bool] | None = None,
+        before_submit: Callable[[], None] | None = None,
         _recover_service: bool = False,
         _adopt_steer: bool = False,
     ) -> None:
         is_codex = ctx.engine == "codex"
+        submit_options = {"before_submit": before_submit} if before_submit is not None else {}
         manual_compact = not is_codex and prompt.strip() == "/compact" and not images and not files
         is_codex_shared = self._codex_shared_affinity(ctx)
         service_client = getattr(ctx.sdk, "client", None)
@@ -41474,6 +41497,7 @@ class WrapperMachine:
                             prompt,
                             images=img_paths,
                             client_user_message_id=ctx.active_msg_id,
+                            **submit_options,
                         )
                         if self._session_messages is not None:
                             self._session_messages.accepted(ctx.active_msg_id)
@@ -41538,11 +41562,11 @@ class WrapperMachine:
 
                         ctx.sdk.next_turn_id = ctx.active_msg_id
                         ctx.claude_write_active = True
-                        await ctx.sdk.query(msg_stream())
+                        await ctx.sdk.query(msg_stream(), **submit_options)
                     else:
                         ctx.sdk.next_turn_id = ctx.active_msg_id
                         ctx.claude_write_active = True
-                        await ctx.sdk.query(prompt)
+                        await ctx.sdk.query(prompt, **submit_options)
                     if not is_codex:
                         if self._session_messages is not None:
                             self._session_messages.accepted(ctx.active_msg_id)
@@ -41851,6 +41875,11 @@ class WrapperMachine:
             if codex_overflow_repair_turn_id is not None:
                 await self._repair_codex_projection_after_overflow(
                     ctx, codex_overflow_repair_turn_id)
+        except ContinuationCancelled:
+            settle_launch(False)
+            if is_codex:
+                await self._abort_codex_checkpoint(ctx)
+            await self._set_idle_after_managed_turn(ctx)
         except _ClaudeBackgroundReconnectBlocked as exc:
             log.info(
                 "deferred Claude pre-query reconnect for background work",
