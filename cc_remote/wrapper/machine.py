@@ -23317,7 +23317,10 @@ class WrapperMachine:
                 ):
                     return await reject_busy()
                 try:
-                    outcome = await ctx.sdk.consume_rate_limit_reset_credit(
+                    sdk = ctx.sdk
+                    epoch = ctx.codex_daemon_epoch
+                    profile_id = self._codex_profile_for_ctx(ctx).id
+                    outcome = await sdk.consume_rate_limit_reset_credit(
                         credit_id=cmd.credit_id,
                         idempotency_key=cmd.cmd_id,
                     )
@@ -23346,6 +23349,11 @@ class WrapperMachine:
             report = None
             try:
                 report = await self._read_codex_status_report(ctx, cmd)
+                if (outcome == "reset" and ctx.sdk is sdk and ctx.codex_daemon_epoch == epoch
+                        and self._codex_profile_for_ctx(ctx).id == profile_id):
+                    await self._quota_auto_continue.wake_codex_after_reset(
+                        profile_id, epoch, [limit.model_dump() for limit in report.rate_limits],
+                    )
                 await self._emit(ctx, report)
             except Exception:
                 log.exception(
@@ -24780,7 +24788,7 @@ class WrapperMachine:
                     elif completed_after_overflow or any(
                         isinstance(event, TurnEnd) and not event.result.is_error for event in events
                     ):
-                        await self._quota_auto_continue.finished(ctx)
+                        await self._quota_auto_continue.discard_reservation(ctx)
                     if completed_after_overflow:
                         await self._emit(
                             ctx, _codex_success_terminal(
@@ -34720,7 +34728,13 @@ class WrapperMachine:
         if isinstance(ctx, Error):
             return ctx
         async with ctx.query_lock:
-            if ctx.engine == "claude" and self._claude_rewind_busy(ctx):
+            rollback_busy = (
+                self._claude_rewind_busy(ctx) if ctx.engine == "claude"
+                else getattr(cmd, "restore", "conversation") != "files" and (
+                    ctx.state != "idle" or self._quota_auto_continue.has_queued_continuation(ctx)
+                )
+            )
+            if rollback_busy:
                 error = Error(code=ERR_BUSY, message="会话有运行中或排队中的任务，请等待完成后回退",
                               sid=cmd.session_id, to=cmd.client_id)
                 await self.transport.send(error)
@@ -35074,6 +35088,8 @@ class WrapperMachine:
                             logical_turns=cmd.num_turns,
                             native_turns=native_turns,
                         )
+                    # The reply may be lost after the native history changes.
+                    await self._quota_auto_continue.discard_reservation(ctx)
                     await ctx.sdk.rollback_thread(native_turns)
                 else:
                     conversation_may_have_changed = True
@@ -35082,6 +35098,7 @@ class WrapperMachine:
                     # that boundary; a rejection can safely recover the
                     # unchanged transcript on the next cache-only read.
                     self._invalidate_claude_context_usage(ctx)
+                    await self._quota_auto_continue.discard_reservation(ctx)
                     try:
                         result = await ctx.sdk.rewind_conversation(
                             cmd.checkpoint_id, interrupt_if_running=False,
@@ -41636,7 +41653,7 @@ class WrapperMachine:
                         elif completed_after_overflow or any(
                             isinstance(event, TurnEnd) and not event.result.is_error for event in events
                         ):
-                            await self._quota_auto_continue.finished(ctx)
+                            await self._quota_auto_continue.discard_reservation(ctx)
                         if ctx.work_context_baseline_pending:
                             await self._persist_fresh_work_context_baseline(
                                 ctx, await ctx.sdk.get_context_usage())

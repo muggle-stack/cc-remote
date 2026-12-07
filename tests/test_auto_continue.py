@@ -10,15 +10,20 @@ import pytest
 from claude_agent_sdk.types import ResultMessage
 
 from cc_remote.config import WrapperConfig
-from cc_remote.protocol import Error, Interrupt, RateLimitUpdate, SetAutoContinue, SwitchSession
+from cc_remote.protocol import (
+    ConsumeRateLimitResetCredit, Error, History, Interrupt, RateLimitResetResult,
+    RateLimitUpdate, RollbackResult, RollbackSession, SetAutoContinue, SwitchSession,
+)
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
 from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_claude_autocompact import _machine_with_sdk
 from tests.test_claude_permission_state import _FakeClaudeClient
+from tests.test_claude_rewind import LATEST_TARGET_ID, SESSION_ID, TARGET_ID
 from tests.test_claude_service import environment
 from tests.test_claude_steering import NativeClient, assistant, result, until, user
 from tests.test_codex_external import _RunTurnSdk
+from tests.test_codex_rollback_integration import _FakeJournal
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 
@@ -499,6 +504,8 @@ class _QuotaCodexSdk(_RunTurnSdk):
             limit_id="model-only" if mode == "model-only" else "codex",
             reached="workspace_owner_credits_depleted" if mode == "credits" else None,
         )
+        if mode == "unrelated-weekly-full":
+            self.limits += codex_windows(now, short=0, weekly=100, limit_id="codex_bengalfox")
         self.last_goal = None
         if mode.startswith("goal-spontaneous"):
             self.last_goal = {
@@ -554,6 +561,142 @@ class _QuotaCodexSdk(_RunTurnSdk):
         yield {"method": "turn/completed", "params": {"turn": {
             "id": turn_id, "status": status, "error": error,
         }}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.parametrize("restore", ["conversation", "files"])
+async def test_quota_reservations_follow_the_conversation_rollback_boundary(monkeypatch, engine, restore):
+    machine, _ = _mk_machine()
+    sid = SESSION_ID if engine == "claude" else "codex-session"
+    ctx = _mk_ctx(sid, sid)
+    ctx.engine = engine
+    machine.sessions[sid] = ctx
+    feature = machine._quota_auto_continue
+    monkeypatch.setattr(machine, "_handle_get_status", AsyncMock())
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    monkeypatch.setattr(machine, "_build_history", AsyncMock(return_value=History(
+        session_id=sid, revision="rewound", events=[], has_more=False)))
+    monkeypatch.setattr(machine, "_handle_list_sessions", AsyncMock())
+    preflight_started, finish_preflight = asyncio.Event(), asyncio.Event()
+    now = int(time.time())
+    check_at = now
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: check_at))
+    await feature.handle_set(SetAutoContinue(sid=sid, enabled=True))
+
+    async def prepare_rewind(*args, **kwargs):
+        preflight_started.set()
+        await finish_preflight.wait()
+        return False
+
+    arguments = {}
+    if engine == "claude":
+        ctx.sdk = SimpleNamespace(
+            prepare_conversation_rewind=AsyncMock(side_effect=prepare_rewind),
+            rewind_conversation=AsyncMock(return_value=SimpleNamespace(prefill_text="removed task")),
+            rewind_files=AsyncMock(), force_reconnect=AsyncMock(),
+        )
+        monkeypatch.setattr(machine, "_claude_code_context", AsyncMock(return_value=ctx))
+        monkeypatch.setattr(machine, "_claude_rewind_selection", AsyncMock(return_value={
+            "latest_user_message_id": LATEST_TARGET_ID, "num_turns": 1,
+        }))
+        monkeypatch.setattr(machine, "_prime_claude_ownership", AsyncMock(return_value=False))
+        await _reserve_claude(feature, ctx, now + 60)
+        store = machine._claude_rate_limit_stores[machine._claude_profile_for_ctx(ctx).id]
+        monkeypatch.setattr(store, "snapshot", lambda: ())
+        arguments = {"checkpoint_id": TARGET_ID, "latest_user_message_id": LATEST_TARGET_ID}
+        ctx.sdk.preview_file_rewind = AsyncMock(return_value=True)
+    else:
+        sdk = ctx.sdk = _QuotaCodexSdk(now, "limit")
+        sdk.rollback_thread = AsyncMock()
+        ctx.codex_checkpoint = _FakeJournal() if restore == "files" else False
+        monkeypatch.setattr(machine, "_codex_code_context", AsyncMock(return_value=ctx))
+        monkeypatch.setattr(machine, "_codex_rollout_for_wire", Mock(return_value=None))
+        monkeypatch.setattr(machine, "_prepare_codex_conversation_rollback", AsyncMock(side_effect=prepare_rewind))
+        await feature.settle_codex(ctx)
+    assert len(feature._pending) == 1
+    command = RollbackSession(session_id=sid, engine=engine, restore=restore, num_turns=1,
+                              cmd_id="rewind", client_id="browser", **arguments)
+    rollback = asyncio.create_task(machine._handle_rollback_session(command))
+    try:
+        if restore == "conversation":
+            await asyncio.wait_for(preflight_started.wait(), 3)
+            assert len(feature._pending) == 1
+        check_at = now + 61
+        if engine == "codex":
+            sdk.limits = codex_windows(check_at, short=3)
+        if restore == "conversation":
+            await asyncio.wait_for(feature.fire_due(), 3)
+            assert not ctx.queued_queries
+        finish_preflight.set()
+        outcome = await asyncio.wait_for(rollback, 3)
+        events = outcome if isinstance(outcome, tuple) else (outcome,)
+        receipt = next(event for event in events if isinstance(event, RollbackResult))
+        assert getattr(receipt, restore) == "succeeded"
+
+        await feature.fire_due()
+        assert [query.prompt for query in ctx.queued_queries] == (["继续"] if restore == "files" else [])
+        assert not feature._pending
+        if engine == "codex" and restore == "files":
+            # When dispatch wins the race, do not rewind underneath its queued input.
+            busy = await machine._handle_rollback_session(command.model_copy(update={
+                "restore": "conversation", "cmd_id": "queued-rewind",
+            }))
+            assert isinstance(busy, Error) and busy.code == "busy"
+            sdk.rollback_thread.assert_not_awaited()
+    finally:
+        if not rollback.done():
+            rollback.cancel()
+            await asyncio.gather(rollback, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "remaining_used", "wakes"), [
+    ("reset", 0, True),
+    ("reset", 100, False),
+    ("noCredit", 0, False),
+])
+async def test_reset_credit_rechecks_early_quota_for_the_same_account(monkeypatch, outcome, remaining_used, wakes):
+    machine, _ = _mk_machine()
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    reservation_ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    coupon_ctx = _mk_ctx("redeem-in-another-session", "redeem-in-another-session")
+    for ctx in (reservation_ctx, coupon_ctx):
+        ctx.engine, ctx.sdk = "codex", sdk
+        machine.sessions[ctx.key] = ctx
+    feature = machine._quota_auto_continue
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    original_reset = now + 3600
+    sdk.limits[0]["secondary"]["resets_at"] = original_reset
+    check_at = now
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: check_at))
+
+    async def redeem(**kwargs):
+        sdk.limits = codex_windows(check_at, short=remaining_used)
+        return outcome
+
+    sdk.consume_rate_limit_reset_credit = redeem
+    await feature.handle_set(SetAutoContinue(sid=reservation_ctx.key, enabled=True))
+    await feature.settle_codex(reservation_ctx)
+    key, = feature._pending
+    stale_daemon_key = (*key[:2], "old-daemon")
+    stale_daemon = auto_continue.Reservation(
+        "old-daemon", reservation_ctx.cwd, "code", None, original_reset, daemon_epoch="older",
+    )
+    feature._pending[stale_daemon_key] = stale_daemon
+    await feature._reschedule(key, feature._pending[key], original_reset)
+    check_at += 1
+
+    reply, _ = await machine._handle_consume_rate_limit_reset_credit(ConsumeRateLimitResetCredit(
+        sid=coupon_ctx.key, cmd_id="redeem", client_id="browser", credit_id="test-credit"))
+    assert isinstance(reply, RateLimitResetResult) and reply.outcome == outcome
+    await feature.fire_due()
+    await feature.fire_due()
+    assert [query.prompt for query in reservation_ctx.queued_queries] == (["继续"] if wakes else [])
+    assert not coupon_ctx.queued_queries
+    assert (key in feature._pending) == (not wakes)
+    assert feature._pending[stale_daemon_key] is stale_daemon
 
 
 @pytest.mark.asyncio
@@ -616,6 +759,8 @@ async def test_quota_resume_retries_when_queue_rejects_a_read_only_session(monke
     ("unrelated", False),
     ("weekly", False),
     ("both-windows", False),
+    ("unrelated-weekly-full", True),
+    ("account-weekly-full-after-reset", False),
     ("model-only", False),
     ("credits", False),
     ("limit", True),
@@ -685,6 +830,10 @@ async def test_codex_uses_native_turn_and_queue(monkeypatch, mode, continues):
         check_at = now + 61
         monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: check_at))
         sdk.limits = codex_windows(check_at, short=3)
+        if mode == "unrelated-weekly-full":
+            sdk.limits += codex_windows(check_at, short=0, weekly=100, limit_id="codex_bengalfox")
+        if mode == "account-weekly-full-after-reset":
+            sdk.limits = codex_windows(check_at, short=3, weekly=100)
         if mode in {"still-limited", "rollover"}:
             sdk.limits = codex_windows(check_at)
         if mode == "read-error":
@@ -706,7 +855,7 @@ async def test_codex_uses_native_turn_and_queue(monkeypatch, mode, continues):
             assert sdk.prompts == prompts
         if spontaneous:
             assert sdk.last_goal["status"] == "usageLimited"
-        assert bool(feature._pending) is (mode == "still-limited")
+        assert bool(feature._pending) is (mode in {"still-limited", "account-weekly-full-after-reset"})
     finally:
         for task in (ctx.turn_task, ctx.codex_spontaneous_task, ctx.queued_query_drain_task):
             if task and not task.done():

@@ -86,6 +86,10 @@ class Reservation:
     retry_at: int | None = None
 
 
+class _ContinuationQuery(Query):
+    """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
+
+
 def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
     """Use the account-wide 300-minute window, regardless of its slot."""
     account = next((bucket for bucket in limits if bucket.get("limit_id") == "codex"), None)
@@ -96,10 +100,10 @@ def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
     return (account, windows[0]) if len(windows) == 1 else None
 
 
-def _codex_other_window_blocked(limits: Sequence[dict], short: dict) -> bool:
+def _codex_other_window_blocked(account: dict, short: dict) -> bool:
     return any(
         window is not short and isinstance(window, dict) and (window.get("used_percent") or 0) >= 100
-        for bucket in limits for window in (bucket.get("primary"), bucket.get("secondary"))
+        for window in (account.get("primary"), account.get("secondary"))
     )
 
 
@@ -111,9 +115,22 @@ def _codex_five_hour_rejection(limits: Sequence[dict], now: int) -> dict | None:
     if (account.get("rate_limit_reached_type") not in (None, "", "rate_limit_reached", "rateLimitReached")
             or (short.get("used_percent") or 0) < 100
             or (short.get("resets_at") is not None and short["resets_at"] <= now)
-            or _codex_other_window_blocked(limits, short)):
+            or _codex_other_window_blocked(account, short)):
         return None
     return short
+
+
+def _codex_capacity_available(limits: Sequence[dict]) -> bool:
+    pair = codex_quota_window(limits)
+    if pair is None:
+        return False
+    account, short = pair
+    used = short.get("used_percent")
+    return (
+        not account.get("rate_limit_reached_type")
+        and used is not None and used < 100
+        and not _codex_other_window_blocked(account, short)
+    )
 
 
 def _read_enabled(path: Path) -> bool:
@@ -202,7 +219,7 @@ class QuotaAutoContinue:
     async def settle(self, ctx: SessionContext, result: ResultMessage, turn: ClaudeQuotaTurn) -> None:
         if not result.is_error:
             if turn.background_id is None:
-                await self.finished(ctx)
+                await self.discard_reservation(ctx)
             return
         rejection = turn.rejection
         if (not turn.progress or rejection is None or ctx.btw or not ctx.session_id
@@ -223,12 +240,16 @@ class QuotaAutoContinue:
                     rejection.primary.resets_at if rejection.primary is not None else None,
                 )
 
-    async def finished(self, ctx: SessionContext) -> None:
-        """A later successful turn makes any older reservation obsolete."""
+    async def discard_reservation(self, ctx: SessionContext) -> None:
+        """Retire a continuation after newer work or a conversation rewind."""
         key = (*self._account(ctx), ctx.key)
         if key in self._pending:
             async with self._lock:
                 self._pending.pop(key, None)
+
+    @staticmethod
+    def has_queued_continuation(ctx: SessionContext) -> bool:
+        return any(isinstance(query, _ContinuationQuery) for query in ctx.queued_queries)
 
     async def discard_deleted_sessions(self, engine: str, sids: Sequence[str]) -> None:
         deleted = set(sids)
@@ -263,6 +284,18 @@ class QuotaAutoContinue:
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     window.get("resets_at"), daemon_epoch=epoch,
                 )
+
+    async def wake_codex_after_reset(
+        self, profile_id: str, daemon_epoch: str | None, limits: Sequence[dict],
+    ) -> None:
+        """Recheck this account's reservations after confirmed credit recovery."""
+        if not _codex_capacity_available(limits):
+            return
+        async with self._lock:
+            for key, item in self._pending.items():
+                if (key[:2] == ("codex", profile_id) and item.daemon_epoch == daemon_epoch
+                        and (item.resets_at is not None or item.retry_at is not None)):
+                    self._pending[key] = replace(item, resets_at=None, retry_at=None)
 
     async def fire_due(self) -> None:
         now = int(time.time())
@@ -316,7 +349,10 @@ class QuotaAutoContinue:
             # The pool or service may be temporarily unavailable after reset.
             await self._reschedule(key, item)
             return
-        async with self._lock:
+        if ctx.query_lock.locked():
+            return
+        # Rollback and dispatch share the query lock until the queue owns the input.
+        async with ctx.query_lock, self._lock:
             if self._pending.get(key) is not item:
                 return
             if (ctx.engine != "claude" or ctx.session_id != item.native_id
@@ -358,11 +394,7 @@ class QuotaAutoContinue:
         sdk = ctx.sdk
         try:
             limits = await asyncio.wait_for(sdk.get_rate_limits(), timeout=5)
-            pair = codex_quota_window(limits)
-            if (pair is None or pair[0].get("rate_limit_reached_type")
-                    or pair[1].get("used_percent") is None
-                    or pair[1]["used_percent"] >= 100
-                    or _codex_other_window_blocked(limits, pair[1])):
+            if not _codex_capacity_available(limits):
                 rejected = _codex_five_hour_rejection(limits, int(time.time()))
                 await self._reschedule(key, item, rejected.get("resets_at") if rejected else None)
                 return
@@ -370,7 +402,9 @@ class QuotaAutoContinue:
             await self._reschedule(key, item)
             return
 
-        async with self._lock:
+        if ctx.query_lock.locked():
+            return
+        async with ctx.query_lock, self._lock:
             if self._pending.get(key) is not item:
                 return
             if (machine._ctx_for(sid) is not ctx or ctx.sdk is not sdk
@@ -407,7 +441,7 @@ class QuotaAutoContinue:
                             ctx: SessionContext) -> None:
         """Consume the reservation only after the queue accepts it."""
         message_id = f"auto-continue-{uuid4().hex}"
-        result = await self._machine._handle_query(Query(
+        result = await self._machine._handle_query(_ContinuationQuery(
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
             cmd_id=message_id, client_id="auto-continue",
         ))
