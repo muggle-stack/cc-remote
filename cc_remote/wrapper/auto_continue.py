@@ -94,7 +94,11 @@ def codex_quota_window(limits: Sequence[dict]) -> tuple[dict, dict] | None:
     """Use the account-wide 300-minute window, regardless of its slot."""
     account = next((bucket for bucket in limits if bucket.get("limit_id") == "codex"), None)
     if account is None:
-        return None
+        # Older app-servers can omit the ID on the default rateLimits bucket.
+        legacy = [bucket for bucket in limits if bucket.get("limit_id") is None]
+        if len(legacy) != 1:
+            return None
+        account = legacy[0]
     windows = [window for window in (account.get("primary"), account.get("secondary"))
                if isinstance(window, dict) and window.get("window_duration_mins") == _CODEX_WINDOW_MINUTES]
     return (account, windows[0]) if len(windows) == 1 else None
@@ -307,6 +311,8 @@ class QuotaAutoContinue:
                     or item.retry_at is not None and item.retry_at > now):
                 continue
             try:
+                if self._machine._ui_updates.guarded():
+                    return
                 if key[0] == "codex":
                     await self._fire_codex(key, item)
                 else:
@@ -343,6 +349,8 @@ class QuotaAutoContinue:
             return
         ctx = machine._ctx_for(sid)
         if ctx is None or sid in machine._cold_session_resumes:
+            if machine._ui_updates.guarded():
+                return
             ctx = await machine._resume_cold_session(
                 sid,
                 resume_id=item.native_id, cwd=item.cwd, engine="claude",
@@ -377,6 +385,8 @@ class QuotaAutoContinue:
             return
         ctx = machine._ctx_for(sid)
         if ctx is None or sid in machine._cold_session_resumes:
+            if machine._ui_updates.guarded():
+                return
             ctx = await machine._resume_cold_session(
                 sid,
                 resume_id=item.native_id, cwd=item.cwd, engine="codex",
@@ -443,6 +453,9 @@ class QuotaAutoContinue:
     async def _queue_locked(self, key: tuple[str, str, str], item: Reservation,
                             ctx: SessionContext) -> None:
         """Consume the reservation only after the queue accepts it."""
+        # Admission counts the held query_lock until the queue owns the input.
+        if self._machine._ui_updates.guarded():
+            return
         message_id = f"auto-continue-{uuid4().hex}"
         result = await self._machine._handle_query(_ContinuationQuery(
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",

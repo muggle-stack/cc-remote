@@ -107,6 +107,9 @@ class UIUpdates(InstallationUpdates):
         for task in getattr(self.machine, "_codex_terminal_persist_tasks", ()):
             if not task.done():
                 yield {"kind": "device_operation"}
+        # Cold resumes are tracked before a connected session enters the pool.
+        for _ in getattr(self.machine, "_cold_session_resumes", ()):
+            yield {"kind": "device_operation"}
         scheduler = getattr(self.machine, "_command_scheduler", None)
         if scheduler is not None:
             for pending in scheduler._pending.values():

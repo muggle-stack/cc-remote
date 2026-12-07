@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from claude_agent_sdk.types import ResultMessage
 
+from cc_remote import activation
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
     ConsumeRateLimitResetCredit, Error, History, Interrupt, Query, RateLimitResetResult,
@@ -17,6 +19,8 @@ from cc_remote.protocol import (
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
 from cc_remote.wrapper.auto_continue import ClaudeQuotaTurn
 from cc_remote.wrapper.sdk import SdkHandle
+from cc_remote.wrapper.updates import UIUpdates
+from deploy.install_lock import acquire_install_lock
 from tests.test_claude_autocompact import _machine_with_sdk
 from tests.test_claude_permission_state import _FakeClaudeClient
 from tests.test_claude_rewind import LATEST_TARGET_ID, SESSION_ID, TARGET_ID
@@ -36,6 +40,95 @@ async def _reserve_claude(feature, ctx, resets_at=None):
     await feature.settle(
         ctx, SimpleNamespace(is_error=True, api_error_status=429, result=None, errors=None), turn,
     )
+
+
+@pytest.fixture
+def waiting_activation(tmp_path):
+    receipt = {"schema": 1, "id": "a" * 32, "root": str(tmp_path), "phase": "waiting"}
+    activation.save(tmp_path, receipt)
+    descriptor = acquire_install_lock(tmp_path)
+    try:
+        yield tmp_path, receipt
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True], ids=["resident", "cold"])
+@pytest.mark.parametrize("during_quota_read", [False, True], ids=["already-admitted", "racing"])
+async def test_continuation_waits_for_activation_to_release_admission(
+    monkeypatch, waiting_activation, cold, during_quota_read,
+):
+    machine, _ = _mk_machine()
+    root, receipt = waiting_activation
+    updates = machine._ui_updates = UIUpdates(machine, root)
+    ctx = _mk_ctx(SESSION_ID, SESSION_ID)
+    machine.sessions[ctx.key] = ctx
+    feature = machine._quota_auto_continue
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await _reserve_claude(feature, ctx, int(time.time()) - 1)
+    pending = feature._pending.copy()
+    assert pending
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+
+    async def spawn(**_kwargs):
+        machine.sessions[ctx.key] = ctx
+        return ctx
+
+    native_spawn = AsyncMock(side_effect=spawn)
+    monkeypatch.setattr(machine, "_spawn", native_spawn)
+    if cold:
+        machine.sessions.pop(ctx.key)
+
+    if during_quota_read:
+        async with machine._claude_rate_limit_lock:
+            dispatch = asyncio.create_task(feature.fire_due())
+            await asyncio.sleep(0)
+            assert not dispatch.done()
+            assert await updates.reserve_activation(receipt["id"]) == {"status": "ready"}
+        await asyncio.wait_for(dispatch, 3)
+    else:
+        assert await updates.reserve_activation(receipt["id"]) == {"status": "ready"}
+        await feature.fire_due()
+
+    assert updates.guarded()
+    native_spawn.assert_not_awaited()
+    assert feature._pending == pending
+    assert not ctx.queued_queries
+
+    activation.save(root, {**receipt, "phase": "unchanged"})
+    await feature.fire_due()
+    await feature.fire_due()
+    assert [query.prompt for query in ctx.queued_queries] == ["继续"]
+    assert native_spawn.await_count == int(cold)
+    assert not feature._pending
+
+
+@pytest.mark.asyncio
+async def test_activation_waits_while_the_cold_session_is_connecting(monkeypatch, waiting_activation):
+    machine, _ = _mk_machine()
+    root, receipt = waiting_activation
+    updates = machine._ui_updates = UIUpdates(machine, root)
+    connecting, connected = asyncio.Event(), asyncio.Event()
+    ctx = _mk_ctx(SESSION_ID, SESSION_ID)
+
+    async def spawn(**_kwargs):
+        connecting.set()
+        await connected.wait()
+        machine.sessions[ctx.key] = ctx
+        return ctx
+
+    monkeypatch.setattr(machine, "_spawn", spawn)
+    resume = asyncio.create_task(machine._resume_cold_session(ctx.key, resume_id=ctx.session_id))
+    try:
+        await asyncio.wait_for(connecting.wait(), 3)
+        assert ctx.key not in machine.sessions
+        assert await updates.reserve_activation(receipt["id"]) == {"status": "busy"}
+    finally:
+        connected.set()
+        assert await asyncio.wait_for(resume, 3) is ctx
+
+    assert await updates.reserve_activation(receipt["id"]) == {"status": "ready"}
 
 
 @pytest.mark.asyncio
@@ -491,6 +584,20 @@ def codex_windows(now, *, short=100, weekly=20, limit_id="codex", reached=None):
     }]
 
 
+def test_codex_account_quota_falls_back_only_to_unambiguous_legacy_data():
+    now = int(time.time())
+    named, = codex_windows(now)
+    legacy, = codex_windows(now, short=5, limit_id=None)
+    spark, = codex_windows(now, limit_id="codex_bengalfox")
+    select_quota = auto_continue.codex_quota_window
+
+    assert select_quota([legacy, spark]) == (legacy, legacy["secondary"])
+    assert select_quota([legacy, named, spark]) == (named, named["secondary"])
+    assert select_quota([spark]) is None
+    assert select_quota([legacy, {**legacy, "secondary": None}, spark]) is None
+    assert select_quota([legacy, {**named, "secondary": None}, spark]) is None
+
+
 class _QuotaCodexSdk(_RunTurnSdk):
     thread_id = "codex-session"
 
@@ -501,10 +608,10 @@ class _QuotaCodexSdk(_RunTurnSdk):
         self.limits = codex_windows(
             now, short=0 if mode == "weekly" else 100,
             weekly=100 if mode in {"weekly", "both-windows"} else 20,
-            limit_id="model-only" if mode == "model-only" else "codex",
+            limit_id={"model-only": "model-only", "legacy-account": None}.get(mode, "codex"),
             reached="workspace_owner_credits_depleted" if mode == "credits" else None,
         )
-        if mode == "unrelated-weekly-full":
+        if mode in {"unrelated-weekly-full", "legacy-account"}:
             self.limits += codex_windows(now, short=0, weekly=100, limit_id="codex_bengalfox")
         self.last_goal = None
         if mode.startswith("goal-spontaneous"):
@@ -848,6 +955,7 @@ async def test_quota_resume_retries_when_queue_rejects_a_read_only_session(monke
     ("weekly", False),
     ("both-windows", False),
     ("unrelated-weekly-full", True),
+    ("legacy-account", True),
     ("account-weekly-full-after-reset", False),
     ("model-only", False),
     ("credits", False),
@@ -917,8 +1025,8 @@ async def test_codex_uses_native_turn_and_queue(monkeypatch, mode, continues):
 
         check_at = now + 61
         monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: check_at))
-        sdk.limits = codex_windows(check_at, short=3)
-        if mode == "unrelated-weekly-full":
+        sdk.limits = codex_windows(check_at, short=3, limit_id=None if mode == "legacy-account" else "codex")
+        if mode in {"unrelated-weekly-full", "legacy-account"}:
             sdk.limits += codex_windows(check_at, short=0, weekly=100, limit_id="codex_bengalfox")
         if mode == "account-weekly-full-after-reset":
             sdk.limits = codex_windows(check_at, short=3, weekly=100)
