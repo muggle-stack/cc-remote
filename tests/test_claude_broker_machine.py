@@ -11,8 +11,8 @@ import pytest
 
 from cc_remote.claude_broker.client import BrokerClientError
 from cc_remote.protocol import (
-    AnswerQuestion, AskUser, Error, ListSessions, Model, Perm, Query,
-    SetEffort, SetModel, SetPerm, SwitchSession, Takeover,
+    ERR_PROTOCOL, AnswerQuestion, AskUser, Error, GetStatus, ListSessions, Model, Perm, Query,
+    SetAutoContinue, SetEffort, SetModel, SetPerm, SwitchSession, Takeover,
 )
 from cc_remote.wrapper import machine as machine_module
 from cc_remote.wrapper.claude_broker_handle import ClaudeBrokerHandle
@@ -60,14 +60,15 @@ def _user_row(uid: str = "user-1", text: str = "hello") -> bytes:
     }) + "\n").encode()
 
 
-def _assistant_end_row(uid: str = "assistant-1") -> bytes:
+def _assistant_end_row(uid: str = "assistant-1", *, api_error: bool = False) -> bytes:
     return (json.dumps({
         "type": "assistant",
         "uuid": uid,
+        "isApiErrorMessage": api_error,
         "message": {
             "role": "assistant",
             "content": [{"type": "text", "text": "done"}],
-            "stop_reason": "end_turn",
+            "stop_reason": None if api_error else "end_turn",
         },
     }) + "\n").encode()
 
@@ -1433,17 +1434,24 @@ def test_query_selects_broker_runner_instead_of_sdk_runner(
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("api_error", [False, True], ids=["success", "api-error"])
 def test_managed_broker_turn_finishes_on_engine_transcript_boundary(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, api_error):
     async def go():
         transcript = tmp_path / "session.jsonl"
         transcript.write_bytes(b"")
         machine, transport = _mk_machine()
-        ctx = _broker_ctx(
-            tmp_path,
-            transcript=transcript,
-            append_completion=True,
-        )
+        ctx = _broker_ctx(tmp_path)
+        submit = ctx.sdk.submit
+
+        async def submit_with_terminal_row(prompt):
+            metadata = await submit(prompt)
+            with transcript.open("ab") as stream:
+                stream.write(_user_row(text=prompt))
+                stream.write(_assistant_end_row(api_error=api_error))
+            return metadata
+
+        monkeypatch.setattr(ctx.sdk, "submit", submit_with_terminal_row)
         ctx.state = "running"
         ctx.active_msg_id = "msg-managed"
         machine.sessions[SESSION_ID] = ctx
@@ -1472,11 +1480,34 @@ def test_managed_broker_turn_finishes_on_engine_transcript_boundary(
         ) == {"user-1": "msg-managed"}
         turn_end = next(message for message in transport.sent
                         if message.type == "turn_end")
-        assert turn_end.result.subtype == "success"
-        assert turn_end.result.is_error is False
+        assert turn_end.result.subtype == ("error" if api_error else "success")
+        assert turn_end.result.is_error is api_error
         assert turn_end.turn_id == "assistant-1"
 
     asyncio.run(go())
+
+
+@pytest.mark.asyncio
+async def test_broker_has_no_auto_continue_capability(monkeypatch, tmp_path):
+    machine, _ = _mk_machine()
+    ctx = _broker_ctx(tmp_path)
+    machine.sessions[ctx.key] = ctx
+    broker = ctx.sdk
+    ctx.sdk = _ResidentSdk()
+    monkeypatch.setattr(machine._claude_usage_reader, "refresh", AsyncMock(return_value=None))
+    monkeypatch.setattr(machine_module, "read_cached_claude_plan", lambda *_args, **_kwargs: None)
+    enabled = await machine._handle_set_auto_continue(SetAutoContinue(sid=ctx.key, enabled=True))
+    assert enabled.auto_continue_enabled is True
+
+    ctx.sdk = broker
+    report = await machine._handle_get_status(GetStatus(sid=ctx.key))
+    assert report.auto_continue_enabled is None
+    result = await machine._handle_set_auto_continue(SetAutoContinue(sid=ctx.key, enabled=False))
+    assert isinstance(result, Error) and result.code == ERR_PROTOCOL
+
+    ctx.sdk = _ResidentSdk()
+    report = await machine._handle_get_status(GetStatus(sid=ctx.key))
+    assert report.auto_continue_enabled is True
 
 
 def test_broker_attachment_paths_are_submitted_but_not_echoed(

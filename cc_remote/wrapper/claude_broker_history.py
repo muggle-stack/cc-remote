@@ -44,6 +44,7 @@ class ClaudeBrokerLifecycle:
     completed: tuple[str, ...] = field(default_factory=tuple)
     ordered: tuple[tuple[str, str], ...] = field(default_factory=tuple)
     partial: bytes = b""
+    api_errors: frozenset[str] = field(default_factory=frozenset)
 
 
 def _wire_id(value: object) -> str | None:
@@ -214,6 +215,7 @@ def parse_claude_broker_lifecycle(
     started: list[str] = []
     completed: list[str] = []
     ordered: list[tuple[str, str]] = []
+    api_errors: set[str] = set()
     for raw in pieces:
         if not raw or len(raw) > MAX_TRANSCRIPT_LINE:
             continue
@@ -247,12 +249,15 @@ def parse_claude_broker_lifecycle(
                      or row.get("isApiErrorMessage") is True)):
             completed.append(uid)
             ordered.append(("completed", uid))
+            if row.get("isApiErrorMessage") is True:
+                api_errors.add(uid)
 
     return ClaudeBrokerLifecycle(
         started=tuple(started),
         completed=tuple(completed),
         ordered=tuple(ordered),
         partial=trailing,
+        api_errors=frozenset(api_errors),
     )
 
 

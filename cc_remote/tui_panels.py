@@ -203,6 +203,10 @@ class ActionPicker(Overlay):
         self.allowed_actions = (
             set(ACTIONS) if scope is None else PANEL_ACTIONS.get(scope, set())
         )
+        if scope is None and sid:
+            control = client.workspace.view(sid).presentation.control
+            if control.get("control_mode") == "claude_broker":
+                self.allowed_actions.discard("set_auto_continue")
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="tui-panel"):

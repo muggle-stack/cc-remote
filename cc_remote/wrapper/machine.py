@@ -23304,7 +23304,8 @@ class WrapperMachine:
             } for update in windows],
             quota_query_state=query_state,
             component_errors=[f"rate_limits: {failure}"] if failure else [],
-            auto_continue_enabled=self._quota_auto_continue.enabled(profile.id),
+            auto_continue_enabled=(self._quota_auto_continue.enabled(profile.id)
+                                   if self._quota_auto_continue.supports_runtime(ctx) else None),
             request_id=getattr(cmd, "cmd_id", None),
             to=getattr(cmd, "client_id", None),
         )
@@ -28654,6 +28655,7 @@ class WrapperMachine:
             by_profile.setdefault(profile_id, {})[native_sid] = archived
 
         changed = False
+        archived_sids = []
         for profile in self._codex_profiles:
             expected = by_profile.get(profile.id)
             if not expected:
@@ -28678,6 +28680,10 @@ class WrapperMachine:
                     if actual != archived:
                         observed[key] = actual
                         changed = True
+                        if actual is True:
+                            archived_sids.append(self._codex_wire_sid(profile, native_sid))
+        if archived_sids:
+            await self._quota_auto_continue.discard_sessions("codex", archived_sids)
         if changed:
             # Absence from the index is a read hint. Normal catalog refresh
             # still verifies the rollout and protects live/pending threads.
@@ -32826,12 +32832,20 @@ class WrapperMachine:
         native_sids: tuple[str, ...] | list[str],
     ) -> dict[str, bool] | None:
         """Read exact archived flags without interpreting absence as active."""
+        return await asyncio.to_thread(self._read_codex_exact_archive_states, profile, native_sids)
+
+    def _read_codex_exact_archive_states(
+        self,
+        profile: CodexProfile,
+        native_sids: tuple[str, ...] | list[str],
+        *,
+        timeout: float = 1.0,
+    ) -> dict[str, bool] | None:
         home = self._codex_home(profile)
-        return await asyncio.to_thread(
-            codex_thread_archive_states,
-            native_sids,
-            **({} if home is None else {"codex_home": home}),
-        )
+        options = {} if home is None else {"codex_home": home}
+        if timeout != 1.0:
+            return codex_thread_archive_states(native_sids, timeout=timeout, **options)
+        return codex_thread_archive_states(native_sids, **options)
 
     async def _native_session_archived_state(
         self,
@@ -40391,6 +40405,7 @@ class WrapperMachine:
         partial = b""
         saw_user_boundary = False
         terminal_id: Optional[str] = None
+        terminal_failed = False
         last_status_at = 0.0
         last_mirror_at = 0.0
         file_meta = ([{"filename": item.get("filename", "attachment")}
@@ -40559,6 +40574,7 @@ class WrapperMachine:
                                             ctx, event_id)
                                     elif saw_user_boundary:
                                         terminal_id = event_id
+                                        terminal_failed = event_id in lifecycle.api_errors
                                 # History is the public content stream for the
                                 # official TUI. Bound live refreshes while still
                                 # guaranteeing a final authoritative mirror.
@@ -40569,10 +40585,11 @@ class WrapperMachine:
                                 if terminal_id is not None:
                                     await self._push_mirrored_history(ctx.session_id)
                                     interrupted = ctx.state == "interrupting"
+                                    subtype = "error" if terminal_failed else "success"
                                     await close_turn(
-                                        error=interrupted,
+                                        error=interrupted or terminal_failed,
                                         subtype=("error_during_execution"
-                                                 if interrupted else "success"),
+                                                 if interrupted else subtype),
                                     )
                                     return
 

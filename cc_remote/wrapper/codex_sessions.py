@@ -635,6 +635,7 @@ def codex_thread_archive_states(
     session_ids: Iterable[str],
     *,
     codex_home: str | os.PathLike[str] | None = None,
+    timeout: float = 1.0,
 ) -> Optional[dict[str, bool]]:
     """Read exact archived bits inside one already-selected account home.
 
@@ -664,7 +665,7 @@ def codex_thread_archive_states(
         return None
     try:
         uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as connection:
             schema = {
                 row[1]
                 for row in connection.execute('PRAGMA table_info("threads")')

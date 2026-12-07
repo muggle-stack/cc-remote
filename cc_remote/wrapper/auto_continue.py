@@ -243,6 +243,12 @@ class QuotaAutoContinue:
     def enabled(self, profile_id: str, engine: str = "claude") -> bool:
         return (engine, profile_id) in self._enabled
 
+    @staticmethod
+    def supports_runtime(ctx: SessionContext) -> bool:
+        return ctx.engine == "codex" or (
+            ctx.engine == "claude" and not getattr(ctx.sdk, "is_claude_broker", False)
+        )
+
     def _account(self, ctx: SessionContext) -> tuple[str, str]:
         machine = self._machine
         profile = (machine._codex_profile_for_ctx(ctx) if ctx.engine == "codex"
@@ -254,8 +260,10 @@ class QuotaAutoContinue:
         ctx = machine._ctx_for(cmd.sid)
         if ctx is None:
             return await machine._missing_session_error(cmd, "切换自动继续")
-        if ctx.engine not in {"claude", "codex"}:
-            error = Error(code=ERR_PROTOCOL, message="自动继续仅适用于 Claude 和 Codex 账户",
+        if not self.supports_runtime(ctx):
+            message = ("Claude 终端接管会话暂不支持自动继续" if ctx.engine == "claude"
+                       else "自动继续仅适用于 Claude 和 Codex 账户")
+            error = Error(code=ERR_PROTOCOL, message=message,
                           request_id=cmd.cmd_id, to=cmd.client_id)
             await machine._emit(ctx, error)
             return error
@@ -511,6 +519,15 @@ class QuotaAutoContinue:
         machine = self._machine
         if self._pending.get(key) is not item:
             return
+        archived = await machine._native_session_archived_state("codex", sid)
+        if archived is True:
+            await self.discard_sessions("codex", (sid,))
+            return
+        if archived is None:
+            await self._reschedule(key, item)
+            return
+        if self._pending.get(key) is not item:
+            return
         ctx = machine._ctx_for(sid)
         if ctx is None or sid in machine._cold_session_resumes:
             if machine._ui_updates.guarded():
@@ -564,7 +581,22 @@ class QuotaAutoContinue:
                 return
             if ctx.state != "idle" or ctx.interrupt_event.is_set() or ctx.queued_queries:
                 return
+            archived = self._codex_archive_state_now(ctx, item.native_id)
+            if archived is True:
+                self._pending.pop(key)
+                return
+            if archived is None:
+                self._retry_locked(key, item)
+                return
             await self._queue_locked(key, item, ctx)
+
+    def _codex_archive_state_now(self, ctx: SessionContext, native_id: str) -> bool | None:
+        # Never wait on a SQLite lock while holding the native write lock.
+        machine = self._machine
+        states = machine._read_codex_exact_archive_states(
+            machine._codex_profile_for_ctx(ctx), (native_id,), timeout=0.0,
+        )
+        return states.get(native_id) if states is not None else None
 
     def _same_codex_account(self, ctx: SessionContext, key: tuple[str, str, str],
                             item: Reservation) -> bool:
@@ -580,6 +612,7 @@ class QuotaAutoContinue:
                              item: Reservation) -> bool:
         return (
             ctx.engine == "claude"
+            and self.supports_runtime(ctx)
             and ctx.session_id == item.native_id
             and self._account(ctx) == key[:2]
         )
@@ -602,12 +635,18 @@ class QuotaAutoContinue:
         return True
 
     async def prepare_codex_submission(self, ctx: SessionContext, query: ContinuationQuery) -> bool:
-        """Refresh the queued continuation's native history before launch."""
+        """Refresh the queued continuation's native archive and history state."""
         query._codex_submission_check = None
         self.validate_queued_continuation(ctx, query)
         if query._reservation is None or query.cancelled_before_submit:
             return True
         key, item = query._reservation
+        archived = await self._machine._native_session_archived_state("codex", key[2])
+        if archived is True:
+            query.cancel()
+            return True
+        if archived is None:
+            return False
         sdk = ctx.sdk
         history_version = _codex_history_version(sdk)
         watched_path = (self._machine._watch.get(key[2]) or {}).get("path")
@@ -653,6 +692,12 @@ class QuotaAutoContinue:
                     raise ContinuationCancelled()
             except OSError:
                 raise ContinuationCancelled() from None
+            _, item = query._reservation
+            archived = self._codex_archive_state_now(ctx, item.native_id)
+            if archived is True:
+                query.cancel()
+            if archived is not False:
+                raise ContinuationCancelled()
         query.begin_submission()
 
     async def _reschedule(self, key: tuple[str, str, str], item: Reservation,

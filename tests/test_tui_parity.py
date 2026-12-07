@@ -17,6 +17,7 @@ from cc_remote.tui_app import (
 from cc_remote.tui_attachments import read_attachment
 from cc_remote.tui_panels import (
     ActionForm,
+    ActionPicker,
     DetailPanel,
     PanelReader,
     QuestionDialog,
@@ -780,6 +781,17 @@ async def test_auto_continue_action_refreshes_the_selected_account_status():
         "auto_continue_enabled": False,
     })
     assert defaults("set_auto_continue", sid, "codex", row, view.presentation) == {"enabled": True}
+
+
+def test_auto_continue_action_hides_for_claude_broker():
+    _, client = app_client()
+    sid = "s"
+    assert "set_auto_continue" in ActionPicker(client, sid).allowed_actions
+
+    client.workspace.view(sid).control({
+        "control_mode": "claude_broker", "write_state": "writable", "revision": 1,
+    })
+    assert "set_auto_continue" not in ActionPicker(client, sid).allowed_actions
 
 
 def test_restart_generation_accepts_fresh_completion_revision_and_distrusts_old_control():

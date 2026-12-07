@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -22,6 +24,7 @@ from cc_remote.protocol import (
     RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd, UserMsg,
 )
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
+from cc_remote.wrapper import codex_sessions, machine as machine_module
 from cc_remote.wrapper.auto_continue import (
     ClaudeQuotaTurn, ContinuationCancelled, ContinuationQuery,
 )
@@ -41,6 +44,15 @@ from tests.test_claude_steering import NativeClient, assistant, result, until, u
 from tests.test_codex_external import _RunTurnSdk, _event as _codex_rollout_event
 from tests.test_codex_rollback_integration import _FakeJournal
 from tests.test_multisession import _mk_ctx, _mk_machine
+
+
+@pytest.fixture(autouse=True)
+def _active_codex_catalog(monkeypatch):
+    # Fake app-server threads have no native SQLite record unless a test adds it.
+    monkeypatch.setattr(
+        machine_module, "codex_thread_archive_states",
+        lambda ids, **_options: dict.fromkeys(ids, False),
+    )
 
 
 async def _reserve_claude(feature, ctx, resets_at=None):
@@ -881,9 +893,84 @@ async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome)
     assert [query.prompt for query in ctx.queued_queries] == expected
 
 
+@pytest.fixture
+def native_codex_archive(monkeypatch, tmp_path, _active_codex_catalog):
+    path = tmp_path / "state_5.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER)")
+
+    def set_archived(value: bool | None) -> None:
+        with closing(sqlite3.connect(path)) as db, db:
+            if value is None:
+                db.execute("DELETE FROM threads")
+            else:
+                db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)",
+                           (_QuotaCodexSdk.thread_id, int(value)))
+
+    set_archived(False)
+    monkeypatch.setattr(
+        machine_module, "codex_thread_archive_states", codex_sessions.codex_thread_archive_states,
+    )
+    monkeypatch.setattr(machine_module.WrapperMachine, "_codex_home", lambda *_: str(tmp_path))
+    return set_archived
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["rollout", "native-notification"])
-async def test_codex_native_completion_while_waiting_to_write_retires_queue(monkeypatch, tmp_path, source):
+@pytest.mark.parametrize("stage", ["before-resume", "during-resume", "sidebar", "unknown"])
+async def test_codex_auto_continue_obeys_native_archive_before_admission(
+    monkeypatch, native_codex_archive, stage,
+):
+    machine, _ = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx, "native-1")
+    assert feature._pending
+    machine.sessions.pop(ctx.key)
+
+    async def resume(*_args, **_options):
+        if stage == "during-resume":
+            native_codex_archive(True)
+        machine.sessions[ctx.key] = ctx
+        return ctx
+
+    native_resume = AsyncMock(side_effect=resume)
+    monkeypatch.setattr(machine, "_resume_cold_session", native_resume)
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+
+    if stage == "sidebar":
+        profile = machine._codex_profile_for_ctx(ctx)
+        machine._codex_sidebar_archive_states[(profile.id, ctx.session_id)] = False
+        native_codex_archive(True)
+        await machine._poll_codex_sidebar_archive_states()
+        native_codex_archive(False)
+    elif stage != "during-resume":
+        native_codex_archive(None if stage == "unknown" else True)
+
+    await feature.fire_due()
+    assert native_resume.await_count == int(stage == "during-resume")
+    assert not ctx.queued_queries and not sdk.prompts
+    assert bool(feature._pending) is (stage == "unknown")
+    if stage == "unknown":
+        native_codex_archive(False)
+        monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 100))
+        await feature.fire_due()
+        native_resume.assert_awaited_once()
+        assert [query.prompt for query in ctx.queued_queries] == ["继续"]
+        assert not feature._pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["rollout", "native-notification", "native-archive"])
+async def test_codex_native_change_while_waiting_to_write_retires_queue(
+    monkeypatch, tmp_path, native_codex_archive, source,
+):
     machine, transport = _mk_machine()
     feature = machine._quota_auto_continue
     now = int(time.time())
@@ -919,9 +1006,12 @@ async def test_codex_native_completion_while_waiting_to_write_retires_queue(monk
             with rollout.open("ab") as stream:
                 stream.write(_codex_rollout_event("task_started", "manual"))
                 stream.write(_codex_rollout_event("task_complete", "manual"))
-        else:
+        elif source == "native-notification":
             sdk.turn_history_revision += 1
-        sdk.quota_turns.insert(0, {"id": "manual", "status": "completed"})
+        else:
+            native_codex_archive(True)
+        if source != "native-archive":
+            sdk.quota_turns.insert(0, {"id": "manual", "status": "completed"})
         release.set()
         await asyncio.wait_for(drain, 3)
         assert not sdk.prompts and not ctx.queued_queries and not feature._pending
