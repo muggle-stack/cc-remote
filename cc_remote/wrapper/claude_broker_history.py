@@ -92,14 +92,14 @@ def _is_real_user_message(row: dict, message: dict) -> bool:
 
 @dataclass
 class ClaudeCliTurnCursor:
-    """Look for a successful foreground CLI turn after a quota interruption."""
+    """Detect a foreground CLI completion or explicit rewind after a quota stop."""
 
     path: str
     file_id: tuple[int, int]
     offset: int
     _skip_line: bool = False
     _foreground: set[str] = field(default_factory=set)
-    _finished: bool = False
+    _superseded: bool = False
 
     @classmethod
     def at_end(cls, path: str) -> ClaudeCliTurnCursor | None:
@@ -117,9 +117,9 @@ class ClaudeCliTurnCursor:
         except OSError:
             return None
 
-    def completed(self) -> bool | None:
+    def superseded(self) -> bool | None:
         """Return None when the saved source or its current tail cannot be checked."""
-        if self._finished:
+        if self._superseded:
             return True
         try:
             with open(self.path, "rb") as stream:
@@ -136,14 +136,14 @@ class ClaudeCliTurnCursor:
                     complete = line.endswith(b"\n")
                     if not complete and len(line) <= MAX_TRANSCRIPT_LINE:
                         # The holder/launch checks govern busy turns. A torn EOF
-                        # alone is not evidence of a successful completion.
+                        # alone is not evidence that the reservation is obsolete.
                         break
                     self.offset += len(line)
                     budget -= len(line)
                     if self._skip_line or not complete or len(line) > MAX_TRANSCRIPT_LINE:
                         self._skip_line = not complete
                     elif self._observe(line):
-                        self._finished = True
+                        self._superseded = True
                         return True
                 return False if stream.tell() == os.fstat(stream.fileno()).st_size else None
         except OSError:
@@ -159,7 +159,7 @@ class ClaudeCliTurnCursor:
             return False
         kind, uid = row.get("type"), _wire_id(row.get("uuid"))
         if kind == "last-prompt" and row.get("explicit") is True and row.get("rewound") is True:
-            self._foreground.clear()
+            return True
         if uid is None:
             return False
         message = row.get("message")

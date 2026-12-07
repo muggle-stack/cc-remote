@@ -6343,14 +6343,14 @@ class CodexHandle:
         return _sanitize_rate_limits(response)
 
     async def quota_continuation_superseded(self, interrupted_turn_id: str | None) -> bool | None:
-        """Compare native turn order; None means active or not yet verifiable."""
+        """Check for a native completion or a newer stop; None means unverifiable."""
         thread_id = self.thread_id
         if not thread_id or not interrupted_turn_id:
             return None
         cursor = None
         page_size = 32
         seen_cursors: set[str] = set()
-        completed = False
+        superseded = False
         # Only turn metadata is needed. Keep a cold admission bounded even
         # when the account has moved far past the original quota stop.
         for _ in range(4):
@@ -6370,9 +6370,10 @@ class CodexHandle:
                 if (not isinstance(turn_id, str) or not _STATUS_WIRE_ID.fullmatch(turn_id)
                         or status not in ("completed", "failed", "interrupted")):
                     return None
-                completed |= status == "completed" and turn.get("error") is None
+                superseded |= status == "completed" and turn.get("error") is None
                 if turn_id == interrupted_turn_id:
-                    return completed
+                    return superseded
+                superseded |= status == "interrupted"
             cursor = page.get("nextCursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
                 return None

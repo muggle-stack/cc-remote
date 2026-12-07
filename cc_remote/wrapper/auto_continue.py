@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import time
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -110,7 +111,9 @@ def _codex_history_version(sdk: object) -> tuple[int | None, int | None]:
 
 @dataclass(frozen=True)
 class _CodexSubmissionCheck:
-    sdk: object
+    # Editing a queued prompt deep-copies its metadata. Keep the live handle
+    # (and its running tasks) outside that copy while still checking identity.
+    sdk_ref: weakref.ReferenceType[object]
     history_version: tuple[int | None, int | None]
     watched_path: str | None
     rollout_revision: _CodexRolloutRevision | None
@@ -348,10 +351,10 @@ class QuotaAutoContinue:
     def _claude_history_allows_queue(self, key: tuple[str, str, str], item: Reservation) -> bool:
         if item.claude_history is None:
             return True
-        completed = item.claude_history.completed()
-        if completed is True:
+        superseded = item.claude_history.superseded()
+        if superseded is True:
             del self._pending[key]
-        return completed is False
+        return superseded is False
 
     async def observe_claude_transcript(self, ctx: SessionContext) -> None:
         if not self._pending and not ctx.queued_queries:
@@ -628,10 +631,10 @@ class QuotaAutoContinue:
         elif not self._same_claude_session(ctx, key, item):
             query.cancel()
         elif item.claude_history is not None and not query._submitting:
-            completed = item.claude_history.completed()
-            if completed is True:
+            superseded = item.claude_history.superseded()
+            if superseded is True:
                 query.cancel()
-            return completed is not None
+            return superseded is not None
         return True
 
     async def prepare_codex_submission(self, ctx: SessionContext, query: ContinuationQuery) -> bool:
@@ -668,7 +671,7 @@ class QuotaAutoContinue:
             query.cancel()
         else:
             query._codex_submission_check = _CodexSubmissionCheck(
-                sdk, history_version, watched_path, revision,
+                weakref.ref(sdk), history_version, watched_path, revision,
             )
         return True
 
@@ -679,7 +682,7 @@ class QuotaAutoContinue:
         if (query._reservation is not None and ctx.engine == "codex"
                 and not query.cancelled_before_submit):
             check = query._codex_submission_check
-            if (check is None or check.sdk is not ctx.sdk
+            if (check is None or check.sdk_ref() is not ctx.sdk
                     or check.history_version != _codex_history_version(ctx.sdk)):
                 raise ContinuationCancelled()
             revision = check.rollout_revision

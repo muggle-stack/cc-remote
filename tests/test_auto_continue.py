@@ -21,7 +21,8 @@ from cc_remote.config import WrapperConfig
 from cc_remote.protocol import (
     ArchiveSession, CommandAck, ConsumeRateLimitResetCredit, Error, History,
     Interrupt, Query, RateLimitResetResult, RateLimitUpdate, RollbackResult,
-    RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd, UserMsg,
+    RollbackSession, SetAutoContinue, StatusReport, SwitchSession, TurnEnd,
+    UpdateQueuedQuery, UserMsg,
 )
 from cc_remote.wrapper import auto_continue, sdk as sdk_module
 from cc_remote.wrapper import codex_sessions, machine as machine_module
@@ -664,7 +665,10 @@ async def test_native_claude_success_retires_only_the_old_reservation(claude_quo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("at", ["cold", "queued", "native-write"])
-async def test_cli_success_cancels_cold_or_queued_claude_resume(claude_quota_transcript, at, monkeypatch):
+@pytest.mark.parametrize("boundary", ["success", "rewind"])
+async def test_cli_boundary_cancels_cold_or_queued_claude_resume(
+    claude_quota_transcript, at, boundary, monkeypatch,
+):
     machine, ctx, path, watch = claude_quota_transcript
     feature = machine._quota_auto_continue
     now = int(time.time())
@@ -683,10 +687,15 @@ async def test_cli_success_cancels_cold_or_queued_claude_resume(claude_quota_tra
             cmd_id="manual", client_id="browser",
         ))
     with path.open("ab") as stream:
-        stream.write(
-            _native_claude_row("user", "new", "手动继续")
-            + _native_claude_row("assistant", "done", "完成", "new", "end_turn")
-        )
+        if boundary == "rewind":
+            stream.write(json.dumps({
+                "type": "last-prompt", "explicit": True, "rewound": True, "leafUuid": None,
+            }).encode() + b"\n")
+        else:
+            stream.write(
+                _native_claude_row("user", "new", "手动继续")
+                + _native_claude_row("assistant", "done", "完成", "new", "end_turn")
+            )
     if at == "cold":
         await feature.fire_due()
         spawn.assert_not_awaited()
@@ -854,7 +863,10 @@ class _QuotaCodexSdk(_RunTurnSdk):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["newer-success", "paged-success", "older-success", "newer-failure", "unknown-anchor"])
+@pytest.mark.parametrize("outcome", [
+    "newer-success", "paged-success", "older-success", "newer-failure", "unknown-anchor",
+    "newer-stop", "older-stop", "interrupted-anchor", "completed-anchor",
+])
 async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome):
     machine, _ = _mk_machine()
     feature = machine._quota_auto_continue
@@ -869,6 +881,7 @@ async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome)
 
     anchor = {"id": "native-1", "status": "failed"}
     complete = {"id": "manual", "status": "completed"}
+    stopped = {"id": "manual-stop", "status": "interrupted"}
     retry_failed = {"id": "manual-failed", "status": "failed"}
     sdk.quota_turns = {
         "newer-success": [retry_failed, complete, anchor],
@@ -876,6 +889,10 @@ async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome)
         "older-success": [anchor, complete],
         "newer-failure": [retry_failed, anchor, complete],
         "unknown-anchor": [complete],
+        "newer-stop": [stopped, anchor],
+        "older-stop": [anchor, stopped],
+        "interrupted-anchor": [{**anchor, "status": "interrupted"}],
+        "completed-anchor": [{**anchor, "status": "completed"}],
     }[outcome]
     sdk.limits = codex_windows(now + 61, short=3)
 
@@ -889,7 +906,9 @@ async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome)
     await feature.fire_due()
     machine._resume_cold_session.assert_awaited_once()
     assert bool(feature._pending) is (outcome == "unknown-anchor")
-    expected = ["继续"] if outcome in {"older-success", "newer-failure"} else []
+    expected = ["继续"] if outcome in {
+        "older-success", "newer-failure", "older-stop", "interrupted-anchor",
+    } else []
     assert [query.prompt for query in ctx.queued_queries] == expected
 
 
@@ -967,7 +986,7 @@ async def test_codex_auto_continue_obeys_native_archive_before_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["rollout", "native-notification", "native-archive"])
+@pytest.mark.parametrize("source", ["rollout", "native-notification", "native-stop", "native-archive"])
 async def test_codex_native_change_while_waiting_to_write_retires_queue(
     monkeypatch, tmp_path, native_codex_archive, source,
 ):
@@ -1006,12 +1025,13 @@ async def test_codex_native_change_while_waiting_to_write_retires_queue(
             with rollout.open("ab") as stream:
                 stream.write(_codex_rollout_event("task_started", "manual"))
                 stream.write(_codex_rollout_event("task_complete", "manual"))
-        elif source == "native-notification":
+        elif source in {"native-notification", "native-stop"}:
             sdk.turn_history_revision += 1
         else:
             native_codex_archive(True)
         if source != "native-archive":
-            sdk.quota_turns.insert(0, {"id": "manual", "status": "completed"})
+            status = "interrupted" if source == "native-stop" else "completed"
+            sdk.quota_turns.insert(0, {"id": "manual", "status": status})
         release.set()
         await asyncio.wait_for(drain, 3)
         assert not sdk.prompts and not ctx.queued_queries and not feature._pending
@@ -1022,6 +1042,52 @@ async def test_codex_native_change_while_waiting_to_write_retires_queue(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_codex_retained_continuation_can_be_edited_after_stale_preflight(monkeypatch):
+    machine, _ = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: None)
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx, "native-1")
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    await feature.fire_due()
+    original, = ctx.queued_queries
+    assert isinstance(original, ContinuationQuery)
+
+    reader = sdk._reader_task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        assert await feature.prepare_codex_submission(ctx, original)
+        sdk.turn_history_revision += 1
+        with pytest.raises(ContinuationCancelled):
+            feature.begin_submission(ctx, original)
+        original.release_unsubmitted_attempt()
+
+        edited = await machine._handle_update_queued_query(UpdateQueuedQuery(
+            sid=ctx.key, msg_id=original.msg_id, prompt="继续并核对结果",
+            cmd_id="edit-continue", client_id="browser",
+        ))
+        assert edited.updated
+        replacement, = ctx.queued_queries
+        assert isinstance(replacement, ContinuationQuery)
+        assert replacement.msg_id == original.msg_id and replacement.prompt == "继续并核对结果"
+        assert replacement._reservation == original._reservation
+        assert ctx.queued_query_bytes == machine._queued_query_size(replacement)
+        with pytest.raises(ContinuationCancelled):
+            feature.begin_submission(ctx, replacement)
+        assert await feature.prepare_codex_submission(ctx, replacement)
+        feature.begin_submission(ctx, replacement)
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 @pytest.mark.asyncio
