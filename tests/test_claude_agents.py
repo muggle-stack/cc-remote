@@ -10,6 +10,7 @@ import pytest
 from claude_agent_sdk.types import (
     AssistantMessage,
     StreamEvent,
+    SystemMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
     TextBlock,
@@ -183,6 +184,160 @@ def test_local_background_bash_never_creates_clickable_agent_run():
     ))
     assert explicit_agent.touched_run_ids == (
         public_agent_run_id("unseen-agent-tool"),)
+
+
+@pytest.mark.parametrize("binding", ["launch_result", "task_started", "task_id_only"])
+def test_background_task_opens_the_registered_agent(binding, monkeypatch):
+    async def run():
+        machine, _transport = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        ctx.sdk = SimpleNamespace(observe_goal_message=lambda *_: (False, None))
+        machine.sessions[ctx.key] = ctx
+        ctx.claude_agents = ClaudeAgentRegistry(64 * 1024)
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+        level = SystemMessage(subtype="background_tasks_changed", data={"tasks": [
+            {"task_id": "native-agent", "task_type": "local_agent", "description": "Read"},
+            {"task_id": "native-command", "task_type": "local_bash", "description": "Bash"},
+        ]})
+
+        async def receive(message):
+            await machine._on_claude_background_message(ctx, message, "turn")
+
+        await receive(level)
+        assert ctx.claude_background_processes["native-agent"].kind == "task"
+        await receive(_assistant([ToolUseBlock(
+            id="launcher", name="Agent", input={"description": "Review"},
+        )]))
+        run_id = public_agent_run_id("launcher")
+        if binding != "task_started":
+            await receive(UserMessage(
+                content=[ToolResultBlock(
+                    tool_use_id="launcher", content="Started", is_error=False)],
+                tool_use_result={"agentId": "native-agent", "isAsync": True},
+            ))
+            assert set(ctx.claude_background_processes) == {run_id, "native-command"}
+        if binding == "launch_result":
+            await receive(level)
+        else:
+            await receive(TaskStartedMessage(
+                subtype="task_started", data={}, task_id="native-agent",
+                description="Read", task_type="local_agent", uuid="started",
+                session_id=ctx.key, tool_use_id="launcher" if binding == "task_started" else None,
+            ))
+        assert set(ctx.claude_background_processes) == {run_id, "native-command"}
+        await receive(level)
+        assert set(ctx.claude_background_processes) == {run_id, "native-command"}
+        assert ctx.claude_background_processes[run_id].kind == "agent"
+        assert ctx.claude_background_processes["native-command"].kind == "task"
+        detail = await machine._handle_get_agent_detail(SimpleNamespace(
+            session_id=ctx.key, run_id=run_id, request_id="detail", client_id="web",
+        ))
+        assert detail.status == "running" and detail.error is None
+
+        await receive(TaskUpdatedMessage(
+            subtype="task_updated", data={}, task_id="native-agent",
+            patch={}, status="completed", session_id=ctx.key,
+        ))
+        assert set(ctx.claude_background_processes) == {"native-command"}
+
+    asyncio.run(run())
+
+
+_QUOTA_TEXT = "You've hit your 5-hour limit · resets 6:20am (UTC)"
+
+
+def test_child_quota_notice_clears_on_its_own_recovery():
+    registry = ClaudeAgentRegistry(64 * 1024)
+    for name in ("paused-agent", "other-agent"):
+        registry.route(_assistant([ToolUseBlock(id=name, name="Agent", input={})]))
+    run = registry.snapshot(public_agent_run_id("paused-agent"))
+    warning = AssistantMessage(
+        content=[TextBlock(text=_QUOTA_TEXT)], model="<synthetic>",
+        parent_tool_use_id="paused-agent", error="rate_limit", stop_reason="end_turn",
+    )
+    blocked = registry.route(warning)
+    [notice] = blocked.events
+    assert notice["type"] == "process" and notice["tool"] == "agent_rate_limit"
+    assert notice["status"] == "pending" and notice["summary"] == _QUOTA_TEXT
+    assert registry.route(warning).events == ()
+    registry.route(_assistant([TextBlock(text=_QUOTA_TEXT)], parent="other-agent"))
+    assert run.quota_notice == _QUOTA_TEXT
+    assert not any(event.get("tool") == "agent_rate_limit"
+                   for event in registry.snapshot(public_agent_run_id("other-agent")).events)
+
+    restored = registry.route(_assistant([ToolUseBlock(
+        id="read", name="Read", input={"file_path": "/tmp/sample"},
+    )], parent="paused-agent"))
+    assert restored.events[0]["item_id"] == notice["item_id"]
+    assert restored.events[0]["phase"] == "end"
+    assert any(event["type"] == "tool_use" for event in restored.events)
+    assert run.quota_notice is None
+    assert not any(event.get("text") == _QUOTA_TEXT for event in run.events)
+
+
+def test_agent_detail_returns_current_quota_state_outside_its_history_page(monkeypatch):
+    async def run():
+        machine, _transport = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        machine.sessions[ctx.key] = ctx
+        registry = ctx.claude_agents = ClaudeAgentRegistry(64 * 1024)
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+        registry.route(AssistantMessage(
+            content=[TextBlock(text=_QUOTA_TEXT)], model="<synthetic>",
+            parent_tool_use_id="launcher", error="rate_limit",
+        ))
+        command = SimpleNamespace(
+            session_id=ctx.key, run_id=public_agent_run_id("launcher"),
+            request_id="detail", client_id="web", limit=1,
+        )
+        blocked = await machine._handle_get_agent_detail(command)
+        [notice] = blocked.events
+        assert notice["summary"] == _QUOTA_TEXT and notice["phase"] == "snapshot"
+
+        recovery = registry.route(StreamEvent(
+            uuid="resumed", session_id=ctx.key, parent_tool_use_id="launcher",
+            event={
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "Working again"},
+            },
+        ))
+        assert recovery.events[0]["phase"] == "end"
+        assert recovery.through_seq > blocked.through_seq
+        reopened = await machine._handle_get_agent_detail(command)
+        assert not any(event.get("tool") == "agent_rate_limit" for event in reopened.events)
+        assert any(event.get("text") == "Working again" for event in reopened.events)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_source_agent_quota_notice_only_shows_while_blocked(monkeypatch, resumed):
+    location = SourceAgentLocation(
+        run_id=public_agent_run_id("launcher"), title="Review", parent_run_id=None,
+        status="running", agent_id="native-agent", source_path=None,
+    )
+    messages = [SimpleNamespace(
+        uuid="quota", type="assistant", message={
+            "role": "assistant", "model": "<synthetic>", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": _QUOTA_TEXT}],
+        },
+    )]
+    if resumed:
+        messages.append(SimpleNamespace(
+            uuid="resumed", type="assistant", message={
+                "role": "assistant", "model": "claude-test", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "read", "name": "Read", "input": {}}],
+            },
+        ))
+    monkeypatch.setattr(agent_module, "get_subagent_messages", lambda *_a, **_kw: messages)
+    events = translate_source_agent("session", location, None, 64 * 1024).events
+    assert not any(event.get("text") == _QUOTA_TEXT for event in events)
+    if resumed:
+        assert not any(event.get("tool") == "agent_rate_limit" for event in events)
+        assert any(event["type"] == "tool_use" for event in events)
+    else:
+        [notice] = events
+        assert notice["status"] == "pending" and notice["summary"] == _QUOTA_TEXT
 
 
 def test_agent_detail_fails_closed_for_missing_codex_and_work():

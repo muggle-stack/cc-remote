@@ -593,10 +593,10 @@ try {
   }).btwRevision, 0,
   "a wrapper generation change resets revision even after every tab closed");
 
-  const agentPanelMarkup = renderToStaticMarkup(createElement(
+  const renderAgentPanel = (run: typeof acceptedAgent) => renderToStaticMarkup(createElement(
     AgentDetailPanel,
     {
-      run: acceptedAgent,
+      run,
       canGoBack: false,
       onBack: () => {},
       onClose: () => {},
@@ -605,9 +605,38 @@ try {
       onOpenAgent: () => {},
     },
   ));
+  const agentPanelMarkup = renderAgentPanel(acceptedAgent);
   assert.match(agentPanelMarkup,
     /aria-label="调整协作代理面板宽度"/);
   assert.match(agentPanelMarkup, /data-lock-horizontal-swipe="true"/);
+
+  const quotaNotice: Extract<ServerEvent, { type: "process" }> = {
+    v: PROTOCOL_VERSION, ts: 2, type: "process",
+    item_id: "claude-agent-rate-limit", kind: "model",
+    phase: "snapshot", status: "pending", title: "额度限制",
+    server: "claude", tool: "agent_rate_limit",
+    summary: "You've hit your 5-hour limit · resets 6:20am (UTC)",
+  };
+  const blockedAgent = acceptAgentDetail(acceptedAgent, {
+    ...initialAgentDetail, live: true, events: [quotaNotice], through_seq: 2,
+  });
+  const blockedMarkup = renderAgentPanel(blockedAgent);
+  assert.match(blockedMarkup, /等待额度/);
+  assert.match(blockedMarkup, /5-hour limit · resets 6:20am/);
+  assert.doesNotMatch(blockedMarkup, /子代理处理中/);
+
+  const clearedQuota = { ...quotaNotice, phase: "end", status: "succeeded" } as const;
+  const resumed = acceptAgentDetail(blockedAgent, {
+    ...initialAgentDetail, live: true, events: [clearedQuota], through_seq: 3,
+  });
+  const reopened = acceptAgentDetail(emptyAgentRun(resumed.runId), {
+    ...initialAgentDetail, through_seq: 3,
+  });
+  for (const run of [resumed, reopened]) {
+    const markup = renderAgentPanel(run);
+    assert.match(markup, /运行中/);
+    assert.doesNotMatch(markup, /等待额度|5-hour limit/);
+  }
 
   const btwRuntime = createRuntime();
   btwRuntime.state = "idle";
