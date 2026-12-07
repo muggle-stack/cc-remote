@@ -38,7 +38,7 @@ from tests.test_claude_rate_limits import _unified_event
 from tests.test_claude_rewind import LATEST_TARGET_ID, SESSION_ID, TARGET_ID
 from tests.test_claude_service import environment
 from tests.test_claude_steering import NativeClient, assistant, result, until, user
-from tests.test_codex_external import _RunTurnSdk
+from tests.test_codex_external import _RunTurnSdk, _event as _codex_rollout_event
 from tests.test_codex_rollback_integration import _FakeJournal
 from tests.test_multisession import _mk_ctx, _mk_machine
 
@@ -774,6 +774,21 @@ class _QuotaCodexSdk(_RunTurnSdk):
                 "engine": "codex", "tokensUsed": 100, "timeUsedSeconds": 5, "createdAt": now,
             }
         self.get_rate_limits = AsyncMock(side_effect=lambda: self.limits)
+        self.turn_history_revision = 0
+        self.quota_turns = [
+            {"id": "native-1", "status": "failed"},
+            {"id": "native-0", "status": "failed"},
+        ]
+
+    async def _request(self, method, params):
+        assert method == "thread/turns/list" and params["threadId"] == self.thread_id
+        start = int(params["cursor"] or 0)
+        end = start + params["limit"]
+        return {"data": list(self.quota_turns[start:end]),
+                "nextCursor": str(end) if end < len(self.quota_turns) else None}
+
+    async def quota_continuation_superseded(self, interrupted_turn_id):
+        return await CodexHandle.quota_continuation_superseded(self, interrupted_turn_id)
 
     def cached_rate_limits(self):
         return self.limits
@@ -827,6 +842,99 @@ class _QuotaCodexSdk(_RunTurnSdk):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["newer-success", "paged-success", "older-success", "newer-failure", "unknown-anchor"])
+async def test_cold_codex_resume_uses_original_native_turn(monkeypatch, outcome):
+    machine, _ = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx, "native-1")
+    machine.sessions.pop(ctx.key)
+
+    anchor = {"id": "native-1", "status": "failed"}
+    complete = {"id": "manual", "status": "completed"}
+    retry_failed = {"id": "manual-failed", "status": "failed"}
+    sdk.quota_turns = {
+        "newer-success": [retry_failed, complete, anchor],
+        "paged-success": [{"id": f"retry-{i}", "status": "failed"} for i in range(33)] + [complete, anchor],
+        "older-success": [anchor, complete],
+        "newer-failure": [retry_failed, anchor, complete],
+        "unknown-anchor": [complete],
+    }[outcome]
+    sdk.limits = codex_windows(now + 61, short=3)
+
+    async def open_session(_sid, **_options):
+        machine.sessions[ctx.key] = ctx
+        return ctx
+
+    monkeypatch.setattr(machine, "_resume_cold_session", AsyncMock(side_effect=open_session))
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+    await feature.fire_due()
+    machine._resume_cold_session.assert_awaited_once()
+    assert bool(feature._pending) is (outcome == "unknown-anchor")
+    expected = ["继续"] if outcome in {"older-success", "newer-failure"} else []
+    assert [query.prompt for query in ctx.queued_queries] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["rollout", "native-notification"])
+async def test_codex_native_completion_while_waiting_to_write_retires_queue(monkeypatch, tmp_path, source):
+    machine, transport = _mk_machine()
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    sdk = _QuotaCodexSdk(now, "limit")
+    ctx = _mk_ctx(sdk.thread_id, sdk.thread_id)
+    ctx.engine, ctx.sdk = "codex", sdk
+    machine.sessions[ctx.key] = ctx
+    rollout = tmp_path / "session.jsonl"
+    if source == "rollout":
+        rollout.write_bytes(_codex_rollout_event("task_started", "native-1"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: str(rollout) if rollout.exists() else None)
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await feature.settle_codex(ctx, "native-1")
+    sdk.limits = codex_windows(now + 61, short=3)
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
+
+    waiting, release = asyncio.Event(), asyncio.Event()
+    native_query = sdk.query
+
+    async def pause_native_write(*args, **kwargs):
+        waiting.set()
+        await release.wait()
+        return await native_query(*args, **kwargs)
+
+    monkeypatch.setattr(sdk, "query", pause_native_write)
+    await feature.fire_due()
+    drain = ctx.queued_query_drain_task
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        if source == "rollout":
+            with rollout.open("ab") as stream:
+                stream.write(_codex_rollout_event("task_started", "manual"))
+                stream.write(_codex_rollout_event("task_complete", "manual"))
+        else:
+            sdk.turn_history_revision += 1
+        sdk.quota_turns.insert(0, {"id": "manual", "status": "completed"})
+        release.set()
+        await asyncio.wait_for(drain, 3)
+        assert not sdk.prompts and not ctx.queued_queries and not feature._pending
+        assert not any(isinstance(event, UserMsg) for event in transport.sent)
+    finally:
+        release.set()
+        for task in (ctx.turn_task, drain):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("switch_at", ["before-preflight", "before-write", "never"])
 async def test_codex_queued_continuation_stays_bound_to_original_account(monkeypatch, tmp_path, switch_at):
     machine, transport = _mk_machine()
@@ -847,7 +955,7 @@ async def test_codex_queued_continuation_stays_bound_to_original_account(monkeyp
     monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
 
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    await feature.settle_codex(ctx)
+    await feature.settle_codex(ctx, "native-1")
     sdk.limits = codex_windows(now + 61, short=3)
     monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
     schedule = machine._schedule_query_queue_drain
@@ -920,7 +1028,7 @@ async def test_disable_cancels_queued_automatic_prompts_only_for_the_account(mon
         machine.sessions[sid] = ctx
         targets.append(ctx)
         await feature.handle_set(SetAutoContinue(sid=sid, enabled=True))
-        await feature.settle_codex(ctx)
+        await feature.settle_codex(ctx, "native-1")
         sdk.limits = codex_windows(now + 61, short=3)
 
     monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
@@ -953,7 +1061,7 @@ async def test_disable_respects_the_native_submission_boundary(monkeypatch, stag
     ctx.engine, ctx.sdk = "codex", sdk
     machine.sessions[ctx.key] = ctx
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    await feature.settle_codex(ctx)
+    await feature.settle_codex(ctx, "native-1")
     sdk.limits = codex_windows(now + 61, short=3)
     monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
     monkeypatch.setattr(machine, "_watch_session", AsyncMock())
@@ -1090,7 +1198,7 @@ async def test_manual_retry_cancels_only_the_queued_automatic_prompt(monkeypatch
     monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
     feature = machine._quota_auto_continue
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    await feature.settle_codex(ctx)
+    await feature.settle_codex(ctx, "native-1")
     sdk.limits = codex_windows(now + 61, short=3)
     monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now + 61))
 
@@ -1257,7 +1365,7 @@ async def test_stop_discards_only_the_target_session_reservation(
 
     async def reserve(session):
         if engine == "codex":
-            await feature.settle_codex(session)
+            await feature.settle_codex(session, "native-1")
         else:
             await _reserve_claude(feature, session, now + 60)
 
@@ -1304,7 +1412,7 @@ async def test_codex_continuation_reservation_after_native_stop_or_quota_failure
     monkeypatch.setattr(machine, "_prime_codex_ownership", AsyncMock(return_value=False))
     monkeypatch.setattr(machine, "_read_codex_restart_state_for_ctx", lambda _ctx: None)
     await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
-    await feature.settle_codex(ctx)
+    await feature.settle_codex(ctx, "native-1")
     assert feature._pending
 
     ctx.state = "running"
@@ -1374,7 +1482,7 @@ async def test_quota_reservations_follow_the_conversation_rollback_boundary(monk
         monkeypatch.setattr(machine, "_codex_code_context", AsyncMock(return_value=ctx))
         monkeypatch.setattr(machine, "_codex_rollout_for_wire", Mock(return_value=None))
         monkeypatch.setattr(machine, "_prepare_codex_conversation_rollback", AsyncMock(side_effect=prepare_rewind))
-        await feature.settle_codex(ctx)
+        await feature.settle_codex(ctx, "native-1")
     assert len(feature._pending) == 1
     command = RollbackSession(session_id=sid, engine=engine, restore=restore, num_turns=1,
                               cmd_id="rewind", client_id="browser", **arguments)
@@ -1439,7 +1547,7 @@ async def test_reset_credit_rechecks_early_quota_for_the_same_account(monkeypatc
 
     sdk.consume_rate_limit_reset_credit = redeem
     await feature.handle_set(SetAutoContinue(sid=reservation_ctx.key, enabled=True))
-    await feature.settle_codex(reservation_ctx)
+    await feature.settle_codex(reservation_ctx, "native-1")
     key, = feature._pending
     stale_daemon_key = (*key[:2], "old-daemon")
     stale_daemon = auto_continue.Reservation(
@@ -1483,7 +1591,7 @@ async def test_quota_resume_retries_when_queue_rejects_a_read_only_session(monke
         await machine._sync_external_control(ctx, {})
     else:
         sdk = ctx.sdk = _QuotaCodexSdk(check_at, "limit")
-        await feature.settle_codex(ctx)
+        await feature.settle_codex(ctx, "native-1")
         sdk.limits = codex_windows(check_at, short=3)
         check_at += 61
         await machine._sync_external_control(ctx, {"scan_complete": False})

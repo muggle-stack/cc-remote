@@ -1684,6 +1684,7 @@ class CodexHandle:
         self._rollout_context_recovery_attempted = False
         self.app_server_version: Optional[str] = None
         self.last_thread_status: Optional[dict] = None
+        self.turn_history_revision = 0
         self.last_rate_limits: Optional[dict] = None
         self.last_rate_limits_by_id: dict[str, dict] = {}
         self.last_goal: Optional[dict[str, Any]] = None
@@ -6341,6 +6342,43 @@ class CodexHandle:
         self._remember_rate_limits(response)
         return _sanitize_rate_limits(response)
 
+    async def quota_continuation_superseded(self, interrupted_turn_id: str | None) -> bool | None:
+        """Compare native turn order; None means active or not yet verifiable."""
+        thread_id = self.thread_id
+        if not thread_id or not interrupted_turn_id:
+            return None
+        cursor = None
+        page_size = 32
+        seen_cursors: set[str] = set()
+        completed = False
+        # Only turn metadata is needed. Keep a cold admission bounded even
+        # when the account has moved far past the original quota stop.
+        for _ in range(4):
+            page = await self._request("thread/turns/list", {
+                "threadId": thread_id, "cursor": cursor, "limit": page_size,
+                "sortDirection": "desc", "itemsView": "notLoaded",
+            })
+            if self.thread_id != thread_id:
+                return None
+            turns = page.get("data") if isinstance(page, dict) else None
+            if not isinstance(turns, list) or not turns or len(turns) > page_size:
+                return None
+            for turn in turns:
+                if not isinstance(turn, dict):
+                    return None
+                turn_id, status = turn.get("id"), turn.get("status")
+                if (not isinstance(turn_id, str) or not _STATUS_WIRE_ID.fullmatch(turn_id)
+                        or status not in ("completed", "failed", "interrupted")):
+                    return None
+                completed |= status == "completed" and turn.get("error") is None
+                if turn_id == interrupted_turn_id:
+                    return completed
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                return None
+            seen_cursors.add(cursor)
+        return None
+
     def _remember_rate_limits(self, response: dict) -> None:
         single = response.get("rateLimits")
         self.last_rate_limits = (
@@ -7318,6 +7356,8 @@ class CodexHandle:
             return
         if not self._notification_is_current(m):
             return
+        if method in {"turn/started", "turn/completed"}:
+            self.turn_history_revision += 1
         logical_stream_message = self._logicalize_active_stream_notification(m)
         if logical_stream_message is not m:
             m = logical_stream_message

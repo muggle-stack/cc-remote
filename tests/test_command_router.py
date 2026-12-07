@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-from cc_remote.protocol import Error, Pong
+from cc_remote.protocol import Error, Pong, SetAutoContinue
 from cc_remote.wrapper.command_router import (
     COMMAND_HANDLER_NAMES,
     UNHANDLED_COMMAND,
@@ -219,3 +219,8 @@ def test_machine_rejects_nonowner_btw_before_command_router():
         assert result is rejected
 
     asyncio.run(run())
+
+
+def test_auto_continue_preference_is_subject_to_btw_owner_gate():
+    machine, _ = _mk_machine()
+    assert SetAutoContinue(sid="foreground", enabled=False).type in machine.BTW_SID_COMMANDS

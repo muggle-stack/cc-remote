@@ -315,6 +315,7 @@ from cc_remote.wrapper.codex_handle import (
     CodexSteerOutcomeUnknown,
     CodexSpontaneousClosed, CodexSpontaneousOverflow, CodexSteerFence,
     CodexSteerUserIdentityProof,
+    _notification_turn_id,
     _restore_nullable_explicit_effort,
 )
 from cc_remote.wrapper.codex_turn_leases import CodexTurnLeaseStore
@@ -2100,7 +2101,7 @@ class WrapperMachine:
         "sync_btw",
         "set_perm", "get_permission_profiles", "set_permission_profile",
         "set_web_search", "set_dsh_control", "read_dsh", "act_dsh_subagent", "act_dsh_goal", "download_dsh",
-        "get_context", "get_status", "consume_rate_limit_reset_credit",
+        "get_context", "get_status", "consume_rate_limit_reset_credit", "set_auto_continue",
         "get_session_artifacts", "get_session_artifact_preview",
         "get_diff", "get_turn_file_changes", "get_file_preview", "save_markdown", "browse_files",
         "get_preview_asset", "authorize_preview",
@@ -19601,6 +19602,11 @@ class WrapperMachine:
                 return await self._reject_query(ctx, cmd, context_error)
         if ctx.engine == "codex":
             await self._apply_codex_context(ctx)
+            if (isinstance(cmd, ContinuationQuery)
+                    and not await self._quota_auto_continue.prepare_codex_submission(ctx, cmd)):
+                return await self._reject_query(ctx, cmd, Error(
+                    code=ERR_BUSY, message="Codex 会话记录暂不可确认，正在等待重新检查。",
+                ))
             if ctx.state != "idle" or getattr(ctx.sdk, "turn_active", False):
                 if launch_receipt is not None:
                     return await self._reject_query(ctx, cmd, Error(
@@ -24843,7 +24849,7 @@ class WrapperMachine:
                     await self._emit(ctx, event)
                 if terminal:
                     if translator.quota_interrupted:
-                        await self._quota_auto_continue.settle_codex(ctx)
+                        await self._quota_auto_continue.settle_codex(ctx, _notification_turn_id(raw))
                     elif (
                         _codex_terminal_status(raw) == "interrupted"
                         or completed_after_overflow
@@ -41721,7 +41727,7 @@ class WrapperMachine:
                         await emit_codex_event(ev)
                     if terminal:
                         if ctx.translator.quota_interrupted:
-                            await self._quota_auto_continue.settle_codex(ctx)
+                            await self._quota_auto_continue.settle_codex(ctx, _notification_turn_id(msg))
                         elif (
                             _codex_terminal_status(msg) == "interrupted"
                             or completed_after_overflow

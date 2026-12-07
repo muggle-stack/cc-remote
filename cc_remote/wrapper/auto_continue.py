@@ -87,6 +87,33 @@ class Reservation:
     daemon_epoch: str | None = None
     retry_at: int | None = None
     claude_history: ClaudeCliTurnCursor | None = None
+    codex_interrupted_turn_id: str | None = None
+
+
+_CodexRolloutRevision = tuple[str, int, int, int, int, int]
+
+
+def _codex_rollout_revision(path: str | None) -> _CodexRolloutRevision | None:
+    if path is None:
+        return None
+    if path.endswith(".jsonl.zst"):
+        live_path = path.removesuffix(".zst")
+        if os.path.isfile(live_path):
+            path = live_path
+    stat = os.stat(path)
+    return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _codex_history_version(sdk: object) -> tuple[int | None, int | None]:
+    return getattr(sdk, "_generation", None), getattr(sdk, "turn_history_revision", None)
+
+
+@dataclass(frozen=True)
+class _CodexSubmissionCheck:
+    sdk: object
+    history_version: tuple[int | None, int | None]
+    watched_path: str | None
+    rollout_revision: _CodexRolloutRevision | None
 
 
 class ContinuationCancelled(RuntimeError):
@@ -97,6 +124,7 @@ class ContinuationQuery(Query):
     """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
 
     _reservation: tuple[tuple[str, str, str], Reservation] | None = PrivateAttr(default=None)
+    _codex_submission_check: _CodexSubmissionCheck | None = PrivateAttr(default=None)
     _cancelled: bool = PrivateAttr(default=False)
     _submitting: bool = PrivateAttr(default=False)
 
@@ -346,11 +374,11 @@ class QuotaAutoContinue:
             if ctx is not None and ctx.engine == engine:
                 await self._cancel_queued_continuation(ctx)
 
-    async def settle_codex(self, ctx: SessionContext) -> None:
-        """Bind an authoritative quota stop to the account's short window."""
+    async def settle_codex(self, ctx: SessionContext, interrupted_turn_id: str | None) -> None:
+        """Bind an authoritative native turn stop to the account's short window."""
         _, profile_id = self._account(ctx)
         if (not self.enabled(profile_id, "codex") or ctx.btw or not ctx.session_id
-                or not ctx.cwd or ctx.interrupt_event.is_set()):
+                or not ctx.cwd or not interrupted_turn_id or ctx.interrupt_event.is_set()):
             return
         sdk = ctx.sdk
         epoch = ctx.codex_daemon_epoch
@@ -371,6 +399,7 @@ class QuotaAutoContinue:
                 self._pending[("codex", profile_id, ctx.key)] = Reservation(
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     window.get("resets_at"), daemon_epoch=epoch,
+                    codex_interrupted_turn_id=interrupted_turn_id,
                 )
 
     async def wake_codex_after_reset(
@@ -504,12 +533,16 @@ class QuotaAutoContinue:
             return
 
         sdk = ctx.sdk
+        history_version = _codex_history_version(sdk)
         try:
             limits = await asyncio.wait_for(sdk.get_rate_limits(), timeout=5)
             if not _codex_capacity_available(limits):
                 rejected = _codex_five_hour_rejection(limits, int(time.time()))
                 await self._reschedule(key, item, rejected.get("resets_at") if rejected else None)
                 return
+            superseded = await asyncio.wait_for(
+                sdk.quota_continuation_superseded(item.codex_interrupted_turn_id), timeout=5,
+            )
         except (OSError, RuntimeError):
             await self._reschedule(key, item)
             return
@@ -521,6 +554,12 @@ class QuotaAutoContinue:
                 return
             if (machine._ctx_for(sid) is not ctx or ctx.sdk is not sdk
                     or not self._same_codex_account(ctx, key, item)):
+                self._pending.pop(key)
+                return
+            if superseded is None or history_version != _codex_history_version(sdk):
+                self._retry_locked(key, item)
+                return
+            if superseded:
                 self._pending.pop(key)
                 return
             if ctx.state != "idle" or ctx.interrupt_event.is_set() or ctx.queued_queries:
@@ -562,10 +601,58 @@ class QuotaAutoContinue:
             return completed is not None
         return True
 
+    async def prepare_codex_submission(self, ctx: SessionContext, query: ContinuationQuery) -> bool:
+        """Refresh the queued continuation's native history before launch."""
+        query._codex_submission_check = None
+        self.validate_queued_continuation(ctx, query)
+        if query._reservation is None or query.cancelled_before_submit:
+            return True
+        key, item = query._reservation
+        sdk = ctx.sdk
+        history_version = _codex_history_version(sdk)
+        watched_path = (self._machine._watch.get(key[2]) or {}).get("path")
+        try:
+            native_path = await asyncio.to_thread(self._machine._codex_rollout_for_wire, key[2])
+            path = native_path or watched_path
+            revision = _codex_rollout_revision(path)
+            superseded = await asyncio.wait_for(
+                sdk.quota_continuation_superseded(item.codex_interrupted_turn_id), timeout=5,
+            )
+            if (ctx.sdk is not sdk or history_version != _codex_history_version(sdk)
+                    or revision != _codex_rollout_revision(path)):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if superseded is None:
+            return False
+        if superseded:
+            query.cancel()
+        else:
+            query._codex_submission_check = _CodexSubmissionCheck(
+                sdk, history_version, watched_path, revision,
+            )
+        return True
+
     def begin_submission(self, ctx: SessionContext, query: ContinuationQuery) -> None:
         # Native ownership can change while the launch waits for its writer.
         if not self.validate_queued_continuation(ctx, query):
             raise ContinuationCancelled()
+        if (query._reservation is not None and ctx.engine == "codex"
+                and not query.cancelled_before_submit):
+            check = query._codex_submission_check
+            if (check is None or check.sdk is not ctx.sdk
+                    or check.history_version != _codex_history_version(ctx.sdk)):
+                raise ContinuationCancelled()
+            revision = check.rollout_revision
+            path = revision[0] if revision is not None else None
+            watched_path = (self._machine._watch.get(ctx.key) or {}).get("path")
+            if watched_path not in (check.watched_path, path):
+                raise ContinuationCancelled()
+            try:
+                if _codex_rollout_revision(path) != revision:
+                    raise ContinuationCancelled()
+            except OSError:
+                raise ContinuationCancelled() from None
         query.begin_submission()
 
     async def _reschedule(self, key: tuple[str, str, str], item: Reservation,
