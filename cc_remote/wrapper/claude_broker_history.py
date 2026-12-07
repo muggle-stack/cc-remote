@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 
 
@@ -53,13 +54,17 @@ def _wire_id(value: object) -> str | None:
     return value
 
 
-def _is_real_user_message(row: dict, message: dict) -> bool:
+def _is_task_notification(row: dict) -> bool:
     origin = row.get("origin")
+    return origin == "task-notification" or (
+        isinstance(origin, dict) and origin.get("kind") == "task-notification")
+
+
+def _is_real_user_message(row: dict, message: dict) -> bool:
     if (row.get("isSidechain") is True or row.get("isMeta") is True
             or row.get("isCompactSummary") is True
             or row.get("sourceToolAssistantUUID")
-            or origin == "task-notification"
-            or isinstance(origin, dict) and origin.get("kind") == "task-notification"):
+            or _is_task_notification(row)):
         return False
     if message.get("role") != "user":
         return False
@@ -82,6 +87,112 @@ def _is_real_user_message(row: dict, message: dict) -> bool:
         if not text or text.startswith(_META_USER_PREFIXES):
             return False
     return bool(types.intersection({"text", "image", "document"}))
+
+
+@dataclass
+class ClaudeCliTurnCursor:
+    """Look for a successful foreground CLI turn after a quota interruption."""
+
+    path: str
+    file_id: tuple[int, int]
+    offset: int
+    _skip_line: bool = False
+    _foreground: set[str] = field(default_factory=set)
+    _finished: bool = False
+
+    @classmethod
+    def at_end(cls, path: str) -> ClaudeCliTurnCursor | None:
+        try:
+            with open(path, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return None
+                if info.st_size:
+                    stream.seek(info.st_size - 1)
+                return cls(
+                    path, (info.st_dev, info.st_ino), info.st_size,
+                    _skip_line=bool(info.st_size and stream.read(1) != b"\n"),
+                )
+        except OSError:
+            return None
+
+    def completed(self) -> bool | None:
+        """Return None when the saved source or its current tail cannot be checked."""
+        if self._finished:
+            return True
+        try:
+            with open(self.path, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if ((info.st_dev, info.st_ino) != self.file_id
+                        or info.st_size < self.offset):
+                    return None
+                stream.seek(self.offset)
+                # Read incrementally, including when a cold session grew by
+                # several megabytes. Incomplete records are retried in place.
+                budget = MAX_TRANSCRIPT_LINE
+                while budget > 0:
+                    line = stream.readline(MAX_TRANSCRIPT_LINE + 1)
+                    complete = line.endswith(b"\n")
+                    if not complete and len(line) <= MAX_TRANSCRIPT_LINE:
+                        # The holder/launch checks govern busy turns. A torn EOF
+                        # alone is not evidence of a successful completion.
+                        break
+                    self.offset += len(line)
+                    budget -= len(line)
+                    if self._skip_line or not complete or len(line) > MAX_TRANSCRIPT_LINE:
+                        self._skip_line = not complete
+                    elif self._observe(line):
+                        self._finished = True
+                        return True
+                return False if stream.tell() == os.fstat(stream.fileno()).st_size else None
+        except OSError:
+            return None
+
+    def _observe(self, line: bytes) -> bool:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return False
+        if (not isinstance(row, dict) or row.get("isSidechain") is True
+                or _is_task_notification(row)):
+            return False
+        kind, uid = row.get("type"), _wire_id(row.get("uuid"))
+        if kind == "last-prompt" and row.get("explicit") is True and row.get("rewound") is True:
+            self._foreground.clear()
+        if uid is None:
+            return False
+        message = row.get("message")
+        parent = _wire_id(row.get("parentUuid"))
+        if kind == "system" and row.get("subtype") == "compact_boundary":
+            if _wire_id(row.get("logicalParentUuid")) in self._foreground:
+                self._foreground.add(uid)
+            return False
+        if not isinstance(message, dict):
+            return False
+        is_cli = row.get("entrypoint") == "cli" and row.get("promptSource") != "sdk"
+        if kind == "user":
+            content = message.get("content")
+            if _is_real_user_message(row, message):
+                self._foreground = {uid} if is_cli else set()
+            elif _is_interrupt(content) and (parent is None or parent in self._foreground):
+                self._foreground.clear()
+            elif parent in self._foreground and (
+                row.get("isCompactSummary") is True or (
+                    isinstance(content, list)
+                    and any(isinstance(block, dict) and block.get("type") == "tool_result"
+                            for block in content))
+            ):
+                self._foreground.add(uid)
+        elif (kind == "assistant" and message.get("role") == "assistant"
+              and parent in self._foreground and row.get("entrypoint") in (None, "cli")
+              and row.get("promptSource") != "sdk" and not row.get("isMeta")):
+            if row.get("isApiErrorMessage") is True or message.get("error"):
+                self._foreground.clear()
+            elif message.get("stop_reason") == "end_turn":
+                return True
+            else:
+                self._foreground.add(uid)
+        return False
 
 
 def parse_claude_broker_lifecycle(

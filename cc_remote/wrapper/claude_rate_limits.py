@@ -198,11 +198,14 @@ class ClaudeRateLimitStore:
                 # utilization. Showing an old non-zero remainder is worse than
                 # the provider's authoritative availability state.
                 used = 100
+            exhausted = entry.get("exhausted")
             loaded[rate_type] = {
                 "resets_at": resets_at,
                 "used_percent": used,
                 "status": status,
                 "observed_at": entry.get("observed_at"),
+                "exhausted": status == "rejected" or (
+                    used == 100 and exhausted is not False),
             }
         return loaded
 
@@ -324,6 +327,8 @@ class ClaudeRateLimitStore:
                 "used_percent": 100 if status == "rejected" else _used_percent(used),
                 "status": status,
                 "observed_at": observed_at,
+                "exhausted": status == "rejected" or (
+                    not isinstance(used, bool) and used == 1),
             }
             changed = self._limits.get(name) != entry or changed
             self._limits[name] = observed[name] = entry
@@ -390,6 +395,7 @@ class ClaudeRateLimitStore:
                 "resets_at": reset, "used_percent": round(used),
                 "status": "rejected" if used >= 100 else "allowed",
                 "observed_at": observed_at,
+                "exhausted": used >= 100,
             }
         if not parsed and plan_type is None:
             raise ValueError("usage windows missing")
@@ -403,6 +409,14 @@ class ClaudeRateLimitStore:
         if parsed:
             self._persist()
         self._plan_type = plan_type
+
+    def account_windows_exhausted(self, account: RateLimitUpdate) -> bool:
+        """Check a fresh snapshot without confusing rounded percentages with exhaustion."""
+        return any(
+            window is not None and window.used_percent == 100
+            and self._limits.get(name, {}).get("exhausted", True)
+            for name, window in (("five_hour", account.primary), ("seven_day", account.secondary))
+        )
 
     def snapshot(self, *, now: int | None = None,
                  include_plan: bool = False,

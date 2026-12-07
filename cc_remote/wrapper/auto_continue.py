@@ -34,6 +34,7 @@ from cc_remote.protocol import (
     Query,
     RateLimitUpdate,
 )
+from cc_remote.wrapper.claude_broker_history import ClaudeCliTurnCursor
 from cc_remote.wrapper.claude_rate_limits import ClaudeRateLimitStoreError
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class Reservation:
     resets_at: int | None
     daemon_epoch: str | None = None
     retry_at: int | None = None
+    claude_history: ClaudeCliTurnCursor | None = None
 
 
 class ContinuationCancelled(RuntimeError):
@@ -94,7 +96,7 @@ class ContinuationCancelled(RuntimeError):
 class ContinuationQuery(Query):
     """Wrapper-owned queue entry tied to a quota-interrupted conversation."""
 
-    _codex_reservation: tuple[tuple[str, str, str], Reservation] | None = PrivateAttr(default=None)
+    _reservation: tuple[tuple[str, str, str], Reservation] | None = PrivateAttr(default=None)
     _cancelled: bool = PrivateAttr(default=False)
     _submitting: bool = PrivateAttr(default=False)
 
@@ -271,15 +273,19 @@ class QuotaAutoContinue:
             "hit your limit" in detail or "usage limit" in detail
         ):
             return
-        profile_id = self._machine._claude_profile_for_ctx(ctx).id
+        machine = self._machine
+        profile = machine._claude_profile_for_ctx(ctx)
+        profile_id = profile.id
         key = ("claude", profile_id, ctx.key)
         async with self._lock:
             # An autonomous continuation cannot supersede an existing task.
             if (not ctx.interrupt_event.is_set() and self.enabled(profile_id)
                     and (turn.background_id is None or key not in self._pending)):
+                path = machine._claude_transcript_path(profile, ctx.session_id, directory=ctx.cwd)
                 self._pending[key] = Reservation(
                     ctx.session_id, str(ctx.cwd), ctx.space, ctx.work_id,
                     rejection.primary.resets_at if rejection.primary is not None else None,
+                    claude_history=ClaudeCliTurnCursor.at_end(path) if path else None,
                 )
 
     async def discard_reservation(self, ctx: SessionContext) -> None:
@@ -301,6 +307,31 @@ class QuotaAutoContinue:
     async def _cancel_queued_continuation(self, ctx: SessionContext) -> None:
         queued = self.queued_continuation(ctx)
         if queued is not None and queued.cancel():
+            await self._machine._cancel_queued_query(ctx, queued.msg_id)
+
+    def _claude_history_allows_queue(self, key: tuple[str, str, str], item: Reservation) -> bool:
+        if item.claude_history is None:
+            return True
+        completed = item.claude_history.completed()
+        if completed is True:
+            del self._pending[key]
+        return completed is False
+
+    async def observe_claude_transcript(self, ctx: SessionContext) -> None:
+        if not self._pending and not ctx.queued_queries:
+            return
+        key = (*self._account(ctx), ctx.key)
+        queued = self.queued_continuation(ctx)
+        if key not in self._pending and queued is None:
+            return
+        async with self._lock:
+            item = self._pending.get(key)
+            if item is not None:
+                self._claude_history_allows_queue(key, item)
+            queued = self.queued_continuation(ctx)
+            if queued is not None:
+                self.validate_queued_continuation(ctx, queued)
+        if queued is not None and queued.cancelled_before_submit:
             await self._machine._cancel_queued_query(ctx, queued.msg_id)
 
     async def discard_sessions(self, engine: str, sids: Sequence[str]) -> None:
@@ -377,6 +408,9 @@ class QuotaAutoContinue:
     async def _fire_claude(self, key: tuple[str, str, str], item: Reservation) -> None:
         _, profile_id, sid = key
         machine = self._machine
+        async with self._lock:
+            if self._pending.get(key) is not item or not self._claude_history_allows_queue(key, item):
+                return
         rate_store = machine._claude_rate_limit_stores.get(profile_id)
         if rate_store is None:
             return
@@ -385,7 +419,8 @@ class QuotaAutoContinue:
                 updates = await asyncio.to_thread(rate_store.snapshot)
             except ClaudeRateLimitStoreError:
                 return
-        account = next((update for update in updates if update.limit_id == "claude"), None)
+            account = next((update for update in updates if update.limit_id == "claude"), None)
+            exhausted = account is not None and rate_store.account_windows_exhausted(account)
         primary = account.primary if account is not None else None
         if account is not None and account.reached_type:
             if account.reached_type == _WINDOW and primary is not None and primary.resets_at:
@@ -393,10 +428,14 @@ class QuotaAutoContinue:
                     if self._pending.get(key) is item:
                         self._pending[key] = replace(item, resets_at=primary.resets_at)
             return
+        if exhausted:
+            # Unified observations can have a full weekly companion without
+            # its own rejection marker. Keep the original five-hour reservation.
+            return
         # An expired native reset is sufficient. With no reset timestamp,
         # require a fresh quota observation showing available capacity.
         if item.resets_at is None and (
-            primary is None or primary.used_percent is None or primary.used_percent >= 100
+            primary is None or primary.used_percent is None
         ):
             return
         if self._pending.get(key) is not item:
@@ -425,10 +464,9 @@ class QuotaAutoContinue:
             return
         # Rollback and dispatch share the query lock until the queue owns the input.
         async with ctx.query_lock, self._lock:
-            if self._pending.get(key) is not item:
+            if self._pending.get(key) is not item or not self._claude_history_allows_queue(key, item):
                 return
-            if (ctx.engine != "claude" or ctx.session_id != item.native_id
-                    or machine._claude_profile_for_ctx(ctx).id != profile_id):
+            if not self._same_claude_session(ctx, key, item):
                 del self._pending[key]
                 log.warning("Claude auto-continue session is unavailable", key=sid)
                 return
@@ -499,15 +537,35 @@ class QuotaAutoContinue:
         restart = self._machine._read_codex_restart_state_for_ctx(ctx)
         return restart is None or restart.epoch == item.daemon_epoch
 
-    def validate_queued_account(self, ctx: SessionContext, query: ContinuationQuery) -> None:
-        reservation = query._codex_reservation
-        if (reservation is not None and not query.cancelled_before_submit
-                and not self._same_codex_account(ctx, *reservation)):
+    def _same_claude_session(self, ctx: SessionContext, key: tuple[str, str, str],
+                             item: Reservation) -> bool:
+        return (
+            ctx.engine == "claude"
+            and ctx.session_id == item.native_id
+            and self._account(ctx) == key[:2]
+        )
+
+    def validate_queued_continuation(self, ctx: SessionContext, query: ContinuationQuery) -> bool:
+        """Retire superseded queries and report whether preflight can proceed."""
+        if query._reservation is None or query.cancelled_before_submit:
+            return True
+        key, item = query._reservation
+        if key[0] == "codex":
+            if not self._same_codex_account(ctx, key, item):
+                query.cancel()
+        elif not self._same_claude_session(ctx, key, item):
             query.cancel()
+        elif item.claude_history is not None and not query._submitting:
+            completed = item.claude_history.completed()
+            if completed is True:
+                query.cancel()
+            return completed is not None
+        return True
 
     def begin_submission(self, ctx: SessionContext, query: ContinuationQuery) -> None:
-        # The shared daemon can change while the launch waits for its writer.
-        self.validate_queued_account(ctx, query)
+        # Native ownership can change while the launch waits for its writer.
+        if not self.validate_queued_continuation(ctx, query):
+            raise ContinuationCancelled()
         query.begin_submission()
 
     async def _reschedule(self, key: tuple[str, str, str], item: Reservation,
@@ -533,8 +591,7 @@ class QuotaAutoContinue:
             sid=ctx.key, prompt="继续", msg_id=message_id, delivery="queue",
             cmd_id=message_id, client_id="auto-continue",
         )
-        if key[0] == "codex":
-            query._codex_reservation = (key, item)
+        query._reservation = (key, item)
         result = await self._machine._handle_query(query)
         if isinstance(result, Error):
             if result.code in {ERR_BUSY, ERR_QUEUE_FULL, ERR_NOT_RUNNING}:

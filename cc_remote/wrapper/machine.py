@@ -14714,6 +14714,12 @@ class WrapperMachine:
             file_stat = None
         w["file_available"] = file_stat is not None
 
+        if ctx is not None and file_stat is not None:
+            # Retire a quota retry before publishing this transcript's idle
+            # or writable transition. An API error or a CLI exit alone is not
+            # evidence that the user finished the interrupted work.
+            await self._quota_auto_continue.observe_claude_transcript(ctx)
+
         # A broker-owned official TUI is intentionally writable from both the
         # terminal and Remote. Its process/transcript must therefore never flow
         # through the legacy "foreign owner => read-only" heuristic. Parse only
@@ -19603,7 +19609,10 @@ class WrapperMachine:
                 if collision is not None:
                     return collision
         if isinstance(cmd, ContinuationQuery):
-            self._quota_auto_continue.validate_queued_account(ctx, cmd)
+            if not self._quota_auto_continue.validate_queued_continuation(ctx, cmd):
+                return await self._reject_query(ctx, cmd, Error(
+                    code=ERR_BUSY, message="Claude 会话记录暂不可确认，正在等待重新检查。",
+                ))
             if cmd.cancelled_before_submit:
                 if launch_receipt is not None:
                     launch_receipt.set_result(False)

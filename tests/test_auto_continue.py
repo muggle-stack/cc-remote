@@ -25,12 +25,16 @@ from cc_remote.wrapper import auto_continue, sdk as sdk_module
 from cc_remote.wrapper.auto_continue import (
     ClaudeQuotaTurn, ContinuationCancelled, ContinuationQuery,
 )
+from cc_remote.wrapper.claude_rate_limits import ClaudeRateLimitStore
+from cc_remote.wrapper.codex_external import ProcessIdentity
 from cc_remote.wrapper.codex_handle import CodexHandle
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.updates import UIUpdates
 from deploy.install_lock import acquire_install_lock
 from tests.test_claude_autocompact import _machine_with_sdk
+from tests.test_claude_external import _watch
 from tests.test_claude_permission_state import _FakeClaudeClient
+from tests.test_claude_rate_limits import _unified_event
 from tests.test_claude_rewind import LATEST_TARGET_ID, SESSION_ID, TARGET_ID
 from tests.test_claude_service import environment
 from tests.test_claude_steering import NativeClient, assistant, result, until, user
@@ -581,6 +585,148 @@ async def test_claude_waits_for_later_human_turn_and_cancels_after_success(monke
     await feature.fire_due()
     sent.assert_not_awaited()
     assert not feature._pending
+
+
+@pytest.fixture
+def claude_quota_transcript(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx(SESSION_ID, SESSION_ID)
+    machine.sessions[ctx.key] = ctx
+    path = tmp_path / f"{ctx.session_id}.jsonl"
+    path.write_bytes(
+        _native_claude_row("user", "older-prompt", "上一轮")
+        + _native_claude_row("assistant", "earlier", "完成", "older-prompt", "end_turn")
+    )
+    watch = machine._watch[ctx.key] = _watch(path)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_args, **_kwargs: str(path))
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    monkeypatch.setattr(machine, "_native_session_archived_state", AsyncMock(return_value=False))
+    monkeypatch.setattr(machine, "_handle_get_status", AsyncMock())
+    monkeypatch.setattr(machine, "_schedule_query_queue_drain", Mock())
+    return machine, ctx, path, watch
+
+
+def _native_claude_row(role, uid, content, parent=None, stop=None, **fields):
+    return json.dumps({
+        "type": role, "uuid": uid, "parentUuid": parent, "entrypoint": "cli",
+        "message": {"role": role, "content": content, "stop_reason": stop},
+        **fields,
+    }).encode() + b"\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "api-error", "interrupt", "background", "old-turn"])
+async def test_native_claude_success_retires_only_the_old_reservation(claude_quota_transcript, outcome):
+    machine, ctx, path, watch = claude_quota_transcript
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await _reserve_claude(feature, ctx, now)
+    owner = {ProcessIdentity(101, 1001)}
+    prompt = _native_claude_row("user", "new", "手动继续", "quota-error")
+    tool = _native_claude_row("assistant", "tool", [{"type": "tool_use"}], "new", "tool_use")
+    result = _native_claude_row("user", "result", [{"type": "tool_result"}], "tool")
+    terminal = _native_claude_row("assistant", "done", "完成", "result", "end_turn")
+    if outcome == "api-error":
+        terminal = _native_claude_row("assistant", "error", "限额", "result", "end_turn", isApiErrorMessage=True)
+    elif outcome == "interrupt":
+        terminal = _native_claude_row("user", "stop", "[Request interrupted by user]", "result")
+    elif outcome == "background":
+        terminal = _native_claude_row("user", "task", "<task-notification>完成</task-notification>", "result", isMeta=True)
+        terminal += _native_claude_row("assistant", "done", "后台结束", "task", "end_turn")
+    elif outcome == "old-turn":
+        terminal = _native_claude_row("assistant", "done", "上一轮", "older-prompt", "end_turn")
+
+    with path.open("ab") as stream:
+        stream.write(prompt + tool + result + terminal[:30])
+    await machine._poll_claude_watch(ctx.key, watch, owner, now, ownership_scan_complete=True)
+    assert ctx.write_state == "read_only" and feature._pending
+    with path.open("ab") as stream:
+        stream.write(terminal[30:])
+    await machine._poll_claude_watch(ctx.key, watch, set(), now, ownership_scan_complete=True)
+    assert ctx.write_state == "writable"
+    assert bool(feature._pending) is (outcome != "success")
+    await feature.fire_due()
+    assert [query.prompt for query in ctx.queued_queries] == ([] if outcome == "success" else ["继续"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at", ["cold", "queued", "native-write"])
+async def test_cli_success_cancels_cold_or_queued_claude_resume(claude_quota_transcript, at, monkeypatch):
+    machine, ctx, path, watch = claude_quota_transcript
+    feature = machine._quota_auto_continue
+    now = int(time.time())
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    await _reserve_claude(feature, ctx, now)
+    if at == "cold":
+        machine.sessions.pop(ctx.key)
+        machine._watch.pop(ctx.key)
+        spawn = AsyncMock(return_value=ctx)
+        monkeypatch.setattr(machine, "_resume_cold_session", spawn)
+    else:
+        await feature.fire_due()
+        automatic, = ctx.queued_queries
+        await machine._handle_query(Query(
+            sid=ctx.key, prompt="手动排队", msg_id="manual", delivery="queue",
+            cmd_id="manual", client_id="browser",
+        ))
+    with path.open("ab") as stream:
+        stream.write(
+            _native_claude_row("user", "new", "手动继续")
+            + _native_claude_row("assistant", "done", "完成", "new", "end_turn")
+        )
+    if at == "cold":
+        await feature.fire_due()
+        spawn.assert_not_awaited()
+        assert not feature._pending
+        return
+    if at == "native-write":
+        with pytest.raises(ContinuationCancelled):
+            feature.begin_submission(ctx, automatic)
+    await machine._poll_claude_watch(ctx.key, watch, set(), now, ownership_scan_complete=True)
+    assert [query.msg_id for query in ctx.queued_queries] == ["manual"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["schedule", "new-observation"])
+async def test_claude_weekly_exhaustion_holds_five_hour_reservation(claude_quota_transcript, tmp_path, monkeypatch, recovery):
+    machine, ctx, _, _ = claude_quota_transcript
+    feature = machine._quota_auto_continue
+    profile = machine._claude_profile_for_ctx(ctx)
+    store = machine._claude_rate_limit_stores[profile.id] = ClaudeRateLimitStore(tmp_path / "quota")
+    observed = now = int(time.time())
+    short_reset, weekly_reset = observed + 60, observed + 86_400
+    await feature.handle_set(SetAutoContinue(sid=ctx.key, enabled=True))
+    store.observe(_unified_event(observed, status="rejected", resetsAt=short_reset, unifiedWindows={
+        "five_hour": {"utilization": 1, "resetsAt": short_reset},
+        "seven_day": {"utilization": 1, "resetsAt": weekly_reset},
+    }).rate_limit_info, now=observed)
+    await _reserve_claude(feature, ctx, short_reset)
+    snapshot = store.snapshot
+    monkeypatch.setattr(store, "snapshot", lambda: snapshot(now=now))
+    monkeypatch.setattr(auto_continue, "time", SimpleNamespace(time=lambda: now))
+
+    now = short_reset + 1
+    blocked, = snapshot(now=now)
+    assert not blocked.reached_type and blocked.secondary.used_percent == 100
+    await feature.fire_due()
+    assert feature._pending and not ctx.queued_queries
+
+    if recovery == "schedule":
+        now = weekly_reset + 1
+    else:
+        now += 60
+        store.observe(_unified_event(now, rateLimitType="seven_day", resetsAt=weekly_reset, unifiedWindows={
+            "seven_day": {"utilization": 0.999, "resetsAt": weekly_reset},
+        }).rate_limit_info, now=now)
+        available, = snapshot(now=now)
+        assert not available.reached_type and available.secondary.used_percent == 100
+        reloaded = machine._claude_rate_limit_stores[profile.id] = ClaudeRateLimitStore(tmp_path / "quota")
+        reloaded_snapshot = reloaded.snapshot
+        monkeypatch.setattr(reloaded, "snapshot", lambda: reloaded_snapshot(now=now))
+    await feature.fire_due()
+    await feature.fire_due()
+    assert not feature._pending and [query.prompt for query in ctx.queued_queries] == ["继续"]
 
 
 def codex_windows(now, *, short=100, weekly=20, limit_id="codex", reached=None):
