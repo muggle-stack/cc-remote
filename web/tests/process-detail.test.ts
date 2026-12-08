@@ -593,10 +593,10 @@ try {
   }).btwRevision, 0,
   "a wrapper generation change resets revision even after every tab closed");
 
-  const agentPanelMarkup = renderToStaticMarkup(createElement(
+  const renderAgentPanel = (run: typeof acceptedAgent) => renderToStaticMarkup(createElement(
     AgentDetailPanel,
     {
-      run: acceptedAgent,
+      run,
       canGoBack: false,
       onBack: () => {},
       onClose: () => {},
@@ -605,9 +605,68 @@ try {
       onOpenAgent: () => {},
     },
   ));
+  const agentPanelMarkup = renderAgentPanel(acceptedAgent);
   assert.match(agentPanelMarkup,
     /aria-label="调整协作代理面板宽度"/);
   assert.match(agentPanelMarkup, /data-lock-horizontal-swipe="true"/);
+
+  const quotaNotice: Extract<ServerEvent, { type: "process" }> = {
+    v: PROTOCOL_VERSION, ts: 2, type: "process",
+    item_id: "claude-agent-rate-limit", kind: "model",
+    phase: "snapshot", status: "pending", title: "额度限制",
+    server: "claude", tool: "agent_rate_limit",
+    summary: "You've hit your 5-hour limit · resets 6:20am (UTC)",
+  };
+  const blockedAgent = acceptAgentDetail(acceptedAgent, {
+    ...initialAgentDetail, live: true, events: [quotaNotice], through_seq: 2,
+  });
+  const blockedMarkup = renderAgentPanel(blockedAgent);
+  assert.match(blockedMarkup, /等待额度/);
+  assert.match(blockedMarkup, /5-hour limit · resets 6:20am/);
+  assert.doesNotMatch(blockedMarkup, /子代理处理中/);
+
+  const clearedQuota = { ...quotaNotice, phase: "end", status: "succeeded" } as const;
+  const recovery: AgentDetail = {
+    ...initialAgentDetail, live: true, through_seq: 3,
+    events: [clearedQuota, { v: PROTOCOL_VERSION, ts: 3, type: "delta",
+      channel: "final", message_id: "resumed-output", text: "Working again" }],
+  };
+  const earlierPage: AgentDetail = {
+    ...initialAgentDetail, before: "1", through_seq: 3,
+    events: [{ v: PROTOCOL_VERSION, ts: 1, type: "delta",
+      channel: "final", message_id: "earlier-output", text: "Earlier output" }],
+  };
+  // Both a successful historical read and a rejected cursor can carry the
+  // current watermark while the actual live events are still in flight.
+  for (const page of [earlierPage, {
+    ...earlierPage, authoritative: false, events: [], error: "分页位置已失效",
+  }]) {
+    const older = acceptAgentDetail(blockedAgent, page);
+    assert.equal(older.throughSeq, blockedAgent.throughSeq);
+    const recoveredMarkup = renderAgentPanel(acceptAgentDetail(older, recovery));
+    assert.match(recoveredMarkup, /Working again/);
+    assert.doesNotMatch(recoveredMarkup, /等待额度|5-hour limit/);
+  }
+  const resumed = acceptAgentDetail(blockedAgent, recovery);
+  const reblocked = acceptAgentDetail(
+    acceptAgentDetail(resumed, { ...earlierPage, through_seq: 4 }),
+    { ...initialAgentDetail, live: true, through_seq: 4,
+      events: [{ ...quotaNotice, summary: "You've hit your 5-hour limit · resets 6:30am (UTC)" }] },
+  );
+  assert.match(renderAgentPanel(reblocked), /6:30am/);
+  assert.match(renderAgentPanel(reblocked), /Earlier output/);
+  const completed = acceptAgentDetail(resumed, {
+    ...initialAgentDetail, live: true, events: [], status: "succeeded", through_seq: 4,
+  });
+  assert.equal(acceptAgentDetail(completed, earlierPage).status, "succeeded");
+  const reopened = acceptAgentDetail(emptyAgentRun(resumed.runId), {
+    ...initialAgentDetail, through_seq: 3,
+  });
+  for (const run of [resumed, reopened]) {
+    const markup = renderAgentPanel(run);
+    assert.match(markup, /运行中/);
+    assert.doesNotMatch(markup, /等待额度|5-hour limit/);
+  }
 
   const btwRuntime = createRuntime();
   btwRuntime.state = "idle";
