@@ -3,6 +3,7 @@ import { lazy, Suspense, isValidElement, useCallback, useContext, useEffect, use
   type ComponentProps, type ComponentPropsWithoutRef, type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import { find, ident, parse, walk, type CssNode } from "css-tree";
 import type {
   Artifact,
   PreviewAssetState,
@@ -46,9 +47,47 @@ const MAX_PREVIEW_ASSETS = 12;
 const MAX_HTML_EMBEDDED_CHARS = 12 * 1024 * 1024;
 const SOURCE_PAGE_LINES = 500;
 const URL_ATTRIBUTES = new Set(["src", "href", "xlink:href", "poster", "action", "formaction"]);
-const UNSAFE_CSS = /(?:url\s*\(|@import|expression\s*\()/i;
 const INLINE_HTML_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,/i;
 const LOCAL_HTML_IMAGE = /\.(?:png|jpe?g|gif|webp|avif|svg)$/i;
+const INLINE_CSS_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9+/]+={0,2}$/i;
+const CSS_RESOURCE_RULES = new Set(["import", "namespace"]);
+const CSS_RESOURCE_FUNCTIONS = new Set(["expression", "src", "url"]);
+const CSS_STRING_IMAGE_FUNCTIONS = new Set(["image", "image-set", "-webkit-image-set"]);
+
+function blockedCssValue(value: CssNode | null): boolean {
+  return value !== null && !!find(value, node => {
+    if (node.type === "Raw") return true;
+    if (node.type === "Url") return !INLINE_CSS_IMAGE.test(node.value);
+    if (node.type !== "Function") return false;
+    const name = ident.decode(node.name).toLowerCase();
+    return CSS_RESOURCE_FUNCTIONS.has(name) || (CSS_STRING_IMAGE_FUNCTIONS.has(name)
+      && node.children.some(child => child.type === "String" && !INLINE_CSS_IMAGE.test(child.value)));
+  });
+}
+
+/** Remove only blocked rules and declarations, preserving the author's CSS text. */
+function prunePreviewCss(source: string, context: "stylesheet" | "declarationList"): string {
+  try {
+    const tree = parse(source, { context, positions: true, parseCustomProperty: true });
+    const retained: string[] = [];
+    let start = 0;
+    walk(tree, function (node, _item, list) {
+      const blocked = (node.type === "Declaration" && blockedCssValue(node.value))
+        || (node.type === "Atrule" && (CSS_RESOURCE_RULES.has(ident.decode(node.name).toLowerCase())
+          || blockedCssValue(node.prelude)))
+        || (node.type === "Raw" && (list === this.block?.children || list === this.stylesheet?.children
+          || (tree.type === "DeclarationList" && list === tree.children)));
+      if (blocked && node.loc) {
+        retained.push(source.slice(start, node.loc.start.offset));
+        start = node.loc.end.offset;
+        return this.skip;
+      }
+    });
+    return retained.length ? retained.join("") + source.slice(start) : source;
+  } catch {
+    return "";
+  }
+}
 
 function markdownNodeText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -119,16 +158,21 @@ function prepareHtml(content: string, file: string) {
           } else if (value) blocked = true;
         }
         element.removeAttribute(attribute.name);
-      } else if (name === "style" && UNSAFE_CSS.test(value)) {
-        blocked = true;
-        element.removeAttribute(attribute.name);
+      } else if (name === "style") {
+        const css = prunePreviewCss(value, "declarationList");
+        if (css !== value) {
+          blocked = true;
+          element.setAttribute(attribute.name, css);
+        }
       }
     }
   }
   for (const style of root.querySelectorAll("style")) {
-    if (UNSAFE_CSS.test(style.textContent || "")) {
+    const source = style.textContent || "";
+    const css = prunePreviewCss(source, "stylesheet");
+    if (css !== source) {
       blocked = true;
-      style.remove();
+      style.textContent = css;
     }
   }
   return { template, images: [...images], blocked };

@@ -2870,7 +2870,7 @@ class FileSaveResult(_Base):
 
 
 class GetPreviewAsset(_Command):
-    """client -> wrapper: load one image referenced by an open Markdown preview."""
+    """client -> wrapper: load a referenced preview image or an HTML result thumbnail."""
     type: Literal["get_preview_asset"] = "get_preview_asset"
     path: PreviewPath
     preview_id: WireId

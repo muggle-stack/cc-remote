@@ -136,25 +136,60 @@ function splitCodexRichContent(text: string): MessagePart[] {
   return parts;
 }
 
-function CodexVisualizationCard({ path, title, onOpenFile }: {
+function CodexVisualizationCard({ path, title, done, asset, onLoadImage, onOpenFile }: {
   path: string;
   title: string;
+  done: boolean;
+  asset?: InlineImageAsset;
+  onLoadImage?: (path: string) => boolean;
   onOpenFile?: (path: string, line?: number) => void;
 }) {
-  const available = !!onOpenFile;
-  return <button type="button" className="codex-visualization-card"
-    disabled={!available} data-visualization="html"
-    title={available ? "在 Remote 中打开可视化" : "当前无法读取可视化文件"}
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const requested = useRef(false);
+  const rejected = useRef<{ loader: typeof onLoadImage; snapshot: number } | null>(null);
+  const snapshot = useSyncExternalStore(
+    subscribeInlineImageAssetCacheChanges,
+    inlineImageAssetCacheSnapshot,
+    inlineImageAssetCacheSnapshot,
+  );
+  useEffect(() => {
+    if (asset) requested.current = true;
+    const button = buttonRef.current;
+    if (requested.current || !done || !onOpenFile || !onLoadImage || !button
+        || (rejected.current?.loader === onLoadImage && rejected.current.snapshot === snapshot)) return;
+    const requestThumbnail = () => {
+      requested.current = onLoadImage(path);
+      if (!requested.current) {
+        rejected.current = { loader: onLoadImage, snapshot: inlineImageAssetCacheSnapshot() };
+      }
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      requestThumbnail();
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      requestThumbnail();
+    });
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [asset, done, onLoadImage, onOpenFile, path, snapshot]);
+
+  const thumbnail = asset?.status === "ready" && asset.mediaType === "image/png" && asset.data
+    ? `data:image/png;base64,${asset.data}` : null;
+  // The wrapper returns one 16:9 tile or two abutting tiles in the same PNG.
+  const twoTiles = !!asset?.width && !!asset.height && asset.width > 2 * asset.height;
+  return <button ref={buttonRef} type="button" className="codex-visualization-card"
+    disabled={!onOpenFile} data-visualization="html"
+    title={onOpenFile ? title : "当前无法读取可视化文件"}
     onClick={() => onOpenFile?.(path)}>
-    <span className="codex-visualization-icon"><Icon name="read" size={17} /></span>
-    <span className="codex-visualization-copy">
-      <strong>{title}</strong>
-      <span>HTML 可视化</span>
-    </span>
-    <span className="codex-visualization-open">
-      {available ? "打开" : "不可用"}
-      <Icon name="chevron-right" size={15} />
-    </span>
+    {thumbnail ? <span className="codex-visualization-thumbnails" aria-hidden="true">
+      <span className="codex-visualization-thumbnail"><img src={thumbnail} alt="" draggable={false} /></span>
+      {twoTiles && <span className="codex-visualization-thumbnail"><img src={thumbnail} alt="" draggable={false} /></span>}
+    </span> : <span className="codex-visualization-icon"><Icon name="read" size={15} /></span>}
+    <span className="codex-visualization-title">{title}</span>
+    <span className="codex-visualization-arrow"><Icon name="chevron-right" size={14} /></span>
   </button>;
 }
 
@@ -613,7 +648,8 @@ export function MessageBlock({ text, done, onOpenFile, imageAssets,
               urlTransform={messageUrlTransform}
               components={MESSAGE_MARKDOWN_COMPONENTS}>{part.text}</MessageMarkdown>;
           if (part.kind === "visualization") return <CodexVisualizationCard
-            key={`visualization-${index}`} path={part.path} title={part.title}
+            key={`visualization-${index}-${part.path}`} path={part.path} title={part.title}
+            done={done} asset={imageAssets?.[part.path]} onLoadImage={onLoadImage}
             onOpenFile={onOpenFile} />;
           return <div key={`directive-${index}`} className="codex-directive-status"
               data-directive={part.name}>

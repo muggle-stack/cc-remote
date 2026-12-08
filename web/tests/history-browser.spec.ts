@@ -8575,18 +8575,82 @@ test("HTML preview fits local resources in the frame and downloads the original 
   expect(readFileSync((await (await download).path())!)).toEqual(original);
 });
 
+test("HTML preview retains inline CSS images and adjacent layout declarations", async ({ page }) => {
+  const outbound: string[] = [];
+  await page.route("https://cc-remote-preview-test.invalid/**", (route) => {
+    outbound.push(route.request().url());
+    return route.fulfill({ body: "unexpected network request" });
+  });
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&mixed-css=1");
+  const frame = page.frameLocator('iframe[title="HTML 交互预览"]');
+  const grid = frame.locator("#mixed-style");
+  const inline = frame.locator("#mixed-inline");
+  await expect(grid).toHaveCSS("display", "grid");
+  await expect(grid).toHaveCSS("background-image", /data:image\/png;base64,/);
+  await expect(inline).toHaveCSS("padding-top", "12px");
+  await expect(inline).toHaveCSS("background-image", /data:image\/png;base64,/);
+  await expect(inline).toHaveCSS("color", "rgb(12, 34, 56)");
+  expect(await frame.locator("#mixed-css").textContent()).not.toContain("cc-remote-preview-test.invalid");
+  expect(await inline.getAttribute("style")).not.toContain("cc-remote-preview-test.invalid");
+  await expect(page.getByText("部分资源未加载。")).toBeVisible();
+  expect(outbound).toHaveLength(0);
+});
+
 test("Codex visualize output opens its local HTML through the preview callback", async ({
   page,
 }) => {
   await page.goto("/tests/history-browser.html?codex-visualization=1");
-  const card = page.getByRole("button", { name: /结构原理草图/ });
+  const card = page.getByRole("button", { name: "结构原理草图", exact: true });
   await expect(card).toBeVisible();
-  await expect(card).toContainText("HTML 可视化");
+  await expect(card.locator(".codex-visualization-icon")).toBeVisible();
   await expect(page.locator("main")).not.toContainText("/tmp/private");
-  await card.click();
+  await card.press("Enter");
   await expect(page.getByTestId("visualization-opened-path")).toHaveText(
     "/tmp/private/concept.html",
   );
+});
+
+test("Codex visualize output loads ordered thumbnail tiles through the preview asset channel", async ({
+  page,
+}) => {
+  const files = [
+    { path: "/tmp/layout/one.html", title: "一张图", tiles: 1 },
+    { path: "/tmp/layout/two.html", title: "两张图", tiles: 2 },
+    { path: "/tmp/layout/plain.html", title: "文字报告", tiles: 0 },
+  ];
+  const text = files.map(({ path, title }) => `visualize${JSON.stringify({ path, title })}`).join("\n\n");
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "html-results", prompt: "查看 HTML 产物", done: true,
+    blocks: [{ kind: "text", message_id: "html-results-answer", channel: "final", done: true, text }],
+  }] });
+  await page.goto("/");
+  for (const { path, title, tiles } of files) {
+    const card = page.getByRole("button", { name: title, exact: true });
+    await card.scrollIntoViewIfNeeded();
+    const read = () => relay.commands.find(command => command.type === "get_preview_asset" && command.path === path);
+    await expect.poll(() => read()?.sid).toBe("layout-parent");
+    relay.emit({ type: "preview_asset", sid: "layout-parent", path,
+      preview_id: String(read()!.preview_id), request_id: String(read()!.request_id),
+      ...(tiles ? { media_type: "image/png" as const, data: staticPng(192 * tiles, 108).toString("base64") }
+        : { error: "没有可用的 HTML 缩略图" }) });
+    const thumbs = card.locator(".codex-visualization-thumbnail img");
+    await expect(thumbs).toHaveCount(tiles);
+    if (!tiles) await expect(card.locator(".codex-visualization-icon")).toBeVisible();
+    if (tiles) await expect(thumbs.first()).toHaveJSProperty("naturalWidth", 192 * tiles);
+    if (tiles === 2) {
+      expect((await thumbs.nth(0).boundingBox())!.x).toBeLessThan((await thumbs.nth(1).boundingBox())!.x);
+      await expect(thumbs.nth(0)).toHaveCSS("object-position", "0% 50%");
+      await expect(thumbs.nth(1)).toHaveCSS("object-position", "100% 50%");
+    }
+  }
+  expect(relay.commands.filter(command => command.type === "get_file_preview")).toHaveLength(0);
+  await page.getByRole("button", { name: "两张图", exact: true }).click();
+  const read = () => relay.commands.find(command => command.type === "get_file_preview");
+  await expect.poll(() => read()?.path).toBe(files[1].path);
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(read()!.request_id),
+    path: files[1].path, format: "html", content: "<h1>原始报告</h1>", size: 21 });
+  await expect(page.frameLocator('iframe[title="HTML 交互预览"]').getByRole("heading", { name: "原始报告" }))
+    .toBeVisible();
 });
 
 test("Codex file citations stay inline and open PDF or GIF artifacts", async ({

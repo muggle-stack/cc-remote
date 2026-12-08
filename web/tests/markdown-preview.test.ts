@@ -992,7 +992,8 @@ $$`,
   assert.match(codexVisualizationMarkup, /codex-visualization-card/,
     "Codex visualize directives need a native artifact entry");
   assert.match(codexVisualizationMarkup, /双轮足结构草图/);
-  assert.match(codexVisualizationMarkup, /HTML 可视化/);
+  assert.match(codexVisualizationMarkup, /codex-visualization-icon/);
+  assert.doesNotMatch(codexVisualizationMarkup, /HTML 可视化/);
   assert.match(codexVisualizationMarkup, /请确认结构方向/);
   assert.doesNotMatch(codexVisualizationMarkup, /visualize|\/Volumes\/MuggleSSD/,
     "visualize wire text and private absolute paths must not leak into prose");
