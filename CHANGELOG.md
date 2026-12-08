@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v5.3.63
+
+Add pinned Q&A and keep pins through reauthentication. Improve Claude and
+Codex message delivery, steering, and history restoration. Fix Claude background
+agent details and clear quota notices when the same agent resumes. Wire protocol v98.
+
+See the bilingual [release notes](docs/releases/v5.3.63.md).
+
 ## v5.3.62
 
 Device updates can proceed when an accepted Codex side-chat callback has
