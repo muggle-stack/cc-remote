@@ -986,6 +986,7 @@ test("turn regressions wait for the focused Codex state before sending a draft",
 
   relay.emit({ type: "state", sid, state: "idle", seq: 6 });
   await expect(input).toHaveAttribute("placeholder", "输入 / 命令，$ Skill");
+  await expect(composer.getByRole("button", { name: "发送", exact: true })).toBeEnabled();
   await input.press("Enter");
   await expect.poll(sends).toEqual([
     expect.objectContaining({ type: "steer", sid }),

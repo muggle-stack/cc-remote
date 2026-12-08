@@ -32,6 +32,7 @@ import {
   useState,
 } from "react";
 import { RelayWs, sessionScopeKey, type EventOwnership } from "./ws";
+import { useAntigravityQuota } from "./antigravity-quota";
 import { DeviceViewCache } from "./device-view-cache";
 import type { QueryAcceptanceResult } from "./outbox";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
@@ -149,14 +150,14 @@ import {
   withoutForkFocusPlaceholder,
 } from "./session-worktree";
 import { matchesBtwRequest,
-  normalizeEngine, type Snapshot, type QueryImg,
+  normalizeEngine, isCodeOnlyEngine, type Snapshot, type QueryImg,
   type QueryFile, type SessionInfo, type PermissionMode,
   type CodexWebSearchMode, type PermissionProfileInfo,
   type CodexServiceTier, type CollaborationModeName,
   type Engine, type Space,
   type SessionControl, type History,
   sessionControlLocksInput } from "./protocol";
-import type { EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
+import type { AntigravityAuthMethod, EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
 import { isMarkdownPath } from "./preview-path";
 import { parseGitDiff } from "./diff";
 import {
@@ -347,6 +348,9 @@ const WorkArtifactsSheet = lazy(() => import("./components/WorkArtifactsSheet").
 const CapabilitiesSheet = lazy(() => import("./components/CapabilitiesSheet").then(
   ({ CapabilitiesSheet: Sheet }) => ({ default: Sheet }),
 ));
+const CenteredSheet = lazy(() => import("./components/CenteredSheet").then(
+  ({ CenteredSheet: Sheet }) => ({ default: Sheet }),
+));
 const AgentDetailController = lazy(() => import("./components/AgentDetailController").then(
   ({ AgentDetailController: Controller }) => ({ default: Controller }),
 ));
@@ -523,6 +527,10 @@ export default function App() {
   const [workManagerOpen, setWorkManagerOpen] = useState(false);
   const [workArtifactsOpen, setWorkArtifactsOpen] = useState(false);
   const [capabilitiesOpen, setCapabilitiesOpen] = useState(false);
+  const [geminiLogin, setGeminiLogin] = useState<{
+    device: string; request: string | null; starting: boolean;
+    methods: AntigravityAuthMethod[]; signedIn?: boolean; error?: string | null;
+  } | null>(null);
   const [capabilitiesKind, setCapabilitiesKind] = useState<EngineCapabilityKind | "all">("all");
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
@@ -620,6 +628,8 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const wsRef = useRef<RelayWs | null>(null);
+  const { view: geminiQuota, request: requestGeminiQuota, reset: resetGeminiQuota,
+    accept: acceptGeminiQuota } = useAntigravityQuota(machineId, wsRef);
   const webUpdate = useWebUpdate(authed, state.connState, () => {
     if (artifactDirtyRef.current) return "Markdown 有未保存的修改，请先保存或放弃修改，再更新页面。";
     if (asyncQuestions.hasDrafts || composerDraftsRef.current.hasDrafts || btwDraftsRef.current.hasDrafts
@@ -1010,7 +1020,7 @@ export default function App() {
       session => session.session_id === departing.focusedSid);
     if (authed && remoteDevices.some(device => device.machine_id === previous)) {
       deviceViewsRef.current.remember(previous,
-        departingSession?.engine === "codex" || departingSession?.engine === "dsh"
+        departingSession?.engine === "codex" || departingSession?.engine === "dsh" || departingSession?.engine === "antigravity"
           ? departingSession.engine : "claude",
         departingSession?.space === "work" ? "work" : "code", departing);
     }
@@ -1104,7 +1114,7 @@ export default function App() {
   const pinsShowing = !!pinScope && pinnedPanel?.scope === pinScope && rightView === "pins";
   // DSH forks persist natively and cannot yet be deleted. Keep the side-chat
   // implementation dormant, including any retained panel visibility.
-  const btwPanelKey = visibleParentSid && engine !== "dsh"
+  const btwPanelKey = visibleParentSid && !isCodeOnlyEngine(engine)
     ? btwPanelScopeKey(machineId, space, engine, visibleParentSid) : null;
   const btwPanelVisible = !!btwPanelKey && btwPanelScopes.includes(btwPanelKey);
   const btwPanelVisibleRef = useRef(btwPanelVisible);
@@ -1298,6 +1308,10 @@ export default function App() {
     && !knownClaudeProfileIds.has(newChatClaudeProfileId);
   const newChatProfileId = engine === "codex"
     ? newChatCodexProfileId : newChatClaudeProfileId;
+  const newChatAntigravityModel = engine === "antigravity" ? state.newChat?.model : undefined;
+  const antigravityCatalog = engine === "antigravity" && state.antigravityCatalog?.cwd === newChatCwd
+    && (state.antigravityCatalog?.model ?? null) === (newChatAntigravityModel ?? null)
+    ? state.antigravityCatalog : undefined;
   const newChatCatalogScopeKey = modelCatalogScopeKey(
     engine, newChatProfileId);
   const newChatCatalog = catalogForEngineProfile(
@@ -1329,20 +1343,26 @@ export default function App() {
   const focusedSession = state.sessions.find(
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
-  const focusedEngine = (focusedSession?.engine ?? engine) as "claude" | "codex" | "dsh";
+  const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
   const turnPins = usePinnedTurns(pinScope, pinSources, focusedEngine);
+  useEffect(() => {
+    if (authed && ownsDeviceState && engine === "antigravity"
+        && state.connState === "connected" && state.wrapperOnline) requestGeminiQuota();
+  }, [authed, ownsDeviceState, engine, state.connState, state.wrapperOnline, requestGeminiQuota]);
   useEffect(() => {
     if (space !== "code" || state.connState !== "connected" || !state.wrapperOnline) return;
     if (!historyView.turns.some((turn) => turn.sourceThreadId?.startsWith("ccr:")
       || turn.sessionMessages?.some((receipt) => receipt.threadId.startsWith("ccr:"))
       || turn.blocks.some((block) => block.kind === "tool" && (block.tool.includes("cc_remote_messages")
         || block.tool === "mcp__cc-remote-ask__send_message")))) return;
-    const other = focusedEngine === "codex" ? "claude" : "codex";
-    const key = `code:${other}`;
-    if (!prefetchedSurfacesRef.current.has(key) && wsRef.current?.sendListSessions(other, "code")) {
-      prefetchedSurfacesRef.current.add(key);
+    for (const other of ["claude", "codex", "antigravity"] as const) {
+      if (other === focusedEngine || (other === "antigravity" && !state.antigravityAvailable)) continue;
+      const key = `code:${other}`;
+      if (!prefetchedSurfacesRef.current.has(key) && wsRef.current?.sendListSessions(other, "code")) {
+        prefetchedSurfacesRef.current.add(key);
+      }
     }
-  }, [space, focusedEngine, historyView.turns, state.connState, state.wrapperOnline]);
+  }, [space, focusedEngine, historyView.turns, state.connState, state.wrapperOnline, state.antigravityAvailable]);
   useEffect(() => {
     if (!focusedSid || state.newChat) {
       archivedBrowseRef.current = null;
@@ -1389,7 +1409,7 @@ export default function App() {
   const focusedCatalog = catalogForEngineProfile(
     state.catalog, focusedEngine, focusedAccountProfileId,
     space === "code" ? focusedSession?.cwd || currentCwd : undefined,
-    focusedEngine === "codex" ? focusedSid : undefined);
+    focusedEngine === "codex" || focusedEngine === "antigravity" ? focusedSid : undefined);
   const completedGoalRetired = completedGoalHasNewerUserTurn(
     rt.goal, rt.turns,
   ) || completedGoalHasNewerUserTurn(rt.goal, historyView.turns);
@@ -1430,7 +1450,7 @@ export default function App() {
   const requestFocusedModels = () => wsRef.current?.sendGetModels(
     focusedEngine, focusedEngine === "claude" && space === "code" ? capabilityCwd : undefined,
     focusedCodexProfileId, focusedClaudeProfileId,
-    focusedEngine === "codex" ? focusedSid : undefined);
+    focusedEngine === "codex" || focusedEngine === "antigravity" ? focusedSid : undefined);
   const focusedComposerDraftKey = composerDraftKey(
     machineId, space, focusedEngine, focusedSid ?? "",
   );
@@ -1549,7 +1569,7 @@ export default function App() {
   }, [authed, focusedEngine, focusedSid, machineId, state.connState, state.wrapperOnline, state.newChat]);
 
   useEffect(() => {
-    if (focusedEngine === "dsh" || !authed || !focusedSid || !focusedGoalScopeKey || state.newChat
+    if (isCodeOnlyEngine(focusedEngine) || !authed || !focusedSid || !focusedGoalScopeKey || state.newChat
         || archivedBrowse
         || state.connState !== "connected" || !state.wrapperOnline) {
       return;
@@ -2052,7 +2072,7 @@ export default function App() {
         .find((session) => session.session_id === sid);
     const scope: HistoryPageCacheScope = {
       machineId,
-      engine: listed?.engine === "codex" || listed?.engine === "claude" || listed?.engine === "dsh"
+      engine: listed?.engine === "codex" || listed?.engine === "claude" || listed?.engine === "dsh" || listed?.engine === "antigravity"
         ? listed.engine : fallbackEngine,
       space: listed?.space === "work" || listed?.space === "code"
         ? listed.space : fallbackSpace,
@@ -2208,9 +2228,10 @@ export default function App() {
     if (!request) return;
     wsRef.current?.sendGetModels(
       request.engine, request.cwd,
-      request.codexProfileId, request.claudeProfileId);
+      request.codexProfileId, request.claudeProfileId, undefined, newChatAntigravityModel);
   }, [
     engine,
+    newChatAntigravityModel,
     newChatCwd,
     newChatClaudeProfileId,
     newChatClaudeProfileMissing,
@@ -2240,13 +2261,14 @@ export default function App() {
     state.newChat,
   ]);
   useEffect(() => {
-    if (state.newChat || state.connState !== "connected" || !state.wrapperOnline) return;
+    if (state.newChat || state.connState !== "connected" || !state.wrapperOnline
+        || (focusedEngine === "antigravity" && !focusedSid)) return;
     wsRef.current?.sendGetModels(
       focusedEngine,
       focusedEngine === "claude" && space === "code" ? capabilityCwd : undefined,
       focusedCodexProfileId,
       focusedClaudeProfileId,
-      focusedEngine === "codex" ? focusedSid : undefined);
+      focusedEngine === "codex" || focusedEngine === "antigravity" ? focusedSid : undefined);
   }, [
     capabilityCwd,
     focusedSid,
@@ -2355,7 +2377,7 @@ export default function App() {
 
   const focusListedSession = useCallback((selected: SessionInfo) => {
     const selectedEngine: Engine = selected.engine === "codex"
-      || selected.engine === "claude" || selected.engine === "dsh"
+      || selected.engine === "claude" || selected.engine === "dsh" || selected.engine === "antigravity"
       ? selected.engine : engineRef.current;
     const selectedSpace: Space = selected.space === "work"
       || selected.space === "code"
@@ -2501,8 +2523,9 @@ export default function App() {
 
   // Engine and Work/Code switches are navigation. Each surface restores the
   // session that was last open there instead of silently starting a new one.
-  const toggleEngine = (nextEngine: Engine) => {
-    if (nextEngine === engine || !confirmArtifactDiscard()) return;
+  const toggleEngine = useCallback((nextEngine: Engine) => {
+    if (nextEngine === engine || (nextEngine === "antigravity" && !state.antigravityAvailable)
+        || !confirmArtifactDiscard()) return;
     cancelPendingNotificationTarget();
     const nextSpace = spacesByEngineRef.current[nextEngine];
     pendingCreateRef.current = null;
@@ -2517,10 +2540,17 @@ export default function App() {
     setEngine(nextEngine);
     setSpace(nextSpace);
     if (isMobile()) setSidebarOpen(false);
-  };
+  }, [engine, state.antigravityAvailable, confirmArtifactDiscard, cancelPendingNotificationTarget,
+    prepareSurfaceSwitch, setSidebarOpen]);
+
+  // A saved Gemini view can be restored after reconnect. A different device
+  // must confirm its own opt-in before showing the engine as selectable.
+  useEffect(() => {
+    if (engine === "antigravity" && state.antigravityAvailable === false) toggleEngine("claude");
+  }, [engine, state.antigravityAvailable, toggleEngine]);
 
   const switchSpace = (next: Space) => {
-    if ((engine === "dsh" && next !== "code") || next === space || !confirmArtifactDiscard()) return;
+    if ((isCodeOnlyEngine(engine) && next !== "code") || next === space || !confirmArtifactDiscard()) return;
     cancelPendingNotificationTarget();
     pendingCreateRef.current = null;
     setCreateError(null);
@@ -2623,6 +2653,25 @@ export default function App() {
         },
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
+          if (acceptGeminiQuota(ws, msg)) return;
+          if (msg.type === "antigravity_auth_result") {
+            setGeminiLogin(current => current?.device === machineId && current.request === msg.request_id
+              ? { ...current, request: null, methods: msg.methods, signedIn: msg.signed_in, error: msg.error }
+              : current);
+            if (msg.signed_in) {
+              resetGeminiQuota();
+              if (engineRef.current === "antigravity") {
+                requestGeminiQuota(ws);
+                const { newChat, focusedSid } = stateRef.current;
+                if (newChat) {
+                  ws.sendGetModels("antigravity", newChat.cwd, undefined, undefined, undefined, newChat.model);
+                } else if (focusedSid?.startsWith("agy@")) {
+                  ws.sendGetModels("antigravity", undefined, undefined, undefined, focusedSid);
+                }
+              }
+            }
+            return;
+          }
           if (directoryListenerRef.current?.(msg)) return;
           rewind.onEventRef.current(msg);
           if (turnFileRequestsRef.current.accept(msg)) return;
@@ -3908,7 +3957,7 @@ export default function App() {
             // not start a second app-server and the user's first toggle is fast.
             const siblingSpace: Space = listedSpace === "work" ? "code" : "work";
             const siblingKey = `${siblingSpace}:${msg.engine}`;
-            if (msg.engine !== "dsh" && !prefetchedSurfacesRef.current.has(siblingKey)) {
+            if (!isCodeOnlyEngine(msg.engine) && !prefetchedSurfacesRef.current.has(siblingKey)) {
               prefetchedSurfacesRef.current.add(siblingKey);
               ws.sendListSessions(msg.engine, siblingSpace);
             }
@@ -4128,6 +4177,7 @@ export default function App() {
             }
           }
           if (msg.type === "wrapper_reconnected") {
+            if (engineRef.current === "antigravity") requestGeminiQuota(ws);
             skillCatalogsRef.current = {};
             setSkillCatalogs({});
             setSkillCatalogErrors({});
@@ -4150,6 +4200,7 @@ export default function App() {
           // Refresh from wrapper-owned live/transcript usage. Automatic reads
           // never issue Claude's optional native control request or use model tokens.
           if (msg.type === "turn_end" && msg.sid) {
+            if (engineRef.current === "antigravity" && msg.sid.startsWith("agy@")) requestGeminiQuota(ws);
             const runtime = stateRef.current.runtimes[msg.sid];
             if (!runtime?.contextRequestId
                 && !runtime?.contextRefreshDeferred) {
@@ -4176,6 +4227,7 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "conn", connState: s, detail });
           if (s !== "connected") {
+            resetGeminiQuota();
             turnFileRequestsRef.current.clear();
             goalApiRef.current?.reset();
             dshApi.reset();
@@ -4296,6 +4348,7 @@ export default function App() {
         },
         onWrapperGenerationChanged: () => {
           if (!acceptsLifecycle()) return;
+          resetGeminiQuota();
           turnFileRequestsRef.current.clear();
           setAgentPanel(null);
           agentDetailListenerRef.current.clear();
@@ -4359,6 +4412,7 @@ export default function App() {
     };
   }, [
     acceptSkillCatalog,
+    acceptGeminiQuota,
     asyncQuestions,
     dshApi,
     authed,
@@ -4372,7 +4426,9 @@ export default function App() {
     pinAccount,
     persistGoalUiPreferences,
     requestHistory,
+    requestGeminiQuota,
     requestSkillCatalog,
+    resetGeminiQuota,
     sendContextRequestTo,
     setBtwOpeningFor,
     setSidebarOpen,
@@ -4444,7 +4500,7 @@ export default function App() {
     if (latest && (latest.session_id !== state.focusedSid || resumeRequired)) {
       dispatch({ type: "exit_new_chat" });
       dispatch({ type: "focus_session", sid: latest.session_id });
-      const latestEngine = (latest.engine as "claude" | "codex" | "dsh") || engineRef.current;
+      const latestEngine = (latest.engine as Engine) || engineRef.current;
       wsRef.current.setFocusedSid(latest.session_id, latestEngine, spaceRef.current);
       requestHistory(
         latest.session_id, undefined, HISTORY_INITIAL_PAGE);
@@ -4685,7 +4741,8 @@ export default function App() {
   }, [authed, setSidebarOpen]);
 
   const setPerm = useCallback((perm: string) => {
-    if (focusedEngine === "dsh" && focusedSid) wsRef.current?.sendDshControl(focusedSid, "permission", perm);
+    if (focusedEngine === "antigravity" && focusedSid) wsRef.current?.sendAntigravityOption(focusedSid, "mode", perm);
+    else if (focusedEngine === "dsh" && focusedSid) wsRef.current?.sendDshControl(focusedSid, "permission", perm);
     else wsRef.current?.sendSetPerm(perm);
   }, [focusedEngine, focusedSid]);
 
@@ -4706,6 +4763,8 @@ export default function App() {
         }
         const modes = focusedEngine === "dsh"
           ? (rt.dsh?.permissions ?? []).filter(p => p.value !== "custom").map(p => p.value)
+          : focusedEngine === "antigravity"
+          ? (rt.antigravity?.options.find(option => option.category === "mode")?.choices ?? []).map(choice => choice.value)
           : permsFor(focusedEngine).map((p) => p.id);
         if (!modes.length) return;
         const current = modes.indexOf(rt.perm);
@@ -4715,7 +4774,7 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [authed, focusedSid, rt.perm, rt.collaborationMode, rt.control,
-    rt.external, rt.dsh?.permissions, focusedEngine, setPerm]);
+    rt.external, rt.dsh?.permissions, rt.antigravity?.options, focusedEngine, setPerm]);
 
   const requestHistoryTurnDetail = useCallback((
     displayTurnId: string, before?: string | null,
@@ -5523,7 +5582,7 @@ export default function App() {
                             permissionMode?: PermissionMode,
                             permissionProfile?: string,
                             webSearch?: CodexWebSearchMode,
-                            serviceTier?: CodexServiceTier, dshPermission?: string): boolean => {
+                            serviceTier?: CodexServiceTier, nativeMode?: string): boolean => {
     if (!wsRef.current || !state.newChat || newChatCodexProfileMissing
         || newChatClaudeProfileMissing
         || restoringSurfaceScope === activeScopeKey) {
@@ -5553,7 +5612,7 @@ export default function App() {
       } : undefined,
       engine === "claude" ? newChatClaudeProfileId : undefined,
       engine === "dsh" ? newChatDshPreset ?? undefined : undefined,
-      engine === "dsh" ? dshPermission : undefined);
+      isCodeOnlyEngine(engine) ? nativeMode : undefined);
     if (queued) {
       pendingCreateRef.current = msg_id;
       createRequestsRef.current.set(msg_id, {
@@ -5625,10 +5684,12 @@ export default function App() {
     wsRef.current?.sendInterrupt();
   };
   const setModel = (model: string) => {
-    wsRef.current?.sendSetModel(model);
+    if (focusedEngine === "antigravity" && focusedSid) wsRef.current?.sendAntigravityOption(focusedSid, "model", model);
+    else wsRef.current?.sendSetModel(model);
   };
   const setEffort = (effort: string) => {
-    if (focusedEngine === "dsh" && focusedSid) wsRef.current?.sendDshControl(focusedSid, "effort", effort);
+    if (focusedEngine === "antigravity" && focusedSid) wsRef.current?.sendAntigravityOption(focusedSid, "thought_level", effort);
+    else if (focusedEngine === "dsh" && focusedSid) wsRef.current?.sendDshControl(focusedSid, "effort", effort);
     else wsRef.current?.sendSetEffort(effort);
   };
   const setAutoCompact = (selection: AutoCompactSelection): boolean => (
@@ -6309,6 +6370,9 @@ export default function App() {
   const effectiveState = mergeSessionActivityState(
     focusedSessionState, rt.state, rt.mirroredRunning,
   ) ?? rt.state;
+  const waitingForSubagents = focusedEngine === "antigravity" && rt.geminiWaitingForSubagents;
+  const protectBackgroundSubagents = focusedEngine === "antigravity"
+    && rt.backgroundProcesses.some(item => item.processKind === "agent" && item.status === "running");
   const dshConnectionError = focusedEngine === "dsh" && !state.newChat
     && rt.dsh?.connected === false ? rt.dsh.error ?? null : null;
   const focusedDshPresetId = space === "code" && focusedEngine === "dsh" && !state.newChat
@@ -6384,7 +6448,7 @@ export default function App() {
         onNew={(profileId) => { if (!confirmArtifactDiscard()) return; clearForkFocusLease(false); cancelPendingNotificationTarget(); pendingCreateRef.current = null; setCreateError(null); setStatusOpenSid(null); setNewChatAutoFocus(true); setRestoringSurfaceScope(null); wsRef.current?.setFocusedSid(null); dispatch({ type: "enter_new_chat", cwd: "~", cwdSource: "default", claudeProfileId: engine === "claude" ? profileId ?? newChatClaudeProfileId : null, codexProfileId: engine === "codex" ? profileId ?? newChatCodexProfileId : null }); if (isMobile()) setSidebarOpen(false); }}
         onNewInDir={(cwd, profileId) => { if (!confirmArtifactDiscard()) return; clearForkFocusLease(false); cancelPendingNotificationTarget(); pendingCreateRef.current = null; setCreateError(null); setStatusOpenSid(null); setNewChatAutoFocus(true); setRestoringSurfaceScope(null); wsRef.current?.setFocusedSid(null); dispatch({ type: "enter_new_chat", cwd, cwdSource: "explicit", claudeProfileId: engine === "claude" ? profileId ?? newChatClaudeProfileId : null, codexProfileId: engine === "codex" ? profileId ?? newChatCodexProfileId : null }); if (isMobile()) setSidebarOpen(false); }}
         onDirectoryAction={(cwd, action, profileId) => {
-          if (engine === "dsh") return;
+          if (engine !== "claude" && engine !== "codex") return;
           setDirectoryScope({ cwd, action, profile_id: profileId, engine, machineId });
         }}
         onClose={() => setSidebarOpen(false)}
@@ -6503,8 +6567,9 @@ export default function App() {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
           <SessionStatus state={dshConnectionError ? "reconnecting" : effectiveState}
+            waitingForSubagents={waitingForSubagents}
             awaitingConfirmation={!!rt.pendingQuestion?.model_fallback} />
-          {space === "code" && focusedEngine !== "dsh" && (
+          {space === "code" && !isCodeOnlyEngine(focusedEngine) && (
             focusedSid && !state.newChat && !archivedBrowse ? (
               <TerminalControl control={rt.control} engine={focusedEngine}
                 availability={state.connState !== "connected" || !state.wrapperOnline
@@ -6522,7 +6587,7 @@ export default function App() {
             <Icon name="devices" size={18} />
             <span>{activeDevice?.label ?? machineId}</span><i />
           </button>
-          <EngineSelector engine={engine} onChange={toggleEngine} />
+          <EngineSelector engine={engine} antigravityAvailable={state.antigravityAvailable} onChange={toggleEngine} />
           <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="settings" /></span>}><HeaderMenu
             engine={engine}
             appearance={appearance}
@@ -6540,6 +6605,11 @@ export default function App() {
               if (pinsShowing) hidePinnedTurns();
               setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "subagents" } });
             } : undefined}
+            onOpenGeminiAuth={engine === "antigravity" && activeDeviceOnline ? () => {
+              const request = wsRef.current?.sendAntigravityAuth() ?? null;
+              setGeminiLogin({ device: machineId, request, starting: false, methods: [],
+                error: request ? null : "暂时无法连接 Gemini 运行设备。" });
+            } : undefined}
             onOpenUsageActivity={openUsageActivity}
             onOpenBtw={btwPanelKey && !archivedBrowse ? () => openBtw() : undefined}
             onOpenPins={pinScope ? openPinnedTurns : undefined}
@@ -6550,6 +6620,30 @@ export default function App() {
             onLogout={() => void logout()}
           /></Suspense>
         </header>
+        {engine === "antigravity" && geminiLogin?.device === machineId && <Suspense fallback={null}>
+          <CenteredSheet open label="Gemini 登录" minimumHeight={160} onClose={() => setGeminiLogin(null)}>
+            <div className="sheet-scroll">
+              <p className="capabilities-note" role="status">
+                {!activeDeviceOnline ? "Gemini 运行设备已断开。"
+                  : geminiLogin.request ? (geminiLogin.starting
+                    ? "请在运行 Gemini 的设备上完成浏览器验证。" : "正在查询本机登录方式…")
+                  : geminiLogin.error ?? (geminiLogin.signedIn ? "Gemini 登录成功。"
+                    : geminiLogin.methods.length ? "选择账号类型，登录页将在运行设备上打开。"
+                      : "本机 agy 未提供浏览器登录。可在运行设备上执行 agy acp --login。")}
+              </p>
+              {geminiLogin.methods.map(method => <button key={method} type="button" className="cmd"
+                disabled={!!geminiLogin.request || !activeDeviceOnline}
+                onClick={() => {
+                  const request = wsRef.current?.sendAntigravityAuth(method) ?? null;
+                  if (request) resetGeminiQuota();
+                  setGeminiLogin({ ...geminiLogin, request, starting: true, signedIn: false,
+                    error: request ? null : "暂时无法连接 Gemini 运行设备。" });
+                }}>
+                <span>{method === "oauth-personal" ? "Google 个人账号" : "Gemini Enterprise 账号"}</span>
+              </button>)}
+            </div>
+          </CenteredSheet>
+        </Suspense>}
         {appUpdateOpen && <Suspense fallback={null}><AppUpdateSheet updates={appUpdates} serverUpdates={serverUpdates}
           deviceName={activeDevice?.label ?? machineId} webUpdate={webUpdate}
           sessions={ownsDeviceState ? state.sessions : undefined}
@@ -6569,6 +6663,8 @@ export default function App() {
             editPrompt={editPrompt} onEditConsumed={() => setEditPrompt(null)}
             dshPresets={state.dshPresets} dshPermissions={state.dshPermissions}
             dshError={state.dshError}
+            antigravity={antigravityCatalog}
+            antigravityQuota={geminiQuota} onAntigravityQuotaOpen={requestGeminiQuota}
             dshPreset={newChatDshPreset}
             onPickDshPreset={value => setDshPresetSelection({ scope: activeScopeKey, value })}
             controlScopeKey={`${activeScopeKey}\u0000${newChatProfileId ?? "__default__"}`}
@@ -6599,8 +6695,8 @@ export default function App() {
               }
             }}
             onRequestModels={() => wsRef.current?.sendGetModels(
-              engine, engine === "claude" && space === "code" ? state.newChat?.cwd : undefined,
-              newChatCodexProfileId, newChatClaudeProfileId)}
+              engine, (engine === "claude" || engine === "antigravity") && space === "code" ? state.newChat?.cwd : undefined,
+              newChatCodexProfileId, newChatClaudeProfileId, undefined, newChatAntigravityModel)}
             model={state.newChat.model}
             effort={state.newChat.effort}
             autoCompact={{
@@ -6658,13 +6754,15 @@ export default function App() {
                 const session = findMessageSession(nativeId);
                 return { title: relatedSessionTitle(session, nativeId), available: !!session,
                   account: session?.claude_profile_id ?? session?.codex_profile_id
-                    ?? (session?.session_id.includes("@") ? session.session_id.split("@")[0] : undefined) };
+                    ?? (session?.engine !== "antigravity" && session?.session_id.includes("@")
+                      ? session.session_id.split("@")[0] : undefined) };
               }}
               onOpenSession={space === "code" ? (nativeId) => {
                 const session = findMessageSession(nativeId);
                 if (!session || !confirmArtifactDiscard()) return;
                 cancelPendingNotificationTarget();
-                const targetEngine = session.engine === "codex" ? "codex" : "claude";
+                const targetEngine = session.engine === "antigravity" || session.engine === "codex"
+                  ? session.engine : "claude";
                 if (targetEngine !== engine) {
                   // Select the exact linked session, not the other engine's
                   // remembered/latest chat. Use the normal navigation path.
@@ -6731,13 +6829,14 @@ export default function App() {
                 itemId: planProgress.block.item_id,
               } : null}
               activeTurnId={activeTurnId}
+              waitingForSubagents={waitingForSubagents}
               ambiguousActiveTurnIds={ambiguousActiveTurnIds}
               sessionRunning={focusedEngine === "codex" && activeDeviceOnline
                 && !archivedBrowse && rt.state === "running"}
               onOpenAgent={space === "code"
                 ? openAgentDetail : undefined}
               onFork={!historyView.recovering && !archivedBrowse
-                  && space === "code"
+                  && space === "code" && focusedEngine !== "antigravity"
                 ? forkFromTurn : undefined} /></Suspense>
 
             <Suspense fallback={((!archivedBrowse
@@ -6751,7 +6850,7 @@ export default function App() {
                 disabled={!state.wrapperOnline || !rt.dsh?.connected || !rt.dsh.commands.some(c => c.name === "goal")}
                 onOpen={() => setGoalUi({ open: true })} onClose={() => setGoalUi({ open: false })}
                 onAction={action => dshApi.goal(focusedSid!, action)} />}
-              {focusedEngine !== "dsh" && <GoalPanel engine={focusedEngine} goal={rt.goal}
+              {(focusedEngine === "claude" || focusedEngine === "codex") && <GoalPanel engine={focusedEngine} goal={rt.goal}
                 revealed={!archivedBrowse && !!goalUi?.revealed}
                 open={!archivedBrowse && !!goalUi?.open}
                 key={focusedGoalScopeKey}
@@ -6821,12 +6920,17 @@ export default function App() {
                 errorRevision={`${state.connState}:${state.wrapperOnline}:${state.bannerRevision}`}
                 header={rt.pendingQuestion.header}
                 question={rt.pendingQuestion.question}
+                approvalDiff={rt.pendingQuestion.approval_diff}
                 planDocument={rt.pendingQuestion.plan_document}
                 options={rt.pendingQuestion.options}
                 allowText={rt.pendingQuestion.allow_text}
                 secret={rt.pendingQuestion.secret}
                 multiSelect={rt.pendingQuestion.multi_select}
                 questions={rt.pendingQuestion.questions}
+                dismissActions={rt.pendingQuestion.dismiss_actions}
+                onDismiss={(action) => !!focusedSid && !!rt.pendingQuestion
+                  && (wsRef.current?.sendAnswerQuestion(
+                    focusedSid, rt.pendingQuestion.ask_id, undefined, undefined, action) ?? false)}
                 onAnswers={(answers) => {
                   const question = rt.pendingQuestion;
                   if (!focusedSid || !question) return false;
@@ -6879,6 +6983,7 @@ export default function App() {
             <Composer maintenance={appUpdates.maintenance} voiceEnabled={voiceConfig?.transcription}
           snowEffect={appearance.snowEffect}
           dsh={rt.dsh}
+          antigravity={rt.antigravity}
           dshSid={focusedSid ?? undefined}
           readDsh={dshApi.read}
           dshCommandResult={rt.dshCommandResult}
@@ -6900,6 +7005,8 @@ export default function App() {
           state={focusedEngine === "codex" ? codexComposerState(rt) : rt.state}
           retainedState={focusedEngine === "codex" && rt.awaitingFocusState
             ? retainedCodexComposerState(rt) : undefined}
+          waitingForSubagents={waitingForSubagents}
+          protectBackgroundSubagents={protectBackgroundSubagents}
           catalog={focusedCatalog}
           onRequestModels={requestFocusedModels}
           connState={state.connState}
@@ -6971,7 +7078,8 @@ export default function App() {
             ? (maxTokens) => wsRef.current?.sendCodexContext(focusedSid, maxTokens) ?? false : undefined}
           onGoal={runGoal}
           onStatus={openStatus}
-          onRefreshUsage={refreshStatus}
+          onRefreshUsage={focusedEngine === "antigravity" ? requestGeminiQuota : refreshStatus}
+          antigravityQuota={geminiQuota}
           onReview={(target, value) => {
             if (focusedSid) wsRef.current?.sendStartReview(focusedSid, target, value);
           }}
@@ -7362,7 +7470,7 @@ export default function App() {
         open={capabilitiesOpen && capabilitiesScope !== null}
         engine={capabilitiesScope?.engine ?? engine}
         activeKind={capabilitiesKind}
-        readOnly={space === "work"}
+        readOnly={space === "work" || capabilitiesScope?.engine === "antigravity"}
         report={capabilitiesScope ? capabilitiesByScope[capabilitiesScope.key] ?? null : null}
         loading={capabilitiesLoading}
         onKindChange={setCapabilitiesKind}

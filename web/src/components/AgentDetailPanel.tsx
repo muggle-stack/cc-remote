@@ -110,7 +110,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         {run.status === "succeeded" && blocks.length > 0 && (
           <div className="turn-done-mark">
             <EngineDone engine={engine} size={22}
-              label={`${engine === "codex" ? "Codex" : engine === "dsh" ? "DSH" : "Claude"} 子代理已完成`} />
+              label={`${engine === "antigravity" ? "Gemini" : engine === "codex" ? "Codex" : engine === "dsh" ? "DSH" : "Claude"} 子代理已完成`} />
           </div>
         )}
         {!run.loading && !run.error && blocks.length === 0 && !quotaNotice && (

@@ -1,3 +1,4 @@
+import type { Engine } from "../protocol";
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../icons";
@@ -10,7 +11,7 @@ import type { AppearanceController } from "../use-theme";
 const ThemePicker = lazy(() => import("./ThemePicker"));
 
 interface Props {
-  engine: "claude" | "codex" | "dsh";
+  engine: Engine;
   appearance: AppearanceController;
   boldText: boolean;
   onBoldText: (enabled: boolean) => void;
@@ -29,6 +30,7 @@ interface Props {
   pinnedTurnCount?: number;
   onOpenViewer?: () => void;
   onOpenDshTools?: () => void;
+  onOpenGeminiAuth?: () => void;
   onOpenArtifacts?: () => void;
   onOpenFiles?: () => void;
   onLogout: () => void;
@@ -67,6 +69,7 @@ export function HeaderMenu({
   onOpenFiles,
   onOpenArtifacts,
   onOpenDshTools,
+  onOpenGeminiAuth,
   onLogout,
 }: Props) {
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -211,13 +214,19 @@ export function HeaderMenu({
                 {onOpenDshTools && <button type="button" className="header-menu-item" onClick={() => {
                   close(); onOpenDshTools();
                 }}><Icon name="sliders" size={18} /><b>DSH 会话工具</b><Icon name="chevron-right" size={16} /></button>}
+                {onOpenGeminiAuth && <button ref={onOpenBtw || onOpenPins || onOpenViewer ? undefined : firstRef}
+                  type="button" className="header-menu-item" onClick={() => { close(); onOpenGeminiAuth(); }}>
+                  <Icon name="shield" size={18} />
+                  <b>Gemini 登录</b>
+                  <Icon name="chevron-right" size={16} />
+                </button>}
                 {onOpenArtifacts && <button type="button" className="header-menu-item" aria-label="打开 Artifacts" onClick={() => {
                   close(); onOpenArtifacts();
                 }}><Icon name="layers" size={18} />
                   <b>Artifacts</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {onOpenFiles && <button ref={onOpenBtw || onOpenPins || onOpenViewer ? undefined : firstRef} type="button"
+                {onOpenFiles && <button ref={onOpenBtw || onOpenPins || onOpenViewer || onOpenGeminiAuth ? undefined : firstRef} type="button"
                   className="header-menu-item" aria-label="打开会话文件" onClick={() => {
                     close();
                     onOpenFiles();
@@ -235,7 +244,7 @@ export function HeaderMenu({
                   <b>使用活动</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                <button ref={engine === "codex" || onOpenBtw || onOpenPins || onOpenViewer || onOpenFiles ? undefined : firstRef}
+                <button ref={engine === "codex" || onOpenBtw || onOpenPins || onOpenViewer || onOpenGeminiAuth || onOpenFiles ? undefined : firstRef}
                   type="button" className="header-menu-item"
                   onClick={() => setPage("notifications")}>
                   <Icon name="notify" size={18} />

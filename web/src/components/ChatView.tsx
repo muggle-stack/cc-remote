@@ -1,3 +1,4 @@
+import type { Engine } from "../protocol";
 import {
   lazy,
   Suspense,
@@ -27,14 +28,14 @@ import {
 import type {
   ProcessBlock, TextBlock, Turn,
 } from "../domain/conversation";
-import type { Space } from "../protocol";
+import { ENGINE_LABELS, type Space } from "../protocol";
 import type { SessionMessageNavigation } from "../session-messages";
 import type { LoadTurnFilePage } from "../turn-file-pages";
 import { MessageBlock } from "./MessageBlock";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
 import { TimedMessageTag } from "./TimedMessageTag";
-import { Icon, ClaudeMark, EngineWorking, EngineDone } from "../icons";
+import { Icon, ClaudeMark, EngineIcon, EngineWorking, EngineDone } from "../icons";
 import { useVoicePlayback } from "../use-voice-playback";
 import { PanelVisible } from "../right-panel-presentation";
 import { WorkingWord } from "./WorkingWord";
@@ -349,6 +350,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   onOpenAgent,
   sessionLink, onOpenSession, dshApi, onDshPlugin,
   activeTurnId = null,
+  waitingForSubagents = false,
   ambiguousActiveTurnIds = [],
   sessionRunning = false,
   initialReadingState, onReadingStateSave,
@@ -364,7 +366,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
   surface?: Space;
-  engine?: "claude" | "codex" | "dsh";
+  engine?: Engine;
   loading?: boolean;
   hasMore?: boolean;
   historyPagingReady?: boolean;
@@ -422,6 +424,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   /** Exact displayed row owned by the still-running native task. Runtime-only:
    * never infer this from array position, final text, or historical activity. */
   activeTurnId?: string | null;
+  waitingForSubagents?: boolean;
   /** More than one displayed row exactly aliases the active native owner.
    * Empty for idle/browse/missing-owner states, which must stay fail-closed. */
   ambiguousActiveTurnIds?: readonly string[];
@@ -2932,11 +2935,13 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       <div className={surface === "work"
         ? "thread-shell work-thread-shell" : "thread-shell"}>
         <div className="empty">
-          <div className="glyph"><ClaudeMark size={30} /></div>
+          <div className="glyph">{engine === "antigravity"
+            ? <EngineIcon engine={engine} size={30} /> : <ClaudeMark size={30} />}</div>
           <h2>{surface === "work" ? "工作区已就绪" : "已连接"}</h2>
           <p>{surface === "work"
             ? "添加资料并描述成果，我会把生成的文档和文件留在这项工作的私有目录。"
-            : <>发一条消息开始，或用 <code>/</code> 唤起命令面板（Plan mode、review、技能…）。</>}</p>
+            : engine === "antigravity" ? <>发一条消息开始，或用 <code>/</code> 查看 Gemini 命令。</>
+              : <>发一条消息开始，或用 <code>/</code> 唤起命令面板（Plan mode、review、技能…）。</>}</p>
         </div>
       </div>
     );
@@ -3045,7 +3050,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             const renderContinuationBoundary = (receipts: ProcessBlock[], startedTs?: number, standalone = false) => (
               <div className={`background-followup-boundary${standalone ? " turn-continuation" : ""}`}>
                 {receipts.map(renderAgentReturn)}
-                <span>{engine === "codex" ? "Codex 收到后台消息，继续处理" : engine === "dsh" ? "DeepSeek 继续处理" : "Claude 继续处理"}</span>
+                <span>{engine === "codex" ? "Codex 收到后台消息，继续处理"
+                  : `${engine === "dsh" ? "DeepSeek" : ENGINE_LABELS[engine]} 继续处理`}</span>
                 {startedTs != null && <time>{formatTime(startedTs)}</time>}
               </div>
             );
@@ -3067,9 +3073,10 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             const laterClaudeContinuation = engine === "claude" && lastContinuation
               && lastContinuation.startedTs != null && t.doneTs != null
               && lastContinuation.startedTs > t.doneTs;
+            const foregroundWaiting = waitingForSubagents && enclosingTaskActive;
             const terminalProblem = t.done && (!!t.interrupted || !!t.error)
               && !laterClaudeContinuation;
-            const working = !terminalProblem && (
+            const working = !terminalProblem && !foregroundWaiting && (
               enclosingTaskActive || !t.done || activeTimeline);
             // A source can positively report process presence while an
             // incomplete detail response contains only the final answer. Do
@@ -3196,7 +3203,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               <ProcessTimeline blocks={segment?.blocks ?? narrative.original}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
-                done={segment ? !continuing : t.done || !!lastContinuation}
+                done={foregroundWaiting || (segment ? !continuing : t.done || !!lastContinuation)}
                 active={activePhase === "process" && (segment ? continuing : !lastContinuation)} engine={engine}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}
@@ -3477,8 +3484,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               {showWorking && (
                 <div className="turn-working" role="status" aria-live="polite">
                   <EngineWorking engine={engine} size={24} />
-                  <span className="turn-working-tx">{t.progress ?? <WorkingWord
-                    scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
+                  <span className="turn-working-tx">{t.progress
+                    ?? <WorkingWord scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}

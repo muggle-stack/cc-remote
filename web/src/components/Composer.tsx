@@ -1,7 +1,9 @@
+import type { Engine } from "../protocol";
+import type { AntigravityQuotaView } from "../antigravity-quota";
 import type { DshRead } from "../dsh-api";
 import type { DshItem } from "../protocol";
 import { useDshReferences } from "./DshReferences";
-import type { DshState, DshCommandResult } from "../protocol";
+import type { AntigravityState, DshState, DshCommandResult } from "../protocol";
 import { dshCommandMatches } from "../dsh-commands";
 import {
   useCallback,
@@ -28,12 +30,14 @@ import { AttachmentPicker } from "./AttachmentPicker";
 import { parseContextCapacity } from "../codex-context";
 const CodexContextControl = lazy(() => import("./CodexContextControl"));
 import {
-  clientSlashesFor, parseSlash, routeComposerInput, slashToken,
+  clientSlashesFor, isClientSlash, isGeminiGoalCommand, parseSlash, routeComposerInput, slashToken,
   matchCommands, matchSkills, skillToken,
-  modelsFor, effortNameForDisplay, permsFor, dshPermissionLabel,
+  modelsFor, effortNameForDisplay, permsFor, dshPermissionLabel, antigravityPermissions, antigravityEfforts,
+  antigravityChoice, antigravityModelArgument,
   permissionProfileLabel, type Catalog,
 } from "../data";
 const CommandSheet = lazy(() => import("./CommandSheet").then(m => ({ default: m.CommandSheet })));
+const GeminiGoalDialog = lazy(() => import("./GeminiGoalDialog"));
 import { attachmentBytes, snapshotAttachmentFiles } from "../img";
 import { useAttachmentDrop } from "../use-attachment-drop";
 import { useClipboardPasteGuard } from "../use-clipboard-paste-guard";
@@ -84,6 +88,7 @@ interface Props {
   voiceEnabled?: boolean;
   snowEffect?: boolean;
   dsh?: DshState;
+  antigravity?: AntigravityState;
   dshSid?: string;
   readDsh?: DshRead;
   dshCommandResult?: DshCommandResult;
@@ -91,6 +96,8 @@ interface Props {
   draftKey: string;
   draftStore: ComposerDraftStore;
   backgroundTasks?: ReactNode;
+  waitingForSubagents?: boolean;
+  protectBackgroundSubagents?: boolean;
   surface?: "code" | "work";
   state: State | null;
   /** Last state available for rendering while the Wrapper confirms focus. */
@@ -121,7 +128,7 @@ interface Props {
   external?: boolean;
   takeoverPending?: boolean;
   takeoverMessage?: string | null;
-  engine?: "claude" | "codex" | "dsh";
+  engine?: Engine;
   archived?: boolean;
   catalog?: Catalog;   // engine-reported models and reasoning capabilities
   onRequestModels?: () => void;
@@ -155,6 +162,7 @@ interface Props {
   onGoal?: (args: string) => void;
   onStatus?: () => void;
   onRefreshUsage?: () => void;
+  antigravityQuota?: AntigravityQuotaView;
   onReview?: (
     target: "uncommittedChanges" | "baseBranch" | "commit" | "custom",
     value?: string,
@@ -211,6 +219,7 @@ export function Composer(p: Props) {
   // Only the modal pickers live in state now; the "/" command palette is a live
   // popover DERIVED from the composer text (no second input box).
   const [sheetKind, setSheetKind] = useState<"models" | "efforts" | "perms" | null>(null);
+  const [geminiGoalOpen, setGeminiGoalOpen] = useState(false);
   const openPermissions = () => {
     setSheetKind("perms");
     if (p.engine === "codex") p.onGetPermissionProfiles();
@@ -245,6 +254,7 @@ export function Composer(p: Props) {
     draftKeyRef.current = p.draftKey;
     setDraft(p.draftStore.get(p.draftKey));
     setSheetKind(null);
+    setGeminiGoalOpen(false);
     setCtxOpen(false);
     setUsageOpen(false);
     setAutoCompactOpen(false);
@@ -306,7 +316,8 @@ export function Composer(p: Props) {
   const stateSyncing = p.state === null;
   const displayedState = p.state ?? p.retainedState ?? null;
   const state = displayedState ?? "idle";
-  const busy = isComposerBusy(state);
+  const inputState = p.waitingForSubagents && state === "running" ? "idle" : state;
+  const busy = isComposerBusy(inputState);
   const offline = !p.wrapperOnline || p.connState !== "connected";
   const legacyControl = !p.control && p.external
     ? presentLegacyExternalControl(
@@ -387,7 +398,7 @@ export function Composer(p: Props) {
   // enabled Skill catalog. Both stop suggesting once arguments begin.
   const cmdToken = slashToken(input);
   const cmdMatches = cmdToken !== null
-    ? [...matchCommands(cmdToken, p.engine, p.surface ?? "code"), ...(p.engine === "dsh"
+    ? [...matchCommands(cmdToken, p.engine, p.surface ?? "code", p.antigravity?.commands), ...(p.engine === "dsh"
       ? dshCommandMatches(cmdToken, p.dsh) : [])] : [];
   const currentSkillToken = p.engine === "codex" || p.engine === "dsh" ? skillToken(input) : null;
   const skillMatches = currentSkillToken !== null && p.skills
@@ -471,14 +482,15 @@ export function Composer(p: Props) {
     const { text } = clipboard;
     const attachments = clipboard.files.length || clipboard.images.length
       || clipboard.errors.length;
+    const inlineGoal = isGeminiGoalCommand(p.engine, e.currentTarget.value.trim() || text);
     if (!paste.acceptText) {
       e.preventDefault();
       if (!attachments) return;
     }
-    if (!attachments && text.length <= LONG_PASTE_THRESHOLD) return;
+    if (!attachments && (text.length <= LONG_PASTE_THRESHOLD || inlineGoal)) return;
     e.preventDefault();
     const textarea = e.currentTarget;
-    if (paste.acceptText && text.length > LONG_PASTE_THRESHOLD) {
+    if (paste.acceptText && text.length > LONG_PASTE_THRESHOLD && !inlineGoal) {
       const id = uuid();
       updateDraft((current) => ({
         ...current, pastes: [...current.pastes, makeComposerPaste(text, id)],
@@ -500,13 +512,14 @@ export function Composer(p: Props) {
   }, [dshResult, p.draftKey, updateDraft]);
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
-  const submitPrompt = (prompt: string, mode: SendMode = "steer") => {
-    if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return; }
-    if (importing) { flash("请等待附件导入完成"); return; }
-    const composed = composePastePrompt(pastes, prompt);
+  const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
+    if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return false; }
+    if (importing) { flash("请等待附件导入完成"); return false; }
+    if (locked) return false;
+    const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt));
     if (!composed.ok) {
       flash(`消息内容超过上限（最多 ${composed.maxChars.toLocaleString()} 个字符）`);
-      return;
+      return false;
     }
     const expandedPrompt = composed.prompt;
     const query: PendingQuery = {
@@ -514,58 +527,67 @@ export function Composer(p: Props) {
       images: images.length ? images : undefined,
       files: files.length ? files : undefined,
     };
-    if (busy) {
+    let accepted: boolean;
+    if (!busy) {
+      if (!expandedPrompt && !hasAttachments) return false;
+      accepted = p.onSendQuery(expandedPrompt, query.images, query.files);
+    } else {
       const action = classifyBusySubmit(
-        p.state, mode, p.engine ?? "claude",
+        inputState, mode, p.engine ?? "claude",
         !!expandedPrompt || hasAttachments);
-      if (action === "noop") return;
+      if (action === "noop") return false;
       if (action === "steer") {
-        if (p.onSteerQuery(
-            expandedPrompt,
-            images.length ? images : undefined,
-            files.length ? files : undefined)) {
-          clearDraft(); resetTaHeight();
+        accepted = p.onSteerQuery(expandedPrompt, query.images, query.files);
+      } else {
+        const unconfirmed = mode === "queue"
+          ? p.unconfirmedQueued : p.unconfirmedReplaceable;
+        const capacity = mode === "queue"
+          ? p.queueCapacity : p.replaceQueueCapacity;
+        if (!canEnqueueQuery(unconfirmed, query, capacity)) {
+          flash("排队已满（最多 32 条 / 64 MiB），请先等待发送");
+          return false;
         }
-        return;
+        accepted = action === "enqueue" ? p.onEnqueue(query) : p.onSetPending(query);
       }
-      const unconfirmed = mode === "queue"
-        ? p.unconfirmedQueued : p.unconfirmedReplaceable;
-      const capacity = mode === "queue"
-        ? p.queueCapacity : p.replaceQueueCapacity;
-      if (!canEnqueueQuery(unconfirmed, query, capacity)) {
-        flash("排队已满（最多 32 条 / 64 MiB），请先等待发送");
-        return;
-      }
-      if (action === "enqueue") {
-        if (p.onEnqueue(query)) {
-          clearDraft(); resetTaHeight();
-        }
-        return;
-      }
-      if (p.onSetPending(query)) {
-        clearDraft(); resetTaHeight();
-      }
-      return;
     }
-    if (!expandedPrompt && !hasAttachments) return;
-    if (p.onSendQuery(
-        expandedPrompt, images.length ? images : undefined, files.length ? files : undefined)) {
-      clearDraft(); resetTaHeight();
+    if (accepted) {
+      clearDraft();
+      resetTaHeight();
     }
+    return accepted;
   };
 
-  // Client-side slash commands — never forwarded to cc. "/model <id>" passes the
-  // id straight to set_model (hidden models included), aligning with Claude Code.
+  // Client controls use the same callbacks as the pickers.
   const runClientSlash = (slash: string, args: string) => {
     switch (slash) {
       case "model":
-        if (args) { p.onSetModel(args); flash(`正在切换模型：${args}`); }
-        else { p.onRequestModels?.(); setSheetKind("models"); }
+        if (args && p.engine === "antigravity") {
+          if (settingsLocked) { flash("Gemini 会话空闲且已连接时才能切换设置。"); return; }
+          const choice = antigravityModelArgument(p.antigravity?.options, args);
+          if (!choice) { flash("当前 Gemini 模型目录没有这个模型或思考档位。"); return; }
+          if (choice.category === "model") p.onSetModel(choice.value);
+          else p.onSetEffort(choice.value);
+        } else if (args) {
+          p.onSetModel(args); flash(`正在切换模型：${args}`);
+        } else {
+          p.onRequestModels?.(); setSheetKind("models");
+        }
         break;
-      case "permissions": openPermissions(); break;
+      case "permissions":
+        if (args && p.engine === "antigravity") {
+          if (settingsLocked) { flash("Gemini 会话空闲且已连接时才能切换设置。"); return; }
+          const choice = antigravityChoice(p.antigravity?.options, "mode", args);
+          if (!choice) { flash("当前 Gemini 会话没有这个权限模式。"); return; }
+          p.onSetPerm(choice.value);
+        } else openPermissions();
+        break;
       case "clear": p.onClear(); break;
       // open the popup too (not just fetch) — same as clicking the context ring.
       case "context":
+        if (p.engine === "antigravity" && args) {
+          flash("请输入 /context 查看当前上下文用量。");
+          return;
+        }
         p.onContext();
         setUsageOpen(false);
         setAutoCompactOpen(false);
@@ -610,7 +632,16 @@ export function Composer(p: Props) {
         break;
       }
       case "status": p.onStatus?.(); break;
-      case "goal": p.onGoal?.(args); break;
+      case "goal":
+        if (p.engine === "antigravity") {
+          if (locked || importing) return;
+          if (!p.antigravity?.commands.some(command => command.name === "goal")) {
+            flash("当前 Gemini 尚未提供 /goal 命令。");
+            return;
+          }
+          setGeminiGoalOpen(true);
+        } else p.onGoal?.(args);
+        break;
       case "rewind":
         if (p.onRewind) p.onRewind();
         else flash("请先打开一个 Claude Code 会话");
@@ -709,7 +740,7 @@ export function Composer(p: Props) {
       growTa();
       return;
     }
-    if (clientSlashesFor(p.engine).has(slash) || p.engine === "dsh" && slash === "goal") {
+    if (isClientSlash(p.engine, slash) || p.engine === "dsh" && slash === "goal") {
       runClientSlash(slash, "");
       if (slash !== "btw" && slash !== "goal") focusTa();
       return;
@@ -759,13 +790,14 @@ export function Composer(p: Props) {
     submitPrompt(route.prompt, mode);
   };
 
+  const forceGeminiStop = p.engine === "antigravity" && p.state === "draining";
   const requestButtonSend = () => {
     if (buttonSendTimerRef.current !== null) return;
     buttonSendTimerRef.current = window.setTimeout(() => {
       buttonSendTimerRef.current = null;
       const buttonPrompt = taRef.current?.value ?? input;
       if (busy && !buttonPrompt.trim() && !hasAttachments && pastes.length === 0) {
-        if (p.state === "running") p.onInterrupt();
+        if (!p.protectBackgroundSubagents && (p.state === "running" || forceGeminiStop)) p.onInterrupt();
         return;
       }
       send(buttonPrompt);
@@ -777,12 +809,13 @@ export function Composer(p: Props) {
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "sendbtn" + (stopping ? " interrupt" : "");
   const disabled = locked || stateSyncing || importing || (!busy && !hasText && !hasAttachments)
-    || isSettlingStopDisabled(state, hasText || hasAttachments);
+    || (stopping && p.protectBackgroundSubagents === true)
+    || (!forceGeminiStop && isSettlingStopDisabled(state, hasText || hasAttachments));
   // Fall back to the raw id (not MODELS[0]) so a hidden model set via
   // "/model <id>" shows its actual id on the chip instead of "Mythos 5".
   const MODELS_E = modelsFor(p.engine, p.catalog), PERMS_E = p.engine === "dsh"
     ? (p.dsh?.permissions ?? []).map(option => ({ id: option.value, name: dshPermissionLabel(option.value, option.name), short: dshPermissionLabel(option.value, option.name), ds: option.description, ic: "shield", danger: option.value === "danger-full-access" }))
-    : permsFor(p.engine);
+    : p.engine === "antigravity" ? antigravityPermissions(p.antigravity?.options) : permsFor(p.engine);
   const workSurface = p.surface === "work";
   const currentContextReport = p.contextReport?.available !== false ? p.contextReport : null;
   const retainedContextReport = p.contextExactReport?.available !== false ? p.contextExactReport : null;
@@ -827,7 +860,9 @@ export function Composer(p: Props) {
     ? (MODELS_E.find((m) => m.id === p.model)
       || { id: p.model, name: p.model, ds: "", ic: "cpu" })
     : null;
-  const effortName = effortNameForDisplay(p.effort);
+  const nativeEfforts = antigravityEfforts(p.antigravity?.options);
+  const effortName = nativeEfforts.find(choice => choice.id === p.effort)?.name ?? effortNameForDisplay(p.effort);
+  const settingsLocked = locked || (p.engine === "antigravity" && (p.state !== "idle" || !p.antigravity?.connected));
   const perm = p.perm
     ? (PERMS_E.find((x) => x.id === p.perm)
       || { id: p.perm, name: p.perm, short: p.perm, ds: "", ic: "shield" })
@@ -851,7 +886,8 @@ export function Composer(p: Props) {
       placeholder={importing ? "正在安全导入附件…"
         : p.maintenance ? "设备正在更新，草稿已保留…"
         : offline ? "机器离线 — 等待重连…"
-        : p.archived ? "会话已归档 — 取消归档后可继续对话"
+        : p.archived ? p.engine === "antigravity"
+          ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
         : (controlUi?.placeholder
           ?? (displayedState === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
@@ -899,7 +935,7 @@ export function Composer(p: Props) {
           return;
         }
         if (e.key === "Tab" && refs.open) return;
-        if (shouldQueueOnTab(e, state,
+        if (shouldQueueOnTab(e, inputState,
             !!e.currentTarget.value.trim() || hasAttachments || pastes.length > 0)) {
           e.preventDefault();
           send(e.currentTarget.value, "queue");
@@ -936,7 +972,10 @@ export function Composer(p: Props) {
       onClick={requestButtonSend}
       disabled={disabled}
       aria-busy={stateSyncing || undefined}
-      aria-label={interruptSettling && stopping ? "正在停止" : stopping ? "停止" : "发送"}>
+      aria-label={stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送"}
+      title={stateSyncing ? "正在同步会话状态"
+        : stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
+          : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
       <Icon name={sendIcon} size={19} />
     </button>
   );
@@ -1116,12 +1155,12 @@ export function Composer(p: Props) {
             {sendControl}
           </div>
           <div className="hint">
-          {(p.engine !== "dsh" || !!p.dsh?.permissions.length) && <button
+          {((p.engine !== "dsh" && p.engine !== "antigravity") || !!PERMS_E.length) && <button
             type="button"
             className={"hint-mode" + modeCls}
             aria-busy={p.permissionProfilePending || undefined}
             onClick={openPermissions}
-            disabled={locked}
+            disabled={settingsLocked}
             title={deferredClaudeControls
               ? `${externalClaudeOwner} 当前权限模式未公开`
               : (p.engine === "codex"
@@ -1133,8 +1172,8 @@ export function Composer(p: Props) {
               : p.permissionProfilePending ? "环境切换中…" : modeLabel}</span>
             {!deferredClaudeControls && <span className="hint-mode-ch">▾</span>}
           </button>}
-          <span className="hint-kbds"><kbd>Enter</kbd> {state === "running" ? "补充" : "发送"}{
-            state === "running" && <> · <kbd>Tab</kbd> 排队</>
+          <span className="hint-kbds"><kbd>Enter</kbd> {inputState === "running" ? "补充" : "发送"}{
+            inputState === "running" && <> · <kbd>Tab</kbd> 排队</>
           } · <kbd>Shift+Tab</kbd> 切模式 · <kbd>/</kbd> 命令{
             (p.engine === "codex" || p.engine === "dsh") && <> · <kbd>$</kbd> Skills</>
           }</span>
@@ -1146,9 +1185,11 @@ export function Composer(p: Props) {
               </span>
             ) : <>
               <button className="hint-ctl" onClick={() => { p.onRequestModels?.(); setSheetKind("models"); }}
-                disabled={locked} title="选择模型">{model?.name ?? "模型读取中"}</button>
-              <button className="hint-ctl" onClick={() => setSheetKind("efforts")}
-                disabled={locked} title="思考强度">{effortName ?? "强度读取中"}</button>
+                disabled={settingsLocked} title="选择模型">{model?.name ?? "模型读取中"}</button>
+              {(p.engine !== "antigravity" || nativeEfforts.length > 0) && (
+                <button className="hint-ctl" onClick={() => setSheetKind("efforts")}
+                  disabled={settingsLocked} title="思考强度">{effortName ?? "强度读取中"}</button>
+              )}
             </>}
             {p.engine === "codex" && p.collaborationMode === "plan" && (
               <button
@@ -1166,12 +1207,14 @@ export function Composer(p: Props) {
                 onRefresh={p.onRequestModels}
                 onChange={(tier) => p.onSetServiceTier?.(tier)} /></Suspense>
             )}
-            {(p.engine === "codex" || p.engine === "claude") && (
+            {(p.engine === "codex" || p.engine === "claude" || p.engine === "antigravity") && (
               <UsageMeter
                 engine={p.engine}
                 open={usageOpen}
                 report={p.statusReport ?? null}
                 rateLimits={p.rateLimits}
+                antigravityQuota={p.antigravityQuota}
+                model={model?.name}
                 error={p.statusError}
                 loading={p.statusLoading}
                 disabled={locked}
@@ -1183,7 +1226,7 @@ export function Composer(p: Props) {
                   setUsageOpen(opening);
                   if (opening) p.onRefreshUsage?.();
                 }}
-                onRefresh={() => p.onRefreshUsage?.()}
+                onRefresh={p.onRefreshUsage}
                 onOpenStatus={p.engine === "codex" && p.onStatus ? () => {
                   setUsageOpen(false);
                   p.onStatus?.();
@@ -1244,6 +1287,11 @@ export function Composer(p: Props) {
         </>)}
       </div>
 
+      {p.engine === "antigravity" && geminiGoalOpen && <Suspense fallback={null}>
+        <GeminiGoalDialog disabled={locked || importing} onClose={() => setGeminiGoalOpen(false)}
+          onSend={submitPrompt} />
+      </Suspense>}
+
       {sheetKind !== null && <Suspense fallback={null}><CommandSheet
         open={sheetKind !== null}
         kind={sheetKind ?? "models"}
@@ -1251,6 +1299,7 @@ export function Composer(p: Props) {
         catalog={p.catalog}
         onRequestModels={p.onRequestModels}
         dsh={p.dsh}
+        antigravityOptions={p.antigravity?.options}
         onClose={() => setSheetKind(null)}
         currentModel={p.model}
         onPickModel={(m) => { p.onSetModel(m); setSheetKind(null); }}

@@ -17,7 +17,7 @@ cc-remote-browser install
 2. 打开 **cc-remote Browser**，在「网站访问」授权站点，再点「连接」。每个 Chrome 资料保存自己的授权和浏览器登录态。同一台 Mac 的默认本机桥可连接一个资料；切换时先在原资料断开，再连接目标资料。
 3. 按下面的方式注册 MCP，使用安装器输出的启动器路径。
 
-从 cc-remote 的 Mac Wrapper 安装可直接执行 `.venv/bin/python -m cc_remote.chrome_browser install`。[cc-remote 使用说明](../../docs/chrome-browser.md)
+从 cc-remote 的 Mac Wrapper 安装可直接执行 `.venv/bin/python -m cc_remote.chrome_browser install`。已有的命令仍指向同一插件。Gemini Code 在下次建立连接时会由 Wrapper 挂载插件。[cc-remote 使用说明](../../docs/chrome-browser.md)
 
 ## 接入 Agent
 

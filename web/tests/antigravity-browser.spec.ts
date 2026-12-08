@@ -1,0 +1,977 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { PROTOCOL_VERSION, type AntigravityOption, type NativeCommandInfo } from "../src/protocol";
+
+const sid = "agy@native-session";
+const messageReceiver = "codex-receiver";
+const commands: NativeCommandInfo[] = [
+  { name: "compact", description: "Compress native context", attachments: false },
+  { name: "plan", description: "Enter native planning", attachments: false },
+  { name: "goal", description: "Run until the goal is complete", attachments: false },
+];
+const options = (model: string, mode: string, effort = "low"): AntigravityOption[] => [
+  { category: "model", current: model, choices: [
+    { value: "neon", name: "Gemini 4 Neon (High)", description: "" },
+    { value: "pro", name: "Gemini Pro", description: "" },
+  ] },
+  { category: "mode", current: mode, choices: [
+    { value: "default", name: "Default", description: "" },
+    { value: "plan", name: "Plan", description: "" },
+  ] },
+  ...(model === "pro" ? [{ category: "thought_level", current: effort, choices: [
+    { value: "low", name: "Low", description: "" },
+    { value: "extra", name: "Extra", description: "" },
+  ] } satisfies AntigravityOption] : []),
+];
+
+async function mockRelay(page: Page, enabled: boolean, withSessionMessage = false, emptyGeminiHistory = false) {
+  const seen: Record<string, unknown>[] = [];
+  let emit = (_event: Record<string, unknown>) => {};
+  let created = withSessionMessage || emptyGeminiHistory;
+  let workspaceTrusted = true;
+  let hidden = false;
+  let title = "Gemini session";
+  let pendingDelete: Record<string, unknown> | undefined;
+  let state = "idle";
+  let childRunning = false;
+  let longRunningHistory = false;
+  let historyBuild = 0;
+  let finishFollowup: (() => void) | undefined;
+  let model = "neon";
+  let mode = "default";
+  let effort = "low";
+  let seq = 0;
+  let quotaPlan: "Starter" | "Pro" = "Starter";
+  let quotaHeld = false;
+  let pendingQuota: Record<string, unknown> | undefined;
+  await page.addInitScript(() => {
+    localStorage.setItem("cc_remote_engine", "codex");
+    localStorage.setItem("cc_remote_machine", "gemini-machine");
+    localStorage.setItem("cc_remote_theme", "dark");
+  });
+  await page.route("**/api/**", route => route.fulfill({ status: 404 }));
+  await page.route("**/api/session", route => route.fulfill({ json: { ok: true, username: "gemini-browser-fixture" } }));
+  await page.route("**/api/viewers/pages", route => route.fulfill({ json: { pages: [] } }));
+  await page.route("**/api/devices", route => route.fulfill({ json: {
+    devices: [{ machine_id: "gemini-machine", label: "Development", online: true }],
+  } }));
+  await page.routeWebSocket(/\/ws(?:\?|$)/, socket => {
+    let connected = false;
+    emit = event => socket.send(JSON.stringify({ v: PROTOCOL_VERSION, ts: Date.now() / 1000, ...event }));
+    const controls = () => {
+      emit({ type: "antigravity_state", sid, connected: true, options: options(model, mode, effort), commands, seq: ++seq });
+      emit({ type: "model", sid, model, seq: ++seq });
+      emit({ type: "perm", sid, mode, seq: ++seq });
+      emit({ type: "effort", sid, effort: model === "pro" ? effort : "", seq: ++seq });
+      emit({ type: "context_report", sid, available: true, source: "native_estimate",
+        total_tokens: 1024, max_tokens: 1048576, percentage: .1, categories: [] });
+    };
+    const snapshot = () => emit({ type: "snapshot", sid, state, cc_session_id: sid,
+      tail_text: "", cwd: "/tmp", generation: "current-wrapper", seq });
+    socket.onMessage(raw => {
+      const cmd = JSON.parse(String(raw)) as Record<string, unknown>;
+      seen.push(cmd);
+      if (cmd.type === "hello") {
+        if (!connected) {
+          connected = true;
+          emit({ type: "wrapper_reconnected", generation: "current-wrapper" });
+        }
+        if (cmd.discover_engines) emit({ type: "antigravity_availability", enabled });
+        if (created) { snapshot(); controls(); }
+      }
+      if (cmd.type === "list_sessions") {
+        emit({ type: "session_list", engine: cmd.engine ?? "claude", space: cmd.space ?? "code",
+          request_id: cmd.cmd_id, sessions: cmd.engine === "antigravity" && created
+            ? [{ session_id: sid, engine: "antigravity", space: "code", state: "idle", cwd: "/tmp",
+              summary: title, tag: hidden ? "archived" : null }]
+            : withSessionMessage && cmd.engine === "codex"
+              ? [{ session_id: messageReceiver, engine: "codex", space: "code", state: "idle", cwd: "/tmp",
+                summary: "Codex receiver" }] : [] });
+      }
+      if (cmd.type === "get_models" && cmd.engine === "antigravity") {
+        const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : "neon"));
+        emit({ type: "models", engine: cmd.engine, sid: cmd.sid, cwd: cmd.cwd, antigravity_model: cmd.antigravity_model,
+          default_model: "neon", antigravity_options: options(selected, mode, cmd.sid ? effort : "low"), antigravity_commands: commands,
+          models: [{ id: "neon", display_name: "Gemini 4 Neon (High)", efforts: [] },
+            { id: "pro", display_name: "Gemini Pro", efforts: selected === "pro" ? ["low", "extra"] : [],
+              effort_names: { low: "Low", extra: "Extra" } }] });
+      }
+      if (cmd.type === "get_antigravity_quota") {
+        const weekly = { id: "gemini-weekly", window: "weekly", name: "Weekly Limit Remaining",
+          remaining_fraction: .9419, resets_at: Math.floor(Date.now() / 1000) + 3600 };
+        const fiveHour = { id: "gemini-5h", window: "5h", name: "Five Hour Limit Remaining",
+          remaining_fraction: .8 };
+        const result = { type: "antigravity_quota", request_id: cmd.cmd_id,
+          plan: quotaPlan === "Starter" ? "Antigravity Starter Quota" : "Pro",
+          observed_at: Math.floor(Date.now() / 1000), groups: [
+            { name: "Gemini Models", models: ["Gemini 4 Neon"], buckets: quotaPlan === "Starter"
+              ? [weekly] : [weekly, fiveHour] },
+            { name: "Claude and GPT models", models: ["Claude Sonnet 4.6"], buckets: [
+              { ...weekly, id: "3p-weekly", remaining_fraction: 1, resets_at: null },
+              { ...fiveHour, id: "3p-5h", remaining_fraction: 1 },
+            ] },
+          ] };
+        if (quotaHeld) pendingQuota = result;
+        else emit(result);
+      }
+      if (cmd.type === "new_session" && cmd.engine === "antigravity") {
+        if (!workspaceTrusted) {
+          emit({ type: "error", code: "gemini_workspace_untrusted", message: "Gemini workspace needs trust",
+            request_id: cmd.request_id, msg_id: cmd.msg_id });
+          return;
+        }
+        created = true;
+        model = String(cmd.model ?? "neon");
+        mode = String(cmd.antigravity_mode ?? "default");
+        effort = String(cmd.antigravity_effort ?? "low");
+        emit({ type: "session_focus", session_id: sid, cwd: "/tmp", request_id: cmd.request_id });
+        snapshot();
+        controls();
+        emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
+      }
+      if (cmd.type === "switch_session") {
+        emit({ type: "session_focus", session_id: cmd.session_id, cwd: "/tmp" });
+        if (cmd.session_id === sid) controls();
+      }
+      if (cmd.type === "get_history" && cmd.session_id === messageReceiver) {
+        emit({ type: "history", sid: messageReceiver, session_id: messageReceiver, detail: "summary",
+          generation: "current-wrapper", revision: "receiver-history", build_seq: 1, events: [], turns: [
+            { id: "forwarded-message", sourceThreadId: "ccr:antigravity:native-session",
+              prompt: "Gemini 发送的消息", done: true, blocks: [] },
+          ] });
+      }
+      if (cmd.type === "get_history" && cmd.session_id === sid) {
+        if (longRunningHistory) {
+          const turns = Array.from({ length: 24 }, (_, index) => ({
+            id: `engine-switch-${index}`, prompt: `历史消息 ${index}`,
+            done: true, blocks: [{ kind: "text", channel: "final", done: true,
+              message_id: `engine-switch-response-${index}`, text: "已完成历史检查。".repeat(28) }],
+          }));
+          emit({ type: "history", sid, session_id: sid, detail: "summary",
+            generation: "current-wrapper", revision: "native-history", build_seq: ++historyBuild,
+            newest_id: "engine-switch-active", live_seq: seq, in_progress: true, events: [],
+            turns: [...turns, { id: "engine-switch-active", prompt: "检查长会话切换",
+              done: false, detailLoaded: false, detailEventCount: 3, processDetailState: "present",
+              blocks: [{ kind: "text", channel: "thinking", done: false,
+                message_id: "engine-switch-thinking", text: "实时检查还在继续。" }] }] });
+          return;
+        }
+        emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
+          revision: "native-history", build_seq: 1, live_seq: seq, in_progress: state !== "idle", events: [], turns: emptyGeminiHistory ? [] : [{ id: "test-turn", prompt: "验证 Gemini 接入",
+            done: true, doneTs: Date.now(),
+            tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
+            blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
+      }
+      if (cmd.type === "get_agent_detail") {
+        emit({ type: "agent_detail", sid, session_id: sid, request_id: cmd.request_id,
+          run_id: cmd.run_id, revision: "native-history", detail_revision: "browser-worker",
+          title: "浏览器子代理", status: childRunning ? "running" : "succeeded",
+          authoritative: true, events: [{ type: "delta", channel: "final",
+            message_id: "child-report", text: "子代理记录", v: PROTOCOL_VERSION }] });
+      }
+      if (cmd.type === "antigravity_auth") {
+        emit({ type: "antigravity_auth_result", request_id: cmd.cmd_id, methods: ["oauth-personal", "oauth-business"], signed_in: !!cmd.method });
+      }
+      if (cmd.type === "get_engine_capabilities" && cmd.engine === "antigravity") {
+        emit({ type: "engine_capabilities", engine: "antigravity", space: "code", cwd: cmd.cwd,
+          request_id: cmd.cmd_id, skills_only: cmd.skills_only, items: [
+            { kind: "skill", id: "review", name: "Fixture Review" },
+          ] });
+      }
+      if (cmd.type === "rename_session" && cmd.engine === "antigravity") {
+        title = String(cmd.title);
+        emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
+      }
+      if (cmd.type === "set_antigravity_option") {
+        if (cmd.category === "mode") mode = String(cmd.value);
+        if (cmd.category === "model") { model = String(cmd.value); effort = "low"; }
+        if (cmd.category === "thought_level") effort = String(cmd.value);
+        controls();
+      }
+      if (cmd.type === "answer_question") {
+        emit({ type: "ask_user_closed", sid, ask_id: cmd.ask_id, reason: "answered", seq: ++seq });
+      }
+      if (cmd.type === "delete_session") pendingDelete = cmd;
+      if (cmd.type === "archive_session") {
+        hidden = cmd.archived === true;
+        emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
+      }
+      if (cmd.type === "interrupt") {
+        if (finishFollowup) {
+          finishFollowup();
+          finishFollowup = undefined;
+        } else {
+          state = "idle";
+          emit({ type: "state", state, sid, seq: ++seq });
+        }
+      }
+      if (cmd.cmd_id) emit({ type: "command_ack", cmd_id: cmd.cmd_id, client_id: cmd.client_id });
+    });
+  });
+  return {
+    seen,
+    readyCodexReceiver: () => emit({
+      type: "snapshot", sid: messageReceiver, cc_session_id: messageReceiver, state: "idle",
+      tail_text: "", cwd: "/tmp", generation: "current-wrapper", seq: ++seq,
+    }),
+    startThinking: () => {
+      const turn = "gemini-thinking-turn";
+      const thought = { sid, turn_id: turn, message_id: "gemini-thought", channel: "thinking" };
+      state = "running";
+      emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "检查项目设置" });
+      emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
+      emit({ type: "state", sid, seq: ++seq, state, msg_id: turn });
+      emit({ type: "assistant_msg_start", seq: ++seq, ...thought });
+      return (text: string) => emit({ type: "delta", seq: ++seq, ...thought, text });
+    },
+    waitForSubagent: () => {
+      const turn = "browser-launch";
+      state = "running";
+      childRunning = true;
+      emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "交给浏览器检查" });
+      emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
+      emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper",
+        items: [{ kind: "agent", item_id: "browser-worker", title: "浏览器子代理",
+          status: "running", turn_id: turn }] });
+      emit({ type: "state", sid, seq: ++seq, state, msg_id: turn,
+        phase: "waiting", detail: "等待子代理" });
+      return () => {
+        childRunning = false;
+        emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper", items: [] });
+        emit({ type: "turn_end", sid, seq: ++seq, turn_id: turn,
+          result: { subtype: "success", duration_ms: 50, is_error: false } });
+        state = "idle";
+        emit({ type: "state", sid, seq: ++seq, state });
+      };
+    },
+    queuedAfterSubagentReturn: (msgId: string, prompt: string) => {
+      emit({ type: "state", sid, seq: ++seq, state: "running", msg_id: "browser-launch" });
+      emit({ type: "query_queue", sid, seq: ++seq, total_count: 1, total_bytes: 10,
+        items: [{ msg_id: msgId, kind: "queue", prompt_preview: prompt,
+          image_count: 0, file_count: 0, retained_bytes: 10 }] });
+      return () => {
+        emit({ type: "query_queue", sid, seq: ++seq, total_count: 0, total_bytes: 0, items: [] });
+        emit({ type: "state", sid, seq: ++seq, state: "running", msg_id: msgId });
+        emit({ type: "user_msg", sid, seq: ++seq, msg_id: msgId, prompt });
+        emit({ type: "turn_binding", sid, seq: ++seq, msg_id: msgId, turn_id: msgId });
+      };
+    },
+    followup: (awaitingConfirmation = true) => {
+      const turn = "agy-automatic-followup";
+      const message = "agy-automatic-result";
+      emit({ type: "turn_binding", sid, seq: ++seq, autonomous: true, msg_id: turn, turn_id: turn });
+      state = "running";
+      emit({ type: "state", sid, seq: ++seq, state, msg_id: turn });
+      emit({ type: "assistant_msg_start", sid, seq: ++seq, message_id: message, turn_id: turn, channel: "unknown" });
+      emit({ type: "delta", sid, seq: ++seq, message_id: message, turn_id: turn, text: "后台检查完成，结果已保存。" });
+      const finish = (subtype: "interrupted" | "background_followup") => {
+        emit({ type: "assistant_msg_end", sid, seq: ++seq, message_id: message, turn_id: turn });
+        emit({ type: "turn_end", sid, seq: ++seq, turn_id: turn,
+          result: { subtype, duration_ms: 40, is_error: false } });
+        state = "idle";
+        emit({ type: "state", sid, seq: ++seq, state });
+      };
+      if (awaitingConfirmation) {
+        emit({ type: "state", sid, seq: ++seq, state, msg_id: turn,
+          detail: "Gemini 尚未确认续写结束，可点停止继续处理排队消息" });
+        finishFollowup = () => finish("interrupted");
+      }
+      return () => finish("background_followup");
+    },
+    confirmDelete: () => {
+      if (!pendingDelete) throw new Error("No Gemini deletion to confirm");
+      created = false;
+      emit({ type: "session_list", engine: "antigravity", space: "code",
+        sessions: [], request_id: pendingDelete.cmd_id });
+      emit({ type: "command_ack", cmd_id: pendingDelete.cmd_id });
+      pendingDelete = undefined;
+    },
+    requireWorkspaceTrust: () => { workspaceTrusted = false; },
+    setQuotaPlan: (value: "Starter" | "Pro") => { quotaPlan = value; },
+    holdQuota: () => { quotaHeld = true; },
+    releaseQuota: () => {
+      quotaHeld = false;
+      if (pendingQuota) emit(pendingQuota);
+      pendingQuota = undefined;
+    },
+    draining: () => {
+      state = "draining";
+      emit({ type: "state", state, sid, seq: ++seq });
+    },
+    useLongRunningHistory: () => { longRunningHistory = true; state = "running"; },
+    ask: () => {
+      const question = { header: "Gemini 工具权限", question: "File note.txt\n\n/tmp/fixture/note.txt",
+        options: [{ label: "Allow once" }, { label: "Deny" }], allow_text: false };
+      emit({ type: "ask_user", sid, seq: ++seq, ask_id: "agy-approval",
+        ...question, questions: [question], dismiss_actions: ["cancel"],
+        approval_diff: "--- a//tmp/fixture/note.txt\n+++ b//tmp/fixture/note.txt\n@@ -1 +1 @@\n-before\n+after\n" });
+    },
+  };
+}
+
+test("Gemini deletes a conversation after the wrapper confirms the updated list", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await page.getByRole("button", { name: "显示会话侧栏" }).click();
+  const card = page.locator(".scard").filter({ hasText: "Gemini session" });
+  await card.getByRole("button", { name: "更多操作" }).click();
+  await page.getByRole("button", { name: "删除会话", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "删除这条会话？" });
+  await expect(confirmation).toContainText("Gemini session");
+  expect(relay.seen.filter(cmd => cmd.type === "delete_session")).toHaveLength(0);
+  await confirmation.getByRole("button", { name: "删除会话", exact: true }).click();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "delete_session")).toMatchObject([{
+    engine: "antigravity", space: "code", session_id: sid,
+  }]);
+  await expect(card).toBeVisible();
+  relay.confirmDelete();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator(".newchat-input")).toBeVisible();
+});
+
+test("Gemini is hidden on a device without Antigravity enabled", async ({ page }) => {
+  const relay = await mockRelay(page, false);
+  await page.goto("/");
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "hello")).toBe(true);
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await expect(page.getByRole("menuitemradio", { name: "Codex" })).toBeVisible();
+  await expect(page.getByRole("menuitemradio", { name: "Gemini" })).toHaveCount(0);
+});
+
+test("Gemini preserves a goal draft when the selected workspace refuses a new session", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true);
+  relay.requireWorkspaceTrust();
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  const input = page.locator(".newchat-input");
+  await input.fill("/go");
+  const command = page.getByRole("listbox", { name: "命令" }).getByRole("button", { name: /\/goal/ });
+  await (hasTouch ? command.tap() : command.click());
+  const goal = page.getByRole("dialog", { name: "Gemini Goal" });
+  await goal.getByRole("textbox", { name: "目标内容" }).fill("Run the project checks");
+  const start = goal.getByRole("button", { name: "开始目标" });
+  await (hasTouch ? start.tap() : start.click());
+  const error = page.getByText(/CC_REMOTE_ANTIGRAVITY_TRUSTED_WORKSPACES/);
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('["*"]');
+  await expect(input).toHaveValue("/goal Run the project checks");
+  expect(relay.seen.filter(cmd => cmd.type === "new_session")).toMatchObject([{ prompt: "/goal Run the project checks" }]);
+});
+
+test("a session message opens its original Gemini Code session", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  const source = page.getByRole("button", { name: /来自会话.*Gemini session/ });
+  await expect(source).toBeEnabled();
+  await source.click();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "switch_session" && cmd.session_id === sid)).toBe(true);
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const replyFooter = page.locator(".ai-meta").last();
+  await expect(replyFooter.locator(".ubub-time")).toHaveCount(1);
+  await expect(replyFooter.getByRole("button", { name: "复制" })).toBeVisible();
+  await expect(replyFooter.getByText(/输入|输出/)).toHaveCount(0);
+  await replyFooter.getByRole("button", { name: "置顶这轮问答", exact: true }).click();
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "应用设置", exact: true });
+  await expect(settings.getByRole("button", { name: "Gemini 登录", exact: true })).toBeVisible();
+  await settings.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  const pins = page.getByRole("region", { name: "置顶问答", exact: true });
+  await expect(pins.getByRole("button", { name: "验证 Gemini 接入", exact: true })).toBeVisible();
+  await expect(pins.locator("[data-pinned-reply]")).toHaveText("Gemini 已就绪。");
+});
+
+test("Gemini expands streaming thoughts by default and honors manual collapse", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+
+  const appendThought = relay.startThinking();
+  appendThought("先检查项目。");
+  const reasoning = page.locator(".process-reasoning");
+  const body = reasoning.locator(".process-reasoning-body");
+  await expect(reasoning).toHaveAttribute("open", "");
+  await expect(body).toBeVisible();
+
+  const toggle = reasoning.locator(":scope > summary");
+  await (hasTouch ? toggle.tap() : toggle.click());
+  appendThought("接着读取配置。");
+  await expect(body).toContainText("接着读取配置。");
+  await expect(reasoning).not.toHaveAttribute("open", "");
+  await (hasTouch ? toggle.tap() : toggle.click());
+  await expect(body).toBeVisible();
+});
+
+test("Gemini replays the completion spark once on click or tap", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+
+  const completion = page.locator('[data-turn-id="test-turn"] .turn-done-mark');
+  const spark = completion.getByRole("button", { name: "Gemini 已完成" });
+  const resting = completion.locator(".engine-brand-icon.antigravity");
+  const replay = completion.locator(".gemini-working-spark");
+  await expect(resting).toBeVisible();
+  await expect(spark).toBeVisible();
+  await (hasTouch ? spark.tap() : spark.click());
+  await expect(replay.locator("linearGradient")).toHaveCount(3);
+  await expect.poll(() => replay.locator(":scope > use").count()).toBe(2);
+  await expect(resting).toBeVisible();
+
+  await (hasTouch ? spark.tap() : spark.press("Enter"));
+  await expect(replay).toBeVisible();
+  await expect(resting).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await (hasTouch ? spark.tap() : spark.click());
+  await expect(resting).toBeVisible();
+  await expect(replay).toHaveCount(0);
+  expect(relay.seen.filter(cmd => ["query", "steer", "interrupt"].includes(String(cmd.type)))).toEqual([]);
+});
+
+test("Gemini keeps a background follow-up active until Stop is acknowledged", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  relay.followup();
+  await expect(page.getByText("后台检查完成，结果已保存。")).toBeVisible();
+  await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", /补充/);
+  await expect(page.getByText(/Gemini 尚未确认续写结束/)).toBeVisible();
+  const spark = page.locator(".turn-working .gemini-working-spark");
+  await expect(spark).toHaveAttribute("width", "24");
+  await expect(spark.locator("linearGradient")).toHaveCount(3);
+  await expect.poll(() => spark.locator(":scope > use").count()).toBe(2);
+  const stop = page.getByRole("button", { name: "停止", exact: true });
+  await (hasTouch ? stop.tap() : stop.click());
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "interrupt" && cmd.sid === sid)).toBe(true);
+  await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", /输入/);
+  await expect(spark).toHaveCount(0);
+  await expect(page.getByText(/Gemini 尚未确认续写结束/)).toHaveCount(0);
+  await expect(page.getByText("后台检查完成，结果已保存。")).toHaveCount(1);
+  expect(relay.seen.some(cmd => cmd.type === "query")).toBe(false);
+});
+
+test("Gemini returns to idle after a native background completion", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const finish = relay.followup(false);
+  await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", /补充/);
+  finish();
+  await expect(page.locator(".composer textarea")).toHaveAttribute("placeholder", /输入/);
+  await expect(page.getByText("后台检查完成，结果已保存。")).toHaveCount(1);
+  expect(relay.seen.some(cmd => cmd.type === "interrupt")).toBe(false);
+});
+
+test("Gemini accepts a normal message while waiting for a subagent", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const finish = relay.waitForSubagent();
+  await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
+  await expect(page.locator(".thread .turn-working")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
+  await (hasTouch ? tasks.tap() : tasks.click());
+  await page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理").click();
+  const detail = page.getByRole("complementary", { name: "协作代理详情" });
+  await expect(detail.getByText("子代理记录")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_agent_detail"))
+    .toMatchObject([{ session_id: sid, run_id: "browser-worker" }]);
+  await detail.getByRole("button", { name: "关闭协作代理详情" }).click();
+  const draft = page.locator(".composer textarea");
+  await expect(draft).toHaveAttribute("placeholder", /输入/);
+  await draft.fill("再问一个问题");
+  await draft.press("Enter");
+  await expect.poll(() => relay.seen.filter(cmd => ["query", "steer", "interrupt"].includes(String(cmd.type))))
+    .toMatchObject([{ type: "query", sid, prompt: "再问一个问题" }]);
+  await expect(tasks).toBeVisible();
+  finish();
+  await expect(tasks).toHaveCount(0);
+});
+
+test("snow effect persists across the Code composers and respects reduced motion", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, true);
+  await page.route("**/api/voice-config", route => route.fulfill({ json: { transcription: true, speech: false } }));
+  await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "dark" });
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const row = page.locator(".composer .inrow");
+  const voice = row.locator(".voice-input");
+  await expect(voice).toBeVisible();
+  const surface = async () => {
+    const box = (await row.boundingBox())!;
+    return page.screenshot({ scale: "css", animations: "disabled", clip: {
+      x: Math.round(box.x + box.width * .35), y: Math.round(box.y + box.height - 12),
+      width: Math.round(box.width * .30), height: 7,
+    } });
+  };
+  const shoulder = async (side: "left" | "right") => {
+    const box = (await row.boundingBox())!;
+    const png = await page.screenshot({ scale: "css", animations: "disabled", clip: {
+      x: Math.round(side === "left" ? box.x + 4 : box.x + box.width - 17),
+      y: Math.round(box.y + 4), width: 13, height: 9,
+    } });
+    return page.evaluate(async data => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + data;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      return Array.from(rgba).filter((_, index) => index % 4 === 0);
+    }, png.toString("base64"));
+  };
+  const voiceBackground = () => voice.evaluate(button => getComputedStyle(button).backgroundColor);
+  const originalSurface = await surface();
+  const originalShoulders = { left: await shoulder("left"), right: await shoulder("right") };
+  const originalVoice = await voiceBackground();
+  const toggle = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    await page.getByRole("button", { name: /^外观/ }).click();
+    return page.getByRole("switch", { name: "雪景" });
+  };
+  const closeAppearance = () => page.getByRole("button", { name: "完成", exact: true }).click();
+  const toggleOn = await toggle();
+  await expect(toggleOn).not.toBeChecked();
+  await expect(page.locator(".composer-snow")).toHaveCount(0);
+  await toggleOn.click();
+  await closeAppearance();
+  const snow = page.locator(".composer-snow");
+  await expect(snow).toBeVisible();
+  expect.soft((await surface()).equals(originalSurface), "snow preserves Gemini's painted gradient").toBe(true);
+  for (const side of ["left", "right"] as const) {
+    const wrappedPixels = (await shoulder(side))
+      .filter((red, index) => red >= 170 && red >= originalShoulders[side][index] + 24);
+    expect.soft(wrappedPixels.length, `snow follows the upper-${side} curve below the top edge`).toBeGreaterThan(5);
+  }
+  expect.soft(await voiceBackground()).toBe(originalVoice);
+  expect.soft(await snow.locator("img").count()).toBe(0);
+  await expect(snow.locator(".upper .composer-snow-rim-crystal")).toHaveCount(5);
+  await expect(snow.locator(".lower .composer-snow-rim-crystal")).toHaveCount(4);
+  const measureSnow = () => snow.evaluate(overlay => {
+    const frame = overlay.parentElement!.getBoundingClientRect();
+    const cap = overlay.querySelector(".composer-snow-cap")!.getBoundingClientRect();
+    const field = overlay.querySelector(".composer-snow-field")!.getBoundingClientRect();
+    const flakes = Array.from(overlay.querySelectorAll<HTMLElement>(".composer-snow-dot"))
+      .filter(dot => getComputedStyle(dot).display !== "none");
+    const left = Math.max(0, frame.left - 8);
+    const right = Math.min(innerWidth, frame.right + 8);
+    return {
+      capHeight: frame.top - cap.top,
+      horizontalOffset: Math.max(Math.abs(frame.left - cap.left), Math.abs(frame.right - cap.right)),
+      flakeCount: flakes.length,
+      rightmostFlake: Math.max(...flakes.map(dot => parseFloat(dot.style.getPropertyValue("--flake-x")))),
+      clip: { x: left, y: field.top, width: right - left, height: frame.bottom - field.top + 4 },
+    };
+  });
+  const frame = await measureSnow();
+  await page.screenshot({ path: info.outputPath("snow-gemini.png"), clip: frame.clip });
+  expect.soft(frame.capHeight).toBeCloseTo(4, 0);
+  expect.soft(frame.horizontalOffset).toBeCloseTo(1, 0);
+  expect.soft(frame.flakeCount).toBe(page.viewportSize()!.width <= 660 ? 24 : 48);
+  expect.soft(frame.rightmostFlake).toBeGreaterThan(95);
+  const input = page.locator(".inrow textarea");
+  await input.fill("保留这段草稿。\n\n继续输入。");
+  await expect(snow).toHaveAttribute("data-compact", "false");
+  await expect(snow).toHaveAttribute("data-typing", "true");
+  await expect(snow).not.toHaveAttribute("data-typing", "true");
+  expect((await measureSnow()).capHeight).toBeCloseTo(4, 0);
+
+  await input.fill("");
+  await expect(voice).toBeVisible();
+  const lightToggle = await toggle();
+  await page.getByRole("button", { name: "浅色", exact: true }).click();
+  await lightToggle.click();
+  await closeAppearance();
+  await expect(snow).toHaveCount(0);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const lightSurface = await surface();
+  const lightVoice = await voiceBackground();
+  await (await toggle()).click();
+  await closeAppearance();
+  await expect(snow.locator(".composer-snow-dot").first()).toHaveCSS("background-color", "rgb(139, 181, 228)");
+  expect.soft((await surface()).equals(lightSurface), "snow preserves Gemini's light gradient").toBe(true);
+  expect.soft(await voiceBackground()).toBe(lightVoice);
+  await page.screenshot({ path: info.outputPath("snow-gemini-light.png"), clip: (await measureSnow()).clip });
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(snow.locator(".composer-snow-field")).toBeHidden();
+  await expect(snow.locator(".composer-snow-cap")).toBeVisible();
+  await page.reload();
+  await expect(snow).toBeVisible();
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  relay.readyCodexReceiver();
+  await expect(row.locator(".composer-snow")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "codex");
+  await expect(voice).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "dark" });
+  await page.screenshot({ path: info.outputPath("snow-codex.png"), clip: (await measureSnow()).clip });
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  await expect(page.locator(".newchat-inputbar .composer-snow")).toBeVisible();
+  await expect(snow).toHaveCSS("--snow-white", "#f2f0ec");
+  const toggleOff = await toggle();
+  await expect(toggleOff).toBeChecked();
+  await toggleOff.click();
+  await expect(snow).toHaveCount(0);
+});
+
+test("Gemini moves a racing message into the confirmed queue once", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const finish = relay.waitForSubagent();
+  const draft = page.locator(".composer textarea");
+  await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
+  await draft.fill("等回报后再答");
+  await draft.press("Enter");
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "query")).toBe(true);
+  const msgId = String(relay.seen.find(cmd => cmd.type === "query")!.msg_id);
+  const launch = relay.queuedAfterSubagentReturn(msgId, "等回报后再答");
+  await expect(page.locator(".queued").getByText("等回报后再答")).toBeVisible();
+  await expect(page.getByText("等回报后再答", { exact: true })).toHaveCount(1);
+  finish();
+  launch();
+  await expect(page.locator(".queued")).toHaveCount(0);
+  await expect(page.getByText("等回报后再答", { exact: true })).toHaveCount(1);
+  expect(relay.seen.filter(cmd => cmd.type === "query" && cmd.msg_id === msgId)).toHaveLength(1);
+});
+
+test("Gemini exposes its sign-in, read-only catalog and local clear command", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, false, true);
+  const press = (control: Locator) => hasTouch ? control.tap() : control.click();
+  await page.goto("/");
+  await press(page.getByRole("button", { name: "切换新会话引擎" }));
+  await press(page.getByRole("menuitemradio", { name: "Gemini" }));
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
+  await press(page.getByRole("button", { name: "更多设置", exact: true }));
+  await press(page.getByRole("button", { name: /^Gemini 登录/ }));
+  const auth = page.getByRole("dialog", { name: "Gemini 登录" });
+  await press(auth.getByRole("button", { name: "Google 个人账号" }));
+  await expect(auth.getByText("Gemini 登录成功。")).toBeVisible();
+  await expect.poll(() => relay.seen.find(cmd => cmd.type === "antigravity_auth" && cmd.method)).toMatchObject({
+    engine: "antigravity", method: "oauth-personal",
+  });
+  await press(auth.getByRole("button", { name: "关闭Gemini 登录" }));
+  const input = page.locator(".composer textarea");
+  await input.fill("/extensions");
+  await input.press("Enter");
+  const extensions = page.getByRole("dialog", { name: "Extensions" });
+  await expect(extensions.getByText("Fixture Review")).toBeVisible();
+  await expect(extensions.getByRole("button", { name: "新建 Skill" })).toHaveCount(0);
+  await press(extensions.getByRole("button", { name: "关闭" }));
+  await input.fill("/clear");
+  await input.press("Enter");
+  await expect(page.locator(".newchat-input")).toBeVisible();
+  expect(relay.seen.filter(cmd => cmd.type === "new_session" || cmd.type === "query")).toHaveLength(0);
+});
+
+test("Gemini slash controls open existing panels and use only advertised choices", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const input = page.locator(".composer textarea");
+  const command = async (value: string) => {
+    await input.fill(value);
+    await input.press("Enter");
+  };
+  await command("/model");
+  const models = page.getByRole("dialog", { name: "选择模型" });
+  await expect(models.getByText("Gemini Pro", { exact: true })).toBeVisible();
+  await models.getByRole("button", { name: "关闭选择模型" }).click();
+  await command("/permissions");
+  const permissions = page.getByRole("dialog", { name: "选择权限模式" });
+  await expect(permissions.getByText("Plan", { exact: true })).toBeVisible();
+  await permissions.getByRole("button", { name: "关闭选择权限模式" }).click();
+  await command("/context");
+  await expect(page.getByRole("dialog", { name: "上下文占用" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "上下文占用" })).toHaveAttribute("aria-expanded", "true");
+
+  await command("/model unavailable-model");
+  await expect(page.getByText("当前 Gemini 模型目录没有这个模型或思考档位。")).toBeVisible();
+  await expect(input).toHaveValue("/model unavailable-model");
+  expect(relay.seen.filter(cmd => cmd.type === "set_antigravity_option" || cmd.type === "query")).toHaveLength(0);
+
+  await command("/model pro");
+  await expect(page.getByTitle("选择模型", { exact: true })).toHaveText("Gemini Pro");
+  await command("/model Extra");
+  await expect(page.getByTitle("思考强度", { exact: true })).toHaveText("Extra");
+  await command("/permissions acceptEdits");
+  await expect(page.getByText("当前 Gemini 会话没有这个权限模式。")).toBeVisible();
+  await command("/permissions plan");
+  await expect(page.getByTitle("点击切换权限模式")).toContainText("Plan");
+  expect(relay.seen.filter(cmd => cmd.type === "set_antigravity_option")
+    .map(cmd => [cmd.sid, cmd.category, cmd.value])).toEqual([
+    [sid, "model", "pro"], [sid, "thought_level", "extra"], [sid, "mode", "plan"],
+  ]);
+  expect(relay.seen.filter(cmd => cmd.type === "query")).toHaveLength(0);
+});
+
+test("Gemini opens its goal panel from the suggestion and submits the native command once", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const input = page.locator(".composer textarea");
+  await input.fill("/go");
+  const command = page.getByRole("listbox", { name: "命令" }).getByRole("button", { name: /\/goal/ });
+  await (hasTouch ? command.tap() : command.click());
+  const goal = page.getByRole("dialog", { name: "Gemini Goal" });
+  await expect(goal.getByText("新目标", { exact: true })).toBeVisible();
+  await expect(goal.locator("img.antigravity")).toBeVisible();
+  const start = goal.getByRole("button", { name: "开始目标" });
+  await expect(start).toBeDisabled();
+  expect(relay.seen.filter(cmd => cmd.type === "query" || cmd.type === "set_goal")).toHaveLength(0);
+  await goal.getByRole("textbox", { name: "目标内容" }).fill("修复预览\n桌面和手机端都通过");
+  await (hasTouch ? start.tap() : start.click());
+  await expect(goal).toHaveCount(0);
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "query")).toMatchObject([
+    { sid, prompt: "/goal 修复预览\n桌面和手机端都通过" },
+  ]);
+  expect(relay.seen.some(cmd => cmd.type === "set_goal")).toBe(false);
+});
+
+test("Gemini colors carry through empty sessions, appearance and question dialogs", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, false, true);
+  const press = (control: Locator) => hasTouch ? control.tap() : control.click();
+  await page.goto("/");
+  await press(page.getByRole("button", { name: "切换新会话引擎" }));
+  await press(page.getByRole("menuitemradio", { name: "Gemini" }));
+  await expect(page.locator(".thread-shell .empty .glyph img.antigravity")).toBeVisible();
+  await expect(page.locator(".thread-shell .empty")).toContainText("查看 Gemini 命令");
+
+  await press(page.getByRole("button", { name: "更多设置", exact: true }));
+  await press(page.getByRole("button", { name: /^外观/ }));
+  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  const done = picker.getByRole("button", { name: "完成", exact: true });
+  await expect(done).toHaveCSS("background-color", "rgb(168, 199, 250)");
+  await expect(picker.locator(".appearance-miniature.dark")).toHaveCSS("background-color", "rgb(17, 18, 22)");
+  await press(picker.getByRole("button", { name: "浅色", exact: true }));
+  await expect(done).toHaveCSS("background-color", "rgb(57, 95, 168)");
+  await expect(page.locator(".centered-sheet-scrim")).toHaveCSS("background-color", "rgba(30, 43, 70, 0.34)");
+  await press(done);
+
+  relay.ask();
+  const question = page.getByRole("dialog", { name: "操作确认" });
+  await expect(question.locator(".question-dialog-title img.antigravity")).toBeVisible();
+  await expect(question.getByText("Gemini 想确认一下")).toBeVisible();
+  const submit = question.getByRole("button", { name: "提交回答" });
+  const cancel = question.getByRole("button", { name: "取消请求" });
+  await expect(submit).toHaveCSS("background-color", "rgb(57, 95, 168)");
+  await expect(question.locator(".qa-footer")).toHaveCount(1);
+  await expect(cancel).toBeVisible();
+  expect((await cancel.boundingBox())?.y).toBeCloseTo((await submit.boundingBox())?.y ?? -1, 0);
+  expect(await question.evaluate(node => getComputedStyle(node, "::backdrop").backgroundColor))
+    .toBe("rgba(30, 43, 70, 0.34)");
+  await press(cancel);
+  await expect.poll(() => relay.seen.find(cmd => cmd.type === "answer_question")).toMatchObject({
+    ask_id: "agy-approval", action: "cancel",
+  });
+});
+
+for (const plan of ["Starter", "Pro"] as const) {
+  test(`Gemini quota displays ${plan} native windows with a subscription badge`, async ({ page, hasTouch }) => {
+    const relay = await mockRelay(page, true);
+    relay.setQuotaPlan(plan);
+    relay.holdQuota();
+    const press = (control: Locator) => hasTouch ? control.tap() : control.click();
+    await page.goto("/");
+    await press(page.getByRole("button", { name: "切换新会话引擎" }));
+    await press(page.getByRole("menuitemradio", { name: "Gemini" }));
+    const pending = page.getByRole("button", { name: /账户额度：.*尚未同步/ });
+    await expect(pending.locator(".usage-meter-line b")).toHaveText(["5h", "周"]);
+    await expect.poll(() => relay.seen.some(cmd => cmd.type === "get_antigravity_quota")).toBe(true);
+    relay.releaseQuota();
+    const meter = page.getByRole("button", { name: /账户额度：.*每周额度剩余94%/ });
+    await expect(meter).toBeVisible();
+    await expect(meter.locator(".usage-meter-line")).toHaveCount(plan === "Starter" ? 1 : 2);
+    await press(meter);
+    const panel = page.getByRole("region", { name: "Gemini 账户额度" });
+    await expect(panel.getByText(plan, { exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: "刷新", exact: true })).toHaveCount(0);
+    const groups = panel.locator(".usage-pop-group");
+    await expect(groups.first().getByText("剩余 94%")).toBeVisible();
+    await expect(groups.first().getByText("5 小时额度", { exact: true })).toHaveCount(plan === "Starter" ? 0 : 1);
+    await expect(groups.last().getByText("剩余 100%")).toHaveCount(2);
+    await expect(groups.last().locator(".usage-pop-window small")).toHaveCount(0);
+  });
+}
+
+test("Gemini uses native model, effort, permission and slash options on desktop and mobile", async ({ page, hasTouch }, info) => {
+  const relay = await mockRelay(page, true);
+  if (!hasTouch) await page.setViewportSize({ width: 1280, height: 800 });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto("/");
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "hello")).toBe(true);
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
+  await expect(page.locator(".engine-toggle")).toContainText("Gemini");
+  await expect(page.locator(".engine-toggle img.antigravity")).toBeVisible();
+  await expect(page.locator(".brand-mark img.antigravity")).toHaveCount(1);
+  await expect(page.locator(".space-switch [role=tab]").first()).toBeDisabled();
+  const newComposer = page.locator(".newchat-input");
+  if (!(await newComposer.isVisible())) {
+    const newButton = page.getByRole("button", { name: "新会话", exact: true });
+    if (!(await newButton.isVisible())) await page.getByRole("button", { name: "打开会话列表" }).click();
+    await newButton.click();
+  }
+  await expect(page.getByTitle("选择模型", { exact: true })).toContainText("Gemini 4 Neon (High)");
+  await expect(page.getByTitle("选择思考强度", { exact: true })).toHaveCount(0);
+  await newComposer.fill("/model Gemini Pro");
+  await newComposer.press("Enter");
+  await expect(page.getByTitle("选择思考强度", { exact: true })).toHaveText("默认");
+  await newComposer.fill("/model extra");
+  await newComposer.press("Enter");
+  await expect(page.getByTitle("选择思考强度", { exact: true })).toHaveText("Extra");
+  await newComposer.fill("/permissions Plan");
+  await newComposer.press("Enter");
+  await expect(page.getByTitle("选择权限模式", { exact: true })).toContainText("Plan");
+  await newComposer.fill("/comp");
+  await expect(page.getByRole("listbox", { name: "命令" }).getByText("/compact", { exact: true })).toBeVisible();
+  const send = page.getByRole("button", { name: "开始", exact: true });
+  await newComposer.fill("/goal");
+  if (hasTouch) await send.tap();
+  else await send.click();
+  const goal = page.getByRole("dialog", { name: "Gemini Goal" });
+  await expect(goal.getByRole("button", { name: "开始目标" })).toBeDisabled();
+  await goal.getByRole("button", { name: "取消", exact: true }).click();
+  expect(relay.seen.filter(cmd => cmd.type === "new_session")).toHaveLength(0);
+  await newComposer.fill("/goal Verify the build");
+  if (hasTouch) await send.tap();
+  else await send.click();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "new_session")).toMatchObject([{
+    engine: "antigravity", model: "pro", antigravity_effort: "extra", antigravity_mode: "plan",
+    prompt: "/goal Verify the build",
+  }]);
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  await expect(page.locator(".composer .inrow")).toHaveCSS("background-image", /radial-gradient/);
+  expect(relay.seen.some(cmd => cmd.engine === "antigravity" && cmd.space === "work")).toBe(false);
+
+  relay.ask();
+  await expect(page.locator(".qa-question")).toContainText("/tmp/fixture/note.txt");
+  await expect(page.locator(".qa-approval-diff pre")).toBeVisible();
+  await expect(page.locator(".qa-approval-diff pre")).toContainText("-before\n+after");
+  await page.getByRole("button", { name: "Allow once" }).click();
+  expect(relay.seen.some(cmd => cmd.type === "answer_question")).toBe(false);
+  await page.getByRole("button", { name: "提交回答", exact: true }).click();
+  await expect.poll(() => relay.seen.find(cmd => cmd.type === "answer_question")).toMatchObject({
+    ask_id: "agy-approval", answers: ["Allow once"],
+  });
+  await expect(page.locator(".question-dialog")).toHaveCount(0);
+  relay.draining();
+  await page.getByRole("button", { name: "强制停止 Gemini" }).click();
+  await expect.poll(() => relay.seen.find(cmd => cmd.type === "interrupt")).toMatchObject({ sid });
+  expect(errors).toEqual([]);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    if (width === 1280) {
+      await page.getByRole("button", { name: "显示会话侧栏" }).click();
+      await expect(page.locator(".brand-mark img.antigravity")).toBeVisible();
+      const card = page.locator(".scard").filter({ hasText: "Gemini session" });
+      const menuButton = card.getByRole("button", { name: "更多操作" });
+      if (hasTouch) await menuButton.tap();
+      else await menuButton.click();
+      await page.getByRole("button", { name: "隐藏会话", exact: true }).click();
+      await expect(card).toHaveCount(0);
+      await page.getByRole("button", { name: /已隐藏/ }).click();
+      await expect(menuButton).toHaveAttribute("aria-expanded", "false");
+      if (hasTouch) await menuButton.tap();
+      else await menuButton.click();
+      await page.getByRole("button", { name: "恢复显示", exact: true }).click();
+      await expect(page.getByRole("button", { name: /已隐藏/ })).toHaveCount(0);
+      if (hasTouch) await menuButton.tap();
+      else await menuButton.click();
+      await page.getByRole("button", { name: "重命名", exact: true }).click();
+      const rename = page.locator(".scard input");
+      await rename.fill("Gemini renamed");
+      await rename.press("Enter");
+      await expect(page.locator(".scard").filter({ hasText: "Gemini renamed" })).toBeVisible();
+    } else {
+      await page.getByRole("button", { name: "cc-remote，收起会话列表" }).click();
+    }
+    await expect(page.locator(".engine-toggle")).toBeVisible();
+    expect(await page.locator(".composer").evaluate(node => node.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: info.outputPath(`gemini-${width}.png`), animations: "disabled" });
+  }
+});
+
+test("returning to a running engine keeps the live tail and process visible", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const selectEngine = async (name: string) => {
+    await page.getByRole("button", { name: "切换新会话引擎" }).click();
+    await page.getByRole("menuitemradio", { name, exact: true }).click();
+  };
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  relay.useLongRunningHistory();
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "get_turn_detail")).toBe(true);
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  await page.evaluate(() => {
+    // Exercise the first paint before the browser delivers the restored
+    // scroll offset to the virtualizer, as can happen during a fast switch.
+    let deferred = false;
+    const delayOffsetNotification = (event: Event) => {
+      const thread = event.target;
+      if (document.documentElement.dataset.engine !== "antigravity"
+          || !(thread instanceof HTMLElement) || !thread.classList.contains("thread")) return;
+      event.stopImmediatePropagation();
+      if (deferred) return;
+      deferred = true;
+      window.setTimeout(() => {
+        window.removeEventListener("scroll", delayOffsetNotification, true);
+        thread.dispatchEvent(new Event("scroll"));
+      }, 75);
+    };
+    window.addEventListener("scroll", delayOffsetNotification, true);
+    const frames: Array<{ gap: number; tail: boolean; spinner: boolean }> = [];
+    Object.assign(window, { switchFrames: frames });
+    const sample = () => {
+      const thread = document.querySelector<HTMLElement>(".thread");
+      if (document.documentElement.dataset.engine === "antigravity" && thread
+          && thread.querySelector("[data-turn-id]") && getComputedStyle(thread).visibility === "visible") {
+        const end = thread.querySelector('[data-turn-id="engine-switch-active"]')?.getBoundingClientRect();
+        const viewport = thread.getBoundingClientRect();
+        frames.push({ gap: thread.scrollHeight - thread.clientHeight - thread.scrollTop,
+          tail: !!end && end.bottom > viewport.top && end.top < viewport.bottom,
+          spinner: !!thread.querySelector(".process-detail-loading .process-spin") });
+      }
+      if (frames.length < 12) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  const previousReads = relay.seen.filter(cmd => cmd.type === "get_turn_detail").length;
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_turn_detail").length).toBeGreaterThan(previousReads);
+  const frames = await page.waitForFunction(() => {
+    const value = (window as Window & { switchFrames: { gap: number; tail: boolean; spinner: boolean }[] }).switchFrames;
+    return value.length >= 12 ? value : null;
+  }).then(handle => handle.jsonValue());
+  expect.soft(frames.filter(frame => frame.spinner)).toHaveLength(0);
+  expect.soft(frames.filter(frame => !frame.tail)).toHaveLength(0);
+  expect(Math.max(...frames.map(frame => frame.gap))).toBeLessThan(2);
+});

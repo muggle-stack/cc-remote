@@ -43,6 +43,10 @@ agy mcp add cc_remote_computer -- "$computer_python" -B "$computer_server" --hel
 "$helper_app/Contents/MacOS/cc-remote-computer" --revoke-app com.electron.lark
 ```
 
+### CC Remote 中的 Gemini
+
+按上面的步骤将 helper 构建到当前用户的私有安装目录后，Wrapper 会为新建或重新打开的 Gemini Code 会话挂载它。Auto 模式下，目标 App 的首次访问和已保存授权由 helper 管理。只通过 CC Remote 使用时，可移除单独注册的同名 agy MCP，再重开会话。
+
 ## 操作窗口
 
 新版操作入口随新版 helper 启用。旧版 helper 继续提供逐步操作入口。

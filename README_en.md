@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v5.3.63** · Wire protocol v98
+**Product version: v5.3.63** · Wire protocol v100
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -61,7 +61,8 @@ fictional. See the [interface tour](#interface-tour) for more features.
 ### Code and Work
 
 **Code** operates in your chosen project directory for development, debugging and
-other agent tasks. It supports Claude, Codex and the optional DSH integration.
+other agent tasks. It supports Claude, Codex, optional DSH and Gemini through Antigravity CLI.
+See the [Gemini setup and supported features](docs/antigravity-integration.md).
 
 **Work** is a separate Claude/Codex workspace for documents, spreadsheets,
 presentations and research. It includes private projects, file/link/note sources,
@@ -466,6 +467,8 @@ policy is not a replacement for separate OS users, containers or virtual machine
 | [Remote Viewer](docs/remote-viewer.md) | Interactive static pages, Bridge/Isolated modes |
 | Codex App: [macOS](docs/codex-desktop-launcher.md) / [Linux](docs/codex-desktop-linux.md) | Optional App, daily CLI and Wrapper on one daemon |
 | [Codex App tools](docs/codex-app-tools.md) | Optional App-control MCP |
+| [Background Chrome MCP](docs/chrome-browser.md) | Use a dedicated tab in an already signed-in Chrome profile on Mac. [Standalone plugin and MCP setup](plugins/cc_remote_browser/) |
+| [macOS Computer Use MCP](plugins/cc_remote_computer/) | Observe and operate approved Mac app windows |
 | [Generic async task MCP](docs/async-tasks.md) | Run scripts/external agents in the background and return results to the originating Codex thread |
 | [Cross-session messaging MCP](docs/session-messages.md) | Unified Claude/Codex delivery alongside native Codex App messages, source labels and receipts |
 | [Releasing a session to a local process](docs/local-control.md) | A local program asks the Wrapper to let go of an idle Claude session it keeps for a viewer |

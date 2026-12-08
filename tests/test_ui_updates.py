@@ -283,7 +283,8 @@ async def test_status_reports_receipt_blocker_without_private_chat_metadata(side
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("busy", ["idle", "turn", "queue", "background", "query-lock", "scheduler", "work-scan", "dsh-job",
-                                  "question", "queue-start", "queue-drain", "native-turn", "dsh-child", "dsh-question"])
+                                  "question", "queue-start", "queue-drain", "native-turn", "dsh-child", "dsh-question",
+                                  "gemini-subagent"])
 async def test_reservation_checks_activity_before_blocking_new_work(managed, monkeypatch, busy, installer_lock):
     root, _, store = managed
     machine, transport = _mk_machine()
@@ -323,6 +324,13 @@ async def test_reservation_checks_activity_before_blocking_new_work(managed, mon
         ctx.queued_query_drain_task = SimpleNamespace(done=lambda: False)
     if busy == "native-turn":
         ctx.sdk = SimpleNamespace(turn_active=True)
+    if busy == "gemini-subagent":
+        from cc_remote.wrapper.antigravity_runtime import AntigravityHandle
+
+        ctx.engine = "antigravity"
+        ctx.sdk = AntigravityHandle(SimpleNamespace(running=True), "session")
+        ctx.sdk.subagents["agent"] = BackgroundProcessItem(
+            item_id="agent", kind="agent", title="Still running", status="running")
     try:
         assert updates.reserve(IDENTITY)["status"] == ("ready" if busy == "idle" else "busy")
         if busy == "idle":
