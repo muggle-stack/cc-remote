@@ -2,11 +2,15 @@
 
 [English](CHANGELOG.md)
 
-## 未发布
+## v6.0.0
 
 - 可通过 Antigravity CLI 和 ACP 启用 Gemini Code，读取原生模型、权限和命令。
-- Gemini Code 显示账户额度和订阅徽标，重开会话时恢复可匹配的原始消息时间。
-- macOS 可选挂载后台 Chrome 和 Computer Use MCP。通信协议为 v100。
+- Gemini Code 显示账户额度和订阅徽标，重开会话时恢复可匹配的原始消息时间，并更新回复底栏和新会话按钮。
+- macOS 可按需启用后台 Chrome 和 Computer Use MCP。
+- 加载旧历史时保持阅读位置，修复含后台回调的 Codex 历史分页，Markdown 预览图片按需加载。
+- 保留 HTML 预览样式并显示结果卡缩略图，切换会话时保留最新输出和 Codex 输入框控制项，新增可选雪景。
+
+Relay、Wrapper 和随 Relay 发布的 Web 均为 6.0.0，使用通信协议 v100。详见中英双语[发布说明](docs/releases/v6.0.0.md)。
 
 ## v5.3.63
 

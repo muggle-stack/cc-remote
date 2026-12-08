@@ -2,14 +2,20 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.0
 
 - Add Gemini Code sessions through Antigravity CLI and ACP, with native model,
   permission and command discovery.
 - Show Gemini account quota and the subscription tier, restore original history
   timestamps, and refine the reply footer and new session button.
-- On macOS, optionally mount the background Chrome and Computer Use MCP tools.
-  Wire protocol v100.
+- On macOS, optionally enable the background Chrome and Computer Use MCP tools.
+- Page older history without a sudden scroll jump. Restore Codex history pages
+  that contain background callbacks and load Markdown preview images on demand.
+- Preserve HTML preview styling and add result thumbnails, retain live output
+  and Codex composer controls when switching sessions, and add optional snow.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.0 and wire
+protocol v100. See the bilingual [release notes](docs/releases/v6.0.0.md).
 
 ## v5.3.63
 
