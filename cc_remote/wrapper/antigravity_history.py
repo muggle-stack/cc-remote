@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from io import BytesIO
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -13,12 +15,13 @@ import sqlite3
 import stat
 from uuid import UUID
 
-from cc_remote.protocol import AssistantMsgEnd, Delta, ProcessStatus, ToolResult, ToolUse
+from cc_remote.protocol import AssistantMsgEnd, Delta, ProcessStatus, ToolResult, ToolUse, UserMsg
 from cc_remote.session_messages import parse_message
 from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, event_id, records, text, wire_session_id
 from cc_remote.wrapper.sanitize import bounded_tool_input
 
 _MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+NATIVE_HISTORY_REVISION = "agy-local-history"
 
 
 @dataclass
@@ -33,12 +36,17 @@ def _fingerprint(value: str) -> bytes:
     return sha256(value.strip().encode("utf-8", errors="replace")).digest()
 
 
-def _prompt_text(value: str) -> str:
+def _user_request(value: str) -> str:
     prefix = "<USER_REQUEST>\n"
     if value.startswith(prefix):
         body, end, _ = value[len(prefix):].rpartition("\n</USER_REQUEST>")
         if end:
-            value = body
+            return body
+    return value
+
+
+def _prompt_text(value: str) -> str:
+    value = _user_request(value)
     message = parse_message(value)
     return message.prompt if message else value
 
@@ -55,25 +63,164 @@ def _time(value) -> float | None:
     return None
 
 
-def _read_transcript_tail(home: Path, native_id: str, limit: int = _MAX_TRANSCRIPT_BYTES) -> bytes:
+@contextmanager
+def _open_transcript(home: Path, native_id: str):
     if wire_session_id(native_id) is None:
-        return b""
+        raise ValueError("invalid Gemini conversation ID")
+    root = (home / ".gemini/antigravity-cli/brain").resolve(strict=True)
+    path = root / native_id / ".system_generated/logs/transcript.jsonl"
+    if path.resolve(strict=True) != path:
+        raise PermissionError("Gemini transcript must not be a symlink")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError("Gemini transcript must be a local file owned by this user")
+        yield stream, info
+
+
+def _transcript_tail(stream, size: int, limit: int) -> tuple[int, bytes]:
+    offset = max(0, size - limit)
+    stream.seek(max(0, offset - 1))
+    at_boundary = not offset or stream.read(1) == b"\n"
+    body = stream.read(min(size, limit))
+    if not at_boundary:
+        prefix, newline, body = body.partition(b"\n")
+        offset += len(prefix) + len(newline)
+    return offset, body
+
+
+def _read_transcript_tail(home: Path, native_id: str, limit: int = _MAX_TRANSCRIPT_BYTES) -> bytes:
     try:
-        root = (home / ".gemini/antigravity-cli/brain").resolve(strict=True)
-        path = root / native_id / ".system_generated/logs/transcript.jsonl"
-        if path.resolve(strict=True) != path:
-            return b""
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                return b""
-            offset = max(0, info.st_size - limit)
-            stream.seek(offset)
-            body = stream.read(limit)
-            return body.partition(b"\n")[2] if offset else body
+        with _open_transcript(home, native_id) as (stream, info):
+            return _transcript_tail(stream, info.st_size, limit)[1]
     except (OSError, ValueError, RuntimeError):
         return b""
+
+
+@contextmanager
+def _native_summaries(home: Path):
+    path = (home / ".gemini/antigravity-cli").resolve(strict=True) / "conversation_summaries.db"
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError("invalid Gemini conversation catalog")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+        yield db
+
+
+@dataclass(frozen=True)
+class NativeHistory:
+    source: tuple[int, int, int, int, int] | None
+    revision: str
+    transcript: AntigravityTranscript
+
+
+def _source(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_native_history(home: Path, native_id: str, cached: NativeHistory | None) -> NativeHistory | None:
+    """Project one saved conversation without a workspace, ACP, or an agent."""
+    empty = False
+    source = None
+    transcript = AntigravityTranscript(native_id)
+    try:
+        try:
+            with _native_summaries(home) as db:
+                row = db.execute(
+                    "SELECT parent_conversation_id, step_count FROM conversation_summaries WHERE conversation_id = ?",
+                    (native_id,),
+                ).fetchone()
+                if row is None or row[0]:
+                    return None
+                empty = row[1] == 0
+        except FileNotFoundError:
+            # Older installations may only have the standalone transcript.
+            pass
+        try:
+            with _open_transcript(home, native_id) as (stream, info):
+                source = _source(info)
+                if cached and cached.source == source:
+                    return cached
+                offset, body = _transcript_tail(stream, info.st_size, _MAX_TRANSCRIPT_BYTES)
+                if _source(os.fstat(stream.fileno())) != source:
+                    return None
+            transcript = _project_history(native_id, offset, body)
+        except FileNotFoundError:
+            if not empty:
+                return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return None
+
+    if not transcript.groups and not empty:
+        return None
+    revision = event_id(NATIVE_HISTORY_REVISION, native_id, source)
+    return NativeHistory(source, revision, transcript)
+
+
+def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTranscript:
+    transcript = AntigravityTranscript(native_id)
+    stream = BytesIO(body)
+    answered_at = None
+    pending_tool = None
+
+    def finish_turn():
+        turn = transcript.turn_id
+        transcript.complete(replay=True)
+        if turn and answered_at is not None:
+            transcript.groups[turn][-1]["ts"] = answered_at
+
+    for line in stream:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            pending_tool = None
+            continue
+        if not isinstance(row, dict):
+            pending_tool = None
+            continue
+        kind = row.get("type")
+        position = offset + stream.tell()
+        previous_tool, pending_tool = pending_tool, None
+        if kind == "USER_INPUT" and isinstance(row.get("content"), str):
+            finish_turn()
+            answered_at = None
+            turn = event_id("agy-local-turn", native_id, position)
+            transcript.start(UserMsg(msg_id=turn, prompt=_user_request(row["content"])), replay=True)
+            if (stamp := _time(row.get("created_at"))) is not None:
+                transcript.groups[turn][0]["ts"] = stamp
+            for media in islice(records(row.get("media")), 16):
+                transcript.load_update({"sessionUpdate": "user_message_chunk", "content": {
+                    "type": "image", "mimeType": media.get("mime_type"), "data": media.get("data"),
+                }})
+        elif kind == "PLANNER_RESPONSE" and transcript.turn_id:
+            for key, channel in (("thinking", "agent_thought_chunk"), ("content", "agent_message_chunk")):
+                if value := text(row.get(key), 512 * 1024):
+                    transcript.load_update({"sessionUpdate": channel, "content": {"type": "text", "text": value}})
+                    if key == "content":
+                        answered_at = _time(row.get("created_at"))
+            calls = list(islice(records(row.get("tool_calls")), 32))
+            for index, call in enumerate(calls):
+                if name := text(call.get("name"), 256):
+                    tool_id = f"{position}:{index}"
+                    transcript.load_update({
+                        "sessionUpdate": "tool_call", "toolCallId": tool_id,
+                        "name": name, "kind": "execute" if name == "run_command" else name,
+                        "title": name, "rawInput": call.get("args"),
+                    })
+                    if len(calls) == 1 and type(step := row.get("step_index")) is int:
+                        pending_tool = (step + 1, tool_id)
+        elif (kind == "GENERIC" and previous_tool and row.get("step_index") == previous_tool[0]
+              and row.get("status") in ("DONE", "ERROR")):
+            # The log has no tool-call ID on output rows. Only associate the
+            # immediately following native step of a single-call response.
+            transcript.load_update({
+                "sessionUpdate": "tool_call_update", "toolCallId": previous_tool[1],
+                "status": "completed" if row["status"] == "DONE" else "failed",
+                "rawOutput": text(row.get("content"), 128 * 1024),
+            })
+    finish_turn()
+    return transcript
 
 
 @dataclass(frozen=True)
@@ -135,12 +282,7 @@ def read_native_subagent_statuses(
     if not children:
         return {}
     try:
-        directory = (home / ".gemini/antigravity-cli").resolve(strict=True)
-        path = directory / "conversation_summaries.db"
-        info = path.stat(follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            return {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+        with _native_summaries(home) as db:
             placeholders = ",".join("?" for _ in children)
             rows = db.execute(
                 "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time "

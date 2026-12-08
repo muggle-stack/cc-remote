@@ -34,7 +34,8 @@ from cc_remote.wrapper.antigravity_client import (
 )
 from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, AntigravityControlStore
 from cc_remote.wrapper.antigravity_history import (
-    apply_native_turn_times, read_native_subagent_detail, read_native_subagent_dispatches,
+    NATIVE_HISTORY_REVISION, NativeHistory, apply_native_turn_times, read_native_history,
+    read_native_subagent_detail, read_native_subagent_dispatches,
     read_native_subagent_statuses, read_native_turn_times,
 )
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
@@ -166,7 +167,6 @@ class AntigravityHandle:
     stream_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     input_ready: asyncio.Event = field(default_factory=asyncio.Event)
     revision: str = field(default_factory=lambda: uuid4().hex)
-    build_seq: int = 0
     title: str | None = None
     opened_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     attached: bool = True
@@ -277,6 +277,7 @@ class AntigravityRuntime:
         self.client: AcpClient | None = None
         self.connect_lock = asyncio.Lock()
         self.setup_lock = asyncio.Lock()
+        self.history_lock = asyncio.Lock()
         self.controls_lock = asyncio.Lock()
         self.auth_lock = asyncio.Lock()
         self.quota = AntigravityQuotaReader()
@@ -293,7 +294,8 @@ class AntigravityRuntime:
         self.catalog_path = owner_state / "antigravity-control-catalog.json"
         self.catalog: OrderedDict[str | None, tuple[float, AntigravityHandle, str | None]] = OrderedDict()
         self.catalog_refresh_client: AcpClient | None = None
-        self.cached_history: OrderedDict[str, tuple[float, AntigravityHandle]] = OrderedDict()
+        self.cached_history: OrderedDict[str, NativeHistory] = OrderedDict()
+        self.history_build_seq = 0
         # The running ACP process can continue listing records deleted by the CLI.
         self.deleted_sessions: set[str] = set()
 
@@ -510,8 +512,7 @@ class AntigravityRuntime:
         cwd = row.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\0" in cwd or len(cwd) > 4096:
             raise AcpError("directory", "Gemini 历史记录中的工作目录无效。")
-        # ACP can replay history at its recorded path even after a worktree
-        # was removed. Only commands capable of working in it need existence.
+        # Retain the recorded path even after a worktree is removed.
         return cwd
 
     async def open_native(self, cwd: str | None, sid=None, *, interactive=False):
@@ -597,7 +598,7 @@ class AntigravityRuntime:
             apply_native_turn_times(transcript, times)
 
     async def load_resumed_history(self, handle):
-        """Populate the transcript lazily under setup_lock before any new input."""
+        """Hydrate ACP's live transcript under setup_lock before sending input."""
         params = handle.history_params
         if params is None:
             return
@@ -642,7 +643,6 @@ class AntigravityRuntime:
             else:
                 await ctx.sdk.disconnect()
             handle = await self.open_native(cwd, sid, interactive=os.path.isdir(cwd))
-            self.cached_history.pop(sid, None)
             if ctx:
                 ctx.sdk = handle
                 if handle.tools:
@@ -1874,31 +1874,37 @@ class AntigravityRuntime:
             if self.client is client:
                 self.client = None
 
-    async def history_source(self, sid):
-        async with self.setup_lock:
+    def history_home(self, ctx):
+        client = ctx.sdk.client if ctx is not None else self.client
+        return (_native_home(client.launch) if client is not None else None) or Path.home()
+
+    async def history_source(self, sid, *, revision=None):
+        native_id = sid.removeprefix("agy@")
+        if wire_session_id(native_id) != sid:
+            raise AcpError("scope", "此操作需要 Gemini 会话。")
+        local_revision = (revision or "").startswith(NATIVE_HISTORY_REVISION + "-")
+        async with self.history_lock:
             ctx = self.machine.sessions.get(sid)
-            if ctx and ctx.engine == _ENGINE:
-                handle = ctx.sdk
-                if handle.history_params is not None and not handle.connected:
-                    # An idle account refresh can retire the session before
-                    # its deferred native history has been read.
-                    history = await self.open_native(ctx.cwd, sid)
-                    await history.disconnect()
-                    handle.transcript = history.transcript
-                    handle.history_params = None
-                else:
-                    await self.load_resumed_history(handle)
-                return handle, ctx
-            cached = self.cached_history.get(sid)
-            if cached and time.monotonic() - cached[0] < 60:
-                return cached[1], None
-            handle = await self.open_native(await self.session_cwd(sid), sid)
-            await handle.disconnect()
-            self.cached_history[sid] = (time.monotonic(), handle)
+            if ctx and ctx.engine != _ENGINE:
+                raise AcpError("scope", "此操作需要 Gemini 会话。")
+            if ctx and ctx.sdk.history_params is None and not local_revision:
+                return ctx.sdk, ctx
+            history = None
+            if sid not in self.deleted_sessions:
+                history = await asyncio.to_thread(
+                    read_native_history, self.history_home(ctx), native_id, self.cached_history.get(sid))
+            # A prompt or deletion can finish independently of the disk read.
+            ctx = self.machine.sessions.get(sid)
+            if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
+                return ctx.sdk, ctx
+            if history is None or sid in self.deleted_sessions:
+                self.cached_history.pop(sid, None)
+                raise AcpError("history_unavailable", "本机没有此 Gemini 会话可读取的历史转录。")
+            self.cached_history[sid] = history
             self.cached_history.move_to_end(sid)
             if len(self.cached_history) > 2:
                 self.cached_history.popitem(last=False)
-            return handle, None
+            return history, ctx
 
     async def handle_get_history(self, cmd, *, publish=True):
         handle, ctx = await self.history_source(cmd.session_id)
@@ -1919,11 +1925,11 @@ class AntigravityRuntime:
             row.pop("forkPointId", None)
             row.pop("checkpointId", None)
         if cmd.before is None:
-            handle.build_seq += 1
+            self.history_build_seq += 1
         result = History(
             sid=cmd.session_id, session_id=cmd.session_id, to=cmd.client_id,
             revision=handle.revision, generation=self.machine.instance_id,
-            build_seq=handle.build_seq, live_seq=ctx.seq if ctx else 0,
+            build_seq=self.history_build_seq, live_seq=ctx.seq if ctx else 0,
             in_progress=bool(ctx and ctx.state != "idle"),
             before=cmd.before, detail=cmd.detail, has_more=start > 0,
             oldest_id=selected[0] if selected else None, newest_id=selected[-1] if selected else None,
@@ -1935,7 +1941,7 @@ class AntigravityRuntime:
     async def handle_get_turn_detail(self, cmd):
         from cc_remote.wrapper.machine import _turn_detail_page
 
-        handle, _ = await self.history_source(cmd.session_id)
+        handle, _ = await self.history_source(cmd.session_id, revision=cmd.revision)
         if cmd.revision is not None and cmd.revision != handle.revision:
             raise AcpError("history_changed", "Gemini 历史已更新，请重新展开该轮。")
         events = handle.transcript.groups.get(cmd.turn_id)
@@ -1960,16 +1966,17 @@ class AntigravityRuntime:
                 or not cmd.run_id.startswith("agy-subagent-")):
             raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
         ctx = self.machine.sessions.get(sid)
-        cached = self.cached_history.get(sid)
-        handle = ctx.sdk if ctx and ctx.engine == _ENGINE else cached[1] if cached else None
-        revision = handle.revision if handle else self.machine.instance_id
+        ctx = ctx if ctx and ctx.engine == _ENGINE else None
+        handle = ctx.sdk if ctx else None
+        if (cmd.revision or "").startswith(NATIVE_HISTORY_REVISION + "-"):
+            history, _ = await self.history_source(sid, revision=cmd.revision)
+        else:
+            history = handle or self.cached_history.get(sid)
+        revision = history.revision if history else self.machine.instance_id
         if (cmd.revision not in {None, revision}
                 or (cmd.before is not None and cmd.detail_revision is None)):
             raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
-        launch = handle.client.launch if handle else self.client.launch if self.client else self.launch_factory()
-        home = _native_home(launch)
-        if home is None:
-            raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
+        home = self.history_home(ctx)
 
         known = next(((child, item) for child, item in handle.subagents.items()
                       if item.item_id == cmd.run_id), None) if handle else None
@@ -2018,7 +2025,7 @@ class AntigravityRuntime:
         return await self.send(result) if publish else result
 
     async def handle_get_history_image(self, cmd, *, publish=True):
-        handle, _ = await self.history_source(cmd.session_id)
+        handle, _ = await self.history_source(cmd.session_id, revision=cmd.revision)
         if cmd.revision not in {None, handle.revision}:
             raise AcpError("image_changed", "Gemini 历史已更新，请刷新会话。")
         events = handle.transcript.groups.get(cmd.turn_id) or []

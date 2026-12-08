@@ -64,7 +64,7 @@ class UIUpdates(InstallationUpdates):
                 tasks = (getattr(ctx, name, None) for name in ("turn_task", "codex_spontaneous_task"))
                 backgrounds = (getattr(ctx, "codex_background_processes", None) or {}).values()
                 if ctx.engine == "antigravity" and ctx.sdk.connected:
-                    backgrounds = ctx.sdk.transcript.background.values()
+                    backgrounds = ctx.sdk.background_processes.values()
                 background = next((item for item in backgrounds
                                    if getattr(item, "status", None) in {"running", "pending", "unknown"}), None)
                 running = (ctx.state != "idle" or getattr(ctx.sdk, "turn_active", False) is True

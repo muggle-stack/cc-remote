@@ -25,7 +25,7 @@ from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     BackgroundProcessItem, DeleteSession,
     GetAgentDetail, GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
-    GetHistory, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
+    GetHistory, GetHistoryImage, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
     SetAntigravityOption, Steer, SwitchSession,
     deserialize, serialize,
 )
@@ -40,6 +40,7 @@ from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, Antigravit
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
 from cc_remote.wrapper.antigravity_stream import event_id
+from cc_remote.wrapper.history_store import history_image_id
 from cc_remote.wrapper.session_messages import SessionMessages
 from cc_remote.wrapper.session_pins import SessionPinStore
 from cc_remote.wrapper.session_presentation import SessionPresentationStore
@@ -118,12 +119,12 @@ class ScriptedAcp:
         "loadSession": True, "sessionCapabilities": {"list": {}, "close": {}},
         "promptCapabilities": {"embeddedContext": True, "image": True},
     }
-    launch = SimpleNamespace(default_model="neon")
     model_choices = [("flash", "Flash"), ("neon", "Gemini 4 Neon (High)")]
 
     def __init__(self, remote, cwd):
         self.remote = remote
         self.cwd = str(cwd)
+        self.launch = SimpleNamespace(default_model="neon", environment={"HOME": str(Path(cwd) / "agy-home")})
         self.running = True
         self.calls = []
         self.prompts = []
@@ -287,6 +288,19 @@ def add_saved_conversation(client, native_id):
     return f"agy@{native_id}"
 
 
+def write_native_history(client, native_id, *rows):
+    home = Path(client.launch.environment["HOME"])
+    log = home / ".gemini/antigravity-cli/brain" / native_id / ".system_generated/logs/transcript.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        rows = (
+            {"type": "USER_INPUT", "content": "saved question"},
+            {"type": "PLANNER_RESPONSE", "content": "saved answer"},
+        )
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return log
+
+
 def delete_command(sid=f"agy@{_DELETE_NATIVE_ID}", **fields):
     return DeleteSession(session_id=sid, engine="antigravity", client_id="browser",
                          cmd_id="delete-one", **fields)
@@ -297,6 +311,9 @@ async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wir
     machine, transport, runtime, client = wire
     sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
     other_sid = add_saved_conversation(client, _KEEP_NATIVE_ID)
+    write_native_history(client, _DELETE_NATIVE_ID)
+    await machine._handle(GetHistory(session_id=sid))
+    assert sid in runtime.cached_history
     ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
     other = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _KEEP_NATIVE_ID), client.cwd)
     other.state = "running"
@@ -304,7 +321,6 @@ async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wir
     runtime.metadata.set_title(sid, "One marked for deletion")
     runtime.metadata.set_pinned(sid, True)
     runtime.control_store.save(sid, {"model": "flash"})
-    runtime.cached_history[sid] = (0, ctx.sdk)
 
     clean_started = asyncio.Event()
     release_clean = asyncio.Event()
@@ -552,7 +568,11 @@ async def test_workspace_must_be_trusted_before_agy_can_open_or_restore_it(wire,
     client.capabilities = {**client.capabilities, "sessionCapabilities": {"list": {}, "resume": {}}}
     assert (await machine._handle(command)).code == "gemini_workspace_untrusted"
     assert (await machine._handle(SwitchSession(engine="antigravity", session_id="agy@previous"))).code == "gemini_workspace_untrusted"
-    assert "信任" in (await machine._handle(GetHistory(session_id="agy@previous"))).error
+    calls_before_history = client.calls.copy()
+    write_native_history(client, "previous")
+    history = await machine._handle(GetHistory(session_id="agy@previous", detail="summary"))
+    assert history.authoritative and history.turns[0].prompt == "saved question"
+    assert client.calls == calls_before_history
     assert all(method == "session/list" for method, _ in client.calls)
 
     machine.cfg.antigravity_trusted_workspaces = json.dumps([str(alias)])
@@ -582,6 +602,7 @@ async def test_all_workspace_trust_can_open_reopen_and_continue_an_unlisted_proj
     await ctx.turn_task
     await machine._detach_idle_session(ctx.key)
 
+    write_native_history(client, ctx.sdk.native_id)
     history = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
     assert history.error is None and history.turns[0].prompt == "saved question"
     focus = await machine._handle(SwitchSession(engine="antigravity", session_id=ctx.key))
@@ -701,6 +722,7 @@ async def test_catalog_controls_cwd_context_and_native_history(wire):
 
     await machine._detach_idle_session(ctx.key)
     before = len(client.prompts)
+    write_native_history(client, ctx.sdk.native_id)
     loaded = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
     assert loaded.turns[0].prompt == "saved question" and not machine.sessions
     replay = await machine._handle(GetHistory(session_id=ctx.key))
@@ -740,21 +762,17 @@ def test_gemini_coalesced_deltas_charge_only_retained_text(monkeypatch, replay):
 
 
 @pytest.mark.asyncio
-async def test_gemini_history_replay_keeps_original_message_times(wire, tmp_path):
+async def test_gemini_history_replay_keeps_original_message_times(wire):
     machine, _, _, client = wire
     ctx = await new_session(machine)
     native_id = ctx.sdk.native_id
     client.rows[native_id] = {"sessionId": native_id, "cwd": client.cwd}
-    agent_home = tmp_path / "agy-home"
-    client.launch = SimpleNamespace(default_model="neon", environment={"HOME": str(agent_home)})
-    log = agent_home / ".gemini/antigravity-cli/brain" / native_id / ".system_generated/logs/transcript.jsonl"
-    log.parent.mkdir(parents=True)
     records = [
         {"type": "USER_INPUT", "created_at": "2026-01-01T00:00:00Z",
          "content": "<USER_REQUEST>\nsaved question\n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>"},
         {"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:04Z", "content": "saved answer"},
     ]
-    log.write_text("".join(json.dumps(row) + "\n" for row in records))
+    write_native_history(client, native_id, *records)
     await machine._detach_idle_session(ctx.key)
 
     history = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
@@ -768,6 +786,92 @@ async def test_gemini_history_replay_keeps_original_message_times(wire, tmp_path
     await machine._handle(SwitchSession(session_id=ctx.key, engine="antigravity"))
     resumed = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
     assert [(item.ts, item.doneTs) for item in resumed.turns] == [(turn.ts, turn.doneTs)]
+
+
+@pytest.mark.asyncio
+async def test_cold_gemini_history_pages_and_details_use_only_local_transcript(wire, monkeypatch):
+    machine, _, runtime, client = wire
+    native_id = _KEEP_NATIVE_ID
+    sid = f"agy@{native_id}"
+    image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7lQAAAAASUVORK5CYII="
+    log = write_native_history(
+        client, native_id,
+        {"type": "SYSTEM_MESSAGE", "content": "private system instructions"},
+        {"type": "USER_INPUT", "content": "old question"},
+        {"type": "PLANNER_RESPONSE", "content": "old answer"},
+        {"type": "USER_INPUT", "content": "<USER_REQUEST>\nnew question\n</USER_REQUEST>\nprivate metadata",
+         "media": [{"mime_type": "image/png", "data": image}]},
+        {"type": "PLANNER_RESPONSE", "step_index": 4, "thinking": "native reasoning",
+         "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pwd"}}]},
+        {"type": "GENERIC", "step_index": 5, "status": "DONE", "content": "tool output"},
+        {"type": "PLANNER_RESPONSE", "content": "new answer"},
+    )
+    runtime.client = None
+    runtime.launch_factory = lambda: pytest.fail("history must not launch ACP")
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path(client.launch.environment["HOME"])))
+    monkeypatch.setenv("CC_REMOTE_ANTIGRAVITY", "0")
+    trust_workspaces(machine)
+
+    request = GetHistory(session_id=sid, detail="summary", limit=1, client_id="browser")
+    newest = await machine._handle(request)
+    assert newest.authoritative and newest.has_more and newest.to == "browser"
+    turn, = newest.turns
+    assert turn.prompt == "new question" and turn.done
+    assert any(block.get("text") == "new answer" for block in turn.blocks)
+    older = await machine._handle(request.model_copy(update={"before": newest.oldest_id}))
+    assert not older.has_more and older.revision == newest.revision
+    assert [turn.prompt for turn in older.turns] == ["old question"]
+
+    detail_cmd = GetTurnDetail(session_id=sid, turn_id=turn.id, revision=newest.revision, client_id="browser")
+    detail = await machine._handle(detail_cmd)
+    assert detail.authoritative and detail.to == "browser"
+    assert any(row.get("text") == "native reasoning" for row in detail.events)
+    tool, = [row for row in detail.events if row["type"] == "tool_result"]
+    assert tool["content"] == "tool output" and tool["status"] == "succeeded"
+    assert "private" not in newest.model_dump_json() + detail.model_dump_json()
+    preview = await machine._handle(GetHistoryImage(
+        session_id=sid, turn_id=turn.id, revision=newest.revision, image_id=history_image_id(turn.id, 0),
+        request_id="image", variant="full", client_id="browser",
+    ))
+    assert preview.error is None and preview.data == image
+
+    with log.open("a") as stream:
+        stream.write(json.dumps({"type": "USER_INPUT", "content": "later question"}) + "\n")
+        stream.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "later answer"}) + "\n")
+    refreshed = await machine._handle(request)
+    assert refreshed.revision != newest.revision and refreshed.build_seq > newest.build_seq
+    assert refreshed.turns[0].prompt == "later question"
+    previous = await machine._handle(request.model_copy(update={"before": refreshed.oldest_id}))
+    assert previous.turns[0].id == turn.id
+    assert not (await machine._handle(detail_cmd)).authoritative
+
+    log.unlink()
+    missing = await machine._handle(request)
+    assert missing.error and not missing.authoritative and not missing.turns
+    assert not machine.sessions and not client.calls and not client.prompts
+
+
+@pytest.mark.asyncio
+async def test_cold_gemini_history_honors_native_catalog_membership(wire):
+    machine, _, _, client = wire
+    for native_id in (_KEEP_NATIVE_ID, _DELETE_NATIVE_ID):
+        write_native_history(client, native_id)
+    catalog = Path(client.launch.environment["HOME"]) / ".gemini/antigravity-cli/conversation_summaries.db"
+    with sqlite3.connect(catalog) as db:
+        db.execute("CREATE TABLE conversation_summaries "
+                   "(conversation_id TEXT, parent_conversation_id TEXT, step_count INTEGER)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                       [(_KEEP_NATIVE_ID, None, 2), (_DELETE_NATIVE_ID, _KEEP_NATIVE_ID, 2), ("empty", None, 0)])
+    parent = GetHistory(session_id=f"agy@{_KEEP_NATIVE_ID}", detail="summary")
+    child = parent.model_copy(update={"session_id": f"agy@{_DELETE_NATIVE_ID}"})
+    assert (await machine._handle(parent)).authoritative
+    assert not (await machine._handle(child)).authoritative
+    empty = await machine._handle(GetHistory(session_id="agy@empty", detail="summary"))
+    assert empty.authoritative and not empty.turns
+    with sqlite3.connect(catalog) as db:
+        db.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (_KEEP_NATIVE_ID,))
+    assert not (await machine._handle(parent)).authoritative
+    assert not client.calls
 
 
 @pytest.mark.asyncio
@@ -819,6 +923,7 @@ async def test_gemini_sign_in_refreshes_existing_session_models(wire, monkeypatc
                            "sessionCapabilities": {**client.capabilities["sessionCapabilities"], "resume": {}}}
     client.rows["unread"] = {"sessionId": "unread", "cwd": client.cwd}
     client.controls["unread"] = {"model": "flash", "mode": "default", "effort": "low"}
+    write_native_history(client, "unread")
     unread = await runtime.context("agy@unread")
     assert unread.sdk.history_params is not None
     models = GetModels(engine="antigravity", sid=ctx.key, client_id="browser")
@@ -888,8 +993,10 @@ async def test_gemini_sign_in_refreshes_existing_session_models(wire, monkeypatc
     assert refreshed.sid == ctx.key and refreshed.to == "browser"
     assert not client.running and ctx.sdk.client is replacement
     assert (ctx.sdk.model, ctx.sdk.effort, ctx.sdk.permission_mode) == ("flash", "extra", "plan")
+    calls_before_history = replacement.calls.copy()
     history = await machine._handle(GetHistory(session_id=unread.key))
     assert history.authoritative and "saved answer" in history.model_dump_json()
+    assert replacement.calls == calls_before_history and unread.sdk.history_params is not None
     assert not replacement.prompts
     await machine._handle(SetAntigravityOption(sid=ctx.key, category="model", value="neon"))
     assert ctx.sdk.model == "neon"
@@ -1066,6 +1173,13 @@ async def test_independent_gemini_service_keeps_running_question_across_wrapper_
             snapshot = await second._handle(GetHistory(session_id=sid, detail="summary"))
             assert [turn.prompt for turn in snapshot.turns] == [query.prompt, queued.prompt]
             assert snapshot.turns[0].blocks[-1]["text"] == "Original work finished"
+            assert ctx.state == "idle" and ctx.sdk.turn is None and not ctx.sdk.transcript.background
+            child = BackgroundProcessItem(item_id="child", kind="agent", title="Child", status="running")
+            ctx.sdk.subagents["child"] = child
+            assert service.status()["busy"]
+            async with service_control(path, worker.cfg.machine_id, "drain") as reply:
+                assert reply["error"] == "busy"
+            ctx.sdk.subagents["child"] = child.model_copy(update={"status": "succeeded"})
             async with service_control(path, worker.cfg.machine_id, "drain") as reply:
                 assert reply["draining"] and runtime.admission_paused()
                 with pytest.raises(AcpError, match="正在切换"):
@@ -1302,11 +1416,12 @@ async def test_cold_load_restores_confirmed_controls_before_publishing(wire, tmp
     cold.controls[native] = {"model": "neon", "mode": "default", "effort": "low"}
     cold.rows, cold.directories = client.rows, client.directories
     restarted.client = cold
+    write_native_history(cold, native)
     try:
-        history = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
+        get_history = GetHistory(session_id=ctx.key, detail="summary")
+        history = await machine._handle(get_history)
         assert history.turns[0].prompt == "saved question"
-        history_load, = [params for method, params in cold.calls if method == "session/load"]
-        assert history_load["mcpServers"] == [] and "_meta" not in history_load
+        assert not cold.calls
         transport.sent.clear()
         await machine._handle(SwitchSession(engine="antigravity", session_id=ctx.key))
         loaded = machine.sessions[ctx.key].sdk
@@ -1319,13 +1434,20 @@ async def test_cold_load_restores_confirmed_controls_before_publishing(wire, tmp
         ]
         reopened, = [params for method, params in cold.calls if method == "session/resume"]
         assert reopened["_meta"] == launch["_meta"]
-        assert len([1 for method, _ in cold.calls if method == "session/load"]) == 1
+        assert (await machine._handle(get_history)).revision == history.revision
+        assert not any(method == "session/load" for method, _ in cold.calls)
         await machine._handle(Query(sid=ctx.key, msg_id="after-resume", prompt="Continue"))
         cold.prompts[-1][1].set_result({"stopReason": "end_turn"})
         await machine.sessions[ctx.key].turn_task
         replay = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
         assert [turn.prompt for turn in replay.turns] == ["saved question", "Continue"]
-        assert len([1 for method, _ in cold.calls if method == "session/load"]) == 2
+        assert replay.build_seq > history.build_seq
+        assert len([1 for method, _ in cold.calls if method == "session/load"]) == 1
+        local_turn_detail = await machine._handle(GetTurnDetail(
+            session_id=ctx.key, turn_id=history.turns[0].id, revision=history.revision,
+        ))
+        assert local_turn_detail.authoritative and any(
+            row.get("text") == "saved answer" for row in local_turn_detail.events)
     finally:
         await restarted.close()
 
@@ -1372,6 +1494,7 @@ async def test_missing_worktree_history_remains_readable_and_hidden_row_is_rever
     await machine._detach_idle_session(ctx.key)
     worktree.rmdir()
 
+    write_native_history(client, ctx.sdk.native_id)
     history = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
     assert history.error is None and history.turns[0].prompt == "saved question"
     focus = await machine._handle(SwitchSession(engine="antigravity", session_id=ctx.key))
