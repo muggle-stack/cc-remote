@@ -278,6 +278,7 @@ from cc_remote.wrapper.claude_agents import (
     AgentSourceTooLarge,
     AgentRoute,
     ClaudeAgentRegistry,
+    agent_quota_event,
     resolve_source_agent,
     translate_source_agent,
 )
@@ -18670,6 +18671,8 @@ class WrapperMachine:
                     through_seq=run.through_seq,
                     error="协作代理分页位置已失效，请重新打开",
                 )
+            if getattr(cmd, "before", None) is None and run.quota_notice is not None:
+                page.append(agent_quota_event(run.quota_notice).model_dump(mode="json"))
             return await send(
                 page,
                 title=run.title,
@@ -18705,6 +18708,8 @@ class WrapperMachine:
 
         source = None
         rows = None
+        # The old projection stored native quota notices as assistant text.
+        cache_run_id = f"v2-{cmd.run_id}"
         if location.source_path:
             try:
                 source = await asyncio.to_thread(
@@ -18712,12 +18717,12 @@ class WrapperMachine:
                 if self._history_index is not None:
                     rows = await asyncio.to_thread(
                         self._history_index.get_agent_detail,
-                        sid, source, cmd.run_id)
+                        sid, source, cache_run_id)
             except OSError:
                 source = None
         detail_revision = (
-            source.token if source is not None
-            else f"source-{hashlib.sha256(cmd.run_id.encode()).hexdigest()[:24]}"
+            f"v2-{source.token}" if source is not None
+            else f"source-v2-{hashlib.sha256(cmd.run_id.encode()).hexdigest()[:24]}"
         )
         requested_detail = getattr(cmd, "detail_revision", None)
         if requested_detail and requested_detail != detail_revision:
@@ -18770,7 +18775,7 @@ class WrapperMachine:
             if source is not None and self._history_index is not None:
                 await asyncio.to_thread(
                     self._history_index.put_agent_detail,
-                    sid, source, cmd.run_id, rows)
+                    sid, source, cache_run_id, rows)
         try:
             page, has_more, oldest, has_newer, newer = _turn_detail_page(
                 rows,
@@ -23742,6 +23747,8 @@ class WrapperMachine:
                             item_titles=ctx.claude_item_titles,
                             item_meta=ctx.claude_item_meta,
                             item_commands=ctx.claude_item_commands,
+                            agent_task_tool_id=(
+                                registry.task_tool_id if registry is not None else None),
                         )
                         ctx.claude_background_translator = translator
                     events = translator.feed(message)
@@ -40574,6 +40581,8 @@ class WrapperMachine:
                               item_meta=ctx.claude_item_meta,
                               item_commands=ctx.claude_item_commands,
                               manual_compact=manual_compact,
+                              agent_task_tool_id=(ctx.claude_agents.task_tool_id
+                                  if ctx.claude_agents is not None else None),
                           ))
         if not is_codex:
             ctx.claude_client_alias_bound_msg_id = None

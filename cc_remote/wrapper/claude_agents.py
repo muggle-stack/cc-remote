@@ -14,24 +14,27 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 from claude_agent_sdk import get_subagent_messages
 from claude_agent_sdk.types import (
     AssistantMessage,
     HookEventMessage,
+    ServerToolUseBlock,
     StreamEvent,
     SystemMessage,
     TaskNotificationMessage,
     TaskProgressMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
+    TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
 )
 
-from cc_remote.protocol import ProcessEvent, ToolUse, TurnEnd, UserMsg
+from cc_remote.protocol import Delta, ProcessEvent, ToolUse, TurnEnd, UserMsg
 from cc_remote.wrapper import claude_catalog
 from cc_remote.wrapper.stream import (
     StreamTranslator,
@@ -54,6 +57,29 @@ _MAX_AGENT_TOOL_OWNERS = 8_192
 _MAX_AGENT_METADATA_BYTES = 64 * 1024
 _MAX_AGENT_SOURCE_BYTES = 64 * 1024 * 1024
 _SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$")
+_AGENT_QUOTA_ITEM_ID = "claude-agent-rate-limit"
+_QUOTA_NOTICE = re.compile(
+    r"^You['’]ve hit your (?:(?:5-hour|weekly) )?limit\s*·\s*resets\s+\S")
+
+
+def _agent_quota_notice(
+    model: Any, error: Any, text: Any,
+) -> str | None:
+    if not isinstance(text, str) or (
+        model != "<synthetic>" and error != "rate_limit"
+    ):
+        return None
+    notice = _short_text(text)
+    return notice if notice and _QUOTA_NOTICE.match(notice) else None
+
+
+def agent_quota_event(notice: str | None) -> ProcessEvent:
+    return ProcessEvent(
+        item_id=_AGENT_QUOTA_ITEM_ID, kind="model",
+        phase="snapshot" if notice else "end",
+        status="pending" if notice else "succeeded",
+        title="额度限制", summary=notice, server="claude", tool="agent_rate_limit",
+    )
 
 
 class AgentSourceTooLarge(RuntimeError):
@@ -119,14 +145,18 @@ class AgentRunProjection:
     owned_tool_ids: set[str] = field(default_factory=set)
     pending_stream_events: list[dict[str, Any]] = field(default_factory=list)
     last_stream_flush: float | None = None
+    quota_notice: str | None = None
 
-    def ensure_translator(self, tool_result_max: int) -> StreamTranslator:
+    def ensure_translator(
+        self, tool_result_max: int, agent_task_tool_id: Callable[[str], str | None],
+    ) -> StreamTranslator:
         if self.translator is None:
             self.translator = StreamTranslator(
                 tool_result_max,
                 item_turns=self.item_turns,
                 item_titles=self.item_titles,
                 item_meta=self.item_meta,
+                agent_task_tool_id=agent_task_tool_id,
             )
         return self.translator
 
@@ -135,6 +165,10 @@ class AgentRunProjection:
             return self.through_seq
         self.through_seq += 1
         for event in events:
+            # Current quota state is sent with details independently of their
+            # history cursor. Only live subscribers need the transition.
+            if event.get("item_id") == _AGENT_QUOTA_ITEM_ID:
+                continue
             encoded = len(json.dumps(
                 event, ensure_ascii=False, separators=(",", ":")))
             self.events.append(event)
@@ -218,6 +252,10 @@ class ClaudeAgentRegistry:
         run.agent_id = agent_id
         self.run_by_agent[agent_id] = run.run_id
 
+    def task_tool_id(self, task_id: str) -> str | None:
+        run = self.runs.get(self.run_by_agent.get(task_id, ""))
+        return run.tool_use_id if run is not None else None
+
     def observe_main(self, message: object) -> tuple[str, ...]:
         """Learn root Agent identities without changing the main translator."""
         if isinstance(message, AssistantMessage) and not message.parent_tool_use_id:
@@ -293,8 +331,36 @@ class ClaudeAgentRegistry:
     def _record_detail_events(
         self, run: AgentRunProjection, message: object,
     ) -> AgentRoute:
-        translator = run.ensure_translator(self.tool_result_max)
-        translated = translator.feed(self._without_direct_parent(message))
+        translator = run.ensure_translator(self.tool_result_max, self.task_tool_id)
+        previous_notice = run.quota_notice
+        notice = None
+        if isinstance(message, AssistantMessage) and (
+            len(message.content) == 1 and isinstance(message.content[0], TextBlock)
+        ):
+            notice = _agent_quota_notice(
+                message.model, message.error, message.content[0].text)
+        if notice is not None:
+            translated = []
+            run.quota_notice = notice
+        else:
+            translated = translator.feed(self._without_direct_parent(message))
+            if run.quota_notice and (
+                isinstance(message, AssistantMessage)
+                and not message.error and message.model != "<synthetic>"
+                and any(
+                    isinstance(block, (ToolUseBlock, ServerToolUseBlock))
+                    or isinstance(block, TextBlock) and block.text
+                    or isinstance(block, ThinkingBlock) and block.thinking
+                    for block in message.content
+                )
+                or isinstance(message, StreamEvent)
+                and any(isinstance(event, Delta) and event.channel == "thinking"
+                        and event.text for event in translated)
+            ):
+                run.quota_notice = None
+        quota_changed = previous_notice != run.quota_notice
+        if quota_changed:
+            translated.insert(0, agent_quota_event(run.quota_notice))
         public_events = []
         for event in translated:
             if isinstance(event, (TurnEnd, UserMsg)):
@@ -324,7 +390,7 @@ class ClaudeAgentRegistry:
             else:
                 run.pending_stream_events.append(event)
         now = time.monotonic()
-        if (isinstance(message, StreamEvent)
+        if (isinstance(message, StreamEvent) and not quota_changed
                 and run.last_stream_flush is not None
                 and now - run.last_stream_flush < 0.1
                 and sum(len(event.get("text", ""))
@@ -631,11 +697,28 @@ def translate_source_agent(
 
     rows: list[SimpleNamespace] = []
     internal_events: dict[str, ProcessEvent] = {}
+    quota_notice = None
     for message in target_messages:
         payload = message.message if isinstance(message.message, dict) else None
         if payload is None:
             continue
         content = payload.get("content")
+        if message.type == "assistant" and isinstance(content, list):
+            if len(content) == 1 and isinstance(content[0], dict):
+                block = content[0]
+                if block.get("type") == "text":
+                    notice = _agent_quota_notice(
+                        payload.get("model"), payload.get("error"), block.get("text"))
+                    if notice is not None:
+                        quota_notice = notice
+                        continue
+            if (payload.get("model") != "<synthetic>" and not payload.get("error")
+                and any(isinstance(block, dict) and (
+                    block.get("type") in ("tool_use", "server_tool_use")
+                    or block.get("type") == "text" and block.get("text")
+                    or block.get("type") == "thinking" and block.get("thinking")
+                ) for block in content)):
+                quota_notice = None
         if message.type == "user":
             if isinstance(content, str):
                 if content.lstrip().startswith("<task-notification>"):
@@ -675,6 +758,8 @@ def translate_source_agent(
         if isinstance(event, ProcessEvent) and event.kind == "agent":
             event.background = True
         events.append(event.model_dump(mode="json"))
+    if quota_notice is not None:
+        events.append(agent_quota_event(quota_notice).model_dump(mode="json"))
 
     return SourceAgentDetail(
         run_id=location.run_id,
