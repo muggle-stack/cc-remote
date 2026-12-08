@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- 可通过 Antigravity CLI 和 ACP 启用 Gemini Code，读取原生模型、权限和命令。
+- Gemini Code 显示账户额度和订阅徽标，重开会话时恢复可匹配的原始消息时间。
+- macOS 可选挂载后台 Chrome 和 Computer Use MCP。通信协议为 v100。
+
 ## v5.3.63
 
 新增置顶问答，重新认证后保留置顶记录。修复 Claude 和 Codex 的消息发送、引导和历史恢复问题。Claude 后台子代理详情会对应到正确的运行，子代理继续输出时会清除旧的额度提示。通信协议为 v98。

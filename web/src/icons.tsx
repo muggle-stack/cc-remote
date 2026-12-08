@@ -1,13 +1,15 @@
 // Icon paths lifted verbatim from design/prototype.html (the I dictionary).
 // One <Icon name="..."/> component renders the SVG; sizes via prop.
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { Engine } from "./protocol";
+import geminiMark from "./assets/gemini-mark.svg?no-inline";
 import dshMark from "./assets/dsh-mark.svg?no-inline";
 import engineMarks from "./assets/engine-marks.svg?no-inline";
 import claudeWorkingFrames from "./assets/claude-working.svg?no-inline";
 import claudeAlternatingFrames from "./assets/claude-working-alternating.svg?no-inline";
 
 export function EngineIcon({ engine, size = 16 }: { engine: Engine; size?: number }) {
+  if (engine === "antigravity") return <img className="engine-brand-icon antigravity" src={geminiMark} width={size} height={size} alt="" aria-hidden="true" draggable={false} />;
   if (engine === "dsh") return <span className="engine-brand-icon dsh" aria-hidden="true" style={{ width: size, height: size, maskImage: `url(${dshMark})`, WebkitMaskImage: `url(${dshMark})` }} />;
   return <svg viewBox="0 0 24 24" width={size} height={size}
     className={`engine-brand-icon ${engine}`} aria-hidden="true" focusable="false">
@@ -22,13 +24,12 @@ function ClaudeDoneReplay({ size }: { size: number }) {
   </span>;
 }
 
-// Only Claude's live mark changes; Codex and DSH retain their existing sparks.
 export function EngineWorking({ engine, size = 22 }: { engine: Engine; size?: number }) {
   return engine === "claude"
     ? <span className="claude-working-mark is-alternating" style={{ width: size, height: size }} aria-hidden="true">
         <img src={claudeAlternatingFrames} width={size * 326} height={size} alt="" draggable={false} />
       </span>
-    : <ClaudeWorking size={size} />;
+    : <WorkingSpark size={size} gemini={engine === "antigravity"} />;
 }
 
 export function EngineDone({ engine, size = 22, label }: {
@@ -40,14 +41,16 @@ export function EngineDone({ engine, size = 22, label }: {
     const timer = window.setTimeout(() => setPlaying(false), 810);
     return () => window.clearTimeout(timer);
   }, [playing]);
-  return engine === "claude"
-    ? <button type="button" className="engine-done-mark spark-btn" aria-label={label ?? "Claude 已完成"}
-        title="重播完成动画" onClick={() => {
-          if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) setPlaying(true);
-        }}>
-        {playing ? <ClaudeDoneReplay size={size} /> : <EngineIcon engine={engine} size={size} />}
-      </button>
-    : engine === "dsh" ? <EngineIcon engine={engine} size={size} /> : <ClaudeSpark size={size} label={label ?? "Codex"} />;
+  if (engine === "dsh") return <EngineIcon engine={engine} size={size} />;
+  if (engine !== "claude") {
+    return <SparkReplay key={engine} engine={engine} size={size} label={label} />;
+  }
+  return <button type="button" className="engine-done-mark spark-btn" aria-label={label ?? "Claude 已完成"}
+    title="重播完成动画" onClick={() => {
+      if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) setPlaying(true);
+    }}>
+    {playing ? <ClaudeDoneReplay size={size} /> : <EngineIcon engine={engine} size={size} />}
+  </button>;
 }
 
 const PATHS: Record<string, string> = {
@@ -168,48 +171,76 @@ export function ClaudeMark({ size = 16, className }: { size?: number; className?
   );
 }
 
-// A clickable Claude spark that sits under a finished reply: static at rest,
-// and on click it plays ONE loop of the working morph, then settles back.
-export function ClaudeSpark({ size = 22, className, label = "Claude" }: {
-  size?: number; className?: string; label?: string;
+function SparkReplay({ engine, size, label }: {
+  engine: "codex" | "antigravity"; size: number; label?: string;
 }) {
-  const [frame, setFrame] = useState(-1); // -1 = static
+  const gemini = engine === "antigravity";
+  const frameMs = gemini ? WORK_FRAME_MS : 110;
+  const [frame, setFrame] = useState<number | null>(null);
   useEffect(() => {
-    if (frame < 0) return;
-    const id = window.setTimeout(() => setFrame(frame + 1 < WORK_FRAMES.length ? frame + 1 : -1), 110);
+    if (frame === null) return;
+    const id = window.setTimeout(() => setFrame(frame + 1 < WORK_FRAMES.length ? frame + 1 : null), frameMs);
     return () => window.clearTimeout(id);
-  }, [frame]);
-  const play = () => { if (frame < 0) setFrame(0); };
-  const [a, b] = frame >= 0 ? WORK_FRAMES[frame] : [0.9, 0.42];
+  }, [frame, frameMs]);
+  const play = () => {
+    if (frame !== null || (gemini && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)) return;
+    setFrame(0);
+  };
   return (
-    <button type="button" className={"spark-btn" + (className ? " " + className : "")} onClick={play} aria-label={label}
-      title="重播完成动画">
-      <svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" aria-hidden="true">
-        {b > 0 && <path d={SPARK} transform={sparkTransform(b, 45)} opacity={frame >= 0 ? 0.8 : 0.55} />}
-        {a > 0 && <path d={SPARK} transform={sparkTransform(a)} />}
-      </svg>
+    <button type="button" className="spark-btn" onClick={play}
+      aria-label={label ?? (gemini ? "Gemini 已完成" : "Codex")} title="重播完成动画">
+      {gemini && frame === null ? <EngineIcon engine={engine} size={size} />
+        : <SparkFrame size={size} gemini={gemini} frame={frame} />}
     </button>
   );
 }
 
-// Claude "working" indicator: not one icon scaling, but a loop of morphing
-// sparks — a big spark + a diagonal spark trading size/emphasis frame by frame,
-// so it shimmers like the official Claude thinking animation.
+// The main and diagonal sparks trade size frame by frame.
 const WORK_FRAMES: Array<[number, number]> = [
   [0.55, 0.0], [0.85, 0.35], [1.0, 0.6], [0.8, 0.85], [0.5, 1.0], [0.32, 0.72],
 ];
-export function ClaudeWorking({ size = 22, className }: { size?: number; className?: string }) {
+const WORK_FRAME_MS = 125;
+function WorkingSpark({ size, gemini }: { size: number; gemini: boolean }) {
   const [i, setI] = useState(0);
   useEffect(() => {
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    const id = window.setInterval(() => setI((x) => (x + 1) % WORK_FRAMES.length), 125);
+    const id = window.setInterval(() => setI((x) => (x + 1) % WORK_FRAMES.length), WORK_FRAME_MS);
     return () => clearInterval(id);
   }, []);
-  const [a, b] = WORK_FRAMES[i];
+  return <SparkFrame size={size} gemini={gemini} frame={i} />;
+}
+
+function SparkFrame({ size, gemini, frame }: { size: number; gemini: boolean; frame: number | null }) {
+  const id = useId();
+  const [a, b] = frame === null ? [0.9, 0.42] : WORK_FRAMES[frame];
+  const spark = (scale: number, rotation = 0, opacity?: number) => {
+    const transform = sparkTransform(scale, rotation);
+    return gemini ? <use href={`#${id}-spark`} transform={transform} opacity={opacity} />
+      : <path d={SPARK} transform={transform} opacity={opacity} />;
+  };
   return (
-    <svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" className={className} aria-hidden="true">
-      {b > 0 && <path d={SPARK} transform={sparkTransform(b, 45)} opacity="0.8" />}
-      {a > 0 && <path d={SPARK} transform={sparkTransform(a)} />}
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor"
+      className={gemini ? "gemini-working-spark" : undefined} aria-hidden="true">
+      {gemini && <defs>
+        {/* Apply the brand mark's gradients to the shared Codex silhouette. */}
+        <linearGradient id={`${id}-green`} gradientUnits="userSpaceOnUse" x1="7" y1="15.5" x2="11" y2="12">
+          <stop stopColor="#08B962" /><stop offset="1" stopColor="#08B962" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={`${id}-red`} gradientUnits="userSpaceOnUse" x1="8" y1="5.5" x2="11.5" y2="11">
+          <stop stopColor="#F94543" /><stop offset="1" stopColor="#F94543" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={`${id}-yellow`} gradientUnits="userSpaceOnUse" x1="3.5" y1="13.5" x2="17.5" y2="12">
+          <stop stopColor="#FABC12" /><stop offset=".46" stopColor="#FABC12" stopOpacity="0" />
+        </linearGradient>
+        <g id={`${id}-spark`}>
+          <path d={SPARK} fill="#3186FF" />
+          <path d={SPARK} fill={`url(#${id}-green)`} />
+          <path d={SPARK} fill={`url(#${id}-red)`} />
+          <path d={SPARK} fill={`url(#${id}-yellow)`} />
+        </g>
+      </defs>}
+      {b > 0 && spark(b, 45, frame === null ? 0.55 : 0.8)}
+      {spark(a)}
     </svg>
   );
 }

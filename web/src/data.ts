@@ -6,7 +6,7 @@
 // chips drive set_model / set_permission_mode on the wrapper.
 
 import type {
-  CatalogModel, EngineCapabilityItem, PermissionProfileInfo,
+  AntigravityConfigCategory, AntigravityOption, CatalogModel, EngineCapabilityItem, NativeCommandInfo, PermissionProfileInfo,
 } from "./protocol";
 
 export interface CmdGroup { g: string }
@@ -210,13 +210,13 @@ const fromCatalog = (entries: CatalogModel[], engine?: string): Model[] =>
     ds: e.description ?? "",
     ic: "cpu",
     // Empty native capabilities stay empty, including before discovery.
-    efforts: e.efforts.map((id) => engine === "codex"
-      ? { id, name: id, ds: e.effort_descriptions?.[id] ?? "", ic: "gauge3" }
+    efforts: e.efforts.map((id) => engine === "codex" || engine === "antigravity"
+      ? { id, name: e.effort_names?.[id] ?? id, ds: e.effort_descriptions?.[id] ?? "", ic: "gauge3" }
       : effort(id)),
   }));
 
 export const modelsFor = (engine?: string, catalog?: Catalog): Model[] => {
-  if (engine === "codex" || engine === "dsh") return fromCatalog(catalog?.[engine] ?? [], engine);
+  if (engine === "codex" || engine === "dsh" || engine === "antigravity") return fromCatalog(catalog?.[engine] ?? [], engine);
   const live = catalog?.claude;
   return live?.length ? fromCatalog(live) : MODELS;
 };
@@ -241,7 +241,7 @@ export const effortsFor = (engine?: string, model?: string | null, catalog?: Cat
   const m = model ? modelsFor(engine, catalog).find((x) => x.id === model
     || (engine !== "codex" && x.id.replace(/\[1m\]$/i, "") === model.replace(/\[1m\]$/i, ""))) : undefined;
   if (m?.efforts) return m.efforts;
-  return engine === "dsh" || engine === "codex" ? [] : EFFORTS;
+  return engine === "dsh" || engine === "codex" || engine === "antigravity" ? [] : EFFORTS;
 };
 
 /** A null app-server thread effort is a real model-default state, not loading.
@@ -262,7 +262,38 @@ export function effortIsSelectable(
   return !!normalized && normalized !== "model-default";
 }
 
-export const permsFor = (engine?: string): Perm[] => (engine === "dsh" ? [] : engine === "codex" ? CODEX_PERMS : PERMS);
+export const permsFor = (engine?: string): Perm[] => (engine === "dsh" || engine === "antigravity" ? [] : engine === "codex" ? CODEX_PERMS : PERMS);
+
+/** Project the advertised ACP modes into the shared permission picker. */
+export function antigravityPermissions(options?: AntigravityOption[]): Perm[] {
+  return (options?.find(option => option.category === "mode")?.choices ?? []).map(choice => ({
+    id: choice.value, name: choice.name, short: choice.name, ds: choice.description,
+    ic: choice.value === "plan" ? "plan" : "shield", danger: false,
+  }));
+}
+
+export function antigravityEfforts(options?: AntigravityOption[]): Effort[] {
+  return (options?.find(option => option.category === "thought_level")?.choices ?? []).map(choice => ({
+    id: choice.value, name: choice.name, ds: choice.description, ic: "gauge3",
+  }));
+}
+
+export function antigravityChoice(
+  options: AntigravityOption[] | undefined, category: AntigravityConfigCategory, argument: string,
+) {
+  const choices = options?.find(option => option.category === category)?.choices ?? [];
+  const exact = choices.find(choice => choice.value === argument);
+  if (exact) return exact;
+  const names = choices.filter(choice => choice.name.toLowerCase() === argument.toLowerCase());
+  return names.length === 1 ? names[0] : undefined;
+}
+
+export function antigravityModelArgument(options: AntigravityOption[] | undefined, argument: string) {
+  const model = antigravityChoice(options, "model", argument);
+  if (model) return { category: "model" as const, value: model.value };
+  const effort = antigravityChoice(options, "thought_level", argument);
+  return effort && { category: "thought_level" as const, value: effort.value };
+}
 
 /** Localized display only; selections retain the exact native permission ID. */
 export function dshPermissionLabel(value: string, fallback = value): string {
@@ -348,12 +379,26 @@ const CODEX_CMD_LIST: Cmd[] = CODEX_COMMANDS.filter(isCmd) as Cmd[];
 export const CODEX_CLIENT_SLASHES = new Set(["model", "plan", "normal", "clear", "context", "autocompact", "status", "permissions", "fast", "goal", "btw", "diff", "preview", "open", "review", "compact", "rollback", ...EXTENSION_SLASHES]);
 const HIDDEN_CODE_ONLY_SLASHES = new Set(["rollback"]);
 export type CommandSurface = "code" | "work";
+const GEMINI_SLASHES = new Set(["model", "permissions", "context", "diff", "preview", "open", "clear", "extensions"]);
 export const commandsFor = (engine?: string, surface: CommandSurface = "code"): Command[] => (
-  engine === "dsh" ? CODEX_COMMANDS.filter(c => !isCmd(c) || ["model", "context", "diff", "preview", "open", "skills"].includes(c.slash)) : surface === "work"
+  engine === "antigravity" ? CODEX_CMD_LIST.filter(c => GEMINI_SLASHES.has(c.slash)).map(c => {
+    if (c.slash === "model") return { ...c, ds: "打开模型面板，可指定模型 ID 或当前模型的思考档位" };
+    if (c.slash === "permissions") return { ...c, ds: "打开权限面板，可指定 Gemini 原生权限模式" };
+    if (c.slash === "clear") return { ...c, ds: "开始新的 Gemini 会话" };
+    if (c.slash === "extensions") return { ...c, name: "扩展目录", ds: "查看 Gemini Skills、Plugins、MCP 与 Hooks" };
+    return c;
+  })
+    : engine === "dsh" ? CODEX_COMMANDS.filter(c => !isCmd(c) || ["model", "context", "diff", "preview", "open", "skills"].includes(c.slash)) : surface === "work"
     ? engine === "codex" ? CODEX_WORK_COMMANDS : WORK_COMMANDS
     : engine === "codex" ? CODEX_COMMANDS : COMMANDS
 );
-export const clientSlashesFor = (engine?: string): Set<string> => (engine === "dsh" ? new Set(["model", "context", "diff", "preview", "open", "skills"]) : engine === "codex" ? CODEX_CLIENT_SLASHES : CLIENT_SLASHES);
+export const clientSlashesFor = (engine?: string): Set<string> => (engine === "antigravity" ? GEMINI_SLASHES : engine === "dsh" ? new Set(["model", "context", "diff", "preview", "open", "skills"]) : engine === "codex" ? CODEX_CLIENT_SLASHES : CLIENT_SLASHES);
+export function isClientSlash(engine: string | undefined, slash: string, args = ""): boolean {
+  return clientSlashesFor(engine).has(slash) || (engine === "antigravity" && slash === "goal" && !args);
+}
+export function isGeminiGoalCommand(engine: string | undefined, input: string): boolean {
+  return engine === "antigravity" && /^\s*\/goal(?:\s|$)/i.test(input);
+}
 
 export const DSH_SIDECHAT_UNAVAILABLE = "DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。";
 
@@ -413,10 +458,18 @@ export function matchSkills(
 
 // Commands whose slash starts with `token` (case-insensitive, prefix match).
 export function matchCommands(token: string, engine?: string,
-                              surface: CommandSurface = "code"): Cmd[] {
+                              surface: CommandSurface = "code", native: NativeCommandInfo[] = []): Cmd[] {
   const t = token.toLowerCase();
   const list = commandsFor(engine, surface).filter(isCmd) as Cmd[];
-  return list.filter((c) => c.slash.toLowerCase().startsWith(t));
+  const local = clientSlashesFor(engine);
+  const matches = native.filter(c => c.name.toLowerCase().startsWith(t) && !local.has(c.name.toLowerCase()));
+  return [
+    ...matches.map(c => engine === "antigravity" && c.name === "goal"
+      ? { slash: c.name, name: "目标", ds: "打开目标面板，或输入 /goal <目标描述> 直接发送", ic: "verify" }
+      : { slash: c.name, name: c.name,
+          ds: [c.description, c.input_hint].filter(Boolean).join(" · "), ic: "term" }),
+    ...list.filter(c => c.slash.toLowerCase().startsWith(t) && !matches.some(n => n.name === c.slash)),
+  ];
 }
 
 // Split "/slash rest of args" -> { slash, args }. null if not a slash line.
@@ -445,7 +498,7 @@ export function routeComposerInput(
   if (surface === "work" && parsed && isKnownCodeOnlySlash(parsed.slash, engine)) {
     return { kind: "blocked", message: `/${parsed.slash} 是 Code 指令，请切换到 Code 使用` };
   }
-  if (parsed && clientSlashesFor(engine).has(parsed.slash)) {
+  if (parsed && isClientSlash(engine, parsed.slash, parsed.args)) {
     return { kind: "client", ...parsed };
   }
   if (engine === "codex" && parsed) {

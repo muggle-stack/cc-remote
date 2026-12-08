@@ -1,3 +1,4 @@
+import { isCodeOnlyEngine, type Engine, type AntigravityOption, type NativeCommandInfo } from "../protocol";
 import { dshCommandMatches } from "../dsh-commands";
 import type { DshCommandInfo, DshPreset, DshPermissionOption } from "../protocol";
 // Empty-state "new chat" page: a centered composer (a la Claude app / Codex)
@@ -11,8 +12,9 @@ import { EngineIcon, Icon } from "../icons";
 import { SpeedPicker } from "./SpeedPicker";
 import { newChatSpeed, normalizeSpeed, speedsFor } from "../codex-speed";
 import {
-  clientSlashesFor, matchCommands, matchSkills, modelsFor, permsFor, routeComposerInput, skillToken, slashToken, dshPermissionLabel,
-  CODEX_PERMISSION_PROFILES, type Catalog, type Effort, type Model,
+  isClientSlash, isGeminiGoalCommand, matchCommands, matchSkills, modelsFor, permsFor, routeComposerInput, skillToken, slashToken, dshPermissionLabel,
+  CODEX_PERMISSION_PROFILES, antigravityPermissions, antigravityChoice, antigravityModelArgument,
+  type Catalog, type Effort, type Model,
 } from "../data";
 import { attachmentBytes, snapshotAttachmentFiles } from "../img";
 import {
@@ -27,6 +29,8 @@ import { PendingImageAttachments } from "./PendingImageAttachments";
 import { CommandSheet } from "./CommandSheet";
 import { CenteredSheet } from "./CenteredSheet";
 import { ChoicePicker } from "./ChoicePicker";
+import { UsageMeter } from "./UsageMeter";
+import type { AntigravityQuotaView } from "../antigravity-quota";
 import { AttachmentPicker } from "./AttachmentPicker";
 import { VoiceInputButton, VoiceInputStatus } from "./VoiceInputButton";
 import { useVoiceInput, voiceInputAvailable } from "../use-voice-input";
@@ -50,8 +54,8 @@ import {
 const AutoCompactControl = lazy(() => import("./AutoCompactControl"));
 const DshPresetPicker = lazy(() => import("./DshPresetPicker"));
 const ComposerSnow = lazy(() => import("./ComposerSnow"));
+const GeminiGoalDialog = lazy(() => import("./GeminiGoalDialog"));
 
-type Engine = "claude" | "codex" | "dsh";
 import { newChatEfforts } from "../new-chat-selection";
 export { compatibleNewChatEffort, newChatCatalogRequest, resolveNewChatLocalDefaults,
   reconcileNewChatSelection, newChatEfforts } from "../new-chat-selection";
@@ -64,6 +68,7 @@ interface Props {
   editPrompt?: string | null;
   onEditConsumed?: () => void;
   dshCommands?: DshCommandInfo[];
+  antigravity?: { options: AntigravityOption[]; commands: NativeCommandInfo[]; error?: string | null };
   dshPresets?: DshPreset[];
   dshPermissions?: DshPermissionOption[];
   dshPreset?: string | null;
@@ -76,6 +81,8 @@ interface Props {
   engine?: Engine;  // which backend this new chat will use
   catalog?: Catalog;
   onRequestModels?: () => void;
+  antigravityQuota?: AntigravityQuotaView;
+  onAntigravityQuotaOpen?: () => void;
   skills?: EngineCapabilityItem[];
   skillsOnline?: boolean;
   skillsError?: boolean;
@@ -111,7 +118,7 @@ interface Props {
            permissionMode?: PermissionMode,
            permissionProfile?: string,
            webSearch?: CodexWebSearchMode,
-           serviceTier?: CodexServiceTier, dshPermission?: string) => boolean;
+           serviceTier?: CodexServiceTier, nativeMode?: string) => boolean;
 }
 
 interface SelectorOption {
@@ -211,8 +218,22 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickModel, onPickEffort, onPickAutoCompact, onPickClaudeProfile, onRequestModels,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
-  dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
-  onSend, draftKey, draftStore, voiceEnabled, snowEffect }: Props) {
+  antigravity, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
+  onSend, draftKey, draftStore, voiceEnabled, snowEffect, antigravityQuota, onAntigravityQuotaOpen }: Props) {
+  const [quotaOpen, setQuotaOpen] = useState(false);
+  useEffect(() => {
+    setQuotaOpen(false);
+  }, [controlScopeKey, engine]);
+  useEffect(() => {
+    if (!quotaOpen) return;
+    const close = (event: PointerEvent) => {
+      if (event.target instanceof Element && !event.target.closest(".usage-meter-wrap")) {
+        setQuotaOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", close, true);
+    return () => document.removeEventListener("pointerdown", close, true);
+  }, [quotaOpen]);
   const localDrafts = useRef(new ComposerDraftStore());
   const drafts = draftStore ?? localDrafts.current;
   const key = draftKey ?? "new";
@@ -253,13 +274,16 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   const [creating, setCreating] = useState(false);
   const [sheetKind, setSheetKind] =
     useState<"models" | "efforts" | null>(null);
+  const [geminiGoalOpen, setGeminiGoalOpen] = useState(false);
+  useLayoutEffect(() => { setGeminiGoalOpen(false); }, [key, cwd]);
   const [autoCompactOpen, setAutoCompactOpen] = useState(false);
   const [autoCompactNotice, setAutoCompactNotice] = useState<string | null>(null);
   const [executionControls, setExecutionControls] =
     useState<NewChatExecutionControls>(
       () => defaultExecutionControls(controlScopeKey));
-  const [dshPermissionChoice, setDshPermissionChoice] = useState<{scope: string; value: string} | null>(null);
-  const dshPermission = dshPermissionChoice?.scope === controlScopeKey ? dshPermissionChoice.value : "";
+  const [nativeModeChoice, setNativeModeChoice] = useState<{scope: string; value: string} | null>(null);
+  const nativeModeScope = engine === "antigravity" ? `${controlScopeKey}\u0000${cwd}` : controlScopeKey;
+  const nativeMode = nativeModeChoice?.scope === nativeModeScope ? nativeModeChoice.value : "";
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const pasteGuard = useClipboardPasteGuard(taRef, `${controlScopeKey}:${cwd}:${engine}`);
@@ -269,7 +293,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     if (engine === "dsh" && skillsOnline && !skillsError && dshCommands === undefined) onRequestSkills?.();
   }, [engine, skillsOnline, skillsError, dshCommands, onRequestSkills]);
   const commandToken = slashToken(text);
-  const commandMatches = commandToken === null ? [] : [...matchCommands(commandToken, engine, space),
+  const commandMatches = commandToken === null ? [] : [...matchCommands(commandToken, engine, space, antigravity?.commands),
     ...(engine === "dsh" ? dshCommandMatches(commandToken, {commands: dshCommands ?? [], agent_preset: dshPreset}) : [])];
   // Work gets a private cwd only when created; the Code cwd cannot describe it.
   const currentSkillToken = (engine === "codex" || engine === "dsh") && space === "code" ? skillToken(text) : null;
@@ -362,11 +386,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       ...patch,
     }));
   };
-  const accountProfiles = engine === "dsh" ? [] : engine === "codex" ? codexProfiles : claudeProfiles;
-  const defaultAccountProfileId = engine === "codex"
-    ? defaultCodexProfileId : defaultClaudeProfileId;
-  const accountProfileId = engine === "codex"
-    ? codexProfileId : claudeProfileId;
+  const accountProfiles = engine === "codex" ? codexProfiles
+    : engine === "claude" ? claudeProfiles : [];
+  const defaultAccountProfileId = engine === "codex" ? defaultCodexProfileId
+    : engine === "claude" ? defaultClaudeProfileId : null;
+  const accountProfileId = engine === "codex" ? codexProfileId
+    : engine === "claude" ? claudeProfileId : null;
   const selectedAccountProfile = accountProfiles.find(
     (profile) => profile.id === accountProfileId) ?? null;
   const selectedProfileMissing = !!accountProfileId
@@ -456,27 +481,29 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     const pastedText = clipboard.text;
     const attachments = clipboard.files.length || clipboard.images.length
       || clipboard.errors.length;
+    const inlineGoal = isGeminiGoalCommand(engine, e.currentTarget.value.trim() || pastedText);
     if (!paste.acceptText) {
       e.preventDefault();
       if (!attachments) return;
     }
-    if (!attachments && pastedText.length <= LONG_PASTE_THRESHOLD) return;
+    if (!attachments && (pastedText.length <= LONG_PASTE_THRESHOLD || inlineGoal)) return;
     e.preventDefault();
-    if (paste.acceptText && pastedText.length > LONG_PASTE_THRESHOLD) {
+    if (paste.acceptText && pastedText.length > LONG_PASTE_THRESHOLD && !inlineGoal) {
       setPastes((current) => [...current, makeComposerPaste(pastedText, uuid())]);
     } else if (paste.acceptText && pastedText) insertClipboardText(e.currentTarget, pastedText, setText);
     if (attachments) void onPick(null, clipboard, paste);
   };
 
-  const submitPrompt = (value: string, mode = collaborationMode, permission = permissionMode) => {
-    const composed = composePastePrompt(pastes, value.trim());
+  const submitPrompt = (value: string, mode = collaborationMode, permission = permissionMode): boolean => {
+    const raw = value.trim();
+    const composed = composePastePrompt(pastes, raw, isGeminiGoalCommand(engine, raw));
     if (!composed.ok) {
       window.alert(`消息内容超过上限（最多 ${composed.maxChars.toLocaleString()} 个字符）`);
-      return;
+      return false;
     }
     const prompt = composed.prompt;
     if ((!prompt && !hasAttachments) || creating || importingRef.current
-        || selectedProfileMissing) return;
+        || selectedProfileMissing) return false;
     setCreating(true);
     const queued = onSend(
       prompt, images.length ? images : undefined, files.length ? files : undefined,
@@ -484,11 +511,22 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       engine === "codex" ? permission ?? "never" : permission ?? undefined,
       engine === "codex" ? permissionProfile ?? undefined : undefined,
       engine === "codex" ? webSearch ?? undefined : undefined,
-      engine === "codex" ? serviceTier : undefined, engine === "dsh" ? dshPermission || undefined : undefined);
+      engine === "codex" ? serviceTier : undefined, isCodeOnlyEngine(engine) ? nativeMode || undefined : undefined);
     if (!queued) setCreating(false);
+    return queued;
   };
 
   const runClientSlash = (slash: string, args: string) => {
+    if (engine === "antigravity" && slash === "goal") {
+      if (!antigravity?.commands.some(command => command.name === "goal")) {
+        setAutoCompactNotice("当前 Gemini 尚未提供 /goal 命令。");
+        return;
+      }
+      setGeminiGoalOpen(true);
+      setText("");
+      setAutoCompactNotice(null);
+      return;
+    }
     const extensionKinds: Partial<Record<string, EngineCapabilityKind | "all">> = {
       extensions: "all", skills: "skill", plugins: "plugin",
       apps: "app", mcp: "mcp", hooks: "hook",
@@ -505,7 +543,24 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       return;
     }
     if (slash === "model") {
-      if (args) {
+      if (args && engine === "antigravity") {
+        if (!antigravity?.options.length) {
+          setAutoCompactNotice(antigravity?.error || "Gemini 模型目录尚未就绪。");
+          return;
+        }
+        const choice = antigravityModelArgument(antigravity.options, args);
+        if (!choice) {
+          setAutoCompactNotice("当前 Gemini 模型目录没有这个模型或思考档位。");
+          return;
+        }
+        const pick = choice.category === "model" ? onPickModel : onPickEffort;
+        if (!pick) {
+          setAutoCompactNotice("模型设置当前不可用。");
+          return;
+        }
+        pick(choice.value);
+        setAutoCompactNotice(null);
+      } else if (args) {
         const selected = modelList.find(candidate =>
           candidate.id === args || candidate.name.toLowerCase() === args.toLowerCase());
         if (!onPickModel) {
@@ -534,8 +589,20 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       return;
     }
     if (slash === "permissions") {
-      setPermissionsOpen(true);
-      if (engine === "codex") onGetPermissionProfiles?.(cwd);
+      if (args && engine === "antigravity") {
+        const choice = antigravityChoice(antigravity?.options, "mode", args);
+        if (!choice) {
+          setAutoCompactNotice(antigravity?.options.length
+            ? "当前 Gemini 会话没有这个权限模式。"
+            : "Gemini 权限模式尚未就绪。");
+          return;
+        }
+        setNativeModeChoice({ scope: nativeModeScope, value: choice.value });
+        setAutoCompactNotice(null);
+      } else {
+        setPermissionsOpen(true);
+        if (engine === "codex") onGetPermissionProfiles?.(cwd);
+      }
       setText("");
       return;
     }
@@ -622,7 +689,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   const pickCommand = (slash: string) => {
     if (commandMatches.find(command => command.slash === slash)?.unavailable) return;
     if (creating || importingRef.current || selectedProfileMissing) return;
-    if (slash !== "autocompact" && clientSlashesFor(engine).has(slash)) {
+    if (slash !== "autocompact" && isClientSlash(engine, slash)) {
       runClientSlash(slash, "");
     } else {
       setText(`/${slash} `);
@@ -712,6 +779,13 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
           e.preventDefault();
           if (engine === "codex") {
             updateExecutionControls({ collaborationMode: collaborationMode === "plan" ? "default" : "plan" });
+          } else if (isCodeOnlyEngine(engine)) {
+            const modes = engine === "antigravity" ? geminiModes.map(mode => mode.id)
+              : dshPermissions.filter(mode => mode.value !== "custom").map(mode => mode.value);
+            const current = modes.indexOf((engine === "antigravity" ? geminiMode : nativeMode) ?? "");
+            if (modes.length) setNativeModeChoice({
+              scope: nativeModeScope, value: modes[(current + 1) % modes.length],
+            });
           } else {
             const modes = permsFor(engine);
             const current = modes.findIndex(mode => mode.id === permissionMode);
@@ -756,11 +830,18 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       <Icon name="send" size={20} />{space === "work" && "开始"}
     </button>
   );
-  const accessControl = engine === "dsh" ? (
+  const geminiModes = antigravityPermissions(antigravity?.options);
+  const geminiMode = nativeMode || antigravity?.options.find(option => option.category === "mode")?.current;
+  const accessControl = engine === "antigravity" ? (geminiModes.length > 0 && (
     <button type="button" className="newchat-access" title="选择权限模式"
       onClick={() => setPermissionsOpen(true)} disabled={creating || importing}>
-      <Icon name="shield" size={14} /><span>{dshPermission ? dshPermissionLabel(dshPermission,
-        dshPermissions.find(p => p.value === dshPermission)?.name) : "默认权限"}</span>
+      <Icon name="shield" size={14} /><span>{geminiModes.find(mode => mode.id === geminiMode)?.name ?? "默认权限"}</span>
+    </button>
+  )) : engine === "dsh" ? (
+    <button type="button" className="newchat-access" title="选择权限模式"
+      onClick={() => setPermissionsOpen(true)} disabled={creating || importing}>
+      <Icon name="shield" size={14} /><span>{nativeMode ? dshPermissionLabel(nativeMode,
+        dshPermissions.find(p => p.value === nativeMode)?.name) : "默认权限"}</span>
     </button>
   ) : engine === "codex" ? (
     <button type="button" className="newchat-access"
@@ -821,6 +902,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             {cwdButton}
             {profileWarning}
             {engine === "dsh" && dshError && <p role="alert" className="newchat-profile-error">{dshError}</p>}
+            {antigravity?.error && <p role="alert" className="newchat-profile-error">{antigravity.error}</p>}
           </div>
         )}
 
@@ -922,13 +1004,15 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
               <span title={modelLabel}>{space === "code"
                 ? displayModel(effectiveModel, modelList) ?? "本机默认" : modelLabel}</span>
             </button>
-            <button type="button" className="hint-ctl"
-              onClick={() => setSheetKind("efforts")}
-              title="选择思考强度"
-              disabled={creating || importing || !onPickEffort}>
-              <span title={effortLabel}>{space === "code"
-                ? displayEffort(effort, effortList) ?? localEffortName ?? "默认" : effortLabel}</span>
-            </button>
+            {(engine !== "antigravity" || (antigravity && effortList.length > 0)) && (
+              <button type="button" className="hint-ctl"
+                onClick={() => setSheetKind("efforts")}
+                title="选择思考强度"
+                disabled={creating || importing || !onPickEffort}>
+                <span title={effortLabel}>{space === "code"
+                  ? displayEffort(effort, effortList) ?? localEffortName ?? "默认" : effortLabel}</span>
+              </button>
+            )}
             {engine === "codex" && (
               <SpeedPicker newSession model={effectiveModel} catalog={catalog}
                 value={serviceTier} scopeKey={`${controlScopeKey}:${accountProfileId}`}
@@ -936,6 +1020,15 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
                 onChange={(tier) => updateExecutionControls({
                   serviceTier: tier, serviceTierScope: speedScope,
                 })} />
+            )}
+            {space === "code" && engine === "antigravity" && (
+              <UsageMeter engine="antigravity" report={null} open={quotaOpen}
+                antigravityQuota={antigravityQuota} model={displayModel(effectiveModel, modelList)}
+                onRefresh={onAntigravityQuotaOpen}
+                disabled={creating || importing} onToggle={() => {
+                  if (!quotaOpen) onAntigravityQuotaOpen?.();
+                  setQuotaOpen(!quotaOpen);
+                }} />
             )}
           </div>
           {(space === "work" || createError || importing || creating || autoCompactNotice || voiceError) && (
@@ -951,12 +1044,21 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         </div>
       </div>
 
+      {engine === "antigravity" && geminiGoalOpen && <Suspense fallback={null}>
+        <GeminiGoalDialog disabled={creating || importing || selectedProfileMissing}
+          onClose={() => setGeminiGoalOpen(false)} onSend={prompt => {
+            // Creation failure recovery uses the main composer's saved draft.
+            setText(prompt);
+            return submitPrompt(prompt);
+          }} />
+      </Suspense>}
+
       <NewChatSelectorSheet
         open={sheetKind !== null}
         kind={sheetKind ?? "models"}
         showIcons={sheetKind === "efforts" || engine === "dsh"}
         options={sheetKind === "efforts" ? effortOptions : modelOptions}
-        catalogUnavailable={engine === "codex" && modelList.length === 0}
+        catalogUnavailable={(engine === "codex" || engine === "antigravity") && modelList.length === 0}
         onRequestModels={onRequestModels}
         current={sheetKind === "efforts" ? effort : model}
         onClose={() => setSheetKind(null)}
@@ -988,19 +1090,20 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         kind="perms"
         engine={engine}
         dshPermissions={engine === "dsh" ? dshPermissions : undefined}
+        antigravityOptions={antigravity?.options}
         onClose={() => setPermissionsOpen(false)}
-        currentPerm={engine === "dsh" ? dshPermission : permissionMode ?? (engine === "codex" ? "never" : undefined)}
+        currentPerm={engine === "antigravity" ? geminiMode : engine === "dsh" ? nativeMode : permissionMode ?? (engine === "codex" ? "never" : undefined)}
         onPickPerm={(mode) => {
-          if (engine === "dsh") {
-            setDshPermissionChoice({ scope: controlScopeKey, value: mode });
+          if (isCodeOnlyEngine(engine)) {
+            setNativeModeChoice({ scope: nativeModeScope, value: mode });
             setPermissionsOpen(false);
             return;
           }
           updateExecutionControls({ permissionMode: mode as PermissionMode });
           if (engine === "claude") setPermissionsOpen(false);
         }}
-        onUseDefaultPerm={engine === "claude" || engine === "dsh" ? () => {
-          if (engine === "dsh") setDshPermissionChoice({ scope: controlScopeKey, value: "" });
+        onUseDefaultPerm={engine === "claude" || isCodeOnlyEngine(engine) ? () => {
+          if (isCodeOnlyEngine(engine)) setNativeModeChoice({ scope: nativeModeScope, value: "" });
           else updateExecutionControls({ permissionMode: null });
           setPermissionsOpen(false);
         } : undefined}

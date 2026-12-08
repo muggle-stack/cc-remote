@@ -16,7 +16,7 @@ Agent 在任务页点击、填写或滚动时，蓝紫色的空心光标会移�
 
 2. 在要用的 Chrome 用户资料中打开 `chrome://extensions`，开启开发者模式，使用「载入已解压的扩展程序」选择安装器输出的 `plugins/cc_remote_browser/extension` 目录。
 3. 点击 Chrome 工具栏的 **cc-remote Browser**，进入「网站访问」。选择「允许所有网站」并在 Chrome 确认一次，或填写要单独授权的站点网址。回首页点「连接」，并保留一个普通 Chrome 窗口。
-4. 在所选的 Codex 或 Claude Code 账号注册 MCP，再开启新会话。
+4. 新开或重新连接 Gemini Code 会话。Auto 模式的内置浏览器工具沿用 Chrome 的授权范围。使用 Codex 或 Claude Code 时，在所选账号注册 MCP。
 
    ```sh
    # Codex
@@ -34,13 +34,15 @@ Agent 在任务页点击、填写或滚动时，蓝紫色的空心光标会移�
 
 查大页面时，用 `scope` 指定正文、表格或列表，再用 `role` 和 `query` 定位目标。需要触发懒加载时，可以把同一个 `scope` 传给 `browser_scroll`，滚动该区域所在的容器。
 
+Gemini 一轮内已经打开任务页时，后续打开请求只会复用这张页。若任务页中途关闭或丢失，Gemini 会收到错误并等待新的指令。
+
 允许所有网站后，任务页可在普通 HTTP 或 HTTPS 网站间打开和跳转。选择「改为按站点」可撤销全站访问，导航和操作随即按已授权的站点检查。按站点授权时，跳转到新站点需要单独授权。
 
 Chrome 内置页面、跨域 iframe、密码框、文件选择器和需要真实手势的控件要在 Chrome 里接手。任务页的可见文本会作为工具结果返回当前会话。
 
 在嵌入的 iframe 中滚动或操作时，外层任务页仍可用。需要独占操作时，可以让 Agent 调用 `browser_release`。
 
-扩展弹窗可以撤销站点权限或断开本机消息桥。Codex 和 Claude Code 可以在各自账号移除 `cc_remote_browser` MCP 项。如需删除 Native Messaging 注册，只移除 Chrome 用户资料目录 `NativeMessagingHosts` 下的 `com.cc_remote.browser.json`。
+扩展弹窗可以撤销站点权限或断开本机消息桥。移除 Chrome 扩展和 `~/.cc-remote/chrome-browser/mcp` 可停用 Gemini 自动挂载。Codex 和 Claude Code 可以在各自账号移除 `cc_remote_browser` MCP 项。如需删除 Native Messaging 注册，只移除 Chrome 用户资料目录 `NativeMessagingHosts` 下的 `com.cc_remote.browser.json`。
 
 ## 验证
 

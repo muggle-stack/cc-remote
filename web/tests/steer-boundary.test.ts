@@ -8,6 +8,7 @@ import {
 } from "../src/history-merge.ts";
 import { presentAsyncQuestionReplies, supplementalAnswerPrompt } from
   "../src/async-question-presentation.ts";
+import { PROTOCOL_VERSION } from "../src/protocol.ts";
 import type { Turn } from "../src/reducer.ts";
 import type { TextBlock } from "../src/domain/conversation.ts";
 
@@ -211,6 +212,52 @@ const harness = await createServer({ root: process.cwd(), appType: "custom",
 try {
   const { initialState, createRuntime, reduce } =
     await harness.ssrLoadModule("/src/reducer.ts");
+  {
+    const sid = "agy@steer-tool";
+    let state = { ...initialState, focusedSid: sid,
+      runtimes: { [sid]: { ...createRuntime(), legacyLiveFallbackBlocked: true } } };
+    const emit = (body: Record<string, unknown>) => {
+      state = reduce(state, { type: "event", event: { v: 99, ts: 10, sid, ...body } });
+    };
+    emit({ type: "state", state: "running", seq: 1 });
+    emit({ type: "user_msg", msg_id: "original", prompt: "edit files", seq: 2 });
+    emit({ type: "turn_binding", turn_id: "original", msg_id: "original", seq: 3 });
+    emit({ type: "tool_use", turn_id: "original", message_id: "tool", tool_use_id: "tool",
+      tool: "edit", input: {}, seq: 4 });
+    emit({ type: "turn_steered", turn_id: "supplement", msg_id: "supplement",
+      prompt: "then explain", preserve_open_tools: true, seq: 5 });
+    assert.equal(state.runtimes[sid].turns[0].blocks[0].done, false);
+    emit({ type: "tool_result", turn_id: "original", tool_use_id: "tool", is_error: false,
+      status: "succeeded", content: "", seq: 6 });
+    const turns = state.runtimes[sid].turns;
+    assert.equal(turns[0].blocks[0].done, true);
+    assert.equal(turns[1].blocks.length, 0);
+    assert.equal(state.runtimes[sid].liveOwner?.turnId, "supplement");
+  }
+  {
+    const sid = "agy@background-tool";
+    let state = { ...initialState, focusedSid: sid,
+      runtimes: { [sid]: { ...createRuntime(), legacyLiveFallbackBlocked: true } } };
+    const emit = (body: Record<string, unknown>) => {
+      state = reduce(state, { type: "event", event: { v: PROTOCOL_VERSION, ts: 10, sid, ...body } });
+    };
+    emit({ type: "state", state: "running", seq: 1 });
+    emit({ type: "user_msg", msg_id: "original", prompt: "run checks", seq: 2 });
+    emit({ type: "turn_binding", turn_id: "original", msg_id: "original", seq: 3 });
+    emit({ type: "tool_use", turn_id: "original", message_id: "command", tool_use_id: "command",
+      tool: "bash", input: {}, seq: 4 });
+    emit({ type: "turn_end", turn_id: "original", seq: 5,
+      result: { subtype: "success", is_error: false, duration_ms: 100,
+        background_tool_ids: ["command"] } });
+    const completed = state.runtimes[sid].turns[0];
+    assert.equal(completed.done, true);
+    assert.equal(completed.blocks[0].done, false);
+    emit({ type: "tool_result", turn_id: "original", tool_use_id: "command", background: true,
+      is_error: false, status: "succeeded", content: "checks passed", seq: 6 });
+    const command = state.runtimes[sid].turns[0].blocks[0];
+    assert.ok(command.kind === "tool" && command.done);
+    assert.equal(command.result?.content, "checks passed");
+  }
   const { ChatView } = await harness.ssrLoadModule("/src/components/ChatView.tsx");
   {
     let state = { ...initialState, focusedSid: "s",
