@@ -6558,6 +6558,7 @@ export default function App() {
           </div>
         ) : state.newChat ? (
           <Suspense fallback={null}><NewChatView cwd={state.newChat.cwd}
+            snowEffect={appearance.snowEffect}
             voiceEnabled={voiceConfig?.transcription && state.wrapperOnline && !appUpdates.maintenance}
             draftKey={composerDraftKey(machineId, space, engine, "new")}
             draftStore={composerDraftsRef.current}
@@ -6872,6 +6873,7 @@ export default function App() {
             </Suspense>}
 
             <Composer maintenance={appUpdates.maintenance} voiceEnabled={voiceConfig?.transcription}
+          snowEffect={appearance.snowEffect}
           dsh={rt.dsh}
           dshSid={focusedSid ?? undefined}
           readDsh={dshApi.read}

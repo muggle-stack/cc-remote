@@ -69,7 +69,9 @@ export function useTheme(engine: ThemeEngine) {
   const updateLook = useCallback((patch: AppearanceLook) => changeAppearance({ target: mode, patch }), [changeAppearance, mode]);
   const replaceLook = useCallback((next: AppearanceLook) => changeAppearance({ target: mode, replace: next }), [changeAppearance, mode]);
   const selectSessionLayout = useCallback((next: SessionLayout) => changeAppearance({ sessionLayout: next }), [changeAppearance]);
-  return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook, selectSessionLayout };
+  const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
+  return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
+    selectSessionLayout, snowEffect: preferences.snowEffect ?? false, setSnowEffect };
 }
 
 export type AppearanceController = ReturnType<typeof useTheme>;

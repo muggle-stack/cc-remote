@@ -14,9 +14,12 @@ export interface EngineAppearance {
   dark: AppearanceLook;
   sessionLayout?: SessionLayout;
 }
-export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance>>;
+export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance>> & {
+  snowEffect?: boolean;
+};
 export type AppearanceChange = { mode: AppearanceMode }
   | { sessionLayout: SessionLayout }
+  | { snowEffect: boolean }
   | { target: ThemeMode; patch: AppearanceLook }
   | { target: ThemeMode; replace: AppearanceLook };
 export const APPEARANCE_STORAGE_KEY = "cc_remote_appearance_v2";
@@ -78,6 +81,7 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
   try { saved = record(JSON.parse(storage?.getItem(APPEARANCE_STORAGE_KEY) ?? "null")); }
   catch { /* Keep the previous theme if the new storage is unavailable or damaged. */ }
   const next: AppearancePreferences = {};
+  if (typeof saved.snowEffect === "boolean") next.snowEffect = saved.snowEffect;
   for (const engine of ENGINES) {
     const choice = legacy[engine] ?? "system", palette = themePalette(choice);
     const fallback: EngineAppearance = { mode: palette?.mode ?? (validMode(choice) ? choice : "system"), light: {}, dark: {} };
@@ -100,6 +104,7 @@ export function saveAppearanceChange(storage: Pick<Storage, "getItem" | "setItem
     if (storage?.getItem(APPEARANCE_STORAGE_KEY) != null) latest = readAppearancePreferences(storage);
   } catch { /* Fall back to the in-memory selection. */ }
   const apply = (source: AppearancePreferences): AppearancePreferences => {
+    if ("snowEffect" in change) return { ...source, snowEffect: change.snowEffect };
     const previous = source[engine] ?? { mode: "system", light: {}, dark: {} };
     const edited: EngineAppearance = "mode" in change ? { ...previous, mode: change.mode }
       : "sessionLayout" in change ? { ...previous, sessionLayout: change.sessionLayout }
