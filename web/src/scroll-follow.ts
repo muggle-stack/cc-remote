@@ -52,6 +52,7 @@ export interface HistoryAnchorTransaction extends HistoryAnchorPoint {
   windowEpoch?: number;
   direction?: HistoryPageDirection;
   source: "local" | "server";
+  revealPrecedingTurn?: boolean;
   generation: number;
   phase: "pending" | "rendering" | "applied";
 }

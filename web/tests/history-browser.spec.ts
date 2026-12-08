@@ -10407,16 +10407,13 @@ test("reducer history paging and live refresh keep one stable projection", async
   await expect(page.getByTestId("reducer-unique-turn-count")).toHaveText("20");
 
   await pauseOutputAndScrollToHistoryStart(page);
-  const before = await readingAnchor(page);
   await page.getByRole("button", { name: "加载更早的历史" }).click();
   await expect(page.getByTestId("load-count")).toHaveText("1");
   await expect(page.locator('[data-turn-id="reducer-m20"]')).toBeAttached();
   await expect(page.getByTestId("reducer-turn-count")).toHaveText("40");
   await expect(page.getByTestId("reducer-unique-turn-count")).toHaveText("40");
-  await expect.poll(async () => (await readingAnchor(page)).id).toBe(before.id);
-  await expect.poll(async () =>
-    Math.abs((await readingAnchor(page)).offset - before.offset),
-  ).toBeLessThan(2);
+  await expect.poll(async () => (await readingAnchor(page)).id).toBe("reducer-m20");
+  const revealed = await readingAnchor(page);
 
   // A same-revision newest-page refresh is delivered to the authoritative
   // runtime while the reducer-owned browse projection remains visible.
@@ -10425,8 +10422,8 @@ test("reducer history paging and live refresh keep one stable projection", async
   await expect(page.getByTestId("reducer-turn-count")).toHaveText("40");
   await expect(page.getByTestId("reducer-unique-turn-count")).toHaveText("40");
   const afterRefresh = await readingAnchor(page);
-  expect(afterRefresh.id).toBe(before.id);
-  expect(Math.abs(afterRefresh.offset - before.offset)).toBeLessThan(2);
+  expect(afterRefresh.id).toBe(revealed.id);
+  expect(Math.abs(afterRefresh.offset - revealed.offset)).toBeLessThan(2);
 
   // A -> B -> A discards only the display browse window. The accepted runtime
   // must still contain one canonical copy of every newest turn.
@@ -10484,20 +10481,22 @@ test("authoritative paging returns after an IndexedDB first paint", async ({
     .toBeLessThanOrEqual(viewportBox!.y + viewportBox!.height);
 });
 
-test("reducer prepend never paints an intermediate reading-row jump", async ({
+test("a live refresh never paints a reading-row jump after clicking load older", async ({
   page,
 }) => {
   await page.goto("/tests/history-browser.html?reducer-pipeline=1");
   await expect(page.locator('[data-turn-id="reducer-m40"]')).toBeVisible();
   await pauseOutputAndScrollToHistoryStart(page);
+  await page.getByTestId("load-older-history").click();
+  await expect.poll(async () => (await readingAnchor(page)).id).toBe("reducer-m20");
   const before = await readingAnchor(page);
   const sampled = await maxPaintedTurnOffsetShiftThroughAction(
     page,
     before.id,
-    "load-older-history",
+    "reducer-live-refresh",
     60,
   );
-  await expect(page.locator('[data-turn-id="reducer-m20"]')).toBeAttached();
+  await expect(page.getByTestId("reducer-refresh-count")).toHaveText("1");
   const after = await readingAnchor(page);
   expect(sampled.missing).toBe(false);
   expect(sampled.maxShift).toBeLessThan(2);
@@ -12443,61 +12442,41 @@ test("continuing to pull at the top keeps the staged page invisible", async ({
   expect(Math.abs(settled.offset - moved.offset)).toBeLessThan(2);
 });
 
-test("repeated prepends preserve each page boundary instead of jumping to the inserted page", async ({
+test("repeated clicks load older and reveal the nearest turn of each page", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/history-browser.html?pages=4&delay=5&manual-growth=1");
   const viewport = page.locator(".thread");
 
   for (let pageNumber = 1; pageNumber <= 4; pageNumber += 1) {
-    if (pageNumber === 1) {
-      await viewport.evaluate((node) => { node.scrollTop = 0; });
-    }
-    await waitForScrollIdle(page);
-    const before = await readingAnchor(page);
+    await pauseOutputAndScrollToHistoryStart(page);
     const beforeScrollHeight = await viewport.evaluate((node) => node.scrollHeight);
-    if (pageNumber === 1) {
-      await requestOlderHistory(page, testInfo.project.name);
-    } else {
-      await page.locator(".load-more-btn").dispatchEvent("click");
-    }
+    await page.getByTestId("load-older-history").click();
     await expect(page.getByTestId("load-count")).toHaveText(String(pageNumber));
-    const insertedOldestId = pageNumber === 1 ? "n1" : `p${pageNumber}-1`;
+    const precedingId = pageNumber === 1 ? "n8" : `p${pageNumber}-8`;
     await expect.poll(async () =>
       viewport.evaluate((node) => node.scrollHeight),
     ).toBeGreaterThan(beforeScrollHeight);
 
-    await expect.poll(async () => (await readingAnchor(page)).id).toBe(before.id);
-    await expect.poll(async () =>
-      Math.abs((await readingAnchor(page)).offset - before.offset),
-    ).toBeLessThan(2);
-    expect((await readingAnchor(page)).id).not.toBe(insertedOldestId);
-    // End the wheel/touch gesture before pulling the next page. The product
-    // intentionally allows only one request per physical gesture.
-    await page.waitForTimeout(250);
+    await expect.poll(async () => (await readingAnchor(page)).id).toBe(precedingId);
   }
 });
 
-test("the first runtime-to-browse page preserves its captured reading row", async ({
+test("clicking load older reveals the preceding turn when entering history browse", async ({
   page,
 }) => {
   await page.goto(
     "/tests/history-browser.html?runtime-browse=1&delay=350&manual-growth=1",
   );
-  const viewport = page.locator(".thread");
-  await viewport.evaluate((node) => { node.scrollTop = 0; });
-  await waitForScrollIdle(page);
-  const before = await readingAnchor(page);
+  await pauseOutputAndScrollToHistoryStart(page);
 
-  await page.locator(".load-more-btn").dispatchEvent("click");
+  await page.getByTestId("load-older-history").click();
   await expect(page.getByTestId("load-count")).toHaveText("1");
   await expect(page.getByTestId("history-page-activity")).toBeVisible();
   await expect(page.locator('[data-turn-id="n8"]')).toBeAttached();
   await expect(page.getByTestId("history-page-activity")).toHaveCount(0);
-  await expect.poll(async () => (await readingAnchor(page)).id).toBe(before.id);
-  await expect.poll(async () =>
-    Math.abs((await readingAnchor(page)).offset - before.offset),
-  ).toBeLessThan(2);
+  await expect.poll(async () => (await readingAnchor(page)).id).toBe("n8");
+  await expect(page.locator('[data-turn-id="n8"]')).toBeInViewport();
 });
 
 test("a script-only bottom write cannot leave history browse", async ({
@@ -12698,14 +12677,14 @@ test("a delayed cached-newer page cannot move another session", async ({
   await expect(page.locator('[data-turn-id="m28"]')).toHaveCount(0);
 });
 
-test("an empty final page removes the loader without moving the reading row", async ({
+test("clicking load older on an empty final page leaves the reading row in place", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/history-browser.html?empty-final=1");
-  const viewport = page.locator(".thread");
-  await viewport.evaluate((node) => { node.scrollTop = 0; });
+  await pauseOutputAndScrollToHistoryStart(page);
   const before = await readingAnchor(page);
-  await requestOlderHistory(page, testInfo.project.name);
+  await page.getByTestId("load-older-history").click();
+  await expect(page.getByTestId("load-count")).toHaveText("1");
   await expect(page.getByRole("button", {
     name: "加载更早的历史",
   })).toHaveCount(0);

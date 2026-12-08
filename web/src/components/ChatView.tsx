@@ -764,7 +764,25 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         anchorOffset: activeTextSelection.releaseAnchorOffset,
       }
       : null;
+  // A button click reveals the newly loaded turn nearest the old page.
+  // Gesture-driven loads retain the current reading row and offset.
+  const precedingTurn = keyedPrependResponseReady
+      && activeHistoryAnchor?.phase === "pending"
+      && activeHistoryAnchor.revealPrecedingTurn
+      && historyRequestRef.current?.authorityScope
+        === incomingHistoryPresentation.authorityScope
+    ? turns[turns.findIndex(turn => turn.id === activeHistoryAnchor.oldestTurnId) - 1]
+    : undefined;
+  const revealBoundary: RetainedMeasurementBoundary | null = precedingTurn ? {
+    scope: scrollScope,
+    sid,
+    revision: historyRevision,
+    viewId: resolvedHistoryViewId,
+    turnId: precedingTurn.id,
+    anchorOffset: contentTopInset,
+  } : null;
   const retainedMeasurementBoundary = retainedSelectionBoundary
+    ?? revealBoundary
     ?? scopedMeasurementBoundary
     ?? (keyedPrependActive && activeHistoryAnchor ? {
       scope: scrollScope,
@@ -1454,7 +1472,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   // Freeze one retained row before either asynchronous window mutation.
   // Cached-newer paging may append at the tail and evict rows at the head, so
   // it deliberately uses the same keyed measurement transaction as prepend.
-  const doLoadPage = (direction: HistoryPageDirection): boolean => {
+  const doLoadPage = (
+    direction: HistoryPageDirection, trigger?: "button",
+  ): boolean => {
     if (!visibleRef.current) return false;
     if (historyAnchorRef.current.current() || historyRequestRef.current) {
       return false;
@@ -1550,6 +1570,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         windowEpoch: historyWindowEpoch,
         direction,
         source: direction === "older" ? "server" : "local",
+        revealPrecedingTurn: trigger === "button",
         anchorTurnId: point.anchorTurnId,
         oldestTurnId: point.oldestTurnId,
         anchorOffset: point.anchorOffset,
@@ -1806,8 +1827,17 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       return;
     }
     if (historyAnchorRef.current.markRendering(anchor.generation)) {
-      if (historyAnchorRef.current.markApplied(anchor.generation)
-          && touchHistoryGenerationRef.current === anchor.generation
+      historyAnchorRef.current.markApplied(anchor.generation);
+      if (revealBoundary && !textSelectionRef.current) {
+        historyAnchorRef.current.rebase(anchor.generation, {
+          anchorTurnId: revealBoundary.turnId,
+          oldestTurnId: turns[0]?.id ?? null,
+          anchorOffset: revealBoundary.anchorOffset,
+        });
+        readingPositionRef.current = null;
+        setMeasurementBoundary(revealBoundary);
+      }
+      if (touchHistoryGenerationRef.current === anchor.generation
           && touchYRef.current !== null
           && touchTransactionBoundaryRef.current?.generation
             !== anchor.generation) {
@@ -1828,7 +1858,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     completeHistoryLoadGates, completeHistoryPageActivity, hasMore,
     historyCursor, historyRevision, historyWindowEpoch,
     incomingHistoryPresentation.authorityScope, resolvedHistoryViewId,
-    scheduleHistoryAnchorRelease, sid, turns,
+    revealBoundary, scheduleHistoryAnchorRelease, sid, turns,
   ]);
 
   useLayoutEffect(() => {
@@ -2018,6 +2048,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     const activeAnchor = historyAnchorRef.current.current();
     if (activeAnchor) {
       if (activeAnchor.phase === "applied") {
+        // A fast click can receive the page before its pointer intent settles.
+        // Apply the new row while the page still owns the reading position.
+        if (activeAnchor.revealPrecedingTurn) restoreRetainedMeasurementBoundary();
         scheduleHistoryAnchorRelease(activeAnchor.generation);
       }
       return;
@@ -2986,7 +3019,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               {olderHistoryAvailability === "ready"
                 ? (
                     <button className="load-more-btn"
-                      data-testid="load-older-history" onClick={doLoadMore}>
+                      data-testid="load-older-history"
+                      onClick={() => doLoadPage("older", "button")}>
                       加载更早的历史
                     </button>
                   )
