@@ -33,6 +33,8 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let pendingDelete: Record<string, unknown> | undefined;
   let state = "idle";
   let childRunning = false;
+  let longRunningHistory = false;
+  let historyBuild = 0;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
   let mode = "default";
@@ -138,6 +140,21 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
           ] });
       }
       if (cmd.type === "get_history" && cmd.session_id === sid) {
+        if (longRunningHistory) {
+          const turns = Array.from({ length: 24 }, (_, index) => ({
+            id: `engine-switch-${index}`, prompt: `历史消息 ${index}`,
+            done: true, blocks: [{ kind: "text", channel: "final", done: true,
+              message_id: `engine-switch-response-${index}`, text: "已完成历史检查。".repeat(28) }],
+          }));
+          emit({ type: "history", sid, session_id: sid, detail: "summary",
+            generation: "current-wrapper", revision: "native-history", build_seq: ++historyBuild,
+            newest_id: "engine-switch-active", live_seq: seq, in_progress: true, events: [],
+            turns: [...turns, { id: "engine-switch-active", prompt: "检查长会话切换",
+              done: false, detailLoaded: false, detailEventCount: 3, processDetailState: "present",
+              blocks: [{ kind: "text", channel: "thinking", done: false,
+                message_id: "engine-switch-thinking", text: "实时检查还在继续。" }] }] });
+          return;
+        }
         emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
           revision: "native-history", build_seq: 1, live_seq: seq, in_progress: state !== "idle", events: [], turns: emptyGeminiHistory ? [] : [{ id: "test-turn", prompt: "验证 Gemini 接入",
             done: true, doneTs: Date.now(),
@@ -276,6 +293,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       state = "draining";
       emit({ type: "state", state, sid, seq: ++seq });
     },
+    useLongRunningHistory: () => { longRunningHistory = true; state = "running"; },
     ask: () => {
       const question = { header: "Gemini 工具权限", question: "File note.txt\n\n/tmp/fixture/note.txt",
         options: [{ label: "Allow once" }, { label: "Deny" }], allow_text: false };
@@ -756,4 +774,67 @@ test("Gemini uses native model, effort, permission and slash options on desktop 
     expect(await page.locator(".composer").evaluate(node => node.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`gemini-${width}.png`), animations: "disabled" });
   }
+});
+
+test("returning to a running engine keeps the live tail and process visible", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const selectEngine = async (name: string) => {
+    await page.getByRole("button", { name: "切换新会话引擎" }).click();
+    await page.getByRole("menuitemradio", { name, exact: true }).click();
+  };
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  relay.useLongRunningHistory();
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "get_turn_detail")).toBe(true);
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  await page.evaluate(() => {
+    // Exercise the first paint before the browser delivers the restored
+    // scroll offset to the virtualizer, as can happen during a fast switch.
+    let deferred = false;
+    const delayOffsetNotification = (event: Event) => {
+      const thread = event.target;
+      if (document.documentElement.dataset.engine !== "antigravity"
+          || !(thread instanceof HTMLElement) || !thread.classList.contains("thread")) return;
+      event.stopImmediatePropagation();
+      if (deferred) return;
+      deferred = true;
+      window.setTimeout(() => {
+        window.removeEventListener("scroll", delayOffsetNotification, true);
+        thread.dispatchEvent(new Event("scroll"));
+      }, 75);
+    };
+    window.addEventListener("scroll", delayOffsetNotification, true);
+    const frames: Array<{ gap: number; tail: boolean; spinner: boolean }> = [];
+    Object.assign(window, { switchFrames: frames });
+    const sample = () => {
+      const thread = document.querySelector<HTMLElement>(".thread");
+      if (document.documentElement.dataset.engine === "antigravity" && thread
+          && thread.querySelector("[data-turn-id]") && getComputedStyle(thread).visibility === "visible") {
+        const end = thread.querySelector('[data-turn-id="engine-switch-active"]')?.getBoundingClientRect();
+        const viewport = thread.getBoundingClientRect();
+        frames.push({ gap: thread.scrollHeight - thread.clientHeight - thread.scrollTop,
+          tail: !!end && end.bottom > viewport.top && end.top < viewport.bottom,
+          spinner: !!thread.querySelector(".process-detail-loading .process-spin") });
+      }
+      if (frames.length < 12) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  const previousReads = relay.seen.filter(cmd => cmd.type === "get_turn_detail").length;
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_turn_detail").length).toBeGreaterThan(previousReads);
+  const frames = await page.waitForFunction(() => {
+    const value = (window as Window & { switchFrames: { gap: number; tail: boolean; spinner: boolean }[] }).switchFrames;
+    return value.length >= 12 ? value : null;
+  }).then(handle => handle.jsonValue());
+  expect.soft(frames.filter(frame => frame.spinner)).toHaveLength(0);
+  expect.soft(frames.filter(frame => !frame.tail)).toHaveLength(0);
+  expect(Math.max(...frames.map(frame => frame.gap))).toBeLessThan(2);
 });

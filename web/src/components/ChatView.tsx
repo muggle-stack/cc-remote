@@ -819,7 +819,10 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     }, []),
     estimateSize: index => initialReadingState?.sizes[turns[index]?.id]
       ?? HISTORY_VIRTUAL_ESTIMATE_PX,
-    initialOffset: initialReadingState?.scrollTop ?? 0,
+    // A newly mounted live view follows the tail. Seed the virtual range
+    // there before the browser has measured the incoming scroll element.
+    initialOffset: initialReadingState?.scrollTop ?? Math.max(0, turns.length - 1)
+      * (HISTORY_VIRTUAL_ESTIMATE_PX + HISTORY_TURN_GAP_PX),
     getItemKey: turnKeySnapshot.getItemKey,
     // In-flow rows use the DOM reading/history anchors below. A second keyed
     // virtual-core anchor can apply after touchend and undo their correction,
@@ -3218,6 +3221,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                   : segment ? 0 : deferredProcessCount}
                 detailPending={!!segment && engine === "codex" && deferredProcessCount > 0}
                 detailLoading={t.detailLoading}
+                quietDetailLoading={activeDetailAnchor?.turnId !== t.id}
                 detailError={segmentDetailError}
                 externalPlanItemId={externalPlanItemId}
                 onLoadDetail={onLoadDetail
