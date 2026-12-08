@@ -708,7 +708,8 @@ function isPayloadFreeUnfinishedCommandShell(block: Block): boolean {
 }
 
 export function ProcessTimeline({ blocks, done, active, outcome, problem, durationMs, startTs, doneTs, onOpenFile,
-  totalCount, deferredCount = 0, detailPending = false, detailLoading = false, detailError, onLoadDetail,
+  totalCount, deferredCount = 0, detailPending = false, detailLoading = false,
+  quietDetailLoading = false, detailError, onLoadDetail,
   onRetryDetail,
   canLoadEarlier = false, canLoadNewer = false,
   onLoadEarlier, onLoadNewer,
@@ -735,6 +736,7 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   /** A continuation shares its parent's detail request, but not its item count. */
   detailPending?: boolean;
   detailLoading?: boolean;
+  quietDetailLoading?: boolean;
   detailError?: string | null;
   onLoadDetail?: (automatic?: boolean) => boolean | void;
   onRetryDetail?: () => boolean | void;
@@ -997,7 +999,7 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
             </button>
           </div>
         )}
-        {(detailLoading || hasDeferredOnly || waitingForContent)
+        {(detailLoading ? !quietDetailLoading || timelineItems.length === 0 : hasDeferredOnly || waitingForContent)
           && !visibleDetailError && (
           <div className="process-detail-loading" role="status">
             {detailLoading ? (
