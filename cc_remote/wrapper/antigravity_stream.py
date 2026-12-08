@@ -196,22 +196,24 @@ class AntigravityTranscript:
             entry.pop("ts", None)
         elif entry["type"] == "user_msg":
             self.annotate_session_message(entry)
+        previous = group[-1] if group else {}
+        if entry["type"] == previous.get("type") == "delta" and entry.get("message_id") == previous.get("message_id"):
+            extra = entry["text"]
+            # The existing entry already accounts for its metadata and the two quotes.
+            added_bytes = len(json.dumps(extra, ensure_ascii=False).encode("utf-8")) - 2
+            if (len(previous["text"]) + len(extra) <= 128 * 1024
+                    and self.sizes[owner] + added_bytes <= _MAX_TURN_BYTES):
+                previous["text"] += extra
+                self.sizes[owner] += added_bytes
+                self.total_bytes += added_bytes
+                self.trim()
+                return
         size = len(frame.model_dump_json(exclude_none=True).encode())
         if entry["type"] == "user_msg" and size > _MAX_TURN_BYTES:
             # Give attachments predictable room without losing the replay
             # boundary even when the prompt uses four-byte UTF-8 characters.
             entry["prompt"] = entry["prompt"][:256 * 1024]
             size = len(frame.model_copy(update={"prompt": entry["prompt"]}).model_dump_json(exclude_none=True).encode())
-        previous = group[-1] if group else {}
-        if entry["type"] == previous.get("type") == "delta" and entry.get("message_id") == previous.get("message_id"):
-            # Collapse token-sized chunks to avoid oversized detail pages.
-            extra = entry["text"]
-            if len(previous["text"]) + len(extra) <= 128 * 1024 and self.sizes[owner] + size <= _MAX_TURN_BYTES:
-                previous["text"] += extra
-                self.sizes[owner] += size
-                self.total_bytes += size
-                self.trim()
-                return
         if self.sizes[owner] + size > _MAX_TURN_BYTES and entry["type"] not in {"turn_end", "assistant_msg_end", "turn_usage"}:
             return
         if previous.get("type") == "turn_end":

@@ -34,7 +34,7 @@ from cc_remote.antigravity_service import (
 )
 from cc_remote.claude_service.wire import read_frame, write_frame
 from cc_remote.session_messages import parse_message, reference
-from cc_remote.wrapper import antigravity_quota, antigravity_runtime
+from cc_remote.wrapper import antigravity_quota, antigravity_runtime, antigravity_stream
 from cc_remote.wrapper import session_presentation
 from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, AntigravityLaunch
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
@@ -708,6 +708,35 @@ async def test_catalog_controls_cwd_context_and_native_history(wire):
     await machine._handle(SwitchSession(session_id=ctx.key, engine="antigravity"))
     assert machine.focused_sid == ctx.key and len(client.prompts) == before
     assert deserialize(serialize(catalog)).antigravity_commands[0].name == "compact"
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_gemini_coalesced_deltas_charge_only_retained_text(monkeypatch, replay):
+    transcript = antigravity_stream.AntigravityTranscript()
+    transcript.start(protocol.UserMsg(msg_id="previous", prompt="Previous turn"), replay=replay)
+    transcript.start(protocol.UserMsg(msg_id="current", prompt="Current turn"), replay=replay)
+    delta = protocol.Delta(message_id="answer", text="Start", channel="final")
+    transcript.remember(delta, replay=replay)
+    chunks = ('雪"\\\n', "🙂\t") * 4
+    expected = delta.model_copy(update={"text": delta.text + "".join(chunks)})
+    encoded_growth = (
+        len(expected.model_dump_json(exclude_none=True).encode())
+        - len(delta.model_dump_json(exclude_none=True).encode())
+    )
+    turn_budget = transcript.sizes["current"] + encoded_growth
+    history_budget = transcript.total_bytes + encoded_growth
+    monkeypatch.setattr(antigravity_stream, "_MAX_TURN_BYTES", turn_budget)
+    monkeypatch.setattr(antigravity_stream, "_MAX_HISTORY_BYTES", history_budget)
+
+    for chunk in chunks:
+        transcript.remember(delta.model_copy(update={"text": chunk}), replay=replay)
+    transcript.remember(delta.model_copy(update={"text": "!"}), replay=replay)
+
+    assert list(transcript.groups) == ["previous", "current"]
+    _, reply = transcript.groups["current"]
+    assert reply["text"] == expected.text
+    assert transcript.sizes["current"] == turn_budget
+    assert transcript.total_bytes == history_budget
 
 
 @pytest.mark.asyncio
