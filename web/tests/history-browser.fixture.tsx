@@ -2903,6 +2903,9 @@ function ArtifactPreviewFixture({ kind }: {
     || window.btoa(UNSAFE_SVG);
   const htmlReadme = kind === "markdown-github-html"
     ? MARKDOWN_HTML_GITHUB_README : MARKDOWN_HTML_LOCAL_README;
+  const cssImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3x8AAAAASUVORK5CYII=";
+  const blockedCss = "https://cc-remote-preview-test.invalid";
+  const mixedCss = new URLSearchParams(location.search).has("mixed-css");
   const artifact = kind === "pdf"
     ? {
       file: "report.pdf",
@@ -2935,7 +2938,21 @@ function ArtifactPreviewFixture({ kind }: {
       kind: "html" as const,
       content: `<!doctype html><html><head>
         <style>#head-style { color: rgb(12, 34, 56); }</style>
+        ${mixedCss ? `<style id="mixed-css">
+          @import "${blockedCss}/style.css";
+          @media (min-width: 1px) {
+            #mixed-style {
+              --panel-image: url("${cssImage}");
+              display: grid;
+              background-image: var(--panel-image);
+              cursor: url("${blockedCss}/cursor.png"), auto;
+            }
+          }
+        </style>` : ""}
         </head><body><div id="head-style">head css retained</div>
+        ${mixedCss ? `<div id="mixed-style">CSS grid</div>
+          <div id="mixed-inline" style="padding:12px; list-style-image:url(${blockedCss}/bullet.png);
+            background-image:url(${cssImage}); color:rgb(12,34,56)">Inline style</div>` : ""}
         <div id="visualization-theme" style="color:var(--foreground);background:var(--background);border:1px solid var(--border)">visualization theme</div>
         <button id="counter">计数 0</button>
         <script>
