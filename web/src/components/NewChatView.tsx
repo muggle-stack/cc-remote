@@ -49,6 +49,7 @@ import {
 
 const AutoCompactControl = lazy(() => import("./AutoCompactControl"));
 const DshPresetPicker = lazy(() => import("./DshPresetPicker"));
+const ComposerSnow = lazy(() => import("./ComposerSnow"));
 
 type Engine = "claude" | "codex" | "dsh";
 import { newChatEfforts } from "../new-chat-selection";
@@ -57,6 +58,7 @@ export { compatibleNewChatEffort, newChatCatalogRequest, resolveNewChatLocalDefa
 
 interface Props {
   voiceEnabled?: boolean;
+  snowEffect?: boolean;
   draftKey?: string;
   draftStore?: ComposerDraftStore;
   editPrompt?: string | null;
@@ -210,7 +212,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
   dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
-  onSend, draftKey, draftStore, voiceEnabled }: Props) {
+  onSend, draftKey, draftStore, voiceEnabled, snowEffect }: Props) {
   const localDrafts = useRef(new ComposerDraftStore());
   const drafts = draftStore ?? localDrafts.current;
   const key = draftKey ?? "new";
@@ -895,7 +897,8 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             </div>
           )}
           {space === "code" ? (
-            <div className="newchat-inputbar">
+            <div className={snowEffect ? "newchat-inputbar snow-composer" : "newchat-inputbar"}>
+              {snowEffect && <Suspense fallback={null}><ComposerSnow /></Suspense>}
               {attachmentPicker}{input}{sendButton}
             </div>
           ) : input}

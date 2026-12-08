@@ -59,6 +59,14 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
       <p className="appearance-help">{custom ? "手动调色后，自动标记为自定义。" : "点击色块选色，也可输入 HEX 色值。调整即时预览。"}</p>
       {lowContrast && <p className="appearance-contrast" role="status">文字与背景较接近，建议拉开明暗差距，便于阅读。</p>}
       <AppearanceSessionLayout value={sessionLayout} onChange={selectSessionLayout} />
+      <section className="appearance-reading-section" aria-label="输入框效果">
+        <h3>输入框效果</h3>
+        <button type="button" className="header-menu-item" role="switch" aria-label="雪景"
+          aria-checked={appearance.snowEffect} onClick={() => appearance.setSnowEffect(!appearance.snowEffect)}>
+          <span><b>雪景</b><small>在 Code 输入框显示薄雪、霜纹和飘雪</small></span>
+          <span className="header-menu-switch" aria-hidden="true" />
+        </button>
+      </section>
       {onBoldText && <section className="appearance-reading-section" aria-label="阅读设置">
         <h3>阅读设置 <small>适用于所有引擎</small></h3>
         <button type="button" className="header-menu-item" role="switch" aria-label="加粗字体"

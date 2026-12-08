@@ -9553,6 +9553,73 @@ async function readingAnchor(page: import("@playwright/test").Page): Promise<{
   });
 }
 
+test("composer snow is opt-in across Code composers, themes and reduced motion", async ({ page }) => {
+  await mockRightPanelRelay(page, {
+    retained: false,
+    seedTurns: [{ id: "snow-preview", prompt: "Snow preview", done: true, blocks: [] }],
+    listReply: command => command.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code",
+      request_id: String(command.cmd_id), sessions: [],
+    } : undefined,
+  });
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "no-preference" });
+  await page.goto("/");
+  await expect(page.getByText("Snow preview", { exact: true })).toBeVisible();
+
+  const row = page.locator(".composer .inrow");
+  const snow = row.locator(".composer-snow");
+  const appearance = page.getByRole("dialog", { name: "外观", exact: true });
+  const toggle = appearance.getByRole("switch", { name: "雪景" });
+  const openAppearance = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    await page.getByRole("button", { name: /^外观/ }).click();
+  };
+  const closeAppearance = () => appearance.getByRole("button", { name: "完成", exact: true }).click();
+  const surface = () => row.evaluate(element => {
+    const style = getComputedStyle(element);
+    return { background: style.background, borderRadius: style.borderRadius };
+  });
+
+  const originalSurface = await surface();
+  await expect(snow).toHaveCount(0);
+  await openAppearance();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await closeAppearance();
+  await expect(snow).toBeVisible();
+  expect(await surface()).toEqual(originalSurface);
+  await expect(snow.locator(".upper .composer-snow-rim-crystal")).toHaveCount(5);
+  await expect(snow.locator(".lower .composer-snow-rim-crystal")).toHaveCount(4);
+  const cap = snow.locator(".composer-snow-cap");
+  const frameBox = (await row.boundingBox())!;
+  const capBox = (await cap.boundingBox())!;
+  expect(frameBox.y - capBox.y).toBeCloseTo(4, 0);
+  expect(Math.abs(frameBox.x - capBox.x)).toBeLessThanOrEqual(2);
+  expect(Math.abs(frameBox.x + frameBox.width - capBox.x - capBox.width)).toBeLessThanOrEqual(2);
+
+  await openAppearance();
+  await appearance.getByRole("button", { name: "浅色", exact: true }).click();
+  await closeAppearance();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(snow.locator(".composer-snow-dot").first()).toHaveCSS("background-color", "rgb(139, 181, 228)");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(snow.locator(".composer-snow-field")).toBeHidden();
+  await expect(cap).toBeVisible();
+
+  await page.reload();
+  await expect(snow).toBeVisible();
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  const newSnow = page.locator(".newchat-inputbar .composer-snow");
+  await expect(newSnow).toBeVisible();
+  await expect(newSnow.locator(".composer-snow-field")).toBeHidden();
+  await openAppearance();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await closeAppearance();
+  await expect(newSnow).toHaveCount(0);
+});
+
 test("Codex settings opens the responsive daily usage activity view", async ({
   page,
 }) => {
