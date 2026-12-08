@@ -3070,9 +3070,10 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             const laterClaudeContinuation = engine === "claude" && lastContinuation
               && lastContinuation.startedTs != null && t.doneTs != null
               && lastContinuation.startedTs > t.doneTs;
+            const foregroundWaiting = waitingForSubagents && enclosingTaskActive;
             const terminalProblem = t.done && (!!t.interrupted || !!t.error)
               && !laterClaudeContinuation;
-            const working = !terminalProblem && (
+            const working = !terminalProblem && !foregroundWaiting && (
               enclosingTaskActive || !t.done || activeTimeline);
             // A source can positively report process presence while an
             // incomplete detail response contains only the final answer. Do
@@ -3199,7 +3200,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               <ProcessTimeline blocks={segment?.blocks ?? narrative.original}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
-                done={segment ? !continuing : t.done || !!lastContinuation}
+                done={foregroundWaiting || (segment ? !continuing : t.done || !!lastContinuation)}
                 active={activePhase === "process" && (segment ? continuing : !lastContinuation)} engine={engine}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}
@@ -3478,11 +3479,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               )}
               {showWorking && (
                 <div className="turn-working" role="status" aria-live="polite">
-                  {waitingForSubagents
-                    ? <EngineIcon engine={engine} size={24} />
-                    : <EngineWorking engine={engine} size={24} />}
-                  <span className="turn-working-tx">{waitingForSubagents ? "等待子代理"
-                    : t.progress ?? <WorkingWord scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
+                  <EngineWorking engine={engine} size={24} />
+                  <span className="turn-working-tx">{t.progress
+                    ?? <WorkingWord scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}

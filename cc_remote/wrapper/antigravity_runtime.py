@@ -21,9 +21,10 @@ from cc_remote.update import UpdateError
 from cc_remote.update_jobs import read_json, write_json
 from cc_remote.protocol import (
     ASK_OPTION_MAX_COUNT, ASK_QUESTION_MAX_CHARS, ASK_QUESTION_MAX_COUNT, ERR_BAD_PROMPT, ERR_BUSY, ERR_NOT_STEERABLE,
-    MAX_BACKGROUND_PROCESS_ITEMS, AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityState,
+    MAX_BACKGROUND_PROCESS_ITEMS, AgentDetail, AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityState,
     AskQuestion, BackgroundProcessItem, ContextReport, Effort,
-    EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm, Query, SessionActivity,
+    EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm,
+    ProcessEvent, ProcessStatus, Query, SessionActivity,
     SessionFocus, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
     TurnBinding, TurnDetail, TurnSteered, TurnUsage, UserMsg,
 )
@@ -33,7 +34,8 @@ from cc_remote.wrapper.antigravity_client import (
 )
 from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, AntigravityControlStore
 from cc_remote.wrapper.antigravity_history import (
-    apply_native_turn_times, read_native_subagent_ids, read_native_turn_times,
+    apply_native_turn_times, read_native_subagent_dispatches, read_native_subagent_events,
+    read_native_subagent_statuses, read_native_turn_times,
 )
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
 from cc_remote.wrapper.antigravity_quota import AntigravityQuotaReader
@@ -67,6 +69,8 @@ _CANCEL_TIMEOUT = 15
 _CLOSE_TIMEOUT = 4
 _FOLLOWUP_NOTICE_AFTER = 15.0
 _FOLLOWUP_STOP_SETTLE = .2
+_SUBAGENT_REFRESH_INTERVAL = 1.5
+_SUBAGENT_DISPATCH_TIMEOUT = 30
 _NEW_WORK = frozenset({"new_session", "query", "steer", "get_models", "antigravity_auth"})
 _COMMON = frozenset({
     "hello", "ping", "list_dir", "answer_question",
@@ -85,6 +89,19 @@ def _cwd(value):
     except (OSError, ValueError, TypeError, RuntimeError):
         pass
     raise AcpError("directory", "Gemini 工作目录不存在或不可读取。")
+
+
+def _native_home(launch) -> Path | None:
+    home = getattr(launch, "environment", {}).get("HOME")
+    return Path(home) if home and os.path.isabs(home) else None
+
+
+def _subagent_stop_status(reason: str) -> ProcessStatus:
+    if reason.upper() in {"NO_TOOL_CALL", "MODEL_STOP"}:
+        return "succeeded"
+    if reason.upper() in {"CANCELLED", "CANCELED", "INTERRUPTED", "USER_INTERRUPTED"}:
+        return "interrupted"
+    return "failed" if reason else "unknown"
 
 
 @dataclass
@@ -144,7 +161,8 @@ class AntigravityHandle:
     turn: PromptTurn | None = None
     handoff: PromptHandoff | None = None
     subagents: OrderedDict[str, BackgroundProcessItem] = field(default_factory=OrderedDict)
-    subagent_steps: dict[int, tuple[str, str | None]] = field(default_factory=dict)
+    subagent_steps: dict[int, tuple[str, str | None, float]] = field(default_factory=dict)
+    subagent_refresh: asyncio.Task | None = None
     stream_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     input_ready: asyncio.Event = field(default_factory=asyncio.Event)
     revision: str = field(default_factory=lambda: uuid4().hex)
@@ -239,8 +257,15 @@ class AntigravityHandle:
                     await self.client.call("session/close", {"sessionId": self.native_id})
         finally:
             self.attached = False
+            await self.stop_subagent_refresh()
             if self.tools:
                 await self.tools.close()
+
+    async def stop_subagent_refresh(self):
+        if self.subagent_refresh is not None:
+            task, self.subagent_refresh = self.subagent_refresh, None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 class AntigravityRuntime:
@@ -259,7 +284,7 @@ class AntigravityRuntime:
         self.install_fence: Path | None = None
         self.opening: AntigravityHandle | None = None
         self.early_controls: OrderedDict[str, AntigravityHandle] = OrderedDict()
-        self.early_subagents: OrderedDict[str, str] = OrderedDict()
+        self.early_subagents: OrderedDict[str, tuple[ProcessStatus, float]] = OrderedDict()
         owner_state = Path(machine.cfg.antigravity_owner_state_dir or machine.cfg.state_dir)
         self.mutations = DshMutationJournal(owner_state, engine=_ENGINE, label="Gemini", error_type=AcpError)
         self.control_store = AntigravityControlStore(owner_state)
@@ -342,6 +367,12 @@ class AntigravityRuntime:
                 session_id=sid, turn_id=cmd.turn_id, before=cmd.before,
                 revision=cmd.revision or self.machine.instance_id, authoritative=False,
                 reset_required=exc.code == "detail_changed", error=str(exc), **target))
+        if cmd.type == "get_agent_detail":
+            return await self.send(AgentDetail(
+                session_id=sid, run_id=cmd.run_id, request_id=cmd.request_id,
+                revision=cmd.revision or self.machine.instance_id,
+                detail_revision="unavailable", before=cmd.before,
+                authoritative=False, error=str(exc), owner_id=cmd.owner_id, **target))
         if cmd.type == "list_sessions":
             await self.send(SessionList(engine=_ENGINE, sessions=[], request_id=cmd.cmd_id, **target))
         if cmd.type == "open_btw":
@@ -398,8 +429,10 @@ class AntigravityRuntime:
             await self.client.close()
             await self.close_tools(client)
             for ctx in list(self.machine.sessions.values()):
-                if ctx.engine == _ENGINE and ctx.sdk.client is client and ctx.sdk.turn:
-                    ctx.sdk.turn.changed.set()
+                if ctx.engine == _ENGINE and ctx.sdk.client is client:
+                    await ctx.sdk.stop_subagent_refresh()
+                    if ctx.sdk.turn:
+                        ctx.sdk.turn.changed.set()
         self.catalog.clear()
         self.catalog_refresh_client = None
         self.cached_history.clear()
@@ -430,6 +463,7 @@ class AntigravityRuntime:
                 or handle.disconnect_published):
             return
         handle.disconnect_published = True
+        await handle.stop_subagent_refresh()
         if handle.tools:
             await handle.tools.close()
         await self.machine._set_session_control(
@@ -1160,7 +1194,7 @@ class AntigravityRuntime:
             await self.start_followup(ctx, handle)
         kind = update.get("sessionUpdate")
         turn = handle.turn
-        was_waiting = self.can_send_while_waiting(ctx)
+        was_waiting = self.waiting_state(ctx) is not None
         messages = self.machine._session_messages
         # ACP associates streaming updates with a session, not a specific
         # prompt RPC. Once steered, use the original RPC's terminal reply.
@@ -1208,20 +1242,28 @@ class AntigravityRuntime:
         await self.send(SessionActivity(engine=_ENGINE, session_id=ctx.key, state="running"))
 
     @staticmethod
-    def can_send_while_waiting(ctx):
+    def _background_wait_turn(ctx):
         if ctx.engine != _ENGINE:
-            return False
+            return None
         handle = ctx.sdk
         turn = handle.turn
-        return bool(
+        if (
             ctx.state == "running" and ctx.write_state == "writable" and handle.connected
             and turn and turn.waiting_for_subagents and not turn.stopping and not turn.responses_done
-            and handle.handoff is None and handle.has_running_subagents
+            and handle.handoff is None
             and not (turn.interactions or ctx.pending_asks or handle.transcript.foreground_tools_pending())
-        )
+        ):
+            return turn
+        return None
+
+    def can_send_while_waiting(self, ctx):
+        return self._background_wait_turn(ctx) is not None and ctx.sdk.has_running_subagents
 
     def waiting_state(self, ctx):
-        if self.can_send_while_waiting(ctx):
+        turn = self._background_wait_turn(ctx)
+        # The child may retire before agy delivers the parent's next
+        # invocation. That gap does not represent foreground activity.
+        if turn and (turn.offered_background_wait or ctx.sdk.has_running_subagents):
             return StateEvent(state="running", phase="waiting", detail="等待子代理", msg_id=ctx.active_msg_id)
         return None
 
@@ -1236,31 +1278,88 @@ class AntigravityRuntime:
     async def resolve_subagents(self, ctx, handle, *, recipient=None):
         if not handle.subagent_steps and not recipient:
             return
-        home = getattr(handle.client.launch, "environment", {}).get("HOME")
-        if not home or not os.path.isabs(home):
+        if recipient and (item := handle.subagents.get(recipient)) and item.status == "running":
+            return
+        home = _native_home(handle.client.launch)
+        if home is None:
             return
         matches = await asyncio.to_thread(
-            read_native_subagent_ids, Path(home), handle.native_id, set(handle.subagent_steps),
+            read_native_subagent_dispatches, home, handle.native_id, set(handle.subagent_steps),
             recipient=recipient)
-        running_added = False
-        for step, native in matches.items():
-            title, turn_id = handle.subagent_steps.pop(step, ("Gemini 子代理", handle.transcript.turn_id))
-            if native in handle.subagents:
+        changed = False
+        for step, dispatch in matches.items():
+            native = dispatch.child
+            title, turn_id, observed = handle.subagent_steps.pop(
+                step, ("Gemini 子代理", handle.transcript.turn_id, time.time()))
+            previous = handle.subagents.get(native)
+            if previous and (not recipient or previous.status == "running"):
                 continue
-            if len(handle.subagents) >= MAX_BACKGROUND_PROCESS_ITEMS:
+            if previous is None and len(handle.subagents) >= MAX_BACKGROUND_PROCESS_ITEMS:
                 retired = next((key for key, item in handle.subagents.items() if item.status != "running"), None)
                 if retired is None:
                     continue
                 handle.subagents.pop(retired)
-            running = self.early_subagents.pop(native, None) != "stop"
-            handle.subagents[native] = BackgroundProcessItem(
+            status, updated_at = self.early_subagents.pop(native, ("running", observed))
+            started_at = observed if recipient else dispatch.created_at or observed
+            item = BackgroundProcessItem(
                 item_id=event_id("agy-subagent", handle.native_id, native),
-                kind="agent", status="running" if running else "succeeded",
-                turn_id=turn_id, title=title, started_at=time.time(),
+                kind="agent", status=status, turn_id=turn_id,
+                title=previous.title if previous else title, started_at=started_at, updated_at=updated_at,
             )
-            running_added |= running
-        if running_added:
+            handle.subagents[native] = item
+            await self.emit_subagent(ctx, item)
+            changed = True
+        if changed:
             await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+
+    async def emit_subagent(self, ctx, item):
+        if item.turn_id:
+            await self.emit(ctx, ProcessEvent(
+                item_id=item.item_id, kind="agent", background=True,
+                phase="start" if item.status == "running" else "end",
+                status=item.status, turn_id=item.turn_id, title=item.title,
+                ts=item.updated_at or time.time(),
+            ))
+
+    def schedule_subagent_refresh(self, ctx, handle):
+        if (handle.subagent_refresh is None or handle.subagent_refresh.done()) and _native_home(handle.client.launch):
+            handle.subagent_refresh = asyncio.create_task(
+                self.refresh_subagents(ctx, handle), name=f"agy-subagents-{ctx.key}")
+
+    async def refresh_subagents(self, ctx, handle):
+        home = _native_home(handle.client.launch)
+        while handle.connected and (handle.has_running_subagents or handle.subagent_steps):
+            await asyncio.sleep(_SUBAGENT_REFRESH_INTERVAL)
+            async with handle.stream_lock:
+                if (ctx.sdk is not handle or not handle.connected
+                        or not self.machine._is_resident_context(ctx)):
+                    return
+                await self.reconcile_subagents(ctx, handle, home)
+
+    async def reconcile_subagents(self, ctx, handle, home):
+        was_waiting = self.waiting_state(ctx) is not None
+        await self.resolve_subagents(ctx, handle)
+        cutoff = time.time() - _SUBAGENT_DISPATCH_TIMEOUT
+        for step, (_, _, observed) in tuple(handle.subagent_steps.items()):
+            if observed < cutoff:
+                handle.subagent_steps.pop(step)
+        active = {child: item for child, item in handle.subagents.items() if item.status == "running"}
+        if not active:
+            return
+        states = await asyncio.to_thread(read_native_subagent_statuses, home, handle.native_id, set(active))
+        changed = False
+        for child, state in states.items():
+            item = active[child]
+            if state.status == "running" or state.updated_at < (item.started_at or 0):
+                continue
+            ended = item.model_copy(update={"status": state.status, "updated_at": state.updated_at})
+            handle.subagents[child] = ended
+            await self.emit_subagent(ctx, ended)
+            changed = True
+        if changed:
+            await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+            ctx.queued_query_wakeup.set()
+        await self.publish_waiting_change(ctx, was_waiting)
 
     async def on_native_lifecycle(self, client, native, kind, reason, *, step=None, title=None, recipient=None):
         if client is not self.client or not client.running:
@@ -1274,7 +1373,8 @@ class AntigravityRuntime:
                         if item.engine == _ENGINE and item.sdk.client is client and native in item.sdk.subagents), None)
             if ctx is None:
                 # The child can start before the dispatch result reaches disk.
-                self.early_subagents[native] = kind
+                status = "running" if kind == "invoke" else _subagent_stop_status(reason)
+                self.early_subagents[native] = status, time.time()
                 self.early_subagents.move_to_end(native)
                 if len(self.early_subagents) > 2 * MAX_BACKGROUND_PROCESS_ITEMS:
                     self.early_subagents.popitem(last=False)
@@ -1289,33 +1389,42 @@ class AntigravityRuntime:
                     or not self.machine._is_resident_context(ctx)):
                 return
             turn = handle.turn
-            was_waiting = self.can_send_while_waiting(ctx)
+            was_waiting = self.waiting_state(ctx) is not None
             if is_subagent:
                 item = handle.subagents.get(native)
                 if item is None:
                     return
-                running = kind == "invoke"
-                if running != (item.status == "running"):
-                    changes = {"status": "running" if running else "succeeded"}
-                    if running:
-                        changes.update(turn_id=handle.transcript.turn_id, started_at=time.time())
-                    handle.subagents[native] = item.model_copy(update=changes)
+                updated = time.time()
+                status = "running" if kind == "invoke" else _subagent_stop_status(reason)
+                if status != item.status:
+                    changes = {"status": status, "updated_at": updated}
+                    if status == "running":
+                        changes.update(turn_id=handle.transcript.turn_id or item.turn_id, started_at=updated)
+                    item = handle.subagents[native] = item.model_copy(update=changes)
                     handle.subagents.move_to_end(native)
+                    await self.emit_subagent(ctx, item)
                     await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
+                    if status == "running":
+                        self.schedule_subagent_refresh(ctx, handle)
+                    else:
+                        ctx.queued_query_wakeup.set()
                 await self.publish_waiting_change(ctx, was_waiting)
                 return
             if kind == "subagent":
                 # The native hook arrives before the result step is flushed.
                 # Match it on the following invocation or Stop.
                 if turn and not turn.stopping and len(handle.subagent_steps) < MAX_BACKGROUND_PROCESS_ITEMS:
-                    handle.subagent_steps[step] = title, handle.transcript.turn_id
+                    handle.subagent_steps[step] = title, handle.transcript.turn_id, time.time()
+                    self.schedule_subagent_refresh(ctx, handle)
                 return
             if kind == "subagent_message":
                 # A restored older session can wake an existing child before
                 # this bridge sees any new invoke_subagent. Verify the exact
                 # recipient against its parent's original dispatch.
-                if turn and not turn.stopping and recipient and recipient not in handle.subagents:
+                if turn and not turn.stopping and recipient:
                     await self.resolve_subagents(ctx, handle, recipient=recipient)
+                    if handle.has_running_subagents:
+                        self.schedule_subagent_refresh(ctx, handle)
                     await self.publish_waiting_change(ctx, was_waiting)
                 return
             await self.resolve_subagents(ctx, handle)
@@ -1634,7 +1743,6 @@ class AntigravityRuntime:
         try:
             await self.machine._cancel_pending_asks(ctx)
             active_tasks = len(handle.transcript.background)
-            handle.subagent_steps.clear()
             frames = handle.transcript.complete(
                 subtype, duration_ms=int((time.monotonic() - turn.started) * 1000), is_error=failed,
                 keep_background=handle.connected)
@@ -1843,6 +1951,62 @@ class AntigravityRuntime:
             has_newer=later, newer_cursor=newer, before=cmd.before,
         ))
 
+    async def handle_get_agent_detail(self, cmd):
+        from cc_remote.wrapper.machine import _turn_detail_page
+
+        sid = cmd.session_id
+        parent = sid.removeprefix("agy@")
+        if (not cmd.client_id or not sid.startswith("agy@") or not is_full_conversation_id(parent)
+                or not cmd.run_id.startswith("agy-subagent-")):
+            raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
+        ctx = self.machine.sessions.get(sid)
+        cached = self.cached_history.get(sid)
+        handle = ctx.sdk if ctx and ctx.engine == _ENGINE else cached[1] if cached else None
+        revision = handle.revision if handle else self.machine.instance_id
+        source_revision = cmd.run_id
+        if cmd.revision not in {None, revision} or cmd.detail_revision not in {None, source_revision}:
+            raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
+        launch = handle.client.launch if handle else self.client.launch if self.client else self.launch_factory()
+        home = _native_home(launch)
+        if home is None:
+            raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
+
+        known = next(((child, item) for child, item in handle.subagents.items()
+                      if item.item_id == cmd.run_id), None) if handle else None
+        if known:
+            child, item = known
+        else:
+            matches = await asyncio.to_thread(
+                read_native_subagent_dispatches, home, parent, set(), run_id=cmd.run_id)
+            dispatch = next(iter(matches.values()), None)
+            if dispatch is None:
+                raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
+            child, item = dispatch.child, None
+        rows, states = await asyncio.gather(
+            asyncio.to_thread(read_native_subagent_events, home, child, cmd.run_id),
+            asyncio.to_thread(read_native_subagent_statuses, home, parent, {child}),
+        )
+        if ctx and (self.machine.sessions.get(sid) is not ctx or ctx.sdk is not handle):
+            raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
+        item = handle.subagents.get(child, item) if handle else item
+        native = states.get(child)
+        status = item.status if item else "unknown"
+        if native and (not item or (item.status == "running" and native.updated_at >= (item.started_at or 0))):
+            status = native.status
+        page, more, older, later, newer = _turn_detail_page(
+            rows, before=cmd.before, limit=cmd.limit,
+            max_bytes=min(2 * 1024 * 1024, self.machine.cfg.ws_max_size_bytes // 2))
+        if cmd.before and not page:
+            raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
+        return await self.send(AgentDetail(
+            session_id=sid, sid=sid, to=cmd.client_id, owner_id=cmd.owner_id,
+            run_id=cmd.run_id, request_id=cmd.request_id,
+            title=item.title if item else "Gemini 子代理", status=status,
+            revision=revision, detail_revision=source_revision,
+            before=cmd.before, events=page, has_more=more, oldest_cursor=older,
+            has_newer=later, newer_cursor=newer,
+        ))
+
     async def history_image(self, cmd, revision, *, publish=True, **fields):
         result = HistoryImage(
             session_id=cmd.session_id, sid=cmd.session_id, turn_id=cmd.turn_id,
@@ -1888,7 +2052,7 @@ class AntigravityRuntime:
             turn = handle.turn
             if turn is None or turn.stopping or ctx.state != "running":
                 return cancel
-            was_waiting = self.can_send_while_waiting(ctx)
+            was_waiting = self.waiting_state(ctx) is not None
             turn.waiting_for_subagents = False
             await self.publish_waiting_change(ctx, was_waiting)
         with turn.interaction():

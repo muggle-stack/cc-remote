@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sqlite3
+import time
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,7 +24,7 @@ from plugins.cc_remote_computer import server as desktop_computer
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     BackgroundProcessItem, DeleteSession,
-    GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
+    GetAgentDetail, GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
     GetHistory, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
     SetAntigravityOption, Steer, SwitchSession,
     deserialize, serialize,
@@ -36,6 +39,7 @@ from cc_remote.wrapper import session_presentation
 from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, AntigravityLaunch
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
+from cc_remote.wrapper.antigravity_stream import event_id
 from cc_remote.wrapper.session_messages import SessionMessages
 from cc_remote.wrapper.session_pins import SessionPinStore
 from cc_remote.wrapper.session_presentation import SessionPresentationStore
@@ -1701,6 +1705,80 @@ async def dispatch_browser_fixture(ctx, client, runtime, home):
     }) + "\n")
     await runtime.on_native_lifecycle(client, parent, "invoke", "")
     return child
+
+
+@pytest.mark.asyncio
+async def test_native_child_detail_is_parent_bound_and_does_not_open_acp(wire, tmp_path):
+    machine, transport, _, client = wire
+    parent, child = _DELETE_NATIVE_ID, _KEEP_NATIVE_ID
+    client.launch = SimpleNamespace(environment={"HOME": str(tmp_path)})
+    brain = tmp_path / ".gemini/antigravity-cli/brain"
+    for native, rows in (
+        (parent, [{"type": "GENERIC", "step_index": 4,
+                   "content": "Completed At: now\nCreated the following subagent:\n"
+                              + json.dumps({"conversationId": child})}]),
+        (child, [{"type": "SYSTEM_MESSAGE", "step_index": 0, "content": "private instructions"},
+                 {"type": "PLANNER_RESPONSE", "step_index": 1, "thinking": "Check the fixture.",
+                  "tool_calls": [{"name": "read_file", "args": {"Path": "example.txt"}}]},
+                 {"type": "PLANNER_RESPONSE", "step_index": 2, "content": "Child report."}]),
+    ):
+        transcript = brain / native / ".system_generated/logs/transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    run_id = event_id("agy-subagent", parent, child)
+    cmd = GetAgentDetail(session_id=f"agy@{parent}", run_id=run_id, client_id="browser",
+                         request_id="details", limit=2)
+    detail = await machine._handle(cmd)
+    assert detail.authoritative and detail.to == "browser" and detail.request_id == "details"
+    assert detail.has_more and detail.oldest_cursor
+    assert any(e.get("text") == "Child report." for e in detail.events)
+    earlier = await machine._handle(cmd.model_copy(update={
+        "before": detail.oldest_cursor, "revision": detail.revision, "detail_revision": detail.detail_revision,
+    }))
+    assert any(e.get("text") == "Check the fixture." for e in earlier.events)
+    assert "private instructions" not in detail.model_dump_json() + earlier.model_dump_json()
+    denied = await machine._handle(cmd.model_copy(update={"session_id": f"agy@{child}"}))
+    assert not denied.authoritative and not denied.events
+    assert not client.calls
+    assert all(e.to == "browser" for e in transport.sent if e.type == "agent_detail")
+
+
+@pytest.mark.asyncio
+async def test_native_child_idle_reconciles_without_stop_hook(wire, tmp_path, monkeypatch):
+    machine, transport, runtime, client = wire
+    monkeypatch.setattr(antigravity_runtime, "_SUBAGENT_REFRESH_INTERVAL", .02)
+    ctx = await new_session(machine)
+    parent = ctx.sdk.native_id
+    await machine._handle(Query(sid=ctx.key, msg_id="old", prompt="Dispatch browser"))
+    child = await dispatch_browser_fixture(ctx, client, runtime, tmp_path)
+    await runtime.on_native_lifecycle(client, parent, "waiting", "NO_TOOL_CALL")
+    assert runtime.can_send_while_waiting(ctx)
+    path = tmp_path / ".gemini/antigravity-cli/conversation_summaries.db"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id, status, "
+                   "not_fully_idle, killed, last_modified_time)")
+        stamp = datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat()
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                   (child, parent, "CASCADE_RUN_STATUS_IDLE", 0, 0, stamp))
+        db.commit()
+        await asyncio.sleep(.08)
+        assert ctx.sdk.has_running_subagents, "An older invocation's idle state cannot retire the current child"
+        db.execute("UPDATE conversation_summaries SET last_modified_time = ?",
+                   (datetime.now(timezone.utc).isoformat(),))
+        db.commit()
+        await asyncio.wait_for(ctx.sdk.subagent_refresh, 1)
+        assert not ctx.sdk.has_running_subagents
+        assert [e.items for e in transport.sent if e.type == "background_process_sync"][-1] == []
+        assert any(e.type == "process" and e.status == "succeeded" and e.turn_id == "old" for e in transport.sent)
+        assert runtime.waiting_state(ctx) is not None
+        assert not any(e.type == "turn_end" for e in transport.sent)
+        await runtime.on_native_lifecycle(client, parent, "invoke", "")
+        assert runtime.waiting_state(ctx) is None
+        client.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio

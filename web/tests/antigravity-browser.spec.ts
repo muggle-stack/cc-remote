@@ -32,6 +32,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let title = "Gemini session";
   let pendingDelete: Record<string, unknown> | undefined;
   let state = "idle";
+  let childRunning = false;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
   let mode = "default";
@@ -143,6 +144,13 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
             tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
             blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
       }
+      if (cmd.type === "get_agent_detail") {
+        emit({ type: "agent_detail", sid, session_id: sid, request_id: cmd.request_id,
+          run_id: cmd.run_id, revision: "native-history", detail_revision: "browser-worker",
+          title: "浏览器子代理", status: childRunning ? "running" : "succeeded",
+          authoritative: true, events: [{ type: "delta", channel: "final",
+            message_id: "child-report", text: "子代理记录", v: PROTOCOL_VERSION }] });
+      }
       if (cmd.type === "antigravity_auth") {
         emit({ type: "antigravity_auth_result", request_id: cmd.cmd_id, methods: ["oauth-personal", "oauth-business"], signed_in: !!cmd.method });
       }
@@ -197,6 +205,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
     waitForSubagent: () => {
       const turn = "browser-launch";
       state = "running";
+      childRunning = true;
       emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "交给浏览器检查" });
       emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
       emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper",
@@ -205,6 +214,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       emit({ type: "state", sid, seq: ++seq, state, msg_id: turn,
         phase: "waiting", detail: "等待子代理" });
       return () => {
+        childRunning = false;
         emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper", items: [] });
         emit({ type: "turn_end", sid, seq: ++seq, turn_id: turn,
           result: { subtype: "success", duration_ms: 50, is_error: false } });
@@ -444,13 +454,16 @@ test("Gemini accepts a normal message while waiting for a subagent", async ({ pa
   await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
   const finish = relay.waitForSubagent();
   await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
-  await expect(page.locator(".turn-working")).toContainText("等待子代理");
-  await expect(page.locator(".turn-working .gemini-working-spark")).toHaveCount(0);
+  await expect(page.locator(".thread .turn-working")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
   const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
   await (hasTouch ? tasks.tap() : tasks.click());
-  await expect(page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理")).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理").click();
+  const detail = page.getByRole("complementary", { name: "协作代理详情" });
+  await expect(detail.getByText("子代理记录")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_agent_detail"))
+    .toMatchObject([{ session_id: sid, run_id: "browser-worker" }]);
+  await detail.getByRole("button", { name: "关闭协作代理详情" }).click();
   const draft = page.locator(".composer textarea");
   await expect(draft).toHaveAttribute("placeholder", /输入/);
   await draft.fill("再问一个问题");

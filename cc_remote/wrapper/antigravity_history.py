@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 from uuid import UUID
 
+from cc_remote.protocol import AssistantMsgEnd, Delta, ProcessStatus, ToolResult, ToolUse
 from cc_remote.session_messages import parse_message
-from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, wire_session_id
+from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, event_id, records, text, wire_session_id
+from cc_remote.wrapper.sanitize import bounded_tool_input
 
 _MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 
@@ -72,10 +76,17 @@ def _read_transcript_tail(home: Path, native_id: str, limit: int = _MAX_TRANSCRI
         return b""
 
 
-def read_native_subagent_ids(
-    home: Path, native_id: str, steps: set[int], *, recipient: str | None = None,
-) -> dict[int, str]:
-    """Resolve dispatch steps or confirm a message's previously assigned child."""
+@dataclass(frozen=True)
+class NativeSubagentDispatch:
+    child: str
+    created_at: float | None
+
+
+def read_native_subagent_dispatches(
+    home: Path, native_id: str, steps: set[int],
+    *, recipient: str | None = None, run_id: str | None = None,
+) -> dict[int, NativeSubagentDispatch]:
+    """Verify a child against an actual dispatch in this parent's transcript."""
     result = {}
     marker = b"Created the following subagent:"
     decoder = json.JSONDecoder()
@@ -85,7 +96,7 @@ def read_native_subagent_ids(
     except ValueError:
         return result
     recipient_bytes = recipient.encode() if recipient else None
-    limit = _MAX_TRANSCRIPT_BYTES if recipient else 1024 * 1024
+    limit = _MAX_TRANSCRIPT_BYTES if recipient or run_id else 1024 * 1024
     for line in reversed(_read_transcript_tail(home, native_id, limit).splitlines()):
         if marker not in line or (recipient_bytes and recipient_bytes not in line):
             continue
@@ -94,20 +105,102 @@ def read_native_subagent_ids(
             if not isinstance(row, dict) or row.get("type") != "GENERIC":
                 continue
             step, content = row.get("step_index"), row.get("content")
-            if (type(step) is not int or (not recipient and step not in steps)
+            if (type(step) is not int or (not recipient and not run_id and step not in steps)
                     or step in result or not isinstance(content, str)):
                 continue
             _, _, output = content.partition("\nCreated the following subagent:\n")
             value, _ = decoder.raw_decode(output.lstrip())
             child = value.get("conversationId") if isinstance(value, dict) else None
             if (isinstance(child, str) and len(child) == 36 and str(UUID(child)) == child and child != native_id
-                    and (not recipient or child == recipient)):
-                result[step] = child
+                    and (not recipient or child == recipient)
+                    and (not run_id or event_id("agy-subagent", native_id, child) == run_id)):
+                result[step] = NativeSubagentDispatch(child, _time(row.get("created_at")))
         except (ValueError, RecursionError):
             continue
-        if result and (recipient or result.keys() == steps):
+        if result and (recipient or run_id or result.keys() == steps):
             break
     return result
+
+
+@dataclass(frozen=True)
+class NativeSubagentStatus:
+    status: ProcessStatus
+    updated_at: float
+
+
+def read_native_subagent_statuses(
+    home: Path, parent: str, children: set[str],
+) -> dict[str, NativeSubagentStatus]:
+    """Read authoritative idle/active state for already verified direct children."""
+    if not children:
+        return {}
+    try:
+        directory = (home / ".gemini/antigravity-cli").resolve(strict=True)
+        path = directory / "conversation_summaries.db"
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return {}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+            placeholders = ",".join("?" for _ in children)
+            rows = db.execute(
+                "SELECT conversation_id, status, not_fully_idle, killed, last_modified_time "
+                "FROM conversation_summaries WHERE parent_conversation_id = ? "
+                f"AND conversation_id IN ({placeholders})", (parent, *children),
+            ).fetchall()
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return {}
+    result = {}
+    for child, status, not_idle, killed, updated in rows:
+        if (stamp := _time(updated)) is None:
+            continue
+        if killed == 1:
+            state = "interrupted"
+        elif status == "CASCADE_RUN_STATUS_IDLE" and not_idle == 0:
+            state = "succeeded"
+        elif not_idle == 1:
+            state = "running"
+        else:
+            continue
+        result[child] = NativeSubagentStatus(state, stamp)
+    return result
+
+
+def read_native_subagent_events(home: Path, child: str, run_id: str) -> list[dict]:
+    """Read the child's own bounded transcript without loading an ACP session."""
+    events = []
+    for raw in _read_transcript_tail(home, child, 2 * 1024 * 1024).splitlines()[-512:]:
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict) or row.get("type") != "PLANNER_RESPONSE":
+            continue
+        step = row.get("step_index")
+        if type(step) is not int or step < 0:
+            continue
+        stamp = _time(row.get("created_at"))
+        frames = []
+        for key, channel in (("thinking", "thinking"), ("content", "final")):
+            if content := text(row.get(key), 24 * 1024):
+                identity = event_id("agy-agent-text", run_id, f"{step}:{key}")
+                frames.extend((
+                    Delta(message_id=identity, turn_id=run_id, channel=channel, text=content),
+                    AssistantMsgEnd(message_id=identity, turn_id=run_id, channel=channel),
+                ))
+        for index, tool in enumerate(list(records(row.get("tool_calls")))[:32]):
+            if name := text(tool.get("name"), 256):
+                identity = event_id("agy-agent-tool", run_id, f"{step}:{index}")
+                frames.extend((
+                    ToolUse(message_id=identity, tool_use_id=identity, turn_id=run_id,
+                            tool=name, title=name, input=bounded_tool_input(tool.get("args") or {}, 8 * 1024)),
+                    ToolResult(tool_use_id=identity, turn_id=run_id, content="", is_error=False, status="unknown"),
+                ))
+        for frame in frames:
+            event = frame.model_dump(mode="json", exclude_none=True, exclude={"ts"})
+            if stamp is not None:
+                event["ts"] = stamp
+            events.append(event)
+    return events
 
 
 def read_native_turn_times(home: Path, native_id: str) -> list[NativeTurnTime]:
