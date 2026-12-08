@@ -25,11 +25,12 @@ export function VoiceInputStatus({ stage }: { stage: VoiceInputStage }) {
   return <div className="composer-notice voice-input-status" role="status" data-stage={stage}>{text}</div>;
 }
 
-export function VoiceInputButton({ stage, start, release, cancel }: {
+export function VoiceInputButton({ stage, start, release, cancel, disabled }: {
   stage: VoiceInputStage;
   start: (gesture: VoiceInputGesture) => void;
   release: () => void;
   cancel: () => void;
+  disabled?: boolean;
 }) {
   const pointer = useRef<number | null>(null);
   const hold = useHoldGesture();
@@ -43,7 +44,8 @@ export function VoiceInputButton({ stage, start, release, cancel }: {
     className={"sendbtn voice-input" + (stage === "recording" ? " voice-input-held" : "")}
     aria-label={label}
     title={label}
-    aria-busy={finishing || undefined}
+    aria-busy={finishing || disabled || undefined}
+    disabled={disabled}
     onPointerDown={(event) => {
       if (!hold || event.button !== 0 || pointer.current !== null || finishing) return;
       event.preventDefault();

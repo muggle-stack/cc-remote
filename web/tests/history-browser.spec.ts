@@ -978,7 +978,8 @@ test("turn regressions wait for the focused Codex state before sending a draft",
   await page.getByText("Second parent", { exact: true }).click();
   await expect(input).toHaveValue("");
   await page.getByText("Layout parent", { exact: true }).click();
-  await expect(input).toHaveAttribute("placeholder", "正在同步会话状态…");
+  await expect(input).toHaveAttribute("placeholder", "输入 / 命令，$ Skill");
+  await expect(composer.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
   await input.press("Enter");
   await expect(input).toHaveValue(nextDraft);
   expect(sends()).toHaveLength(1);
@@ -990,6 +991,61 @@ test("turn regressions wait for the focused Codex state before sending a draft",
     expect.objectContaining({ type: "steer", sid }),
     expect.objectContaining({ type: "query", sid, prompt: nextDraft }),
   ]);
+});
+
+test("turn regressions keep the running Codex composer steady across refocus", async ({ page }) => {
+  await page.setViewportSize({ width: 1300, height: 900 });
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, parentState: "running", secondParent: true, deferParentState: true,
+    seedTurns: [{ id: "running-turn", prompt: "Current Codex task", done: false, blocks: [] }],
+    listReply: command => command.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code", request_id: String(command.cmd_id),
+      sessions: [{ session_id: "claude-peer", engine: "claude", space: "code",
+        summary: "Claude peer", cwd: "/tmp/claude", state: "idle" }],
+    } : undefined,
+  });
+  await page.route("**/api/voice-config", route => route.fulfill({
+    json: { transcription: true, speech: false },
+  }));
+  const composer = page.locator(".composer");
+  const input = composer.locator("textarea");
+  const stop = composer.getByRole("button", { name: "停止", exact: true });
+  const voice = composer.locator(".voice-input");
+  const engine = page.getByRole("button", { name: "切换新会话引擎" });
+
+  await page.goto("/");
+  await expect(page.getByText("Current Codex task", { exact: true })).toBeVisible();
+  await expect(input).toHaveAttribute("placeholder", "正在同步会话状态…");
+  relay.emit({ type: "state", sid, state: "running", seq: 1 });
+  await expect(stop).toBeEnabled();
+
+  const showSidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+  if (await showSidebar.isVisible()) await showSidebar.click();
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect.poll(() => relay.commands.some(c => c.type === "switch_session"
+    && c.session_id === "layout-other")).toBe(true);
+  relay.emit({ type: "state", sid: "layout-other", state: "idle", seq: 2 });
+  await expect(voice).toBeEnabled();
+  await page.getByText("Layout parent", { exact: true }).click();
+  await expect(voice).toHaveCount(0);
+  await expect(stop).toBeDisabled();
+  await expect(input).toHaveAttribute("placeholder", "补充当前任务…");
+  relay.emit({ type: "state", sid, state: "running", seq: 2 });
+  await expect(stop).toBeEnabled();
+
+  await engine.click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  await expect(page.getByText("Claude peer", { exact: true })).toBeVisible();
+  await expect(engine).toContainText("Claude");
+  await engine.click();
+  await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+  await expect(voice).toHaveCount(0);
+  await expect(stop).toBeDisabled();
+  await expect(input).toHaveAttribute("placeholder", "补充当前任务…");
+  relay.emit({ type: "state", sid, state: "running", seq: 3 });
+  await expect(stop).toBeEnabled();
+  expect(relay.commands.some(c => ["query", "steer", "interrupt"].includes(String(c.type)))).toBe(false);
 });
 
 test("turn regressions keep the Codex side-chat spark on the latest accepted steer after sync", async ({ page }) => {
