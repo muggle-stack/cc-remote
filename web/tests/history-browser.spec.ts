@@ -14445,6 +14445,105 @@ test("returning to a background-grown live turn settles at its current tail", as
   }
 });
 
+test("returning to a loaded live turn keeps the tail and process visible", async ({ page }) => {
+  const sid = "layout-parent";
+  const activeTurn = "engine-switch-active";
+  const activeText = "实时检查还在继续。";
+  let longHistory = false;
+  let buildSeq = 0;
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false, parentState: "running",
+    listReply: command => command.engine === "codex" ? {
+      type: "session_list", engine: "codex", space: "code", request_id: String(command.cmd_id),
+      sessions: [{ session_id: "codex-peer", engine: "codex", space: "code",
+        summary: "Codex peer", cwd: "/tmp/codex", state: "idle" }],
+    } : undefined,
+    historyReply: command => {
+      const sessionId = String(command.session_id);
+      const live = sessionId === sid && longHistory;
+      const turns = live ? Array.from({ length: 24 }, (_, index) => ({
+        id: `old-${index}`, prompt: `历史消息 ${index}`, done: true,
+        blocks: [{ kind: "text", channel: "final", done: true,
+          message_id: `reply-${index}`, text: "已完成历史检查。".repeat(28) }],
+      })) : [{
+        id: `seed-${sessionId}`, prompt: sessionId === sid ? "Claude 历史就绪" : "Codex 历史就绪",
+        done: true, blocks: [],
+      }];
+      return {
+        type: "history", sid: sessionId, session_id: sessionId, detail: "summary",
+        generation: "layout-generation", revision: `history-${sessionId}`, build_seq: ++buildSeq,
+        live_seq: 0, in_progress: live, events: [], has_more: false,
+        turns: live ? [...turns, {
+          id: activeTurn, prompt: "检查长会话切换", done: false,
+          detailLoaded: false, detailEventCount: 3, processDetailState: "present",
+          blocks: [{ kind: "text", channel: "thinking", done: false,
+            message_id: "engine-switch-thinking", text: activeText }],
+        }] : turns,
+      };
+    },
+  });
+  const selectEngine = async (name: "Claude" | "Codex") => {
+    await page.getByRole("button", { name: "切换新会话引擎" }).click();
+    await page.getByRole("menuitemradio", { name, exact: true }).click();
+  };
+  await page.goto("/");
+  await expect(page.getByText("Claude 历史就绪")).toBeVisible();
+  await selectEngine("Codex");
+  await expect(page.getByText("Codex 历史就绪")).toBeVisible();
+  longHistory = true;
+  await selectEngine("Claude");
+  await expect(page.getByText(activeText)).toBeVisible();
+  const detailReads = () => relay.commands.filter(command =>
+    command.type === "get_turn_detail" && command.turn_id === activeTurn).length;
+  await expect.poll(detailReads).toBeGreaterThan(0);
+  await selectEngine("Codex");
+  await expect(page.getByText("Codex 历史就绪")).toBeVisible();
+
+  await page.evaluate((turnId) => {
+    const delayScroll = (event: Event) => {
+      const target = event.target;
+      if (document.documentElement.dataset.engine !== "claude"
+          || !(target instanceof HTMLElement) || !target.classList.contains("thread")) return;
+      event.stopImmediatePropagation();
+      if (deferred) return;
+      deferred = true;
+      // The virtualizer can receive its first scroll notification after paint.
+      window.setTimeout(() => {
+        window.removeEventListener("scroll", delayScroll, true);
+        target.dispatchEvent(new Event("scroll"));
+      }, 75);
+    };
+    let deferred = false;
+    window.addEventListener("scroll", delayScroll, true);
+    const frames: { gap: number; tail: boolean; spinner: boolean }[] = [];
+    Object.assign(window, { refocusFrames: frames });
+    const sample = () => {
+      const thread = document.querySelector<HTMLElement>(".thread");
+      if (document.documentElement.dataset.engine === "claude" && thread
+          && thread.querySelector("[data-turn-id]") && getComputedStyle(thread).visibility === "visible") {
+        const end = thread.querySelector(`[data-turn-id="${turnId}"]`)?.getBoundingClientRect();
+        const viewport = thread.getBoundingClientRect();
+        frames.push({ gap: thread.scrollHeight - thread.clientHeight - thread.scrollTop,
+          tail: !!end && end.bottom > viewport.top && end.top < viewport.bottom,
+          spinner: !!thread.querySelector(".process-detail-loading .process-spin") });
+      }
+      if (frames.length < 12) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }, activeTurn);
+
+  const previousReads = detailReads();
+  await selectEngine("Claude");
+  await expect(page.getByText(activeText)).toBeVisible();
+  await expect.poll(detailReads).toBeGreaterThan(previousReads);
+  const frames = await page.waitForFunction(() => {
+    const value = (window as unknown as { refocusFrames: { gap: number; tail: boolean; spinner: boolean }[] }).refocusFrames;
+    return value.length >= 12 ? value : null;
+  }).then(handle => handle.jsonValue());
+  expect(frames.filter(frame => frame.spinner || !frame.tail), JSON.stringify(frames)).toHaveLength(0);
+  expect(Math.max(...frames.map(frame => frame.gap))).toBeLessThan(2);
+});
+
 async function assertCodexBurstNeverPaintsAboveTail(
   page: import("@playwright/test").Page,
   projectName: string,
