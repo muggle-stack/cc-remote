@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>cc-remote-computer-approvals</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.cc-remote.computer.approvals</string>
+    <key>CFBundleName</key>
+    <string>cc-remote Computer Approvals</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>XPCService</key>
+    <dict>
+        <key>ServiceType</key>
+        <string>Application</string>
+        <key>RunLoopType</key>
+        <string>NSRunLoop</string>
+    </dict>
+</dict>
+</plist>

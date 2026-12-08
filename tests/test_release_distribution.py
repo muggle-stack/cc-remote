@@ -203,6 +203,17 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         assert f"{prefix}/deploy/setup-vps.sh" not in members
         assert f"{prefix}/requirements-relay.lock" not in members
 
+    computer = f"{prefix}/plugins/cc_remote_computer"
+    computer_files = {f"{computer}/server.py"} if role == "wrapper" else set()
+    if role == "wrapper" and system == "darwin":
+        computer_files.update(f"{computer}/{name}" for name in (
+            "build.sh", "Info.plist", "ApprovalStore.plist", "ApprovalStore.entitlements",
+            "AppAccess.swift", "ApprovalStore.swift", "ClickExpectation.swift",
+            "ClipboardPaste.swift", "Computer.swift", "ControllerIdentity.swift",
+            "CursorOverlay.swift", "DesktopInput.swift",
+        ))
+    assert {name for name in members if name.startswith(f"{computer}/")} == computer_files
+
     manifest = _manifest(first)
     assert manifest == {
         "schema": 1,

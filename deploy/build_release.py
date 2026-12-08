@@ -94,6 +94,21 @@ _WRAPPER_DEPLOY = (
 _WRAPPER_SCRIPTS = (
     "codex-auth-daemon-restart",
 )
+_COMPUTER_PLUGIN = Path("plugins/cc_remote_computer")
+_COMPUTER_HELPER_FILES = (
+    "build.sh",
+    "Info.plist",
+    "ApprovalStore.plist",
+    "ApprovalStore.entitlements",
+    "AppAccess.swift",
+    "ApprovalStore.swift",
+    "ClickExpectation.swift",
+    "ClipboardPaste.swift",
+    "Computer.swift",
+    "ControllerIdentity.swift",
+    "CursorOverlay.swift",
+    "DesktopInput.swift",
+)
 
 
 def _copy_tree(source: Path, destination: Path, *, exclude_root: str | None = None) -> None:
@@ -299,6 +314,10 @@ def build_bundle(
         if role == "relay":
             _copy_tree(web_dist, staging / "web" / "dist", exclude_root="artifact-inspection")
         else:
+            _copy_file(root / _COMPUTER_PLUGIN / "server.py", staging / _COMPUTER_PLUGIN / "server.py")
+            if system == "darwin":
+                for filename in _COMPUTER_HELPER_FILES:
+                    _copy_file(root / _COMPUTER_PLUGIN / filename, staging / _COMPUTER_PLUGIN / filename)
             for filename in _WRAPPER_SCRIPTS:
                 target = staging / "scripts" / filename
                 _copy_file(root / "scripts" / filename, target)
