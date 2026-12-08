@@ -30,6 +30,7 @@ _ROLES = {"relay", "wrapper"}
 _SYSTEMS = {"linux", "darwin"}
 _ARCHES = {"x86_64", "arm64"}
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_BROWSER_PLUGIN = Path("plugins/cc_remote_browser")
 _RELAY_DEPLOY = (
     "ui_update_broker.py",
     "activation.py",
@@ -282,6 +283,10 @@ def build_bundle(
                 (staging / "deploy" / filename).chmod(0o755)
         if role == "wrapper":
             _copy_tree(root / "integrations" / "dsh", staging / "integrations" / "dsh")
+            for filename in ("__init__.py", "__main__.py", "server.py", "LICENSE"):
+                _copy_file(root / _BROWSER_PLUGIN / filename, staging / _BROWSER_PLUGIN / filename)
+            if system == "darwin":
+                _copy_tree(root / _BROWSER_PLUGIN / "extension", staging / _BROWSER_PLUGIN / "extension")
             _copy_file(
                 web_dist / "presentation-preview.html",
                 staging / "share" / "cc-remote" / "presentation-preview.html",
