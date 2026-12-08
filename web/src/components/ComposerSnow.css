@@ -1,0 +1,198 @@
+.snow-composer {
+  position: relative;
+  isolation: isolate;
+}
+
+.composer-snow {
+  --snow-white: #f6faff;
+  --snow-base: #dcebff;
+  --snow-edge: #bed1e9;
+  --snow-cap-height: 4px;
+  --snow-corner-radius: 22px;
+  --flake-color: var(--snow-white);
+  --frost-color: #e7f2ff;
+  --frost-strength: .83;
+  --fall-height: 128px;
+  --right-frost: 31%;
+  --right-frost-depth: 56%;
+  --left-frost: 15.5%;
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.composer-snow[data-compact="true"] {
+  --right-frost: 29%;
+  --right-frost-depth: 53%;
+  --left-frost: 14%;
+}
+:root[data-engine="claude"] .composer-snow {
+  --snow-white: #f2f0ec;
+  --snow-base: #e6e2da;
+  --snow-edge: #c6beb2;
+  --frost-color: #f2f0ec;
+  --frost-strength: .64;
+}
+:root[data-theme="light"] .composer-snow {
+  --snow-white: #f6fbff;
+  --snow-base: #d6e9fc;
+  --snow-edge: #a6c9ed;
+  --flake-color: #8bb5e4;
+  --frost-color: #648fbe;
+  --frost-strength: .66;
+}
+.composer-snow-cap {
+  /* The snow tapers around each corner while its inner edge follows the frame. */
+  --snow-side-outset: 1px;
+  --snow-outer-radius-x: calc(var(--snow-corner-radius) + var(--snow-side-outset));
+  --snow-outer-radius-y: calc(var(--snow-corner-radius) + var(--snow-cap-height));
+  --snow-lip-depth: 1.25px;
+  --snow-lip-shade: color-mix(in srgb, var(--snow-edge) 47%, transparent);
+  --snow-shoulder-stops:
+    transparent calc(var(--snow-corner-radius) - var(--snow-lip-depth)),
+    var(--snow-lip-shade) calc(var(--snow-corner-radius) - .47px),
+    var(--snow-edge) calc(var(--snow-corner-radius) + .5px),
+    var(--snow-base) calc(var(--snow-corner-radius) + 1.3px),
+    var(--snow-white) calc(var(--snow-corner-radius) + 2.1px);
+  position: absolute;
+  inset: calc(-1 * var(--snow-cap-height)) calc(-1 * var(--snow-side-outset));
+  border-style: solid;
+  border-color: transparent;
+  border-width: calc(var(--snow-cap-height) + var(--snow-lip-depth))
+    calc(var(--snow-side-outset) + var(--snow-lip-depth));
+  border-radius: var(--snow-outer-radius-x) / var(--snow-outer-radius-y);
+  clip-path: polygon(
+    0 1.71px, 3% 1.71px, 5.2% 1.14px, 7.5% 1.71px, 8.2% 1.42px, 9% 1.71px,
+    9.7% 1.42px, 11.2% 1.71px, 16.5% 1.71px, 17.2% 1.42px, 18% 1.71px,
+    20.2% .85px, 21% .85px, 21.7% 1.42px, 23.2% 1.71px, 25.5% 1.42px,
+    27.7% 1.71px, 28.5% 1.42px, 38.3% 1.71px, 39.8% 1.14px, 41.3% 1.14px,
+    42.8% 1.71px, 47.3% 1.71px, 49.5% 1.14px, 51% 1.71px, 52.5% 1.71px,
+    54% 1.14px, 58.5% 1.71px, 62.3% .57px, 63.1% 1.14px, 65.3% 1.71px,
+    71.3% 1.71px, 73.6% 1.42px, 75.1% .85px, 77.3% 1.14px, 78.8% 1.71px,
+    81.1% 1.14px, 82.6% 1.42px, 86.3% 1.14px, 87.8% 1.71px, 89.3% 1.71px,
+    93.1% .57px, 93.8% 0, 96.1% 1.14px, 100% 1.71px, 100% 100%, 0 100%);
+  background:
+    radial-gradient(circle at right bottom, var(--snow-shoulder-stops))
+      left top / var(--snow-outer-radius-x) var(--snow-outer-radius-y) no-repeat border-box,
+    radial-gradient(circle at left bottom, var(--snow-shoulder-stops))
+      right top / var(--snow-outer-radius-x) var(--snow-outer-radius-y) no-repeat border-box,
+    linear-gradient(to bottom, var(--snow-white) 0 1.9px, var(--snow-base) 2.7px,
+      var(--snow-edge) 3.5px, var(--snow-lip-shade) 4.47px, transparent 5.25px) border-box;
+  /* Cut away the painted surface while letting the snow overlap the rim itself. */
+  mask:
+    linear-gradient(to bottom, #000 0 8px, #000e 11px, #000b 14px, #0005 18px,
+      #0002 22px, transparent 26px) border-box,
+    linear-gradient(#000 0 0) padding-box;
+  mask-composite: subtract;
+}
+.composer-snow-frost {
+  /* Clip the frost while letting the composer's own paint show through. */
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  opacity: var(--frost-strength);
+  transition: opacity .3s ease;
+}
+.composer-snow-frost::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid color-mix(in srgb, var(--frost-color) 56%, transparent);
+  border-radius: inherit;
+  mask-image:
+    radial-gradient(ellipse 29% 64% at 100% 0%, #000 0%, #000b 30%, #0002 63%, transparent 100%),
+    radial-gradient(ellipse 13% 83% at 0 100%, #000 0%, #0008 30%, #0002 57%, transparent 100%);
+}
+.composer-snow-pattern {
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: var(--right-frost);
+  height: min(var(--right-frost-depth), 38px);
+}
+.composer-snow-pattern.lower {
+  inset: auto auto 0 0;
+  width: var(--left-frost);
+  height: min(68%, 32px);
+  transform: rotate(180deg);
+  opacity: .82;
+}
+.composer-snow-pattern::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 47% 80% at 99% 19%,
+    color-mix(in srgb, var(--frost-color) 14%, transparent), transparent);
+}
+.composer-snow-grain,
+.composer-snow-corner-grain {
+  position: absolute;
+  background: radial-gradient(circle closest-side, var(--frost-color) 57%, transparent 100%);
+}
+.composer-snow-grain {
+  left: var(--grain-x);
+  top: var(--grain-y);
+  width: var(--grain-size);
+  height: var(--grain-size);
+  transform: translate(-50%, -50%);
+  opacity: var(--grain-opacity);
+}
+.composer-snow-corner-grain { transform: translate(50%, -50%); }
+.composer-snow-crystal,
+.composer-snow-rim-crystal,
+.composer-snow-ice-stroke {
+  position: absolute;
+}
+.composer-snow-ice-stroke {
+  background: linear-gradient(to right, var(--frost-color),
+    color-mix(in srgb, var(--frost-color) 54%, transparent));
+  transform: translateY(-50%) rotate(var(--ice-angle));
+  transform-origin: left center;
+}
+.composer-snow-rim-crystal::after {
+  content: "";
+  position: absolute;
+  width: .8px;
+  height: .8px;
+  background: var(--frost-color);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.composer-snow[data-compact="true"] .upper > .composer-snow-grain:nth-child(n + 375),
+.composer-snow[data-compact="true"] .lower > .composer-snow-grain:nth-child(n + 119) { display: none; }
+.composer-snow[data-typing] .composer-snow-frost { opacity: calc(var(--frost-strength) * .56); }
+.composer-snow-field {
+  position: absolute;
+  inset: auto 8px 100%;
+  height: var(--fall-height);
+  overflow: hidden;
+}
+.composer-snow-dot {
+  position: absolute;
+  top: 0;
+  left: var(--flake-x);
+  width: var(--flake-size);
+  height: var(--flake-size);
+  border-radius: 50%;
+  background: var(--flake-color);
+  mask-image: radial-gradient(circle closest-side, #000 var(--flake-core), transparent 100%);
+  opacity: 0;
+  animation: composer-snow-drift var(--flake-duration) linear var(--flake-delay) infinite;
+}
+@keyframes composer-snow-drift {
+  0% { transform: translate3d(0, 0, 0); opacity: 0; }
+  12% { opacity: var(--flake-opacity); }
+  37% { transform: translate3d(calc(var(--flake-drift) * .62), calc(var(--fall-height) * .37), 0); }
+  68% { transform: translate3d(calc(var(--flake-drift) * -.24), calc(var(--fall-height) * .68), 0); }
+  88% { opacity: var(--flake-opacity); }
+  100% { transform: translate3d(var(--flake-drift), var(--fall-height), 0); opacity: 0; }
+}
+@media (max-width: 660px) {
+  .composer-snow { --fall-height: 83px; }
+  .composer-snow-dot:nth-child(even) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-snow-field { display: none; }
+  .composer-snow-frost { transition: none; }
+}

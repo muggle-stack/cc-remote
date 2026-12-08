@@ -81,10 +81,12 @@ const DshReferences = lazy(() => import("./DshReferenceList"));
 const AutoCompactControl = lazy(() => import("./AutoCompactControl"));
 const ContextPopover = lazy(() => import("./ContextPopover"));
 const DshCommandFeedback = lazy(() => import("./DshCommandFeedback"));
+const ComposerSnow = lazy(() => import("./ComposerSnow"));
 
 interface Props {
   maintenance?: boolean;
   voiceEnabled?: boolean;
+  snowEffect?: boolean;
   dsh?: DshState;
   antigravity?: AntigravityState;
   dshSid?: string;
@@ -1143,7 +1145,8 @@ export function Composer(p: Props) {
           </div>
         ) : (<>
           {refs.open && <Suspense fallback={null}><DshReferences value={refs} onPick={pickReference} /></Suspense>}
-          <div className="inrow">
+          <div className={p.snowEffect ? "inrow snow-composer" : "inrow"}>
+            {p.snowEffect && <Suspense fallback={null}><ComposerSnow /></Suspense>}
             <AttachmentPicker key={p.draftKey} onPick={onPickFiles} disabled={locked || importing} />
             {inputControl(p.engine === "codex" || p.engine === "dsh"
               ? "输入 / 命令，$ Skill"
