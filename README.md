@@ -20,17 +20,17 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 本文说明当前源码的能力。安装已发布包时，请阅读对应 tag 的文档；产品版本号相同，
 也不代表不同提交的功能和协议相同。
 
-![Codex 多会话工作台](assets/readme-v5-codex.png)
+![Gemini Code 会话列表、模型切换和工具过程](assets/readme-gemini-workflow.gif)
 
-本文截图由 computer use 从 cc-remote Desktop 实际截取，使用 v5.0.0 Web 界面与隔离的
-合成演示数据；项目、路径、设备、对话、额度和运行结果均不来自真实用户。更多功能见[界面导览](#界面导览)。
+本文动图和截图来自实际运行的 cc-remote 界面，使用隔离的合成演示数据。
+[界面导览](#界面导览)还展示了长会话翻页和暗色主题雪景。
 
 ## 可以做什么
 
 - **同时处理多个任务**：会话按目录分组，支持搜索、置顶、重命名和后台运行。
   切换页面不会停止任务；历史按需加载，工具细节展开后再读取。
 - **跟进完整过程**：查看流式回复、引擎公开的思考摘要、计划、工具调用、命令输出、
-  文件改动和审批。Claude、Codex 与 DSH 运行中均支持引导或排队；引导会补充当前任务，不会打断正在执行的工具。
+  文件改动和审批。Claude、Codex、DSH 和 Gemini 均支持运行中补充或排队，具体操作取决于当前会话状态。
 - **管理长任务**：通过 `/goal` 设置目标，查看进展并使用各引擎原生的预算与控制。
   Claude、Codex 还支持 `/btw` 临时侧聊，主任务继续运行。
 - **直接查看文件**：聊天里的文件和目录链接连接到 `/open` 与预览面板，支持源码、
@@ -40,7 +40,7 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 - **调整阅读外观**：更多设置 → 外观，可调整强调色、背景色、文字色与字体。每个引擎的浅色／深色分别在当前浏览器保存，也可恢复当前配色的默认值。
 - **适合手机使用**：紧凑的引擎菜单、明暗主题、图片缩放、PWA 和可选后台通知。
   通知默认只显示通用状态，显示会话名称需要主动开启。
-- **也能在终端继续工作**：全屏 TUI 支持 Claude/Codex 的 Code / Work，共享网页
+- **也能在终端继续工作**：全屏 TUI 支持 Claude/Codex 的 Code / Work 和 Gemini Code，共享网页
   会话、运行状态和队列；提供 Vim 风格操作、会话树、标签与工具详情。
   [安装与启动](#terminal-workspace)。
 
@@ -63,33 +63,38 @@ v5.0.0 新增可选的 **DSH 0.2.1-rc.2** 接入，使用现有 Code 聊天界�
 下表描述 **cc-remote 已接入的能力**。模型、权限和扩展目录仍以所选设备上的原生
 引擎为准。
 
-| 能力 | Claude Code | Codex | DSH |
-|---|---|---|---|
-| 接入方式 | 日常 Claude CLI + Agent SDK | 官方 app-server，共享 daemon | 原生本地 API，独立配对 |
-| Code / Work | 两者支持 | 两者支持 | 仅 Code |
-| 全屏终端 TUI | 支持 | 支持 | 暂不支持 |
-| 模型与思考 | 原生模型与支持的档位 | 原生模型、思考强度、服务档位 | 原生模型、推理档位、权限与模式预设 |
-| Plan | 原生 Plan 模式 | 原生 Plan 协作模式 | 原生命令；以当前预设目录为准 |
-| Goal | 完成条件、检查轮次、最近检查结果、Token 用量和耗时 | 目标、可选 Token 预算、暂停／继续、完成和清除 | 目标、轮次上限、暂停／继续、完成和清除 |
-| `/btw` 临时侧聊 | 支持 | 支持 | 暂时禁用，等待官方删除能力 |
-| 归档与删除 | 归档、恢复、删除 | 归档、恢复、删除 | 归档、恢复；不支持删除 |
-| 会话派生 | 支持 | 支持；可派生到独立 worktree | 原生持久化派生；不支持 worktree |
-| 文件差异 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、原生逐轮快照；已释放且未保存的旧快照不可恢复 |
-| 特有工具 | Hooks 管理、原生询问与工具审批 | Review、空闲会话目录迁移、状态与账号限额 | 子代理、后台任务、工作流、执行轨迹、终端与自动化 |
-| 扩展 | Skills、插件、MCP、Hooks 等，按能力管理 | Skills、插件、Apps、MCP；Hooks 只读 | Skills、本机插件与插件包；插件市场暂不可用 |
+| 能力 | Claude Code | Codex | DSH | Gemini |
+|---|---|---|---|---|
+| 接入方式 | 日常 Claude CLI + Agent SDK | 官方 app-server，共享 daemon | 原生本地 API，独立配对 | 本机 Antigravity CLI + ACP |
+| Code / Work | 两者支持 | 两者支持 | 仅 Code | 仅 Code |
+| 全屏终端 TUI | 支持 | 支持 | 暂不支持 | 支持 Code |
+| 模型与思考 | 原生模型与支持的档位 | 原生模型、思考强度、服务档位 | 原生模型、推理档位、权限与模式预设 | 原生模型、支持的思考档位和权限模式 |
+| Plan | 原生 Plan 模式 | 原生 Plan 协作模式 | 原生命令；以当前预设目录为准 | 原生 `/plan` |
+| Goal | 完成条件、检查轮次、最近检查结果、Token 用量和耗时 | 目标、可选 Token 预算、暂停／继续、完成和清除 | 目标、轮次上限、暂停／继续、完成和清除 | 原生 `/goal` 和目标面板 |
+| `/btw` 临时侧聊 | 支持 | 支持 | 暂时禁用，等待官方删除能力 | — |
+| 归档与删除 | 归档、恢复、删除 | 归档、恢复、删除 | 归档、恢复；不支持删除 | 隐藏、恢复显示；删除需 agy ≥ 1.5.19 |
+| 会话派生 | 支持 | 支持；可派生到独立 worktree | 原生持久化派生；不支持 worktree | — |
+| 文件差异 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、原生逐轮快照；已释放且未保存的旧快照不可恢复 | 项目 Git Diff、ACP 提供的工具差异 |
+| 特有工具 | Hooks 管理、原生询问与工具审批 | Review、空闲会话目录迁移、状态与账号限额 | 子代理、后台任务、工作流、执行轨迹、终端与自动化 | 原生询问与审批、后台任务、上下文和账号额度 |
+| 扩展 | Skills、插件、MCP、Hooks 等，按能力管理 | Skills、插件、Apps、MCP；Hooks 只读 | Skills、本机插件与插件包；插件市场暂不可用 | 查看 Skills、插件、MCP 和 Hooks；macOS 可选用下述两个 MCP 工具 |
 
 ### Gemini 接入
 
-Gemini 使用 Wrapper 主机上的 Antigravity CLI。配置本机认证后，支持原生模型、
-思考强度、权限、斜杠命令、上下文用量与原生会话恢复。见 [Gemini 接入说明](docs/antigravity-integration.md)。
+在 Wrapper 所在设备安装并登录 Antigravity CLI（`agy`），启用 Gemini 并授权工作目录。
+然后在网页右上角切换到 **Gemini**，进入 Code 会话。可以换一台客户端继续同一原生会话，
+查看工具过程、回答询问、补充指令或排队。具体配置见 [Gemini 接入说明](docs/antigravity-integration.md)。
+
+macOS 上可按需为新建或重新打开的 Gemini 会话接入[后台 Chrome MCP](docs/chrome-browser.md)
+和 [Computer Use](plugins/cc_remote_computer/)，使用本机已有的站点和 App 授权。
 
 ### Goal 的预算不是上下文窗口
 
-`/goal` 打开当前引擎的目标小窗，三种引擎的控制分别对应原生能力：
+`/goal` 打开当前引擎的目标小窗。各引擎使用自己的原生控制。
 
 - **Claude** 使用完成条件和原生检查反馈；展示用量与耗时，没有 Codex 式 Token 预算输入。
 - **Codex** 可设置目标累计 Token 预算，或不设预算；预算不用于扩大上下文窗口。
 - **DSH** 使用原生轮次上限和自动续行状态，可暂停、继续、完成或清除；不是 Token 预算。
+- **Gemini** 通过 Antigravity CLI 执行原生 `/goal`，也可从目标面板启动。
 
 ### DSH 的会话工具
 
@@ -116,7 +121,7 @@ DSH 支持项目 Git Diff，也会保存原生逐轮文件快照。旧快照若�
 |---|---|
 | `/model` | 选择模型与思考强度 |
 | `/goal` | 打开当前引擎的目标小窗 |
-| `/plan` | Claude/Codex 用 `/normal` 退出；DSH 使用原生命令，支持时用 `/plan off` 退出 |
+| `/plan` | Claude/Codex 用 `/normal` 退出。DSH 使用原生命令，支持时用 `/plan off` 退出。Gemini 使用原生 `/plan` |
 | `/btw [问题]` | 在 Claude/Codex 中创建基于当前会话的临时侧聊 |
 | `/open [路径]` | 浏览目录；也可从“更多 → 会话文件”进入 |
 | `/preview <路径>` | 打开文件预览 |
@@ -338,7 +343,7 @@ Codex 需核对每个账号的 CLI 与 Wrapper 共用官方 daemon；已安装�
 
 ### Web、PWA 与 Desktop
 
-Web / PWA 是正式发布的图形客户端，三种引擎共用同一套页面。既有的 macOS Desktop
+Web / PWA 是正式发布的图形客户端，四种引擎共用同一套页面。既有的 macOS Desktop
 是实验性 Electron 壳，v5.3.63 Release 不包含新的 Desktop 安装包。修复后的旧壳从配置的
 Relay 加载页面，避免内置旧页面导致“等待服务端完成部署”的循环；登录和原生集成保留。
 `cc-remote update` 更新 Relay、Web 和 Wrapper，不替换 Electron 本体。
@@ -399,7 +404,7 @@ Code 默认权限较宽；Work 的私有目录策略不能替代独立系统用�
 
 ## 终端工作台（预览）
 
-内置的 Python/Textual 全屏 TUI 支持 **Claude/Codex 的 Code / Work**，连接与网页
+内置的 Python/Textual 全屏 TUI 支持 **Claude/Codex 的 Code / Work 和 Gemini Code**，连接与网页
 相同的 Relay 和 Wrapper。会话、运行状态和队列来自同一控制链路；关闭 TUI
 不会停止已运行的任务或已接收的排队消息。原生客户端的会话写入权限仍然生效。
 
@@ -413,7 +418,8 @@ Code 默认权限较宽；Work 的私有目录策略不能替代独立系统用�
 ./scripts/cc-remote-tui --engine codex --url wss://cc.example.com/ws
 ```
 
-`--engine claude` 切换引擎，`--space work` 进入 Work；可附加会话 ID，
+用 `--engine claude` 或 `--engine antigravity` 选择 Claude 或 Gemini，Claude/Codex
+可用 `--space work` 进入 Work。可附加会话 ID，
 或用 `--machine <id>` 选择已授权设备。TUI 与 Relay、Wrapper 必须使用相同的
 源码／协议版本。登录配置、本机自动认证及固定启动命令见
 [终端工作台中文指南](docs/tui_zh.md)。
@@ -474,8 +480,26 @@ Playwright 不进入 CI 或必跑的本地 PR 检查，现有用例仅保留供�
 
 ## 界面导览
 
-以下均为 Desktop 中的真实界面截图，使用隔离演示数据。点击图片可查看原图。
-截图用于展示界面与功能入口，不是模型实测结果；功能边界以[三引擎对照](#引擎与功能)为准。
+以下为 cc-remote Web 与 Desktop 的实录和截图，使用隔离演示数据。点击图片可查看原图，
+各引擎的支持范围见[功能对照](#引擎与功能)。
+
+![Gemini 暗色主题中的输入框雪景](assets/readme-snow-dark.png)
+
+在「更多设置 → 外观」开启雪景，即可在 Code 输入框看到积雪、霜纹和飘雪。
+
+<details>
+<summary>长会话 · 点击加载更早的历史</summary>
+
+![点击加载更早的历史后，视口露出刚加载的旧轮次](assets/readme-history-paging.gif)
+
+</details>
+
+<details>
+<summary>Codex · 多会话工作台</summary>
+
+![Codex 多会话工作台](assets/readme-v5-codex.png)
+
+</details>
 
 <details>
 <summary>Claude：多会话与可折叠处理过程</summary>

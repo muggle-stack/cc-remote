@@ -1,6 +1,6 @@
 # cc-remote
 
-**Control Claude Code, Codex and DSH on your machine from a phone or browser.**
+**Control Claude Code, Codex, DSH and Gemini on your machine from a phone or browser.**
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
@@ -25,11 +25,11 @@ This README describes the current source tree. For a published package, read the
 documentation at its tag: the same product version does not guarantee the same
 features or wire protocol across different commits.
 
-![Codex multi-session workspace](assets/readme-v5-codex.png)
+![Gemini Code session sidebar, model picker and tool activity](assets/readme-gemini-workflow.gif)
 
-Screenshots were captured from cc-remote Desktop through computer use, with the v5.0.0 Web UI
-and isolated synthetic data. Projects, paths, devices, conversations, quotas and results are
-fictional. See the [interface tour](#interface-tour) for more features.
+The GIFs and screenshots were captured from the running cc-remote interface with
+isolated, synthetic demo data. The [interface tour](#interface-tour) also shows history
+paging and the dark-theme snow effect.
 
 ## What you can do
 
@@ -38,8 +38,8 @@ fictional. See the [interface tour](#interface-tour) for more features.
   a task. History is paged, with tool details loaded when expanded.
 - **Follow the work.** Read streaming replies, engine-provided reasoning
   summaries, plans, tool calls, command output, file changes and approvals.
-  Claude, Codex and DSH support steering or queueing while busy. Steering adds
-  instructions to the current task without interrupting running tools.
+  Claude, Codex, DSH and Gemini support steering or queueing while busy, depending
+  on the current session state.
 - **Manage longer tasks.** `/goal` exposes each engine's native progress, budget
   and controls. Claude and Codex also offer temporary `/btw` side conversations
   while the main task continues.
@@ -55,8 +55,9 @@ fictional. See the [interface tour](#interface-tour) for more features.
   installation and optional background notifications. Notifications default to
   generic status; showing a session name requires an explicit opt-in.
 - **Continue in a terminal.** The full-screen TUI supports Claude/Codex Code and
-  Work, sharing Web sessions, running state and queues. Use Vim-style controls,
-  a searchable session tree, tabs and tool details. [Install and run](#terminal-workspace).
+  Work as well as Gemini Code. It shares Web sessions, running state and queues.
+  Use Vim-style controls, a searchable session tree, tabs and tool details.
+  [Install and run](#terminal-workspace).
 
 ### Code and Work
 
@@ -82,20 +83,32 @@ not automatically upgrade or migrate existing DSH data.
 This table describes **capabilities connected in cc-remote**. Models, permissions
 and extensions still depend on the native installation on the selected device.
 
-| Capability | Claude Code | Codex | DSH |
-|---|---|---|---|
-| Connection | Daily Claude CLI + Agent SDK | Official app-server, shared daemon | Native local API, separate pairing |
-| Code / Work | Both | Both | Code only |
-| Full-screen terminal TUI | Supported | Supported | Not yet supported |
-| Models and reasoning | Native models and supported levels | Native models, reasoning effort, service tier | Native models, reasoning levels, permissions and presets |
-| Plan | Native Plan mode | Native Plan collaboration mode | Native command catalog; depends on the preset |
-| Goal | Completion condition, check count, latest feedback, token usage and elapsed time | Objective, optional token budget, pause/resume, complete and clear | Objective, round limit, pause/resume, complete and clear |
-| `/btw` side conversation | Supported | Supported | Disabled pending native session deletion |
-| Archive and delete | Archive, restore, delete | Archive, restore, delete | Archive and restore; no deletion |
-| Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree |
-| File changes | Project Git diff and per-turn records | Project Git diff and per-turn records | Project Git diff and native per-turn snapshots; released, unsaved snapshots cannot be recovered |
-| Engine-specific tools | Hook management, native questions and tool approvals | Review, idle-session directory migration, status and account limits | Subagents, jobs, workflows, trajectory, terminals and schedules |
-| Extensions | Skills, plugins, MCP, Hooks and supported management | Skills, plugins, Apps, MCP; read-only Hooks | Skills, local plugins and bundles; no marketplace yet |
+| Capability | Claude Code | Codex | DSH | Gemini |
+|---|---|---|---|---|
+| Connection | Daily Claude CLI + Agent SDK | Official app-server, shared daemon | Native local API, separate pairing | Local Antigravity CLI + ACP |
+| Code / Work | Both | Both | Code only | Code only |
+| Full-screen terminal TUI | Supported | Supported | Not yet supported | Code |
+| Models and reasoning | Native models and supported levels | Native models, reasoning effort, service tier | Native models, reasoning levels, permissions and presets | Native models, supported reasoning levels and permission modes |
+| Plan | Native Plan mode | Native Plan collaboration mode | Native command catalog; depends on the preset | Native `/plan` |
+| Goal | Completion condition, check count, latest feedback, token usage and elapsed time | Objective, optional token budget, pause/resume, complete and clear | Objective, round limit, pause/resume, complete and clear | Native `/goal` and goal panel |
+| `/btw` side conversation | Supported | Supported | Disabled pending native session deletion | — |
+| Archive and delete | Archive, restore, delete | Archive, restore, delete | Archive and restore; no deletion | Hide and restore visibility. Deletion requires agy ≥ 1.5.19 |
+| Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree | — |
+| File changes | Project Git diff and per-turn records | Project Git diff and per-turn records | Project Git diff and native per-turn snapshots; released, unsaved snapshots cannot be recovered | Project Git diff and tool diffs exposed by ACP |
+| Engine-specific tools | Hook management, native questions and tool approvals | Review, idle-session directory migration, status and account limits | Subagents, jobs, workflows, trajectory, terminals and schedules | Native questions and approvals, background tasks, context and account usage |
+| Extensions | Skills, plugins, MCP, Hooks and supported management | Skills, plugins, Apps, MCP; read-only Hooks | Skills, local plugins and bundles; no marketplace yet | Browse Skills, plugins, MCP servers and Hooks. Optional macOS tools below |
+
+### Gemini setup
+
+Install and sign in to Antigravity CLI (`agy`) on the Wrapper device. Enable Gemini,
+authorize the project directory, then select **Gemini** in the upper-right menu to
+open Code. Resume the same native session from another client, inspect tool
+activity, answer questions, or steer or queue a message. See the
+[Gemini integration guide](docs/antigravity-integration.md).
+
+On macOS, new or reopened Gemini sessions can use the optional
+[background Chrome MCP](docs/chrome-browser.md) and [Computer Use](plugins/cc_remote_computer/)
+with the device's site and app permissions.
 
 ### Goal budgets are separate from context capacity
 
@@ -106,6 +119,7 @@ and extensions still depend on the native installation on the selected device.
 - **Codex** can set a cumulative token budget for a goal or leave it unlimited.
   That budget does not increase the context window.
 - **DSH** uses a native round limit and automatic continuation state, with pause, resume, complete and clear controls. This is not a token budget.
+- **Gemini** runs Antigravity CLI's native `/goal`. The goal panel can start it too.
 
 ### DSH session tools
 
@@ -135,7 +149,7 @@ Type `/` in the composer to see commands available for the current engine.
 |---|---|
 | `/model` | Choose a model and reasoning level |
 | `/goal` | Open the current engine's goal dialog |
-| `/plan` | Claude/Codex exit with `/normal`; DSH follows native commands, using `/plan off` when available |
+| `/plan` | Claude/Codex exit with `/normal`. DSH follows native commands and uses `/plan off` when available. Gemini uses native `/plan` |
 | `/btw [question]` | Start a temporary side conversation based on the current Claude/Codex session |
 | `/open [path]` | Browse directories; also available from More → Session files |
 | `/preview <path>` | Open a file preview |
@@ -405,7 +419,7 @@ procedures, independent of core deployment success.
 
 ### Web, PWA and Desktop
 
-Web/PWA are the released graphical clients, sharing one UI across all three engines.
+Web/PWA are the released graphical clients, sharing one UI across all four engines.
 The existing macOS Desktop is an experimental Electron shell. v5.3.63 does not ship a new
 Desktop installer. The compatibility repair loads the configured Relay's pages instead of
 outdated bundled assets, retaining sign-in and native integrations. `cc-remote update` updates
@@ -480,9 +494,9 @@ policy is not a replacement for separate OS users, containers or virtual machine
 
 ## Terminal workspace (preview)
 
-The built-in Python/Textual full-screen TUI supports **Claude/Codex Code and
-Work** through the same Relay and Wrapper as Web. Sessions, running state and
-queues share the control link. Closing the TUI leaves running tasks and accepted
+The built-in Python/Textual full-screen TUI supports **Claude/Codex Code and Work
+as well as Gemini Code** through the same Relay and Wrapper as Web. Sessions,
+running state and queues share the control link. Closing the TUI leaves running tasks and accepted
 queued messages intact; native clients' session ownership rules still apply.
 
 After installing the source dependencies above, add the optional terminal packages:
@@ -495,7 +509,8 @@ After installing the source dependencies above, add the optional terminal packag
 ./scripts/cc-remote-tui --engine codex --url wss://cc.example.com/ws
 ```
 
-Use `--engine claude` for Claude or `--space work` for Work. Append a session ID
+Use `--engine claude` for Claude or `--engine antigravity` for Gemini. Use
+`--space work` with Claude/Codex. Append a session ID
 to open it directly, or use `--machine <id>` to select an authorized device.
 The TUI, Relay and Wrapper must use the same source/protocol version. See the
 [terminal workspace guide](docs/tui.md) for authentication, local automatic
@@ -570,8 +585,27 @@ web client for same-origin integration.
 
 ## Interface tour
 
-Real Desktop screenshots with isolated demo data. Click an image for full resolution.
-These illustrate the interface, not live model benchmark results. See the [engine comparison](#engines-and-features) for capability boundaries.
+Recordings and screenshots from cc-remote Web and Desktop with isolated demo
+sessions. Click an image for full resolution. See the [engine comparison](#engines-and-features)
+for supported capabilities.
+
+![Snow and frost around the Gemini composer in the dark theme](assets/readme-snow-dark.png)
+
+Enable Snow in **More settings → Appearance** to add snow and frost to the Code composer.
+
+<details>
+<summary>Long sessions · Load earlier history</summary>
+
+![Clicking Load earlier history reveals a newly loaded turn](assets/readme-history-paging.gif)
+
+</details>
+
+<details>
+<summary>Codex · Multi-session workspace</summary>
+
+![Codex multi-session workspace](assets/readme-v5-codex.png)
+
+</details>
 
 <details>
 <summary>Claude: sessions and collapsible activity</summary>

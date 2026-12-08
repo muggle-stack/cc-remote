@@ -1312,6 +1312,23 @@ $$`,
     data: "cG5n",
     error: undefined,
   });
+  const expireAsset = {
+    type: "expire_preview_asset" as const, sid: "session-1", path: "docs/image.png",
+    previewId: "preview-new", requestId: "asset-1",
+  };
+  assert.equal(reduce(state, expireAsset), state, "a landed response must survive its old deadline");
+  const expired = reduce(pendingAsset, expireAsset);
+  assert.match(expired.artifact?.assets?.["docs/image.png"]?.error ?? "", /超时/);
+  assert.equal(reduce(expired, { type: "event", event: {
+    v: 10, type: "preview_asset", ts: 5, sid: "session-1", path: "docs/image.png",
+    preview_id: "preview-new", request_id: "asset-1", media_type: "image/png", data: "cG5n",
+  } }), expired, "a timed-out response must not restore the image");
+  const evictAsset = {
+    type: "evict_preview_assets" as const, sid: "session-1", paths: ["docs/image.png"],
+    previewId: "preview-new",
+  };
+  assert.equal(reduce(state, { ...evictAsset, previewId: "preview-old" }), state);
+  assert.equal(reduce(state, evictAsset).artifact?.assets?.["docs/image.png"], undefined);
 
   let assetAuthorizationState = reduce(state, {
     type: "begin_preview_asset",

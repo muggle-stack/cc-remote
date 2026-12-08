@@ -5008,15 +5008,30 @@ export default function App() {
   }, [authed, focusedSid, focusedEngine, state.newChat, archivedBrowse,
     state.connState, state.wrapperOnline, refreshStatus, rt.state]);
 
+  const loadPreviewAsset = useCallback((file: string, previewId: string): boolean => {
+    const artifact = stateRef.current.artifact;
+    const targetSid = artifact?.sid;
+    if (!targetSid || artifact.requestId !== previewId) return false;
+    const requestId = uuid();
+    if (!wsRef.current?.sendGetPreviewAsset(file, previewId, requestId, targetSid)) return false;
+    dispatch({ type: "begin_preview_asset", sid: targetSid, path: file, previewId, requestId });
+    return true;
+  }, []);
+  const evictPreviewAssets = useCallback((paths: string[], previewId: string) => {
+    const sid = stateRef.current.artifact?.sid;
+    if (sid) dispatch({ type: "evict_preview_assets", sid, paths, previewId });
+  }, []);
+
   useEffect(() => {
     const artifact = state.artifact;
     const targetSid = artifact?.sid;
     if (!artifact || !targetSid) return;
+    const assets = Object.values(artifact.assets ?? {});
     const authorization = artifact.authorization?.status === "granted"
       ? artifact.authorization
-      : Object.values(artifact.assets ?? {}).find(
-        (asset) => asset.authorization?.status === "granted",
-      )?.authorization;
+      : artifact.kind === "md" && assets.some(asset => asset.loading)
+        ? undefined
+        : assets.find(asset => asset.authorization?.status === "granted")?.authorization;
     if (!authorization) return;
     const ws = wsRef.current;
     const sent = authorization.operation === "file_preview"
@@ -5039,6 +5054,17 @@ export default function App() {
       authorizationId: authorization.authorizationId,
       requestId: authorization.requestId,
     });
+  }, [state.artifact]);
+
+  useEffect(() => {
+    const artifact = state.artifact;
+    if (artifact?.kind !== "md" || !artifact.sid || !artifact.requestId) return;
+    const [path, asset] = Object.entries(artifact.assets ?? {}).find(([, asset]) => asset.loading) ?? [];
+    if (!path || !asset?.requestId) return;
+    const action = { type: "expire_preview_asset" as const, sid: artifact.sid,
+      path, previewId: artifact.requestId, requestId: asset.requestId };
+    const timer = window.setTimeout(() => dispatch(action), 30_000);
+    return () => window.clearTimeout(timer);
   }, [state.artifact]);
 
   const closePinsForReveal = useEffectEvent(() => hidePinnedTurns(true));
@@ -6023,21 +6049,6 @@ export default function App() {
     setSessionArtifacts({ ...sessionArtifacts, selected: entry });
     dispatch({ type: "open_file_loading", file: entry.path, sid: sessionArtifacts.sid,
       requestId, kind: isMarkdownPath(entry.path) ? "md" : "file" });
-  };
-  const loadPreviewAsset = (file: string, previewId: string): boolean => {
-    const targetSid = state.artifact?.sid ?? focusedSid;
-    if (!targetSid) return false;
-    const requestId = uuid();
-    if (!wsRef.current?.sendGetPreviewAsset(
-      file, previewId, requestId, targetSid)) return false;
-    dispatch({
-      type: "begin_preview_asset",
-      sid: targetSid,
-      path: file,
-      previewId,
-      requestId,
-    });
-    return true;
   };
   const authorizePreview = (
     authorization: PreviewAuthorizationState,
@@ -7208,6 +7219,7 @@ export default function App() {
                 },
                 onOpenFile: (path, line) => { previewFileForSid(owner.sid, path, line, true); },
                 onLoadPreviewAsset: loadPreviewAsset, onAuthorizePreview: authorizePreview,
+                onEvictPreviewAssets: evictPreviewAssets,
                 onSaveMarkdown: saveMarkdown, onDirtyChange: setArtifactDirty, onClose: close }} />
           </Suspense>;
         }
@@ -7234,6 +7246,7 @@ export default function App() {
                 onRefresh: (path, line) => { previewFileForSid(fileBrowser.sid, path, line, true); },
                 onOpenFile: (path, line) => { previewFileForSid(fileBrowser.sid, path, line, true); },
                 onLoadPreviewAsset: loadPreviewAsset, onAuthorizePreview: authorizePreview,
+                onEvictPreviewAssets: evictPreviewAssets,
                 onSaveMarkdown: saveMarkdown, onDirtyChange: setArtifactDirty, onClose: closeFiles }} />
           </Suspense>;
         }
@@ -7260,6 +7273,7 @@ export default function App() {
               theme={theme}
               onTab={switchRight} onRefresh={previewArtifactFile}
               onOpenFile={previewArtifactFile} onLoadPreviewAsset={loadPreviewAsset}
+              onEvictPreviewAssets={evictPreviewAssets}
               onAuthorizePreview={authorizePreview}
               onSaveMarkdown={saveMarkdown} onDirtyChange={setArtifactDirty}
               onClose={() => { dockPanel(); dispatch({ type: "clear_artifact" }); }} />
