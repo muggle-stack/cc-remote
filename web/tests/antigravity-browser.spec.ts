@@ -30,6 +30,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let workspaceTrusted = true;
   let hidden = false;
   let title = "Gemini session";
+  let pendingDelete: Record<string, unknown> | undefined;
   let state = "idle";
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
@@ -164,6 +165,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       if (cmd.type === "answer_question") {
         emit({ type: "ask_user_closed", sid, ask_id: cmd.ask_id, reason: "answered", seq: ++seq });
       }
+      if (cmd.type === "delete_session") pendingDelete = cmd;
       if (cmd.type === "archive_session") {
         hidden = cmd.archived === true;
         emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
@@ -244,6 +246,14 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       }
       return () => finish("background_followup");
     },
+    confirmDelete: () => {
+      if (!pendingDelete) throw new Error("No Gemini deletion to confirm");
+      created = false;
+      emit({ type: "session_list", engine: "antigravity", space: "code",
+        sessions: [], request_id: pendingDelete.cmd_id });
+      emit({ type: "command_ack", cmd_id: pendingDelete.cmd_id });
+      pendingDelete = undefined;
+    },
     requireWorkspaceTrust: () => { workspaceTrusted = false; },
     setQuotaPlan: (value: "Starter" | "Pro") => { quotaPlan = value; },
     holdQuota: () => { quotaHeld = true; },
@@ -265,6 +275,28 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
     },
   };
 }
+
+test("Gemini deletes a conversation after the wrapper confirms the updated list", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await page.getByRole("button", { name: "显示会话侧栏" }).click();
+  const card = page.locator(".scard").filter({ hasText: "Gemini session" });
+  await card.getByRole("button", { name: "更多操作" }).click();
+  await page.getByRole("button", { name: "删除会话", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "删除这条会话？" });
+  await expect(confirmation).toContainText("Gemini session");
+  expect(relay.seen.filter(cmd => cmd.type === "delete_session")).toHaveLength(0);
+  await confirmation.getByRole("button", { name: "删除会话", exact: true }).click();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "delete_session")).toMatchObject([{
+    engine: "antigravity", space: "code", session_id: sid,
+  }]);
+  await expect(card).toBeVisible();
+  relay.confirmDelete();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator(".newchat-input")).toBeVisible();
+});
 
 test("Gemini is hidden on a device without Antigravity enabled", async ({ page }) => {
   const relay = await mockRelay(page, false);

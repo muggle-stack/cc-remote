@@ -20,6 +20,7 @@ from plugins.cc_remote_browser import server as chrome_browser
 from plugins.cc_remote_computer import server as desktop_computer
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
+    BackgroundProcessItem, DeleteSession,
     GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
     GetHistory, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
     SetAntigravityOption, Steer, SwitchSession,
@@ -104,6 +105,11 @@ def test_managed_agy_uses_the_wrappers_environment_and_clears_worker_values(monk
 
 class ScriptedAcp:
     auth_methods = ["oauth-personal", "oauth-business"]
+    args = ()
+    version = "1.5.25"
+    require_conversation_clean = AcpClient.require_conversation_clean
+    clean_conversation = AcpClient.clean_conversation
+    conversation_is_saved = AcpClient.conversation_is_saved
     capabilities = {
         "loadSession": True, "sessionCapabilities": {"list": {}, "close": {}},
         "promptCapabilities": {"embeddedContext": True, "image": True},
@@ -118,6 +124,7 @@ class ScriptedAcp:
         self.calls = []
         self.prompts = []
         self.rows = {}
+        self.cleaned = set()
         self.directories = {}
         self.write_lock = asyncio.Lock()
         self.pending = {}
@@ -179,6 +186,18 @@ class ScriptedAcp:
             return {"sessions": list(self.rows.values())}
         assert method == "session/close"
         return {}
+
+    async def _conversation_command(self, *args):
+        self.calls.append(("conversations", args))
+        if args[0] == "clean":
+            assert args == ("clean", "--yes", args[-1])
+            self.cleaned.add(args[-1])
+            # The long-running ACP process still returns its old cached row.
+            return 0, "Deleted 1 conversation(s)."
+        assert args == ("list", "--limit", "0")
+        saved = self.rows.keys() - self.cleaned
+        return 0, "\n".join([f"Saved conversations: {len(saved)}", *(
+            f"{native}  480 KB  idle  Gemini" for native in saved)])
 
     async def submit(self, method, args, *, guard=None):
         assert method == "session/prompt"
@@ -253,6 +272,165 @@ async def managed_gemini(wire):
 async def new_session(machine, **fields):
     focus, _ = await machine._handle(NewSession(engine="antigravity", **fields))
     return machine.sessions[focus.session_id]
+
+
+_DELETE_NATIVE_ID = "a5aa1b8f-cb3a-49bb-9dc7-fcf7430ed8a0"
+_KEEP_NATIVE_ID = "2f4519c6-7afd-4059-b4c8-1589a23bb45d"
+
+
+def add_saved_conversation(client, native_id):
+    client.rows[native_id] = {"sessionId": native_id, "cwd": client.cwd, "title": "Gemini fixture"}
+    return f"agy@{native_id}"
+
+
+def delete_command(sid=f"agy@{_DELETE_NATIVE_ID}", **fields):
+    return DeleteSession(session_id=sid, engine="antigravity", client_id="browser",
+                         cmd_id="delete-one", **fields)
+
+
+@pytest.mark.asyncio
+async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wire, monkeypatch):
+    machine, transport, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    other_sid = add_saved_conversation(client, _KEEP_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+    other = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _KEEP_NATIVE_ID), client.cwd)
+    other.state = "running"
+    machine.focused_sid = sid
+    runtime.metadata.set_title(sid, "One marked for deletion")
+    runtime.metadata.set_pinned(sid, True)
+    runtime.control_store.save(sid, {"model": "flash"})
+    runtime.cached_history[sid] = (0, ctx.sdk)
+
+    clean_started = asyncio.Event()
+    release_clean = asyncio.Event()
+    native = client._conversation_command
+
+    async def blocked_clean(*args):
+        if args[0] == "clean":
+            clean_started.set()
+            await release_clean.wait()
+        return await native(*args)
+
+    monkeypatch.setattr(client, "_conversation_command", blocked_clean)
+    deleting = asyncio.create_task(machine._handle(delete_command()))
+    await asyncio.wait_for(clean_started.wait(), 1)
+    try:
+        queued = asyncio.create_task(machine._handle_query(Query(
+            sid=sid, prompt="Queue concurrently", delivery="queue", msg_id="queued",
+            client_id="browser", cmd_id="queue-one")))
+        await asyncio.sleep(0)
+        assert not queued.done()
+    finally:
+        release_clean.set()
+
+    result = await asyncio.wait_for(deleting, 1)
+    queue_result = await asyncio.wait_for(queued, 1)
+    assert queue_result.type == "error" and not ctx.queued_queries
+    assert client.calls.index(("session/close", {"sessionId": _DELETE_NATIVE_ID})) < client.calls.index(
+        ("conversations", ("clean", "--yes", _DELETE_NATIVE_ID)))
+    assert [frame for frame in client.calls if frame[0] == "session/close"] == [
+        ("session/close", {"sessionId": _DELETE_NATIVE_ID})]
+    assert client.cleaned == {_DELETE_NATIVE_ID}
+    assert _DELETE_NATIVE_ID in client.rows  # The old ACP cache deliberately still has it.
+    assert sid not in machine.sessions and sid not in runtime.cached_history
+    assert other.sdk.connected and machine.sessions[other_sid].state == "running"
+    assert machine.focused_sid is None
+    assert runtime.metadata.get(sid).title is None
+    assert runtime.control_store.get(sid) == {}
+    assert result.request_id == "delete-one" and result.to == "browser"
+    assert [entry.session_id for entry in result.sessions] == [other_sid]
+    assert any(frame.type == "session_list_invalidated" and frame.engine == "antigravity"
+               for frame in transport.sent)
+    reopened = await machine._handle(SwitchSession(session_id=sid, engine="antigravity"))
+    assert reopened.type == "error" and not any(method == "session/load" for method, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_managed_gemini_can_delete_cold_session(managed_gemini):
+    wrapper, transport, worker, _, client = managed_gemini
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    other = add_saved_conversation(client, _KEEP_NATIVE_ID)
+    await wrapper._process_command(delete_command(sid))
+    assert sid not in worker.sessions and client.cleaned == {_DELETE_NATIVE_ID}
+    assert not any(method == "session/close" for method, _ in client.calls)
+    rows = next(frame for frame in transport.sent
+                if frame.type == "session_list" and frame.request_id == "delete-one")
+    assert [session.session_id for session in rows.sessions] == [other]
+    assert any(frame.type == "command_ack" and frame.cmd_id == "delete-one"
+               for frame in transport.sent)
+
+
+@pytest.mark.parametrize("busy", ["foreground", "background", "deferred"])
+@pytest.mark.asyncio
+async def test_delete_gemini_rejects_in_use_session(wire, busy):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+    if busy == "foreground":
+        ctx.state = "running"
+    elif busy == "background":
+        ctx.sdk.subagents["subagent"] = BackgroundProcessItem(
+            item_id="subagent", kind="agent", title="Still running", status="running")
+    else:
+        ctx.queued_query_starting_msg_id = "next"
+    result = await machine._handle(delete_command(sid))
+    assert result.code == protocol.ERR_BUSY and result.request_id == "delete-one"
+    assert client.cleaned == set() and ctx.sdk.connected
+    assert not any(method == "session/close" for method, _ in client.calls)
+
+
+@pytest.mark.parametrize("failure", ["close", "cli_skip", "unconfirmed", "incomplete_list"])
+@pytest.mark.asyncio
+async def test_delete_gemini_preserves_session_when_deletion_is_unconfirmed(wire, monkeypatch, failure):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+
+    if failure == "close":
+        call = client.call
+
+        async def fail_close(method, args, *, timeout=30):
+            if method == "session/close":
+                raise AcpError("rpc", "Close did not complete")
+            return await call(method, args, timeout=timeout)
+
+        monkeypatch.setattr(client, "call", fail_close)
+    else:
+        native = client._conversation_command
+
+        async def change_result(*args):
+            if failure == "cli_skip" and args[0] == "clean":
+                return 0, "Skipped conversation in use"
+            if failure == "unconfirmed" and args[0] == "list":
+                return 1, ""
+            if failure == "incomplete_list" and args[0] == "list":
+                return 0, "Saved conversations: 1"
+            return await native(*args)
+
+        monkeypatch.setattr(client, "_conversation_command", change_result)
+
+    result = await machine._handle(delete_command(sid))
+    assert result.type == "error" and result.request_id == "delete-one"
+    assert sid in machine.sessions and sid not in runtime.deleted_sessions
+    if failure == "close":
+        assert ctx.sdk.connected and not any(method == "conversations" for method, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_delete_gemini_rejects_short_id_or_unsupported_cli(wire):
+    machine, _, _, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    result = await machine._handle(delete_command("agy@partial"))
+    assert result.code == "gemini_identity"
+    client.version = "1.5.18"
+    result = await machine._handle(delete_command(sid))
+    assert result.code == "gemini_version"
+    client.version = "1.5.25"
+    client.args = ("--gemini_dir=/other/location",)
+    result = await machine._handle(delete_command(sid))
+    assert result.code == "gemini_scope"
+    assert not any(method == "conversations" for method, _ in client.calls)
 
 
 async def prompted(client, count):

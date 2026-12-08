@@ -58,6 +58,11 @@ assert.equal(canDeleteSidebarSession("claude", "code", false), true,
   "Claude Code keeps its existing direct-delete lifecycle");
 assert.equal(canDeleteSidebarSession("codex", "work", false), true,
   "Work deletion remains independent from native Code archival");
+assert.equal(canDeleteSidebarSession("antigravity", "code", false), true);
+assert.equal(canDeleteSidebarSession("antigravity", "code", true), true);
+assert.equal(canDeleteSidebarSession("antigravity", "work", false), false);
+assert.equal(canDeleteSidebarSession("dsh", "code", false), false);
+assert.equal(sessionMenuCapabilities({ ...claude, engine: "antigravity" }).delete, true);
 assert.equal(isWorktreeForkBlockedByState("running"), true);
 assert.equal(isWorktreeForkBlockedByState("interrupting"), true);
 assert.equal(isWorktreeForkBlockedByState("idle"), false);

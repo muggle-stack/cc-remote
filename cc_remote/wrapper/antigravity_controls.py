@@ -41,6 +41,14 @@ class AntigravityControlStore:
         except (OSError, UpdateError, ValueError):
             raise AcpError("controls_state", "本机 Gemini 会话设置无法读取，请修复本机状态文件后重试。") from None
 
+    def delete(self, sid: str) -> None:
+        try:
+            self.path(sid).unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise AcpError("controls_state", "无法清理 Gemini 会话设置。") from None
+
     def save(self, sid: str, options: dict[str, str]) -> None:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_json(self.path(sid), {"schema": 1, "sid": sid, "options": options}, mode=0o600)

@@ -92,16 +92,16 @@ export function sessionMenuCapabilities(session: SessionInfo): SessionMenuCapabi
     forkWorktree: session.engine === "codex" && session.tag !== "archived",
     migrate: session.engine === "codex" && session.space !== "work"
       && session.tag !== "archived",
-    delete: session.engine !== "dsh" && session.engine !== "antigravity",
+    delete: canDeleteSidebarSession(session.engine ?? "claude", session.space ?? "code", session.tag === "archived"),
   };
 }
 
 export function canDeleteSidebarSession(
   engine: Engine,
-  _space: Space,
+  space: Space,
   _archived: boolean,
 ): boolean {
-  return engine !== "dsh" && engine !== "antigravity";
+  return engine !== "dsh" && (engine !== "antigravity" || space === "code");
 }
 
 export function isWorktreeForkBlockedByState(state?: State | null): boolean {

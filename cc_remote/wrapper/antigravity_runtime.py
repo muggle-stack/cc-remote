@@ -7,7 +7,7 @@ import mimetypes
 import os
 import time
 from collections import OrderedDict
-from contextlib import contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import islice
@@ -29,7 +29,7 @@ from cc_remote.protocol import (
 )
 from cc_remote.session_messages import reference
 from cc_remote.wrapper.antigravity_client import (
-    AcpClient, AcpError, AntigravityLaunch, antigravity_opted_out, parse_trusted_workspaces,
+    AcpClient, AcpError, AntigravityLaunch, antigravity_opted_out, is_full_conversation_id, parse_trusted_workspaces,
 )
 from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, AntigravityControlStore
 from cc_remote.wrapper.antigravity_history import (
@@ -225,7 +225,13 @@ class AntigravityHandle:
         pair = self.options.get(category)
         return pair[1].current if pair else None
 
-    async def disconnect(self):
+    async def disconnect(self, *, require_native_close=False):
+        if require_native_close and self.connected:
+            capabilities = self.client.capabilities.get("sessionCapabilities") or {}
+            if "close" not in capabilities:
+                raise AcpError("version", "本机 agy 无法确认释放当前 Gemini 会话。")
+            await self.client.call("session/close", {"sessionId": self.native_id}, timeout=_CLOSE_TIMEOUT)
+            self.attached = False
         capabilities = self.client.capabilities.get("sessionCapabilities") or {}
         try:
             if self.native_id and self.connected and "close" in capabilities:
@@ -263,6 +269,8 @@ class AntigravityRuntime:
         self.catalog: OrderedDict[str | None, tuple[float, AntigravityHandle, str | None]] = OrderedDict()
         self.catalog_refresh_client: AcpClient | None = None
         self.cached_history: OrderedDict[str, tuple[float, AntigravityHandle]] = OrderedDict()
+        # The running ACP process can continue listing records deleted by the CLI.
+        self.deleted_sessions: set[str] = set()
 
     def available(self):
         return not self.opted_out() and bool(self.launch_factory())
@@ -447,10 +455,10 @@ class AntigravityRuntime:
             result = await client.call("session/list", params)
             for row in records(result.get("sessions")):
                 sid = wire_session_id(row.get("sessionId"))
-                if sid:
+                if sid and sid not in self.deleted_sessions:
                     rows[sid] = row
-                if wanted is not None and sid == wanted:
-                    return rows
+                    if sid == wanted:
+                        return rows
             cursor = result.get("nextCursor")
             if not isinstance(cursor, str) or not cursor or cursor in visited:
                 break
@@ -656,6 +664,8 @@ class AntigravityRuntime:
         metadata = await asyncio.to_thread(self.metadata.all)
         sessions = []
         for sid, row in entries.items():
+            if sid in self.deleted_sessions:
+                continue
             ctx = self.machine.sessions.get(sid)
             local = metadata.get(sid, AntigravityMetadata())
             session = SessionInfo(
@@ -704,6 +714,54 @@ class AntigravityRuntime:
                     raise AcpError(ERR_BUSY, "请在 Gemini 会话和排队都结束后隐藏会话。")
                 await asyncio.to_thread(self.metadata.set_hidden, sid, cmd.archived)
         return await self.send(SessionListInvalidated(engine=_ENGINE))
+
+    async def handle_delete_session(self, cmd):
+        sid = cmd.session_id
+        native_id = sid.removeprefix("agy@")
+        if not sid.startswith("agy@") or not is_full_conversation_id(native_id):
+            raise AcpError("identity", "删除 Gemini 会话需要完整的原生会话 ID。")
+
+        ctx = self.machine.sessions.get(sid)
+        async with AsyncExitStack() as locks:
+            # Prompt admission can hold query_lock while acquiring setup_lock.
+            if ctx is not None:
+                await locks.enter_async_context(ctx.query_lock)
+            await locks.enter_async_context(self.setup_lock)
+            if self.machine.sessions.get(sid) is not ctx:
+                raise AcpError(ERR_BUSY, "Gemini 会话状态刚更新，请重试删除。")
+            if ctx is not None and (ctx.engine != _ENGINE or ctx.sdk.native_id != native_id):
+                raise AcpError("scope", "会话与 Gemini 引擎不匹配。")
+            client = await self.connection()
+            client.require_conversation_clean()
+            row = (await self.rows(wanted=sid)).get(sid)
+            if ctx is not None:
+                if (self.machine._session_delete_busy(ctx) or ctx.pending_asks
+                        or (ctx.sdk.connected and ctx.sdk.background_processes)):
+                    raise AcpError(ERR_BUSY, "Gemini 会话仍有运行中的任务或排队消息，请结束后再删除。")
+                await ctx.sdk.disconnect(require_native_close=True)
+            if row is not None or ctx is not None:
+                await client.clean_conversation(native_id)
+                self.deleted_sessions.add(sid)
+            elif sid not in self.deleted_sessions and await client.conversation_is_saved(native_id):
+                raise AcpError("session", "请刷新列表并重新选择要删除的 Gemini 会话。")
+
+            self.cached_history.pop(sid, None)
+            if ctx is not None:
+                self.machine.sessions.pop(sid, None)
+                self.machine._purge_preview_image_snapshots(ctx.preview_snapshot_token)
+            self.machine._watch.pop(sid, None)
+            if self.machine.focused_sid == sid:
+                self.machine.focused_sid = None
+
+        try:
+            await asyncio.to_thread(self.metadata.delete, sid)
+            async with self.controls_lock:
+                await asyncio.to_thread(self.control_store.delete, sid)
+        except AcpError as exc:
+            log.warning("Gemini sidebar cleanup failed after confirmed deletion", code=exc.code)
+        await self.machine._drop_preview_session(_ENGINE, sid)
+        await self.send(SessionListInvalidated(engine=_ENGINE))
+        return await self.handle_list_sessions(cmd)
 
     async def handle_rename_session(self, cmd):
         await self.session_cwd(cmd.session_id)

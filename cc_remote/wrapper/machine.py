@@ -19386,12 +19386,17 @@ class WrapperMachine:
                 message="该会话未启动(可能启动失败),重新点进这个会话再发",
                 msg_id=getattr(cmd, "msg_id", None))
             return await self._reject_query(ctx, cmd, error)
-        if getattr(cmd, "delivery", "immediate") != "immediate":
+        deferred = getattr(cmd, "delivery", "immediate") != "immediate"
+        if deferred and ctx.engine != "antigravity":
             return await self._enqueue_deferred_query(ctx, cmd)
         async with ctx.query_lock:
             if not self._is_resident_context(ctx):
                 return await self._reject_query(ctx, cmd, Error(
                     code=ERR_NOT_RUNNING, message="该会话未启动，无法发送消息"))
+            if deferred:
+                # Gemini deletion uses this lock to release the native session
+                # and clean its history before another prompt can be accepted.
+                return await self._enqueue_deferred_query(ctx, cmd)
             return await self._handle_immediate_query(ctx, cmd)
 
     async def _handle_immediate_query(
