@@ -165,9 +165,10 @@ def read_native_subagent_statuses(
     return result
 
 
-def read_native_subagent_events(home: Path, child: str, run_id: str) -> list[dict]:
-    """Read the child's own bounded transcript without loading an ACP session."""
+def read_native_subagent_detail(home: Path, child: str, run_id: str) -> tuple[list[dict], str]:
+    """Read events and their revision from the same bounded transcript window."""
     events = []
+    revision = sha256(run_id.encode("utf-8"))
     for raw in _read_transcript_tail(home, child, 2 * 1024 * 1024).splitlines()[-512:]:
         try:
             row = json.loads(raw)
@@ -195,12 +196,15 @@ def read_native_subagent_events(home: Path, child: str, run_id: str) -> list[dic
                             tool=name, title=name, input=bounded_tool_input(tool.get("args") or {}, 8 * 1024)),
                     ToolResult(tool_use_id=identity, turn_id=run_id, content="", is_error=False, status="unknown"),
                 ))
+        if frames:
+            revision.update(b"\n")
+            revision.update(raw)
         for frame in frames:
             event = frame.model_dump(mode="json", exclude_none=True, exclude={"ts"})
             if stamp is not None:
                 event["ts"] = stamp
             events.append(event)
-    return events
+    return events, f"agy-detail-{revision.hexdigest()}"
 
 
 def read_native_turn_times(home: Path, native_id: str) -> list[NativeTurnTime]:

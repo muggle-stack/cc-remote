@@ -34,7 +34,7 @@ from cc_remote.wrapper.antigravity_client import (
 )
 from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, AntigravityControlStore
 from cc_remote.wrapper.antigravity_history import (
-    apply_native_turn_times, read_native_subagent_dispatches, read_native_subagent_events,
+    apply_native_turn_times, read_native_subagent_detail, read_native_subagent_dispatches,
     read_native_subagent_statuses, read_native_turn_times,
 )
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
@@ -1963,8 +1963,8 @@ class AntigravityRuntime:
         cached = self.cached_history.get(sid)
         handle = ctx.sdk if ctx and ctx.engine == _ENGINE else cached[1] if cached else None
         revision = handle.revision if handle else self.machine.instance_id
-        source_revision = cmd.run_id
-        if cmd.revision not in {None, revision} or cmd.detail_revision not in {None, source_revision}:
+        if (cmd.revision not in {None, revision}
+                or (cmd.before is not None and cmd.detail_revision is None)):
             raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
         launch = handle.client.launch if handle else self.client.launch if self.client else self.launch_factory()
         home = _native_home(launch)
@@ -1982,10 +1982,12 @@ class AntigravityRuntime:
             if dispatch is None:
                 raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
             child, item = dispatch.child, None
-        rows, states = await asyncio.gather(
-            asyncio.to_thread(read_native_subagent_events, home, child, cmd.run_id),
+        (rows, source_revision), states = await asyncio.gather(
+            asyncio.to_thread(read_native_subagent_detail, home, child, cmd.run_id),
             asyncio.to_thread(read_native_subagent_statuses, home, parent, {child}),
         )
+        if cmd.detail_revision is not None and cmd.detail_revision != source_revision:
+            raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
         if ctx and (self.machine.sessions.get(sid) is not ctx or ctx.sdk is not handle):
             raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
         item = handle.subagents.get(child, item) if handle else item

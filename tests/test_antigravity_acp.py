@@ -1744,6 +1744,62 @@ async def test_native_child_detail_is_parent_bound_and_does_not_open_acp(wire, t
 
 
 @pytest.mark.asyncio
+async def test_native_child_detail_rejects_cursor_after_transcript_window_shifts(wire, tmp_path):
+    machine, _, _, client = wire
+    parent, child = _DELETE_NATIVE_ID, _KEEP_NATIVE_ID
+    client.launch = SimpleNamespace(environment={"HOME": str(tmp_path)})
+    brain = tmp_path / ".gemini/antigravity-cli/brain"
+    parent_log = brain / parent / ".system_generated/logs/transcript.jsonl"
+    parent_log.parent.mkdir(parents=True)
+    parent_log.write_text(json.dumps({
+        "type": "GENERIC", "step_index": 1,
+        "content": "Completed At: now\nCreated the following subagent:\n"
+                   + json.dumps({"conversationId": child}),
+    }) + "\n")
+    child_log = brain / child / ".system_generated/logs/transcript.jsonl"
+    child_log.parent.mkdir(parents=True)
+
+    def row(step):
+        return json.dumps({"type": "PLANNER_RESPONSE", "step_index": step, "content": f"step-{step}"}) + "\n"
+
+    child_log.write_text("".join(row(step) for step in range(512)))
+    cmd = GetAgentDetail(session_id=f"agy@{parent}", run_id=event_id("agy-subagent", parent, child),
+                         client_id="browser", request_id="latest")
+    detail = await machine._handle(cmd)
+    assert detail.authoritative and detail.oldest_cursor
+    older = cmd.model_copy(update={
+        "request_id": "earlier", "before": detail.oldest_cursor,
+        "revision": detail.revision, "detail_revision": detail.detail_revision,
+    })
+    page = await machine._handle(older)
+    assert page.authoritative and page.detail_revision == detail.detail_revision
+    assert [event["text"] for event in page.events if event["type"] == "delta"] == [
+        f"step-{step}" for step in range(128, 320)
+    ]
+
+    with child_log.open("a") as stream:
+        stream.write(row(512))
+    stale = await machine._handle(older)
+    assert (stale.request_id, stale.to, stale.before) == ("earlier", "browser", detail.oldest_cursor)
+    assert not stale.authoritative and not stale.events
+    assert stale.error
+    unbound = await machine._handle(older.model_copy(update={"detail_revision": None}))
+    assert not unbound.authoritative and not unbound.events
+
+    refreshed = await machine._handle(cmd)
+    assert refreshed.authoritative and refreshed.detail_revision != detail.detail_revision
+    new_page = await machine._handle(older.model_copy(update={
+        "before": refreshed.oldest_cursor, "detail_revision": refreshed.detail_revision,
+    }))
+    assert new_page.authoritative
+    assert [event["text"] for event in new_page.events if event["type"] == "delta"] == [
+        f"step-{step}" for step in range(129, 321)
+    ]
+    assert any(event.get("text") == "step-512" for event in refreshed.events)
+    assert not client.calls
+
+
+@pytest.mark.asyncio
 async def test_native_child_idle_reconciles_without_stop_hook(wire, tmp_path, monkeypatch):
     machine, transport, runtime, client = wire
     monkeypatch.setattr(antigravity_runtime, "_SUBAGENT_REFRESH_INTERVAL", .02)
