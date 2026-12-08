@@ -343,6 +343,7 @@ class CodexHistoryProcessPageWitness:
     offset_by_native_segment: dict[tuple[str, int], int] = field(
         default_factory=dict,
     )
+    user_segment_counts: dict[str, int] = field(default_factory=dict)
     scanned_to_start: bool = False
     # Only an exact newest native task/user segment can absorb an ordinary
     # append. Goal continuations and pages behind the physical head cannot.
@@ -356,11 +357,11 @@ class _CodexHistoryBoundary:
     native_turn_id: str | None
     compatibility_cursor: str | None = None
     process: CodexHistoryProcessWitness | None = None
-    # Stable within one native task: the oldest user segment is zero and the
-    # newest steer is ``segment_count - 1``. Official history exposes different
-    # visible item ids, so this private coordinate is the cross-source join key.
+    # Stable within a native task. The oldest user segment is zero and the
+    # newest steer is ``user_segment_count - 1``. Assistant-only turns also
+    # have a visible segment at zero and a separate user count of zero.
     segment_index: int = 0
-    segment_count: int = 1
+    user_segment_count: int = 0
     appendable: bool = False
 
 
@@ -1406,7 +1407,7 @@ def _history_boundary_records(
                         boundary, extra_cursor, turn_cursor,
                         process=process_witness,
                         segment_index=segment_count - reverse_index - 1,
-                        segment_count=segment_count,
+                        user_segment_count=segment_count,
                         appendable=is_native_head and reverse_index == 0,
                     )
                 oldest_native_cursor = segment_users[-1][3]
@@ -1421,7 +1422,7 @@ def _history_boundary_records(
                     ),
                     process=segment_users[-1][4],
                     segment_index=0,
-                    segment_count=segment_count,
+                    user_segment_count=segment_count,
                     appendable=is_native_head and segment_count == 1,
                 )
             elif not segment_account_switch:
@@ -1616,6 +1617,7 @@ def codex_history_process_witnesses(
         tuple[str, int], CodexHistoryProcessWitness
     ] = {}
     offset_by_native_segment: dict[tuple[str, int], int] = {}
+    user_segment_counts: dict[str, int] = {}
     stopped_early = False
     append_segment = None
     scan_end = source_end_offset
@@ -1655,6 +1657,11 @@ def codex_history_process_witnesses(
         offset_by_native_segment[
             (native_turn_id, boundary.segment_index)
         ] = boundary.offset
+        if boundary.user_segment_count:
+            user_segment_counts[native_turn_id] = max(
+                user_segment_counts.get(native_turn_id, 0),
+                boundary.user_segment_count,
+            )
         if boundary.compatibility_cursor is not None:
             offset_by_visible_id[
                 boundary.compatibility_cursor
@@ -1675,6 +1682,7 @@ def codex_history_process_witnesses(
         offset_by_visible_id=offset_by_visible_id,
         process_by_native_segment=process_by_native_segment,
         offset_by_native_segment=offset_by_native_segment,
+        user_segment_counts=user_segment_counts,
         scanned_to_start=target_found and not stopped_early,
         append_segment=append_segment,
     )
