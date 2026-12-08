@@ -1085,6 +1085,7 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .markdown-preview [align="right"]{ text-align:right; }
 .markdown-preview [align="justify"]{ text-align:justify; }
 .markdown-preview img:not(.message-site-icon){ display:block; max-height:min(66vh,720px); margin:14px auto; border-radius:9px; object-fit:contain; }
+.markdown-local-image{ display:flow-root; }
 .markdown-preview pre{ white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; overflow-x:hidden; }
 .markdown-preview table{ display:table; width:100%; max-width:100%; table-layout:fixed; }
 .markdown-preview th,.markdown-preview td{ overflow-wrap:anywhere; word-break:break-word; }

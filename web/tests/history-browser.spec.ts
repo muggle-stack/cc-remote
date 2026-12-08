@@ -9000,6 +9000,96 @@ test("Markdown HTML preview renders README layout without executing active HTML"
   })).toBe(true);
 });
 
+async function openMarkdownImagePreview(page: import("@playwright/test").Page, content: string) {
+  const path = "/tmp/layout/gallery.md";
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "image-preview", prompt: "查看图片文档", done: true,
+    blocks: [{ kind: "text", message_id: "image-preview-answer", channel: "final", done: true,
+      text: `[打开文档](${path})` }],
+  }] });
+  await page.goto("/");
+  await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
+  const file = () => relay.commands.find(command => command.type === "get_file_preview");
+  await expect.poll(() => file()?.path).toBe(path);
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(file()!.request_id),
+    path, format: "markdown", content, size: Buffer.byteLength(content) });
+
+  const preview = page.locator(".markdown-preview");
+  const requests = () => relay.commands.filter(command => command.type === "get_preview_asset");
+  const reply = async (filename: string, data = TEST_GENERATED_PNG) => {
+    const path = `/tmp/layout/${filename}`;
+    const request = () => requests().findLast(command => command.path === path);
+    await expect.poll(() => request()?.preview_id).toBe(file()!.request_id);
+    relay.emit({ type: "preview_asset", sid: "layout-parent", path,
+      preview_id: String(request()!.preview_id), request_id: String(request()!.request_id),
+      media_type: "image/png", data });
+  };
+  return { preview, requests, reply };
+}
+
+test("Markdown HTML preview loads local images on demand past the twelfth path", async ({ page }) => {
+  const names = Array.from({ length: 14 }, (_, index) => `Demo ${index + 1}`);
+  const content = [
+    "![Cover](cover.png) ![Same cover](./cover.png) ![Introduction](intro.png)",
+    ...names.map((name, index) => `<details>\n<summary>${name}</summary>\n\n![${name}](demo-${index + 1}.png)\n\n</details>`),
+  ].join("\n\n");
+  const { preview, requests, reply } = await openMarkdownImagePreview(page, content);
+  const requestedPaths = () => requests().map(command => command.path);
+  const showImage = async (filename: string, alt: string) => {
+    await reply(filename);
+    await expect(preview.getByRole("img", { name: alt, exact: true })).toHaveJSProperty("naturalWidth", 1);
+  };
+
+  await expect(preview.locator("details")).toHaveCount(14);
+  await expect.poll(requestedPaths).toEqual(["/tmp/layout/cover.png"]);
+  // Let both visible placeholders report intersection while the cover is pending.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(requestedPaths()).toEqual(["/tmp/layout/cover.png"]);
+  await showImage("cover.png", "Cover");
+  await expect(preview.getByRole("img", { name: "Same cover", exact: true })).toBeVisible();
+  await showImage("intro.png", "Introduction");
+  expect(requestedPaths()).toEqual(["/tmp/layout/cover.png", "/tmp/layout/intro.png"]);
+
+  for (const index of [13, ...Array.from({ length: 13 }, (_, index) => index)]) {
+    const disclosure = preview.locator("details").nth(index);
+    await disclosure.locator("summary").click();
+    await disclosure.locator(".markdown-local-image").scrollIntoViewIfNeeded();
+    await showImage(`demo-${index + 1}.png`, names[index]);
+    await disclosure.locator("summary").click();
+  }
+  expect(requests()).toHaveLength(16);
+});
+
+test("Markdown HTML preview reloads evicted images and keeps their layout", async ({ page }) => {
+  const content = [1, 2, 3, 4].map(index =>
+    `<details>\n<summary>Figure ${index}</summary>\n\n![Chart ${index}](chart-${index}.png)\n\n</details>`,
+  ).join("\n\n");
+  // Four individually valid images overflow the 16 MiB encoded cache.
+  const data = staticPng(580, 1495).toString("base64");
+  const { preview, requests, reply } = await openMarkdownImagePreview(page, content);
+  const first = preview.locator("details").first();
+  let height = 0;
+  for (const index of [1, 2, 3, 4]) {
+    const section = preview.locator("details").nth(index - 1);
+    await section.locator("summary").click();
+    await section.locator(".markdown-local-image").scrollIntoViewIfNeeded();
+    await reply(`chart-${index}.png`, data);
+    const image = section.getByRole("img", { name: `Chart ${index}` });
+    await expect(image).toHaveJSProperty("naturalWidth", 580);
+    if (index === 1) height = (await first.locator(".markdown-local-image").boundingBox())!.height;
+    await section.locator("summary").click();
+  }
+
+  await expect(first.locator("img")).toHaveCount(0);
+  await first.locator("summary").click();
+  await first.locator(".markdown-local-image").scrollIntoViewIfNeeded();
+  await expect.poll(() => requests().filter(command => command.path === "/tmp/layout/chart-1.png").length).toBe(2);
+  expect((await first.locator(".markdown-local-image").boundingBox())!.height).toBeCloseTo(height, 0);
+  await reply("chart-1.png", data);
+  await expect(first.getByRole("img", { name: "Chart 1" })).toHaveJSProperty("naturalWidth", 580);
+  expect(requests()).toHaveLength(5);
+});
+
 test("Markdown HTML preview allows GitHub images without opening other network capabilities", async ({
   page,
 }) => {

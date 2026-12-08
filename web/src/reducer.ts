@@ -588,6 +588,8 @@ export type Action =
   | { type: "open_artifact_loading"; file: string; sid: string | null; requestId: string }
   | { type: "open_file_loading"; file: string; sid: string | null; requestId: string; kind: "md" | "file"; line?: number }
   | { type: "begin_preview_asset"; sid: string; path: string; previewId: string; requestId: string }
+  | { type: "expire_preview_asset"; sid: string; path: string; previewId: string; requestId: string }
+  | { type: "evict_preview_assets"; sid: string; paths: string[]; previewId: string }
   | { type: "submit_preview_authorization"; sid: string; authorizationId: string; requestId: string }
   | { type: "preview_authorization_retry_started"; sid: string; authorizationId: string; requestId: string }
   | { type: "preview_authorization_retry_failed"; sid: string; authorizationId: string; requestId: string }
@@ -2889,6 +2891,27 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           },
         },
       } };
+    }
+    case "expire_preview_asset": {
+      const artifact = state.artifact;
+      const asset = artifact?.assets?.[action.path];
+      if (artifact?.kind !== "md" || artifact.sid !== action.sid
+          || artifact.requestId !== action.previewId || asset?.requestId !== action.requestId
+          || !asset.loading) return state;
+      return { ...state, artifact: { ...artifact, assets: {
+        ...artifact.assets,
+        [action.path]: { error: "读取图片超时，请刷新预览重试。" },
+      } } };
+    }
+    case "evict_preview_assets": {
+      const artifact = state.artifact;
+      if (artifact?.kind !== "md" || artifact.sid !== action.sid
+          || artifact.requestId !== action.previewId || !artifact.assets) return state;
+      const assets = { ...artifact.assets };
+      for (const path of action.paths) {
+        if (assets[path]?.data) delete assets[path];
+      }
+      return { ...state, artifact: { ...artifact, assets } };
     }
     case "submit_preview_authorization":
     case "preview_authorization_retry_started":

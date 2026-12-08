@@ -1,7 +1,7 @@
 import { PanelFrame, PanelExpandButton } from "./RightPanelPresentation";
-import { lazy, Suspense, isValidElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
+import { createContext, lazy, Suspense, isValidElement, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
   type ComponentProps, type ComponentPropsWithoutRef, type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode } from "react";
+  type ReactNode, type RefObject } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { find, ident, parse, walk, type CssNode } from "css-tree";
 import type {
@@ -43,8 +43,9 @@ import { useViewerPages } from "../viewer-pages-context";
 import { PagePreviewZoom } from "./PagePreviewZoom";
 
 const EMPTY_GIT_DIFF_SECTIONS: GitDiffSection[] = [];
-const MAX_PREVIEW_ASSETS = 12;
+const MAX_HTML_PREVIEW_ASSETS = 12;
 const MAX_HTML_EMBEDDED_CHARS = 12 * 1024 * 1024;
+const MAX_MARKDOWN_IMAGE_CACHE_BYTES = 16 * 1024 * 1024;
 const SOURCE_PAGE_LINES = 500;
 const URL_ATTRIBUTES = new Set(["src", "href", "xlink:href", "poster", "action", "formaction"]);
 const INLINE_HTML_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,/i;
@@ -152,7 +153,7 @@ function prepareHtml(content: string, file: string) {
           if (INLINE_HTML_IMAGE.test(value)) continue;
           const target = classifyPreviewTarget(file, value);
           if (!/^[/~\\]/.test(value) && target.kind === "local" && LOCAL_HTML_IMAGE.test(target.value)
-              && (images.has(target.value) || images.size < MAX_PREVIEW_ASSETS)) {
+              && (images.has(target.value) || images.size < MAX_HTML_PREVIEW_ASSETS)) {
             images.add(target.value);
             element.setAttribute("data-cc-preview-image", target.value);
           } else if (value) blocked = true;
@@ -355,37 +356,114 @@ function SourceFile({ content, targetLine, artifactKey }: {
   </>;
 }
 
-function PreviewImage({ markdownPath, src, alt, title, width, height, asset, requestAsset,
-  onAuthorizePreview }: {
+const MarkdownPreviewAssets = createContext<{
   markdownPath: string;
-  src: string;
-  alt?: string;
-  title?: string;
-  width?: string | number;
-  height?: string | number;
-  asset?: PreviewAssetState;
-  requestAsset: (path: string) => boolean;
-  onAuthorizePreview?: (
-    authorization: PreviewAuthorizationState,
-    decision: "allow" | "deny",
-  ) => boolean;
-}) {
-  const target = classifyPreviewTarget(markdownPath, src);
-  const [blocked, setBlocked] = useState(false);
+  assets?: Record<string, PreviewAssetState>;
+  observeImage: (node: Element, path: string) => () => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  onAuthorizePreview?: ComponentProps<typeof PreviewAuthorizationPrompt>["onDecision"];
+} | null>(null);
+
+function isInClosedDisclosure(node: Element): boolean {
+  for (let closed = node.closest("details:not([open])"); closed;
+    closed = closed.parentElement?.closest("details:not([open])") ?? null) {
+    if (!closed.querySelector(":scope > summary")?.contains(node)) return true;
+  }
+  return false;
+}
+
+function useMarkdownPreviewImages(
+  root: RefObject<HTMLDivElement | null>, artifact: Artifact, enabled: boolean,
+  load?: (path: string, previewId: string) => boolean,
+  evict?: (paths: string[], previewId: string) => void,
+) {
+  const targets = useRef(new Map<Element, string>());
+  const intersecting = useRef(new Set<Element>());
+  const observer = useRef<IntersectionObserver | null>(null);
+  const sent = useRef<{ previewId: string; path: string } | null>(null);
+  const observeImage = useCallback((node: Element, path: string) => {
+    targets.current.set(node, path);
+    observer.current?.observe(node);
+    return () => {
+      observer.current?.unobserve(node);
+      targets.current.delete(node);
+      intersecting.current.delete(node);
+    };
+  }, []);
+
+  const pump = useEffectEvent(() => {
+    const { assets, requestId } = artifact;
+    if (artifact.kind !== "md" || !requestId) return;
+    const visiblePaths = new Set<string>();
+    for (const node of intersecting.current) {
+      const path = targets.current.get(node);
+      if (path && !isInClosedDisclosure(node)) visiblePaths.add(path);
+    }
+    const entries = Object.entries(assets ?? {});
+    if (evict) {
+      // Base64 is ASCII. Count the retained payload and keep visible images in place.
+      let bytes = entries.reduce((sum, [, asset]) => sum + (asset.data?.length ?? 0), 0);
+      const drop: string[] = [];
+      for (const [path, asset] of entries) {
+        if (bytes <= MAX_MARKDOWN_IMAGE_CACHE_BYTES) break;
+        if (!asset.data || visiblePaths.has(path)) continue;
+        bytes -= asset.data.length;
+        drop.push(path);
+      }
+      if (drop.length) evict(drop, requestId);
+    }
+
+    if (!enabled || !load) return;
+    // Wait for the pending entry to settle, including a Wrapper authorization prompt.
+    const active = sent.current;
+    if (active?.previewId === requestId && (!assets?.[active.path] || assets[active.path].loading)) return;
+    sent.current = null;
+    if (entries.some(([, asset]) => asset.loading || asset.authorization?.status === "granted")) return;
+    for (const path of visiblePaths) {
+      if (assets?.[path]) continue;
+      if (load(path, requestId)) sent.current = { path, previewId: requestId };
+      break;
+    }
+  });
+
+  useEffect(() => {
+    if (!enabled || !root.current || !load) return;
+    const visibleNodes = intersecting.current;
+    const view = new IntersectionObserver(changes => {
+      if (observer.current !== view) return;
+      for (const change of changes) {
+        if (change.isIntersecting && targets.current.has(change.target)) visibleNodes.add(change.target);
+        else visibleNodes.delete(change.target);
+      }
+      pump();
+    }, { root: root.current });
+    observer.current = view;
+    for (const node of targets.current.keys()) view.observe(node);
+    return () => {
+      view.disconnect();
+      observer.current = null;
+      visibleNodes.clear();
+    };
+  }, [enabled, root, load, artifact.requestId]);
+
+  useEffect(() => { pump(); }, [artifact.assets, artifact.requestId, enabled, load, evict]);
+  return observeImage;
+}
+
+function PreviewImage({ src, alt, title, width: rawWidth, height: rawHeight }: ComponentPropsWithoutRef<"img">) {
+  const { markdownPath, assets, observeImage, onAuthorizePreview } = useContext(MarkdownPreviewAssets)!;
+  const source = typeof src === "string" ? src : "";
+  const target = classifyPreviewTarget(markdownPath, source);
+  const asset = target.kind === "local" ? assets?.[target.value] : undefined;
+  const width = previewImageDimension(rawWidth);
+  const height = previewImageDimension(rawHeight);
+  const slot = useRef<HTMLSpanElement>(null);
+  const [renderedHeight, setRenderedHeight] = useState(0);
   const svg = useSanitizedSvgUrl(asset?.data, asset?.mediaType);
 
   useEffect(() => {
-    if (target.kind !== "local" || asset?.data || asset?.error
-        || asset?.authorization) return;
-    setBlocked(!requestAsset(target.value));
-  }, [
-    asset?.authorization,
-    asset?.data,
-    asset?.error,
-    requestAsset,
-    target.kind,
-    target.value,
-  ]);
+    if (target.kind === "local" && slot.current) return observeImage(slot.current, target.value);
+  }, [observeImage, target.kind, target.value]);
 
   if (target.kind === "external") {
     return <img src={target.value} alt={alt || ""} title={title}
@@ -393,34 +471,53 @@ function PreviewImage({ markdownPath, src, alt, title, width, height, asset, req
       loading="lazy" referrerPolicy="no-referrer" />;
   }
   if (target.kind !== "local") {
-    return <span className="preview-image-error" title={src}>图片路径不可用：{alt || src}</span>;
+    return <span className="preview-image-error" title={source}>图片路径不可用：{alt || source}</span>;
   }
+  let image: ReactNode;
   if (asset?.authorization) {
-    return <PreviewAuthorizationPrompt
-      authorization={asset.authorization}
-      compact
-      onDecision={onAuthorizePreview} />;
-  }
-  if (asset?.data && asset.mediaType) {
-    if (svg.error) {
-      return <span className="preview-image-error">{svg.error}</span>;
-    }
-    if (asset.mediaType === "image/svg+xml" && !svg.url) {
-      return <span className="preview-image-loading"><span className="thinking"><span/><span/><span/></span> {alt || "正在处理 SVG"}</span>;
-    }
-    return <img src={asset.mediaType === "image/svg+xml"
+    image = <PreviewAuthorizationPrompt authorization={asset.authorization} compact onDecision={onAuthorizePreview} />;
+  } else if (asset?.error || svg.error) {
+    image = <span className="preview-image-error" title={asset?.error}>{svg.error || `图片不可用：${alt || source}`}</span>;
+  } else if (asset?.data && asset.mediaType && (asset.mediaType !== "image/svg+xml" || svg.url)) {
+    image = <img src={asset.mediaType === "image/svg+xml"
       ? svg.url!
       : `data:${asset.mediaType};base64,${asset.data}`}
-      alt={alt || ""} title={title} width={width} height={height} loading="lazy" />;
+      alt={alt || ""} title={title} width={width} height={height} loading="lazy"
+      onLoad={() => setRenderedHeight(slot.current?.offsetHeight ?? 0)} />;
+  } else {
+    image = <span className="preview-image-loading">
+      {(asset?.loading || asset?.data) && <span className="thinking"><span/><span/><span/></span>}
+      {alt || (asset?.loading ? "正在加载图片" : "图片")}
+    </span>;
   }
-  if (asset?.error) {
-    return <span className="preview-image-error" title={asset.error}>图片不可用：{alt || src}</span>;
-  }
-  if (blocked) {
-    return <span className="preview-image-error">本页本地图片超过 {MAX_PREVIEW_ASSETS} 张，已停止加载</span>;
-  }
-  return <span className="preview-image-loading"><span className="thinking"><span/><span/><span/></span> {alt || "正在加载图片"}</span>;
+  // Retain the occupied height after an offscreen image leaves the byte cache.
+  return <span ref={slot} className="markdown-local-image"
+    style={renderedHeight && !asset?.data && !asset?.error ? { minHeight: renderedHeight } : undefined}>
+    {image}
+  </span>;
 }
+
+function MarkdownPreviewLink({ href, children, title, id }: ComponentPropsWithoutRef<"a">) {
+  const { markdownPath, onOpenFile } = useContext(MarkdownPreviewAssets)!;
+  const target = classifyPreviewTarget(markdownPath, href || "");
+  if (target.kind === "external") {
+    return <WebLink href={target.value} title={title} id={id}>{children}</WebLink>;
+  }
+  if (target.kind === "anchor") return <a href={target.value} title={title} id={id}>{children}</a>;
+  if (target.kind === "local" && onOpenFile) {
+    const source = parseLocalFileTarget(href || "");
+    return <LocalFileLink id={id} location={source?.line ? `${target.value}:${source.line}` : target.value}
+      onOpen={() => onOpenFile(target.value, source?.line)}>{children}</LocalFileLink>;
+  }
+  return <span id={id} className="preview-link-disabled" title="该相对链接不会离开当前工作目录">{children}</span>;
+}
+
+const markdownComponents: Components = {
+  pre: MarkdownPreviewPre,
+  code: MarkdownPreviewCode,
+  img: PreviewImage,
+  a: MarkdownPreviewLink,
+};
 
 export function ArtifactPanel(props: ComponentProps<typeof ArtifactContent>) {
   const live = useContext(RetainedPanelData);
@@ -432,7 +529,7 @@ export function ArtifactPanel(props: ComponentProps<typeof ArtifactContent>) {
 }
 
 function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
-  onRefresh, onOpenFile, onLoadPreviewAsset, onAuthorizePreview,
+  onRefresh, onOpenFile, onLoadPreviewAsset, onEvictPreviewAssets, onAuthorizePreview,
   onSaveMarkdown, onDirtyChange, theme, displayName, machineId, onBack, backLabel }: {
   machineId?: string | null;
   displayName?: string;
@@ -446,6 +543,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   onRefresh?: (path: string, line?: number) => void;
   onOpenFile?: (path: string, line?: number) => void;
   onLoadPreviewAsset?: (path: string, previewId: string) => boolean;
+  onEvictPreviewAssets?: (paths: string[], previewId: string) => void;
   onAuthorizePreview?: (
     authorization: PreviewAuthorizationState,
     decision: "allow" | "deny",
@@ -487,6 +585,8 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
 
   const requestedPage = pageState.key === artifactKey ? pageState.page : 0;
   const mode = modeState.key === artifactKey ? modeState.mode : "preview";
+  const observeImage = useMarkdownPreviewImages(bodyRef, artifact,
+    visible && artifact.kind === "md" && mode === "preview", onLoadPreviewAsset, onEvictPreviewAssets);
   const editor = editorState.key === artifactKey ? editorState : {
     key: artifactKey,
     draft: artifact.content || "",
@@ -499,6 +599,11 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   const markdownRehypePlugins = useMemo(() => [
     rehypePreviewHtml, ...(math.plugins?.rehypePlugins ?? []),
   ], [math.plugins?.rehypePlugins]);
+  const markdown = useMemo(() => <ReactMarkdown
+    remarkPlugins={math.plugins?.remarkPlugins ?? STREAMING_REMARK_PLUGINS}
+    rehypePlugins={markdownRehypePlugins} components={markdownComponents}>
+    {math.normalizedSource}
+  </ReactMarkdown>, [markdownRehypePlugins, math.normalizedSource, math.plugins?.remarkPlugins]);
   const dirty = artifact.kind === "md" && editor.draft !== editor.baseline;
   const sections = artifact.kind === "gitdiff"
     ? (artifact.sections || EMPTY_GIT_DIFF_SECTIONS) : EMPTY_GIT_DIFF_SECTIONS;
@@ -645,45 +750,12 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
     if (current.key !== artifactKey || !artifact.requestId
         || !onLoadPreviewAsset) return false;
     if (current.paths.has(path)) return true;
-    if (current.paths.size >= MAX_PREVIEW_ASSETS) return false;
+    if (current.paths.size >= MAX_HTML_PREVIEW_ASSETS) return false;
     current.paths.add(path);
     current.queued.push(path);
     sendNextAsset();
     return current.paths.has(path);
   }, [artifact.requestId, artifactKey, onLoadPreviewAsset, sendNextAsset]);
-
-  const markdownComponents = useMemo<Components>(() => ({
-    pre: MarkdownPreviewPre,
-    code: MarkdownPreviewCode,
-    img: ({ src, alt, title, width, height }) => {
-      const source = typeof src === "string" ? src : "";
-      const target = classifyPreviewTarget(artifact.file, source);
-      const asset = target.kind === "local" ? artifact.assets?.[target.value] : undefined;
-      return <PreviewImage markdownPath={artifact.file} src={source} alt={alt}
-        title={title} width={previewImageDimension(width)} height={previewImageDimension(height)}
-        asset={asset} requestAsset={requestAsset}
-        onAuthorizePreview={onAuthorizePreview} />;
-    },
-    a: ({ href, children, title, id }) => {
-      const target = classifyPreviewTarget(artifact.file, href || "");
-      if (target.kind === "external") {
-        return <WebLink href={target.value} title={title} id={id}>{children}</WebLink>;
-      }
-      if (target.kind === "anchor") return <a href={target.value} title={title} id={id}>{children}</a>;
-      if (target.kind === "local" && onOpenFile) {
-        const source = parseLocalFileTarget(href || "");
-        return <LocalFileLink id={id} location={source?.line ? `${target.value}:${source.line}` : target.value}
-          onOpen={() => onOpenFile(target.value, source?.line)}>{children}</LocalFileLink>;
-      }
-      return <span id={id} className="preview-link-disabled" title="该相对链接不会离开当前工作目录">{children}</span>;
-    },
-  }), [
-    artifact.assets,
-    artifact.file,
-    onAuthorizePreview,
-    onOpenFile,
-    requestAsset,
-  ]);
 
   const isFile = artifact.kind !== "diff" && artifact.kind !== "gitdiff";
   const title = displayName || artifact.file.split("/").pop() || (isFile ? "文件预览" : "改动");
@@ -872,13 +944,14 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
                     draft: event.currentTarget.value,
                     baseline: editor.baseline,
                   })} />
-              : <div className="prose markdown-preview"><ReactMarkdown
-                  remarkPlugins={
-                    math.plugins?.remarkPlugins ?? STREAMING_REMARK_PLUGINS}
-                  rehypePlugins={markdownRehypePlugins}
-                  components={markdownComponents}>
-                  {math.normalizedSource}
-                </ReactMarkdown></div>}
+              : <div className="prose markdown-preview">
+                  <MarkdownPreviewAssets.Provider value={{
+                    markdownPath: artifact.file, assets: artifact.assets, observeImage, onOpenFile,
+                    onAuthorizePreview: visible ? onAuthorizePreview : undefined,
+                  }}>
+                    {markdown}
+                  </MarkdownPreviewAssets.Provider>
+                </div>}
           </>
         ) : null}
       </div>
