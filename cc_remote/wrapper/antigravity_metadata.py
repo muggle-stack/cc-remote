@@ -72,6 +72,10 @@ class AntigravityMetadataStore:
             row = db.execute("SELECT pinned, hidden, title FROM sessions WHERE sid=?", (sid,)).fetchone()
         return AntigravityMetadata(bool(row[0]), bool(row[1]), row[2]) if row else AntigravityMetadata()
 
+    def delete(self, sid: str) -> None:
+        with self.connection() as db:
+            db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
+
     def set_pinned(self, sid: str, pinned: bool) -> None:
         self._set(sid, "pinned", pinned)
 

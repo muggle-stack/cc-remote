@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sqlite3
+import time
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -20,7 +23,8 @@ from plugins.cc_remote_browser import server as chrome_browser
 from plugins.cc_remote_computer import server as desktop_computer
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
-    GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
+    BackgroundProcessItem, DeleteSession,
+    GetAgentDetail, GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
     GetHistory, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
     SetAntigravityOption, Steer, SwitchSession,
     deserialize, serialize,
@@ -35,6 +39,7 @@ from cc_remote.wrapper import session_presentation
 from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, AntigravityLaunch
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
+from cc_remote.wrapper.antigravity_stream import event_id
 from cc_remote.wrapper.session_messages import SessionMessages
 from cc_remote.wrapper.session_pins import SessionPinStore
 from cc_remote.wrapper.session_presentation import SessionPresentationStore
@@ -104,6 +109,11 @@ def test_managed_agy_uses_the_wrappers_environment_and_clears_worker_values(monk
 
 class ScriptedAcp:
     auth_methods = ["oauth-personal", "oauth-business"]
+    args = ()
+    version = "1.5.25"
+    require_conversation_clean = AcpClient.require_conversation_clean
+    clean_conversation = AcpClient.clean_conversation
+    conversation_is_saved = AcpClient.conversation_is_saved
     capabilities = {
         "loadSession": True, "sessionCapabilities": {"list": {}, "close": {}},
         "promptCapabilities": {"embeddedContext": True, "image": True},
@@ -118,6 +128,7 @@ class ScriptedAcp:
         self.calls = []
         self.prompts = []
         self.rows = {}
+        self.cleaned = set()
         self.directories = {}
         self.write_lock = asyncio.Lock()
         self.pending = {}
@@ -179,6 +190,18 @@ class ScriptedAcp:
             return {"sessions": list(self.rows.values())}
         assert method == "session/close"
         return {}
+
+    async def _conversation_command(self, *args):
+        self.calls.append(("conversations", args))
+        if args[0] == "clean":
+            assert args == ("clean", "--yes", args[-1])
+            self.cleaned.add(args[-1])
+            # The long-running ACP process still returns its old cached row.
+            return 0, "Deleted 1 conversation(s)."
+        assert args == ("list", "--limit", "0")
+        saved = self.rows.keys() - self.cleaned
+        return 0, "\n".join([f"Saved conversations: {len(saved)}", *(
+            f"{native}  480 KB  idle  Gemini" for native in saved)])
 
     async def submit(self, method, args, *, guard=None):
         assert method == "session/prompt"
@@ -253,6 +276,165 @@ async def managed_gemini(wire):
 async def new_session(machine, **fields):
     focus, _ = await machine._handle(NewSession(engine="antigravity", **fields))
     return machine.sessions[focus.session_id]
+
+
+_DELETE_NATIVE_ID = "a5aa1b8f-cb3a-49bb-9dc7-fcf7430ed8a0"
+_KEEP_NATIVE_ID = "2f4519c6-7afd-4059-b4c8-1589a23bb45d"
+
+
+def add_saved_conversation(client, native_id):
+    client.rows[native_id] = {"sessionId": native_id, "cwd": client.cwd, "title": "Gemini fixture"}
+    return f"agy@{native_id}"
+
+
+def delete_command(sid=f"agy@{_DELETE_NATIVE_ID}", **fields):
+    return DeleteSession(session_id=sid, engine="antigravity", client_id="browser",
+                         cmd_id="delete-one", **fields)
+
+
+@pytest.mark.asyncio
+async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wire, monkeypatch):
+    machine, transport, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    other_sid = add_saved_conversation(client, _KEEP_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+    other = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _KEEP_NATIVE_ID), client.cwd)
+    other.state = "running"
+    machine.focused_sid = sid
+    runtime.metadata.set_title(sid, "One marked for deletion")
+    runtime.metadata.set_pinned(sid, True)
+    runtime.control_store.save(sid, {"model": "flash"})
+    runtime.cached_history[sid] = (0, ctx.sdk)
+
+    clean_started = asyncio.Event()
+    release_clean = asyncio.Event()
+    native = client._conversation_command
+
+    async def blocked_clean(*args):
+        if args[0] == "clean":
+            clean_started.set()
+            await release_clean.wait()
+        return await native(*args)
+
+    monkeypatch.setattr(client, "_conversation_command", blocked_clean)
+    deleting = asyncio.create_task(machine._handle(delete_command()))
+    await asyncio.wait_for(clean_started.wait(), 1)
+    try:
+        queued = asyncio.create_task(machine._handle_query(Query(
+            sid=sid, prompt="Queue concurrently", delivery="queue", msg_id="queued",
+            client_id="browser", cmd_id="queue-one")))
+        await asyncio.sleep(0)
+        assert not queued.done()
+    finally:
+        release_clean.set()
+
+    result = await asyncio.wait_for(deleting, 1)
+    queue_result = await asyncio.wait_for(queued, 1)
+    assert queue_result.type == "error" and not ctx.queued_queries
+    assert client.calls.index(("session/close", {"sessionId": _DELETE_NATIVE_ID})) < client.calls.index(
+        ("conversations", ("clean", "--yes", _DELETE_NATIVE_ID)))
+    assert [frame for frame in client.calls if frame[0] == "session/close"] == [
+        ("session/close", {"sessionId": _DELETE_NATIVE_ID})]
+    assert client.cleaned == {_DELETE_NATIVE_ID}
+    assert _DELETE_NATIVE_ID in client.rows  # The old ACP cache deliberately still has it.
+    assert sid not in machine.sessions and sid not in runtime.cached_history
+    assert other.sdk.connected and machine.sessions[other_sid].state == "running"
+    assert machine.focused_sid is None
+    assert runtime.metadata.get(sid).title is None
+    assert runtime.control_store.get(sid) == {}
+    assert result.request_id == "delete-one" and result.to == "browser"
+    assert [entry.session_id for entry in result.sessions] == [other_sid]
+    assert any(frame.type == "session_list_invalidated" and frame.engine == "antigravity"
+               for frame in transport.sent)
+    reopened = await machine._handle(SwitchSession(session_id=sid, engine="antigravity"))
+    assert reopened.type == "error" and not any(method == "session/load" for method, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_managed_gemini_can_delete_cold_session(managed_gemini):
+    wrapper, transport, worker, _, client = managed_gemini
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    other = add_saved_conversation(client, _KEEP_NATIVE_ID)
+    await wrapper._process_command(delete_command(sid))
+    assert sid not in worker.sessions and client.cleaned == {_DELETE_NATIVE_ID}
+    assert not any(method == "session/close" for method, _ in client.calls)
+    rows = next(frame for frame in transport.sent
+                if frame.type == "session_list" and frame.request_id == "delete-one")
+    assert [session.session_id for session in rows.sessions] == [other]
+    assert any(frame.type == "command_ack" and frame.cmd_id == "delete-one"
+               for frame in transport.sent)
+
+
+@pytest.mark.parametrize("busy", ["foreground", "background", "deferred"])
+@pytest.mark.asyncio
+async def test_delete_gemini_rejects_in_use_session(wire, busy):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+    if busy == "foreground":
+        ctx.state = "running"
+    elif busy == "background":
+        ctx.sdk.subagents["subagent"] = BackgroundProcessItem(
+            item_id="subagent", kind="agent", title="Still running", status="running")
+    else:
+        ctx.queued_query_starting_msg_id = "next"
+    result = await machine._handle(delete_command(sid))
+    assert result.code == protocol.ERR_BUSY and result.request_id == "delete-one"
+    assert client.cleaned == set() and ctx.sdk.connected
+    assert not any(method == "session/close" for method, _ in client.calls)
+
+
+@pytest.mark.parametrize("failure", ["close", "cli_skip", "unconfirmed", "incomplete_list"])
+@pytest.mark.asyncio
+async def test_delete_gemini_preserves_session_when_deletion_is_unconfirmed(wire, monkeypatch, failure):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+
+    if failure == "close":
+        call = client.call
+
+        async def fail_close(method, args, *, timeout=30):
+            if method == "session/close":
+                raise AcpError("rpc", "Close did not complete")
+            return await call(method, args, timeout=timeout)
+
+        monkeypatch.setattr(client, "call", fail_close)
+    else:
+        native = client._conversation_command
+
+        async def change_result(*args):
+            if failure == "cli_skip" and args[0] == "clean":
+                return 0, "Skipped conversation in use"
+            if failure == "unconfirmed" and args[0] == "list":
+                return 1, ""
+            if failure == "incomplete_list" and args[0] == "list":
+                return 0, "Saved conversations: 1"
+            return await native(*args)
+
+        monkeypatch.setattr(client, "_conversation_command", change_result)
+
+    result = await machine._handle(delete_command(sid))
+    assert result.type == "error" and result.request_id == "delete-one"
+    assert sid in machine.sessions and sid not in runtime.deleted_sessions
+    if failure == "close":
+        assert ctx.sdk.connected and not any(method == "conversations" for method, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_delete_gemini_rejects_short_id_or_unsupported_cli(wire):
+    machine, _, _, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    result = await machine._handle(delete_command("agy@partial"))
+    assert result.code == "gemini_identity"
+    client.version = "1.5.18"
+    result = await machine._handle(delete_command(sid))
+    assert result.code == "gemini_version"
+    client.version = "1.5.25"
+    client.args = ("--gemini_dir=/other/location",)
+    result = await machine._handle(delete_command(sid))
+    assert result.code == "gemini_scope"
+    assert not any(method == "conversations" for method, _ in client.calls)
 
 
 async def prompted(client, count):
@@ -1523,6 +1705,136 @@ async def dispatch_browser_fixture(ctx, client, runtime, home):
     }) + "\n")
     await runtime.on_native_lifecycle(client, parent, "invoke", "")
     return child
+
+
+@pytest.mark.asyncio
+async def test_native_child_detail_is_parent_bound_and_does_not_open_acp(wire, tmp_path):
+    machine, transport, _, client = wire
+    parent, child = _DELETE_NATIVE_ID, _KEEP_NATIVE_ID
+    client.launch = SimpleNamespace(environment={"HOME": str(tmp_path)})
+    brain = tmp_path / ".gemini/antigravity-cli/brain"
+    for native, rows in (
+        (parent, [{"type": "GENERIC", "step_index": 4,
+                   "content": "Completed At: now\nCreated the following subagent:\n"
+                              + json.dumps({"conversationId": child})}]),
+        (child, [{"type": "SYSTEM_MESSAGE", "step_index": 0, "content": "private instructions"},
+                 {"type": "PLANNER_RESPONSE", "step_index": 1, "thinking": "Check the fixture.",
+                  "tool_calls": [{"name": "read_file", "args": {"Path": "example.txt"}}]},
+                 {"type": "PLANNER_RESPONSE", "step_index": 2, "content": "Child report."}]),
+    ):
+        transcript = brain / native / ".system_generated/logs/transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    run_id = event_id("agy-subagent", parent, child)
+    cmd = GetAgentDetail(session_id=f"agy@{parent}", run_id=run_id, client_id="browser",
+                         request_id="details", limit=2)
+    detail = await machine._handle(cmd)
+    assert detail.authoritative and detail.to == "browser" and detail.request_id == "details"
+    assert detail.has_more and detail.oldest_cursor
+    assert any(e.get("text") == "Child report." for e in detail.events)
+    earlier = await machine._handle(cmd.model_copy(update={
+        "before": detail.oldest_cursor, "revision": detail.revision, "detail_revision": detail.detail_revision,
+    }))
+    assert any(e.get("text") == "Check the fixture." for e in earlier.events)
+    assert "private instructions" not in detail.model_dump_json() + earlier.model_dump_json()
+    denied = await machine._handle(cmd.model_copy(update={"session_id": f"agy@{child}"}))
+    assert not denied.authoritative and not denied.events
+    assert not client.calls
+    assert all(e.to == "browser" for e in transport.sent if e.type == "agent_detail")
+
+
+@pytest.mark.asyncio
+async def test_native_child_detail_rejects_cursor_after_transcript_window_shifts(wire, tmp_path):
+    machine, _, _, client = wire
+    parent, child = _DELETE_NATIVE_ID, _KEEP_NATIVE_ID
+    client.launch = SimpleNamespace(environment={"HOME": str(tmp_path)})
+    brain = tmp_path / ".gemini/antigravity-cli/brain"
+    parent_log = brain / parent / ".system_generated/logs/transcript.jsonl"
+    parent_log.parent.mkdir(parents=True)
+    parent_log.write_text(json.dumps({
+        "type": "GENERIC", "step_index": 1,
+        "content": "Completed At: now\nCreated the following subagent:\n"
+                   + json.dumps({"conversationId": child}),
+    }) + "\n")
+    child_log = brain / child / ".system_generated/logs/transcript.jsonl"
+    child_log.parent.mkdir(parents=True)
+
+    def row(step):
+        return json.dumps({"type": "PLANNER_RESPONSE", "step_index": step, "content": f"step-{step}"}) + "\n"
+
+    child_log.write_text("".join(row(step) for step in range(512)))
+    cmd = GetAgentDetail(session_id=f"agy@{parent}", run_id=event_id("agy-subagent", parent, child),
+                         client_id="browser", request_id="latest")
+    detail = await machine._handle(cmd)
+    assert detail.authoritative and detail.oldest_cursor
+    older = cmd.model_copy(update={
+        "request_id": "earlier", "before": detail.oldest_cursor,
+        "revision": detail.revision, "detail_revision": detail.detail_revision,
+    })
+    page = await machine._handle(older)
+    assert page.authoritative and page.detail_revision == detail.detail_revision
+    assert [event["text"] for event in page.events if event["type"] == "delta"] == [
+        f"step-{step}" for step in range(128, 320)
+    ]
+
+    with child_log.open("a") as stream:
+        stream.write(row(512))
+    stale = await machine._handle(older)
+    assert (stale.request_id, stale.to, stale.before) == ("earlier", "browser", detail.oldest_cursor)
+    assert not stale.authoritative and not stale.events
+    assert stale.error
+    unbound = await machine._handle(older.model_copy(update={"detail_revision": None}))
+    assert not unbound.authoritative and not unbound.events
+
+    refreshed = await machine._handle(cmd)
+    assert refreshed.authoritative and refreshed.detail_revision != detail.detail_revision
+    new_page = await machine._handle(older.model_copy(update={
+        "before": refreshed.oldest_cursor, "detail_revision": refreshed.detail_revision,
+    }))
+    assert new_page.authoritative
+    assert [event["text"] for event in new_page.events if event["type"] == "delta"] == [
+        f"step-{step}" for step in range(129, 321)
+    ]
+    assert any(event.get("text") == "step-512" for event in refreshed.events)
+    assert not client.calls
+
+
+@pytest.mark.asyncio
+async def test_native_child_idle_reconciles_without_stop_hook(wire, tmp_path, monkeypatch):
+    machine, transport, runtime, client = wire
+    monkeypatch.setattr(antigravity_runtime, "_SUBAGENT_REFRESH_INTERVAL", .02)
+    ctx = await new_session(machine)
+    parent = ctx.sdk.native_id
+    await machine._handle(Query(sid=ctx.key, msg_id="old", prompt="Dispatch browser"))
+    child = await dispatch_browser_fixture(ctx, client, runtime, tmp_path)
+    await runtime.on_native_lifecycle(client, parent, "waiting", "NO_TOOL_CALL")
+    assert runtime.can_send_while_waiting(ctx)
+    path = tmp_path / ".gemini/antigravity-cli/conversation_summaries.db"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id, status, "
+                   "not_fully_idle, killed, last_modified_time)")
+        stamp = datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat()
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                   (child, parent, "CASCADE_RUN_STATUS_IDLE", 0, 0, stamp))
+        db.commit()
+        await asyncio.sleep(.08)
+        assert ctx.sdk.has_running_subagents, "An older invocation's idle state cannot retire the current child"
+        db.execute("UPDATE conversation_summaries SET last_modified_time = ?",
+                   (datetime.now(timezone.utc).isoformat(),))
+        db.commit()
+        await asyncio.wait_for(ctx.sdk.subagent_refresh, 1)
+        assert not ctx.sdk.has_running_subagents
+        assert [e.items for e in transport.sent if e.type == "background_process_sync"][-1] == []
+        assert any(e.type == "process" and e.status == "succeeded" and e.turn_id == "old" for e in transport.sent)
+        assert runtime.waiting_state(ctx) is not None
+        assert not any(e.type == "turn_end" for e in transport.sent)
+        await runtime.on_native_lifecycle(client, parent, "invoke", "")
+        assert runtime.waiting_state(ctx) is None
+        client.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio

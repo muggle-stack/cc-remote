@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from claude_agent_sdk.types import (
     AssistantMessage, ResultMessage, UserMessage, SystemMessage,
@@ -636,7 +636,7 @@ def public_agent_run_id(tool_id: str) -> str:
 
 def claude_background_tasks(
     message: object,
-) -> tuple[dict[str, str | bool], ...] | None:
+) -> tuple[dict[str, str], ...] | None:
     """Return Claude's authoritative live-background-task level.
 
     Claude Code documents ``background_tasks_changed.tasks`` as a full
@@ -653,7 +653,7 @@ def claude_background_tasks(
     raw_tasks = data.get("tasks")
     if not isinstance(raw_tasks, list):
         return None
-    tasks: list[dict[str, str | bool]] = []
+    tasks: list[dict[str, str]] = []
     seen: set[str] = set()
     for raw in raw_tasks:
         if not isinstance(raw, dict) or raw.get("ambient") is True:
@@ -662,7 +662,7 @@ def claude_background_tasks(
         if not isinstance(raw_id, str) or not raw_id or raw_id in seen:
             continue
         seen.add(raw_id)
-        task: dict[str, str | bool] = {"task_id": raw_id}
+        task = {"task_id": raw_id}
         task_type = raw.get("task_type")
         if isinstance(task_type, str) and task_type:
             task["task_type"] = task_type
@@ -679,7 +679,8 @@ class StreamTranslator:
                  item_titles: dict[str, str] | None = None,
                  item_meta: dict[str, tuple[str, str | None]] | None = None,
                  item_commands: dict[str, str] | None = None,
-                 manual_compact: bool = False):
+                 manual_compact: bool = False,
+                 agent_task_tool_id: Callable[[str], str | None] | None = None):
         self.tool_result_max = tool_result_max
         self.manual_compact = manual_compact
         self.compact_boundary_id: str | None = None
@@ -693,6 +694,7 @@ class StreamTranslator:
         self.item_meta = item_meta if item_meta is not None else {}
         self.item_commands = (
             item_commands if item_commands is not None else {})
+        self.agent_task_tool_id = agent_task_tool_id
         self._message_ids: dict[str, str] = {}
         self._message_turn_id: str | None = None
         self._started_channels: set[str] = set()
@@ -1032,15 +1034,19 @@ class StreamTranslator:
                 status="failed" if is_error else "succeeded", turn_id=tool_turn,
                 title="计划模式", summary="计划未批准" if is_error else "计划已批准",
             ))
-        if is_agent and agent_terminal is not False:
+        if is_agent:
+            agent_id = (native_result or {}).get("agentId")
+            if (isinstance(agent_id, str) and self.agent_task_tool_id
+                and self.agent_task_tool_id(agent_id) == tool_id):
+                # Either launch or completion can first prove the owner of a
+                # provisional row. Correlate it before emitting the lifecycle edge.
+                task_id = _wire_id(agent_id, "task")
+                if task_id in self.item_meta:
+                    self.item_meta[task_id] = ("agent", tool_id)
+            terminal = agent_terminal is not False
             events.append(self._agent_tool_event(
-                tool_id, phase="end",
-                status=("failed" if is_error else agent_status or "succeeded"),
-                summary=summary, duration_ms=duration_ms,
-            ))
-        elif is_agent:
-            events.append(self._agent_tool_event(
-                tool_id, phase="update", status=agent_status or "running",
+                tool_id, phase="end" if terminal else "update",
+                status=result_status if terminal else (agent_status or "running"),
                 summary=summary, duration_ms=duration_ms,
             ))
         self._finish_tool_item(tool_id)
@@ -1415,38 +1421,41 @@ class StreamTranslator:
                         ))
         return events
 
+    def _task_identity(
+        self, task_raw: str, task_type: str | None, parent_raw: str | None = None,
+    ) -> tuple[str, str, str | None, Literal["agent", "task"]]:
+        task_id = _wire_id(task_raw, "task")
+        remembered_kind, remembered_parent = self.item_meta.get(
+            task_id, ("task", None))
+        registered_parent = (
+            self.agent_task_tool_id(task_raw) if self.agent_task_tool_id else None)
+        known_agent_parent = registered_parent or (
+            remembered_parent if remembered_kind == "agent" else None)
+        parent = known_agent_parent or (
+            _wire_id(parent_raw, "tool") if parent_raw else remembered_parent)
+        parent_run_id = _agent_process_id(parent) if parent else None
+        # Background Bash carries the same correlation fields. Only an Agent
+        # launch or an explicit Agent type can establish a detail link.
+        kind = "agent" if parent_run_id and (
+            known_agent_parent
+            or _is_agent_task_type(task_type)
+            or self.item_meta.get(parent_run_id, (None, None))[0] == "agent"
+            or self._tool_names.get(parent or "", "").lower() in {"agent", "task"}
+        ) else "task"
+        item_id = (parent_run_id if kind == "agent" else None) or task_id
+        self.item_meta[task_id] = (kind, parent)
+        self.item_meta[item_id] = (kind, parent)
+        return task_id, item_id, parent, kind
+
     def _feed_task(self, msg: SystemMessage) -> list:
         task_raw = getattr(msg, "task_id", None)
         if not task_raw:
             return []
-        task_id = _wire_id(task_raw, "task")
-        parent_raw = getattr(msg, "tool_use_id", None)
-        remembered_kind, remembered_parent = self.item_meta.get(
-            task_id, ("task", None))
-        parent = (_wire_id(parent_raw, "tool") if parent_raw
-                  else remembered_parent)
-        task_type = (
-            (msg.task_type or "").lower()
-            if isinstance(msg, TaskStartedMessage) else ""
+        task_id, item_id, parent, kind = self._task_identity(
+            task_raw,
+            msg.task_type if isinstance(msg, TaskStartedMessage) else None,
+            getattr(msg, "tool_use_id", None),
         )
-        parent_kind = (
-            self.item_meta.get(_agent_process_id(parent), (None, None))[0]
-            if parent else None
-        )
-        parent_tool = (self._tool_names.get(parent) or "").lower() \
-            if parent else ""
-        # A tool_use_id is only correlation. Bash(run_in_background=true)
-        # carries its Bash tool id in the exact same field as an Agent task.
-        # Promote only explicit Agent task types or a parent already proven to
-        # be an Agent/Task tool; otherwise keep the background job ordinary.
-        kind = "agent" if (
-            _is_agent_task_type(task_type)
-            or remembered_kind == "agent"
-            or parent_kind == "agent"
-            or parent_tool in {"agent", "task"}
-        ) else "task"
-        item_id = _agent_process_id(parent) \
-            if kind == "agent" and parent else task_id
         turn = self._remember_turn(item_id, parent)
         title = (getattr(msg, "description", None)
                  or self.item_titles.get(item_id)
@@ -1454,8 +1463,6 @@ class StreamTranslator:
         title = _short_text(title, 1000) or "后台任务"
         self.item_titles[task_id] = title
         self.item_titles[item_id] = title
-        self.item_meta[task_id] = (kind, parent)
-        self.item_meta[item_id] = (kind, parent)
         command = self.item_commands.get(parent or "")
         if command:
             self.item_commands[task_id] = command
@@ -1510,20 +1517,10 @@ class StreamTranslator:
         tasks = claude_background_tasks(msg)
         if tasks is None:
             return []
-        items: list[BackgroundProcessItem] = []
+        items: dict[str, BackgroundProcessItem] = {}
         for task in tasks[:MAX_BACKGROUND_PROCESS_ITEMS]:
-            task_id = _wire_id(task["task_id"], "task")
-            remembered_kind, parent = self.item_meta.get(
-                task_id, ("task", None))
-            task_type = task.get("task_type")
-            kind = "agent" if (
-                _is_agent_task_type(task_type)
-                or remembered_kind == "agent"
-            ) else "task"
-            item_id = (
-                _agent_process_id(parent)
-                if kind == "agent" and parent
-                else task_id
+            task_id, item_id, parent, kind = self._task_identity(
+                task["task_id"], task.get("task_type"),
             )
             description = task.get("description")
             title = (
@@ -1534,15 +1531,13 @@ class StreamTranslator:
             title = _short_text(title, 1000) or "后台任务"
             self.item_titles[task_id] = title
             self.item_titles[item_id] = title
-            self.item_meta[task_id] = (kind, parent)
-            self.item_meta[item_id] = (kind, parent)
             command = (
                 self.item_commands.get(item_id)
                 or self.item_commands.get(task_id)
                 or self.item_commands.get(parent or "")
             )
             turn_id = self._remember_turn(item_id, parent)
-            items.append(BackgroundProcessItem(
+            items[item_id] = BackgroundProcessItem(
                 item_id=item_id,
                 kind=kind,
                 status="running",
@@ -1550,8 +1545,8 @@ class StreamTranslator:
                 parent_id=parent,
                 title=title,
                 command=command,
-            ))
-        return [BackgroundProcessSync(items=items)]
+            )
+        return [BackgroundProcessSync(items=list(items.values()))]
 
     def _feed_compaction(self, msg: SystemMessage) -> list[ProcessEvent]:
         event = _compaction_event_from_row(

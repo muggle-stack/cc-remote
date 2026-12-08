@@ -1,6 +1,7 @@
 import { PanelFrame, PanelExpandButton } from "./RightPanelPresentation";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import type { AgentDetailRun } from "../agent-detail";
+import type { ProcessBlock } from "../domain/conversation";
 import type { Engine } from "../protocol";
 import { finalTextBlocks, presentableProcessBlocks } from "../process-blocks";
 import { EngineDone, EngineWorking, Icon } from "../icons";
@@ -33,9 +34,16 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
   onOpenFile?: (path: string, line?: number) => void;
 }) {
   const [processOpen, setProcessOpen] = useState<Record<string, boolean>>({});
-  const process = presentableProcessBlocks(run.blocks, engine);
-  const final = finalTextBlocks(run.blocks);
+  const quota = run.blocks.find((block): block is ProcessBlock =>
+    block.kind === "process" && block.server === "claude"
+    && block.tool === "agent_rate_limit");
+  const blocks = quota ? run.blocks.filter(block => block !== quota) : run.blocks;
+  const process = presentableProcessBlocks(blocks, engine);
+  const final = finalTextBlocks(blocks);
   const done = !["running", "pending"].includes(run.status);
+  const quotaNotice = quota && !quota.done
+    && (!done || run.status === "failed" || run.status === "unknown") ? quota.summary : null;
+  const waitingForQuota = !!quotaNotice && !done;
   return (
     <PanelFrame role="complementary" className="agent-detail-panel" label="协作代理详情"
       data-lock-horizontal-swipe="true">
@@ -48,7 +56,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         <div className="agent-detail-heading">
           <strong>{run.title}</strong>
           <span className={`agent-detail-status agent-status-${run.status}`}>
-            {statusLabel(run)}
+            {waitingForQuota ? "等待额度" : statusLabel(run)}
           </span>
         </div>
         <PanelExpandButton label="协作代理详情" />
@@ -76,8 +84,8 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         )}
         {engine === "dsh" ? <Suspense fallback={null}><DshAgentConversation events={run.events} done={done} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} /></Suspense> : <>
         {process.length > 0 && (
-          <ProcessTimeline key={run.runId} blocks={run.blocks} done={done}
-            active={!done} engine={engine}
+          <ProcessTimeline key={run.runId} blocks={blocks} done={done}
+            active={!done && !waitingForQuota} engine={engine}
             openOverride={processOpen[run.runId] ?? true}
             onOpenChange={(open) => setProcessOpen((current) => ({
               ...current, [run.runId]: open,
@@ -89,19 +97,23 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
             done={block.done} onOpenFile={onOpenFile} />
         ))}
         </>}
-        {!done && <div className="turn-working agent-detail-working" role="status"
+        {quotaNotice && <div className="turn-working agent-detail-working" role="status">
+          <Icon name="info" size={16} />
+          <span className="turn-working-tx">{quotaNotice}</span>
+        </div>}
+        {!done && !waitingForQuota && <div className="turn-working agent-detail-working" role="status"
           aria-live="polite">
           <EngineWorking engine={engine} size={24} />
           <span className="turn-working-tx"><WorkingWord
             scope={`${engine}:agent:${run.runId}`} label="子代理处理中" /></span>
         </div>}
-        {run.status === "succeeded" && run.blocks.length > 0 && (
+        {run.status === "succeeded" && blocks.length > 0 && (
           <div className="turn-done-mark">
             <EngineDone engine={engine} size={22}
-              label={`${engine === "codex" ? "Codex" : engine === "dsh" ? "DSH" : "Claude"} 子代理已完成`} />
+              label={`${engine === "antigravity" ? "Gemini" : engine === "codex" ? "Codex" : engine === "dsh" ? "DSH" : "Claude"} 子代理已完成`} />
           </div>
         )}
-        {!run.loading && !run.error && run.blocks.length === 0 && (
+        {!run.loading && !run.error && blocks.length === 0 && !quotaNotice && (
           <div className="agent-detail-empty">这个协作代理暂时没有可展示的过程。</div>
         )}
       </div>

@@ -182,15 +182,17 @@ export function acceptAgentDetail(
   const events = older
     ? [...message.events, ...current.events].slice(-12_000)
     : message.events.slice(-12_000);
-  return { ...current, title: message.title,
-    parentRunId: message.parent_run_id ?? null, status: message.status,
+  const page = { ...current,
     events, blocks: projectAgentEvents(events), loading: false,
     error: message.error ?? null, requestId: null,
-    detailRevision: message.detail_revision,
-    throughSeq: Math.max(current.throughSeq, message.through_seq),
     hasMore: message.has_more ?? false,
     oldestCursor: message.oldest_cursor ?? null,
     hasNewer: message.has_newer ?? false,
     newerCursor: message.newer_cursor ?? null,
     viewingOlder: older };
+  // An older page does not acknowledge live events beyond the current cursor.
+  return older ? page : { ...page, title: message.title,
+    parentRunId: message.parent_run_id ?? null, status: message.status,
+    detailRevision: message.detail_revision,
+    throughSeq: Math.max(current.throughSeq, message.through_seq) };
 }

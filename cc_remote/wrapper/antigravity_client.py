@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from cc_remote import __version__
+from cc_remote.update import UpdateError, version_tuple
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
 from cc_remote.wrapper.child_env import sanitized_child_env
 
@@ -23,6 +25,7 @@ _GATEWAY_KEY = "AGY_LLM_GATEWAY_API_KEY"
 _GATEWAY_PROTOCOL = "AGY_LLM_GATEWAY_WIRE_PROTOCOL"
 _ACP_LOGS = "~/.gemini/antigravity-cli/log/acp-*.log"
 _ENABLE_ENV = "CC_REMOTE_ANTIGRAVITY"
+_FULL_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 WRAPPER_ENV_KEYS = frozenset({
     "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -30,6 +33,10 @@ WRAPPER_ENV_KEYS = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "GEMINI_API_KEY", _GATEWAY_URL, _GATEWAY_KEY, _GATEWAY_PROTOCOL, _ENABLE_ENV,
 })
+
+
+def is_full_conversation_id(value: str) -> bool:
+    return _FULL_CONVERSATION_ID.fullmatch(value) is not None
 
 
 def antigravity_opted_out(wrapper_environment: Mapping[str, str] | None = None) -> bool:
@@ -140,6 +147,7 @@ class AcpClient:
         self.next_id = 0
         self.capabilities: dict = {}
         self.auth_methods: list[str] = []
+        self.version = ""
         self._read_ended = False
         self._closing = False
 
@@ -179,6 +187,9 @@ class AcpClient:
             })
             if result.get("protocolVersion") != 1:
                 raise AcpError("version", "本机 agy 的 ACP 版本不兼容，请更新 Antigravity CLI。")
+            info = result.get("agentInfo")
+            if isinstance(info, dict) and isinstance(info.get("version"), str):
+                self.version = info["version"]
             capabilities = result.get("agentCapabilities")
             self.capabilities = capabilities if isinstance(capabilities, dict) else {}
             methods = result.get("authMethods")
@@ -189,6 +200,69 @@ class AcpClient:
         except BaseException:
             await self.close()
             raise
+
+    def require_conversation_clean(self) -> None:
+        try:
+            supported = version_tuple(self.version) >= (1, 5, 19)
+        except UpdateError:
+            supported = False
+        if not supported:
+            raise AcpError("version", "删除 Gemini 会话需要 Antigravity CLI 1.5.19 或更新版本。")
+        store_flags = {"--gemini-dir", "--app-data-dir", "--cli-dir-name"}
+        if any("--" + arg.partition("=")[0].lstrip("-").replace("_", "-") in store_flags
+               for arg in self.args):
+            raise AcpError("scope", "当前 Gemini 使用自定义会话目录，无法通过 CLI 安全删除。")
+
+    async def _conversation_command(self, *args: str) -> tuple[int, str]:
+        cwd = self.cwd
+        if not self.running or cwd is None:
+            raise AcpError("offline", "本机 agy 已断开，请重新打开 Gemini 会话。")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self.launch.binary, "conversations", *args, cwd=cwd,
+                env={**self.launch.environment, "PWD": cwd},
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            raise AcpError("delete_failed", "无法启动本机 agy 清理会话。") from None
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), _CONTROL_TIMEOUT)
+        except TimeoutError:
+            raise AcpError("delete_unconfirmed", "Gemini 删除结果未确认，请刷新列表后重试。") from None
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        return process.returncode, output.decode(errors="replace")
+
+    async def conversation_is_saved(self, native_id: str) -> bool:
+        code, output = await self._conversation_command("list", "--limit", "0")
+        lines = output.splitlines()
+        if code == 0 and lines:
+            if lines[0].startswith("No saved conversations"):
+                return False
+            header = re.match(r"^Saved conversations: (\d+)(?:\s|$)", lines[0])
+            if header:
+                saved = set()
+                for line in lines[1:]:
+                    fields = line.split(maxsplit=1)
+                    if fields and is_full_conversation_id(fields[0]):
+                        saved.add(fields[0])
+                if len(saved) == int(header[1]):
+                    return native_id in saved
+        raise AcpError("delete_unconfirmed", "无法确认 Gemini 的原生会话列表，请刷新后重试。")
+
+    async def clean_conversation(self, native_id: str) -> None:
+        # The CLI accepts ID prefixes and bulk filters. Pass one canonical ID.
+        if not is_full_conversation_id(native_id):
+            raise AcpError("identity", "删除 Gemini 会话需要完整的原生会话 ID。")
+        await self._conversation_command("clean", "--yes", native_id)
+        # clean may skip a conversation in use. The resident ACP list can
+        # retain deleted rows, so confirm against the CLI's on-disk catalog.
+        if await self.conversation_is_saved(native_id):
+            raise AcpError("delete_failed", "Gemini 会话仍在原生列表中，请关闭仍在使用它的 agy 会话后重试。")
 
     async def _write(self, frame: dict, *, guard: Callable[[], None] | None = None) -> None:
         # Do not include the raw frame, process environment or upstream RPC

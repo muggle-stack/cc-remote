@@ -6996,7 +6996,7 @@ export default function App() {
                 <BackgroundTaskControl key={focusedComposerDraftKey}
                   processes={rt.backgroundProcesses}
                   onOpenFile={historyView.recovering ? undefined : previewFile}
-                  onOpenAgent={space === "code" && focusedEngine !== "antigravity" ? openAgentDetail : undefined}
+                  onOpenAgent={space === "code" ? openAgentDetail : undefined}
                   onRequestParameters={focusedEngine === "codex" && space === "code" && focusedSid
                     ? (itemId, receive) => requestBackgroundTaskParameters(focusedSid, itemId, receive)
                     : undefined} />

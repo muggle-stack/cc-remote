@@ -30,7 +30,11 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let workspaceTrusted = true;
   let hidden = false;
   let title = "Gemini session";
+  let pendingDelete: Record<string, unknown> | undefined;
   let state = "idle";
+  let childRunning = false;
+  let longRunningHistory = false;
+  let historyBuild = 0;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
   let mode = "default";
@@ -136,11 +140,33 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
           ] });
       }
       if (cmd.type === "get_history" && cmd.session_id === sid) {
+        if (longRunningHistory) {
+          const turns = Array.from({ length: 24 }, (_, index) => ({
+            id: `engine-switch-${index}`, prompt: `历史消息 ${index}`,
+            done: true, blocks: [{ kind: "text", channel: "final", done: true,
+              message_id: `engine-switch-response-${index}`, text: "已完成历史检查。".repeat(28) }],
+          }));
+          emit({ type: "history", sid, session_id: sid, detail: "summary",
+            generation: "current-wrapper", revision: "native-history", build_seq: ++historyBuild,
+            newest_id: "engine-switch-active", live_seq: seq, in_progress: true, events: [],
+            turns: [...turns, { id: "engine-switch-active", prompt: "检查长会话切换",
+              done: false, detailLoaded: false, detailEventCount: 3, processDetailState: "present",
+              blocks: [{ kind: "text", channel: "thinking", done: false,
+                message_id: "engine-switch-thinking", text: "实时检查还在继续。" }] }] });
+          return;
+        }
         emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
           revision: "native-history", build_seq: 1, live_seq: seq, in_progress: state !== "idle", events: [], turns: emptyGeminiHistory ? [] : [{ id: "test-turn", prompt: "验证 Gemini 接入",
             done: true, doneTs: Date.now(),
             tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
             blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
+      }
+      if (cmd.type === "get_agent_detail") {
+        emit({ type: "agent_detail", sid, session_id: sid, request_id: cmd.request_id,
+          run_id: cmd.run_id, revision: "native-history", detail_revision: "browser-worker",
+          title: "浏览器子代理", status: childRunning ? "running" : "succeeded",
+          authoritative: true, events: [{ type: "delta", channel: "final",
+            message_id: "child-report", text: "子代理记录", v: PROTOCOL_VERSION }] });
       }
       if (cmd.type === "antigravity_auth") {
         emit({ type: "antigravity_auth_result", request_id: cmd.cmd_id, methods: ["oauth-personal", "oauth-business"], signed_in: !!cmd.method });
@@ -164,6 +190,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       if (cmd.type === "answer_question") {
         emit({ type: "ask_user_closed", sid, ask_id: cmd.ask_id, reason: "answered", seq: ++seq });
       }
+      if (cmd.type === "delete_session") pendingDelete = cmd;
       if (cmd.type === "archive_session") {
         hidden = cmd.archived === true;
         emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
@@ -199,6 +226,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
     waitForSubagent: () => {
       const turn = "browser-launch";
       state = "running";
+      childRunning = true;
       emit({ type: "user_msg", sid, seq: ++seq, msg_id: turn, prompt: "交给浏览器检查" });
       emit({ type: "turn_binding", sid, seq: ++seq, msg_id: turn, turn_id: turn });
       emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper",
@@ -207,6 +235,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       emit({ type: "state", sid, seq: ++seq, state, msg_id: turn,
         phase: "waiting", detail: "等待子代理" });
       return () => {
+        childRunning = false;
         emit({ type: "background_process_sync", sid, seq: ++seq, generation: "current-wrapper", items: [] });
         emit({ type: "turn_end", sid, seq: ++seq, turn_id: turn,
           result: { subtype: "success", duration_ms: 50, is_error: false } });
@@ -248,6 +277,14 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       }
       return () => finish("background_followup");
     },
+    confirmDelete: () => {
+      if (!pendingDelete) throw new Error("No Gemini deletion to confirm");
+      created = false;
+      emit({ type: "session_list", engine: "antigravity", space: "code",
+        sessions: [], request_id: pendingDelete.cmd_id });
+      emit({ type: "command_ack", cmd_id: pendingDelete.cmd_id });
+      pendingDelete = undefined;
+    },
     requireWorkspaceTrust: () => { workspaceTrusted = false; },
     setQuotaPlan: (value: "Starter" | "Pro") => { quotaPlan = value; },
     holdQuota: () => { quotaHeld = true; },
@@ -260,6 +297,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       state = "draining";
       emit({ type: "state", state, sid, seq: ++seq });
     },
+    useLongRunningHistory: () => { longRunningHistory = true; state = "running"; },
     ask: () => {
       const question = { header: "Gemini 工具权限", question: "File note.txt\n\n/tmp/fixture/note.txt",
         options: [{ label: "Allow once" }, { label: "Deny" }], allow_text: false };
@@ -269,6 +307,28 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
     },
   };
 }
+
+test("Gemini deletes a conversation after the wrapper confirms the updated list", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await page.getByRole("button", { name: "显示会话侧栏" }).click();
+  const card = page.locator(".scard").filter({ hasText: "Gemini session" });
+  await card.getByRole("button", { name: "更多操作" }).click();
+  await page.getByRole("button", { name: "删除会话", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "删除这条会话？" });
+  await expect(confirmation).toContainText("Gemini session");
+  expect(relay.seen.filter(cmd => cmd.type === "delete_session")).toHaveLength(0);
+  await confirmation.getByRole("button", { name: "删除会话", exact: true }).click();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "delete_session")).toMatchObject([{
+    engine: "antigravity", space: "code", session_id: sid,
+  }]);
+  await expect(card).toBeVisible();
+  relay.confirmDelete();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator(".newchat-input")).toBeVisible();
+});
 
 test("Gemini is hidden on a device without Antigravity enabled", async ({ page }) => {
   const relay = await mockRelay(page, false);
@@ -416,13 +476,16 @@ test("Gemini accepts a normal message while waiting for a subagent", async ({ pa
   await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
   const finish = relay.waitForSubagent();
   await expect(page.getByRole("status", { name: "会话状态：等待子代理" })).toBeVisible();
-  await expect(page.locator(".turn-working")).toContainText("等待子代理");
-  await expect(page.locator(".turn-working .gemini-working-spark")).toHaveCount(0);
+  await expect(page.locator(".thread .turn-working")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
   const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
   await (hasTouch ? tasks.tap() : tasks.click());
-  await expect(page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理")).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: "后台任务" }).getByText("浏览器子代理").click();
+  const detail = page.getByRole("complementary", { name: "协作代理详情" });
+  await expect(detail.getByText("子代理记录")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_agent_detail"))
+    .toMatchObject([{ session_id: sid, run_id: "browser-worker" }]);
+  await detail.getByRole("button", { name: "关闭协作代理详情" }).click();
   const draft = page.locator(".composer textarea");
   await expect(draft).toHaveAttribute("placeholder", /输入/);
   await draft.fill("再问一个问题");
@@ -848,4 +911,67 @@ test("Gemini uses native model, effort, permission and slash options on desktop 
     expect(await page.locator(".composer").evaluate(node => node.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`gemini-${width}.png`), animations: "disabled" });
   }
+});
+
+test("returning to a running engine keeps the live tail and process visible", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const selectEngine = async (name: string) => {
+    await page.getByRole("button", { name: "切换新会话引擎" }).click();
+    await page.getByRole("menuitemradio", { name, exact: true }).click();
+  };
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  relay.useLongRunningHistory();
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.some(cmd => cmd.type === "get_turn_detail")).toBe(true);
+  await selectEngine("Codex");
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  await page.evaluate(() => {
+    // Exercise the first paint before the browser delivers the restored
+    // scroll offset to the virtualizer, as can happen during a fast switch.
+    let deferred = false;
+    const delayOffsetNotification = (event: Event) => {
+      const thread = event.target;
+      if (document.documentElement.dataset.engine !== "antigravity"
+          || !(thread instanceof HTMLElement) || !thread.classList.contains("thread")) return;
+      event.stopImmediatePropagation();
+      if (deferred) return;
+      deferred = true;
+      window.setTimeout(() => {
+        window.removeEventListener("scroll", delayOffsetNotification, true);
+        thread.dispatchEvent(new Event("scroll"));
+      }, 75);
+    };
+    window.addEventListener("scroll", delayOffsetNotification, true);
+    const frames: Array<{ gap: number; tail: boolean; spinner: boolean }> = [];
+    Object.assign(window, { switchFrames: frames });
+    const sample = () => {
+      const thread = document.querySelector<HTMLElement>(".thread");
+      if (document.documentElement.dataset.engine === "antigravity" && thread
+          && thread.querySelector("[data-turn-id]") && getComputedStyle(thread).visibility === "visible") {
+        const end = thread.querySelector('[data-turn-id="engine-switch-active"]')?.getBoundingClientRect();
+        const viewport = thread.getBoundingClientRect();
+        frames.push({ gap: thread.scrollHeight - thread.clientHeight - thread.scrollTop,
+          tail: !!end && end.bottom > viewport.top && end.top < viewport.bottom,
+          spinner: !!thread.querySelector(".process-detail-loading .process-spin") });
+      }
+      if (frames.length < 12) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  const previousReads = relay.seen.filter(cmd => cmd.type === "get_turn_detail").length;
+  await selectEngine("Gemini");
+  await expect(page.getByText("实时检查还在继续。")).toBeVisible();
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "get_turn_detail").length).toBeGreaterThan(previousReads);
+  const frames = await page.waitForFunction(() => {
+    const value = (window as Window & { switchFrames: { gap: number; tail: boolean; spinner: boolean }[] }).switchFrames;
+    return value.length >= 12 ? value : null;
+  }).then(handle => handle.jsonValue());
+  expect.soft(frames.filter(frame => frame.spinner)).toHaveLength(0);
+  expect.soft(frames.filter(frame => !frame.tail)).toHaveLength(0);
+  expect(Math.max(...frames.map(frame => frame.gap))).toBeLessThan(2);
 });
