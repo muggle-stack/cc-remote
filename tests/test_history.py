@@ -48,6 +48,7 @@ from cc_remote.wrapper.codex_history import (
     CodexHistoryCursorError,
     CodexHistoryPage,
     CodexHistoryUnsupported,
+    CodexOfficialHistory,
 )
 from cc_remote.wrapper.codex_rpc import CodexRpcRejected
 from cc_remote.wrapper.codex_stream import (
@@ -3506,6 +3507,130 @@ def test_requested_codex_older_process_pages_continue_from_cached_offset(
             ("item-new", 123, 2),
             ("item-new", 123, 3),
         ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing_steer", [False, True])
+def test_codex_older_history_preserves_background_turn_and_steers(
+    monkeypatch, tmp_path, missing_steer,
+):
+    sid = "automatic-history"
+    rollout = tmp_path / "automatic.jsonl"
+    source_rows = []
+    official_turns = []
+    full_reads = []
+    item_reads = []
+    for index, (native, prompts) in enumerate((
+        ("oldest", ("oldest question",)),
+        ("steered", ("first question", "additional question")),
+        ("automatic", ()),
+        ("latest", ("most recent question",)),
+    )):
+        def event(second, kind, **payload):
+            source_rows.append({
+                "timestamp": f"2026-12-08T12:{index:02d}:{second:02d}Z",
+                "type": "event_msg", "payload": {"type": kind, **payload},
+            })
+
+        event(0, "task_started", turn_id=native)
+        users = []
+        for ordinal, prompt in enumerate(prompts):
+            message_id = f"{native}-user-{ordinal}"
+            event(ordinal + 1, "user_message", turn_id=native, message=prompt)
+            users.append({
+                "type": "userMessage", "id": message_id,
+                "content": [{"type": "text", "text": prompt}],
+            })
+        if native == "automatic":
+            event(2, "agent_message", phase="commentary", message="Background work")
+            event(4, "agent_message", phase="commentary", message="Background done")
+        event(5, "task_complete", turn_id=native)
+        if missing_steer and native == "steered":
+            users.pop()
+        official_turns.append({
+            "id": native, "status": "completed",
+            "startedAt": 1_797_000_000 + index * 60, "durationMs": 5000,
+            "items": [*users, {
+                "type": "agentMessage", "id": f"{native}-answer",
+                "phase": "final", "text": f"Answer for {native}",
+            }],
+        })
+    rollout.write_text("".join(json.dumps(row) + "\n" for row in source_rows))
+    monkeypatch.setattr(mm, "codex_rollout_path", lambda _sid: str(rollout))
+    official_turns.reverse()
+
+    async def rpc(method, params, cwd=None):
+        assert params["threadId"] == sid
+        if method == "thread/items/list":
+            native = params["turnId"]
+            item_reads.append(native)
+            turn = next(row for row in official_turns if row["id"] == native)
+            return {"data": [{"turnId": native, "item": item}
+                             for item in turn["items"]], "nextCursor": None}
+        assert method == "thread/turns/list"
+        start = int(params["cursor"] or 0)
+        end = start + params["limit"]
+        view = params["itemsView"]
+        page = []
+        for turn in official_turns[start:end]:
+            items = turn["items"]
+            if view == "summary":
+                items = [*items[:-1][:1], items[-1]]
+            elif view == "notLoaded":
+                items = []
+            else:
+                assert view == "full"
+                full_reads.append(turn["id"])
+            page.append({**turn, "itemsView": view, "items": items})
+        return {
+            "data": page,
+            "nextCursor": str(end) if end < len(official_turns) else None,
+        }
+
+    async def run():
+        machine, _ = _mk_machine()
+        reader = CodexOfficialHistory(machine.cfg.tool_result_max, rpc=rpc)
+        machine._codex_history = reader
+        ctx = _mk_ctx(sid, sid)
+        ctx.engine = "codex"
+        machine.sessions[sid] = ctx
+
+        async def page(before, limit):
+            return await machine._build_requested_history(
+                sid, before=before, limit=limit, cwd=ctx.cwd, detail="summary")
+
+        try:
+            latest = await page(None, 1)
+            assert latest.authoritative is True
+            assert latest.has_more is True
+            assert latest.oldest_id == "latest-user-0"
+
+            older = await page(latest.oldest_id, 2)
+            if missing_steer:
+                assert older.authoritative is False
+                assert older.error
+                assert not older.turns
+                assert item_reads == ["steered"]
+                return
+            assert older.authoritative is True, older.error
+            assert older.has_more is True
+            assert [(turn.id, turn.prompt) for turn in older.turns] == [
+                ("steered-user-0", "first question"),
+                ("steered-user-1", "additional question"),
+                ("automatic", ""),
+            ]
+            assert older.turns[-1].processDetailState == "present"
+            assert older.turns[-1].processStartedTs is not None
+            assert older.turns[-1].processDoneTs - older.turns[-1].processStartedTs == 2000
+            assert [turn.id for turn in (await page(older.oldest_id, 2)).turns] == [
+                "oldest-user-0",
+            ]
+            assert "steered" in full_reads
+            assert "automatic" not in full_reads
+            assert not item_reads
+        finally:
+            await reader.close()
 
     asyncio.run(run())
 

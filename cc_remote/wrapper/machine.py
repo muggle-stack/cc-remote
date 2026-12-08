@@ -16800,12 +16800,7 @@ class WrapperMachine:
                     native_turn_ids=native_ids, stable=True,
                 )
                 prepared_native_ids = native_ids
-                counts: dict[str, int] = {}
-                if prepared_process is not None:
-                    for native, segment in prepared_process.offset_by_native_segment:
-                        if native in native_ids:
-                            counts[native] = max(counts.get(native, 0), segment + 1)
-                return counts
+                return prepared_process.user_segment_counts if prepared_process else {}
 
             async def source_user(
                 thread_id: str, native_id: str, visible_id: str, user_index: int,
