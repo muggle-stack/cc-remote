@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cc-remote-browser"
+version = "0.2.0"
+description = "A local MCP server that controls dedicated task tabs in your signed-in Chrome."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mcp>=1.28.1,<2"]
+classifiers = ["Operating System :: MacOS :: MacOS X"]
+
+[project.urls]
+Repository = "https://github.com/muggle-stack/cc-remote"
+
+[project.scripts]
+cc-remote-browser = "cc_remote_browser.server:main"
+
+[tool.setuptools]
+packages = ["cc_remote_browser"]
+package-dir = {cc_remote_browser = "."}
+
+[tool.setuptools.package-data]
+cc_remote_browser = ["extension/*.html", "extension/*.js", "extension/*.json", "extension/*.png", "LICENSE"]

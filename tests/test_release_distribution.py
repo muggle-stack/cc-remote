@@ -168,6 +168,20 @@ def test_release_bundles_are_deterministic_and_role_scoped(
     assert not any(name.endswith("/.env") for name in members)
     assert not any("/node_modules/" in name for name in members)
 
+    browser_plugin = f"{prefix}/plugins/cc_remote_browser"
+    for name in ("__init__.py", "__main__.py", "server.py", "LICENSE"):
+        assert (f"{browser_plugin}/{name}" in members) == (role == "wrapper")
+    chrome = f"{browser_plugin}/extension"
+    extension_files = {
+        f"{chrome}/{name}" for name in (
+            "manifest.json", "worker.js", "content.js", "popup.html", "popup.js",
+            "site-access.js", "icon-32.png", "icon-128.png",
+        )
+    }
+    assert {name for name in members if name.startswith(f"{chrome}/")} == (
+        extension_files if role == "wrapper" and system == "darwin" else set()
+    )
+
     if role == "relay":
         assert f"{prefix}/web/dist/index.html" in members
         assert f"{prefix}/web/dist/cc-remote-viewer-runner.js" in members
