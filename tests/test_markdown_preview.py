@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from io import BytesIO
 import os
 import stat
 import threading
@@ -12,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 import cc_remote.wrapper.machine as machine_module
 import cc_remote.wrapper.preview_capabilities as preview_capabilities
@@ -1700,6 +1703,87 @@ def test_preview_asset_is_type_limited_and_bounded(tmp_path):
         machine._read_preview_asset(str(tmp_path), "fake.gif")
     with pytest.raises(ValueError, match="4 MiB"):
         machine._read_preview_asset(str(tmp_path), "large.webp")
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_html_result_thumbnail_preserves_body_image_order(tmp_path, count):
+    directory = tmp_path / "reports"
+    directory.mkdir()
+    colors = ["red", "blue", "green"]
+    for color in colors:
+        Image.new("RGB", (320, 180), color).save(directory / f"{color}.png")
+    inline = base64.b64encode((directory / "red.png").read_bytes()).decode("ascii")
+    images = [f'<img src="data:image/png;base64,{inline}">',
+              '<img src="./blue.png">', '<img src="./green.png">']
+    (directory / "result.htm").write_text(
+        '<!doctype html><head><title><img src="green.png"></title></head>'
+        '<body><template><img src="green.png"></template>'
+        '<img src="https://example.invalid/remote.png"><img src="missing.png">'
+        + "".join(images[:count]) + '</body>',
+        encoding="utf-8",
+    )
+
+    async def run():
+        machine, _ = _mk_machine()
+        ctx = _mk_ctx("session-1", session_id="session-1")
+        ctx.cwd = str(tmp_path)
+        machine.sessions[ctx.key] = ctx
+        result = await machine._handle_get_preview_asset(GetPreviewAsset(
+            sid=ctx.key, client_id="client-1", path="reports/result.htm",
+            preview_id="html-result", request_id="thumbnail"))
+        assert isinstance(result, PreviewAsset)
+        assert (result.error, result.media_type) == (None, "image/png")
+        assert (result.sid, result.to, result.request_id) == (ctx.key, "client-1", "thumbnail")
+        with Image.open(BytesIO(base64.b64decode(result.data))) as strip:
+            assert strip.size == (192 * min(count, 2), 108)
+            assert strip.getpixel((96, 54)) == (255, 0, 0, 255)
+            if count >= 2:
+                assert strip.getpixel((288, 54)) == (0, 0, 255, 255)
+        assert ctx.buffer.tail_seq == 0
+
+    asyncio.run(run())
+
+
+def test_passive_html_thumbnail_does_not_grant_external_file_access(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    png = tmp_path / "photo.png"
+    Image.new("RGB", (32, 18), "blue").save(png)
+    inline = base64.b64encode(png.read_bytes()).decode("ascii")
+    outside = tmp_path / "outside.html"
+    outside.write_text(f'<img src="data:image/png;base64,{inline}"><img src="photo.png">',
+                       encoding="utf-8")
+    (root / "page.html").write_text('<img src="../photo.png">', encoding="utf-8")
+
+    async def run():
+        machine, transport = _mk_machine()
+        ctx = _mk_ctx("session-1", session_id="session-1")
+        ctx.cwd = str(root)
+        ctx.space = "code"
+        machine.sessions[ctx.key] = ctx
+
+        async def thumbnail(path, request_id):
+            return await machine._handle_get_preview_asset(GetPreviewAsset(
+                sid=ctx.key, client_id="client-1", path=path,
+                preview_id="html-result", request_id=request_id))
+
+        for path in (str(outside), "page.html"):
+            result = await thumbnail(path, "passive-read")
+            assert isinstance(result, PreviewAsset)
+            assert result.error and result.data is None
+        assert machine._preview_capabilities(ctx) == {}
+        assert not any(isinstance(event, PreviewAuthorizationRequired) for event in transport.sent)
+
+        opened = await machine._handle_get_file_preview(GetFilePreview(
+            sid=ctx.key, client_id="client-1", path=str(outside), request_id="clicked"))
+        assert isinstance(opened, FilePreview) and opened.error is None
+        result = await thumbnail(str(outside), "existing-capability")
+        assert isinstance(result, PreviewAsset) and result.error is None
+        with Image.open(BytesIO(base64.b64decode(result.data))) as strip:
+            assert strip.size == (192, 108)
+        assert set(machine._preview_capabilities(ctx)) == {str(outside.resolve())}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("tool", ["Read", "view_image"])

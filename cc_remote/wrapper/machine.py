@@ -26751,9 +26751,16 @@ class WrapperMachine:
                         ) != generated.input["history_image"]):
                     raise ValueError("侧聊图片原件已变化或不可用")
             if snapshot is None:
-                _, media_type, data = await asyncio.to_thread(
-                    self._read_preview_asset, ctx.cwd, cmd.path,
-                    self._preview_capabilities(ctx))
+                capabilities = self._preview_capabilities(ctx)
+                if self._preview_format(cmd.path) == "html":
+                    from cc_remote.wrapper.html_preview_thumbnails import read_html_preview_thumbnail
+
+                    media_type = "image/png"
+                    data = await asyncio.to_thread(
+                        read_html_preview_thumbnail, ctx.cwd, cmd.path, capabilities)
+                else:
+                    _, media_type, data = await asyncio.to_thread(
+                        self._read_preview_asset, ctx.cwd, cmd.path, capabilities)
             else:
                 media_type, data = snapshot
             response = PreviewAsset(
