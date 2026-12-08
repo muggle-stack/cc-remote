@@ -10,6 +10,7 @@ import {
 } from "react";
 import { EngineIcon, Icon } from "../icons";
 import { SpeedPicker } from "./SpeedPicker";
+const ComposerSnow = lazy(() => import("./ComposerSnow"));
 import { newChatSpeed, normalizeSpeed, speedsFor } from "../codex-speed";
 import {
   isClientSlash, isGeminiGoalCommand, matchCommands, matchSkills, modelsFor, permsFor, routeComposerInput, skillToken, slashToken, dshPermissionLabel,
@@ -61,6 +62,7 @@ export { compatibleNewChatEffort, newChatCatalogRequest, resolveNewChatLocalDefa
 
 interface Props {
   voiceEnabled?: boolean;
+  snowEffect?: boolean;
   draftKey?: string;
   draftStore?: ComposerDraftStore;
   editPrompt?: string | null;
@@ -217,7 +219,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
   antigravity, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
-  onSend, draftKey, draftStore, voiceEnabled, antigravityQuota, onAntigravityQuotaOpen }: Props) {
+  onSend, draftKey, draftStore, voiceEnabled, snowEffect, antigravityQuota, onAntigravityQuotaOpen }: Props) {
   const [quotaOpen, setQuotaOpen] = useState(false);
   useEffect(() => {
     setQuotaOpen(false);
@@ -977,7 +979,8 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             </div>
           )}
           {space === "code" ? (
-            <div className="newchat-inputbar">
+            <div className={snowEffect ? "newchat-inputbar snow-composer" : "newchat-inputbar"}>
+              {snowEffect && <Suspense fallback={null}><ComposerSnow /></Suspense>}
               {attachmentPicker}{input}{sendButton}
             </div>
           ) : input}

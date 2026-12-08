@@ -182,6 +182,10 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   });
   return {
     seen,
+    readyCodexReceiver: () => emit({
+      type: "snapshot", sid: messageReceiver, cc_session_id: messageReceiver, state: "idle",
+      tail_text: "", cwd: "/tmp", generation: "current-wrapper", seq: ++seq,
+    }),
     startThinking: () => {
       const turn = "gemini-thinking-turn";
       const thought = { sid, turn_id: turn, message_id: "gemini-thought", channel: "thinking" };
@@ -428,6 +432,139 @@ test("Gemini accepts a normal message while waiting for a subagent", async ({ pa
   await expect(tasks).toBeVisible();
   finish();
   await expect(tasks).toHaveCount(0);
+});
+
+test("snow effect persists across the Code composers and respects reduced motion", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, true);
+  await page.route("**/api/voice-config", route => route.fulfill({ json: { transcription: true, speech: false } }));
+  await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "dark" });
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const row = page.locator(".composer .inrow");
+  const voice = row.locator(".voice-input");
+  await expect(voice).toBeVisible();
+  const surface = async () => {
+    const box = (await row.boundingBox())!;
+    return page.screenshot({ scale: "css", animations: "disabled", clip: {
+      x: Math.round(box.x + box.width * .35), y: Math.round(box.y + box.height - 12),
+      width: Math.round(box.width * .30), height: 7,
+    } });
+  };
+  const shoulder = async (side: "left" | "right") => {
+    const box = (await row.boundingBox())!;
+    const png = await page.screenshot({ scale: "css", animations: "disabled", clip: {
+      x: Math.round(side === "left" ? box.x + 4 : box.x + box.width - 17),
+      y: Math.round(box.y + 4), width: 13, height: 9,
+    } });
+    return page.evaluate(async data => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + data;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      return Array.from(rgba).filter((_, index) => index % 4 === 0);
+    }, png.toString("base64"));
+  };
+  const voiceBackground = () => voice.evaluate(button => getComputedStyle(button).backgroundColor);
+  const originalSurface = await surface();
+  const originalShoulders = { left: await shoulder("left"), right: await shoulder("right") };
+  const originalVoice = await voiceBackground();
+  const toggle = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    await page.getByRole("button", { name: /^外观/ }).click();
+    return page.getByRole("switch", { name: "雪景" });
+  };
+  const closeAppearance = () => page.getByRole("button", { name: "完成", exact: true }).click();
+  const toggleOn = await toggle();
+  await expect(toggleOn).not.toBeChecked();
+  await expect(page.locator(".composer-snow")).toHaveCount(0);
+  await toggleOn.click();
+  await closeAppearance();
+  const snow = page.locator(".composer-snow");
+  await expect(snow).toBeVisible();
+  expect.soft((await surface()).equals(originalSurface), "snow preserves Gemini's painted gradient").toBe(true);
+  for (const side of ["left", "right"] as const) {
+    const wrappedPixels = (await shoulder(side))
+      .filter((red, index) => red >= 170 && red >= originalShoulders[side][index] + 24);
+    expect.soft(wrappedPixels.length, `snow follows the upper-${side} curve below the top edge`).toBeGreaterThan(5);
+  }
+  expect.soft(await voiceBackground()).toBe(originalVoice);
+  expect.soft(await snow.locator("img").count()).toBe(0);
+  await expect(snow.locator(".upper .composer-snow-rim-crystal")).toHaveCount(5);
+  await expect(snow.locator(".lower .composer-snow-rim-crystal")).toHaveCount(4);
+  const measureSnow = () => snow.evaluate(overlay => {
+    const frame = overlay.parentElement!.getBoundingClientRect();
+    const cap = overlay.querySelector(".composer-snow-cap")!.getBoundingClientRect();
+    const field = overlay.querySelector(".composer-snow-field")!.getBoundingClientRect();
+    const flakes = Array.from(overlay.querySelectorAll<HTMLElement>(".composer-snow-dot"))
+      .filter(dot => getComputedStyle(dot).display !== "none");
+    const left = Math.max(0, frame.left - 8);
+    const right = Math.min(innerWidth, frame.right + 8);
+    return {
+      capHeight: frame.top - cap.top,
+      horizontalOffset: Math.max(Math.abs(frame.left - cap.left), Math.abs(frame.right - cap.right)),
+      flakeCount: flakes.length,
+      rightmostFlake: Math.max(...flakes.map(dot => parseFloat(dot.style.getPropertyValue("--flake-x")))),
+      clip: { x: left, y: field.top, width: right - left, height: frame.bottom - field.top + 4 },
+    };
+  });
+  const frame = await measureSnow();
+  await page.screenshot({ path: info.outputPath("snow-gemini.png"), clip: frame.clip });
+  expect.soft(frame.capHeight).toBeCloseTo(4, 0);
+  expect.soft(frame.horizontalOffset).toBeCloseTo(1, 0);
+  expect.soft(frame.flakeCount).toBe(page.viewportSize()!.width <= 660 ? 24 : 48);
+  expect.soft(frame.rightmostFlake).toBeGreaterThan(95);
+  const input = page.locator(".inrow textarea");
+  await input.fill("保留这段草稿。\n\n继续输入。");
+  await expect(snow).toHaveAttribute("data-compact", "false");
+  await expect(snow).toHaveAttribute("data-typing", "true");
+  await expect(snow).not.toHaveAttribute("data-typing", "true");
+  expect((await measureSnow()).capHeight).toBeCloseTo(4, 0);
+
+  await input.fill("");
+  await expect(voice).toBeVisible();
+  const lightToggle = await toggle();
+  await page.getByRole("button", { name: "浅色", exact: true }).click();
+  await lightToggle.click();
+  await closeAppearance();
+  await expect(snow).toHaveCount(0);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const lightSurface = await surface();
+  const lightVoice = await voiceBackground();
+  await (await toggle()).click();
+  await closeAppearance();
+  await expect(snow.locator(".composer-snow-dot").first()).toHaveCSS("background-color", "rgb(139, 181, 228)");
+  expect.soft((await surface()).equals(lightSurface), "snow preserves Gemini's light gradient").toBe(true);
+  expect.soft(await voiceBackground()).toBe(lightVoice);
+  await page.screenshot({ path: info.outputPath("snow-gemini-light.png"), clip: (await measureSnow()).clip });
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(snow.locator(".composer-snow-field")).toBeHidden();
+  await expect(snow.locator(".composer-snow-cap")).toBeVisible();
+  await page.reload();
+  await expect(snow).toBeVisible();
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+  await expect(page.getByText("Gemini 发送的消息")).toBeVisible();
+  relay.readyCodexReceiver();
+  await expect(row.locator(".composer-snow")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "codex");
+  await expect(voice).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "dark" });
+  await page.screenshot({ path: info.outputPath("snow-codex.png"), clip: (await measureSnow()).clip });
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  await expect(page.locator(".newchat-inputbar .composer-snow")).toBeVisible();
+  await expect(snow).toHaveCSS("--snow-white", "#f2f0ec");
+  const toggleOff = await toggle();
+  await expect(toggleOff).toBeChecked();
+  await toggleOff.click();
+  await expect(snow).toHaveCount(0);
 });
 
 test("Gemini moves a racing message into the confirmed queue once", async ({ page }) => {
