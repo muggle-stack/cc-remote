@@ -10071,6 +10071,32 @@ async function processDetailEdge(
   );
 }
 
+async function sampleViewportOffset(
+  page: import("@playwright/test").Page,
+  selector: string,
+) {
+  return page.evaluateHandle((selector) => {
+    const viewport = document.querySelector<HTMLElement>(".thread");
+    if (!viewport) throw new Error("thread viewport is missing");
+    const samples: Array<number | null> = [];
+    let frame = 0;
+    const record = () => {
+      const node = viewport.querySelector<HTMLElement>(selector);
+      samples.push(node
+        ? node.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+        : null);
+      frame = requestAnimationFrame(record);
+    };
+    record();
+    return {
+      stop: () => {
+        cancelAnimationFrame(frame);
+        return samples;
+      },
+    };
+  }, selector);
+}
+
 async function turnIntersectsViewport(
   page: import("@playwright/test").Page,
   turnId: string,
@@ -10503,6 +10529,7 @@ test("reducer history paging and live refresh keep one stable projection", async
   await expect(page.getByTestId("reducer-turn-count")).toHaveText("40");
   await expect(page.getByTestId("reducer-unique-turn-count")).toHaveText("40");
   await expect.poll(async () => (await readingAnchor(page)).id).toBe("reducer-m20");
+  await waitForReadingPositionIdle(page);
   const revealed = await readingAnchor(page);
 
   // A same-revision newest-page refresh is delivered to the authoritative
@@ -10579,6 +10606,7 @@ test("a live refresh never paints a reading-row jump after clicking load older",
   await pauseOutputAndScrollToHistoryStart(page);
   await page.getByTestId("load-older-history").click();
   await expect.poll(async () => (await readingAnchor(page)).id).toBe("reducer-m20");
+  await waitForReadingPositionIdle(page);
   const before = await readingAnchor(page);
   const sampled = await maxPaintedTurnOffsetShiftThroughAction(
     page,
@@ -10836,6 +10864,8 @@ test("turn detail stays bounded and older pages load explicitly without jumping"
   const header = page.locator(".turn-process-head");
   await expect(header).toHaveAttribute("aria-expanded", "false");
   const initialStart = await processDetailEdge(page, "start");
+  const processSelector = '[data-turn-id="detail-page"] [data-process-detail-root]';
+  const initialFrames = await sampleViewportOffset(page, processSelector);
   await header.click();
   await expect(header).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText("正在加载过程…")).toBeVisible();
@@ -10855,8 +10885,12 @@ test("turn detail stays bounded and older pages load explicitly without jumping"
   expect(await page.evaluate(
     () => document.documentElement.dataset.detailRequests,
   )).toBe("1");
+  const openingOffsets = await initialFrames.evaluate(sample => sample.stop());
+  await initialFrames.dispose();
+  expect(openingOffsets.every(offset => offset !== null && Math.abs(offset - initialStart) < 2)).toBe(true);
 
   const beforeOlderPage = await processDetailEdge(page, "start");
+  const pageFrames = await sampleViewportOffset(page, processSelector);
   await page.getByRole("button", { name: "加载更早过程" }).click();
   await expect(page.getByText("较早命令 1")).toBeVisible();
   await expect.poll(() => page.evaluate(
@@ -10868,6 +10902,9 @@ test("turn detail stays bounded and older pages load explicitly without jumping"
   expect(Math.abs(
     await processDetailEdge(page, "start") - beforeOlderPage,
   )).toBeLessThan(2);
+  const olderOffsets = await pageFrames.evaluate(sample => sample.stop());
+  await pageFrames.dispose();
+  expect(olderOffsets.every(offset => offset !== null && Math.abs(offset - beforeOlderPage) < 2)).toBe(true);
 });
 
 for (const opening of ["default", "restored"]) {
@@ -12550,6 +12587,70 @@ test("repeated clicks load older and reveal the nearest turn of each page", asyn
 
     await expect.poll(async () => (await readingAnchor(page)).id).toBe(precedingId);
   }
+});
+
+test("clicking load older reveals the preceding turn without a single-frame jump", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/tests/history-browser.html?delay=100&manual-growth=1");
+  await pauseOutputAndScrollToHistoryStart(page);
+  const before = await readingAnchor(page);
+  const sampler = await sampleViewportOffset(page, `[data-turn-id="${before.id}"]`);
+  await page.getByTestId("load-older-history").click();
+  await expect.poll(async () => (await readingAnchor(page)).id).toBe("n8");
+  await waitForReadingPositionIdle(page);
+  const offsets = await sampler.evaluate(sample => sample.stop());
+  await sampler.dispose();
+  expect(offsets).not.toContain(null);
+  const measured = offsets.filter(offset => offset !== null);
+  const frameDeltas = measured.slice(1).map((offset, index) => Math.abs(offset - measured[index]));
+  const travel = measured.at(-1)! - measured[0];
+  expect(travel).toBeGreaterThan(30);
+  expect(Math.max(...frameDeltas), `largest step over ${travel}px total travel`).toBeLessThanOrEqual(40);
+});
+
+test("clicking load older preserves the reading position with reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/tests/history-browser.html?delay=100&manual-growth=1");
+  await pauseOutputAndScrollToHistoryStart(page);
+  const before = await readingAnchor(page);
+  const sampler = await sampleViewportOffset(page, `[data-turn-id="${before.id}"]`);
+  await page.getByTestId("load-older-history").click();
+  await expect(page.locator('[data-turn-id="n8"]')).toBeAttached();
+  await waitForReadingPositionIdle(page);
+  const offsets = await sampler.evaluate(sample => sample.stop());
+  await sampler.dispose();
+  expect(offsets.every(offset => offset !== null && Math.abs(offset - before.offset) < 2)).toBe(true);
+  expect((await readingAnchor(page)).id).toBe(before.id);
+});
+
+test("clicking load older gives the viewport back to a user scroll during reveal", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/tests/history-browser.html?delay=100&manual-growth=1");
+  await pauseOutputAndScrollToHistoryStart(page);
+  const before = await readingAnchor(page);
+  const selector = `[data-turn-id="${before.id}"]`;
+
+  const userOffset = await page.locator(".thread").evaluate(async (viewport, { selector, original }) => {
+    const row = viewport.querySelector<HTMLElement>(selector);
+    const button = viewport.querySelector<HTMLElement>('[data-testid="load-older-history"]');
+    if (!row || !button) throw new Error("history reveal controls are missing");
+    const offset = () => row.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    const start = performance.now();
+    button.click();
+    while (offset() - original < 10) {
+      if (performance.now() - start > 2_000) throw new Error("history reveal did not start");
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    }
+    viewport.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 40 }));
+    viewport.scrollTop += 40;
+    return offset();
+  }, { selector, original: before.offset });
+
+  await waitForReadingPositionIdle(page);
+  const finalOffset = await page.locator(`.thread ${selector}`).evaluate(row =>
+    row.getBoundingClientRect().top - row.closest(".thread")!.getBoundingClientRect().top);
+  expect(Math.abs(finalOffset - userOffset)).toBeLessThan(2);
+  await expect(page.getByTestId("load-count")).toHaveText("1");
 });
 
 test("clicking load older reveals the preceding turn when entering history browse", async ({

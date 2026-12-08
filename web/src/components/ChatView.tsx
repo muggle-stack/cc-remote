@@ -115,6 +115,9 @@ const HISTORY_VIRTUAL_ESTIMATE_PX = 280;
 const HISTORY_VIRTUAL_OVERSCAN = 6;
 const HISTORY_TURN_GAP_PX = 22;
 const HISTORY_LOAD_HEADER_PX = 52;
+const HISTORY_REVEAL_MAX_PX = 360;
+const HISTORY_REVEAL_STEP_PX = 32;
+const HISTORY_REVEAL_ACCELERATION_PX = 7;
 const THREAD_CONTENT_TOP_PX = 20;
 const THREAD_CONTENT_BOTTOM_PX = 8;
 const WORK_THREAD_CONTENT_TOP_PX = 26;
@@ -154,6 +157,14 @@ interface RetainedMeasurementBoundary {
   viewId: string;
   turnId: string;
   anchorOffset: number;
+}
+
+interface HistoryPageReveal {
+  generation: number;
+  authorityScope: string;
+  target: RetainedMeasurementBoundary | null;
+  position: RetainedMeasurementBoundary | null;
+  step: number;
 }
 
 interface HistoryViewportPresentation {
@@ -495,6 +506,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     ((releaseInteraction?: boolean) => void) | null
   >(null);
   const historyReleaseFrameRef = useRef<number | null>(null);
+  const historyRevealRef = useRef<HistoryPageReveal | null>(null);
   const historyRequestTimeoutRef = useRef<{
     generation: number | null;
     activityKey: number;
@@ -764,25 +776,15 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         anchorOffset: activeTextSelection.releaseAnchorOffset,
       }
       : null;
-  // A button click reveals the newly loaded turn nearest the old page.
-  // Gesture-driven loads retain the current reading row and offset.
-  const precedingTurn = keyedPrependResponseReady
+  const historyReveal = historyRevealRef.current;
+  const precedingTurnId = keyedPrependResponseReady
       && activeHistoryAnchor?.phase === "pending"
-      && activeHistoryAnchor.revealPrecedingTurn
-      && historyRequestRef.current?.authorityScope
-        === incomingHistoryPresentation.authorityScope
-    ? turns[turns.findIndex(turn => turn.id === activeHistoryAnchor.oldestTurnId) - 1]
+      && historyReveal?.generation === activeHistoryAnchor.generation
+      && historyReveal.authorityScope === incomingHistoryPresentation.authorityScope
+    ? turns[turns.findIndex(turn => turn.id === activeHistoryAnchor.oldestTurnId) - 1]?.id
     : undefined;
-  const revealBoundary: RetainedMeasurementBoundary | null = precedingTurn ? {
-    scope: scrollScope,
-    sid,
-    revision: historyRevision,
-    viewId: resolvedHistoryViewId,
-    turnId: precedingTurn.id,
-    anchorOffset: contentTopInset,
-  } : null;
   const retainedMeasurementBoundary = retainedSelectionBoundary
-    ?? revealBoundary
+    ?? (historyReveal?.position?.scope === scrollScope ? historyReveal.position : null)
     ?? scopedMeasurementBoundary
     ?? (keyedPrependActive && activeHistoryAnchor ? {
       scope: scrollScope,
@@ -876,6 +878,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       retain(retainedMeasurementBoundary
         ? turns.findIndex((turn) => turn.id === retainedMeasurementBoundary.turnId)
         : -1);
+      const revealTurnId = precedingTurnId ?? (historyReveal?.target?.scope === scrollScope
+        ? historyReveal.target.turnId : undefined);
+      if (revealTurnId) retain(turns.findIndex(turn => turn.id === revealTurnId));
       retain(activeDetailAnchor
         ? turns.findIndex((turn) => turn.id === activeDetailAnchor.turnId)
         : -1);
@@ -1060,6 +1065,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       historyAnchorRef.current.current()?.generation ?? null;
     const cancelled = historyAnchorRef.current.cancel(generation);
     if (!cancelled) return false;
+    if (historyRevealRef.current?.generation === activeGeneration) {
+      historyRevealRef.current = null;
+    }
     if (touchHistoryGenerationRef.current === activeGeneration) {
       touchHistoryGenerationRef.current = null;
       touchTransactionBoundaryRef.current = null;
@@ -1462,12 +1470,55 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         // The matching gesture/interaction release schedules this again.
         return;
       }
+      const reveal = historyRevealRef.current;
+      const target = reveal?.target;
+      const viewport = scrollRef.current;
+      if (reveal?.generation === generation && target && viewport && visibleRef.current
+          && target.scope === activeScrollScopeRef.current
+          && reveal.authorityScope === latestHistoryPresentationRef.current.authorityScope
+          && !textSelectionRef.current) {
+        // Compensate the prepend before revealing anything. Subsequent frames
+        // move the retained row by a bounded amount using the same anchor,
+        // so a delayed measurement cannot expose an intermediate jump.
+        restoreRetainedMeasurementBoundary();
+        const offset = measureTurnOffset(target.turnId);
+        if (offset != null) {
+          if (!reveal.position && offset < target.anchorOffset - 0.5) {
+            target.anchorOffset = Math.min(target.anchorOffset,
+              offset + Math.min(HISTORY_REVEAL_MAX_PX, viewport.clientHeight * 0.8));
+            reveal.position = { ...target, anchorOffset: offset };
+            retainedMeasurementBoundaryRef.current = reveal.position;
+            historyReleaseFrameRef.current = window.requestAnimationFrame(releaseAfterLayout);
+            return;
+          }
+          const remaining = target.anchorOffset - offset;
+          if (remaining > 0.5) {
+            const step = Math.min(remaining, HISTORY_REVEAL_STEP_PX,
+              reveal.step + HISTORY_REVEAL_ACCELERATION_PX, Math.max(3, remaining * 0.22));
+            reveal.step = step;
+            reveal.position = { ...target, anchorOffset: offset + step };
+            retainedMeasurementBoundaryRef.current = reveal.position;
+            if (restoreRetainedMeasurementBoundary() && remaining - step > 0.5) {
+              historyReleaseFrameRef.current = window.requestAnimationFrame(releaseAfterLayout);
+              return;
+            }
+          }
+          if (reveal.position) {
+            reveal.position = { ...target, anchorOffset: measureTurnOffset(target.turnId) ?? offset };
+          }
+        }
+      }
+      const position = reveal?.position;
+      if (reveal?.generation === generation && position?.scope === activeScrollScopeRef.current) {
+        retainedMeasurementBoundaryRef.current = position;
+        setMeasurementBoundary(position);
+      }
       cancelHistoryAnchor(generation);
       completeHistoryLoadGates();
     };
     historyReleaseFrameRef.current =
       window.requestAnimationFrame(releaseAfterLayout);
-  }, [cancelHistoryAnchor, completeHistoryLoadGates]);
+  }, [cancelHistoryAnchor, completeHistoryLoadGates, measureTurnOffset, restoreRetainedMeasurementBoundary]);
 
   // Freeze one retained row before either asynchronous window mutation.
   // Cached-newer paging may append at the tail and evict rows at the head, so
@@ -1478,6 +1529,20 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     if (!visibleRef.current) return false;
     if (historyAnchorRef.current.current() || historyRequestRef.current) {
       return false;
+    }
+    if (trigger === "button" && userScrollDirectionRef.current === "unknown"
+        && touchYRef.current === null && !wheelGestureActiveRef.current
+        && !scrollbarDragIntentRef.current) {
+      // Pointerdown on this button records a potential scroll. Its completed
+      // click confirms a tap, so the prepend can be anchored on the first paint.
+      userScrollIntentRef.current = false;
+      userScrollDirectionRef.current = null;
+      touchMomentumActiveRef.current = false;
+      if (userScrollIntentTimerRef.current !== null) {
+        window.clearTimeout(userScrollIntentTimerRef.current);
+        userScrollIntentTimerRef.current = null;
+      }
+      if (historyViewportLeaseRef.current) flushHistoryViewportLease();
     }
     const el = scrollRef.current;
     const point = el ? captureHistoryBoundary() : null;
@@ -1570,11 +1635,14 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         windowEpoch: historyWindowEpoch,
         direction,
         source: direction === "older" ? "server" : "local",
-        revealPrecedingTurn: trigger === "button",
         anchorTurnId: point.anchorTurnId,
         oldestTurnId: point.oldestTurnId,
         anchorOffset: point.anchorOffset,
       });
+      historyRevealRef.current = trigger === "button"
+        && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? { generation, authorityScope: requestAuthorityScope, target: null, position: null, step: 0 }
+        : null;
       if (touchYRef.current !== null) {
         touchHistoryGenerationRef.current = generation;
         const clockOffset = touchEventClockOffsetRef.current;
@@ -1828,14 +1896,13 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     }
     if (historyAnchorRef.current.markRendering(anchor.generation)) {
       historyAnchorRef.current.markApplied(anchor.generation);
-      if (revealBoundary && !textSelectionRef.current) {
-        historyAnchorRef.current.rebase(anchor.generation, {
-          anchorTurnId: revealBoundary.turnId,
-          oldestTurnId: turns[0]?.id ?? null,
-          anchorOffset: revealBoundary.anchorOffset,
-        });
+      const reveal = historyRevealRef.current;
+      if (precedingTurnId && reveal?.generation === anchor.generation && !textSelectionRef.current) {
         readingPositionRef.current = null;
-        setMeasurementBoundary(revealBoundary);
+        reveal.target = {
+          scope: scrollScope, sid, revision: historyRevision, viewId: resolvedHistoryViewId,
+          turnId: precedingTurnId, anchorOffset: contentTopInset,
+        };
       }
       if (touchHistoryGenerationRef.current === anchor.generation
           && touchYRef.current !== null
@@ -1858,7 +1925,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     completeHistoryLoadGates, completeHistoryPageActivity, hasMore,
     historyCursor, historyRevision, historyWindowEpoch,
     incomingHistoryPresentation.authorityScope, resolvedHistoryViewId,
-    revealBoundary, scheduleHistoryAnchorRelease, sid, turns,
+    contentTopInset, precedingTurnId, scheduleHistoryAnchorRelease, scrollScope, sid, turns,
   ]);
 
   useLayoutEffect(() => {
@@ -2048,9 +2115,9 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     const activeAnchor = historyAnchorRef.current.current();
     if (activeAnchor) {
       if (activeAnchor.phase === "applied") {
-        // A fast click can receive the page before its pointer intent settles.
-        // Apply the new row while the page still owns the reading position.
-        if (activeAnchor.revealPrecedingTurn) restoreRetainedMeasurementBoundary();
+        if (historyRevealRef.current?.generation === activeAnchor.generation) {
+          restoreRetainedMeasurementBoundary();
+        }
         scheduleHistoryAnchorRelease(activeAnchor.generation);
       }
       return;
@@ -2131,6 +2198,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
 
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingReadingRestoreRef.current = undefined;
+    const reveal = historyRevealRef.current;
+    if (reveal) {
+      historyRevealRef.current = null;
+      if (reveal.position) setMeasurementBoundary(reveal.position);
+    }
     // A real wheel/touch/key/pointer action transfers ownership back to the
     // reader. Late detail responses and ResizeObserver callbacks must not pull
     // the viewport back to the edge captured before that gesture. Keep the
