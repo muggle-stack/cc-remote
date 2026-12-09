@@ -3340,11 +3340,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               <ProcessTimeline blocks={blocks}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
-                done={foregroundWaiting || (segment ? !continuing : t.done || !!lastContinuation)}
+                done={segment ? !continuing : t.done || !!lastContinuation}
+                foregroundPaused={foregroundWaiting}
                 active={activePhase === "process" && (group
                   ? geminiRows?.at(-1) === group || hasActiveProcess(blocks)
                   : segment ? continuing : !lastContinuation)} engine={engine}
-                autoCollapseOnDone={!group || showCompletionFooter}
+                autoCollapseOnDone={!group || foregroundWaiting || showCompletionFooter}
                 detailAnchorKey={group?.id}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}

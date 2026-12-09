@@ -709,6 +709,9 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 
 /* One turn-level process timeline. The final answer stays outside this shell. */
 .turn-process{ margin:5px 0 10px; color:var(--dim); }
+:root[data-engine="antigravity"] .assistant-answer-segment + .turn-process{
+  border-block-start:1px solid color-mix(in srgb,var(--border) 92%,var(--text));
+}
 .turn-process-controls{ position:relative; display:flex; align-items:center; gap:3px; width:100%; }
 .turn-process-head{ display:flex; align-items:center; gap:7px; width:100%; min-height:38px;
   padding:6px 8px 6px 0; border-radius:10px; color:var(--dim); text-align:left; font-size:13px; font-weight:var(--font-weight-600);

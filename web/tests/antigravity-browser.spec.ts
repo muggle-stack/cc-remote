@@ -537,6 +537,7 @@ test("Gemini expands streaming thoughts by default and honors manual collapse", 
   const body = reasoning.locator(".process-reasoning-body");
   await expect(reasoning).toHaveAttribute("open", "");
   await expect(body).toBeVisible();
+  await expect(page.locator(".thread .turn-process")).toHaveCSS("border-top-width", "0px");
 
   const toggle = reasoning.locator(":scope > summary");
   await (hasTouch ? toggle.tap() : toggle.click());
@@ -583,6 +584,7 @@ test("Gemini keeps earlier replies in place as later thinking and tools stream",
   replay(...text("first-thought", "thinking", "先核对配置。"), tool("read-config", "读取配置"));
   const firstProcess = turn.locator('[data-process-detail-key="after:first-reply"]');
   await expect(firstProcess).toContainText("先核对配置。");
+  await expect(firstProcess).toHaveCSS("border-top-width", "1px");
   expect(await displayedOrder()).toEqual(["first-reply", "after:first-reply"]);
   expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
 
@@ -610,6 +612,8 @@ test("Gemini keeps earlier replies in place as later thinking and tools stream",
   expect(await displayedOrder()).toEqual([...beforeResult, "last-reply"]);
   await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
   await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(firstProcess).toHaveCSS("border-top-width", "1px");
+  await expect(secondProcess).toHaveCSS("border-top-width", "1px");
   expect(await original!.evaluate(node => node.isConnected)).toBe(true);
   expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
 });
@@ -858,6 +862,69 @@ test("Gemini accepts a normal message while waiting for a subagent", async ({ pa
   await expect(tasks).toBeVisible();
   finish();
   await expect(tasks).toHaveCount(0);
+});
+
+test("Gemini folds its process on a native background wait and shows new work on resume", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-background-wait";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const child = { kind: "agent", item_id: "browser-wait-child", title: "浏览器子代理", turn_id: turnId };
+  replay(
+    { type: "user_msg", msg_id: turnId, prompt: "检查预览页面" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", state: "running", msg_id: turnId },
+    ...text("before-wait", "unknown", "我把预览检查交给后台，等它回报。"),
+    { type: "tool_use", tool_use_id: "preview-command", message_id: "preview-command", tool: "execute",
+      category: "command", title: "启动预览进程", input: { CommandLine: "npm run preview", IsDaemon: true } },
+    { type: "process", ...child, phase: "start", status: "running", background: true },
+    { type: "background_process_sync", generation: "current-wrapper", items: [{ ...child, status: "running" }] },
+  );
+  const previous = turn.locator('[data-process-detail-key="after:before-wait"]');
+  const heading = previous.locator(".turn-process-head");
+  const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
+  const waiting = page.getByRole("status", { name: "会话状态：等待子代理" });
+  await expect(tasks).toBeVisible();
+  await expect(heading).toContainText("正在处理");
+  await expect(heading).toHaveAttribute("aria-expanded", "true");
+
+  replay({ type: "state", state: "running", msg_id: turnId, phase: "waiting", detail: "等待子代理" });
+  await expect(waiting).toBeVisible();
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  await expect(heading).toContainText("已处理");
+  await expect(tasks).toBeVisible();
+  await expect(turn.locator(".ai-meta")).toHaveCount(0);
+
+  replay(
+    { type: "process", ...child, phase: "end", status: "succeeded", background: true },
+    { type: "background_process_sync", generation: "current-wrapper", items: [] },
+  );
+  await expect(tasks).toHaveCount(0);
+  await expect(waiting).toBeVisible();
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+
+  replay(
+    { type: "state", state: "running", msg_id: turnId },
+    { type: "tool_result", tool_use_id: "preview-command", status: "succeeded", content: "预览已结束", is_error: false },
+    ...text("after-wait", "unknown", "收到检查结果，我再核对一次。"),
+    ...text("resumed-thought", "thinking", "确认入口和静态资源都正常。"),
+  );
+  const resumed = turn.locator('[data-process-detail-key="after:after-wait"] .turn-process-head');
+  await expect(waiting).toHaveCount(0);
+  await expect(resumed).toHaveAttribute("aria-expanded", "true");
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  replay({ type: "turn_end", result: { subtype: "success", duration_ms: 1500, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(resumed).toHaveAttribute("aria-expanded", "false");
 });
 
 test("snow effect persists across the Code composers and respects reduced motion", async ({ page }, info) => {
