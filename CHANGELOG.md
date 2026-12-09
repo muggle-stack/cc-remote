@@ -2,6 +2,12 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Open ASCII and binary STL models in the file panel from chat links and Artifacts.
+  Models above the preview limits remain available as original downloads.
+- Wire protocol v101 requires matching Relay, Wrapper, and Web builds.
+
 ## v6.0.1
 
 - Keep Gemini selectable during device setup. Show installation guidance for

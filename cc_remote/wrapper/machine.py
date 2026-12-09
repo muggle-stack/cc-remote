@@ -26660,7 +26660,7 @@ class WrapperMachine:
                 truncated=preview.get("truncated", False),
                 mtime_ns=str(preview["mtime_ns"]),
                 revision=preview.get("revision"),
-                writable=preview["format"] != "video" and (
+                writable=preview["format"] not in {"video", "stl"} and (
                     inside_root
                     or (
                         external_capability is not None
@@ -28191,6 +28191,8 @@ class WrapperMachine:
         suffix = os.path.splitext(path)[1].lower()
         if suffix in {".mp4", ".m4v"}:
             return "video"
+        if suffix == ".stl":
+            return "stl"
         if suffix in cls.MARKDOWN_PREVIEW_SUFFIXES:
             return "markdown"
         if suffix in cls.HTML_PREVIEW_SUFFIXES:

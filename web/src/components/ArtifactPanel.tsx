@@ -129,6 +129,7 @@ function MarkdownPreviewCode({
 const SpreadsheetPreview = lazy(() => import("./SpreadsheetPreview"));
 const PresentationPreview = lazy(() => import("./PresentationPreview"));
 const WordArtifactPreview = lazy(() => import("./WordArtifactPreview"));
+const StlArtifactPreview = lazy(() => import("./StlArtifactPreview"));
 
 function prepareHtml(content: string, file: string) {
   // Template contents are inert, including image and stylesheet fetches.
@@ -760,7 +761,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   const isFile = artifact.kind !== "diff" && artifact.kind !== "gitdiff";
   const title = displayName || artifact.file.split("/").pop() || (isFile ? "文件预览" : "改动");
   const mermaidFile = artifact.kind === "file" && /\.(?:mmd|mermaid)$/i.test(artifact.file);
-  const renderedArtifact = ["image", "pdf", "audio", "video", "presentation", "document"].includes(artifact.kind)
+  const renderedArtifact = ["image", "pdf", "audio", "video", "presentation", "document", "stl"].includes(artifact.kind)
     || (artifact.kind === "html" && mode === "preview" && !artifact.truncated);
   const htmlContent = useMemo(() => {
     if (artifact.kind === "html" && artifact.data && !artifact.content) {
@@ -911,6 +912,10 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
         ) : artifact.kind === "document" ? (
           <Suspense fallback={<div className="diff-empty">正在准备文档预览…</div>}>
             <WordArtifactPreview key={artifactKey} data={artifact.data} title={title} />
+          </Suspense>
+        ) : artifact.kind === "stl" ? (
+          <Suspense fallback={<div className="diff-empty">正在准备三维预览…</div>}>
+            <StlArtifactPreview key={artifactKey} src={original} size={artifact.size} title={title} />
           </Suspense>
         ) : artifact.kind === "pdf" ? (
           <PdfArtifactPreview data={artifact.data} title={title} />

@@ -2606,6 +2606,72 @@ test("session workspace directory links open the browser and keep original downl
   expect(relay.commands.some(c => ["query", "steer", "new_session"].includes(String(c.type)))).toBe(false);
 });
 
+for (const encoding of ["ASCII", "binary", "oversized"]) {
+  test(`artifact-stl link handles ${encoding} through authenticated media`, async ({ page }) => {
+    const name = `${encoding} mesh.STL`;
+    const path = `/tmp/layout/${name}`;
+    let bytes: Buffer;
+    if (encoding === "binary") {
+      const triangles = 200_000;
+      bytes = Buffer.alloc(84 + 50 * triangles);
+      bytes.write("solid binary mesh");
+      bytes.writeUInt32LE(triangles, 80);
+      [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0]
+        .forEach((value, index) => bytes.writeFloatLE(value, 84 + index * 4));
+    } else {
+      bytes = Buffer.from("\uFEFF\n  solid triangle\nfacet normal 0 0 1\nouter loop\n"
+        + "vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n");
+    }
+    const size = encoding === "oversized" ? 33 * 1024 * 1024 : bytes.length;
+    const mediaId = "1".repeat(32);
+    const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+      id: "stl-link", prompt: "查看模型", done: true,
+      blocks: [{ kind: "text", message_id: "stl-answer", channel: "final", done: true,
+        text: `[三维模型](<${path}>)` }],
+    }] });
+    let reads = 0;
+    await page.route("**/api/media/**", async route => {
+      reads++;
+      await route.fulfill({ status: 200, contentType: "model/stl", body: bytes });
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
+    await expect.poll(() => relay.commands.some(command => command.type === "get_file_preview")).toBe(true);
+    const request = relay.commands.find(command => command.type === "get_file_preview")!;
+    expect(request.path).toBe(path);
+    expect(request.sid).toBe("layout-parent");
+    relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(request.request_id),
+      path, format: "stl", content: "", media_type: "model/stl", media_id: mediaId,
+      size, mtime_ns: "1", truncated: false });
+
+    const panel = page.locator(".artifact-panel:visible");
+    await expect(panel.getByRole("button", { name: `文件信息：${name}` })).toBeVisible();
+    const model = panel.getByRole("region", { name: `${name} 三维预览` });
+    const original = panel.getByRole("link", { name: "下载原文件", exact: true });
+    await expect(original).toHaveAttribute("href", `/api/media/layout-machine/${mediaId}?download=1`);
+    await expect(original).toHaveAttribute("download", name);
+    if (encoding === "oversized") {
+      await expect(model.getByRole("alert")).toContainText("超过三维预览预算");
+      expect(reads).toBe(0);
+      return;
+    }
+    const fit = model.getByRole("button", { name: "适应视图" });
+    await expect(fit).toBeVisible();
+    const canvas = model.locator("canvas");
+    const before = await canvas.screenshot({ animations: "disabled" });
+    const bounds = (await canvas.boundingBox())!;
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + bounds.width / 2 + 60, bounds.y + bounds.height / 2 + 24, { steps: 4 });
+    await page.mouse.up();
+    expect((await canvas.screenshot({ animations: "disabled" })).equals(before)).toBe(false);
+    await fit.click();
+    expect(reads).toBeGreaterThan(0);
+    await panel.getByRole("button", { name: "收起", exact: true }).click();
+    await expect(canvas).toHaveCount(0);
+  });
+}
+
 test("session workspace XLSX previews sheets and downloads the original on mobile", async ({ page }, info) => {
   const path = "/tmp/layout/report.xlsx";
   const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{

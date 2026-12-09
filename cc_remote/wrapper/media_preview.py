@@ -1,4 +1,4 @@
-"""Short-lived, owner-bound descriptors for video and original downloads."""
+"""Short-lived, owner-bound descriptors for media and original downloads."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -18,7 +18,7 @@ from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.viewer import MAX_FILE_BYTES
 
 VIDEO_SUFFIXES = frozenset({".mp4", ".m4v"})
-STREAMED_MEDIA_SUFFIXES = VIDEO_SUFFIXES | {".webm"}
+STREAMED_MEDIA_SUFFIXES = VIDEO_SUFFIXES | {".webm", ".stl"}
 MEDIA_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
 MEDIA_TTL = 3600
 MAX_MEDIA_PREVIEWS = 256
@@ -52,7 +52,7 @@ class MediaRegistration(BaseModel):
     sid: str = Field(min_length=1, max_length=512)
     expires: float = Field(allow_inf_nan=False)
     identity: tuple[int, int, int, int, int, int, int]
-    mime: Literal["video/mp4", "video/webm", "application/octet-stream"]
+    mime: Literal["video/mp4", "video/webm", "model/stl", "application/octet-stream"]
     path: str = Field(min_length=1, max_length=4096)
 
 
@@ -82,6 +82,8 @@ class MediaPreviews:
                 if identity != download_identity:
                     raise ValueError("文件已改变，请重新打开")
                 mime = "application/octet-stream"
+            elif path.lower().endswith(".stl"):
+                mime = "model/stl"
             elif path.lower().endswith(".webm"):
                 mime = webm_media_type(stream, info.st_size)
                 if mime == "audio/webm":
@@ -107,7 +109,8 @@ class MediaPreviews:
                 owner, engine, sid, self.clock() + MEDIA_TTL, identity, mime, resolved_path or path, opener, authorize))
         if download_identity is not None:
             return {"media_id": media_id}
-        return {**preview, "format": "video", "media_type": mime, "media_id": media_id}
+        return {**preview, "format": "stl" if mime == "model/stl" else "video",
+                "media_type": mime, "media_id": media_id}
 
     def _register_locked(self, media_id: str, record: MediaPreview) -> None:
         now = self.clock()

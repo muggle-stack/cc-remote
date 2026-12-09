@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 100
+PROTOCOL_VERSION = 101
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -2809,23 +2809,29 @@ class GetFilePreview(_Command):
     request_id: WireId
 
 
+FilePreviewFormat = Literal[
+    "markdown", "text", "html", "image", "pdf", "audio", "video",
+    "spreadsheet", "presentation", "document", "stl",
+]
+
+
 class FilePreview(_Base):
     """wrapper -> requesting client: bounded source or locally-rendered artifact.
 
     Binary previews are transported directly through the authenticated relay;
-    the relay never writes them to disk. An owner-bound media_id streams video
-    or the original of a converted or partial preview through the Viewer channel.
+    the relay never writes them to disk. An owner-bound media_id streams video,
+    STL or an original download through the Viewer channel.
     When preview bytes differ from the source, ``converted_from`` records its extension.
     """
     type: Literal["file_preview"] = "file_preview"
     directory: bool = False
     path: PreviewPath
     request_id: WireId
-    format: Literal["markdown", "text", "html", "image", "pdf", "audio", "video", "spreadsheet", "presentation", "document"] = "text"
+    format: FilePreviewFormat = "text"
     content: PreviewContent = ""
     media_type: Optional[Literal[
         "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-        "image/svg+xml", "application/pdf", "video/mp4", "video/webm",
+        "image/svg+xml", "application/pdf", "video/mp4", "video/webm", "model/stl",
         "audio/wav", "audio/mpeg", "audio/mp4", "audio/aac", "audio/flac",
         "audio/ogg", "audio/webm",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -2901,7 +2907,7 @@ class PreviewAuthorizationRequired(_Base):
     operation: Literal["file_preview", "preview_asset"]
     path: PreviewPath
     resolved_path: PreviewPath
-    format: Literal["markdown", "text", "html", "image", "pdf", "audio", "video", "spreadsheet", "presentation", "document"] = "text"
+    format: FilePreviewFormat = "text"
     preview_id: Optional[WireId] = None
 
 

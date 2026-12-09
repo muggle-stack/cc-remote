@@ -8,6 +8,7 @@ import hashlib
 from io import BytesIO
 import os
 import stat
+import struct
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -48,6 +49,41 @@ def test_mermaid_artifact_reads_exact_source_as_text(tmp_path, extension):
     assert preview["format"] == "text"
     assert preview["content"] == source
     assert preview["truncated"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binary", [False, True])
+async def test_stl_file_link_returns_original_bytes_to_the_requester(tmp_path, binary):
+    if binary:
+        data = struct.pack(
+            "<80sI12fH", b"solid binary mesh", 1,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0,
+        )
+    else:
+        data = (b"\xef\xbb\xbf\n  solid triangle\nfacet normal 0 0 1\nouter loop\n"
+                b"vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n")
+    path = tmp_path / "mesh sample.STL"
+    path.write_bytes(data)
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("session-1", session_id="session-1")
+    ctx.cwd = str(tmp_path)
+    machine.sessions[ctx.key] = ctx
+
+    response = await machine._handle_get_file_preview(GetFilePreview(
+        sid=ctx.key, path=str(path), request_id="stl-link", client_id="client-1", owner_id="owner-a",
+    ))
+
+    assert isinstance(response, FilePreview)
+    assert response.error is None
+    assert response.sid == ctx.key and response.to == "client-1"
+    assert response.format == "stl" and response.media_type == "model/stl"
+    assert response.size == len(data) and response.content == ""
+    assert response.data is None and response.media_id and not response.writable
+    source, _, mime = machine.media_previews.open(response.media_id, "owner-a")
+    with source:
+        assert mime == "model/stl" and source.read() == data
+    with pytest.raises(FileNotFoundError):
+        machine.media_previews.open(response.media_id, "another-owner")
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex"])

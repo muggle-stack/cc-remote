@@ -1,4 +1,4 @@
-"""Authenticated video and attachment responses over the Viewer binary channel."""
+"""Authenticated media and attachment responses over the Viewer binary channel."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,7 @@ from cc_remote.config import valid_machine_id
 from cc_remote.relay.viewer import ViewerError
 
 MEDIA_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
-MEDIA_TYPES = {"video/mp4", "video/webm", "application/octet-stream"}
+MEDIA_TYPES = {"video/mp4", "video/webm", "model/stl", "application/octet-stream"}
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
                    "Cross-Origin-Resource-Policy": "same-origin"}
 
