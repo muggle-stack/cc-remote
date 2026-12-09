@@ -3,6 +3,7 @@ import { PROTOCOL_VERSION, type DshState, type DshItem } from "../src/protocol";
 import { staticPng } from "./fixtures/png";
 
 const sid = "dsh@native-session";
+const pairingRequired = "此设备尚未连接 DSH。请在设备上完成 DSH 本机配对。";
 async function terminalGesture(page: Page, dx = 0, dy = 0, hold = 0, repeat = 0, finish = "pointerup", row?: number) {
   await page.locator(".dsh-terminal-viewport").evaluate(async (element, { dx, dy, hold, repeat, finish, row }) => {
     const rect = element.querySelector(".xterm-screen")!.getBoundingClientRect();
@@ -45,7 +46,7 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp" } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
   const commands: Record<string, unknown>[] = [];
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
@@ -90,9 +91,17 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
     };
     socket.onMessage(raw => {
       const cmd = JSON.parse(String(raw)) as Record<string, unknown>;
+      const pairingError = () => emit({ type: "error", code: "dsh_not_configured",
+        message: pairingRequired, request_id: cmd.cmd_id });
       commands.push(cmd);
-      if (cmd.type === "hello") snapshot();
-      if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? [
+      if (cmd.type === "hello") {
+        if (unpaired) emit({ type: "antigravity_availability", enabled: false });
+        else snapshot();
+      }
+      if (cmd.type === "get_models" && cmd.engine === "dsh" && unpaired) {
+        pairingError();
+        emit({ type: "models", engine: "dsh", models: [], error: pairingRequired });
+      } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? [
         { id: "dsh:deepseek-official:deepseek-flash", display_name: "DeepSeek-V41-Flash", efforts: ["off", "low"], default_effort: "low" },
       ] : [], default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
         { id: "standard", name: "标准模式", description: "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。", available: true, is_default: true },
@@ -105,7 +114,10 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         // would hide unsupported background reads during a harness switch.
         if (cmd.engine === "dsh" && cmd.space === "work") emit({ type: "error",
           code: "dsh_unsupported", request_id: cmd.cmd_id, message: "DSH 目前支持 Code。" });
-        else emit({ type: "session_list", engine: cmd.engine ?? "claude", space: cmd.space ?? "code", request_id: cmd.cmd_id,
+        else if (cmd.engine === "dsh" && unpaired) {
+          emit({ type: "session_list", engine: "dsh", space: "code", request_id: cmd.cmd_id, sessions: [] });
+          pairingError();
+        } else emit({ type: "session_list", engine: cmd.engine ?? "claude", space: cmd.space ?? "code", request_id: cmd.cmd_id,
           sessions: cmd.engine === "dsh" ? [{ session_id: sid, engine: "dsh", space: "code", cwd: "/tmp/dsh-test",
             summary: sidebarCards ? "对齐 auriga-runtime 架构设计与当前实现" : "DSH 原生会话", state: running ? "running" : "idle", last_modified: "100", tag: archived ? "archived" : null },
             ...(sidebarCards ? [{ session_id: "dsh@other", engine: "dsh", space: "code", cwd: "/tmp/dsh-test",
@@ -193,7 +205,8 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "get_engine_capabilities") {
         // Another browser may still own the wrapper's Codex focus. Only an
         // explicit DSH session target can safely read this native catalog.
-        if (cmd.sid && cmd.sid !== sid) emit({ type: "error", code: "dsh_invalid_session",
+        if (cmd.engine === "dsh" && unpaired) pairingError();
+        else if (cmd.sid && cmd.sid !== sid) emit({ type: "error", code: "dsh_invalid_session",
           request_id: cmd.cmd_id, message: "请选择 DSH 会话。" });
         else emit({ type: "engine_capabilities", sid: cmd.sid ?? null, engine: "dsh", space: "code", cwd: cmd.cwd || "/tmp/dsh-test",
           request_id: cmd.cmd_id, skills_only: cmd.skills_only, dsh_commands: nativeState.commands, items: [{ kind: "skill", id: "review", name: "review", description: "审查变更", enabled: true, actions: [] }] });
@@ -775,6 +788,24 @@ test("DSH preset picker uses the native roster and carries the selected preset",
   const command = relay.commands.find(c => c.type === "new_session")!;
   expect(command.claude_profile_id).toBeUndefined();
   expect(command.codex_profile_id).toBeUndefined();
+});
+
+test("DSH pairing required is shown once while other command feedback stays visible", async ({ page }) => {
+  const relay = await mockDshRelay(page, { unpaired: true });
+  await page.goto("/");
+  const warning = page.getByRole("alert").filter({ hasText: pairingRequired });
+  await expect(warning).toBeVisible();
+  await expect.poll(() => [...new Set(relay.commands.filter(cmd => cmd.engine === "dsh")
+    .map(cmd => cmd.type))]).toEqual(expect.arrayContaining([
+    "list_sessions", "get_models", "get_engine_capabilities",
+  ]));
+  const failure = page.getByRole("button", { name: "状态详情：操作未完成" });
+  await expect(failure).toHaveCount(0);
+
+  relay.emit({ type: "error", code: "dsh_not_configured", request_id: "explicit-command",
+    message: pairingRequired });
+  await expect(failure).toBeVisible();
+  await expect(warning).toBeVisible();
 });
 
 test("DSH loading and harness switches only prefetch supported session surfaces", async ({ page }) => {

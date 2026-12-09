@@ -6328,6 +6328,9 @@ function reduceEvent(
         rt.loading = rt.historyInvalidated;
       }, true), wrapperOnline: true };
     case "error": {
+      if (e.code === "dsh_not_configured" && ownership?.engine === "dsh") {
+        return { ...state, dshError: e.message };
+      }
       const setup = engineSetupProblem(e.code);
       if (setup && e.request_id && !e.sid && !e.msg_id
           && (setup.engine !== "antigravity" || ownership?.engine === "antigravity")) {

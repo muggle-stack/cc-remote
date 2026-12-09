@@ -2103,11 +2103,16 @@ export class RelayWs {
         if (msg.type === "error" && msg.request_id) {
           const listedRequest = this.pendingListOwnershipByRequest.get(
             msg.request_id);
-          if ((msg.code === "gemini_unavailable" || engineSetupProblem(msg.code)?.engine === "antigravity")
-              && listedRequest?.readOnly
-              && listedRequest.ownership.engine === "antigravity"
+          const setupEngine = msg.code === "dsh_not_configured" ? "dsh"
+            : msg.code === "gemini_unavailable" || engineSetupProblem(msg.code)?.engine === "antigravity"
+              ? "antigravity" : null;
+          if (setupEngine && listedRequest?.readOnly
+              && listedRequest.ownership.engine === setupEngine
               && this.acceptsOwnership(listedRequest.ownership, socketGeneration)) {
             eventOwnership = listedRequest.ownership;
+          } else if (setupEngine === "dsh" && !msg.sid
+              && this.outbox.pendingType(msg.request_id) === "get_models") {
+            eventOwnership = this.ownershipSnapshot("dsh", "code");
           }
           if (msg.code === "busy" && listedRequest?.readOnly) {
             // A temporary catalog guard is a deferred background read. Keep

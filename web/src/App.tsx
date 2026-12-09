@@ -2857,6 +2857,9 @@ export default function App() {
                 && !coordinator?.hasPendingMutation(failedSkills.key)) {
               setCapabilitiesLoading(false);
             }
+            // The DSH draft's setup notice owns this automatic catalog failure.
+            if (msg.code === "dsh_not_configured" && failedSkills?.skillsOnly
+                && failedSkills.engine === "dsh" && !failedSkills.sid) return;
             const failedMigration =
               goalDismissMigrationByRequestRef.current.get(msg.request_id);
             if (failedMigration && msg.code !== "wrapper_offline") {
