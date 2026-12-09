@@ -19,7 +19,7 @@ from cc_remote.log import logger
 from cc_remote.protocol import MAX_AUTO_COMPACT_TOKENS, MAX_SAFE_WIRE_INTEGER
 from cc_remote.wrapper.child_env import claude_profile_process_env
 from cc_remote.wrapper.claude_controls import valid_claude_model
-from cc_remote.wrapper.claude_runtime import resolve_claude_cli
+from cc_remote.wrapper.claude_runtime import ClaudeCliNotFound, resolve_claude_cli
 from cc_remote.workspaces import _claude_runtime_settings
 
 log = logger("cc_remote.wrapper.claude_models")
@@ -238,8 +238,7 @@ async def claude_model_catalog(
     """
     async with _lock:
         try:
-            binary, _ = resolve_claude_cli(
-                claude_bin or str(Path.home() / ".local/bin/claude"))
+            binary, _ = resolve_claude_cli(claude_bin)
             binary = os.path.realpath(binary)
             stat = os.stat(binary)
             target = os.path.realpath(os.path.expanduser(cwd or str(Path.home())))
@@ -248,6 +247,8 @@ async def claude_model_catalog(
                 os.path.realpath(config_dir) if config_dir else None,
                 isolate_account_env, cwd is None,
             )
+        except ClaudeCliNotFound:
+            raise
         except (OSError, RuntimeError):
             return []
         cached_at, cached = _cache.get(key, (0.0, []))

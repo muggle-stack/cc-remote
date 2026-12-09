@@ -1,6 +1,25 @@
 import type { ErrorMsg } from "./protocol";
 import { isUpdateMaintenance, UPDATE_MAINTENANCE_MESSAGE } from "./update-maintenance.ts";
 
+const ENGINE_SETUP_PROBLEMS = new Map<string, { engine: "claude" | "codex" | "antigravity"; message: string }>([
+  ["claude_cli_missing", {
+    engine: "claude", message: "此设备找不到 Claude Code CLI。请安装 Claude Code，或检查 Wrapper 的 CLAUDE_BIN 设置。",
+  }],
+  ["codex_cli_missing", {
+    engine: "codex", message: "此设备找不到 Codex CLI。请安装 Codex CLI，或检查 Wrapper 的 CODEX_BIN 设置。",
+  }],
+  ["gemini_cli_missing", {
+    engine: "antigravity", message: "此设备找不到 Antigravity CLI（agy）。请安装 CLI，或检查 Wrapper 的 CLI 路径。",
+  }],
+  ["gemini_disabled", {
+    engine: "antigravity", message: "此设备的 Wrapper 尚未启用 Gemini。请在设备上启用 Gemini。",
+  }],
+]);
+
+export function engineSetupProblem(code: string) {
+  return ENGINE_SETUP_PROBLEMS.get(code);
+}
+
 const GEMINI_PROBLEMS: Readonly<Record<string, string>> = {
   gemini_authentication: "Gemini 需要认证。请在 Wrapper 主机登录 agy 或配置本机网关。",
   gemini_unavailable: "此设备未启用 Gemini 或没有安装 agy。",
@@ -166,6 +185,8 @@ export function presentCommandProblem(
   error: Pick<ErrorMsg, "code" | "message">,
 ): string {
   if (isUpdateMaintenance(error)) return UPDATE_MAINTENANCE_MESSAGE;
+  const setup = engineSetupProblem(error.code);
+  if (setup) return setup.message;
   if (Object.hasOwn(GEMINI_PROBLEMS, error.code)) return GEMINI_PROBLEMS[error.code];
   if ((error.code === "cc_crash" || error.code === "not_steerable")
       && error.message === CODEX_PROVIDER_MISMATCH) return CODEX_PROVIDER_MISMATCH;

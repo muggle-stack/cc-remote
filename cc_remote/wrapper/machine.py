@@ -205,7 +205,7 @@ from cc_remote.wrapper.claude_errors import (
     is_provider_request_too_large,
     provider_request_too_large_message,
 )
-from cc_remote.wrapper.claude_runtime import UnsupportedClaudeCliVersion
+from cc_remote.wrapper.claude_runtime import ClaudeCliNotFound, UnsupportedClaudeCliVersion
 from cc_remote.wrapper.claude_rate_limits import (
     ClaudeRateLimitStore,
     ClaudeRateLimitStoreError,
@@ -382,6 +382,7 @@ from cc_remote.wrapper.rollout_io import (
 )
 from cc_remote.wrapper.directory_actions import DirectoryActions, defer_session_lists
 from cc_remote.wrapper.codex_models import (
+    CodexCliNotFound,
     MODEL_DEFAULT_EFFORT,
     clamp_effort,
     codex_catalog,
@@ -20442,6 +20443,14 @@ class WrapperMachine:
         # historical Opus/max combination onto a different account's catalog.
         return normalize_claude_model_selection(model), None
 
+    async def _send_model_setup_error(self, cmd, code: str, message: str) -> Error:
+        error = Error(
+            code=code, message=message,
+            request_id=getattr(cmd, "cmd_id", None), to=getattr(cmd, "client_id", None),
+        )
+        await self.transport.send(error)
+        return error
+
     async def _handle_get_models(self, cmd) -> None:
         """Answer with the requested account/thread provider's model catalog.
 
@@ -20505,7 +20514,17 @@ class WrapperMachine:
         catalog_kwargs = {} if codex_home is None else {"codex_home": codex_home}
         if model_provider is not None:
             catalog_kwargs["model_provider"] = model_provider
-        models = await codex_catalog(force=True, **catalog_kwargs) if engine == "codex" else []
+        models = []
+        if engine == "codex":
+            if not models_sid:
+                catalog_kwargs["report_missing_cli"] = True
+            try:
+                models = await codex_catalog(force=True, **catalog_kwargs)
+            except CodexCliNotFound:
+                return await self._send_model_setup_error(
+                    cmd, "codex_cli_missing",
+                    "此设备找不到 Codex CLI。请安装 Codex CLI，或检查 Wrapper 的 CODEX_BIN 设置。",
+                )
         default_model = None
         default_effort = None
         defaults_cwd = None
@@ -20556,12 +20575,18 @@ class WrapperMachine:
                     default_effort = value
         elif engine in {"cc", "claude"}:
             defaults_cwd = getattr(cmd, "cwd", None)
-            models = await claude_model_catalog(
-                claude_bin=self.cfg.claude_bin,
-                cwd=defaults_cwd,
-                config_dir=self._claude_config_root(claude_profile),
-                isolate_account_env=self._claude_profiles_explicit,
-            )
+            try:
+                models = await claude_model_catalog(
+                    claude_bin=self.cfg.claude_bin,
+                    cwd=defaults_cwd,
+                    config_dir=self._claude_config_root(claude_profile),
+                    isolate_account_env=self._claude_profiles_explicit,
+                )
+            except ClaudeCliNotFound:
+                return await self._send_model_setup_error(
+                    cmd, "claude_cli_missing",
+                    "此设备找不到 Claude Code CLI。请安装 Claude Code，或检查 Wrapper 的 CLAUDE_BIN 设置。",
+                )
             if defaults_cwd:
                 default_model, default_effort = (
                     await self._claude_new_session_defaults(

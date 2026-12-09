@@ -3144,8 +3144,9 @@ def test_profile_model_reads_use_catalog_default_from_matching_home(
     stack_home = str((tmp_path / "stack").resolve())
     calls: list[tuple[str, str | None]] = []
 
-    async def catalog(*, force=False, codex_home=None):
+    async def catalog(*, force=False, codex_home=None, report_missing_cli=False):
         assert force is True, "an explicit picker read must refresh native models"
+        assert report_missing_cli is True
         calls.append(("models", codex_home))
         return [{
             "id": "stack-model",

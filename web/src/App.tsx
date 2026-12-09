@@ -1308,13 +1308,14 @@ export default function App() {
     && !knownClaudeProfileIds.has(newChatClaudeProfileId);
   const newChatProfileId = engine === "codex"
     ? newChatCodexProfileId : newChatClaudeProfileId;
+  const engineSetupError = ownsDeviceState ? state.engineSetupErrors?.[engine] : undefined;
   const geminiReady = ownsDeviceState && state.connState === "connected"
-    && state.wrapperOnline && state.antigravityAvailable === true;
+    && state.wrapperOnline && state.antigravityAvailable === true && !state.engineSetupErrors?.antigravity;
   const geminiOffline = state.connState === "disconnected"
     || (!state.wrapperOnline && state.wrapperConnection === "offline");
   const geminiSetup = engine !== "antigravity" || geminiReady ? undefined
     : geminiOffline ? "offline"
-      : ownsDeviceState && state.antigravityAvailable === false ? "unavailable" : "checking";
+      : ownsDeviceState && (state.antigravityAvailable === false || engineSetupError) ? "unavailable" : "checking";
   const newChatAntigravityModel = engine === "antigravity" ? state.newChat?.model : undefined;
   const antigravityCatalog = engine === "antigravity" && geminiReady && state.antigravityCatalog?.cwd === newChatCwd
     && (state.antigravityCatalog?.model ?? null) === (newChatAntigravityModel ?? null)
@@ -5609,7 +5610,7 @@ export default function App() {
                             permissionProfile?: string,
                             webSearch?: CodexWebSearchMode,
                             serviceTier?: CodexServiceTier, nativeMode?: string): boolean => {
-    if (geminiSetup || !wsRef.current || !state.newChat || newChatCodexProfileMissing
+    if (geminiSetup || engineSetupError || !wsRef.current || !state.newChat || newChatCodexProfileMissing
         || newChatClaudeProfileMissing
         || restoringSurfaceScope === activeScopeKey) {
       return false;
@@ -6676,6 +6677,7 @@ export default function App() {
             dshError={state.dshError}
             antigravity={antigravityCatalog}
             geminiSetup={geminiSetup}
+            engineSetupError={engineSetupError}
             antigravityQuota={geminiQuota} onAntigravityQuotaOpen={requestGeminiQuota}
             dshPreset={newChatDshPreset}
             onPickDshPreset={value => setDshPresetSelection({ scope: activeScopeKey, value })}

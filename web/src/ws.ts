@@ -33,6 +33,7 @@ import {
 import { probeSession, shouldReconnectAfterSessionProbe } from "./session-auth.ts";
 import { uuid } from "./util.ts";
 import { RecoverableReadCoordinator } from "./recoverable-read.ts";
+import { engineSetupProblem } from "./problem-presentation.ts";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "disconnected";
 
@@ -2102,7 +2103,8 @@ export class RelayWs {
         if (msg.type === "error" && msg.request_id) {
           const listedRequest = this.pendingListOwnershipByRequest.get(
             msg.request_id);
-          if (msg.code === "gemini_unavailable" && listedRequest?.readOnly
+          if ((msg.code === "gemini_unavailable" || engineSetupProblem(msg.code)?.engine === "antigravity")
+              && listedRequest?.readOnly
               && listedRequest.ownership.engine === "antigravity"
               && this.acceptsOwnership(listedRequest.ownership, socketGeneration)) {
             eventOwnership = listedRequest.ownership;

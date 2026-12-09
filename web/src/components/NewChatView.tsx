@@ -70,6 +70,7 @@ interface Props {
   dshCommands?: DshCommandInfo[];
   antigravity?: { options: AntigravityOption[]; commands: NativeCommandInfo[]; error?: string | null };
   geminiSetup?: "checking" | "offline" | "unavailable";
+  engineSetupError?: string;
   dshPresets?: DshPreset[];
   dshPermissions?: DshPermissionOption[];
   dshPreset?: string | null;
@@ -219,7 +220,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickModel, onPickEffort, onPickAutoCompact, onPickClaudeProfile, onRequestModels,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
-  antigravity, geminiSetup, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
+  antigravity, geminiSetup, engineSetupError, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
   onSend, draftKey, draftStore, voiceEnabled, snowEffect, antigravityQuota, onAntigravityQuotaOpen }: Props) {
   const [quotaOpen, setQuotaOpen] = useState(false);
   useEffect(() => {
@@ -293,11 +294,13 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   useEffect(() => {
     if (engine === "dsh" && skillsOnline && !skillsError && dshCommands === undefined) onRequestSkills?.();
   }, [engine, skillsOnline, skillsError, dshCommands, onRequestSkills]);
-  const commandToken = geminiSetup ? null : slashToken(text);
+  const setupBlocked = !!(geminiSetup || engineSetupError);
+  const commandToken = setupBlocked ? null : slashToken(text);
   const commandMatches = commandToken === null ? [] : [...matchCommands(commandToken, engine, space, antigravity?.commands),
     ...(engine === "dsh" ? dshCommandMatches(commandToken, {commands: dshCommands ?? [], agent_preset: dshPreset}) : [])];
   // Work gets a private cwd only when created; the Code cwd cannot describe it.
-  const currentSkillToken = (engine === "codex" || engine === "dsh") && space === "code" ? skillToken(text) : null;
+  const currentSkillToken = !setupBlocked && (engine === "codex" || engine === "dsh") && space === "code"
+    ? skillToken(text) : null;
   const skillMatches = currentSkillToken !== null && skills ? matchSkills(currentSkillToken, skills) : [];
   const skillLoading = currentSkillToken !== null && skills === undefined;
   const skillOpen = currentSkillToken !== null
@@ -402,11 +405,14 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   const selectedProfileWarning = selectedProfileMissing
     ? `所选 ${engine === "codex" ? "Codex" : "Claude"} 账号已移除，请重新选择。`
     : selectedAccountProfile?.error ?? null;
-  const geminiNotice = geminiSetup === "checking" ? "正在检查此设备的 Gemini 状态…"
+  const setupNotice = geminiSetup === "checking" ? "正在检查此设备的 Gemini 状态…"
     : geminiSetup === "offline" ? "设备连接中断，连接恢复后可使用 Gemini。"
-      : geminiSetup === "unavailable" ? "此设备的 Gemini 尚未就绪。请检查是否安装了 Antigravity CLI（agy），并确认 Wrapper 已启用 Gemini。"
-        : antigravity?.error;
-  const canSend = !geminiSetup
+      : engineSetupError ?? (geminiSetup === "unavailable"
+        ? "此设备的 Gemini 尚未就绪。请检查是否安装了 Antigravity CLI（agy），并确认 Wrapper 已启用 Gemini。"
+        : engine === "dsh" ? dshError : antigravity?.error);
+  const setupWarning = setupNotice && <p role={geminiSetup === "checking" ? "status" : "alert"}
+    className={`newchat-profile-error${geminiSetup === "checking" ? " is-checking" : ""}`}>{setupNotice}</p>;
+  const canSend = !setupBlocked
     && !(engine === "dsh" && (dshError || !dshPresets.some(p => p.id === dshPreset && p.available)))
     && (text.trim().length > 0 || hasAttachments || pastes.length > 0)
     && !creating && !importing && !selectedProfileMissing;
@@ -502,7 +508,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const submitPrompt = (value: string, mode = collaborationMode, permission = permissionMode): boolean => {
-    if (geminiSetup) return false;
+    if (setupBlocked) return false;
     const raw = value.trim();
     const composed = composePastePrompt(pastes, raw, isGeminiGoalCommand(engine, raw));
     if (!composed.ok) {
@@ -686,7 +692,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const send = (value = taRef.current?.value ?? text) => {
-    if (creating || importingRef.current || selectedProfileMissing || geminiSetup) return;
+    if (creating || importingRef.current || selectedProfileMissing || setupBlocked) return;
     const route = routeComposerInput(value, engine, space);
     if (route.kind === "empty") return;
     if (route.kind === "blocked") { setAutoCompactNotice(route.message); return; }
@@ -753,7 +759,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       )?.fullLabel ?? "选择账号"}</b>
     </ChoicePicker>
   ) : null;
-  const profileWarning = selectedProfileWarning ? (
+  const profileWarning = selectedProfileWarning && !engineSetupError ? (
     <div className="newchat-profile-error" role="status">
       <Icon name="warning" size={14} />
       <span>{selectedProfileWarning}</span>
@@ -882,10 +888,11 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             <div className="work-private-note"><Icon name="lock" size={14} />
               默认只访问这项工作的私有目录；需要其他资料时直接上传。
             </div>
-            {(profileSelector || profileWarning) && (
+            {(profileSelector || profileWarning || setupWarning) && (
               <div className="newchat-context work-profile-context">
                 {profileSelector}
                 {profileWarning}
+                {setupWarning}
               </div>
             )}
             <div className="work-project-bar">
@@ -909,9 +916,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             {profileSelector}
             {cwdButton}
             {profileWarning}
-            {engine === "dsh" && dshError && <p role="alert" className="newchat-profile-error">{dshError}</p>}
-            {geminiNotice && <p role={geminiSetup === "checking" ? "status" : "alert"}
-              className={`newchat-profile-error${geminiSetup === "checking" ? " is-checking" : ""}`}>{geminiNotice}</p>}
+            {setupWarning}
           </div>
         )}
 
@@ -1009,7 +1014,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             )}
             <button type="button" className="hint-ctl"
               onClick={() => { onRequestModels?.(); setSheetKind("models"); }}
-              title="选择模型" disabled={creating || importing || !onPickModel || !!geminiSetup}>
+              title="选择模型" disabled={creating || importing || !onPickModel || setupBlocked}>
               <span title={modelLabel}>{space === "code"
                 ? displayModel(effectiveModel, modelList) ?? "本机默认" : modelLabel}</span>
             </button>

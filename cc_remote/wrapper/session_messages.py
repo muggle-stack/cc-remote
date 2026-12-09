@@ -338,7 +338,7 @@ class SessionMessages:
         runtime = machine._antigravity
         controller = machine._gemini_controller
         # A disabled Gemini entry still owns the work it already accepted.
-        if controller or (runtime.client and runtime.client.running) or runtime.launch_factory():
+        if controller or (runtime.client and runtime.client.running) or runtime.available():
             try:
                 async with asyncio.timeout(3):
                     candidates = await controller.list_sessions() if controller else await runtime.list_sessions()

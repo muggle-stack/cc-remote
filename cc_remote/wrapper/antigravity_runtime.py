@@ -269,7 +269,7 @@ class AntigravityHandle:
 
 
 class AntigravityRuntime:
-    def __init__(self, machine, *, launch_factory=AntigravityLaunch.local, args=()):
+    def __init__(self, machine, *, launch_factory=AntigravityLaunch.require_local, args=()):
         self.machine = machine
         self.launch_factory = launch_factory
         self.opted_out = antigravity_opted_out
@@ -299,8 +299,16 @@ class AntigravityRuntime:
         # The running ACP process can continue listing records deleted by the CLI.
         self.deleted_sessions: set[str] = set()
 
+    def _available_launch(self):
+        if self.opted_out():
+            return None
+        try:
+            return self.launch_factory()
+        except AcpError:
+            return None
+
     def available(self):
-        return not self.opted_out() and bool(self.launch_factory())
+        return self._available_launch() is not None
 
     def availability(self, cmd):
         return AntigravityAvailability(
@@ -871,8 +879,7 @@ class AntigravityRuntime:
         return ()
 
     async def handle_get_antigravity_quota(self, cmd):
-        launch = None if self.opted_out() else self.launch_factory()
-        report = await self.quota.refresh(launch)
+        report = await self.quota.refresh(self._available_launch())
         return await self.send(report.model_copy(update={
             "request_id": cmd.cmd_id, "to": cmd.client_id,
         }))

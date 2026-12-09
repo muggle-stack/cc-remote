@@ -43,6 +43,9 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   let quotaPlan: "Starter" | "Pro" = "Starter";
   let quotaHeld = false;
   let pendingQuota: Record<string, unknown> | undefined;
+  const missingLocalCli = new Set<"codex" | "claude">();
+  let codexCatalogError = false;
+  let geminiSetupCode = "gemini_unavailable";
   await page.addInitScript(() => {
     localStorage.setItem("cc_remote_engine", "codex");
     localStorage.setItem("cc_remote_machine", "gemini-machine");
@@ -85,11 +88,20 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
               summary: title, tag: hidden ? "archived" : null }]
             : withSessionMessage && cmd.engine === "codex"
               ? [{ session_id: messageReceiver, engine: "codex", space: "code", state: "idle", cwd: "/tmp",
-                summary: "Codex receiver" }] : [] });
+                summary: "Codex receiver" }] : [],
+          ...(cmd.engine === "codex" && codexCatalogError ? {
+            default_codex_profile_id: "primary",
+            codex_profiles: [{ id: "primary", label: "Primary", error: "会话列表暂不可用" }],
+          } : {}) });
         if (cmd.engine === "antigravity" && enabled === false) {
-          emit({ type: "error", code: "gemini_unavailable",
+          emit({ type: "error", code: geminiSetupCode,
             message: "此设备未启用 Gemini 或没有安装 agy。", request_id: cmd.cmd_id });
         }
+      }
+      if (cmd.type === "get_models" && (cmd.engine === "codex" || cmd.engine === "claude")
+          && missingLocalCli.has(cmd.engine)) {
+        emit({ type: "error", code: `${cmd.engine}_cli_missing`,
+          message: "CLI unavailable", request_id: cmd.cmd_id });
       }
       if (cmd.type === "get_models" && cmd.engine === "antigravity") {
         const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : "neon"));
@@ -213,6 +225,13 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   });
   return {
     seen,
+    setLocalCliMissing: (engine: "codex" | "claude") => { missingLocalCli.add(engine); },
+    restoreLocalCli: (engine: "codex" | "claude") => {
+      missingLocalCli.delete(engine);
+      emit({ type: "models", engine, models: [] });
+    },
+    failCodexCatalog: () => { codexCatalogError = true; },
+    setGeminiSetupCode: (code: string) => { geminiSetupCode = code; },
     setAvailability: (value: boolean) => {
       enabled = value;
       emit({ type: "antigravity_availability", enabled });
@@ -344,6 +363,7 @@ test("Gemini deletes a conversation after the wrapper confirms the updated list"
 
 test("Gemini stays selectable while the device needs setup", async ({ page }) => {
   const relay = await mockRelay(page, false);
+  relay.setGeminiSetupCode("gemini_cli_missing");
   await page.goto("/");
   await expect(page.locator(".newchat-input")).toBeVisible();
   await page.getByRole("button", { name: "切换新会话引擎" }).click();
@@ -352,7 +372,7 @@ test("Gemini stays selectable while the device needs setup", async ({ page }) =>
   await gemini.click();
   await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
   await expect(page.locator(".newchat-greet .engine-brand-icon.antigravity")).toBeVisible();
-  const setup = page.getByRole("alert").filter({ hasText: /Antigravity CLI.*Wrapper/ });
+  const setup = page.getByRole("alert").filter({ hasText: /此设备找不到 Antigravity CLI/ });
   await expect(setup).toBeVisible();
   await expect(page.getByRole("button", { name: "状态详情：操作未完成" })).toHaveCount(0);
   const input = page.locator(".newchat-input");
@@ -374,6 +394,42 @@ test("Gemini stays selectable while the device needs setup", async ({ page }) =>
     { engine: "antigravity", prompt: draft },
   ]);
 });
+
+for (const [engine, label, cli] of [
+  ["codex", "Codex", "Codex CLI"],
+  ["claude", "Claude", "Claude Code CLI"],
+] as const) {
+  test(`${label} describes the missing CLI and keeps the new conversation draft`, async ({ page }) => {
+    const relay = await mockRelay(page, true);
+    relay.setLocalCliMissing(engine);
+    if (engine === "codex") relay.failCodexCatalog();
+    await page.goto("/");
+    if (engine === "claude") {
+      await page.getByRole("button", { name: "切换新会话引擎" }).click();
+      await page.getByRole("menuitemradio", { name: label, exact: true }).click();
+    }
+    await expect(page.locator("html")).toHaveAttribute("data-engine", engine);
+    const setup = page.getByRole("alert").filter({ hasText: `此设备找不到 ${cli}` });
+    await expect(setup).toBeVisible();
+    const catalogError = page.locator(".newchat-context").getByText("会话列表暂不可用", { exact: true });
+    await expect(catalogError).toHaveCount(0);
+    const input = page.getByRole("textbox", { name: "新会话消息" });
+    const start = page.getByRole("button", { name: "开始", exact: true });
+    const draft = `等 ${label} 安装好以后继续`;
+    await input.fill(draft);
+    await expect(start).toBeDisabled();
+    await input.press("Enter");
+    expect(relay.seen.filter(cmd => cmd.type === "new_session")).toEqual([]);
+
+    relay.restoreLocalCli(engine);
+    await expect(setup).toHaveCount(0);
+    await expect(start).toBeEnabled();
+    await expect(input).toHaveValue(draft);
+    if (engine === "codex") {
+      await expect(catalogError).toBeVisible();
+    }
+  });
+}
 
 test("Gemini waits for a fresh availability check after Wrapper reconnect", async ({ page }) => {
   const relay = await mockRelay(page, true);

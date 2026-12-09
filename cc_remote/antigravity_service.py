@@ -557,7 +557,8 @@ async def serve(directory: Path, *, wrapper_state: Path | None = None, machine_i
         machine = WrapperMachine(cfg, transport)
         machine._antigravity.install_fence = directory / GEMINI_SWITCH_FENCE
         service = GeminiService(machine, transport, message_state=cfg.antigravity_owner_state_dir)
-        machine._antigravity.launch_factory = lambda: AntigravityLaunch.local(wrapper_environment=service.environment)
+        machine._antigravity.launch_factory = lambda: AntigravityLaunch.require_local(
+            wrapper_environment=service.environment)
         try:
             server = await asyncio.start_unix_server(service.connection, str(path))
             try:
