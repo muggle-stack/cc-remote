@@ -3344,7 +3344,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 active={activePhase === "process" && (group
                   ? geminiRows?.at(-1) === group || hasActiveProcess(blocks)
                   : segment ? continuing : !lastContinuation)} engine={engine}
-                autoCollapseOnDone={!group}
+                autoCollapseOnDone={!group || showCompletionFooter}
                 detailAnchorKey={group?.id}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}

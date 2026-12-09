@@ -599,6 +599,7 @@ test("Gemini keeps earlier replies in place as later thinking and tools stream",
     status: "succeeded", is_error: false, background: true });
   await expect(firstProcess.locator(".tool-group-nm")).toContainText("个工具调用");
   await expect(secondProcess.locator(".turn-process-label")).toContainText("正在处理");
+  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
   expect(await displayedOrder()).toEqual(beforeResult);
 
   replay({ type: "tool_result", tool_use_id: "check-build", content: "检查完成", status: "succeeded", is_error: false },
@@ -607,10 +608,98 @@ test("Gemini keeps earlier replies in place as later thinking and tools stream",
     { type: "state", state: "idle" });
   await expect(turn.locator(".ai-meta").getByRole("button", { name: "复制", exact: true })).toBeVisible();
   expect(await displayedOrder()).toEqual([...beforeResult, "last-reply"]);
-  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
-  await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
   expect(await original!.evaluate(node => node.isConnected)).toBe(true);
   expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
+});
+
+test("Gemini completion holds the reading paragraph and honors a manually reopened process", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-fold-process";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const paragraphs = (label: string) => Array.from({ length: 36 },
+    (_, index) => `${label} ${index + 1}。`).join("\n\n");
+  replay(
+    { type: "user_msg", msg_id: turnId, prompt: "检查构建记录" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", msg_id: turnId, state: "running" },
+    ...text("intro", "unknown", "我先检查日志。"),
+    ...text("long-thought", "thinking", paragraphs("核对构建记录")),
+    ...text("reading", "unknown", "已经找到对应的构建记录。"),
+    ...text("manual-thought", "thinking", "还要确认交付文件。"),
+  );
+  const auto = turn.locator('[data-process-detail-key="after:intro"]');
+  const manual = turn.locator('[data-process-detail-key="after:reading"] .turn-process-head');
+  await expect(auto.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+  await (hasTouch ? manual.tap() : manual.click());
+  await expect(manual).toHaveAttribute("aria-expanded", "false");
+  await (hasTouch ? manual.tap() : manual.click());
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+
+  replay(...text("details", "unknown", paragraphs("检查结果")));
+  await expect(turn.getByText("检查结果 36。", { exact: true })).toBeAttached();
+  const viewport = page.locator(".thread");
+  const returnToLatest = page.locator(".scroll-bottom-btn");
+  const gap = () => viewport.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+  await expect.poll(async () => await returnToLatest.isVisible() || (await gap()) < 3).toBe(true);
+  if (await returnToLatest.isVisible()) await (hasTouch ? returnToLatest.tap() : returnToLatest.click());
+  await expect.poll(gap).toBeLessThan(3);
+  const paragraph = turn.getByText("已经找到对应的构建记录。", { exact: true });
+  const offset = () => paragraph.evaluate(node => node.getBoundingClientRect().top
+    - node.closest(".thread")!.getBoundingClientRect().top);
+  const targetOffset = 120;
+  const delta = await offset() - targetOffset;
+  expect(delta).toBeLessThan(-100);
+  if (hasTouch) {
+    await viewport.evaluate((node, distance) => {
+      for (const [type, y] of [["touchstart", 140], ["touchmove", 220], ["touchend", 220]] as const) {
+        if (type === "touchmove") node.scrollTop += distance;
+        const touch = { identifier: 1, clientX: 160, clientY: y, target: node };
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          touches: { value: type === "touchend" ? [] : [touch] },
+          changedTouches: { value: [touch] },
+        });
+        node.dispatchEvent(event);
+      }
+    }, delta);
+  } else {
+    await viewport.hover();
+    await page.mouse.wheel(0, delta);
+  }
+  await expect(returnToLatest).toBeVisible();
+  await expect.poll(async () => Math.abs(await offset() - targetOffset)).toBeLessThan(3);
+  const before = await offset();
+  const samples = paragraph.evaluate(node => new Promise<number[]>(resolve => {
+    const viewport = node.closest(".thread")!;
+    const positions: number[] = [];
+    const sample = () => {
+      positions.push(node.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
+      if (positions.length >= 30) resolve(positions);
+      else requestAnimationFrame(() => setTimeout(sample, 0));
+    };
+    sample();
+  }));
+  replay({ type: "turn_end", result: { subtype: "success", duration_ms: 1200, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(auto).toHaveAttribute("data-process-auto-collapsed", "true");
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+  await expect(manual).toContainText("已处理");
+  const frames = [...await samples, await offset()];
+  expect(Math.max(...frames.map(value => Math.abs(value - before))),
+    JSON.stringify({ before, frames })).toBeLessThan(3);
 });
 
 test("Gemini restores source order when detail pages add work around retained replies", async ({ page, hasTouch }) => {
