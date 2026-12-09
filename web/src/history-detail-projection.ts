@@ -189,8 +189,19 @@ function materializeSegments(
     const decoded = decode(segment.events);
     if (!decoded) continue;
     detail = decoded;
-    for (const block of decoded.blocks) {
-      const identity = blockIdentity(block);
+    const sourceOrders = new Map<string, number>();
+    for (const event of segment.events) {
+      if (!("source_order" in event) || typeof event.source_order !== "number"
+          || !Number.isSafeInteger(event.source_order) || event.source_order < 0) continue;
+      const identity = "tool_use_id" in event ? `tool:${event.tool_use_id}`
+        : "item_id" in event ? `process:${event.item_id}`
+        : "message_id" in event ? `text:${event.message_id}` : null;
+      if (identity) sourceOrders.set(identity, event.source_order);
+    }
+    for (const item of decoded.blocks) {
+      const identity = blockIdentity(item);
+      const sourceOrder = sourceOrders.get(identity);
+      const block = sourceOrder == null ? item : { ...item, sourceOrder };
       const existing = blockIndexes.get(identity);
       if (existing == null) {
         blockIndexes.set(identity, blocks.length);

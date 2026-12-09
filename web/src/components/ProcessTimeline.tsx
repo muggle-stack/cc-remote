@@ -720,6 +720,7 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   externalPlanItemId,
   sessionMessages, sessionLink, onOpenSession,
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
+  autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onOpenAgent }: {
   blocks: Block[];
   done: boolean;
@@ -763,6 +764,8 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   engine?: Engine;
   /** The session-level progress strip owns this plan instead of this row. */
   externalPlanItemId?: string | null;
+  autoCollapseOnDone?: boolean;
+  detailAnchorKey?: string;
   openOverride?: boolean;
   onOpenChange?: (open: boolean) => void;
   itemOpen?: (key: string) => boolean | undefined;
@@ -829,12 +832,12 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
     // A steer or a history refresh may settle a visible segment before its
     // native items finish updating. Auto-close once; later activity updates
     // content, never reopens the disclosure or overrides a manual choice.
-    if (!terminalComplete || !uncontrolledOpen || openOverride != null
+    if (!autoCollapseOnDone || !terminalComplete || !uncontrolledOpen || openOverride != null
         || manuallyToggled.current) return;
     setAutoCollapsed(true);
     setUncontrolledOpen(false);
     onOpenChange?.(false);
-  }, [terminalComplete, uncontrolledOpen, openOverride, onOpenChange]);
+  }, [autoCollapseOnDone, terminalComplete, uncontrolledOpen, openOverride, onOpenChange]);
   useEffect(() => {
     if (detailLoading || !needsAuthoritativeDetail) {
       setLocalDetailError(null);
@@ -948,7 +951,8 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
       event.currentTarget, event.pointerId, event.pointerType);
   };
   return (
-    <section data-process-detail-root data-process-auto-collapsed={!open && autoCollapsed || undefined}
+    <section data-process-detail-root data-process-detail-key={detailAnchorKey}
+      data-process-auto-collapsed={!open && autoCollapsed || undefined}
       className={`turn-process${open ? " open" : ""}`}>
       <div className="turn-process-controls">
         {showOuterDisclosure && <button type="button" className="turn-process-head"

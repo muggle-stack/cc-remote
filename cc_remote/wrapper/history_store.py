@@ -575,6 +575,7 @@ def materialize_history_turns(
     *,
     include_live_detail: bool = False,
     preserve_steered_tools: bool = False,
+    preserve_block_order: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     """Build the lightweight UI projection persisted beside full detail.
 
@@ -689,10 +690,15 @@ def materialize_history_turns(
 
         for event_index, event in enumerate(group):
             event_type = event.get("type")
-            source_id = (event.get("item_id") or event.get("tool_use_id")
-                         or event.get("message_id"))
-            if isinstance(source_id, str):
-                source_order.setdefault(source_id, event_index)
+            if preserve_block_order:
+                source_id = _turn_detail_identity(event)
+                if source_id is not None:
+                    source_order.setdefault(source_id, len(source_order))
+            else:
+                source_id = (event.get("item_id") or event.get("tool_use_id")
+                             or event.get("message_id"))
+                if isinstance(source_id, str):
+                    source_order.setdefault(source_id, event_index)
             if (event_type == "process"
                     and ((event.get("server") == "cc_remote_tasks"
                           and event.get("tool") == "task_result" and event.get("kind") == "task")
@@ -1269,8 +1275,15 @@ def materialize_history_turns(
                     if done_ts is not None:
                         text_block["doneTs"] = done_ts
                 blocks.append(text_block)
-        if task_receipts:
-            blocks.extend(task_receipts.values())
+        blocks.extend(task_receipts.values())
+        if preserve_block_order:
+            # First appearance, even when a later tool result or text delta
+            # updates an item. Keep absolute positions across summary caps.
+            for block in blocks:
+                identity = block.get("item_id") or block.get("tool_use_id") or block.get("message_id")
+                if identity in source_order:
+                    block["sourceOrder"] = source_order[identity]
+        if task_receipts or preserve_block_order:
             blocks.sort(key=lambda block: source_order.get(
                 block.get("item_id") or block.get("tool_use_id")
                 or block.get("message_id"), -1))

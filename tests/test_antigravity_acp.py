@@ -666,6 +666,52 @@ async def test_goal_requires_an_objective_before_starting_a_prompt(wire):
 
 
 @pytest.mark.asyncio
+async def test_gemini_history_keeps_replies_and_work_in_source_order(wire):
+    machine, _, _, client = wire
+    ctx = await new_session(machine)
+    await machine._handle(Query(sid=ctx.key, msg_id="chronology", prompt="Check the build"))
+    native = ctx.sdk.native_id
+    await client.update(native, "agent_message_chunk", content={"type": "text", "text": "First reply"})
+    await client.update(native, "agent_thought_chunk", content={"type": "text", "text": "Check the build"})
+    await client.update(native, "tool_call", toolCallId="read", name="read_file", kind="read", title="Read")
+    await client.update(native, "agent_message_chunk", content={"type": "text", "text": "Second reply"})
+    await client.update(native, "tool_call_update", toolCallId="read", status="completed", rawOutput="OK")
+    await client.update(native, "agent_thought_chunk", content={"type": "text", "text": "Verify the result"})
+    await client.update(native, "agent_message_chunk", content={"type": "text", "text": "Final reply"})
+    client.prompts[0][1].set_result({"stopReason": "end_turn"})
+    await ctx.turn_task
+
+    history = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
+    blocks = history.turns[0].blocks
+    assert [block.get("text") or block["kind"] for block in blocks] == [
+        "First reply", "Check the build", "tool", "Second reply", "Verify the result", "Final reply",
+    ]
+    order_by_id = {
+        block.get("message_id") if block["kind"] == "text" else block["tool_use_id"]: block["sourceOrder"]
+        for block in blocks
+    }
+    assert list(order_by_id.values()) == list(range(len(blocks)))
+
+    before = None
+    detail_items = {}
+    while True:
+        detail = await machine._handle(GetTurnDetail(
+            session_id=ctx.key, turn_id="chronology", revision=history.revision, limit=2, before=before,
+        ))
+        assert detail.authoritative
+        for event in detail.events:
+            identity = event.get("tool_use_id") or event.get("message_id")
+            if identity in order_by_id:
+                assert event["source_order"] == order_by_id[identity]
+                detail_items[identity] = event["source_order"]
+        if not detail.has_more:
+            break
+        before = detail.oldest_cursor
+        assert before
+    assert detail_items == order_by_id
+
+
+@pytest.mark.asyncio
 async def test_catalog_controls_cwd_context_and_native_history(wire):
     machine, transport, runtime, client = wire
     catalog = await machine._handle(GetModels(engine="antigravity", cwd=client.cwd))

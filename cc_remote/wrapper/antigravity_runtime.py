@@ -1926,8 +1926,10 @@ class AntigravityRuntime:
                 start += 1
         selected = keys[start:stop]
         events = [event for key in selected for event in handle.transcript.groups[key]]
-        turns = list(materialize_history_turns(events, include_live_detail=True,
-                                               preserve_steered_tools=True)) if cmd.detail == "summary" else []
+        turns = list(materialize_history_turns(
+            events, include_live_detail=True,
+            preserve_steered_tools=True, preserve_block_order=True,
+        )) if cmd.detail == "summary" else []
         for row in turns:
             row.pop("forkPointId", None)
             row.pop("checkpointId", None)
@@ -1955,7 +1957,8 @@ class AntigravityRuntime:
         if events is None:
             raise AcpError("detail_changed", "Gemini 详情已更新，请刷新会话。")
         page, more, older, later, newer = _turn_detail_page(
-            events, before=cmd.before, limit=cmd.limit, max_bytes=4 * 1024 * 1024)
+            events, before=cmd.before, limit=cmd.limit, max_bytes=4 * 1024 * 1024,
+            include_source_order=True)
         if cmd.before and not page:
             raise AcpError("detail_changed", "Gemini 详情已更新，请刷新会话。")
         return await self.send(TurnDetail(

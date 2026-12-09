@@ -34,6 +34,8 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   let state = "idle";
   let childRunning = false;
   let longRunningHistory = false;
+  let orderedHistory: Record<string, unknown>[] | undefined;
+  let orderedDetail: Record<string, Record<string, unknown>> | undefined;
   let historyBuild = 0;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
@@ -156,6 +158,12 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
           ] });
       }
       if (cmd.type === "get_history" && cmd.session_id === sid) {
+        if (orderedHistory) {
+          emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
+            revision: "native-history", build_seq: ++historyBuild, live_seq: seq, events: [],
+            turns: orderedHistory, has_more: false, in_progress: state !== "idle" });
+          return;
+        }
         if (longRunningHistory) {
           const turns = Array.from({ length: 24 }, (_, index) => ({
             id: `engine-switch-${index}`, prompt: `历史消息 ${index}`,
@@ -176,6 +184,11 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
             done: true, doneTs: Date.now(),
             tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
             blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
+      }
+      if (cmd.type === "get_turn_detail" && cmd.session_id === sid && orderedDetail) {
+        const detail = orderedDetail[String(cmd.before ?? "")];
+        if (detail) emit({ type: "turn_detail", sid, session_id: sid, turn_id: cmd.turn_id,
+          revision: "native-history", before: cmd.before, ...detail });
       }
       if (cmd.type === "get_agent_detail") {
         emit({ type: "agent_detail", sid, session_id: sid, request_id: cmd.request_id,
@@ -329,6 +342,18 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
       emit({ type: "state", state, sid, seq: ++seq });
     },
     useLongRunningHistory: () => { longRunningHistory = true; state = "running"; },
+    replayNarrative: (...events: Record<string, unknown>[]) => {
+      for (const event of events) {
+        if (typeof event.state === "string") state = event.state;
+        emit({ sid, seq: ++seq, ...event });
+      }
+    },
+    useOrderedHistory: (
+      turns: Record<string, unknown>[], pages: Record<string, Record<string, unknown>>,
+    ) => {
+      orderedHistory = turns;
+      orderedDetail = pages;
+    },
     ask: () => {
       const question = { header: "Gemini 工具权限", question: "File note.txt\n\n/tmp/fixture/note.txt",
         options: [{ label: "Allow once" }, { label: "Deny" }], allow_text: false };
@@ -520,6 +545,138 @@ test("Gemini expands streaming thoughts by default and honors manual collapse", 
   await expect(reasoning).not.toHaveAttribute("open", "");
   await (hasTouch ? toggle.tap() : toggle.click());
   await expect(body).toBeVisible();
+});
+
+test("Gemini keeps earlier replies in place as later thinking and tools stream", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 960 });
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-interleaved-turn";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const tool = (id: string, title: string) => ({
+    type: "tool_use", tool_use_id: id, message_id: id, tool: "read", category: "file", title, input: {},
+  });
+  const displayedOrder = () => turn
+    .locator(".assistant-answer-segment, .turn-process")
+    .evaluateAll(nodes => nodes.map(node =>
+      node.getAttribute("data-message-id") ?? node.getAttribute("data-process-detail-key")));
+  replay({ type: "user_msg", msg_id: turnId, prompt: "检查 Web 构建" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", msg_id: turnId, state: "running" },
+    ...text("first-reply", "unknown", "我先看看构建脚本。"));
+  const first = turn.locator('[data-message-id="first-reply"]');
+  const paragraph = first.locator("p");
+  await expect(first).toBeVisible();
+  await expect(turn.locator(".turn-process")).toHaveCount(0);
+  const original = await first.elementHandle();
+  const originalTop = (await paragraph.boundingBox())!.y;
+
+  replay(...text("first-thought", "thinking", "先核对配置。"), tool("read-config", "读取配置"));
+  const firstProcess = turn.locator('[data-process-detail-key="after:first-reply"]');
+  await expect(firstProcess).toContainText("先核对配置。");
+  expect(await displayedOrder()).toEqual(["first-reply", "after:first-reply"]);
+  expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
+
+  replay(...text("second-reply", "unknown", "配置已确认。我再运行检查。"),
+    ...text("second-thought", "thinking", "还要核对产物。"), tool("check-build", "核对产物"));
+  const secondProcess = turn.locator('[data-process-detail-key="after:second-reply"]');
+  await expect(secondProcess).toContainText("还要核对产物。");
+  const beforeResult = ["first-reply", "after:first-reply", "second-reply", "after:second-reply"];
+  expect(await displayedOrder()).toEqual(beforeResult);
+
+  // This result arrives during the newer group. Its tool belongs to the
+  // earlier group even if Antigravity now identifies it as background work.
+  replay({ type: "tool_result", tool_use_id: "read-config", content: "配置读取完成",
+    status: "succeeded", is_error: false, background: true });
+  await expect(firstProcess.locator(".tool-group-nm")).toContainText("个工具调用");
+  await expect(secondProcess.locator(".turn-process-label")).toContainText("正在处理");
+  expect(await displayedOrder()).toEqual(beforeResult);
+
+  replay({ type: "tool_result", tool_use_id: "check-build", content: "检查完成", status: "succeeded", is_error: false },
+    ...text("last-reply", "unknown", "核对完成。"),
+    { type: "turn_end", result: { subtype: "success", duration_ms: 1200, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(turn.locator(".ai-meta").getByRole("button", { name: "复制", exact: true })).toBeVisible();
+  expect(await displayedOrder()).toEqual([...beforeResult, "last-reply"]);
+  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+  expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
+});
+
+test("Gemini restores source order when detail pages add work around retained replies", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  const turnId = "gemini-ordered-history";
+  const prompt = "回看一次交错的构建检查";
+  const historyText = (id: string, text: string, sourceOrder: number) => ({
+    kind: "text", message_id: id, text, sourceOrder, channel: "final", done: true,
+  });
+  const historyTool = { kind: "tool", message_id: "verify", tool_use_id: "verify",
+    tool: "read", category: "file", title: "检查产物", input: {}, sourceOrder: 21, done: true };
+  const envelope = { v: PROTOCOL_VERSION, ts: 1, sid, turn_id: turnId };
+  const delta = (message_id: string, text: string, channel: string, source_order: number) => ({
+    ...envelope, type: "delta", message_id, text, channel, source_order,
+  });
+  const withUser = (...events: Record<string, unknown>[]) => [
+    { ...envelope, type: "user_msg", msg_id: turnId, prompt },
+    ...events,
+    { ...envelope, type: "turn_end", result: { subtype: "success", duration_ms: 5000, is_error: false } },
+  ];
+  relay.useOrderedHistory([
+    { id: turnId, prompt, done: true, processDetailState: "present", detailEventCount: 5,
+      blocks: [
+        historyText("a", "已经读过配置。", 2),
+        historyText("b", "找到输出目录了。", 10), historyTool,
+        historyText("c", "核对完成。", 30),
+      ] },
+  ], {
+    "": { has_more: true, oldest_cursor: "3", events: withUser(
+      delta("thought-late", "第二段之后的检查", "thinking", 15),
+      { ...envelope, ...historyTool, type: "tool_use", source_order: 21 },
+      { ...envelope, type: "tool_result", tool_use_id: "verify", content: "确认存在", is_error: false, source_order: 21 },
+      delta("c", "核对完成。", "unknown", 30),
+    ) },
+    "3": { has_more: false, has_newer: true, newer_cursor: "6", events: withUser(
+      delta("a", "已经读过配置。", "unknown", 2),
+      delta("thought-early", "第一段之后的检查", "thinking", 6),
+      delta("b", "找到输出目录了。", "unknown", 10),
+    ) },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const displayedOrder = () => turn.locator(".assistant-answer-segment, .turn-process")
+    .evaluateAll(nodes => nodes.map(node =>
+      node.getAttribute("data-message-id") ?? node.getAttribute("data-process-detail-key")));
+  const second = turn.locator('[data-process-detail-key="after:b"]');
+  const head = second.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  expect(await displayedOrder()).toEqual(["a", "b", "after:b", "c"]);
+  await (hasTouch ? head.tap() : head.click());
+  await expect(second).toContainText("第二段之后的检查");
+  expect(await displayedOrder()).toEqual(["a", "b", "after:b", "c"]);
+  const openedHeading = await head.elementHandle();
+  const earlier = second.getByRole("button", { name: "加载更早过程", exact: true });
+  await (hasTouch ? earlier.tap() : earlier.click());
+  await expect(turn.locator('[data-process-detail-key="after:a"]')).toHaveCount(1);
+  expect(await displayedOrder()).toEqual(["a", "after:a", "b", "after:b", "c"]);
+  await expect(second).toContainText("第二段之后的检查");
+  await expect(head).toHaveAttribute("aria-expanded", "true");
+  expect(await openedHeading!.evaluate(node => node.isConnected)).toBe(true);
+
+  await page.reload();
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(second).toHaveCount(1);
+  expect((await displayedOrder()).filter(item => item !== "after:a")).toEqual(["a", "b", "after:b", "c"]);
 });
 
 test("Gemini replays the completion spark once on click or tap", async ({ page, hasTouch }) => {

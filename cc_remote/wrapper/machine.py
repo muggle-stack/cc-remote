@@ -851,13 +851,17 @@ def _turn_detail_page(
     limit: int,
     max_bytes: int | None = None,
     bind_source_turn: bool = False,
+    include_source_order: bool = False,
 ) -> tuple[list[dict], bool, str | None, bool, str | None]:
     """Select a source-ordered, block-complete detail window."""
     grouped_rows: dict[str, list[dict]] = {}
+    source_order: dict[str, int] = {}
     for row in rows:
         group = _turn_detail_event_group(row)
         if group is not None:
             grouped_rows.setdefault(group, []).append(row)
+            if include_source_order:
+                source_order.setdefault(group, len(source_order))
     coalesced_groups = {
         group: _bound_turn_detail_group(
             _coalesce_turn_detail_group(group_rows),
@@ -909,6 +913,8 @@ def _turn_detail_page(
             **({"images": None} if row.get("type") == "user_msg"
                and row.get("images") else {}),
         }
+        if group in source_order:
+            wire_row["source_order"] = source_order[group]
         wire_rows.append(wire_row)
         row_bytes = len(json.dumps(
             wire_row, ensure_ascii=False, separators=(",", ":"),
