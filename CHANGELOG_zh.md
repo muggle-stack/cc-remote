@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md)
 
+## v6.0.1
+
+- 可先选择 Gemini，再按当前设备的指引完成安装。Claude、Codex 或 Gemini 缺少对应 CLI 时提示安装，DSH 未配对时只显示一次提示。
+- Claude 在判定流式文本归属期间保持正文位置，执行说明归入对应回合的过程。
+- Gemini 按原顺序显示正文和过程，历史分页也保留顺序。正文和下一组过程之间新增细分隔线。回合结束或确认等待后台子代理时，自动展开的过程会收起。
+
+Relay、Wrapper 和随 Relay 发布的 Web 均为 6.0.1，使用通信协议 v100。详见中英双语[发布说明](docs/releases/v6.0.1.md)。
+
 ## v6.0.0
 
 - 可通过 Antigravity CLI 和 ACP 启用 Gemini Code，读取原生模型、权限和命令。

@@ -2,6 +2,19 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.1
+
+- Keep Gemini selectable during device setup. Show installation guidance for
+  missing Claude, Codex, and Gemini CLIs, and show DSH pairing guidance once.
+- Keep streamed Claude replies in place while classifying process narration.
+- Keep Gemini replies and process groups in source order, including in
+  paged history. Add a thin divider after a reply that precedes a process
+  group. Collapse automatically expanded details at turn completion and
+  during confirmed waits for background subagents.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.1 and wire
+protocol v100. See the bilingual [release notes](docs/releases/v6.0.1.md).
+
 ## v6.0.0
 
 - Add Gemini Code sessions through Antigravity CLI and ACP, with native model,
