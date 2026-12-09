@@ -4,9 +4,8 @@ import { EngineIcon } from "../icons";
 
 const EngineMenu = lazy(() => import("./EngineMenu"));
 
-export function EngineSelector({ engine, antigravityAvailable, onChange }: {
+export function EngineSelector({ engine, onChange }: {
   engine: Engine;
-  antigravityAvailable?: boolean;
   onChange: (engine: Engine) => void;
 }) {
   const button = useRef<HTMLButtonElement>(null);
@@ -18,7 +17,7 @@ export function EngineSelector({ engine, antigravityAvailable, onChange }: {
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || event.repeat
           || event.shiftKey
-          || (event.key !== "1" && event.key !== "2" && event.key !== "3" && !(event.key === "4" && antigravityAvailable))) return;
+          || (event.key !== "1" && event.key !== "2" && event.key !== "3" && event.key !== "4")) return;
       if (altShortcuts
           ? !event.altKey || event.ctrlKey || event.metaKey
           : !(event.metaKey || event.ctrlKey) || event.altKey) return;
@@ -32,7 +31,7 @@ export function EngineSelector({ engine, antigravityAvailable, onChange }: {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [engine, onChange, altShortcuts, antigravityAvailable]);
+  }, [engine, onChange, altShortcuts]);
   const close = (restoreFocus: boolean) => {
     setMenu(null);
     if (restoreFocus) button.current?.focus();
@@ -53,7 +52,7 @@ export function EngineSelector({ engine, antigravityAvailable, onChange }: {
       <span className="engine-label"><EngineIcon engine={engine} />
         <span className="engine-name">{ENGINE_LABELS[engine]}</span></span>
     </button>
-    {menu !== null && <Suspense fallback={null}><EngineMenu engine={engine} antigravityAvailable={antigravityAvailable} anchor={button}
+    {menu !== null && <Suspense fallback={null}><EngineMenu engine={engine} anchor={button}
       keyboard={menu} altShortcuts={altShortcuts} onClose={close} onSelect={(next, keyboard) => {
         close(keyboard);
         if (next !== engine) onChange(next);

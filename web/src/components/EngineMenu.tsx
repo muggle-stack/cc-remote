@@ -5,9 +5,8 @@ import { EngineIcon, Icon } from "../icons";
 
 const engines: Engine[] = ["claude", "codex", "dsh", "antigravity"];
 
-export default function EngineMenu({ engine, antigravityAvailable, anchor, keyboard, altShortcuts, onClose, onSelect }: {
+export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onClose, onSelect }: {
   engine: Engine;
-  antigravityAvailable?: boolean;
   anchor: RefObject<HTMLButtonElement | null>;
   keyboard: boolean;
   altShortcuts: boolean;
@@ -57,10 +56,10 @@ export default function EngineMenu({ engine, antigravityAvailable, anchor, keybo
       event.preventDefault();
       items[next]?.focus();
     }}>
-    {engines.filter(value => value !== "antigravity" || antigravityAvailable || engine === value).map(value => <button key={value} type="button" role="menuitemradio"
+    {engines.map((value, index) => <button key={value} type="button" role="menuitemradio"
       aria-checked={value === engine} tabIndex={-1} className="engine-menu-item"
-      aria-keyshortcuts={altShortcuts ? `Alt+${engines.indexOf(value) + 1}`
-        : `Meta+${engines.indexOf(value) + 1} Control+${engines.indexOf(value) + 1}`}
+      aria-keyshortcuts={altShortcuts ? `Alt+${index + 1}`
+        : `Meta+${index + 1} Control+${index + 1}`}
       onClick={event => onSelect(value, event.detail === 0)}>
       <EngineIcon engine={value} size={18} />
       <span>{ENGINE_LABELS[value]}</span>

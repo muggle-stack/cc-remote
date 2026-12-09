@@ -69,6 +69,7 @@ interface Props {
   onEditConsumed?: () => void;
   dshCommands?: DshCommandInfo[];
   antigravity?: { options: AntigravityOption[]; commands: NativeCommandInfo[]; error?: string | null };
+  geminiSetup?: "checking" | "offline" | "unavailable";
   dshPresets?: DshPreset[];
   dshPermissions?: DshPermissionOption[];
   dshPreset?: string | null;
@@ -218,7 +219,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickModel, onPickEffort, onPickAutoCompact, onPickClaudeProfile, onRequestModels,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
-  antigravity, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
+  antigravity, geminiSetup, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
   onSend, draftKey, draftStore, voiceEnabled, snowEffect, antigravityQuota, onAntigravityQuotaOpen }: Props) {
   const [quotaOpen, setQuotaOpen] = useState(false);
   useEffect(() => {
@@ -292,7 +293,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   useEffect(() => {
     if (engine === "dsh" && skillsOnline && !skillsError && dshCommands === undefined) onRequestSkills?.();
   }, [engine, skillsOnline, skillsError, dshCommands, onRequestSkills]);
-  const commandToken = slashToken(text);
+  const commandToken = geminiSetup ? null : slashToken(text);
   const commandMatches = commandToken === null ? [] : [...matchCommands(commandToken, engine, space, antigravity?.commands),
     ...(engine === "dsh" ? dshCommandMatches(commandToken, {commands: dshCommands ?? [], agent_preset: dshPreset}) : [])];
   // Work gets a private cwd only when created; the Code cwd cannot describe it.
@@ -401,7 +402,13 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   const selectedProfileWarning = selectedProfileMissing
     ? `所选 ${engine === "codex" ? "Codex" : "Claude"} 账号已移除，请重新选择。`
     : selectedAccountProfile?.error ?? null;
-  const canSend = !(engine === "dsh" && (dshError || !dshPresets.some(p => p.id === dshPreset && p.available))) && (text.trim().length > 0 || hasAttachments || pastes.length > 0)
+  const geminiNotice = geminiSetup === "checking" ? "正在检查此设备的 Gemini 状态…"
+    : geminiSetup === "offline" ? "设备连接中断，连接恢复后可使用 Gemini。"
+      : geminiSetup === "unavailable" ? "此设备的 Gemini 尚未就绪。请检查是否安装了 Antigravity CLI（agy），并确认 Wrapper 已启用 Gemini。"
+        : antigravity?.error;
+  const canSend = !geminiSetup
+    && !(engine === "dsh" && (dshError || !dshPresets.some(p => p.id === dshPreset && p.available)))
+    && (text.trim().length > 0 || hasAttachments || pastes.length > 0)
     && !creating && !importing && !selectedProfileMissing;
   const modelList = modelsFor(engine, catalog);
   const effectiveModel = model ?? defaultModel;
@@ -495,6 +502,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const submitPrompt = (value: string, mode = collaborationMode, permission = permissionMode): boolean => {
+    if (geminiSetup) return false;
     const raw = value.trim();
     const composed = composePastePrompt(pastes, raw, isGeminiGoalCommand(engine, raw));
     if (!composed.ok) {
@@ -678,7 +686,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const send = (value = taRef.current?.value ?? text) => {
-    if (creating || importingRef.current || selectedProfileMissing) return;
+    if (creating || importingRef.current || selectedProfileMissing || geminiSetup) return;
     const route = routeComposerInput(value, engine, space);
     if (route.kind === "empty") return;
     if (route.kind === "blocked") { setAutoCompactNotice(route.message); return; }
@@ -902,7 +910,8 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             {cwdButton}
             {profileWarning}
             {engine === "dsh" && dshError && <p role="alert" className="newchat-profile-error">{dshError}</p>}
-            {antigravity?.error && <p role="alert" className="newchat-profile-error">{antigravity.error}</p>}
+            {geminiNotice && <p role={geminiSetup === "checking" ? "status" : "alert"}
+              className={`newchat-profile-error${geminiSetup === "checking" ? " is-checking" : ""}`}>{geminiNotice}</p>}
           </div>
         )}
 
@@ -1000,7 +1009,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             )}
             <button type="button" className="hint-ctl"
               onClick={() => { onRequestModels?.(); setSheetKind("models"); }}
-              title="选择模型" disabled={creating || importing || !onPickModel}>
+              title="选择模型" disabled={creating || importing || !onPickModel || !!geminiSetup}>
               <span title={modelLabel}>{space === "code"
                 ? displayModel(effectiveModel, modelList) ?? "本机默认" : modelLabel}</span>
             </button>
@@ -1021,7 +1030,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
                   serviceTier: tier, serviceTierScope: speedScope,
                 })} />
             )}
-            {space === "code" && engine === "antigravity" && (
+            {space === "code" && engine === "antigravity" && !geminiSetup && (
               <UsageMeter engine="antigravity" report={null} open={quotaOpen}
                 antigravityQuota={antigravityQuota} model={displayModel(effectiveModel, modelList)}
                 onRefresh={onAntigravityQuotaOpen}

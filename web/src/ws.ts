@@ -2102,6 +2102,11 @@ export class RelayWs {
         if (msg.type === "error" && msg.request_id) {
           const listedRequest = this.pendingListOwnershipByRequest.get(
             msg.request_id);
+          if (msg.code === "gemini_unavailable" && listedRequest?.readOnly
+              && listedRequest.ownership.engine === "antigravity"
+              && this.acceptsOwnership(listedRequest.ownership, socketGeneration)) {
+            eventOwnership = listedRequest.ownership;
+          }
           if (msg.code === "busy" && listedRequest?.readOnly) {
             // A temporary catalog guard is a deferred background read. Keep
             // the current sidebar/focus intact and retry only this surface;

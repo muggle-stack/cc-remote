@@ -23,7 +23,7 @@ const options = (model: string, mode: string, effort = "low"): AntigravityOption
   ] } satisfies AntigravityOption] : []),
 ];
 
-async function mockRelay(page: Page, enabled: boolean, withSessionMessage = false, emptyGeminiHistory = false) {
+async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMessage = false, emptyGeminiHistory = false) {
   const seen: Record<string, unknown>[] = [];
   let emit = (_event: Record<string, unknown>) => {};
   let created = withSessionMessage || emptyGeminiHistory;
@@ -75,7 +75,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
           connected = true;
           emit({ type: "wrapper_reconnected", generation: "current-wrapper" });
         }
-        if (cmd.discover_engines) emit({ type: "antigravity_availability", enabled });
+        if (cmd.discover_engines && enabled !== undefined) emit({ type: "antigravity_availability", enabled });
         if (created) { snapshot(); controls(); }
       }
       if (cmd.type === "list_sessions") {
@@ -86,6 +86,10 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
             : withSessionMessage && cmd.engine === "codex"
               ? [{ session_id: messageReceiver, engine: "codex", space: "code", state: "idle", cwd: "/tmp",
                 summary: "Codex receiver" }] : [] });
+        if (cmd.engine === "antigravity" && enabled === false) {
+          emit({ type: "error", code: "gemini_unavailable",
+            message: "此设备未启用 Gemini 或没有安装 agy。", request_id: cmd.cmd_id });
+        }
       }
       if (cmd.type === "get_models" && cmd.engine === "antigravity") {
         const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : "neon"));
@@ -209,6 +213,14 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   });
   return {
     seen,
+    setAvailability: (value: boolean) => {
+      enabled = value;
+      emit({ type: "antigravity_availability", enabled });
+    },
+    reconnectWrapper: () => {
+      enabled = undefined;
+      emit({ type: "wrapper_reconnected", generation: "replacement-wrapper" });
+    },
     readyCodexReceiver: () => emit({
       type: "snapshot", sid: messageReceiver, cc_session_id: messageReceiver, state: "idle",
       tail_text: "", cwd: "/tmp", generation: "current-wrapper", seq: ++seq,
@@ -330,13 +342,62 @@ test("Gemini deletes a conversation after the wrapper confirms the updated list"
   await expect(page.locator(".newchat-input")).toBeVisible();
 });
 
-test("Gemini is hidden on a device without Antigravity enabled", async ({ page }) => {
+test("Gemini stays selectable while the device needs setup", async ({ page }) => {
   const relay = await mockRelay(page, false);
   await page.goto("/");
-  await expect.poll(() => relay.seen.some(cmd => cmd.type === "hello")).toBe(true);
+  await expect(page.locator(".newchat-input")).toBeVisible();
   await page.getByRole("button", { name: "切换新会话引擎" }).click();
-  await expect(page.getByRole("menuitemradio", { name: "Codex" })).toBeVisible();
-  await expect(page.getByRole("menuitemradio", { name: "Gemini" })).toHaveCount(0);
+  const gemini = page.getByRole("menuitemradio", { name: "Gemini", exact: true });
+  await expect(gemini).toBeVisible();
+  await gemini.click();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
+  await expect(page.locator(".newchat-greet .engine-brand-icon.antigravity")).toBeVisible();
+  const setup = page.getByRole("alert").filter({ hasText: /Antigravity CLI.*Wrapper/ });
+  await expect(setup).toBeVisible();
+  await expect(page.getByRole("button", { name: "状态详情：操作未完成" })).toHaveCount(0);
+  const input = page.locator(".newchat-input");
+  const start = page.getByRole("button", { name: "开始", exact: true });
+  const draft = "保留 Gemini 草稿";
+  await input.fill(draft);
+  await expect(start).toBeDisabled();
+  await input.press("Enter");
+  await expect(input).toHaveValue(draft);
+  expect(relay.seen.filter(cmd => cmd.type === "new_session" || cmd.type === "get_antigravity_quota"
+    || (cmd.type === "get_models" && cmd.engine === "antigravity"))).toEqual([]);
+
+  relay.setAvailability(true);
+  await expect(setup).toHaveCount(0);
+  await expect(start).toBeEnabled();
+  await expect(input).toHaveValue(draft);
+  await input.press("Enter");
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "new_session")).toMatchObject([
+    { engine: "antigravity", prompt: draft },
+  ]);
+});
+
+test("Gemini waits for a fresh availability check after Wrapper reconnect", async ({ page }) => {
+  const relay = await mockRelay(page, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  const gemini = page.getByRole("menuitemradio", { name: "Gemini", exact: true });
+  const shortcuts = await gemini.getAttribute("aria-keyshortcuts");
+  await page.keyboard.press(shortcuts === "Alt+4" ? "Alt+4" : "Control+4");
+  const input = page.locator(".newchat-input");
+  const start = page.getByRole("button", { name: "开始", exact: true });
+  await expect(page.locator(".newchat-greet .engine-brand-icon.antigravity")).toBeVisible();
+  await input.fill("在重连后继续写");
+  await expect(start).toBeEnabled();
+
+  relay.reconnectWrapper();
+  await expect(page.getByRole("status").filter({ hasText: "正在检查此设备的 Gemini 状态" })).toBeVisible();
+  await expect(start).toBeDisabled();
+  await input.press("Enter");
+  expect(relay.seen.filter(cmd => cmd.type === "new_session")).toEqual([]);
+
+  relay.setAvailability(false);
+  await expect(page.getByRole("alert").filter({ hasText: /Antigravity CLI.*Wrapper/ })).toBeVisible();
+  await expect(start).toBeDisabled();
+  await expect(input).toHaveValue("在重连后继续写");
 });
 
 test("Gemini preserves a goal draft when the selected workspace refuses a new session", async ({ page, hasTouch }) => {

@@ -1308,8 +1308,15 @@ export default function App() {
     && !knownClaudeProfileIds.has(newChatClaudeProfileId);
   const newChatProfileId = engine === "codex"
     ? newChatCodexProfileId : newChatClaudeProfileId;
+  const geminiReady = ownsDeviceState && state.connState === "connected"
+    && state.wrapperOnline && state.antigravityAvailable === true;
+  const geminiOffline = state.connState === "disconnected"
+    || (!state.wrapperOnline && state.wrapperConnection === "offline");
+  const geminiSetup = engine !== "antigravity" || geminiReady ? undefined
+    : geminiOffline ? "offline"
+      : ownsDeviceState && state.antigravityAvailable === false ? "unavailable" : "checking";
   const newChatAntigravityModel = engine === "antigravity" ? state.newChat?.model : undefined;
-  const antigravityCatalog = engine === "antigravity" && state.antigravityCatalog?.cwd === newChatCwd
+  const antigravityCatalog = engine === "antigravity" && geminiReady && state.antigravityCatalog?.cwd === newChatCwd
     && (state.antigravityCatalog?.model ?? null) === (newChatAntigravityModel ?? null)
     ? state.antigravityCatalog : undefined;
   const newChatCatalogScopeKey = modelCatalogScopeKey(
@@ -1346,9 +1353,8 @@ export default function App() {
   const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
   const turnPins = usePinnedTurns(pinScope, pinSources, focusedEngine);
   useEffect(() => {
-    if (authed && ownsDeviceState && engine === "antigravity"
-        && state.connState === "connected" && state.wrapperOnline) requestGeminiQuota();
-  }, [authed, ownsDeviceState, engine, state.connState, state.wrapperOnline, requestGeminiQuota]);
+    if (authed && engine === "antigravity" && geminiReady) requestGeminiQuota();
+  }, [authed, engine, geminiReady, requestGeminiQuota]);
   useEffect(() => {
     if (space !== "code" || state.connState !== "connected" || !state.wrapperOnline) return;
     if (!historyView.turns.some((turn) => turn.sourceThreadId?.startsWith("ccr:")
@@ -2221,7 +2227,7 @@ export default function App() {
   useEffect(() => {
     if (newChatCwd === null || state.connState !== "connected"
         || !state.wrapperOnline || newChatCodexProfileMissing
-        || newChatClaudeProfileMissing) return;
+        || newChatClaudeProfileMissing || geminiSetup) return;
     const request = newChatCatalogRequest(
       engine, space, newChatCwd,
       newChatCodexProfileId, newChatClaudeProfileId);
@@ -2231,6 +2237,7 @@ export default function App() {
       request.codexProfileId, request.claudeProfileId, undefined, newChatAntigravityModel);
   }, [
     engine,
+    geminiSetup,
     newChatAntigravityModel,
     newChatCwd,
     newChatClaudeProfileId,
@@ -2524,8 +2531,7 @@ export default function App() {
   // Engine and Work/Code switches are navigation. Each surface restores the
   // session that was last open there instead of silently starting a new one.
   const toggleEngine = useCallback((nextEngine: Engine) => {
-    if (nextEngine === engine || (nextEngine === "antigravity" && !state.antigravityAvailable)
-        || !confirmArtifactDiscard()) return;
+    if (nextEngine === engine || !confirmArtifactDiscard()) return;
     cancelPendingNotificationTarget();
     const nextSpace = spacesByEngineRef.current[nextEngine];
     pendingCreateRef.current = null;
@@ -2540,14 +2546,8 @@ export default function App() {
     setEngine(nextEngine);
     setSpace(nextSpace);
     if (isMobile()) setSidebarOpen(false);
-  }, [engine, state.antigravityAvailable, confirmArtifactDiscard, cancelPendingNotificationTarget,
+  }, [engine, confirmArtifactDiscard, cancelPendingNotificationTarget,
     prepareSurfaceSwitch, setSidebarOpen]);
-
-  // A saved Gemini view can be restored after reconnect. A different device
-  // must confirm its own opt-in before showing the engine as selectable.
-  useEffect(() => {
-    if (engine === "antigravity" && state.antigravityAvailable === false) toggleEngine("claude");
-  }, [engine, state.antigravityAvailable, toggleEngine]);
 
   const switchSpace = (next: Space) => {
     if ((isCodeOnlyEngine(engine) && next !== "code") || next === space || !confirmArtifactDiscard()) return;
@@ -4177,7 +4177,7 @@ export default function App() {
             }
           }
           if (msg.type === "wrapper_reconnected") {
-            if (engineRef.current === "antigravity") requestGeminiQuota(ws);
+            resetGeminiQuota();
             skillCatalogsRef.current = {};
             setSkillCatalogs({});
             setSkillCatalogErrors({});
@@ -5609,7 +5609,7 @@ export default function App() {
                             permissionProfile?: string,
                             webSearch?: CodexWebSearchMode,
                             serviceTier?: CodexServiceTier, nativeMode?: string): boolean => {
-    if (!wsRef.current || !state.newChat || newChatCodexProfileMissing
+    if (geminiSetup || !wsRef.current || !state.newChat || newChatCodexProfileMissing
         || newChatClaudeProfileMissing
         || restoringSurfaceScope === activeScopeKey) {
       return false;
@@ -6598,7 +6598,7 @@ export default function App() {
             <Icon name="devices" size={18} />
             <span>{activeDevice?.label ?? machineId}</span><i />
           </button>
-          <EngineSelector engine={engine} antigravityAvailable={state.antigravityAvailable} onChange={toggleEngine} />
+          <EngineSelector engine={engine} onChange={toggleEngine} />
           <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="settings" /></span>}><HeaderMenu
             engine={engine}
             appearance={appearance}
@@ -6616,7 +6616,7 @@ export default function App() {
               if (pinsShowing) hidePinnedTurns();
               setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "subagents" } });
             } : undefined}
-            onOpenGeminiAuth={engine === "antigravity" && activeDeviceOnline ? () => {
+            onOpenGeminiAuth={engine === "antigravity" && geminiReady ? () => {
               const request = wsRef.current?.sendAntigravityAuth() ?? null;
               setGeminiLogin({ device: machineId, request, starting: false, methods: [],
                 error: request ? null : "暂时无法连接 Gemini 运行设备。" });
@@ -6643,7 +6643,7 @@ export default function App() {
                       : "本机 agy 未提供浏览器登录。可在运行设备上执行 agy acp --login。")}
               </p>
               {geminiLogin.methods.map(method => <button key={method} type="button" className="cmd"
-                disabled={!!geminiLogin.request || !activeDeviceOnline}
+                disabled={!!geminiLogin.request || !geminiReady}
                 onClick={() => {
                   const request = wsRef.current?.sendAntigravityAuth(method) ?? null;
                   if (request) resetGeminiQuota();
@@ -6675,6 +6675,7 @@ export default function App() {
             dshPresets={state.dshPresets} dshPermissions={state.dshPermissions}
             dshError={state.dshError}
             antigravity={antigravityCatalog}
+            geminiSetup={geminiSetup}
             antigravityQuota={geminiQuota} onAntigravityQuotaOpen={requestGeminiQuota}
             dshPreset={newChatDshPreset}
             onPickDshPreset={value => setDshPresetSelection({ scope: activeScopeKey, value })}
@@ -6705,7 +6706,7 @@ export default function App() {
                 setSkillCatalogErrors(current => ({ ...current, [newChatSkillCatalogKey]: true }));
               }
             }}
-            onRequestModels={() => wsRef.current?.sendGetModels(
+            onRequestModels={geminiSetup ? undefined : () => wsRef.current?.sendGetModels(
               engine, (engine === "claude" || engine === "antigravity") && space === "code" ? state.newChat?.cwd : undefined,
               newChatCodexProfileId, newChatClaudeProfileId, undefined, newChatAntigravityModel)}
             model={state.newChat.model}

@@ -2646,6 +2646,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         // A reconnect may land on a restarted relay with no wrapper. Wait for
         // replay/snapshot proof before allowing background queue removal.
         wrapperOnline: action.connState === "connected" ? state.wrapperOnline : false,
+        antigravityAvailable: action.connState === "connected" ? state.antigravityAvailable : undefined,
         wrapperConnection: action.connState === "connected" ? "syncing" : undefined,
         // Pagination waiters are frozen to one underlying socket generation.
         // Keep the authoritative live runtime, but reopen deep history from its
@@ -5495,6 +5496,7 @@ function reduceEvent(
         ...state,
         runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false,
+        antigravityAvailable: undefined,
         banner: "machine offline — waiting for reconnect",
         wrapperConnection: "offline",
         historyBrowse: null,
@@ -5506,6 +5508,7 @@ function reduceEvent(
       // client's Hello replay/snapshot before draining any queued turns.
       return { ...state, runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false, wrapperConnection: "syncing",
+        antigravityAvailable: undefined,
         banner: "machine reconnected — syncing…" };
     case "diff_report":
       if (!state.artifact || state.artifact.file !== e.file
@@ -6315,6 +6318,9 @@ function reduceEvent(
         rt.loading = rt.historyInvalidated;
       }, true), wrapperOnline: true };
     case "error": {
+      // The new-chat setup hint already covers this read on an unconfigured device.
+      if (e.code === "gemini_unavailable" && ownership?.engine === "antigravity"
+          && state.antigravityAvailable === false) return state;
       // The relay has not accepted/rejected the command yet: reliable commands
       // stay in the outbox and will be retried when the wrapper returns. Keep the
       // optimistic turn pending instead of falsely marking it failed.
@@ -6323,6 +6329,7 @@ function reduceEvent(
           ...state,
           runtimes: resetRuntimeSync(state.runtimes),
           wrapperOnline: false,
+          antigravityAvailable: undefined,
           banner: "设备离线，正在等待重新连接…",
           wrapperConnection: "offline",
           historyBrowse: null,
