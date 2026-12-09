@@ -301,8 +301,7 @@ def build_bundle(
             _copy_tree(root / "integrations" / "dsh", staging / "integrations" / "dsh")
             for filename in ("__init__.py", "__main__.py", "server.py", "LICENSE"):
                 _copy_file(root / _BROWSER_PLUGIN / filename, staging / _BROWSER_PLUGIN / filename)
-            if system == "darwin":
-                _copy_tree(root / _BROWSER_PLUGIN / "extension", staging / _BROWSER_PLUGIN / "extension")
+            _copy_tree(root / _BROWSER_PLUGIN / "extension", staging / _BROWSER_PLUGIN / "extension")
             _copy_file(
                 web_dist / "presentation-preview.html",
                 staging / "share" / "cc-remote" / "presentation-preview.html",

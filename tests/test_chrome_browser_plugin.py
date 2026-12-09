@@ -37,7 +37,7 @@ def test_store_origin_is_explicit_and_exact():
         server.extension_origins("*")
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="The browser host installer targets macOS")
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="The browser host uses macOS or Linux")
 def test_install_can_add_a_store_id_to_its_existing_registration():
     with TemporaryDirectory(prefix="ccr-browser-host-", dir="/tmp") as directory:
         root = Path(directory)
@@ -53,6 +53,30 @@ def test_install_can_add_a_store_id_to_its_existing_registration():
         with pytest.raises(ValueError, match="already registered"):
             server.install(state, chrome, store_id="b" * 32)
         assert path.read_bytes() == registered
+
+
+@pytest.mark.parametrize(("environment", "data_dir"), [
+    ({}, ".config/google-chrome"),
+    ({"XDG_CONFIG_HOME": "xdg"}, "xdg/google-chrome"),
+    ({"XDG_CONFIG_HOME": "xdg", "CHROME_CONFIG_HOME": "chrome-config"}, "chrome-config/google-chrome"),
+    ({"CHROME_CONFIG_HOME": "chrome-config", "CHROME_USER_DATA_DIR": "custom-profile"}, "custom-profile"),
+])
+def test_linux_registers_and_discovers_chrome_native_host(monkeypatch, environment, data_dir):
+    with TemporaryDirectory(prefix="ccr-browser-linux-", dir="/tmp") as directory:
+        home = Path(directory)
+        monkeypatch.setattr(server.sys, "platform", "linux")
+        monkeypatch.setenv("HOME", str(home))
+        for variable in ("XDG_CONFIG_HOME", "CHROME_CONFIG_HOME", "CHROME_USER_DATA_DIR"):
+            monkeypatch.delenv(variable, raising=False)
+        for variable, value in environment.items():
+            monkeypatch.setenv(variable, str(home / value))
+
+        state = server.default_state_dir()
+        assert server.installed_state() is None
+        server.install(state)
+        manifest = home / data_dir / "NativeMessagingHosts" / f"{server.HOST}.json"
+        assert json.loads(manifest.read_text())["path"] == str(state / "native-host")
+        assert server.installed_state() == state
 
 
 @pytest.mark.asyncio

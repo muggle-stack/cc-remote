@@ -1,23 +1,23 @@
 # cc-remote Browser
 
-一个独立的本地 MCP 插件。Agent 在你已登录的 Chrome 用户资料中使用自己的后台任务标签页，可以读、点、填、滚动和返回。扩展使用 MIT 许可。插件运行在浏览器所在的 Mac 上，并通过 Chrome Native Messaging 连接到本机；MCP 客户端可以用标准 stdio 启动它。
+一个独立的本地 MCP 插件。Agent 在你已登录的 Chrome 用户资料中使用自己的后台任务标签页，可以读、点、填、滚动和返回。扩展使用 MIT 许可。插件与浏览器在同一台 macOS 或 Linux 设备上运行，通过 Chrome Native Messaging 连接。MCP 客户端通过标准 stdio 启动它。
 
 ## 安装
 
-在 Mac 上安装 Python 3.11+、Chrome 106+ 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。从这个仓库的根目录执行：
+在 macOS 或 Linux 上安装 Python 3.11+、Chrome 106+ 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。从这个仓库的根目录执行：
 
 ```sh
 uv tool install ./plugins/cc_remote_browser
 cc-remote-browser install
 ```
 
-`install` 会输出 Chrome 扩展目录以及 MCP 启动器的绝对路径。
+`install` 会输出 Chrome 扩展目录以及 MCP 启动器的绝对路径。Linux 默认注册到 Google Chrome 的用户数据目录。使用 Chromium 或独立的 Chrome 数据目录时，用 `install --chrome-data-dir /absolute/path` 指定浏览器实际使用的目录。
 
 1. 在目标 Chrome 用户资料打开 `chrome://extensions`，开启「开发者模式」，点「加载已解压的扩展程序」，选择输出的扩展目录。
-2. 打开 **cc-remote Browser**，在「网站访问」授权站点，再点「连接」。每个 Chrome 资料保存自己的授权和浏览器登录态。同一台 Mac 的默认本机桥可连接一个资料；切换时先在原资料断开，再连接目标资料。
+2. 打开 **cc-remote Browser**，在「网站访问」授权站点，再点「连接」。每个 Chrome 资料保存自己的授权和浏览器登录态。同一个本机桥可连接一个资料。切换时先在原资料断开，再连接目标资料。
 3. 按下面的方式注册 MCP，使用安装器输出的启动器路径。
 
-从 cc-remote 的 Mac Wrapper 安装可直接执行 `.venv/bin/python -m cc_remote.chrome_browser install`。已有的命令仍指向同一插件。Gemini Code 在下次建立连接时会由 Wrapper 挂载插件。[cc-remote 使用说明](../../docs/chrome-browser.md)
+从 cc-remote 的 Wrapper 安装目录可直接执行 `.venv/bin/python -m cc_remote.chrome_browser install`。Gemini Code 在下次建立连接时会由 Wrapper 挂载插件。[cc-remote 使用说明](../../docs/chrome-browser.md)
 
 ## 接入 Agent
 
