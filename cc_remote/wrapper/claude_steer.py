@@ -95,19 +95,20 @@ async def apply_echo(machine, ctx, message, native_id):
     if directory and directory not in ctx.claude_steer_attachment_dirs:
         ctx.claude_steer_attachment_dirs.append(directory)
     if cancelled:
-        return Error(code=ERR_NOT_STEERABLE, msg_id=cancelled["id"],
-                     message="本次引导已取消。")
+        return [Error(code=ERR_NOT_STEERABLE, msg_id=cancelled["id"],
+                      message="本次引导已取消。")]
     if not metadata or not native_id:
-        return None
+        return []
     ctx.active_msg_id = metadata["id"]
     if hasattr(ctx.sdk, "service_turn_metadata"):
         ctx.sdk.service_turn_metadata = metadata
-    ctx.translator.rebind_turn(ctx.active_msg_id)
+    previous_response = ctx.translator.rebind_turn(ctx.active_msg_id)
     await machine._remember_claude_client_message_id(
         ctx, native_id, emit_binding=False)
-    return TurnSteered(msg_id=metadata["id"], turn_id=native_id,
-                       prompt=metadata["prompt"], images=metadata.get("images"),
-                       files=metadata.get("files"))
+    return [*previous_response, TurnSteered(
+        msg_id=metadata["id"], turn_id=native_id, prompt=metadata["prompt"],
+        images=metadata.get("images"), files=metadata.get("files"),
+    )]
 
 
 def adopt(machine, ctx, metadata):

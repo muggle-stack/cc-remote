@@ -725,11 +725,10 @@ class StreamTranslator:
         self._image_reads: dict[str, tuple[str, str | None]] = {}
         self._plan_item_id: str | None = None
         self._plan_tools: dict[str, str] = {}
-        # stop_reason can be null even for Claude's true final text. Keep the
-        # last top-level no-tool candidate until the authoritative successful
-        # Result boundary, where a second AssistantMsgEnd can reclassify the
-        # existing UI block without repeating its content.
-        self._ambiguous_final_mid: str | None = None
+        # Keep the last unclassified top-level text visible as an answer
+        # while waiting for a tool, a later response, or the Result boundary.
+        # Retain its exact message and turn ids so reclassification adds no text.
+        self._pending_answer: tuple[str, str | None] | None = None
         self._has_final_text = False
         # Claude Code can continue its own loop after a mid-response provider
         # error. Its synthetic "API Error:" row becomes the final answer only
@@ -748,15 +747,25 @@ class StreamTranslator:
         self._usage_message: tuple[str, str | None] | None = None
         self._usage_rebound = False
 
-    def rebind_turn(self, turn_id: str) -> None:
+    def rebind_turn(self, turn_id: str) -> list[AssistantMsgEnd]:
         """Advance at a native input echo while retaining unfinished item owners."""
+        events = self._resolve_pending_answer("commentary")
         self._usage_rebound = True
         self.turn_id = turn_id
-        self._ambiguous_final_mid = None
         self._api_error_final_mid = None
         self._has_final_text = False
         self._last_assistant_uuid = None
         self._last_user_uuid = None
+        return events
+
+    def _resolve_pending_answer(
+        self, channel: Literal["commentary", "final"],
+    ) -> list[AssistantMsgEnd]:
+        if self._pending_answer is None:
+            return []
+        message_id, turn_id = self._pending_answer
+        self._pending_answer = None
+        return [AssistantMsgEnd(message_id=message_id, turn_id=turn_id, channel=channel)]
 
     def _remember_turn(self, item_id: str, parent_id: str | None = None) -> str | None:
         turn = (self.item_turns.get(item_id)
@@ -853,7 +862,6 @@ class StreamTranslator:
     def _emit_tool_use(self, events: list, block: ToolUseBlock | ServerToolUseBlock,
                        message_id: str, parent_id: str | None,
                        server_tool: bool = False) -> None:
-        self._ambiguous_final_mid = None
         tool_id = _wire_id(block.id, "tool")
         if not self._admit_tool_item(tool_id, events):
             return
@@ -947,8 +955,9 @@ class StreamTranslator:
                           agent_terminal: bool | None = None,
                           agent_status: str | None = None,
                           native_result: dict | None = None) -> None:
-        self._ambiguous_final_mid = None
         tool_id = _wire_id(tool_use_id, "tool")
+        if not self._background_for_turn(self.item_turns.get(tool_id)):
+            events.extend(self._resolve_pending_answer("commentary"))
         # Fail closed for a result whose ToolUse was omitted/never observed. In
         # particular, treating an unknown MCP result as a generic tool result
         # would bypass _safe_result_content and expose its opaque `_meta` fields.
@@ -1208,20 +1217,21 @@ class StreamTranslator:
         )
         if api_error:
             text_channel = "commentary"
-            self._ambiguous_final_mid = None
         elif not msg.parent_tool_use_id:
             self._api_error_final_mid = None
         ambiguous_candidate = (
-            not self._has_final_text and not has_tool_activity
+            not api_error and not self._has_final_text and not has_tool_activity
             and msg.stop_reason is None and has_visible_text
         )
-        if has_tool_activity:
-            self._ambiguous_final_mid = None
-        if text_channel == "final" and has_visible_text:
-            self._has_final_text = True
-            self._ambiguous_final_mid = None
         parent = (_wire_id(msg.parent_tool_use_id, "tool")
                   if msg.parent_tool_use_id else None)
+        parent_turn = self.item_turns.get(parent) if parent else None
+        if (has_tool_activity or has_visible_text) and not self._background_for_turn(parent_turn):
+            events.extend(self._resolve_pending_answer("commentary"))
+        if ambiguous_candidate:
+            text_channel = "unknown"
+        if text_channel == "final" and has_visible_text:
+            self._has_final_text = True
         assembled_lengths = {"thinking": 0, "text": 0}
 
         for block in blocks:
@@ -1261,9 +1271,9 @@ class StreamTranslator:
         candidate_mid = (
             self._message_ids.get("text") if ambiguous_candidate else None)
         api_error_mid = self._message_ids.get("text") if api_error else None
-        self._finish_message(events, text_channel, msg.uuid)
         if candidate_mid is not None:
-            self._ambiguous_final_mid = candidate_mid
+            self._pending_answer = (candidate_mid, self._message_turn_id)
+        self._finish_message(events, text_channel, msg.uuid)
         if api_error_mid is not None:
             self._api_error_final_mid = api_error_mid
         return events
@@ -1301,8 +1311,6 @@ class StreamTranslator:
                 events.append(return_receipt(event, f"claude:{task_id}",
                     event.item_id if event.kind == "agent" else None))
         content = msg.content if isinstance(msg.content, list) else []
-        has_tool_result = any(isinstance(block, (
-            ToolResultBlock, ServerToolResultBlock)) for block in content)
         replayed_id = replayed_user_message_id(msg)
         if replayed_id is not None:
             self._last_user_uuid = replayed_id
@@ -1321,8 +1329,6 @@ class StreamTranslator:
         else:
             duration_ms = None
         summary = _short_text(" · ".join(summary_bits), 64 * 1024) if summary_bits else None
-        if has_tool_result:
-            self._ambiguous_final_mid = None
         for block in content:
             if isinstance(block, ToolResultBlock):
                 raw_status = result_meta.get("status")
@@ -1352,9 +1358,9 @@ class StreamTranslator:
                        or data.get("toolUseId"))
         if not tool_id_raw:
             return []
-        self._ambiguous_final_mid = None
         tool_id = _wire_id(tool_id_raw, "tool")
-        events: list = []
+        events = (self._resolve_pending_answer("commentary")
+                  if not self._background_for_turn(self.item_turns.get(tool_id)) else [])
         if not self._admit_tool_item(tool_id, events):
             return events
         if subtype == "bash_progress":
@@ -1378,7 +1384,7 @@ class StreamTranslator:
             progress, _ = bounded_text(
                 progress, min(self.tool_result_max, _MAX_TOOL_DELTA_CHARS))
             if progress == self._tool_last_progress.get(tool_id):
-                return []
+                return events
             self._tool_last_progress[tool_id] = progress
             emitted = events + self._queue_tool_delta(
                 tool_id, "progress", progress)
@@ -1395,7 +1401,6 @@ class StreamTranslator:
         summary = data.get("summary")
         if not isinstance(summary, str) or not summary:
             return []
-        self._ambiguous_final_mid = None
         summary, _ = bounded_text(
             summary, min(self.tool_result_max, _MAX_TOOL_DELTA_CHARS))
         ids = (data.get("preceding_tool_use_ids")
@@ -1410,6 +1415,8 @@ class StreamTranslator:
         for value in ids[:64]:
             if value:
                 tool_id = _wire_id(value, "tool")
+                if not self._background_for_turn(self.item_turns.get(tool_id)):
+                    events.extend(self._resolve_pending_answer("commentary"))
                 if self._admit_tool_item(tool_id, events):
                     events.extend(self._queue_tool_delta(
                         tool_id, "summary", summary))
@@ -1694,11 +1701,8 @@ class StreamTranslator:
             if not self._usage_rebound and not msg.is_error:
                 events.extend(self._usage.replace(self.turn_id,
                     native_usage(msg.usage, "claude")))
-            if (not msg.is_error and not self._has_final_text
-                    and self._ambiguous_final_mid is not None):
-                events.append(AssistantMsgEnd(
-                    message_id=self._ambiguous_final_mid,
-                    turn_id=self.turn_id, channel="final"))
+            events.extend(self._resolve_pending_answer(
+                "commentary" if msg.is_error else "final"))
             if self._api_error_final_mid is not None:
                 # Nothing followed the provider error: it is the turn's
                 # visible terminal explanation, exactly as History renders it.
@@ -1722,7 +1726,6 @@ class StreamTranslator:
             events.append(terminal)
             self._last_assistant_uuid = None
             self._last_user_uuid = None
-            self._ambiguous_final_mid = None
             self._api_error_final_mid = None
             self._has_final_text = False
             return events
@@ -3538,10 +3541,10 @@ def translate_history(
         nonlocal background_followup, recoverable_api_error
         nonlocal compact_requested
         if turn_open:
-            # SessionMessage rows can omit stop_reason. Live must conservatively
-            # treat such text as commentary, but history has the next user/EOF as
-            # an authoritative turn boundary. Promote only the final top-level
-            # ambiguous text row that was not followed by any tool activity.
+            # SessionMessage rows can omit stop_reason. Live leaves the last
+            # ambiguous text unclassified until its outcome is known. History
+            # uses the next user/EOF to settle the last top-level candidate
+            # that had no subsequent tool activity.
             if (subtype != "steered" and ambiguous_final_mid is not None
                     and ambiguous_final_start is not None):
                 for event_index in range(ambiguous_final_start, len(events)):

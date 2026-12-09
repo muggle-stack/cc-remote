@@ -23716,7 +23716,8 @@ class WrapperMachine:
         if getattr(message, "_cc_steer_cancelled", None):
             from cc_remote.wrapper import claude_steer
 
-            await self._emit(ctx, await claude_steer.apply_echo(self, ctx, message, None))
+            for event in await claude_steer.apply_echo(self, ctx, message, None):
+                await self._emit(ctx, event)
             await self._settle_claude_lifecycle_if_quiescent(ctx)
             self._schedule_query_queue_drain(ctx)
             return
@@ -41714,7 +41715,7 @@ class WrapperMachine:
                 native_user_id = replayed_user_message_id(msg)
                 from cc_remote.wrapper import claude_steer
 
-                steer_event = await claude_steer.apply_echo(
+                steer_events = await claude_steer.apply_echo(
                     self, ctx, msg, native_user_id)
                 if native_user_id is not None:
                     await self._remember_claude_client_message_id(
@@ -41742,7 +41743,7 @@ class WrapperMachine:
                                 too_large_kind),
                             msg_id=ctx.active_msg_id,
                         ))
-                events = ([steer_event] if steer_event else []) + ctx.translator.feed(msg)
+                events = steer_events + ctx.translator.feed(msg)
                 claude_service.preserve_timestamp(events, msg)
                 if service_replay is not None:
                     service_replay.add(events)
@@ -41755,8 +41756,8 @@ class WrapperMachine:
                 for ev in events:
                     await self._emit(ctx, ev)
 
-                if isinstance(steer_event, TurnSteered) and ctx.state == "draining":
-                    await self._set_state(ctx, "running", msg_id=steer_event.msg_id)
+                if steer_events and isinstance(steer_events[-1], TurnSteered) and ctx.state == "draining":
+                    await self._set_state(ctx, "running", msg_id=steer_events[-1].msg_id)
 
                 if isinstance(msg, ResultMessage):
                     await self._flush_claude_client_message_ids(ctx)

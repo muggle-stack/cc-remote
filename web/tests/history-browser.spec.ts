@@ -1098,6 +1098,54 @@ test("turn regressions keep the Codex side-chat spark on the latest accepted ste
   await expect(row(latest).locator(".turn-process-label")).toContainText("已处理");
 });
 
+for (const usesTool of [false, true]) {
+  test(`Claude keeps unclassified text in the reply until a ${usesTool ? "tool" : "result"} arrives`, async ({ page }) => {
+    const relay = await mockRightPanelRelay(page, {
+      engine: "claude", retained: false, historyReply: () => null,
+    });
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(command => command.type === "get_history")).toBe(true);
+    const sid = "layout-parent", turnId = "plain-text-turn";
+    const messageId = "plain-text-stream", canonicalId = "plain-text-assistant";
+    const text = "这是已经流出来的文字。";
+    let seq = 0;
+    const emit = (event: PanelRelayEvent) => relay.emit({ ...event, seq: ++seq });
+    emit({ type: "user_msg", sid, msg_id: turnId, prompt: "继续" });
+    emit({ type: "turn_binding", sid, msg_id: turnId, turn_id: turnId });
+    emit({ type: "state", sid, state: "running" });
+    emit({ type: "assistant_msg_start", sid, turn_id: turnId, message_id: messageId, channel: "unknown" });
+    emit({ type: "delta", sid, turn_id: turnId, message_id: messageId, channel: "unknown", text });
+
+    const turn = page.locator(`.turn[data-turn-id="${turnId}"]`);
+    const answer = turn.locator(".assistant-answer-segment");
+    const process = turn.locator(".turn-process");
+    await expect(answer).toHaveText(text);
+    const original = await answer.elementHandle();
+    emit({ type: "assistant_msg_end", sid, turn_id: turnId, message_id: messageId,
+      canonical_message_id: canonicalId, channel: "unknown" });
+    await expect(answer).toHaveAttribute("data-message-id", canonicalId);
+    await expect(process).toHaveCount(0);
+    expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+
+    emit({ type: "assistant_msg_end", sid, turn_id: turnId, message_id: messageId,
+      channel: usesTool ? "commentary" : "final" });
+    if (usesTool) {
+      emit({ type: "tool_use", sid, turn_id: turnId, message_id: "tool-message",
+        tool_use_id: "read-source", tool: "Read", input: { file_path: "README.md" } });
+      await expect(process).toContainText(text);
+      await expect(answer).toHaveCount(0);
+    } else {
+      emit({ type: "turn_end", sid, turn_id: canonicalId, checkpoint_id: turnId,
+        result: { subtype: "success", duration_ms: 1200, is_error: false } });
+      emit({ type: "state", sid, state: "idle" });
+      await expect(turn.locator(".ai-meta").getByRole("button", { name: "复制", exact: true })).toBeVisible();
+      await expect(answer).toHaveText(text);
+      await expect(process).toHaveCount(0);
+      expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+    }
+  });
+}
+
 for (const width of [390, 1280]) {
   test(`Claude assistant-only detail pages retain identity after compaction at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
