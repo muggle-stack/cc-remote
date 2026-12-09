@@ -1098,8 +1098,8 @@ test("turn regressions keep the Codex side-chat spark on the latest accepted ste
   await expect(row(latest).locator(".turn-process-label")).toContainText("已处理");
 });
 
-for (const usesTool of [false, true]) {
-  test(`Claude keeps unclassified text in the reply until a ${usesTool ? "tool" : "result"} arrives`, async ({ page }) => {
+for (const boundary of ["result", "tool", "reasoning"] as const) {
+  test(`Claude keeps unclassified text in the reply until ${boundary} arrives`, async ({ page }) => {
     const relay = await mockRightPanelRelay(page, {
       engine: "claude", retained: false, historyReply: () => null,
     });
@@ -1128,13 +1128,8 @@ for (const usesTool of [false, true]) {
     expect(await original!.evaluate(node => node.isConnected)).toBe(true);
 
     emit({ type: "assistant_msg_end", sid, turn_id: turnId, message_id: messageId,
-      channel: usesTool ? "commentary" : "final" });
-    if (usesTool) {
-      emit({ type: "tool_use", sid, turn_id: turnId, message_id: "tool-message",
-        tool_use_id: "read-source", tool: "Read", input: { file_path: "README.md" } });
-      await expect(process).toContainText(text);
-      await expect(answer).toHaveCount(0);
-    } else {
+      channel: boundary === "result" ? "final" : "commentary" });
+    if (boundary === "result") {
       emit({ type: "turn_end", sid, turn_id: canonicalId, checkpoint_id: turnId,
         result: { subtype: "success", duration_ms: 1200, is_error: false } });
       emit({ type: "state", sid, state: "idle" });
@@ -1142,7 +1137,27 @@ for (const usesTool of [false, true]) {
       await expect(answer).toHaveText(text);
       await expect(process).toHaveCount(0);
       expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+      return;
     }
+
+    if (boundary === "tool") {
+      emit({ type: "tool_use", sid, turn_id: turnId, message_id: "tool-message",
+        tool_use_id: "read-source", tool: "Read", input: { file_path: "README.md" } });
+    } else {
+      const thoughtId = "next-thought";
+      emit({ type: "assistant_msg_start", sid, turn_id: turnId, message_id: thoughtId, channel: "thinking" });
+      emit({ type: "delta", sid, turn_id: turnId, message_id: thoughtId,
+        channel: "thinking", text: "开始核对。" });
+      const reasoning = process.locator(".process-reasoning");
+      await expect(reasoning).toContainText("开始核对。");
+      await expect(answer).toHaveCount(0);
+      emit({ type: "delta", sid, turn_id: turnId, message_id: thoughtId,
+        channel: "thinking", text: "继续核对。" });
+      await expect(reasoning).toContainText("继续核对。");
+      await expect(process.locator(".turn-process-label")).toContainText("正在处理");
+    }
+    await expect(process).toContainText(text);
+    await expect(answer).toHaveCount(0);
   });
 }
 

@@ -726,7 +726,7 @@ class StreamTranslator:
         self._plan_item_id: str | None = None
         self._plan_tools: dict[str, str] = {}
         # Keep the last unclassified top-level text visible as an answer
-        # while waiting for a tool, a later response, or the Result boundary.
+        # while waiting for more foreground work or the Result boundary.
         # Retain its exact message and turn ids so reclassification adds no text.
         self._pending_answer: tuple[str, str | None] | None = None
         self._has_final_text = False
@@ -1178,8 +1178,10 @@ class StreamTranslator:
         elif kind == "thinking_delta":
             # signature_delta is deliberately ignored: signatures are opaque
             # verification material, not user-visible reasoning.
-            self._append_text(
-                events, "thinking", "thinking", delta.get("thinking"), msg.uuid)
+            thinking = delta.get("thinking")
+            if not msg.parent_tool_use_id and isinstance(thinking, str) and thinking:
+                events.extend(self._resolve_pending_answer("commentary"))
+            self._append_text(events, "thinking", "thinking", thinking, msg.uuid)
         return events
 
     def _feed_assistant(self, msg: AssistantMessage) -> list:
@@ -1200,6 +1202,8 @@ class StreamTranslator:
         has_text = any(isinstance(block, TextBlock) for block in blocks)
         has_visible_text = any(
             isinstance(block, TextBlock) and bool(block.text) for block in blocks)
+        has_visible_reasoning = any(
+            isinstance(block, ThinkingBlock) and bool(block.thinking) for block in blocks)
         has_tool_activity = (
             bool(msg.parent_tool_use_id) or has_client_tool or has_server_tool
             or msg.stop_reason == "tool_use"
@@ -1226,7 +1230,8 @@ class StreamTranslator:
         parent = (_wire_id(msg.parent_tool_use_id, "tool")
                   if msg.parent_tool_use_id else None)
         parent_turn = self.item_turns.get(parent) if parent else None
-        if (has_tool_activity or has_visible_text) and not self._background_for_turn(parent_turn):
+        if ((has_tool_activity or has_visible_text or has_visible_reasoning)
+                and not self._background_for_turn(parent_turn)):
             events.extend(self._resolve_pending_answer("commentary"))
         if ambiguous_candidate:
             text_channel = "unknown"
@@ -3908,7 +3913,11 @@ def translate_history(
                           for b in content)):
                 ambiguous_final_mid = mid
                 ambiguous_final_start = len(events)
-            elif text_channel == "final" and has_text:
+            elif (text_channel == "final" and has_text) or any(
+                isinstance(b, dict) and b.get("type") == "thinking"
+                and isinstance(b.get("thinking"), str) and b["thinking"]
+                for b in content
+            ):
                 ambiguous_final_mid = None
                 ambiguous_final_start = None
             text_started = False
