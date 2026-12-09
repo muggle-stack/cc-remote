@@ -847,6 +847,10 @@ async def test_machine_waits_for_native_echo_and_retains_old_item_ownership(btw)
             "type": "tool_use", "id": "tool-1", "name": "Bash", "input": {"command": "pwd"}}]))
         before = ctx.translator.feed(tool)
         assert any(getattr(e, "turn_id", None) == "root" for e in before)
+        provisional = ctx.translator.feed(sdk._parse_compat_message(assistant(
+            "provisional-reply", [{"type": "text", "text": "Text before steering"}])))
+        pending = next(e for e in provisional if e.type == "delta")
+        assert pending.channel == "unknown"
         command = Steer(sid="sid", cmd_id="command", client_id="browser", msg_id="guide-ui", prompt="guide")
         assert await machine._handle_steer(command) is None
         assert ctx.active_msg_id == "root"
@@ -855,7 +859,10 @@ async def test_machine_waits_for_native_echo_and_retains_old_item_ownership(btw)
         raw = sdk._steers.annotate(user(native_id))
         echo = sdk._parse_compat_message(raw)
         echo._cc_steer = raw["__cc_steer"]
-        event = await claude_steer.apply_echo(machine, ctx, echo, replayed_user_message_id(echo))
+        settled, event = await claude_steer.apply_echo(machine, ctx, echo, replayed_user_message_id(echo))
+        assert (settled.type, settled.message_id, settled.turn_id, settled.channel) == (
+            "assistant_msg_end", pending.message_id, "root", "commentary",
+        )
         assert event.msg_id == "guide-ui" and event.turn_id == native_id
         assert ctx.active_msg_id == "guide-ui"
         late_tool = sdk._parse_compat_message(user("tool-result", [{

@@ -708,7 +708,7 @@ function isPayloadFreeUnfinishedCommandShell(block: Block): boolean {
   return !hasPayload;
 }
 
-export function ProcessTimeline({ blocks, done, active, outcome, problem, durationMs, startTs, doneTs, onOpenFile,
+export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcome, problem, durationMs, startTs, doneTs, onOpenFile,
   totalCount, deferredCount = 0, detailPending = false, detailLoading = false,
   quietDetailLoading = false, detailError, onLoadDetail,
   onRetryDetail,
@@ -720,11 +720,14 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   externalPlanItemId,
   sessionMessages, sessionLink, onOpenSession,
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
+  autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onOpenAgent }: {
   blocks: Block[];
   done: boolean;
   /** Whether this process shell describes the turn's active live phase. */
   active?: boolean;
+  /** The engine confirmed a foreground pause while background work remains pending. */
+  foregroundPaused?: boolean;
   /** An enclosing terminal failure is separate from individual tool results. */
   outcome?: "failed" | "interrupted";
   problem?: string;
@@ -763,6 +766,8 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   engine?: Engine;
   /** The session-level progress strip owns this plan instead of this row. */
   externalPlanItemId?: string | null;
+  autoCollapseOnDone?: boolean;
+  detailAnchorKey?: string;
   openOverride?: boolean;
   onOpenChange?: (open: boolean) => void;
   itemOpen?: (key: string) => boolean | undefined;
@@ -805,17 +810,17 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
   const timelineItems = planBlock
     ? items.filter((block) => block !== planBlock)
     : items;
-  const processActive = active ?? (!done && (
+  const processActive = !foregroundPaused && (active ?? (!done && (
     hasActiveProcess(projectedItems) || projectedItems.length > 0
-  ));
+  )));
   const foregroundItems = done ? projectedItems.filter((block) => !(
     block.kind === "process" && block.background === true
   )) : projectedItems;
-  const terminalComplete = done && !processActive
-    && (!!outcome || !hasActiveProcess(foregroundItems));
+  const collapseReady = foregroundPaused || (done && !processActive
+    && (!!outcome || !hasActiveProcess(foregroundItems)));
   const processSettled = !processActive;
   const terminalOutcome = processSettled && done ? outcome : undefined;
-  const [uncontrolledOpen, setUncontrolledOpen] = useState(!terminalComplete);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(!collapseReady);
   const [autoCollapsed, setAutoCollapsed] = useState(false);
   const open = openOverride ?? uncontrolledOpen;
   const [localDetailError, setLocalDetailError] = useState<string | null>(null);
@@ -829,12 +834,12 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
     // A steer or a history refresh may settle a visible segment before its
     // native items finish updating. Auto-close once; later activity updates
     // content, never reopens the disclosure or overrides a manual choice.
-    if (!terminalComplete || !uncontrolledOpen || openOverride != null
+    if (!autoCollapseOnDone || !collapseReady || !uncontrolledOpen || openOverride != null
         || manuallyToggled.current) return;
     setAutoCollapsed(true);
     setUncontrolledOpen(false);
     onOpenChange?.(false);
-  }, [terminalComplete, uncontrolledOpen, openOverride, onOpenChange]);
+  }, [autoCollapseOnDone, collapseReady, uncontrolledOpen, openOverride, onOpenChange]);
   useEffect(() => {
     if (detailLoading || !needsAuthoritativeDetail) {
       setLocalDetailError(null);
@@ -891,7 +896,7 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
     : engine === "codex" && toolCount === timelineItems.length
       ? `${toolCount} 个工具调用`
       : `${timelineItems.length} 项`;
-  const rawElapsed: number | null = terminalComplete
+  const rawElapsed: number | null = collapseReady
     ? durationMs != null && durationMs > 0
       ? durationMs
       : startTs != null && doneTs != null
@@ -948,7 +953,8 @@ export function ProcessTimeline({ blocks, done, active, outcome, problem, durati
       event.currentTarget, event.pointerId, event.pointerType);
   };
   return (
-    <section data-process-detail-root data-process-auto-collapsed={!open && autoCollapsed || undefined}
+    <section data-process-detail-root data-process-detail-key={detailAnchorKey}
+      data-process-auto-collapsed={!open && autoCollapsed || undefined}
       className={`turn-process${open ? " open" : ""}`}>
       <div className="turn-process-controls">
         {showOuterDisclosure && <button type="button" className="turn-process-head"

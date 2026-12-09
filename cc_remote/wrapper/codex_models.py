@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import time
 from typing import Optional
 
@@ -32,6 +33,10 @@ _MAX_EFFORTS = 16
 _MAX_CATALOG_TEXT = 4096
 _MAX_SERVICE_TIERS = 16
 _SERVICE_TIER_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+
+
+class CodexCliNotFound(FileNotFoundError):
+    """The command could not start because the selected Codex CLI is missing."""
 
 
 def normalize_service_tier(value: str | None) -> str:
@@ -83,7 +88,7 @@ def resolve_service_tier(
     return normalized
 
 _profile_cache: dict[tuple[str, str], tuple[list[dict], float]] = {}
-_inflight: dict[tuple[str, str], asyncio.Task[list[dict]]] = {}
+_inflight: dict[tuple[str, str], asyncio.Task[list[dict] | None]] = {}
 
 # Wire/display sentinel used only when app-server explicitly selected the
 # model's default but model/list is temporarily unavailable. It is never sent
@@ -107,16 +112,21 @@ async def _rpc_model_list(
         # The process-only override also scopes discovery on older app-servers
         # which predate model/list.modelProvider. User configuration is untouched.
         argv.extend(["-c", "model_provider=" + json.dumps(model_provider)])
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        cwd=os.path.expanduser("~"),
-        env=(_codex_env(binp) if codex_home is None
-             else _codex_env(binp, codex_home)),
-        limit=16 * 1024 * 1024,
-    )
+    env = _codex_env(binp) if codex_home is None else _codex_env(binp, codex_home)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            cwd=os.path.expanduser("~"),
+            env=env,
+            limit=16 * 1024 * 1024,
+        )
+    except FileNotFoundError as exc:
+        if exc.filename == binp and shutil.which(binp, path=env.get("PATH", os.defpath)) is None:
+            raise CodexCliNotFound("Codex CLI not found") from exc
+        raise
 
     async def send(obj: dict) -> None:
         proc.stdin.write((json.dumps(obj) + "\n").encode())
@@ -222,13 +232,15 @@ async def codex_catalog(
     *,
     codex_home: str | None = None,
     model_provider: str | None = None,
+    report_missing_cli: bool = False,
 ) -> list[dict]:
     """Refresh on explicit reads; cache by account home and native provider.
 
     Concurrent readers share one native query per provider/account. A disconnected
     reader cannot cancel another reader's refresh, and a slow account cannot
     block other providers/accounts. Failures retain only this scope's last
-    good catalog (or []), without extending its cache lifetime.
+    good catalog (or []), without extending its cache lifetime. New-chat reads
+    can request the missing-executable error even when they have cached models.
     """
     if model_provider is None:
         configured_provider = await asyncio.to_thread(
@@ -253,12 +265,17 @@ async def codex_catalog(
             return cached
         pending = asyncio.create_task(_refresh_catalog(cache_key, codex_home, model_provider))
         _inflight[cache_key] = pending
-    return await asyncio.shield(pending)
+    models = await asyncio.shield(pending)
+    if models is not None:
+        return models
+    if report_missing_cli:
+        raise CodexCliNotFound("Codex CLI not found")
+    return _profile_cache.get(cache_key, ([], 0.0))[0]
 
 
 async def _refresh_catalog(
     cache_key: tuple[str, str], codex_home: str | None, model_provider: str | None,
-) -> list[dict]:
+) -> list[dict] | None:
     cached, _ = _profile_cache.get(cache_key, (None, 0.0))
     try:
         data = _normalize(await _rpc_model_list(codex_home, model_provider=model_provider))
@@ -268,6 +285,8 @@ async def _refresh_catalog(
         _profile_cache[cache_key] = (data, time.monotonic())
         log.info("codex catalog", count=len(data), ids=[m["id"] for m in data])
         return data
+    except CodexCliNotFound:
+        return None
     except Exception as e:
         log.warning("codex model/list failed", error=str(e))
         return cached or []

@@ -86,7 +86,7 @@ import type { HistoryDetailRequestContext } from "./history-requests";
 import { boundRuntimeTurns, pruneRuntimeMap } from "./runtime-bounds";
 import { bumpSessionActivity, setSessionPinned } from "./session-order";
 import { normalizeSessionList } from "./session-list";
-import { codexTransportInterruption, presentCommandProblem, presentTurnProblem } from "./problem-presentation";
+import { codexTransportInterruption, engineSetupProblem, presentCommandProblem, presentTurnProblem } from "./problem-presentation";
 import { isUpdateMaintenance, UPDATE_MAINTENANCE_MESSAGE } from "./update-maintenance.ts";
 import {
   matchQueryAcceptanceHistory,
@@ -412,6 +412,7 @@ export interface SessionRuntime {
 
 export interface AppState {
   antigravityAvailable?: boolean;
+  engineSetupErrors?: Partial<Record<Engine, string>>;
   antigravityCatalog?: {
     cwd?: string | null;
     model?: string | null;
@@ -2646,6 +2647,8 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         // A reconnect may land on a restarted relay with no wrapper. Wait for
         // replay/snapshot proof before allowing background queue removal.
         wrapperOnline: action.connState === "connected" ? state.wrapperOnline : false,
+        antigravityAvailable: action.connState === "connected" ? state.antigravityAvailable : undefined,
+        engineSetupErrors: action.connState === "connected" ? state.engineSetupErrors : undefined,
         wrapperConnection: action.connState === "connected" ? "syncing" : undefined,
         // Pagination waiters are frozen to one underlying socket generation.
         // Keep the authoritative live runtime, but reopen deep history from its
@@ -5413,10 +5416,17 @@ function reduceEvent(
     case "antigravity_quota":
       return state;
     case "antigravity_availability":
-      return { ...state, antigravityAvailable: e.enabled, wrapperOnline: true };
+      return { ...state, antigravityAvailable: e.enabled, wrapperOnline: true,
+        engineSetupErrors: e.enabled && state.engineSetupErrors?.antigravity
+          ? { ...state.engineSetupErrors, antigravity: undefined } : state.engineSetupErrors };
     case "antigravity_state":
       return patch(state, e.sid, rt => { rt.antigravity = e; });
     case "models": {
+      const modelEngine = e.engine === "cc" ? "claude" : e.engine;
+      if (!e.sid && !e.error && (modelEngine === "claude" || modelEngine === "codex")
+          && state.engineSetupErrors?.[modelEngine]) {
+        state = { ...state, engineSetupErrors: { ...state.engineSetupErrors, [modelEngine]: undefined } };
+      }
       // DSH catalogs are authoritative, including empty responses. Other engines
       // retain their existing catalog on a failed/empty read.
       const cacheKey = modelCatalogScopeKey(
@@ -5495,6 +5505,8 @@ function reduceEvent(
         ...state,
         runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false,
+        antigravityAvailable: undefined,
+        engineSetupErrors: undefined,
         banner: "machine offline — waiting for reconnect",
         wrapperConnection: "offline",
         historyBrowse: null,
@@ -5506,6 +5518,7 @@ function reduceEvent(
       // client's Hello replay/snapshot before draining any queued turns.
       return { ...state, runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false, wrapperConnection: "syncing",
+        antigravityAvailable: undefined, engineSetupErrors: undefined,
         banner: "machine reconnected — syncing…" };
     case "diff_report":
       if (!state.artifact || state.artifact.file !== e.file
@@ -6315,6 +6328,17 @@ function reduceEvent(
         rt.loading = rt.historyInvalidated;
       }, true), wrapperOnline: true };
     case "error": {
+      if (e.code === "dsh_not_configured" && ownership?.engine === "dsh") {
+        return { ...state, dshError: e.message };
+      }
+      const setup = engineSetupProblem(e.code);
+      if (setup && e.request_id && !e.sid && !e.msg_id
+          && (setup.engine !== "antigravity" || ownership?.engine === "antigravity")) {
+        return { ...state, engineSetupErrors: { ...state.engineSetupErrors, [setup.engine]: setup.message } };
+      }
+      // The new-chat setup hint already covers this read on an unconfigured device.
+      if (e.code === "gemini_unavailable" && ownership?.engine === "antigravity"
+          && state.antigravityAvailable === false) return state;
       // The relay has not accepted/rejected the command yet: reliable commands
       // stay in the outbox and will be retried when the wrapper returns. Keep the
       // optimistic turn pending instead of falsely marking it failed.
@@ -6323,6 +6347,8 @@ function reduceEvent(
           ...state,
           runtimes: resetRuntimeSync(state.runtimes),
           wrapperOnline: false,
+          antigravityAvailable: undefined,
+          engineSetupErrors: undefined,
           banner: "设备离线，正在等待重新连接…",
           wrapperConnection: "offline",
           historyBrowse: null,

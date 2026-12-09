@@ -1,5 +1,6 @@
 import type { Engine } from "../protocol";
 import {
+  Fragment,
   lazy,
   Suspense,
   useCallback,
@@ -33,6 +34,7 @@ import type { SessionMessageNavigation } from "../session-messages";
 import type { LoadTurnFilePage } from "../turn-file-pages";
 import { MessageBlock } from "./MessageBlock";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
+import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
 import { TimedMessageTag } from "./TimedMessageTag";
 import { Icon, ClaudeMark, EngineIcon, EngineWorking, EngineDone } from "../icons";
@@ -281,6 +283,7 @@ type DetailAnchorEdge = "start" | "end";
 interface DetailAnchorTransaction {
   scope: string;
   turnId: string;
+  processKey?: string;
   edge: DetailAnchorEdge;
   anchorOffset: number;
   token: number;
@@ -294,6 +297,12 @@ interface DetailAnchorTransaction {
   secondFrame: number | null;
   observer: ResizeObserver | null;
   observedNode: HTMLElement | null;
+}
+
+function detailProcessNode(turn: HTMLElement, processKey?: string): HTMLElement | null {
+  return turn.querySelector<HTMLElement>(processKey == null
+    ? "[data-process-detail-root]"
+    : `[data-process-detail-key="${CSS.escape(processKey)}"]`);
 }
 
 interface HistoryPageLoadAcceptance {
@@ -1004,13 +1013,14 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   const measureDetailEdge = useCallback((
     turnId: string,
     edge: DetailAnchorEdge,
+    processKey?: string,
   ): number | null => {
     const el = scrollRef.current;
     const turnNode = turnNodeRefs.current.get(turnId);
     if (!el || !turnNode) return null;
-    const processNode = turnNode.querySelector<HTMLElement>(
-      "[data-process-detail-root]",
-    ) ?? turnNode;
+    const processNode = detailProcessNode(turnNode, processKey)
+      ?? (processKey == null ? turnNode : null);
+    if (!processNode) return null;
     const viewportRect = el.getBoundingClientRect();
     const processRect = processNode.getBoundingClientRect();
     return (edge === "end" ? processRect.bottom : processRect.top)
@@ -2791,7 +2801,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         }
         const el = scrollRef.current;
         const currentOffset = measureDetailEdge(
-          transaction.turnId, transaction.edge,
+          transaction.turnId, transaction.edge, transaction.processKey,
         );
         if (el && currentOffset != null) {
           const delta = currentOffset - transaction.anchorOffset;
@@ -2821,10 +2831,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     before: string | null | undefined,
     direction: DetailPageDirection,
     autoLoad = false,
+    processKey?: string,
   ): boolean => {
     if (!onLoadDetail) return false;
     const edge: DetailAnchorEdge = direction === "newer" ? "end" : "start";
-    const anchorOffset = measureDetailEdge(turnId, edge);
+    const anchorOffset = measureDetailEdge(turnId, edge, processKey);
     const turn = turns.find((candidate) => candidate.id === turnId);
     if (anchorOffset == null || !turn
         || !onLoadDetail(turnId, before, autoLoad)) {
@@ -2847,6 +2858,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     const transaction: DetailAnchorTransaction = {
       scope: scrollScope,
       turnId,
+      processKey,
       edge,
       anchorOffset,
       token,
@@ -2923,9 +2935,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       }, DETAIL_ANCHOR_MAX_SETTLE_MS);
     }
     const turnNode = turnNodeRefs.current.get(transaction.turnId);
-    const processNode = turnNode?.querySelector<HTMLElement>(
-      "[data-process-detail-root]",
-    ) ?? null;
+    const processNode = turnNode
+      ? detailProcessNode(turnNode, transaction.processKey) : null;
     if (processNode && transaction.observedNode !== processNode) {
       transaction.observer?.disconnect();
       transaction.observedNode = processNode;
@@ -3142,7 +3153,13 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             const finalBlocks = finalTextBlocks(t.blocks).filter(block =>
               block.delivery !== "async" || !block.questions?.length);
             const generatedImages = generatedOutputImages(timelineBlocks);
-            const narrative = assistantContinuations(timelineBlocks, finalBlocks, engine, t.responseProcesses);
+            const geminiRows = engine === "antigravity"
+              ? geminiNarrative(timelineBlocks, finalBlocks, processItems) : undefined;
+            // Gemini continuation turns have their own native owner. A tool's
+            // later background status must not move its already-painted row.
+            const narrative = geminiRows
+              ? { original: timelineBlocks, answers: finalBlocks, continuations: [] }
+              : assistantContinuations(timelineBlocks, finalBlocks, engine, t.responseProcesses);
             const taskContinuation = engine === "dsh" && timelineBlocks.some(block =>
               isReturnReceipt(block) && block.kind === "process" && block.processKind === "task");
             continuationRenderKeysRef.current.apply(t.id, narrative.continuations);
@@ -3255,6 +3272,13 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
               t.clientMsgId ?? t.historyTurnId ?? t.id;
             const processOpenKey =
               `${scrollScope}\u0000turn:${processDisclosureId}`;
+            const geminiDisclosureKey = (group: GeminiProcessGroup) =>
+              `${processOpenKey}\u0000gemini:${group.id}`;
+            const geminiGroups = geminiRows?.filter(row => row.kind === "process") ?? [];
+            const openGeminiGroups = geminiGroups.filter(group =>
+              processDisclosure(`${geminiDisclosureKey(group)}\u0000outer`));
+            const earlierGeminiGroup = openGeminiGroups[0] ?? geminiGroups[0];
+            const newerGeminiGroup = openGeminiGroups.at(-1) ?? geminiGroups.at(-1);
             const historyTurnId = t.historyTurnId ?? t.id;
             const pinned = isTurnPinned?.(t) === true;
             const pinAction = onToggleTurnPin && (t.prompt || t.images?.length || t.imageRefs?.length || t.files?.length)
@@ -3285,14 +3309,15 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 ? Math.max(1, t.detailEventCount ?? 0)
                 : t.detailEventCount ?? 0
               : 0;
-            const renderProcess = (segment?: AssistantContinuation) => {
+            const renderProcess = (segment?: AssistantContinuation, group?: GeminiProcessGroup) => {
               if (!segment && engine === "codex" && lastContinuation
                   && originalProcessItems.length === 0) return null;
               // Deferred counts describe the whole native turn. A continuation
               // containing only an answer has no process disclosure of its own;
               // borrowing the parent's count creates an empty "1 item" row.
               const processSummary = segment?.processSummary ?? (!segment ? originalProcessSummary : undefined);
-              const segmentProcessItems = presentableProcessBlocks(segment?.blocks ?? narrative.original, engine);
+              const blocks = group?.blocks ?? segment?.blocks ?? narrative.original;
+              const segmentProcessItems = presentableProcessBlocks(blocks, engine);
               if (segment && segmentProcessItems.length === 0 && !processSummary?.itemCount) {
                 return null;
               }
@@ -3302,55 +3327,70 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                   ? "详细过程未完整返回，请重试" : undefined);
               const continuing = !!segment && segment === lastContinuation
                 && enclosingTaskActive && !terminalProblem;
-              const disclosureKey = segment
+              const disclosureKey = group ? geminiDisclosureKey(group) : segment
                 ? `${processOpenKey}\u0000continuation:${segment.renderKey}` : processOpenKey;
-              const ownsTerminal = engine !== "claude" || segment === terminalContinuation;
+              const ownsTerminal = group ? group === geminiGroups.at(-1)
+                : engine !== "claude" || segment === terminalContinuation;
+              const groupDoneTs = group?.blocks.reduce<number | undefined>((latest, block) => {
+                const stamp = block.kind === "process" ? block.terminalTs : block.doneTs;
+                return stamp == null ? latest : Math.max(latest ?? 0, stamp);
+              }, undefined);
+              const allowsPagination = !segment || engine === "codex" || !!processSummary;
               return (
-              <ProcessTimeline blocks={segment?.blocks ?? narrative.original}
+              <ProcessTimeline blocks={blocks}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
-                done={foregroundWaiting || (segment ? !continuing : t.done || !!lastContinuation)}
-                active={activePhase === "process" && (segment ? continuing : !lastContinuation)} engine={engine}
+                done={segment ? !continuing : t.done || !!lastContinuation}
+                foregroundPaused={foregroundWaiting}
+                active={activePhase === "process" && (group
+                  ? geminiRows?.at(-1) === group || hasActiveProcess(blocks)
+                  : segment ? continuing : !lastContinuation)} engine={engine}
+                autoCollapseOnDone={!group || foregroundWaiting || showCompletionFooter}
+                detailAnchorKey={group?.id}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}
-                durationMs={processSummary || segment || engine === "codex" || (lastContinuation
+                durationMs={group || processSummary || segment || engine === "codex" || (lastContinuation
                   && t.doneTs != null && lastContinuation.startedTs != null
                   && t.doneTs > lastContinuation.startedTs) ? undefined : t.durationMs}
-                startTs={processSummary?.startedTs ?? segment?.startedTs ?? (engine === "codex" ? t.processStartedTs : t.ts)}
-                doneTs={processSummary ? processSummary.doneTs ?? undefined : segment ? segment.doneTs : engine === "codex" ? t.processDoneTs
+                startTs={group ? blocks[0]?.startedTs
+                  : processSummary?.startedTs ?? segment?.startedTs ?? (engine === "codex" ? t.processStartedTs : t.ts)}
+                doneTs={group ? groupDoneTs
+                  : processSummary ? processSummary.doneTs ?? undefined : segment ? segment.doneTs : engine === "codex" ? t.processDoneTs
                   : lastContinuation && t.doneTs != null
                     && lastContinuation.startedTs != null
                     && t.doneTs > lastContinuation.startedTs ? undefined : t.doneTs}
                 totalCount={processSummary?.itemCount}
-                deferredCount={processSummary
+                deferredCount={group ? deferredProcessCount > 0 ? blocks.length : 0 : processSummary
                   ? !t.detailLoaded || t.detailLoading ? processSummary.itemCount : 0
                   : segment ? 0 : deferredProcessCount}
                 detailPending={!!segment && engine === "codex" && deferredProcessCount > 0}
                 detailLoading={t.detailLoading}
-                quietDetailLoading={activeDetailAnchor?.turnId !== t.id}
+                quietDetailLoading={activeDetailAnchor?.turnId !== t.id
+                  || activeDetailAnchor?.processKey !== group?.id}
                 detailError={segmentDetailError}
                 externalPlanItemId={externalPlanItemId}
                 onLoadDetail={onLoadDetail
                   ? (automatic) => automatic
                     ? onLoadDetail(t.id)
-                    : requestProcessDetail(t.id, undefined, "initial", false)
+                    : requestProcessDetail(t.id, undefined, "initial", false, group?.id)
                   : undefined}
                 onRetryDetail={onLoadDetail && detailRetryDirection
                   ? () => requestProcessDetail(
                       t.id,
                       detailRetryBefore,
                       detailRetryDirection,
-                      false)
+                      false,
+                      group?.id)
                   : undefined}
-                canLoadEarlier={(!segment || engine === "codex" || !!processSummary) && canReadOlderDetail}
-                canLoadNewer={(!segment || engine === "codex" || !!processSummary) && canReadNewerDetail}
+                canLoadEarlier={allowsPagination && canReadOlderDetail && (!group || group === earlierGeminiGroup)}
+                canLoadNewer={allowsPagination && canReadNewerDetail && (!group || group === newerGeminiGroup)}
                 onLoadEarlier={onLoadDetail && canReadOlderDetail
                   ? () => requestProcessDetail(
-                      t.id, t.detailOldestCursor, "older")
+                      t.id, t.detailOldestCursor, "older", false, group?.id)
                   : undefined}
                 onLoadNewer={onLoadDetail && canReadNewerDetail
                   ? () => requestProcessDetail(
-                      t.id, t.detailNewerCursor, "newer")
+                      t.id, t.detailNewerCursor, "newer", false, group?.id)
                   : undefined}
                 onOpenFile={onOpenFile} imageAssets={imageAssets}
                 onLoadImage={onLoadImage}
@@ -3369,7 +3409,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 onInteractionEnd={endProcessInteraction}
                 openOverride={
                   processDisclosure(`${disclosureKey}\u0000outer`)
-                  ?? (!segment && t.detailRestoreOpen ? true : undefined)
+                  ?? (!segment && (!group || group === earlierGeminiGroup)
+                    && t.detailRestoreOpen ? true : undefined)
                 }
                 onOpenChange={(open) => rememberProcessDisclosure(
                   `${disclosureKey}\u0000outer`, open,
@@ -3500,7 +3541,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 </div>
               </div>
             )}
-            {showProcessTimeline && renderProcess()}
+            {showProcessTimeline && geminiGroups.length === 0 && renderProcess()}
             {generatedImages.length > 0 && <div className="generated-image-gallery">
               {generatedImages.map((block) => <GeneratedImagePreview key={generatedImageIdentity(block)}
                 block={block} imageAssets={imageAssets} onLoadImage={onLoadImage}
@@ -3512,7 +3553,10 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
             </div>}
             {(t.blocks.length > 0 || t.error) && (
               <>
-                {narrative.answers.map(renderAnswer)}
+                {geminiRows ? geminiRows.map(row => row.kind === "answer"
+                  ? renderAnswer(row.block)
+                  : <Fragment key={`process:${row.id}`}>{renderProcess(undefined, row)}</Fragment>)
+                  : narrative.answers.map(renderAnswer)}
                 {narrative.continuations.map((segment) => (
                   <div key={segment.renderKey} className="background-followup">
                     {renderContinuationBoundary(segment.returns, segment.startedTs)}

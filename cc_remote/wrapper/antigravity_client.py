@@ -73,8 +73,15 @@ class AntigravityLaunch:
 
     @classmethod
     def local(cls, *, wrapper_environment: Mapping[str, str] | None = None) -> AntigravityLaunch | None:
-        if antigravity_opted_out(wrapper_environment):
+        try:
+            return cls.require_local(wrapper_environment=wrapper_environment)
+        except AcpError:
             return None
+
+    @classmethod
+    def require_local(cls, *, wrapper_environment: Mapping[str, str] | None = None) -> AntigravityLaunch:
+        if antigravity_opted_out(wrapper_environment):
+            raise AcpError("disabled", "此设备的 Wrapper 尚未启用 Gemini。请在设备上启用 Gemini。")
         env = sanitized_child_env()
         if wrapper_environment is not None:
             # Credentials and shell settings come from the Wrapper. Keep the
@@ -83,6 +90,14 @@ class AntigravityLaunch:
                 env.pop(key, None)
             env.update((key, wrapper_environment[key]) for key in wrapper_environment.keys() & WRAPPER_ENV_KEYS)
         home = Path.home()
+        configured = env.get("CC_REMOTE_ANTIGRAVITY_BIN")
+        path = env.get("PATH", os.defpath)
+        binary = shutil.which(os.path.expanduser(configured), path=path) if configured else (
+            shutil.which("agy", path=path) or shutil.which(str(home / ".local" / "bin" / "agy"), path=path)
+        )
+        if not binary:
+            raise AcpError("cli_missing",
+                           "此设备找不到 Antigravity CLI（agy）。请安装 CLI，或检查 Wrapper 的 CLI 路径。")
         try:
             with (home / ".antigravity" / "settings.json").open("rb") as stream:
                 settings = json.loads(stream.read(1024 * 1024))
@@ -103,14 +118,7 @@ class AntigravityLaunch:
         gateway_configured = bool(env.get(_GATEWAY_URL) and env.get(_GATEWAY_KEY))
         if not (env.get(_ENABLE_ENV) == "1" or env.get("CC_REMOTE_ANTIGRAVITY_BIN")
                 or gateway_configured or env.get("GEMINI_API_KEY")):
-            return None
-        configured = env.get("CC_REMOTE_ANTIGRAVITY_BIN")
-        path = env.get("PATH", os.defpath)
-        binary = shutil.which(os.path.expanduser(configured), path=path) if configured else (
-            shutil.which("agy", path=path) or shutil.which(str(home / ".local" / "bin" / "agy"), path=path)
-        )
-        if not binary:
-            return None
+            raise AcpError("disabled", "此设备的 Wrapper 尚未启用 Gemini。请在设备上启用 Gemini。")
         models = settings.get("models")
         default = models.get("defaultModelId") if isinstance(models, dict) else None
         return cls(binary, env, default if isinstance(default, str) and 0 < len(default) <= 256 else None)

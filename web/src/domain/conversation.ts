@@ -40,6 +40,8 @@ export interface TextBlock {
   background?: boolean | null;
   /** Local source order for the bounded live spill archive. Never sent on wire. */
   liveOrder?: number;
+  /** Absolute position in a Gemini history turn, shared by summary and detail pages. */
+  sourceOrder?: number;
 }
 
 export interface ToolBlock {
@@ -71,6 +73,7 @@ export interface ToolBlock {
   background?: boolean | null;
   /** Local source order for the bounded live spill archive. Never sent on wire. */
   liveOrder?: number;
+  sourceOrder?: number;
 }
 
 export interface ProcessBlock {
@@ -111,6 +114,7 @@ export interface ProcessBlock {
   terminalTs?: number;
   /** Local source order for the bounded live spill archive. Never sent on wire. */
   liveOrder?: number;
+  sourceOrder?: number;
 }
 
 export type Block = TextBlock | ToolBlock | ProcessBlock;

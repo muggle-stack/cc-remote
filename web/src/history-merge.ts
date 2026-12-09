@@ -300,6 +300,7 @@ function mergeBlocks(
           ? existing.returnAnchorId ? existing : block.returnAnchorId ? block : undefined
           : undefined;
         const returnMetadata = returnSource && compactReturnReceipt(returnSource);
+        const sourceOrder = existing.sourceOrder ?? block.sourceOrder;
         const historyLifecycle = {
           done: existing.done, phase: existing.phase, status: existing.status,
           title: existing.title, progress: existing.progress,
@@ -309,6 +310,7 @@ function mergeBlocks(
         const plan = keepHistoryPayload
           ? existing.plan : block.plan ?? existing.plan;
         if (!keepHistoryPayload) Object.assign(existing, block);
+        if (sourceOrder != null) existing.sourceOrder = sourceOrder;
         if (returnMetadata) Object.assign(existing, returnMetadata);
         if (plan) existing.plan = plan.map((entry) => ({ ...entry }));
         // A completed transcript is authoritative over stale cache/live state.
@@ -326,6 +328,7 @@ function mergeBlocks(
       const existing = out.find((candidate) => candidate.kind === "tool"
         && candidate.tool_use_id === block.tool_use_id) as ToolBlock | undefined;
       if (existing) {
+        const sourceOrder = existing.sourceOrder ?? block.sourceOrder;
         const historyDone = existing.done;
         const historyResult = existing.result;
         const historyTitle = existing.title;
@@ -333,6 +336,7 @@ function mergeBlocks(
         const keepHistoryPayload = preferCompletedHistoryPayload
           && existing.done && block.done;
         if (!keepHistoryPayload) Object.assign(existing, block);
+        if (sourceOrder != null) existing.sourceOrder = sourceOrder;
         if (!preserveLiveOpen && historyDone && !block.done) {
           existing.done = true;
           if (historyResult) existing.result = historyResult;
@@ -395,6 +399,9 @@ function mergeBlocks(
         if (block.doneTs != null) existing.doneTs ??= block.doneTs;
       }
       if (block.channel !== "unknown") existing.channel = block.channel;
+      if (existing.sourceOrder == null && block.sourceOrder != null) {
+        existing.sourceOrder = block.sourceOrder;
+      }
       if (block.delivery === "async") {
         existing.delivery = "async";
         if (block.questions?.length) existing.questions = block.questions;

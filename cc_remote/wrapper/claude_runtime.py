@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 
 import claude_agent_sdk
@@ -45,6 +46,10 @@ class UnsupportedClaudeCliVersion(RuntimeError):
             f"Claude CLI {version!r} is older than required {minimum}; "
             "run `claude update` and restart cc-remote"
         )
+
+
+class ClaudeCliNotFound(RuntimeError):
+    """The effective Claude executable could not be found."""
 
 
 def validate_sdk_version(version: str | None = None) -> str:
@@ -116,7 +121,13 @@ def resolve_claude_cli(configured: str = "") -> tuple[str, str]:
         path = os.path.expanduser(value)
         if not os.path.isabs(path):
             raise RuntimeError("CLAUDE_BIN must be an absolute path")
-        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        try:
+            mode = os.stat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise ClaudeCliNotFound(f"CLAUDE_BIN is missing: {path}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"CLAUDE_BIN could not be accessed: {path}") from exc
+        if not stat.S_ISREG(mode) or not os.access(path, os.X_OK):
             raise RuntimeError(f"CLAUDE_BIN is not an executable file: {path}")
         return path, "configured"
 
@@ -133,7 +144,7 @@ def resolve_claude_cli(configured: str = "") -> tuple[str, str]:
         seen.add(real)
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path, "external"
-    raise RuntimeError(
+    raise ClaudeCliNotFound(
         "Claude CLI not found in the Agent SDK bundle, PATH, or standard locations"
     )
 

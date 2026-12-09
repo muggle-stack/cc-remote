@@ -353,6 +353,10 @@ export class CommandOutbox {
     return this.pendingBytes;
   }
 
+  pendingType(cmdId: string): string | null {
+    return this.pending.get(cmdId)?.type ?? null;
+  }
+
   hasPendingExcept(types: ReadonlySet<string>): boolean {
     for (const item of this.pending.values()) {
       if (item.type === null || !types.has(item.type)) return true;

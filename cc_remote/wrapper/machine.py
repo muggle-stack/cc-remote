@@ -205,7 +205,7 @@ from cc_remote.wrapper.claude_errors import (
     is_provider_request_too_large,
     provider_request_too_large_message,
 )
-from cc_remote.wrapper.claude_runtime import UnsupportedClaudeCliVersion
+from cc_remote.wrapper.claude_runtime import ClaudeCliNotFound, UnsupportedClaudeCliVersion
 from cc_remote.wrapper.claude_rate_limits import (
     ClaudeRateLimitStore,
     ClaudeRateLimitStoreError,
@@ -382,6 +382,7 @@ from cc_remote.wrapper.rollout_io import (
 )
 from cc_remote.wrapper.directory_actions import DirectoryActions, defer_session_lists
 from cc_remote.wrapper.codex_models import (
+    CodexCliNotFound,
     MODEL_DEFAULT_EFFORT,
     clamp_effort,
     codex_catalog,
@@ -850,13 +851,17 @@ def _turn_detail_page(
     limit: int,
     max_bytes: int | None = None,
     bind_source_turn: bool = False,
+    include_source_order: bool = False,
 ) -> tuple[list[dict], bool, str | None, bool, str | None]:
     """Select a source-ordered, block-complete detail window."""
     grouped_rows: dict[str, list[dict]] = {}
+    source_order: dict[str, int] = {}
     for row in rows:
         group = _turn_detail_event_group(row)
         if group is not None:
             grouped_rows.setdefault(group, []).append(row)
+            if include_source_order:
+                source_order.setdefault(group, len(source_order))
     coalesced_groups = {
         group: _bound_turn_detail_group(
             _coalesce_turn_detail_group(group_rows),
@@ -908,6 +913,8 @@ def _turn_detail_page(
             **({"images": None} if row.get("type") == "user_msg"
                and row.get("images") else {}),
         }
+        if group in source_order:
+            wire_row["source_order"] = source_order[group]
         wire_rows.append(wire_row)
         row_bytes = len(json.dumps(
             wire_row, ensure_ascii=False, separators=(",", ":"),
@@ -20442,6 +20449,14 @@ class WrapperMachine:
         # historical Opus/max combination onto a different account's catalog.
         return normalize_claude_model_selection(model), None
 
+    async def _send_model_setup_error(self, cmd, code: str, message: str) -> Error:
+        error = Error(
+            code=code, message=message,
+            request_id=getattr(cmd, "cmd_id", None), to=getattr(cmd, "client_id", None),
+        )
+        await self.transport.send(error)
+        return error
+
     async def _handle_get_models(self, cmd) -> None:
         """Answer with the requested account/thread provider's model catalog.
 
@@ -20505,7 +20520,17 @@ class WrapperMachine:
         catalog_kwargs = {} if codex_home is None else {"codex_home": codex_home}
         if model_provider is not None:
             catalog_kwargs["model_provider"] = model_provider
-        models = await codex_catalog(force=True, **catalog_kwargs) if engine == "codex" else []
+        models = []
+        if engine == "codex":
+            if not models_sid:
+                catalog_kwargs["report_missing_cli"] = True
+            try:
+                models = await codex_catalog(force=True, **catalog_kwargs)
+            except CodexCliNotFound:
+                return await self._send_model_setup_error(
+                    cmd, "codex_cli_missing",
+                    "此设备找不到 Codex CLI。请安装 Codex CLI，或检查 Wrapper 的 CODEX_BIN 设置。",
+                )
         default_model = None
         default_effort = None
         defaults_cwd = None
@@ -20556,12 +20581,18 @@ class WrapperMachine:
                     default_effort = value
         elif engine in {"cc", "claude"}:
             defaults_cwd = getattr(cmd, "cwd", None)
-            models = await claude_model_catalog(
-                claude_bin=self.cfg.claude_bin,
-                cwd=defaults_cwd,
-                config_dir=self._claude_config_root(claude_profile),
-                isolate_account_env=self._claude_profiles_explicit,
-            )
+            try:
+                models = await claude_model_catalog(
+                    claude_bin=self.cfg.claude_bin,
+                    cwd=defaults_cwd,
+                    config_dir=self._claude_config_root(claude_profile),
+                    isolate_account_env=self._claude_profiles_explicit,
+                )
+            except ClaudeCliNotFound:
+                return await self._send_model_setup_error(
+                    cmd, "claude_cli_missing",
+                    "此设备找不到 Claude Code CLI。请安装 Claude Code，或检查 Wrapper 的 CLAUDE_BIN 设置。",
+                )
             if defaults_cwd:
                 default_model, default_effort = (
                     await self._claude_new_session_defaults(
@@ -23691,7 +23722,8 @@ class WrapperMachine:
         if getattr(message, "_cc_steer_cancelled", None):
             from cc_remote.wrapper import claude_steer
 
-            await self._emit(ctx, await claude_steer.apply_echo(self, ctx, message, None))
+            for event in await claude_steer.apply_echo(self, ctx, message, None):
+                await self._emit(ctx, event)
             await self._settle_claude_lifecycle_if_quiescent(ctx)
             self._schedule_query_queue_drain(ctx)
             return
@@ -41689,7 +41721,7 @@ class WrapperMachine:
                 native_user_id = replayed_user_message_id(msg)
                 from cc_remote.wrapper import claude_steer
 
-                steer_event = await claude_steer.apply_echo(
+                steer_events = await claude_steer.apply_echo(
                     self, ctx, msg, native_user_id)
                 if native_user_id is not None:
                     await self._remember_claude_client_message_id(
@@ -41717,7 +41749,7 @@ class WrapperMachine:
                                 too_large_kind),
                             msg_id=ctx.active_msg_id,
                         ))
-                events = ([steer_event] if steer_event else []) + ctx.translator.feed(msg)
+                events = steer_events + ctx.translator.feed(msg)
                 claude_service.preserve_timestamp(events, msg)
                 if service_replay is not None:
                     service_replay.add(events)
@@ -41730,8 +41762,8 @@ class WrapperMachine:
                 for ev in events:
                     await self._emit(ctx, ev)
 
-                if isinstance(steer_event, TurnSteered) and ctx.state == "draining":
-                    await self._set_state(ctx, "running", msg_id=steer_event.msg_id)
+                if steer_events and isinstance(steer_events[-1], TurnSteered) and ctx.state == "draining":
+                    await self._set_state(ctx, "running", msg_id=steer_events[-1].msg_id)
 
                 if isinstance(msg, ResultMessage):
                     await self._flush_claude_client_message_ids(ctx)

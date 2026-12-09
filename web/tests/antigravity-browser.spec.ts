@@ -23,7 +23,7 @@ const options = (model: string, mode: string, effort = "low"): AntigravityOption
   ] } satisfies AntigravityOption] : []),
 ];
 
-async function mockRelay(page: Page, enabled: boolean, withSessionMessage = false, emptyGeminiHistory = false) {
+async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMessage = false, emptyGeminiHistory = false) {
   const seen: Record<string, unknown>[] = [];
   let emit = (_event: Record<string, unknown>) => {};
   let created = withSessionMessage || emptyGeminiHistory;
@@ -34,6 +34,8 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let state = "idle";
   let childRunning = false;
   let longRunningHistory = false;
+  let orderedHistory: Record<string, unknown>[] | undefined;
+  let orderedDetail: Record<string, Record<string, unknown>> | undefined;
   let historyBuild = 0;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
@@ -43,6 +45,9 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   let quotaPlan: "Starter" | "Pro" = "Starter";
   let quotaHeld = false;
   let pendingQuota: Record<string, unknown> | undefined;
+  const missingLocalCli = new Set<"codex" | "claude">();
+  let codexCatalogError = false;
+  let geminiSetupCode = "gemini_unavailable";
   await page.addInitScript(() => {
     localStorage.setItem("cc_remote_engine", "codex");
     localStorage.setItem("cc_remote_machine", "gemini-machine");
@@ -75,7 +80,7 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
           connected = true;
           emit({ type: "wrapper_reconnected", generation: "current-wrapper" });
         }
-        if (cmd.discover_engines) emit({ type: "antigravity_availability", enabled });
+        if (cmd.discover_engines && enabled !== undefined) emit({ type: "antigravity_availability", enabled });
         if (created) { snapshot(); controls(); }
       }
       if (cmd.type === "list_sessions") {
@@ -85,7 +90,20 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
               summary: title, tag: hidden ? "archived" : null }]
             : withSessionMessage && cmd.engine === "codex"
               ? [{ session_id: messageReceiver, engine: "codex", space: "code", state: "idle", cwd: "/tmp",
-                summary: "Codex receiver" }] : [] });
+                summary: "Codex receiver" }] : [],
+          ...(cmd.engine === "codex" && codexCatalogError ? {
+            default_codex_profile_id: "primary",
+            codex_profiles: [{ id: "primary", label: "Primary", error: "会话列表暂不可用" }],
+          } : {}) });
+        if (cmd.engine === "antigravity" && enabled === false) {
+          emit({ type: "error", code: geminiSetupCode,
+            message: "此设备未启用 Gemini 或没有安装 agy。", request_id: cmd.cmd_id });
+        }
+      }
+      if (cmd.type === "get_models" && (cmd.engine === "codex" || cmd.engine === "claude")
+          && missingLocalCli.has(cmd.engine)) {
+        emit({ type: "error", code: `${cmd.engine}_cli_missing`,
+          message: "CLI unavailable", request_id: cmd.cmd_id });
       }
       if (cmd.type === "get_models" && cmd.engine === "antigravity") {
         const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : "neon"));
@@ -140,6 +158,12 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
           ] });
       }
       if (cmd.type === "get_history" && cmd.session_id === sid) {
+        if (orderedHistory) {
+          emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
+            revision: "native-history", build_seq: ++historyBuild, live_seq: seq, events: [],
+            turns: orderedHistory, has_more: false, in_progress: state !== "idle" });
+          return;
+        }
         if (longRunningHistory) {
           const turns = Array.from({ length: 24 }, (_, index) => ({
             id: `engine-switch-${index}`, prompt: `历史消息 ${index}`,
@@ -160,6 +184,11 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
             done: true, doneTs: Date.now(),
             tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
             blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
+      }
+      if (cmd.type === "get_turn_detail" && cmd.session_id === sid && orderedDetail) {
+        const detail = orderedDetail[String(cmd.before ?? "")];
+        if (detail) emit({ type: "turn_detail", sid, session_id: sid, turn_id: cmd.turn_id,
+          revision: "native-history", before: cmd.before, ...detail });
       }
       if (cmd.type === "get_agent_detail") {
         emit({ type: "agent_detail", sid, session_id: sid, request_id: cmd.request_id,
@@ -209,6 +238,21 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
   });
   return {
     seen,
+    setLocalCliMissing: (engine: "codex" | "claude") => { missingLocalCli.add(engine); },
+    restoreLocalCli: (engine: "codex" | "claude") => {
+      missingLocalCli.delete(engine);
+      emit({ type: "models", engine, models: [] });
+    },
+    failCodexCatalog: () => { codexCatalogError = true; },
+    setGeminiSetupCode: (code: string) => { geminiSetupCode = code; },
+    setAvailability: (value: boolean) => {
+      enabled = value;
+      emit({ type: "antigravity_availability", enabled });
+    },
+    reconnectWrapper: () => {
+      enabled = undefined;
+      emit({ type: "wrapper_reconnected", generation: "replacement-wrapper" });
+    },
     readyCodexReceiver: () => emit({
       type: "snapshot", sid: messageReceiver, cc_session_id: messageReceiver, state: "idle",
       tail_text: "", cwd: "/tmp", generation: "current-wrapper", seq: ++seq,
@@ -298,6 +342,18 @@ async function mockRelay(page: Page, enabled: boolean, withSessionMessage = fals
       emit({ type: "state", state, sid, seq: ++seq });
     },
     useLongRunningHistory: () => { longRunningHistory = true; state = "running"; },
+    replayNarrative: (...events: Record<string, unknown>[]) => {
+      for (const event of events) {
+        if (typeof event.state === "string") state = event.state;
+        emit({ sid, seq: ++seq, ...event });
+      }
+    },
+    useOrderedHistory: (
+      turns: Record<string, unknown>[], pages: Record<string, Record<string, unknown>>,
+    ) => {
+      orderedHistory = turns;
+      orderedDetail = pages;
+    },
     ask: () => {
       const question = { header: "Gemini 工具权限", question: "File note.txt\n\n/tmp/fixture/note.txt",
         options: [{ label: "Allow once" }, { label: "Deny" }], allow_text: false };
@@ -330,13 +386,99 @@ test("Gemini deletes a conversation after the wrapper confirms the updated list"
   await expect(page.locator(".newchat-input")).toBeVisible();
 });
 
-test("Gemini is hidden on a device without Antigravity enabled", async ({ page }) => {
+test("Gemini stays selectable while the device needs setup", async ({ page }) => {
   const relay = await mockRelay(page, false);
+  relay.setGeminiSetupCode("gemini_cli_missing");
   await page.goto("/");
-  await expect.poll(() => relay.seen.some(cmd => cmd.type === "hello")).toBe(true);
+  await expect(page.locator(".newchat-input")).toBeVisible();
   await page.getByRole("button", { name: "切换新会话引擎" }).click();
-  await expect(page.getByRole("menuitemradio", { name: "Codex" })).toBeVisible();
-  await expect(page.getByRole("menuitemradio", { name: "Gemini" })).toHaveCount(0);
+  const gemini = page.getByRole("menuitemradio", { name: "Gemini", exact: true });
+  await expect(gemini).toBeVisible();
+  await gemini.click();
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
+  await expect(page.locator(".newchat-greet .engine-brand-icon.antigravity")).toBeVisible();
+  const setup = page.getByRole("alert").filter({ hasText: /此设备找不到 Antigravity CLI/ });
+  await expect(setup).toBeVisible();
+  await expect(page.getByRole("button", { name: "状态详情：操作未完成" })).toHaveCount(0);
+  const input = page.locator(".newchat-input");
+  const start = page.getByRole("button", { name: "开始", exact: true });
+  const draft = "保留 Gemini 草稿";
+  await input.fill(draft);
+  await expect(start).toBeDisabled();
+  await input.press("Enter");
+  await expect(input).toHaveValue(draft);
+  expect(relay.seen.filter(cmd => cmd.type === "new_session" || cmd.type === "get_antigravity_quota"
+    || (cmd.type === "get_models" && cmd.engine === "antigravity"))).toEqual([]);
+
+  relay.setAvailability(true);
+  await expect(setup).toHaveCount(0);
+  await expect(start).toBeEnabled();
+  await expect(input).toHaveValue(draft);
+  await input.press("Enter");
+  await expect.poll(() => relay.seen.filter(cmd => cmd.type === "new_session")).toMatchObject([
+    { engine: "antigravity", prompt: draft },
+  ]);
+});
+
+for (const [engine, label, cli] of [
+  ["codex", "Codex", "Codex CLI"],
+  ["claude", "Claude", "Claude Code CLI"],
+] as const) {
+  test(`${label} describes the missing CLI and keeps the new conversation draft`, async ({ page }) => {
+    const relay = await mockRelay(page, true);
+    relay.setLocalCliMissing(engine);
+    if (engine === "codex") relay.failCodexCatalog();
+    await page.goto("/");
+    if (engine === "claude") {
+      await page.getByRole("button", { name: "切换新会话引擎" }).click();
+      await page.getByRole("menuitemradio", { name: label, exact: true }).click();
+    }
+    await expect(page.locator("html")).toHaveAttribute("data-engine", engine);
+    const setup = page.getByRole("alert").filter({ hasText: `此设备找不到 ${cli}` });
+    await expect(setup).toBeVisible();
+    const catalogError = page.locator(".newchat-context").getByText("会话列表暂不可用", { exact: true });
+    await expect(catalogError).toHaveCount(0);
+    const input = page.getByRole("textbox", { name: "新会话消息" });
+    const start = page.getByRole("button", { name: "开始", exact: true });
+    const draft = `等 ${label} 安装好以后继续`;
+    await input.fill(draft);
+    await expect(start).toBeDisabled();
+    await input.press("Enter");
+    expect(relay.seen.filter(cmd => cmd.type === "new_session")).toEqual([]);
+
+    relay.restoreLocalCli(engine);
+    await expect(setup).toHaveCount(0);
+    await expect(start).toBeEnabled();
+    await expect(input).toHaveValue(draft);
+    if (engine === "codex") {
+      await expect(catalogError).toBeVisible();
+    }
+  });
+}
+
+test("Gemini waits for a fresh availability check after Wrapper reconnect", async ({ page }) => {
+  const relay = await mockRelay(page, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  const gemini = page.getByRole("menuitemradio", { name: "Gemini", exact: true });
+  const shortcuts = await gemini.getAttribute("aria-keyshortcuts");
+  await page.keyboard.press(shortcuts === "Alt+4" ? "Alt+4" : "Control+4");
+  const input = page.locator(".newchat-input");
+  const start = page.getByRole("button", { name: "开始", exact: true });
+  await expect(page.locator(".newchat-greet .engine-brand-icon.antigravity")).toBeVisible();
+  await input.fill("在重连后继续写");
+  await expect(start).toBeEnabled();
+
+  relay.reconnectWrapper();
+  await expect(page.getByRole("status").filter({ hasText: "正在检查此设备的 Gemini 状态" })).toBeVisible();
+  await expect(start).toBeDisabled();
+  await input.press("Enter");
+  expect(relay.seen.filter(cmd => cmd.type === "new_session")).toEqual([]);
+
+  relay.setAvailability(false);
+  await expect(page.getByRole("alert").filter({ hasText: /Antigravity CLI.*Wrapper/ })).toBeVisible();
+  await expect(start).toBeDisabled();
+  await expect(input).toHaveValue("在重连后继续写");
 });
 
 test("Gemini preserves a goal draft when the selected workspace refuses a new session", async ({ page, hasTouch }) => {
@@ -395,6 +537,7 @@ test("Gemini expands streaming thoughts by default and honors manual collapse", 
   const body = reasoning.locator(".process-reasoning-body");
   await expect(reasoning).toHaveAttribute("open", "");
   await expect(body).toBeVisible();
+  await expect(page.locator(".thread .turn-process")).toHaveCSS("border-top-width", "0px");
 
   const toggle = reasoning.locator(":scope > summary");
   await (hasTouch ? toggle.tap() : toggle.click());
@@ -403,6 +546,230 @@ test("Gemini expands streaming thoughts by default and honors manual collapse", 
   await expect(reasoning).not.toHaveAttribute("open", "");
   await (hasTouch ? toggle.tap() : toggle.click());
   await expect(body).toBeVisible();
+});
+
+test("Gemini keeps earlier replies in place as later thinking and tools stream", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 960 });
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-interleaved-turn";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const tool = (id: string, title: string) => ({
+    type: "tool_use", tool_use_id: id, message_id: id, tool: "read", category: "file", title, input: {},
+  });
+  const displayedOrder = () => turn
+    .locator(".assistant-answer-segment, .turn-process")
+    .evaluateAll(nodes => nodes.map(node =>
+      node.getAttribute("data-message-id") ?? node.getAttribute("data-process-detail-key")));
+  replay({ type: "user_msg", msg_id: turnId, prompt: "检查 Web 构建" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", msg_id: turnId, state: "running" },
+    ...text("first-reply", "unknown", "我先看看构建脚本。"));
+  const first = turn.locator('[data-message-id="first-reply"]');
+  const paragraph = first.locator("p");
+  await expect(first).toBeVisible();
+  await expect(turn.locator(".turn-process")).toHaveCount(0);
+  const original = await first.elementHandle();
+  const originalTop = (await paragraph.boundingBox())!.y;
+
+  replay(...text("first-thought", "thinking", "先核对配置。"), tool("read-config", "读取配置"));
+  const firstProcess = turn.locator('[data-process-detail-key="after:first-reply"]');
+  await expect(firstProcess).toContainText("先核对配置。");
+  await expect(firstProcess).toHaveCSS("border-top-width", "1px");
+  expect(await displayedOrder()).toEqual(["first-reply", "after:first-reply"]);
+  expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
+
+  replay(...text("second-reply", "unknown", "配置已确认。我再运行检查。"),
+    ...text("second-thought", "thinking", "还要核对产物。"), tool("check-build", "核对产物"));
+  const secondProcess = turn.locator('[data-process-detail-key="after:second-reply"]');
+  await expect(secondProcess).toContainText("还要核对产物。");
+  const beforeResult = ["first-reply", "after:first-reply", "second-reply", "after:second-reply"];
+  expect(await displayedOrder()).toEqual(beforeResult);
+
+  // This result arrives during the newer group. Its tool belongs to the
+  // earlier group even if Antigravity now identifies it as background work.
+  replay({ type: "tool_result", tool_use_id: "read-config", content: "配置读取完成",
+    status: "succeeded", is_error: false, background: true });
+  await expect(firstProcess.locator(".tool-group-nm")).toContainText("个工具调用");
+  await expect(secondProcess.locator(".turn-process-label")).toContainText("正在处理");
+  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  expect(await displayedOrder()).toEqual(beforeResult);
+
+  replay({ type: "tool_result", tool_use_id: "check-build", content: "检查完成", status: "succeeded", is_error: false },
+    ...text("last-reply", "unknown", "核对完成。"),
+    { type: "turn_end", result: { subtype: "success", duration_ms: 1200, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(turn.locator(".ai-meta").getByRole("button", { name: "复制", exact: true })).toBeVisible();
+  expect(await displayedOrder()).toEqual([...beforeResult, "last-reply"]);
+  await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(firstProcess).toHaveCSS("border-top-width", "1px");
+  await expect(secondProcess).toHaveCSS("border-top-width", "1px");
+  expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+  expect(Math.abs((await paragraph.boundingBox())!.y - originalTop)).toBeLessThan(1);
+});
+
+test("Gemini completion holds the reading paragraph and honors a manually reopened process", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-fold-process";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const paragraphs = (label: string) => Array.from({ length: 36 },
+    (_, index) => `${label} ${index + 1}。`).join("\n\n");
+  replay(
+    { type: "user_msg", msg_id: turnId, prompt: "检查构建记录" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", msg_id: turnId, state: "running" },
+    ...text("intro", "unknown", "我先检查日志。"),
+    ...text("long-thought", "thinking", paragraphs("核对构建记录")),
+    ...text("reading", "unknown", "已经找到对应的构建记录。"),
+    ...text("manual-thought", "thinking", "还要确认交付文件。"),
+  );
+  const auto = turn.locator('[data-process-detail-key="after:intro"]');
+  const manual = turn.locator('[data-process-detail-key="after:reading"] .turn-process-head');
+  await expect(auto.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+  await (hasTouch ? manual.tap() : manual.click());
+  await expect(manual).toHaveAttribute("aria-expanded", "false");
+  await (hasTouch ? manual.tap() : manual.click());
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+
+  replay(...text("details", "unknown", paragraphs("检查结果")));
+  await expect(turn.getByText("检查结果 36。", { exact: true })).toBeAttached();
+  const viewport = page.locator(".thread");
+  const returnToLatest = page.locator(".scroll-bottom-btn");
+  const gap = () => viewport.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+  await expect.poll(async () => await returnToLatest.isVisible() || (await gap()) < 3).toBe(true);
+  if (await returnToLatest.isVisible()) await (hasTouch ? returnToLatest.tap() : returnToLatest.click());
+  await expect.poll(gap).toBeLessThan(3);
+  const paragraph = turn.getByText("已经找到对应的构建记录。", { exact: true });
+  const offset = () => paragraph.evaluate(node => node.getBoundingClientRect().top
+    - node.closest(".thread")!.getBoundingClientRect().top);
+  const targetOffset = 120;
+  const delta = await offset() - targetOffset;
+  expect(delta).toBeLessThan(-100);
+  if (hasTouch) {
+    await viewport.evaluate((node, distance) => {
+      for (const [type, y] of [["touchstart", 140], ["touchmove", 220], ["touchend", 220]] as const) {
+        if (type === "touchmove") node.scrollTop += distance;
+        const touch = { identifier: 1, clientX: 160, clientY: y, target: node };
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          touches: { value: type === "touchend" ? [] : [touch] },
+          changedTouches: { value: [touch] },
+        });
+        node.dispatchEvent(event);
+      }
+    }, delta);
+  } else {
+    await viewport.hover();
+    await page.mouse.wheel(0, delta);
+  }
+  await expect(returnToLatest).toBeVisible();
+  await expect.poll(async () => Math.abs(await offset() - targetOffset)).toBeLessThan(3);
+  const before = await offset();
+  const samples = paragraph.evaluate(node => new Promise<number[]>(resolve => {
+    const viewport = node.closest(".thread")!;
+    const positions: number[] = [];
+    const sample = () => {
+      positions.push(node.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
+      if (positions.length >= 30) resolve(positions);
+      else requestAnimationFrame(() => setTimeout(sample, 0));
+    };
+    sample();
+  }));
+  replay({ type: "turn_end", result: { subtype: "success", duration_ms: 1200, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(auto).toHaveAttribute("data-process-auto-collapsed", "true");
+  await expect(manual).toHaveAttribute("aria-expanded", "true");
+  await expect(manual).toContainText("已处理");
+  const frames = [...await samples, await offset()];
+  expect(Math.max(...frames.map(value => Math.abs(value - before))),
+    JSON.stringify({ before, frames })).toBeLessThan(3);
+});
+
+test("Gemini restores source order when detail pages add work around retained replies", async ({ page, hasTouch }) => {
+  const relay = await mockRelay(page, true, true);
+  const turnId = "gemini-ordered-history";
+  const prompt = "回看一次交错的构建检查";
+  const historyText = (id: string, text: string, sourceOrder: number) => ({
+    kind: "text", message_id: id, text, sourceOrder, channel: "final", done: true,
+  });
+  const historyTool = { kind: "tool", message_id: "verify", tool_use_id: "verify",
+    tool: "read", category: "file", title: "检查产物", input: {}, sourceOrder: 21, done: true };
+  const envelope = { v: PROTOCOL_VERSION, ts: 1, sid, turn_id: turnId };
+  const delta = (message_id: string, text: string, channel: string, source_order: number) => ({
+    ...envelope, type: "delta", message_id, text, channel, source_order,
+  });
+  const withUser = (...events: Record<string, unknown>[]) => [
+    { ...envelope, type: "user_msg", msg_id: turnId, prompt },
+    ...events,
+    { ...envelope, type: "turn_end", result: { subtype: "success", duration_ms: 5000, is_error: false } },
+  ];
+  relay.useOrderedHistory([
+    { id: turnId, prompt, done: true, processDetailState: "present", detailEventCount: 5,
+      blocks: [
+        historyText("a", "已经读过配置。", 2),
+        historyText("b", "找到输出目录了。", 10), historyTool,
+        historyText("c", "核对完成。", 30),
+      ] },
+  ], {
+    "": { has_more: true, oldest_cursor: "3", events: withUser(
+      delta("thought-late", "第二段之后的检查", "thinking", 15),
+      { ...envelope, ...historyTool, type: "tool_use", source_order: 21 },
+      { ...envelope, type: "tool_result", tool_use_id: "verify", content: "确认存在", is_error: false, source_order: 21 },
+      delta("c", "核对完成。", "unknown", 30),
+    ) },
+    "3": { has_more: false, has_newer: true, newer_cursor: "6", events: withUser(
+      delta("a", "已经读过配置。", "unknown", 2),
+      delta("thought-early", "第一段之后的检查", "thinking", 6),
+      delta("b", "找到输出目录了。", "unknown", 10),
+    ) },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const displayedOrder = () => turn.locator(".assistant-answer-segment, .turn-process")
+    .evaluateAll(nodes => nodes.map(node =>
+      node.getAttribute("data-message-id") ?? node.getAttribute("data-process-detail-key")));
+  const second = turn.locator('[data-process-detail-key="after:b"]');
+  const head = second.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  expect(await displayedOrder()).toEqual(["a", "b", "after:b", "c"]);
+  await (hasTouch ? head.tap() : head.click());
+  await expect(second).toContainText("第二段之后的检查");
+  expect(await displayedOrder()).toEqual(["a", "b", "after:b", "c"]);
+  const openedHeading = await head.elementHandle();
+  const earlier = second.getByRole("button", { name: "加载更早过程", exact: true });
+  await (hasTouch ? earlier.tap() : earlier.click());
+  await expect(turn.locator('[data-process-detail-key="after:a"]')).toHaveCount(1);
+  expect(await displayedOrder()).toEqual(["a", "after:a", "b", "after:b", "c"]);
+  await expect(second).toContainText("第二段之后的检查");
+  await expect(head).toHaveAttribute("aria-expanded", "true");
+  expect(await openedHeading!.evaluate(node => node.isConnected)).toBe(true);
+
+  await page.reload();
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(second).toHaveCount(1);
+  expect((await displayedOrder()).filter(item => item !== "after:a")).toEqual(["a", "b", "after:b", "c"]);
 });
 
 test("Gemini replays the completion spark once on click or tap", async ({ page, hasTouch }) => {
@@ -495,6 +862,69 @@ test("Gemini accepts a normal message while waiting for a subagent", async ({ pa
   await expect(tasks).toBeVisible();
   finish();
   await expect(tasks).toHaveCount(0);
+});
+
+test("Gemini folds its process on a native background wait and shows new work on resume", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  const turnId = "gemini-background-wait";
+  const turn = page.locator(`[data-turn-id="${turnId}"]`);
+  const replay = (...events: Record<string, unknown>[]) =>
+    relay.replayNarrative(...events.map(event => ({ turn_id: turnId, ...event })));
+  const text = (id: string, channel: "unknown" | "thinking", value: string) => [
+    { type: "assistant_msg_start", message_id: id, channel },
+    { type: "delta", message_id: id, channel, text: value },
+    { type: "assistant_msg_end", message_id: id, channel },
+  ];
+  const child = { kind: "agent", item_id: "browser-wait-child", title: "浏览器子代理", turn_id: turnId };
+  replay(
+    { type: "user_msg", msg_id: turnId, prompt: "检查预览页面" },
+    { type: "turn_binding", msg_id: turnId },
+    { type: "state", state: "running", msg_id: turnId },
+    ...text("before-wait", "unknown", "我把预览检查交给后台，等它回报。"),
+    { type: "tool_use", tool_use_id: "preview-command", message_id: "preview-command", tool: "execute",
+      category: "command", title: "启动预览进程", input: { CommandLine: "npm run preview", IsDaemon: true } },
+    { type: "process", ...child, phase: "start", status: "running", background: true },
+    { type: "background_process_sync", generation: "current-wrapper", items: [{ ...child, status: "running" }] },
+  );
+  const previous = turn.locator('[data-process-detail-key="after:before-wait"]');
+  const heading = previous.locator(".turn-process-head");
+  const tasks = page.getByRole("button", { name: "后台任务，1 项进行中" });
+  const waiting = page.getByRole("status", { name: "会话状态：等待子代理" });
+  await expect(tasks).toBeVisible();
+  await expect(heading).toContainText("正在处理");
+  await expect(heading).toHaveAttribute("aria-expanded", "true");
+
+  replay({ type: "state", state: "running", msg_id: turnId, phase: "waiting", detail: "等待子代理" });
+  await expect(waiting).toBeVisible();
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  await expect(heading).toContainText("已处理");
+  await expect(tasks).toBeVisible();
+  await expect(turn.locator(".ai-meta")).toHaveCount(0);
+
+  replay(
+    { type: "process", ...child, phase: "end", status: "succeeded", background: true },
+    { type: "background_process_sync", generation: "current-wrapper", items: [] },
+  );
+  await expect(tasks).toHaveCount(0);
+  await expect(waiting).toBeVisible();
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+
+  replay(
+    { type: "state", state: "running", msg_id: turnId },
+    { type: "tool_result", tool_use_id: "preview-command", status: "succeeded", content: "预览已结束", is_error: false },
+    ...text("after-wait", "unknown", "收到检查结果，我再核对一次。"),
+    ...text("resumed-thought", "thinking", "确认入口和静态资源都正常。"),
+  );
+  const resumed = turn.locator('[data-process-detail-key="after:after-wait"] .turn-process-head');
+  await expect(waiting).toHaveCount(0);
+  await expect(resumed).toHaveAttribute("aria-expanded", "true");
+  await expect(heading).toHaveAttribute("aria-expanded", "false");
+  replay({ type: "turn_end", result: { subtype: "success", duration_ms: 1500, is_error: false } },
+    { type: "state", state: "idle" });
+  await expect(resumed).toHaveAttribute("aria-expanded", "false");
 });
 
 test("snow effect persists across the Code composers and respects reduced motion", async ({ page }, info) => {

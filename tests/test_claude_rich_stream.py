@@ -170,14 +170,15 @@ def test_completed_stream_binds_to_exact_transcript_identity(channel):
                 ).canonical_message_id != completed.canonical_message_id
 
 
-def test_live_result_promotes_last_ambiguous_top_level_text_without_repeating_it():
-    translator = StreamTranslator(10_000)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_live_result_promotes_last_ambiguous_top_level_text_without_repeating_it(streaming):
+    translator = StreamTranslator(10_000, turn_id="answer-turn")
     streamed = translator.feed(StreamEvent(
         uuid="81818181-8181-4181-8181-818181818181",
         session_id="session-1",
         event={"type": "content_block_delta", "index": 0,
                "delta": {"type": "text_delta", "text": "real answer"}},
-    ))
+    )) if streaming else []
     assembled = translator.feed(_assistant(
         [TextBlock(text="real answer")], stop_reason=None,
         uuid="81818181-8181-4181-8181-818181818181",
@@ -187,14 +188,16 @@ def test_live_result_promotes_last_ambiguous_top_level_text_without_repeating_it
         is_error=False, num_turns=1, session_id="session-1",
     ))
 
-    message_id = next(
-        event.message_id for event in streamed if isinstance(event, Delta))
+    deltas = [event for event in streamed + assembled if isinstance(event, Delta)]
+    assert [(event.text, event.channel) for event in deltas] == [("real answer", "unknown")]
+    message_id = deltas[0].message_id
     assert next(
         event for event in assembled if isinstance(event, AssistantMsgEnd)
-    ).channel == "commentary"
+    ).channel == "unknown"
     correction = next(
         event for event in terminal if isinstance(event, AssistantMsgEnd))
     assert correction.message_id == message_id
+    assert correction.turn_id == "answer-turn"
     assert correction.channel == "final"
     assert not any(isinstance(event, Delta) for event in terminal)
     assert isinstance(terminal[-1], TurnEnd)
@@ -208,13 +211,17 @@ def test_live_ambiguous_commentary_is_not_promoted_after_separate_tool_activity(
     ))
     candidate_mid = next(
         event.message_id for event in commentary if isinstance(event, Delta))
-    translator.feed(_assistant([
+    assert next(event for event in commentary if isinstance(event, Delta)).channel == "unknown"
+    tool_events = translator.feed(_assistant([
         ToolUseBlock(
             id="read-after-commentary", name="Read",
             input={"file_path": "README.md"},
         ),
     ], stop_reason="tool_use",
         uuid="83838383-8383-4383-8383-838383838383"))
+    correction = tool_events[0]
+    assert isinstance(correction, AssistantMsgEnd)
+    assert (correction.message_id, correction.channel) == (candidate_mid, "commentary")
     translator.feed(UserMessage(content=[ToolResultBlock(
         tool_use_id="read-after-commentary", content="contents",
         is_error=False,
@@ -228,6 +235,97 @@ def test_live_ambiguous_commentary_is_not_promoted_after_separate_tool_activity(
         isinstance(event, AssistantMsgEnd)
         and event.message_id == candidate_mid and event.channel == "final"
         for event in terminal)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("parent", [None, "old-tool"])
+def test_later_reasoning_resolves_prose_only_for_the_current_response(streaming, parent):
+    translator = StreamTranslator(10000, turn_id="reply-turn", item_turns={"old-tool": "old-turn"})
+    provisional = translator.feed(_assistant([TextBlock(text="First text")]))
+    message_id = next(event.message_id for event in provisional if isinstance(event, Delta))
+    thought = "Reasoning that arrived after the first text"
+    reasoning = _assistant([ThinkingBlock(thinking=thought, signature="opaque")], parent=parent)
+    if streaming:
+        reasoning = StreamEvent(
+            uuid="86868686-8686-4686-8686-868686868686", session_id="session-1",
+            parent_tool_use_id=parent,
+            event={"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "thinking_delta", "thinking": thought}},
+        )
+    events = translator.feed(reasoning)
+    assert any(isinstance(event, Delta) and event.channel == "thinking" for event in events)
+    terminal = translator.feed(ResultMessage(
+        subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+        num_turns=1, session_id="session-1",
+    ))
+
+    if parent is None:
+        correction = events[0]
+        assert isinstance(correction, AssistantMsgEnd)
+        assert (correction.message_id, correction.turn_id, correction.channel) == (
+            message_id, "reply-turn", "commentary",
+        )
+        assert not any(isinstance(event, AssistantMsgEnd) and event.message_id == message_id
+                       for event in terminal)
+    else:
+        assert not any(isinstance(event, AssistantMsgEnd) and event.message_id == message_id
+                       for event in events)
+        assert any(isinstance(event, AssistantMsgEnd)
+                   and (event.message_id, event.channel) == (message_id, "final")
+                   for event in terminal)
+
+
+def test_history_does_not_promote_prose_before_later_reasoning():
+    messages = [SimpleNamespace(
+        uuid=uid, type="assistant", parent_tool_use_id=None,
+        message={"role": "assistant", "content": [block]},
+    ) for uid, block in [
+        ("89898989-8989-4989-8989-898989898989", {"type": "text", "text": "First text"}),
+        ("90909090-9090-4090-9090-909090909090", {"type": "thinking", "thinking": "Later reasoning"}),
+    ]]
+    assert [(event.text, event.channel) for event in translate_history(messages, 10000)
+            if isinstance(event, Delta)] == [
+        ("First text", "commentary"), ("Later reasoning", "thinking"),
+    ]
+
+
+@pytest.mark.parametrize("boundary", ["interrupted", "next-assistant", "steered"])
+def test_unconfirmed_claude_text_settles_on_the_original_turn(boundary):
+    translator = StreamTranslator(10000, turn_id="first-turn")
+    provisional = translator.feed(_assistant([TextBlock(text="First text")],
+        uuid="91919191-9191-4191-8191-919191919191"))
+    message_id = next(event.message_id for event in provisional if isinstance(event, Delta))
+    if boundary == "interrupted":
+        events = translator.feed(ResultMessage(
+            subtype="interrupted", duration_ms=2, duration_api_ms=2, is_error=True,
+            num_turns=1, session_id="session-1",
+        ))
+        assert events[-1].result.is_error
+    elif boundary == "next-assistant":
+        events = translator.feed(_assistant([TextBlock(text="Definite answer")],
+            stop_reason="end_turn", uuid="92929292-9292-4292-8292-929292929292"))
+        assert any(isinstance(event, Delta) and event.channel == "final" for event in events)
+    else:
+        events = translator.rebind_turn("next-turn")
+        assert translator.turn_id == "next-turn"
+
+    assert isinstance(events[0], AssistantMsgEnd)
+    assert (events[0].message_id, events[0].turn_id, events[0].channel) == (
+        message_id, "first-turn", "commentary",
+    )
+
+
+def test_tool_progress_for_an_older_turn_leaves_the_current_answer_provisional():
+    translator = StreamTranslator(10000, turn_id="reply-turn", item_turns={"old-tool": "old-turn"})
+    translator.feed(_assistant([TextBlock(text="Direct reply")]))
+    progress = translator.feed(SystemMessage(subtype="tool_progress",
+        data={"tool_use_id": "old-tool", "progress": "Still running"}))
+    assert not any(isinstance(event, AssistantMsgEnd) for event in progress)
+    result = translator.feed(ResultMessage(
+        subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+        num_turns=1, session_id="session-1",
+    ))
+    assert any(isinstance(event, AssistantMsgEnd) and event.channel == "final" for event in result)
 
 
 def test_server_tools_have_semantic_category_and_bounded_result():
