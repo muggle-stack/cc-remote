@@ -2645,6 +2645,71 @@ for (const relative of [false, true]) {
   });
 }
 
+test("cross-device video preview plays and downloads from the selected device", async ({ page }) => {
+  const path = "/Users/example/Deliverables/clip.mp4";
+  const mediaId = "b".repeat(32);
+  const mediaPath = `/api/media/mac/${mediaId}`;
+  const bytes = readFileSync(new URL("../../tests/fixtures/video-preview.mp4", import.meta.url));
+  const relay = await mockRightPanelRelay(page, {
+    retained: false,
+    devices: [
+      { machine_id: "layout-machine", label: "VPS", online: true },
+      { machine_id: "mac", label: "Mac", online: true, file_preview: true },
+    ],
+    seedTurns: [{ id: "device-video", prompt: "查看视频", done: true,
+      blocks: [{ kind: "text", message_id: "device-video-answer", channel: "final", done: true,
+        text: `[视频](<${path}>)` }] }],
+  });
+  await page.route("**/api/device-previews/mac", route => {
+    expect(route.request().postDataJSON()).toEqual({ path });
+    return route.fulfill({ json: { type: "file_preview", path, format: "video",
+      media_id: mediaId, size: bytes.length, mtime_ns: "1" } });
+  });
+  await page.route("**/api/media/**", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== mediaPath) return route.fulfill({ status: 404 });
+    const range = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/);
+    const start = Number(range?.[1] ?? 0);
+    const end = range?.[2] ? Math.min(Number(range[2]), bytes.length - 1) : bytes.length - 1;
+    return route.fulfill({ status: range ? 206 : 200, contentType: "video/mp4",
+      headers: {
+        "accept-ranges": "bytes",
+        "content-disposition": url.searchParams.get("download") === "1" ? "attachment" : "inline",
+        ...(range ? { "content-range": `bytes ${start}-${end}/${bytes.length}` } : {}),
+      }, body: bytes.subarray(start, end + 1) });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
+  await expect.poll(() => relay.commands.some(command => command.type === "get_file_preview")).toBe(true);
+  const request = relay.commands.find(command => command.type === "get_file_preview")!;
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(request.request_id),
+    path, format: "video", size: 0, error: "文件不存在" });
+
+  const panel = page.locator(".artifact-panel:visible");
+  await expect(panel.getByText("文件不存在", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "预览设备：VPS" }).click();
+  await panel.getByRole("dialog", { name: "切换预览设备" }).getByRole("button", { name: /Mac/ }).click();
+  await expect(panel.getByRole("button", { name: "预览设备：Mac" })).toBeVisible();
+  const video = panel.locator("video");
+  await expect(video).toHaveAttribute("src", mediaPath);
+  await video.evaluate(async node => {
+    const player = node as HTMLVideoElement;
+    player.muted = true;
+    await player.play();
+  });
+  await expect.poll(() => video.evaluate(node => (node as HTMLVideoElement).currentTime)).toBeGreaterThan(0);
+
+  const downloadLink = panel.getByRole("link", { name: "下载视频" });
+  await expect(downloadLink).toHaveAttribute("href", `${mediaPath}?download=1`);
+  const downloadHash = await downloadLink.evaluate(async node => {
+    const response = await fetch((node as HTMLAnchorElement).href);
+    if (!response.ok) throw new Error(`Download request failed with status ${response.status}`);
+    const digest = await crypto.subtle.digest("SHA-256", await response.arrayBuffer());
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  });
+  expect(downloadHash).toBe(createHash("sha256").update(bytes).digest("hex"));
+});
+
 test("session workspace directory links open the browser and keep original downloads", async ({ page }) => {
   const path = "/tmp/layout/dir";
   const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{

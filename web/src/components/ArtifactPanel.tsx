@@ -773,7 +773,8 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
     }
     return artifact.content || "";
   }, [artifact.kind, artifact.content, artifact.data]);
-  const original = artifactMediaUrl(artifact.fileSource?.device?.id ?? machineId, artifact.mediaId);
+  const previewMachineId = artifact.fileSource?.device?.id ?? machineId;
+  const original = artifactMediaUrl(previewMachineId, artifact.mediaId);
   const downloadUnavailable = artifact.truncated || !!artifact.convertedFrom;
   const tabs = hasBtw ? <PanelTabs active={active}
     artifactKind={artifact.kind} hasArtifact hasBtw={hasBtw} onTab={switchPanelTab} /> : null;
@@ -926,7 +927,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
           <AudioArtifactPreview key={artifactKey} data={artifact.data}
             mediaType={artifact.mediaType} title={title} size={artifact.size} />
         ) : artifact.kind === "video" ? (
-          <VideoArtifactPreview machineId={machineId} mediaId={artifact.mediaId}
+          <VideoArtifactPreview machineId={previewMachineId} mediaId={artifact.mediaId}
             title={title} size={artifact.size} />
         ) : artifact.kind === "file" ? (
           <>
