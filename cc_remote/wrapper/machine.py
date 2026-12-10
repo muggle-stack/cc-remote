@@ -133,7 +133,7 @@ from cc_remote.protocol import (
     MAX_SAFE_WIRE_INTEGER,
     MAX_QUERY_QUEUE_BYTES, MAX_QUERY_QUEUE_ITEMS, PREVIEW_ASSET_MAX_BYTES,
     Error, Hello, Query, QueryQueueState, QueuedQueryDetail, QueuedQueryInfo,
-    QueuedQueryUpdated,
+    QueuedQueryUpdated, QueuedQueryWaitReason,
     Interrupt, CommandAck, Model, Models, EngineCapabilities, Effort,
     AutoCompact, Fast,
     CollaborationMode, Perm, PermissionProfile, PermissionProfiles, WebSearch,
@@ -11180,6 +11180,8 @@ class WrapperMachine:
             if ctx.btw:
                 self._btw_history(ctx).observe(buffered)
             ctx.buffer.append(buffered)
+            if isinstance(msg, QueryQueueState):
+                ctx.announced_queue_wait_reason = msg.wait_reason
         self._observe_active_turn_binding(ctx, msg)
         live = (
             msg.model_copy(update={
@@ -11382,12 +11384,27 @@ class WrapperMachine:
             error=ctx.queued_query_errors.get(cmd.msg_id),
         )
 
+    def _query_queue_wait_reason(
+        self, ctx: SessionContext,
+    ) -> Optional[QueuedQueryWaitReason]:
+        if (
+            ctx.queued_queries
+            and ctx.state == "idle"
+            and ctx.queued_query_starting_msg_id is None
+            and ctx.queued_queries[0].msg_id not in ctx.queued_query_blocked
+            and self._claude_queued_reconnect_blocked(ctx)
+            and not self._claude_autonomous_followup_pending(ctx)
+        ):
+            return "claude_background_tasks"
+        return None
+
     def _query_queue_state(self, ctx: SessionContext) -> QueryQueueState:
         return QueryQueueState(
             items=[
                 self._queued_query_info(ctx, command)
                 for command in ctx.queued_queries
             ],
+            wait_reason=self._query_queue_wait_reason(ctx),
             total_count=self._queued_query_count,
             total_bytes=self._queued_query_bytes,
         )
@@ -11833,6 +11850,22 @@ class WrapperMachine:
             while ctx.queued_queries and self._is_resident_context(ctx):
                 if await self._refresh_btw_availability(ctx):
                     return
+                if self._query_queue_wait_reason(ctx) != ctx.announced_queue_wait_reason:
+                    async with ctx.emit_lock:
+                        if not self._is_resident_context(ctx):
+                            return
+                        queue_state = self._query_queue_state(ctx)
+                        if queue_state.wait_reason != ctx.announced_queue_wait_reason:
+                            try:
+                                await self._emit_locked(ctx, queue_state)
+                            except Exception as exc:
+                                log.warning(
+                                    "query queue wait projection delayed",
+                                    session_id=self._ctx_wire_sid(ctx),
+                                    error_type=type(exc).__name__,
+                                )
+                    if not ctx.queued_queries or not self._is_resident_context(ctx):
+                        return
                 active = next((
                     task for task in (
                         ctx.turn_task, ctx.codex_spontaneous_task)

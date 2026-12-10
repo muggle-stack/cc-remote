@@ -22,7 +22,7 @@ import type { ConnState, EventOwnership } from "./ws";
 import type {
   ServerEvent, SessionInfo, State, ContextReport, StatusReport, AskQuestion, ModelFallbackPrompt,
   RateLimitResetResult, ThreadGoal, ClaudePlan,
-  QueryImg, QueryFile, DirEntry, AssistantChannel, ProcessStatus,
+  QueryImg, QueryFile, QueuedQueryWaitReason, DirEntry, AssistantChannel, ProcessStatus,
   CollaborationModeName, Notice, RateLimitUpdate,
   StatusRateLimit, StatusRateWindow, SessionControl, PermissionProfileInfo,
   PreviewAuthorizationOperation, ClaudeProfileInfo, CodexProfileInfo,
@@ -162,6 +162,7 @@ export interface PendingQuery {
   retainedBytes?: number;
   replacesRetainedBytes?: number;
   queueError?: string;
+  queueWaitReason?: QueuedQueryWaitReason;
   failedAt?: number;
 }
 
@@ -5818,7 +5819,7 @@ function reduceEvent(
         // metadata after its authoritative projection arrives so a sleeping
         // browser is no longer responsible for either execution or attachment
         // memory.
-        const projected = e.items.map((item): PendingQuery => ({
+        const projected = e.items.map((item, index): PendingQuery => ({
           msg_id: item.msg_id,
           prompt: item.prompt_preview,
           imageCount: item.image_count,
@@ -5827,6 +5828,7 @@ function reduceEvent(
           queueState: "queued",
           retainedBytes: item.retained_bytes,
           queueError: item.error ?? undefined,
+          queueWaitReason: index === 0 ? e.wait_reason ?? undefined : undefined,
         }));
         const projectedIds = new Set(
           projected.map((query) => query.msg_id));

@@ -16055,6 +16055,37 @@ for (const width of [320, 390]) {
   });
 }
 
+test("queued messages explain and clear a Claude background reconnect wait", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false });
+  const queue = { type: "query_queue" as const, sid: "layout-parent",
+    total_count: 1, total_bytes: 64, items: [{
+      msg_id: "waiting-query", kind: "queue" as const, prompt_preview: "继续处理",
+      image_count: 0, file_count: 0, retained_bytes: 64,
+    }] };
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(command => command.type === "get_history")).toBe(true);
+  relay.emit({ ...queue, wait_reason: "claude_background_tasks" });
+  const chip = page.getByRole("button", { name: "查看排队消息" });
+  await expect(chip).toContainText("等待后台任务");
+  await expect(chip).toHaveAccessibleDescription("等待 Claude 后台任务结束");
+  await chip.click();
+  await expect.poll(() => relay.commands.some(command => command.type === "get_queued_query")).toBe(true);
+  const detail = relay.commands.find(command => command.type === "get_queued_query")!;
+  relay.emit({ type: "queued_query_detail", sid: queue.sid, msg_id: "waiting-query",
+    request_id: String(detail.cmd_id), prompt: "继续处理", kind: "queue",
+    image_count: 0, file_count: 0 });
+  const dialog = page.getByRole("dialog", { name: "排队消息详情" });
+  await expect(dialog).toContainText("正在等待 Claude 后台任务结束，重连后继续发送");
+  await expect(dialog.getByTestId("queued-full-prompt")).toHaveText("继续处理");
+  await expect(dialog.getByRole("button", { name: "重试发送" })).toHaveCount(0);
+
+  relay.emit(queue);
+  await expect(dialog).toContainText("按顺序等待发送");
+  await dialog.getByRole("button", { name: "关闭排队消息详情" }).click();
+  await expect(chip).not.toContainText("等待后台任务");
+  await expect(chip).toContainText("排队");
+});
+
 test("queued messages expand to full editable prompts", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await page.goto("/tests/history-browser.html?queued-query-editor=1");
