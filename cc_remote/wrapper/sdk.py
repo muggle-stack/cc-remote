@@ -676,6 +676,7 @@ class SdkHandle:
             self._service_owner_identity = self.client.owner_identity
         self.service_recovery = getattr(self.client, "recovery", None)
         description = getattr(self.client, "description", {})
+        attached = bool(description.get("attached"))
         self._permission_service_seq = description.get("permission_state_seq", 0)
         self._model_service_seq = description.get("model_state_seq", 0)
         observed_permission = description.get("controls", {}).get("permission_mode")
@@ -683,19 +684,15 @@ class SdkHandle:
                 and observed_permission in CLAUDE_PERMISSION_MODES):
             self.permission_mode = observed_permission
         self.needs_message_tools_refresh = bool(
-            description.get("attached") and self.ask_server is not None
+            attached and self.ask_server is not None
             and not self.work_mode)
         self._message_tools_toggle_started = description.get("metadata", {}).get("message_tools_refresh")
-        if description.get("attached"):
+        if attached:
             controls = description["controls"]
             self.model = controls.get("model")
             self.permission_mode = controls.get("permission_mode") or self.permission_mode
             metadata = description["metadata"]
             launch_effort = metadata.get("applied_effort")
-            # A service attachment does not cold-resume Claude. Keep its live
-            # override instead of causing an unrelated effort reconnect.
-            if self.effort is None:
-                self.effort = launch_effort
             launch_auto_compact = tuple(metadata["applied_auto_compact"])
             await self._enable_attached_thinking_summaries()
         if fork:
@@ -783,6 +780,16 @@ class SdkHandle:
         self._native_settings_supported = None
         self._live_effort_unavailable = False
         await self._refresh_native_effort()
+        if attached:
+            # A live change can outlast a failed metadata write. Prefer the
+            # native readback for a restored override and keep explicit picks.
+            native_effort = self.native_effort
+            if (launch_effort is not None and native_effort is not None
+                    and native_effort != launch_effort):
+                self.applied_effort = native_effort
+                await self._record_service_applied_effort(native_effort)
+            if self.effort is None:
+                self.effort = self.applied_effort
         self.applied_auto_compact_mode = launch_auto_compact[0]
         self.applied_auto_compact_threshold_tokens = (
             launch_auto_compact[1])
@@ -810,7 +817,7 @@ class SdkHandle:
         if not self.service_defer_events:
             self.start_service_events()
         log.info("sdk connected", resume=bool(resume_id), fork=fork, cwd=opts.cwd,
-                 effort=launch_effort, permission_mode=self.permission_mode,
+                 effort=self.applied_effort, permission_mode=self.permission_mode,
                  auto_compact=launch_auto_compact[0],
                  auto_compact_threshold=launch_auto_compact[1],
                  context_probe_suppressed=self.context_probe_suppressed,
