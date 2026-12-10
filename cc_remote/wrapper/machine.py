@@ -186,6 +186,7 @@ from cc_remote.wrapper.claude_controls import (
     claude_auto_compact_cli_value,
     valid_claude_alias,
     valid_claude_auto_compact,
+    valid_claude_effort,
     validate_claude_auto_compact_window,
     valid_claude_model,
     valid_claude_permission,
@@ -21417,6 +21418,15 @@ class WrapperMachine:
             applied = getattr(ctx.sdk, "effort", None) or cmd.effort
             ctx.sdk.applied_effort = applied
         else:
+            if ctx.engine == "claude" and valid_claude_effort(cmd.effort) is None:
+                error = Error(
+                    code=ERR_BAD_PROMPT,
+                    message="Claude 不支持所选思考强度，请重新选择。",
+                    request_id=getattr(cmd, "cmd_id", None),
+                    to=getattr(cmd, "client_id", None),
+                )
+                await self._emit(ctx, error)
+                return error
             # Agent SDK applies effort at the next turn start (live, or via a
             # lazy reconnect). Do not mark it applied here or _run_turn will
             # skip that step.

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import Query, UserMsg
+from cc_remote.protocol import ERR_BAD_PROMPT, Error, Query, SetEffort, UserMsg
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_claude_external import _ClaudeRunSdk
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -196,6 +196,79 @@ async def test_unconfirmed_live_change_falls_back_and_still_protects_background_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_on", ["apply_flag_settings", "get_settings"])
+async def test_reselecting_old_effort_after_an_ambiguous_write_keeps_query_queued(
+        tmp_path, timeout_on):
+    class TimeoutCli(FakeCli):
+        async def _send_control_request(self, request, timeout):
+            result = await super()._send_control_request(request, timeout)
+            if self.native == "medium" and request["subtype"] == timeout_on:
+                raise TimeoutError
+            return result
+
+    cli = TimeoutCli(native="high")
+    cli.call = AsyncMock()
+    machine, transport, ctx = await started(cli, "high", "high", tmp_path)
+    machine._persist_claude_session_controls = AsyncMock()
+    ctx.sdk.service_metadata = {}
+    ctx.claude_active_tasks.add("background-task")
+    await machine._handle_set_effort(SetEffort(sid="sid", effort="medium"))
+    await machine._handle_query(Query(
+        sid="sid", prompt="held", msg_id="held", delivery="queue",
+        cmd_id="enqueue", client_id="browser"))
+    await settle_spin(ctx)
+
+    assert cli.native == "medium"
+    assert ctx.sdk.applied_effort is None and ctx.sdk.native_effort is None
+    cli.call.assert_awaited_once_with(
+        "metadata", {"value": {"applied_effort": None}}, timeout=10)
+
+    await machine._handle_set_effort(SetEffort(sid="sid", effort="high"))
+    ctx.queued_query_wakeup.set()
+    await settle_spin(ctx)
+    assert machine._claude_queued_reconnect_blocked(ctx)
+    assert [q.msg_id for q in ctx.queued_queries] == ["held"]
+    assert ctx.sdk.queries == ctx.sdk.reconnects == 0
+    assert not user_messages(transport)
+
+    ctx.claude_active_tasks.clear()
+    ctx.queued_query_wakeup.set()
+    await asyncio.wait_for(ctx.queued_query_drain_task, 2)
+    assert ctx.sdk.queries == ctx.sdk.reconnects == 1
+    assert ctx.sdk.applied_effort == cli.native == "high"
+    assert len(user_messages(transport)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported", ["none", "minimal", "ultra"])
+async def test_claude_rejects_unsupported_effort_before_saving_it(tmp_path, unsupported):
+    cli = FakeCli(native="high")
+    machine, transport, ctx = await started(cli, "high", "high", tmp_path)
+    machine._save_claude_user_defaults = AsyncMock()
+    machine._persist_claude_session_controls = AsyncMock()
+    ctx.claude_active_tasks.add("background-task")
+    ctx.announced_effort = "high"
+
+    error = await machine._handle_set_effort(SetEffort(
+        sid="sid", effort=unsupported, cmd_id="effort", client_id="browser"))
+    assert isinstance(error, Error)
+    assert error.code == ERR_BAD_PROMPT and error.request_id == "effort"
+    assert error.to == "browser"
+    assert ctx.sdk.effort == ctx.announced_effort == "high"
+    machine._save_claude_user_defaults.assert_not_awaited()
+    machine._persist_claude_session_controls.assert_not_awaited()
+    await send(machine, ctx)
+    assert ctx.sdk.queries == 1 and ctx.sdk.reconnects == 0
+    assert cli.applies() == [] and len(user_messages(transport)) == 1
+
+    # A handle that already holds an incompatible choice must wait for a
+    # protected reconnect, instead of repeatedly starting queued turns.
+    ctx.sdk.effort = unsupported
+    assert not ctx.sdk.can_apply_effort_live
+    assert machine._claude_queued_reconnect_blocked(ctx)
+
+
+@pytest.mark.asyncio
 async def test_unknown_native_effort_keeps_the_conservative_reload(tmp_path):
     cli = FakeCli(native="high", no_settings=True)
     machine, transport, ctx = await started(cli, "high", None, tmp_path)
@@ -249,10 +322,27 @@ async def test_live_apply_rejects_unknown_levels_and_updates_service_record():
     recorded = []
 
     async def call(method, params, timeout):
-        recorded.append((method, params))
+        recorded.append((method, params, cli.native))
 
     cli.call = call
     sdk.service_metadata = {}
     assert await sdk.apply_effort_live("low")
-    assert recorded == [("metadata", {"value": {"applied_effort": "low"}})]
+    assert recorded == [
+        ("metadata", {"value": {"applied_effort": None}}, "high"),
+        ("metadata", {"value": {"applied_effort": "low"}}, "low"),
+    ]
     assert sdk.applied_effort == "low" and sdk.native_effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_live_apply_preserves_child_when_service_record_cannot_be_cleared():
+    cli = FakeCli(native="high")
+    cli.call = AsyncMock(side_effect=TimeoutError)
+    sdk = LiveEffortSdk(cli, "medium", "high")
+    sdk.service_metadata = {}
+    await sdk._refresh_native_effort()
+
+    assert not await sdk.apply_effort_live("medium")
+    assert not sdk.can_apply_effort_live
+    assert cli.applies() == []
+    assert sdk.applied_effort == sdk.native_effort == cli.native == "high"
