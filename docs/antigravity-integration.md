@@ -52,7 +52,7 @@ JSON 数组，例如 `["/Users/me/projects/app","/Users/me/worktrees/app-fix"]`�
 `/model` 和 `/permissions` 打开相应选择器。带参数时可用 agy 返回的
 模型 ID、当前模型的思考档位，或对应的权限模式。已有会话中，
 `/context` 打开只读的上下文用量面板，`/plan` 交给 agy 执行原生规划命令。
-`/extensions` 查看本机和当前项目配置的 Skills、Plugins、MCP 与 Hooks。macOS 上可选的
+`/extensions` 查看本机和当前项目配置的 Skills、Plugins、MCP 与 Hooks。macOS 和 Linux 上可选的
 [后台 Chrome MCP](chrome-browser.md) 通过 ACP 挂载到 Gemini Code 会话。
 在同一台 Mac 构建并授权 [Computer Use Helper](../plugins/cc_remote_computer/) 后，
 新建或重新打开的 Gemini Code 会话也会挂载 Computer Use。两个工具沿用本机的站点和 App 授权。

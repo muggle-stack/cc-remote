@@ -25,6 +25,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 HOST = "com.cc_remote.browser"
+_HOST_PLATFORMS = {"darwin", "linux"}
 PACKAGE = Path(__file__).resolve().parent
 EXTENSION = PACKAGE / "extension"
 EXTENSION_FILES = (
@@ -139,8 +140,17 @@ def default_state_dir() -> Path:
     return Path.home() / ".cc-remote/chrome-browser"
 
 
+def _default_chrome_data_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Google/Chrome"
+    if user_data := os.environ.get("CHROME_USER_DATA_DIR"):
+        return Path(user_data)
+    config = os.environ.get("CHROME_CONFIG_HOME") or os.environ.get("XDG_CONFIG_HOME")
+    return (Path(config) if config else Path.home() / ".config") / "google-chrome"
+
+
 def installed_state() -> Path | None:
-    if sys.platform != "darwin":
+    if sys.platform not in _HOST_PLATFORMS:
         return None
     try:
         state = private_directory(default_state_dir())
@@ -392,11 +402,11 @@ def _install_file(path, body, mode):
 
 
 def install(state, chrome_data=None, *, store_id=None):
-    if sys.platform != "darwin":
-        raise ValueError("Chrome Native Messaging registration currently supports macOS")
+    if sys.platform not in _HOST_PLATFORMS:
+        raise ValueError("Chrome Native Messaging registration supports macOS and Linux")
     directory = private_directory(state, create=True)
     socket_path(directory)
-    chrome_data = chrome_data or Path.home() / "Library/Application Support/Google/Chrome"
+    chrome_data = chrome_data or _default_chrome_data_dir()
     if not chrome_data.is_absolute():
         raise ValueError("Chrome data directory must be absolute")
     settings = chrome_data / "NativeMessagingHosts"

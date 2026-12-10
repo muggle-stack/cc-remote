@@ -179,7 +179,7 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         )
     }
     assert {name for name in members if name.startswith(f"{chrome}/")} == (
-        extension_files if role == "wrapper" and system == "darwin" else set()
+        extension_files if role == "wrapper" else set()
     )
 
     if role == "relay":

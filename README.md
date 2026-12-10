@@ -84,8 +84,8 @@ v5.0.0 新增可选的 **DSH 0.2.1-rc.2** 接入，使用现有 Code 聊天界�
 然后在网页右上角切换到 **Gemini**，进入 Code 会话。可以换一台客户端继续同一原生会话，
 查看工具过程、回答询问、补充指令或排队。具体配置见 [Gemini 接入说明](docs/antigravity-integration.md)。
 
-macOS 上可按需为新建或重新打开的 Gemini 会话接入[后台 Chrome MCP](docs/chrome-browser.md)
-和 [Computer Use](plugins/cc_remote_computer/)，使用本机已有的站点和 App 授权。
+macOS 和 Linux 上可为新建或重新打开的 Gemini 会话接入[后台 Chrome MCP](docs/chrome-browser.md)，
+沿用本机 Chrome 的站点授权。macOS 还可接入 [Computer Use](plugins/cc_remote_computer/) 操作已授权的 App。
 
 ### Goal 的预算不是上下文窗口
 
@@ -391,7 +391,7 @@ Code 默认权限较宽；Work 的私有目录策略不能替代独立系统用�
 | [远程 Viewer](docs/remote-viewer.md) | 交互式静态页面、Bridge／Isolated 模式 |
 | Codex App 接入：[macOS](docs/codex-desktop-launcher.md)／[Linux](docs/codex-desktop-linux.md) | 可选桌面 App、日常 CLI 与 Wrapper 共用 daemon |
 | [Codex App 工具](docs/codex-app-tools.md) | 可选 App-control MCP |
-| [后台 Chrome MCP](docs/chrome-browser.md) | 在 Mac 已登录的 Chrome 中操作独立任务标签页。[独立插件及接入方式](plugins/cc_remote_browser/) |
+| [后台 Chrome MCP](docs/chrome-browser.md) | 在 macOS 或 Linux 已登录的 Chrome 中操作独立任务标签页。[独立插件及接入方式](plugins/cc_remote_browser/) |
 | [macOS Computer Use MCP](plugins/cc_remote_computer/) | 经本机授权读取和操作指定 App 窗口 |
 | [通用异步任务 MCP](docs/async-tasks.md) | 后台执行脚本／外部 agent，完成后通知原 Codex 会话 |
 | [跨会话消息 MCP](docs/session-messages.md) | Claude / Codex 统一投递入口，兼容 Codex App 原生消息来源与回执 |

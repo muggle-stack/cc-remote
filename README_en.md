@@ -106,9 +106,9 @@ open Code. Resume the same native session from another client, inspect tool
 activity, answer questions, or steer or queue a message. See the
 [Gemini integration guide](docs/antigravity-integration.md).
 
-On macOS, new or reopened Gemini sessions can use the optional
-[background Chrome MCP](docs/chrome-browser.md) and [Computer Use](plugins/cc_remote_computer/)
-with the device's site and app permissions.
+New or reopened Gemini sessions can use the optional
+[background Chrome MCP](docs/chrome-browser.md) on macOS and Linux with the local
+browser's site permissions. [Computer Use](plugins/cc_remote_computer/) operates approved apps on macOS.
 
 ### Goal budgets are separate from context capacity
 
@@ -481,7 +481,7 @@ policy is not a replacement for separate OS users, containers or virtual machine
 | [Remote Viewer](docs/remote-viewer.md) | Interactive static pages, Bridge/Isolated modes |
 | Codex App: [macOS](docs/codex-desktop-launcher.md) / [Linux](docs/codex-desktop-linux.md) | Optional App, daily CLI and Wrapper on one daemon |
 | [Codex App tools](docs/codex-app-tools.md) | Optional App-control MCP |
-| [Background Chrome MCP](docs/chrome-browser.md) | Use a dedicated tab in an already signed-in Chrome profile on Mac. [Standalone plugin and MCP setup](plugins/cc_remote_browser/) |
+| [Background Chrome MCP](docs/chrome-browser.md) | Use a dedicated tab in an already signed-in Chrome profile on macOS or Linux. [Standalone plugin and MCP setup](plugins/cc_remote_browser/) |
 | [macOS Computer Use MCP](plugins/cc_remote_computer/) | Observe and operate approved Mac app windows |
 | [Generic async task MCP](docs/async-tasks.md) | Run scripts/external agents in the background and return results to the originating Codex thread |
 | [Cross-session messaging MCP](docs/session-messages.md) | Unified Claude/Codex delivery alongside native Codex App messages, source labels and receipts |
