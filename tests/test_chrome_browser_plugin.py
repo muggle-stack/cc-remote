@@ -74,3 +74,27 @@ async def test_legacy_extension_cannot_silently_scroll_the_whole_page():
                 await server.browser_call(state, "a" * 64, "browser_scroll", {
                     "scope": {"role": "list"}, "pixels": 400,
                 })
+
+
+@pytest.mark.asyncio
+async def test_scoped_read_miss_guides_the_caller_to_read_the_page():
+    requests = []
+
+    async def chrome_bridge(reader, writer):
+        requests.append(json.loads(await reader.readline()))
+        writer.write(b'{"error":"No visible region matches this scope. Try a different role, name, or index."}\n')
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    with TemporaryDirectory(prefix="ccr-browser-scope-", dir="/tmp") as directory:
+        state = Path(directory)
+        path = server.socket_path(state)
+        async with await asyncio.start_unix_server(chrome_bridge, str(path)):
+            path.chmod(0o600)
+            args = {"scope": {"role": "form", "name": "登录"}, "role": "button", "query": "登录"}
+            with pytest.raises(RuntimeError, match=r"Call browser_read with \{\}") as failure:
+                await server.browser_call(state, "a" * 64, "browser_read", args)
+
+    assert "use query to find" in str(failure.value)
+    assert [(req["tool"], req["args"]) for req in requests] == [("browser_read_scoped", args)]

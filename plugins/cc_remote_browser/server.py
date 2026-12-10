@@ -35,6 +35,7 @@ MAX_MESSAGE = 128 * 1024
 OFFLINE = "The Chrome extension is offline. In your running Chrome, open cc-remote Browser and click Connect."
 UNKNOWN = "Chrome did not confirm the operation. Read the task page before retrying an action."
 UPDATE = "Update the cc-remote Browser extension and reconnect its local bridge to use scoped reads and scrolling."
+SCOPE_NOT_FOUND = "No visible region matches this scope."
 
 
 def _property(kind, **constraints):
@@ -55,7 +56,8 @@ SCOPE = {
     "type": "object",
     "properties": {
         "role": _property("string", enum=["main", "article", "region", "table", "list", "navigation", "form", "dialog"]),
-        "name": _property("string", minLength=1, maxLength=160, description="Part of the visible region's name."),
+        "name": _property("string", minLength=1, maxLength=160,
+                          description="Part of the region's label, heading, or title. Use query for control names."),
         "index": {**CURSOR, "description": "Zero-based match index when multiple regions have this role and name."},
     },
     "required": ["role"],
@@ -68,8 +70,9 @@ TOOLS = [
     _tool("open", "Open a background task tab or navigate your existing task tab to the requested URL.", url=URL),
     _tool("navigate", "Navigate your task tab to an approved website.", url=URL),
     _tool("back", "Go back to the previous page in your task tab."),
-    _tool("read", "Read rendered text and control references. Use scope for a page region and role or query "
-          "to return just matching controls. Match applies to the control name and defaults to contains. "
+    _tool("read", "Read rendered text and control references. After opening or navigating, call browser_read "
+          "with {} to inspect the page. Set scope only for a known page region. Use role or query to filter "
+          "controls. Match applies to the control name and defaults to contains. "
           "Follow next_text_offset as text_offset or next_offset as offset with the same scope and filters. "
           "A null cursor means that section is complete. Use references from the latest control page.",
           optional=("offset", "text_offset", "scope", "role", "query", "match"), offset=CURSOR,
@@ -311,16 +314,23 @@ async def browser_call(state, owner, tool, args):
         with suppress(OSError):
             await writer.wait_closed()
     if "error" in reply:
-        if wire_tool != tool and reply["error"] in {"Invalid browser request", "Unknown browser action."}:
+        error = str(reply["error"])
+        if wire_tool != tool and error in {"Invalid browser request", "Unknown browser action."}:
             raise RuntimeError(UPDATE)
-        raise RuntimeError(str(reply["error"]))
+        if tool == "browser_read" and "scope" in args and error.startswith(SCOPE_NOT_FOUND):
+            raise RuntimeError(
+                f"{SCOPE_NOT_FOUND} Call browser_read with {{}} to inspect the page, "
+                "then use query to find a control by name."
+            )
+        raise RuntimeError(error)
     return reply["result"]
 
 
 def mcp_server(state, require_thread=False, *, authorize=None):
     server = Server("cc_remote_browser", instructions=(
         "Use only your own background task tab in the connected local Chrome. "
-        "Use browser_open, then browser_read. Prefer a scope and role or name filter for large pages. "
+        "After opening or navigating, call browser_read with {}. Use scope for a known page region. "
+        "If the region is missing, read with {} again before retrying a scope. "
         "Follow next_text_offset for more text or next_offset for more controls. "
         "Use browser_navigate or browser_back to move within that tab, and refresh references after page changes. "
         "If a task tab is lost or handed back, stop and report it before opening another tab. "
