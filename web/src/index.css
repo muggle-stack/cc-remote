@@ -1066,6 +1066,8 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .markdown-save-error.conflict{ color:var(--warn); border-color:color-mix(in srgb,var(--warn) 30%,transparent); background:color-mix(in srgb,var(--warn) 10%,transparent); }
 .preview-error,.preview-truncated{ display:flex; align-items:center; gap:8px; border-radius:9px; padding:10px 12px; font-size:12.5px; line-height:1.5; }
 .preview-error{ color:var(--danger); background:var(--danger-weak); border:1px solid color-mix(in srgb,var(--danger) 24%,transparent); }
+.artifact-body .artifact-file-error{ align-self:flex-start; padding:0; background:transparent; border:0; }
+.rendered-artifact-body .artifact-file-error{ margin:14px 16px; }
 .preview-authorization{ display:flex; align-items:center; gap:8px; margin:auto; padding:14px; color:var(--dim); font-size:13px; }
 .preview-authorization.compact{ display:inline-flex; margin:6px 0; padding:8px 0; font-size:12px; }
 .preview-truncated{ margin-bottom:12px; color:var(--dim); background:var(--raised); border:1px solid var(--border); }

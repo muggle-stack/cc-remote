@@ -733,7 +733,7 @@ async function mockRightPanelRelay(
     visible?: boolean;
     retained?: boolean;
     engine?: "codex" | "claude" | "dsh";
-    devices?: { machine_id: string; label: string; online: boolean }[];
+    devices?: { machine_id: string; label: string; online: boolean; file_preview?: boolean }[];
     parentSid?: string;
     sessionIdForMachine?: (machineId: string) => string;
     seedTurns?: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]>;
@@ -2570,6 +2570,80 @@ test("session workspace harness menu clears pointer focus and preserves keyboard
   await expect(select).toBeFocused();
   await expect(page.getByRole("menu", { name: "会话引擎" })).toHaveCount(0);
 });
+
+for (const relative of [false, true]) {
+  test(`cross-device file preview stays in the current chat for ${relative ? "relative" : "absolute"} links`, async ({ page }) => {
+    const path = "/Users/example/Deliverables/复现报告.md";
+    const originalPath = relative ? "./output/复现报告.md" : path;
+    const mediaId = "3".repeat(32);
+    const inlineImage = "/Users/example/Deliverables/chart.png";
+    const requests: Array<{ path: string; document_media_id?: string }> = [];
+    const relay = await mockRightPanelRelay(page, { retained: false,
+      devices: [
+        { machine_id: "layout-machine", label: "VPS", online: true },
+        { machine_id: "mac", label: "Mac", online: true, file_preview: true },
+        { machine_id: "offline-wrapper", label: "离线设备", online: false, file_preview: true },
+      ],
+      seedTurns: [{ id: "device-file", prompt: "查看 SSH 产物", done: true,
+        blocks: [{ kind: "text", message_id: "device-answer", channel: "final", done: true,
+          text: `[复现报告](<${originalPath}>)` }] }],
+    });
+    await page.route("**/api/device-previews/mac", async route => {
+      const request = route.request().postDataJSON();
+      requests.push(request);
+      await route.fulfill({ json: request.document_media_id
+        ? { type: "preview_asset", path: inlineImage, media_type: "image/png", data: TEST_GENERATED_PNG }
+        : { type: "file_preview", path, format: "markdown", content: "# Mac 上的报告\n\n![源图](./chart.png)",
+          writable: false, media_id: mediaId, size: 40, mtime_ns: "1" } });
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: `在 Remote 中打开 ${originalPath}`, exact: true }).click();
+    await expect.poll(() => relay.commands.filter(command => command.type === "get_file_preview").length).toBe(1);
+    const failedRequest = relay.commands.find(command => command.type === "get_file_preview")!;
+    relay.emit({ type: "file_preview", sid: "layout-parent", path: originalPath,
+      request_id: String(failedRequest.request_id), format: "markdown", content: "", size: 0,
+      error: "文件不存在" });
+    const panel = page.locator(".artifact-panel:visible");
+    const failure = panel.getByText("文件不存在", { exact: true });
+    await expect(failure).toBeVisible();
+    await expect(failure).toHaveCSS("border-top-width", "0px");
+    const title = panel.locator(".artifact-preview-navigation");
+    await title.getByRole("button", { name: "预览设备：VPS" }).click();
+    const picker = panel.getByRole("dialog", { name: "切换预览设备" });
+    await expect(picker.getByRole("button", { name: /离线设备/ })).toBeDisabled();
+    await picker.getByRole("button", { name: /Mac/ }).click();
+    if (relative) {
+      await expect(picker.getByRole("button", { name: "打开", exact: true })).toBeDisabled();
+      await picker.getByLabel("Mac 上的绝对文件路径").fill(path);
+      await picker.getByRole("button", { name: "打开", exact: true }).click();
+    }
+    await expect(panel.getByRole("heading", { name: "Mac 上的报告" })).toBeVisible();
+    await expect(title.getByRole("button", { name: "预览设备：Mac" })).toBeVisible();
+    await expect(panel.getByRole("img", { name: "源图" })).toBeVisible();
+    expect(requests).toContainEqual({ path });
+    expect(requests).toContainEqual({ path: inlineImage, document_media_id: mediaId });
+    await expect(panel.getByRole("link", { name: "下载原文件", exact: true }))
+      .toHaveAttribute("href", `/api/media/mac/${mediaId}?download=1`);
+    await expect(panel.getByRole("button", { name: "保存", exact: true })).toBeDisabled();
+
+    await title.getByRole("button", { name: "文件信息：复现报告.md" }).click();
+    await panel.getByRole("dialog", { name: "文件信息" }).getByRole("button", { name: "重新读取" }).click();
+    await expect.poll(() => requests.filter(request => !request.document_media_id).length).toBe(2);
+    await expect(panel.getByRole("heading", { name: "Mac 上的报告" })).toBeVisible();
+
+    relay.emit({ type: "file_preview", sid: "layout-parent", path: originalPath,
+      request_id: String(failedRequest.request_id), format: "markdown", content: "旧设备的响应", size: 40 });
+    await expect(panel.getByRole("heading", { name: "Mac 上的报告" })).toBeVisible();
+    await title.getByRole("button", { name: "预览设备：Mac" }).click();
+    await picker.getByRole("button", { name: /VPS/ }).click();
+    await expect.poll(() => relay.commands.filter(command => command.type === "get_file_preview").length).toBe(2);
+    expect(relay.commands.filter(command => command.type === "get_file_preview").at(-1)).toMatchObject({
+      path: originalPath, sid: "layout-parent",
+    });
+    expect(relay.connections.map(url => new URL(url).searchParams.get("machine"))).toEqual(["layout-machine"]);
+    await expect(page.getByRole("button", { name: "设备中心" })).toContainText("VPS");
+  });
+}
 
 test("session workspace directory links open the browser and keep original downloads", async ({ page }) => {
   const path = "/tmp/layout/dir";

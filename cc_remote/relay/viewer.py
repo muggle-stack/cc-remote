@@ -153,6 +153,7 @@ class ViewerPeer:
         self.closed = False
         self.session_pages = False
         self.media_previews = False
+        self.file_previews = False
         self.metadata_pending: dict[str, asyncio.Future] = {}
 
     def publication(self, site_id: str):
@@ -208,6 +209,12 @@ class ViewerPeer:
             raise ViewerError(503, "video_unavailable")
         return await self._read({"type": "media_request", "media_id": media_id,
                                  "owner_id": owner_id}, method, headers)
+
+    async def read_file_preview(self, payload: dict, owner_id: str):
+        if not self.file_previews:
+            raise ViewerError(503, "device_preview_unavailable")
+        return await self._read({"type": "file_preview_request", "payload": payload,
+                                 "owner_id": owner_id}, "GET", {})
 
     async def _read(self, payload: dict, method: str, headers: dict):
         if self.closed:
@@ -470,6 +477,7 @@ class ViewerRelay:
             peer = ViewerPeer(ws, parse_catalog(hello.get("sites")))
             peer.session_pages = hello.get("session_pages") is True
             peer.media_previews = hello.get("media_previews") is True
+            peer.file_previews = hello.get("file_previews") is True
             self.peers[machine_id] = peer
             async def check_credential():
                 while True:

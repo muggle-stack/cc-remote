@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from cc_remote.wrapper import claude_service
 from cc_remote.claude_permissions import native_permission_mode
+from cc_remote.device_preview import DEVICE_FILE_PREVIEW_SCOPE, DevicePreviewRequest
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 
@@ -26597,6 +26598,94 @@ class WrapperMachine:
                 pass
         return preview
 
+    @staticmethod
+    def _file_preview_result(preview, request_id, *, path=None, writable=False, to=None):
+        data = preview.get("data")
+        return FilePreview(
+            path=path or preview["path"],
+            request_id=request_id,
+            format=preview["format"],
+            content=preview.get("content", ""),
+            media_type=preview.get("media_type"),
+            media_id=preview.get("media_id"),
+            data=base64.b64encode(data).decode("ascii") if data is not None else None,
+            converted_from=preview.get("converted_from"),
+            size=preview["size"],
+            truncated=preview.get("truncated", False),
+            mtime_ns=str(preview["mtime_ns"]),
+            revision=preview.get("revision"),
+            writable=writable,
+            to=to,
+        )
+
+    def _device_document_stat(self, cwd, path):
+        _, stream, info = self._open_session_file(
+            cwd, path, allowed_suffixes=None, max_bytes=0, allow_truncate=True)
+        with stream:
+            return info
+
+    def _device_preview_asset(self, path, document_id, owner):
+        document = self.media_previews.get(document_id, owner)
+        if (document.engine != DEVICE_FILE_PREVIEW_SCOPE
+                or self._preview_format(document.path) not in {"markdown", "html"}):
+            raise ValueError("请重新打开文档预览")
+        root = os.path.dirname(document.path)
+        if root == os.path.sep:
+            raise ValueError("预览图片必须位于文档所在的目录")
+        directory = os.stat(root)
+        stream, _, _ = self.media_previews.open(document_id, owner)
+        with stream:
+            _, media_type, data = self._read_preview_asset(
+                root, path, workspace_identity=(directory.st_dev, directory.st_ino))
+        return media_type, data
+
+    async def device_file_preview(self, request: DevicePreviewRequest, owner: str, request_id: str):
+        """Read one explicitly selected file on this device without a session."""
+        from cc_remote.viewer import MAX_FILE_BYTES
+        from cc_remote.wrapper.media_preview import fingerprint
+
+        document_id = request.document_media_id
+        if document_id:
+            try:
+                media_type, data = await asyncio.to_thread(
+                    self._device_preview_asset, request.path, document_id, owner)
+                return PreviewAsset(path=request.path, preview_id=document_id, request_id=request_id,
+                                    media_type=media_type, data=base64.b64encode(data).decode("ascii"))
+            except (OSError, _PreviewAuthorizationNeeded):
+                error = "图片不可用，请在所选设备上重新打开文档"
+            except ValueError as exc:
+                error = str(exc)[:512]
+            return PreviewAsset(path=request.path, preview_id=document_id, request_id=request_id, error=error)
+
+        path = request.path
+        cwd = os.path.dirname(path)
+        file_format = self._preview_format(path)
+        try:
+            # Use the document's original as an owner-bound handle for embedded images.
+            original = None
+            if file_format in {"markdown", "html"}:
+                original = await asyncio.to_thread(self._device_document_stat, cwd, path)
+            preview = await self._load_artifact_preview(
+                cwd, path, DEVICE_FILE_PREVIEW_SCOPE, "code", request_id, owner, {}, frozen_caps={})
+            if original is not None:
+                if (preview["size"], preview["mtime_ns"]) != (original.st_size, original.st_mtime_ns):
+                    raise ValueError("文件已改变，请重新打开")
+                if original.st_size <= MAX_FILE_BYTES and not preview.get("media_id"):
+                    preview.update(await asyncio.to_thread(
+                        self._streamed_file_preview, cwd, path, DEVICE_FILE_PREVIEW_SCOPE, "code",
+                        request_id, owner, {}, download_identity=fingerprint(original)))
+            resolved = os.path.join(os.path.realpath(cwd), preview["path"])
+            return self._file_preview_result(preview, request_id, path=resolved)
+        except _PreviewAuthorizationNeeded:
+            error = "文件不在所选路径的目录内"
+        except FileNotFoundError:
+            error = "文件不存在"
+        except OSError:
+            error = "读取文件失败"
+        except ValueError as exc:
+            error = str(exc)[:512]
+        return FilePreview(path=request.path, format=file_format, request_id=request_id, writable=False, error=error)
+
     async def _handle_get_file_preview(self, cmd):
         sid = getattr(cmd, "sid", None)
         client_id = getattr(cmd, "client_id", None)
@@ -26646,20 +26735,8 @@ class WrapperMachine:
                 ctx.cwd, requested_path, ctx.engine, ctx.space,
                 self._ctx_wire_sid(ctx), cmd.owner_id, external_paths)
             external_capability = external_paths.get(resolved_path)
-            response = FilePreview(
-                path=preview["path"],
-                request_id=cmd.request_id,
-                format=preview["format"],
-                content=preview.get("content", ""),
-                media_type=preview.get("media_type"),
-                media_id=preview.get("media_id"),
-                data=(base64.b64encode(preview["data"]).decode("ascii")
-                      if preview.get("data") is not None else None),
-                converted_from=preview.get("converted_from"),
-                size=preview["size"],
-                truncated=preview.get("truncated", False),
-                mtime_ns=str(preview["mtime_ns"]),
-                revision=preview.get("revision"),
+            response = self._file_preview_result(
+                preview, cmd.request_id,
                 writable=preview["format"] not in {"video", "stl"} and (
                     inside_root
                     or (
@@ -28217,6 +28294,8 @@ class WrapperMachine:
         allowed_external_paths: Optional[
             dict[str, PreviewCapability]
         ] = None,
+        *,
+        workspace_identity: tuple[int, int] | None = None,
     ) -> tuple[str, str, bytes]:
         suffix = os.path.splitext(path)[1].lower()
         media_type = cls.PREVIEW_ASSET_MEDIA_TYPES.get(suffix)
@@ -28230,6 +28309,7 @@ class WrapperMachine:
             max_bytes=PREVIEW_ASSET_MAX_BYTES,
             allow_truncate=False,
             allowed_external_paths=allowed_external_paths,
+            workspace_identity=workspace_identity,
         )
         media_type = cls._preview_content_type(media_type, data)
         cls._validate_rendered_preview(media_type, data)
