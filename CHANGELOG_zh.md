@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md)
 
+## 待发布
+
+- 可从聊天链接和 Artifacts 打开 ASCII 与二进制 STL 模型。超过预览上限时仍可下载原文件。
+- 通信协议升级为 v101，Relay、Wrapper 和 Web 需要使用同一协议版本。
+
 ## v6.0.1
 
 - 可先选择 Gemini，再按当前设备的指引完成安装。Claude、Codex 或 Gemini 缺少对应 CLI 时提示安装，DSH 未配对时只显示一次提示。

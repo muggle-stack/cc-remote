@@ -188,7 +188,7 @@ export interface PreviewAuthorizationState {
 
 export interface Artifact {
   file: string;
-  kind: "diff" | "md" | "file" | "gitdiff" | "html" | "image" | "pdf" | "audio" | "video" | "spreadsheet" | "presentation" | "document";
+  kind: "diff" | "md" | "file" | "gitdiff" | "html" | "image" | "pdf" | "audio" | "video" | "spreadsheet" | "presentation" | "document" | "stl";
   sid?: string | null;
   requestId?: string;
   diff?: DiffLine[];

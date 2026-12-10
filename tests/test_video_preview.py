@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from functools import partial
+import hashlib
 from http.cookies import SimpleCookie
 from pathlib import Path
 
@@ -282,6 +283,41 @@ async def test_video_real_http_ranges_authentication_and_release(tmp_path, publi
             assert (await http.get(url)).status_code == 404
             await http.post("/api/logout")
             assert (await http.get(url)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_stl_http_ranges_and_original_download_above_preview_budget(tmp_path, publication):
+    store = MediaPreviews()
+    async with live_viewer(tmp_path, publication, mode="bridge", media_previews=store) as (client, _, cfg, site):
+        root = Path(site.root)
+        path = root / "large.STL"
+        triangles = 850_000
+        size = 84 + 50 * triangles
+        count = triangles.to_bytes(4, "little")
+        with path.open("wb") as model:
+            model.write(b"solid test model".ljust(80, b"\0") + count)
+            model.truncate(size)
+        with path.open("rb") as model:
+            expected = hashlib.file_digest(model, "sha256").digest()
+
+        opener = partial(WrapperMachine._open_session_file, str(root), path.name,
+                         allowed_suffixes={".stl"}, max_bytes=MAX_FILE_BYTES, allow_truncate=False)
+        preview = store.create(owner_for(client, cfg), "claude", "sid", opener)
+        assert preview["format"] == "stl" and preview["size"] == size and "data" not in preview
+        url = f"/api/media/device/{preview['media_id']}"
+        async with httpx.AsyncClient(base_url=cfg.public_origin, cookies=client.cookies) as http:
+            header = await http.get(url, headers={"Range": "bytes=80-83"})
+            assert header.status_code == 206 and header.content == count
+            assert header.headers["content-type"] == "model/stl"
+            assert header.headers["content-disposition"] == "inline"
+            digest = hashlib.sha256()
+            async with http.stream("GET", url, params={"download": "1"}) as response:
+                assert response.status_code == 200
+                assert response.headers["content-disposition"] == "attachment"
+                async for chunk in response.aiter_bytes():
+                    digest.update(chunk)
+            assert digest.digest() == expected
+            assert (await client.get(url, headers={"Cookie": ""})).status_code == 401
 
 
 @pytest.mark.asyncio
