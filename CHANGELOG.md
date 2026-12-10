@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- Apply a Claude reasoning-effort change to the running session instead of
+  restarting it, and treat the level a restarted session already runs as
+  unchanged. A selected effort no longer holds queued messages behind
+  background sub-agents or tasks; a restart is kept only for CLIs that cannot
+  confirm the change.
 - Open ASCII and binary STL models in the file panel from chat links and Artifacts.
   Models above the preview limits remain available as original downloads.
 - Wire protocol v101 requires matching Relay, Wrapper, and Web builds.
