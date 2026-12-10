@@ -1436,12 +1436,21 @@ class SdkHandle:
                         "settings": {"effortLevel": effort},
                     }, timeout=10.0)
                 except Exception as exc:
+                    # A timeout or transport error does not prove the child
+                    # kept its level: forget the recorded one and the readout.
+                    self.applied_effort = None
+                    self.display_effort = "model-default"
                     self._live_effort_unavailable = True
                     log.info("Claude live effort change rejected",
                              error_type=type(exc).__name__)
                     return False
                 await self._refresh_native_effort()
                 if self.display_effort != effort:
+                    # The request was sent and may have taken effect even
+                    # though the read-back failed. The old recorded level is
+                    # no longer trustworthy, so mark it unknown and let the
+                    # pending check stay conservative.
+                    self.applied_effort = None
                     self._live_effort_unavailable = True
                     log.info("Claude live effort change not confirmed")
                     return False

@@ -243,6 +243,7 @@ from cc_remote.wrapper.claude_questions import (
 from cc_remote.wrapper.sdk import (
     ClaudeAutonomousFollowupPending,
     ClaudeBackgroundBoundary,
+    CLAUDE_EFFORT_LEVELS,
     ClaudeServiceReplayRequired,
     SdkHandle,
     normalize_claude_model_selection,
@@ -7364,6 +7365,12 @@ class WrapperMachine:
             and getattr(sdk, "native_effort", None) == desired
         )
 
+    @staticmethod
+    def _claude_effort_live_applicable(ctx: SessionContext) -> bool:
+        """Whether the selected effort can be applied to the live child."""
+        return (getattr(ctx.sdk, "effort", None) in CLAUDE_EFFORT_LEVELS
+                and bool(getattr(ctx.sdk, "can_apply_effort_live", False)))
+
     @classmethod
     def _claude_queued_reconnect_blocked(cls, ctx: SessionContext) -> bool:
         """A deferred send may wait for a reload, but never strand a dead child."""
@@ -7374,7 +7381,7 @@ class WrapperMachine:
                 # A change the live child can take without a respawn is
                 # applied at turn start and must not hold the queue.
                 cls._claude_effort_change_pending(ctx)
-                and not getattr(ctx.sdk, "can_apply_effort_live", False)))
+                and not cls._claude_effort_live_applicable(ctx)))
             and not any(getattr(ctx.sdk, flag, False) for flag in (
                 "message_pump_failed", "control_plane_failed", "service_restart_required"))
             and cls._claude_has_background_work(ctx)
@@ -21417,6 +21424,17 @@ class WrapperMachine:
             applied = getattr(ctx.sdk, "effort", None) or cmd.effort
             ctx.sdk.applied_effort = applied
         else:
+            if cmd.effort not in CLAUDE_EFFORT_LEVELS:
+                # The wire schema also allows levels only other engines know;
+                # recording one would make every later turn try to apply it.
+                error = Error(
+                    code=ERR_BAD_PROMPT,
+                    message=f"Claude 不支持思考强度 {cmd.effort}",
+                    request_id=getattr(cmd, "cmd_id", None),
+                    to=getattr(cmd, "client_id", None),
+                )
+                await self._emit(ctx, error)
+                return error
             # Agent SDK applies effort at the next turn start (live, or via a
             # lazy reconnect). Do not mark it applied here or _run_turn will
             # skip that step.

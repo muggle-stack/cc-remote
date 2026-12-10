@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import Query, UserMsg
+from cc_remote.protocol import ERR_BAD_PROMPT, Error, Query, SetEffort, UserMsg
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_claude_external import _ClaudeRunSdk
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -13,19 +13,22 @@ from tests.test_multisession import _mk_ctx, _mk_machine
 class FakeCli:
     """The part of the Claude control plane that reports/changes effort."""
 
-    def __init__(self, native="high", reject=False, ignore=False, no_settings=False):
+    def __init__(self, native="high", reject=False, ignore=False, no_settings=False,
+                 settings_fail_after_apply=False):
         self._query = self
         self.native = native
         self.reject = reject
         self.ignore = ignore
         self.no_settings = no_settings
+        self.settings_fail_after_apply = settings_fail_after_apply
         self.calls = []
         self.metadata = []
 
     async def _send_control_request(self, request, timeout):
         self.calls.append(request)
         if request["subtype"] == "get_settings":
-            if self.no_settings:
+            if self.no_settings or (
+                    self.settings_fail_after_apply and self.applies()):
                 raise RuntimeError("unknown control subtype")
             return {"applied": {"model": "claude-sonnet-5", "effort": self.native}}
         assert request["subtype"] == "apply_flag_settings"
@@ -256,3 +259,65 @@ async def test_live_apply_rejects_unknown_levels_and_updates_service_record():
     assert await sdk.apply_effort_live("low")
     assert recorded == [("metadata", {"value": {"applied_effort": "low"}})]
     assert sdk.applied_effort == "low" and sdk.native_effort == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rejected", "settings-timeout"])
+async def test_unconfirmed_mutation_forgets_the_recorded_level(failure):
+    # apply_flag_settings may have taken effect although the call or the
+    # read-back failed, so the pre-mutation level must not stay recorded.
+    cli = FakeCli(native="high", reject=failure == "rejected",
+                  settings_fail_after_apply=failure == "settings-timeout")
+    sdk = LiveEffortSdk(cli, "medium", "high")
+    await sdk._refresh_native_effort()
+    assert not await sdk.apply_effort_live("medium")
+    assert sdk.applied_effort is None and not sdk.can_apply_effort_live
+
+    # Re-selecting the old level must not look like "no change".
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.sdk = sdk
+    sdk.effort = "high"
+    assert machine._claude_effort_change_pending(ctx)
+
+
+@pytest.mark.asyncio
+async def test_set_effort_rejects_levels_claude_does_not_have(tmp_path):
+    machine, transport, ctx = await started(FakeCli(), "high", None, tmp_path)
+    for level in ("none", "minimal", "ultra"):
+        result = await machine._handle_set_effort(SetEffort(
+            sid="sid", effort=level, cmd_id="c-" + level, client_id="browser"))
+        assert isinstance(result, Error) and result.code == ERR_BAD_PROMPT
+        assert result.request_id == "c-" + level
+        assert ctx.sdk.effort == "high"
+    ok = await machine._handle_set_effort(SetEffort(
+        sid="sid", effort="low", cmd_id="c-low", client_id="browser"))
+    assert not isinstance(ok, Error) and ctx.sdk.effort == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ["ultra", None])
+async def test_level_that_cannot_apply_live_keeps_the_queue_backoff(tmp_path, effort):
+    # Such a selection can only be applied by a reload, which background work
+    # forbids: the queue must wait instead of retrying the same send in a loop.
+    machine, transport, ctx = await started(FakeCli(native="high"), effort, "high", tmp_path)
+    assert ctx.sdk.can_apply_effort_live
+    ctx.claude_active_tasks.add("background-task")
+    assert machine._claude_effort_change_pending(ctx)
+    assert machine._claude_queued_reconnect_blocked(ctx)
+
+    attempts = 0
+    immediate = machine._handle_immediate_query
+
+    async def counted(context, cmd, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return await immediate(context, cmd, **kwargs)
+
+    machine._handle_immediate_query = counted
+    await machine._handle_query(Query(
+        sid="sid", prompt="held", msg_id="held", delivery="queue",
+        cmd_id="enqueue", client_id="browser"))
+    await settle_spin(ctx)
+    assert attempts == 0 and ctx.sdk.queries == 0
+    assert [q.msg_id for q in ctx.queued_queries] == ["held"]
