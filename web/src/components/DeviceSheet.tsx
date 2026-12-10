@@ -11,6 +11,7 @@ export interface RemoteDevice {
   created_at: number | null;
   last_seen: number | null;
   online: boolean;
+  file_preview?: boolean;
   managed: boolean;
   compatibility?: DeviceCompatibility;
 }

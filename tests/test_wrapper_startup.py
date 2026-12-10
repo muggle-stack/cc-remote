@@ -174,6 +174,9 @@ def test_wrapper_entrypoint_initializes_work_before_optional_codex_probe(monkeyp
             assert "work-ready" in events
             events.append("prepare")
 
+        async def device_file_preview(self, *_args):
+            raise AssertionError("startup must not read preview files")
+
         async def run(self) -> None:
             events.append("run")
             await asyncio.sleep(0)
@@ -181,6 +184,7 @@ def test_wrapper_entrypoint_initializes_work_before_optional_codex_probe(monkeyp
     class FakeViewerTransport:
         def __init__(self, *_args, **_kwargs):
             assert _kwargs["media_previews"] is FakeMachine.media_previews
+            assert _kwargs["file_preview"].__func__ is FakeMachine.device_file_preview
 
         async def run(self):
             events.append("viewer-start")

@@ -806,6 +806,12 @@ def create_app(
         return await media_response(req, viewers, machine_id, media_id,
                                     lambda claims: _btw_owner_id(claims, cfg.session_secret))
 
+    @app.post("/api/device-previews/{machine_id}")
+    async def device_file_preview(req: Request, machine_id: str):
+        from cc_remote.relay.media import device_preview_response
+        return await device_preview_response(req, viewers, machine_id,
+                                             lambda claims: _btw_owner_id(claims, cfg.session_secret))
+
     @app.middleware("http")
     async def static_shell_cache_policy(req: Request, call_next):
         """Never let a protocol upgrade reload into a stale application shell."""
@@ -1134,6 +1140,8 @@ def create_app(
         subject = _device_subject(claims)
         records = await devices.list_for_subject(subject)
         connected = set(hub.machine_ids)
+        preview_devices = {machine_id for machine_id, peer in viewers.peers.items()
+                           if not peer.closed and peer.file_previews}
         result = [
             {
                 "machine_id": record.machine_id,
@@ -1144,6 +1152,7 @@ def create_app(
                 "last_seen": record.last_seen,
                 "online": record.machine_id in connected,
                 "managed": True,
+                **({"file_preview": True} if record.machine_id in preview_devices else {}),
                 **hub.device_version(record.machine_id),
             }
             for record in records
@@ -1165,6 +1174,7 @@ def create_app(
                 "last_seen": None,
                 "online": machine_id in connected,
                 "managed": False,
+                **({"file_preview": True} if machine_id in preview_devices else {}),
                 **hub.device_version(machine_id),
             })
         pairing_expires_at = await devices.pairing_expires_at(subject)

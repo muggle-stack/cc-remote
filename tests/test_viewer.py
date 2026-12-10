@@ -218,7 +218,8 @@ def test_viewer_opt_in_preserves_private_http_login(tmp_path):
 
 
 @asynccontextmanager
-async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, media_previews=None):
+async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, media_previews=None,
+                      file_preview=None):
     site, registry = publication
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -238,7 +239,8 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
     pages = SessionPages(tmp_path / "session-pages.json", scope_context)
     app.state.viewer_page_store = pages.store
     transport = ViewerTransport(f"ws://127.0.0.1:{port}/ws", cfg.wrapper_token, "device", registry,
-                                session_pages=pages, home_pages=home_pages, media_previews=media_previews)
+                                session_pages=pages, home_pages=home_pages, media_previews=media_previews,
+                                file_preview=file_preview)
     wrapper = asyncio.create_task(transport.run())
     async def connected():
         while "device" not in app.state.viewers.peers:

@@ -186,11 +186,17 @@ export interface PreviewAuthorizationState {
   status: "required" | "submitting" | "granted";
 }
 
+export interface FilePreviewSource {
+  sessionPath: string;
+  device?: { id: string; path: string };
+}
+
 export interface Artifact {
   file: string;
   kind: "diff" | "md" | "file" | "gitdiff" | "html" | "image" | "pdf" | "audio" | "video" | "spreadsheet" | "presentation" | "document" | "stl";
   sid?: string | null;
   requestId?: string;
+  fileSource?: FilePreviewSource;
   diff?: DiffLine[];
   content?: string;
   data?: string;
@@ -587,7 +593,7 @@ export type Action =
   | { type: "set_turns"; sid: string; turns: Turn[] }
   | { type: "set_artifact"; artifact: Artifact }
   | { type: "open_artifact_loading"; file: string; sid: string | null; requestId: string }
-  | { type: "open_file_loading"; file: string; sid: string | null; requestId: string; kind: "md" | "file"; line?: number }
+  | { type: "open_file_loading"; file: string; sid: string | null; requestId: string; kind: "md" | "file"; line?: number; fileSource?: FilePreviewSource }
   | { type: "begin_preview_asset"; sid: string; path: string; previewId: string; requestId: string }
   | { type: "expire_preview_asset"; sid: string; path: string; previewId: string; requestId: string }
   | { type: "evict_preview_assets"; sid: string; paths: string[]; previewId: string }
@@ -2877,6 +2883,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
       return { ...state, artifact: {
         file: action.file, sid: action.sid, requestId: action.requestId,
         kind: action.kind, line: action.line, content: "", assets: {}, loading: true,
+        ...(action.fileSource ? { fileSource: action.fileSource } : {}),
       } };
     case "begin_preview_asset": {
       const artifact = state.artifact;
@@ -5536,6 +5543,7 @@ function reduceEvent(
         file: e.path,
         sid: state.artifact.sid,
         requestId: e.request_id,
+        ...(state.artifact.fileSource ? { fileSource: state.artifact.fileSource } : {}),
         kind: e.format === "markdown" ? "md" : e.format === "text" ? "file" : e.format,
         content: e.content,
         data: e.data ?? undefined,

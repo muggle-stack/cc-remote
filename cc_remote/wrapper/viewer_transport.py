@@ -8,6 +8,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from websockets.asyncio.client import connect
 
+from cc_remote.device_preview import DevicePreviewRequest, MAX_DEVICE_PREVIEW_BYTES
 from cc_remote.log import logger
 from cc_remote.protocol import PROTOCOL_VERSION
 from cc_remote.viewer import (
@@ -21,7 +22,7 @@ log = logger("cc_remote.wrapper.viewer")
 
 class ViewerTransport:
     def __init__(self, url: str, token: str, machine_id: str, registry: Path,
-                 session_pages=None, home_pages=None, media_previews=None):
+                 session_pages=None, home_pages=None, media_previews=None, file_preview=None):
         parts = urlsplit(url)
         self.url = urlunsplit((parts.scheme, parts.netloc, "/ws/viewer", "", ""))
         self.token = token
@@ -30,6 +31,7 @@ class ViewerTransport:
         self.session_pages = session_pages
         self.home_pages = home_pages
         self.media_previews = media_previews
+        self.file_preview = file_preview
 
     def resource_sites(self):
         manual = load_sites(self.registry)
@@ -40,7 +42,8 @@ class ViewerTransport:
         while True:
             try:
                 sites = await asyncio.to_thread(load_sites, self.registry)
-                if not sites and self.session_pages is None and self.media_previews is None:
+                if (not sites and self.session_pages is None and self.media_previews is None
+                        and self.file_preview is None):
                     await asyncio.sleep(5)
                     continue
                 options = {"additional_headers": {"Authorization": f"Bearer {self.token}"},
@@ -207,10 +210,35 @@ class ViewerTransport:
                 if stream:
                     stream.close()
 
+        async def preview(message, ready):
+            request_id = message["request_id"]
+            try:
+                owner = message.get("owner_id")
+                if (self.file_preview is None or not isinstance(owner, str)
+                        or not 1 <= len(owner) <= 128
+                        or message.get("method") != "GET" or message.get("headers") != {}):
+                    raise ValueError("invalid device preview")
+                payload = DevicePreviewRequest.model_validate(message.get("payload"))
+                result = await self.file_preview(payload, owner, request_id)
+                body = result.model_dump_json(exclude_none=True).encode("utf-8")
+                if len(body) > MAX_DEVICE_PREVIEW_BYTES:
+                    raise ValueError("device preview exceeds transport limit")
+                await send({"type": "response", "request_id": request_id, "status": 200,
+                            "headers": {"content-type": "application/json", "content-length": str(len(body))}})
+                prefix = bytes.fromhex(request_id)
+                for offset in range(0, len(body), CHUNK_SIZE):
+                    await asyncio.wait_for(ready.get(), 45)
+                    await send(prefix + body[offset:offset + CHUNK_SIZE])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await send({"type": "failed", "request_id": request_id, "status": 502})
+
         await send({"type": "hello", "v": PROTOCOL_VERSION,
                     "machine_id": self.machine_id,
                     "session_pages": self.session_pages is not None,
                     "media_previews": self.media_previews is not None,
+                    "file_previews": self.file_preview is not None,
                     "sites": [site.public() for site in initial_sites.values()]})
         catalog_task = asyncio.create_task(catalog())
         try:
@@ -232,7 +260,7 @@ class ViewerTransport:
                     task = asyncio.create_task(metadata(message))
                     task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
                     metadata_tasks[request_id] = task
-                elif kind in {"request", "media_request"}:
+                elif kind in {"request", "media_request", "file_preview_request"}:
                     if request_id in tasks:
                         raise ValueError("duplicate Viewer request")
                     tasks = {key: task for key, task in tasks.items() if not task.done()}
@@ -242,7 +270,8 @@ class ViewerTransport:
                         continue
                     ready = asyncio.Queue(maxsize=PULL_WINDOW)
                     pulls[request_id] = ready
-                    tasks[request_id] = asyncio.create_task(request(message, ready))
+                    handler = preview if kind == "file_preview_request" else request
+                    tasks[request_id] = asyncio.create_task(handler(message, ready))
                     tasks[request_id].add_done_callback(
                         lambda task: task.exception() if not task.cancelled() else None)
                 elif kind == "pull" and request_id in pulls:

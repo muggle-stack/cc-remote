@@ -16,7 +16,8 @@ import {
 import { RightPanelPresentation, RetainedPanelData, rekeyPanelScope } from "./right-panel-presentation";
 import { RetainedPanel } from "./components/RetainedPanel";
 import { ArtifactReadingMemory, type ArtifactReadingState } from "./artifact-reading-state";
-import type { DshCommandInfo, FilePreview, DirectoryActionScope, ServerEvent } from "./protocol";
+import { PROTOCOL_VERSION, type DshCommandInfo, type FilePreview, type DirectoryActionScope, type PreviewAsset, type ServerEvent } from "./protocol";
+import type { PreviewDeviceSelection } from "./components/ArtifactHeader";
 const DirectoryActionSheet = lazy(() => import("./components/DirectoryActionSheet"));
 import { resolveRelatedSession, relatedSessionTitle } from "./session-messages";
 import {
@@ -48,6 +49,7 @@ import {
   modelCatalogScopeKey,
   nativeProfileSessionId,
   reduce,
+  type FilePreviewSource,
   type PendingQuery,
   type PreviewAuthorizationState,
   type SessionRuntime,
@@ -158,7 +160,8 @@ import { matchesBtwRequest,
   type SessionControl, type History,
   sessionControlLocksInput } from "./protocol";
 import type { AntigravityAuthMethod, EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
-import { isMarkdownPath } from "./preview-path";
+import { isAbsolutePreviewPath, isMarkdownPath } from "./preview-path";
+import { viewerRequest } from "./viewer-request";
 import { parseGitDiff } from "./diff";
 import {
   bumpSessionActivity,
@@ -607,6 +610,14 @@ export default function App() {
     profiles: PermissionProfileInfo[];
   } | null>(null);
   const [state, dispatch] = useReducer(reduce, initialState);
+  const deviceFileRead = useRef<{ id: string; controller: AbortController } | null>(null);
+  const fileRequestId = state.artifact?.requestId;
+  useEffect(() => () => {
+    if (deviceFileRead.current?.id === fileRequestId) {
+      deviceFileRead.current?.controller.abort();
+      deviceFileRead.current = null;
+    }
+  }, [fileRequestId]);
   const inlineImageAssetsRef = useRef(new InlineImageAssetCache());
   const [, bumpInlineImageRevision] = useReducer((value: number) => value + 1, 0);
   const historyImageAssetsRef = useRef(new HistoryImageAssetCache());
@@ -5017,6 +5028,32 @@ export default function App() {
     const targetSid = artifact?.sid;
     if (!targetSid || artifact.requestId !== previewId) return false;
     const requestId = uuid();
+    const sourceDevice = artifact.fileSource?.device;
+    if (sourceDevice) {
+      const read = deviceFileRead.current;
+      if (!read || read.id !== previewId || read.controller.signal.aborted) return false;
+      const complete = (asset: Pick<PreviewAsset, "data" | "media_type" | "error">) => {
+        if (read.controller.signal.aborted) return;
+        dispatch({ type: "event", event: {
+          ...asset, v: PROTOCOL_VERSION, type: "preview_asset", ts: Date.now() / 1000,
+          sid: targetSid, path: file, preview_id: previewId, request_id: requestId,
+        } });
+      };
+      dispatch({ type: "begin_preview_asset", sid: targetSid, path: file, previewId, requestId });
+      if (!artifact.mediaId || !isAbsolutePreviewPath(file)) {
+        complete({ error: "图片不可用，请在所选设备上重新打开文档" });
+        return true;
+      }
+      void viewerRequest<PreviewAsset>(`/api/device-previews/${encodeURIComponent(sourceDevice.id)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: file, document_media_id: artifact.mediaId }),
+        signal: read.controller.signal,
+      }).then(result => {
+        if (result.type !== "preview_asset") throw new Error("所选设备返回了无效的图片预览");
+        complete(result);
+      }).catch(reason => complete({ error: reason instanceof Error ? reason.message : "读取图片失败" }));
+      return true;
+    }
     if (!wsRef.current?.sendGetPreviewAsset(file, previewId, requestId, targetSid)) return false;
     dispatch({ type: "begin_preview_asset", sid: targetSid, path: file, previewId, requestId });
     return true;
@@ -5959,6 +5996,7 @@ export default function App() {
       requestId,
       kind: isMarkdownPath(file) ? "md" : "file",
       line,
+      fileSource: { sessionPath: file },
     });
     return true;
   };
@@ -6021,8 +6059,77 @@ export default function App() {
     if (previewFileForSid(focusedSid, file, line)) setAgentPanel(null);
   };
 
-  const previewArtifactFile = (file: string, line?: number) =>
-    previewFileForSid(state.artifact?.sid ?? focusedSid, file, line);
+  const previewDeviceFile = (sid: string | null | undefined, source: FilePreviewSource, line?: number): boolean => {
+    const device = source.device;
+    if (spaceRef.current !== "code" || !sid || !device
+        || !isAbsolutePreviewPath(device.path) || !confirmArtifactDiscard()) return false;
+    const requestId = uuid();
+    deviceFileRead.current?.controller.abort();
+    const controller = new AbortController();
+    deviceFileRead.current = { id: requestId, controller };
+    dispatch({ type: "open_file_loading", file: device.path, sid, requestId, line,
+      kind: isMarkdownPath(device.path) ? "md" : "file", fileSource: source });
+    const complete = (result: FilePreview) => {
+      if (controller.signal.aborted) return;
+      dispatch({ type: "event", event: { ...result, sid, request_id: requestId, writable: false } });
+    };
+    void viewerRequest<FilePreview>(`/api/device-previews/${encodeURIComponent(device.id)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: device.path }), signal: controller.signal,
+    }).then(result => {
+      if (result.type !== "file_preview" || result.directory) throw new Error("所选设备返回了无效的文件预览");
+      complete(result);
+    }).catch(reason => complete({
+      v: PROTOCOL_VERSION, type: "file_preview", ts: Date.now() / 1000, request_id: requestId,
+      path: device.path, format: isMarkdownPath(device.path) ? "markdown" : "text",
+      content: "", size: 0, mtime_ns: "0", truncated: false,
+      error: reason instanceof Error ? reason.message : "读取所选设备上的文件失败",
+    }));
+    return true;
+  };
+  const switchPreviewDevice = (id: string, suppliedPath?: string): boolean => {
+    const artifact = stateRef.current.artifact;
+    const source = artifact?.fileSource;
+    if (!artifact?.sid || !source || spaceRef.current !== "code") return false;
+    if (id === machineId) return previewFileForSid(artifact.sid, source.sessionPath, artifact.line, !!fileBrowser?.preview);
+    if (!remoteDevices.some(device => device.machine_id === id && device.online && device.file_preview === true)) return false;
+    const path = suppliedPath ?? source.device?.path ?? source.sessionPath;
+    return previewDeviceFile(artifact.sid, { ...source, device: { id, path } }, artifact.line);
+  };
+  const artifactSource = state.artifact?.fileSource;
+  let previewDevice: PreviewDeviceSelection | undefined;
+  if (space === "code" && artifactSource && (artifactSource.device
+      || remoteDevices.some(device => device.machine_id !== machineId))) {
+    const choices = remoteDevices.map(device => ({
+      id: device.machine_id, label: device.label, online: device.online,
+      available: device.online && (device.machine_id === machineId || device.file_preview === true),
+    }));
+    if (!choices.some(device => device.id === machineId)) {
+      choices.unshift({ id: machineId, label: machineId, online: state.wrapperOnline, available: state.wrapperOnline });
+    }
+    const id = artifactSource.device?.id ?? machineId;
+    previewDevice = {
+      choices, sessionDevice: machineId,
+      current: choices.find(device => device.id === id) ?? { id, label: id, online: false, available: false },
+      needsFilePath: !isAbsolutePreviewPath(artifactSource.device?.path ?? artifactSource.sessionPath),
+      onOpen: () => { void refreshDevicesRef.current?.(); },
+      onSelect: switchPreviewDevice,
+    };
+  }
+  const refreshArtifactFile = (file: string, line?: number) => {
+    const artifact = stateRef.current.artifact;
+    const source = artifact?.fileSource;
+    return source?.device
+      ? previewDeviceFile(artifact?.sid, source, line)
+      : previewFileForSid(artifact?.sid ?? focusedSid, source?.sessionPath ?? file, line, !!fileBrowser?.preview);
+  };
+  const previewArtifactFile = (file: string, line?: number) => {
+    const artifact = stateRef.current.artifact;
+    const device = artifact?.fileSource?.device;
+    return device
+      ? previewDeviceFile(artifact?.sid, { sessionPath: file, device: { id: device.id, path: file } }, line)
+      : previewFileForSid(artifact?.sid ?? focusedSid, file, line, !!fileBrowser?.preview);
+  };
   const previewMarkdown = (file: string) => previewFile(file);
   const openFiles = (path = ".") => {
     if (!focusedSid || !confirmArtifactDiscard()) return;
@@ -6090,7 +6197,9 @@ export default function App() {
   };
   const saveMarkdown = (file: string, content: string, expectedSize: number,
                         expectedMtimeNs: string, expectedRevision: string): string | null => {
-    const targetSid = state.artifact?.sid ?? focusedSid;
+    const artifact = stateRef.current.artifact;
+    if (artifact?.fileSource?.device) return null;
+    const targetSid = artifact?.sid ?? focusedSid;
     if (!targetSid) return null;
     const requestId = uuid();
     if (!wsRef.current?.sendSaveMarkdown(
@@ -7248,9 +7357,8 @@ export default function App() {
                 dispatch({ type: "clear_artifact" });
                 setFileBrowser({ ...fileBrowser, preview: false });
               }}
-              preview={{ artifact: state.artifact, theme, machineId,
-                onRefresh: (path, line) => { previewFileForSid(fileBrowser.sid, path, line, true); },
-                onOpenFile: (path, line) => { previewFileForSid(fileBrowser.sid, path, line, true); },
+              preview={{ artifact: state.artifact, theme, machineId, previewDevice,
+                onRefresh: refreshArtifactFile, onOpenFile: previewArtifactFile,
                 onLoadPreviewAsset: loadPreviewAsset, onAuthorizePreview: authorizePreview,
                 onEvictPreviewAssets: evictPreviewAssets,
                 onSaveMarkdown: saveMarkdown, onDirtyChange: setArtifactDirty, onClose: closeFiles }} />
@@ -7277,7 +7385,7 @@ export default function App() {
               artifact={state.artifact} machineId={machineId} active="diff"
               hasBtw={!!activeBtwGroup}
               theme={theme}
-              onTab={switchRight} onRefresh={previewArtifactFile}
+              onTab={switchRight} onRefresh={refreshArtifactFile} previewDevice={previewDevice}
               onOpenFile={previewArtifactFile} onLoadPreviewAsset={loadPreviewAsset}
               onEvictPreviewAssets={evictPreviewAssets}
               onAuthorizePreview={authorizePreview}

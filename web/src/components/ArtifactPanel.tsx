@@ -34,7 +34,7 @@ import { PdfArtifactPreview } from "./PdfArtifactPreview";
 import { VideoArtifactPreview } from "./VideoArtifactPreview";
 import { AudioArtifactPreview } from "./AudioArtifactPreview";
 import { ZoomableImage } from "./ZoomableImage";
-import { ArtifactHeader } from "./ArtifactHeader";
+import { ArtifactHeader, type PreviewDeviceSelection } from "./ArtifactHeader";
 import ArtifactDownload from "./ArtifactDownload";
 import { PanelVisible, RetainedPanelData } from "../right-panel-presentation";
 import { previewImageDimension, rehypePreviewHtml } from "../markdown-preview-html";
@@ -531,11 +531,12 @@ export function ArtifactPanel(props: ComponentProps<typeof ArtifactContent>) {
 
 function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   onRefresh, onOpenFile, onLoadPreviewAsset, onEvictPreviewAssets, onAuthorizePreview,
-  onSaveMarkdown, onDirtyChange, theme, displayName, machineId, onBack, backLabel }: {
+  onSaveMarkdown, onDirtyChange, theme, displayName, machineId, onBack, backLabel, previewDevice }: {
   machineId?: string | null;
   displayName?: string;
   onBack?: () => void;
   backLabel?: string;
+  previewDevice?: PreviewDeviceSelection;
   artifact: Artifact;
   active: RightPanelView;
   hasBtw: boolean;
@@ -772,7 +773,8 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
     }
     return artifact.content || "";
   }, [artifact.kind, artifact.content, artifact.data]);
-  const original = artifactMediaUrl(machineId, artifact.mediaId);
+  const previewMachineId = artifact.fileSource?.device?.id ?? machineId;
+  const original = artifactMediaUrl(previewMachineId, artifact.mediaId);
   const downloadUnavailable = artifact.truncated || !!artifact.convertedFrom;
   const tabs = hasBtw ? <PanelTabs active={active}
     artifactKind={artifact.kind} hasArtifact hasBtw={hasBtw} onTab={switchPanelTab} /> : null;
@@ -827,7 +829,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
         onBack={onBack} backLabel={backLabel} onClose={leavePanel}
         onReload={onRefresh ? () => onRefresh(artifact.file, artifact.line) : undefined}
         reloadDisabled={loading || artifact.saving} convertedFrom={artifact.kind === "pdf" ? artifact.convertedFrom : undefined}
-        tabs={tabs} modes={modes} actions={actions} />}
+        tabs={tabs} modes={modes} actions={actions} previewDevice={isFile ? previewDevice : undefined} />}
       <div ref={bodyRef} onScrollCapture={event => {
         if (!visible) return;
         const target = event.target;
@@ -847,7 +849,9 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
         ) : loading ? (
           <div className="diff-empty"><span className="thinking"><span/><span/><span/></span> {isFile ? "正在读取文件…" : "正在读取 diff…"}</div>
         ) : artifact.error ? (
-          <div className="preview-error"><Icon name="read" size={18} />{artifact.error}</div>
+          <div className={artifact.fileSource ? "preview-error artifact-file-error" : "preview-error"}>
+            <Icon name="read" size={18} />{artifact.error}
+          </div>
         ) : artifact.kind === "gitdiff" ? (
           empty ? (
             <div className="diff-empty">没有未提交的改动。</div>
@@ -923,7 +927,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
           <AudioArtifactPreview key={artifactKey} data={artifact.data}
             mediaType={artifact.mediaType} title={title} size={artifact.size} />
         ) : artifact.kind === "video" ? (
-          <VideoArtifactPreview machineId={machineId} mediaId={artifact.mediaId}
+          <VideoArtifactPreview machineId={previewMachineId} mediaId={artifact.mediaId}
             title={title} size={artifact.size} />
         ) : artifact.kind === "file" ? (
           <>
