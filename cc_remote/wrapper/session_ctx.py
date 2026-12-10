@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
-from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, State
+from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, QueuedQueryWaitReason, State
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.btw_history import BtwHistory
 from cc_remote.wrapper.sdk import SdkHandle
@@ -163,6 +163,8 @@ class SessionContext:
     queued_queries: list[Any] = field(default_factory=list)
     queued_query_bytes: int = 0
     queued_query_errors: dict[str, str] = field(default_factory=dict)
+    # The most recent replayable queue snapshot's wait reason.
+    announced_queue_wait_reason: Optional[QueuedQueryWaitReason] = None
     # Non-retryable launch failures retain the message for inspection/removal.
     queued_query_blocked: set[str] = field(default_factory=set)
     # A launch preflight may await daemon/ownership checks.  The item remains

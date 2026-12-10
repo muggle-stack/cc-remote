@@ -90,9 +90,11 @@ export interface QueuedQueryInfo {
   retained_bytes: number;
   error?: string | null;
 }
+export type QueuedQueryWaitReason = "claude_background_tasks";
 export interface QueryQueueState extends Base {
   type: "query_queue";
   items: QueuedQueryInfo[];
+  wait_reason?: QueuedQueryWaitReason | null;
   total_count: number;
   total_bytes: number;
 }
@@ -885,7 +887,7 @@ export type ServerEvent = SessionArtifacts | FilesListed | CodexContext | Antigr
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 101;
+export const PROTOCOL_VERSION = 102;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

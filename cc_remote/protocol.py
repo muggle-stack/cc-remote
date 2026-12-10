@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 101
+PROTOCOL_VERSION = 102
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -456,12 +456,17 @@ class QueuedQueryInfo(BaseModel):
     error: Optional[str] = Field(default=None, max_length=4096)
 
 
+QueuedQueryWaitReason = Literal["claude_background_tasks"]
+
+
 class QueryQueueState(_Base):
     """Authoritative per-session wrapper queue in execution order."""
 
     type: Literal["query_queue"] = "query_queue"
     items: list[QueuedQueryInfo] = Field(
         default_factory=list, max_length=MAX_QUERY_QUEUE_ITEMS)
+    wait_reason: Optional[QueuedQueryWaitReason] = Field(
+        default=None, exclude_if=lambda value: value is None)
     # The queue bound is wrapper-global, not per session.  Browsers need the
     # authoritative aggregate because prompt previews intentionally omit almost
     # all retained bytes (especially base64 attachment bodies).

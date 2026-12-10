@@ -4,7 +4,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import ERR_BAD_PROMPT, Error, Query, SetEffort, UserMsg
+from cc_remote.protocol import (
+    ERR_BAD_PROMPT, Error, Query, QueryQueueState, SetEffort, UserMsg, deserialize, serialize,
+)
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_claude_external import _ClaudeRunSdk
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -147,6 +149,8 @@ async def test_different_effort_is_applied_live_while_background_work_runs(tmp_p
     assert cli.native == "medium" and ctx.sdk.applied_effort == "medium"
     assert ctx.claude_active_tasks == {"background-task"}
     assert len(user_messages(transport)) == 1
+    assert all(event.wait_reason is None for event in transport.sent
+               if isinstance(event, QueryQueueState))
 
     # Changing it again from a child that was launched with an explicit level.
     ctx.sdk.effort = "xhigh"
@@ -185,8 +189,15 @@ async def test_unconfirmed_live_change_falls_back_and_still_protects_background_
     assert ctx.claude_active_tasks == {"background-task"}
     assert machine._claude_queued_reconnect_blocked(ctx)
     assert not user_messages(transport)
+    waiting = [event for event in transport.sent if isinstance(event, QueryQueueState)
+               and event.wait_reason == "claude_background_tasks"]
+    assert len(waiting) == 1
+    assert waiting[0].items[0].msg_id == "held" and waiting[0].items[0].error is None
+    assert deserialize(serialize(waiting[0])).wait_reason == "claude_background_tasks"
+    assert machine._query_queue_state(ctx).wait_reason == waiting[0].wait_reason
 
     # Once the background work ends the usual reload applies the level.
+    existing_events = len(transport.sent)
     ctx.claude_active_tasks.clear()
     ctx.queued_query_wakeup.set()
     for _ in range(300):
@@ -196,6 +207,10 @@ async def test_unconfirmed_live_change_falls_back_and_still_protects_background_
     assert ctx.sdk.reconnects == 1 and ctx.sdk.queries == 1
     assert cli.native == "medium"
     assert len(user_messages(transport)) == 1
+    updated = [event for event in transport.sent[existing_events:]
+               if isinstance(event, QueryQueueState)]
+    assert updated[0].items[0].msg_id == "held" and updated[0].wait_reason is None
+    assert updated[-1].items == [] and updated[-1].wait_reason is None
 
 
 @pytest.mark.asyncio
@@ -207,10 +222,17 @@ async def test_unknown_native_effort_keeps_the_conservative_reload(tmp_path):
 
     assert machine._claude_effort_change_pending(ctx)
     assert machine._claude_queued_reconnect_blocked(ctx)
+    ctx.state = "running"
     await machine._handle_query(Query(
         sid="sid", prompt="held", msg_id="held", delivery="queue",
         cmd_id="enqueue", client_id="browser"))
     await settle_spin(ctx)
+    snapshots = [event for event in transport.sent if isinstance(event, QueryQueueState)]
+    assert snapshots and snapshots[-1].wait_reason is None
+    await machine._set_state(ctx, "idle")
+    await settle_spin(ctx)
+    snapshots = [event for event in transport.sent if isinstance(event, QueryQueueState)]
+    assert snapshots[-1].wait_reason == "claude_background_tasks"
     assert ctx.sdk.queries == ctx.sdk.reconnects == 0
     assert [q.msg_id for q in ctx.queued_queries] == ["held"]
     assert cli.applies() == []

@@ -4,6 +4,7 @@ import { Icon } from "../icons";
 export { QueuedQueryChip } from "./QueuedQueryChip";
 
 import { MAX_PROMPT_CHARS } from "../composer-pastes";
+import type { QueuedQueryWaitReason } from "../protocol";
 
 export interface QueuedQueryEditor {
   sid: string;
@@ -21,13 +22,14 @@ export interface QueuedQueryEditor {
 
 interface DialogProps {
   editor: QueuedQueryEditor | null;
+  waitReason?: QueuedQueryWaitReason;
   onClose: () => void;
   onSave: (prompt: string) => boolean;
   onRetry: () => boolean;
 }
 
 export function QueuedQueryDialog({
-  editor, onClose, onSave, onRetry,
+  editor, waitReason, onClose, onSave, onRetry,
 }: DialogProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(
@@ -81,14 +83,14 @@ export function QueuedQueryDialog({
         <div className="queued-query-head">
           <div>
             <div className="sheet-title">排队消息</div>
-            <div className="queued-query-kind">
+            <div className="queued-query-kind" aria-live="polite">
               {editor.state === "failed"
                 ? "提交失败，内容仍保存在当前浏览器"
                 : editor.state === "submitting"
                   ? "正在等待服务端确认"
-                  : editor.kind === "replace"
-                    ? "下一条替换消息"
-                    : "按顺序等待发送"}
+                  : waitReason === "claude_background_tasks"
+                    ? "正在等待 Claude 后台任务结束，重连后继续发送"
+                    : editor.kind === "replace" ? "下一条替换消息" : "按顺序等待发送"}
             </div>
           </div>
           <button type="button" className="iconbtn" onClick={onClose}

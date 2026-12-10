@@ -6531,6 +6531,12 @@ export default function App() {
       runtime?.mirroredRunning,
     ) ?? "idle"];
   }));
+  const queuedEditorRuntime = queuedQueryEditor
+    ? state.runtimes[queuedQueryEditor.sid] : undefined;
+  const queuedEditorItem = queuedQueryEditor &&
+    (queuedEditorRuntime?.pendingSend?.msg_id === queuedQueryEditor.msgId
+      ? queuedEditorRuntime?.pendingSend
+      : queuedEditorRuntime?.queue.find(item => item.msg_id === queuedQueryEditor.msgId));
 
   return (
     <ViewerPagesProvider scope={visibleParentSid && authed
@@ -7513,6 +7519,7 @@ export default function App() {
           ? `${queuedQueryEditor.sid}:${queuedQueryEditor.msgId}`
           : "closed"}
         editor={queuedQueryEditor}
+        waitReason={queuedEditorItem?.queueWaitReason}
         onClose={() => {
           if (!queuedQueryEditor?.saving) setQueuedQueryEditor(null);
         }}
