@@ -244,6 +244,7 @@ from cc_remote.wrapper.claude_questions import (
 from cc_remote.wrapper.sdk import (
     ClaudeAutonomousFollowupPending,
     ClaudeBackgroundBoundary,
+    CLAUDE_EFFORT_LEVELS,
     ClaudeServiceReplayRequired,
     SdkHandle,
     normalize_claude_model_selection,
@@ -7346,14 +7347,42 @@ class WrapperMachine:
             )
         )
 
+    @staticmethod
+    def _claude_effort_change_pending(ctx: SessionContext) -> bool:
+        """Whether the selected effort differs from what the live child runs.
+
+        A child launched without ``--effort`` records no applied level but runs
+        the CLI's own (the user's saved one), so selecting that same level is
+        not a change. Unknown native state keeps the conservative answer.
+        """
+        sdk = ctx.sdk
+        desired = getattr(sdk, "effort", None)
+        applied = getattr(sdk, "applied_effort", None)
+        if desired == applied:
+            return False
+        return not (
+            applied is None
+            and desired is not None
+            and getattr(sdk, "native_effort", None) == desired
+        )
+
+    @staticmethod
+    def _claude_effort_live_applicable(ctx: SessionContext) -> bool:
+        """Whether the selected effort can be applied to the live child."""
+        return (getattr(ctx.sdk, "effort", None) in CLAUDE_EFFORT_LEVELS
+                and bool(getattr(ctx.sdk, "can_apply_effort_live", False)))
+
     @classmethod
     def _claude_queued_reconnect_blocked(cls, ctx: SessionContext) -> bool:
         """A deferred send may wait for a reload, but never strand a dead child."""
         return bool(
             ctx.engine == "claude"
             and not getattr(ctx.sdk, "is_claude_broker", False)
-            and (ctx.needs_reload or getattr(ctx.sdk, "effort", None)
-                 != getattr(ctx.sdk, "applied_effort", None))
+            and (ctx.needs_reload or (
+                # A change the live child can take without a respawn is
+                # applied at turn start and must not hold the queue.
+                cls._claude_effort_change_pending(ctx)
+                and not cls._claude_effort_live_applicable(ctx)))
             and not any(getattr(ctx.sdk, flag, False) for flag in (
                 "message_pump_failed", "control_plane_failed", "service_restart_required"))
             and cls._claude_has_background_work(ctx)
@@ -21347,9 +21376,25 @@ class WrapperMachine:
             return await self._resolve_codex_session_effort(ctx)
         return await self._resolve_codex_session_effort(ctx, preferred=applied)
 
+    async def _apply_claude_effort_live(self, ctx: SessionContext) -> bool:
+        """Apply the selected effort to the running Claude child, if it can."""
+        live = getattr(ctx.sdk, "apply_effort_live", None)
+        effort = getattr(ctx.sdk, "effort", None)
+        if live is None or not isinstance(effort, str):
+            return False
+        try:
+            applied = bool(await live(effort))
+        except Exception as e:
+            log.warning("live effort change failed", sid=ctx.session_id,
+                        error_type=type(e).__name__)
+            return False
+        if applied:
+            log.info("effort applied live", sid=ctx.session_id, effort=effort)
+        return applied
+
     async def _handle_set_effort(self, cmd):
-        # cc SDK: effort is a spawn-time flag (--effort), so record it and let
-        # _run_turn respawn-with-resume lazily at the next turn. A broker-owned
+        # cc SDK: record the selection; _run_turn applies it to the live child at
+        # the next turn (falling back to respawn-with-resume). A broker-owned
         # official TUI instead applies the native /effort command immediately.
         # codex: effort is a per-turn turn/start param, so the live session honors it
         # immediately — no reconnect needed.
@@ -21380,8 +21425,20 @@ class WrapperMachine:
             applied = getattr(ctx.sdk, "effort", None) or cmd.effort
             ctx.sdk.applied_effort = applied
         else:
-            # Agent SDK applies effort only after its next lazy reconnect.
-            # Do not mark it applied here or _run_turn will skip that reconnect.
+            if cmd.effort not in CLAUDE_EFFORT_LEVELS:
+                # The wire schema also allows levels only other engines know;
+                # recording one would make every later turn try to apply it.
+                error = Error(
+                    code=ERR_BAD_PROMPT,
+                    message=f"Claude 不支持思考强度 {cmd.effort}",
+                    request_id=getattr(cmd, "cmd_id", None),
+                    to=getattr(cmd, "client_id", None),
+                )
+                await self._emit(ctx, error)
+                return error
+            # Agent SDK applies effort at the next turn start (live, or via a
+            # lazy reconnect). Do not mark it applied here or _run_turn will
+            # skip that step.
             async with ctx.query_lock:
                 if not self._is_resident_context(ctx):
                     return await self._missing_session_error(cmd, "切换思考强度")
@@ -41344,14 +41401,15 @@ class WrapperMachine:
                         await self._emit(ctx, context_error)
                         await close_unsubmitted_turn()
                         return
-                # apply a pending effort change: --effort is spawn-time, so respawn the
-                # cc subprocess (resume preserves context) before issuing this turn. Only
-                # fires when the level actually changed since the live client was spawned;
-                # costs one resume (cold prompt cache) on the first turn after a change.
-                if not is_codex and ctx.sdk.effort != ctx.sdk.applied_effort:
-                    log.info("applying effort change via reconnect", sid=ctx.session_id,
-                             effort=ctx.sdk.effort, was=ctx.sdk.applied_effort)
-                    await reconnect_claude("effort change")
+                # apply a pending effort change to the live child first: it needs no
+                # respawn, so running background work cannot block the send. Only
+                # when the CLI cannot confirm the change, respawn the cc subprocess
+                # (resume preserves context; one cold prompt cache) before this turn.
+                if not is_codex and self._claude_effort_change_pending(ctx):
+                    if not await self._apply_claude_effort_live(ctx):
+                        log.info("applying effort change via reconnect", sid=ctx.session_id,
+                                 effort=ctx.sdk.effort, was=ctx.sdk.applied_effort)
+                        await reconnect_claude("effort change")
                 # Serialize the final launch window against interrupt().  An interrupt
                 # may have arrived while one of the reconnects above was in flight; in
                 # that case it targeted no live turn and we must not submit the prompt

@@ -257,6 +257,76 @@ def test_attached_summary_opt_in_keeps_running_turn_and_native_child(
     asyncio.run(go())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desired_effort", [None, "high"])
+async def test_reattachment_reconciles_effort_after_service_record_write_fails(
+    monkeypatch, desired_effort,
+):
+    from types import SimpleNamespace
+
+    from cc_remote.config import WrapperConfig
+    from cc_remote.wrapper.machine import WrapperMachine
+    from cc_remote.wrapper.sdk import SdkHandle
+    from tests.test_claude_autocompact import SESSION_ID
+
+    async def control(client, request, timeout):
+        if request["subtype"] == "apply_flag_settings":
+            client.native_effort = request["settings"]["effortLevel"]
+        if request["subtype"] == "get_settings":
+            return {"applied": {"model": "claude-sonnet-5", "effort": client.native_effort}}
+        return {}
+
+    monkeypatch.setattr(FakeClient, "_send_control_request", control, raising=False)
+    async with environment() as (service, attach):
+        owner = await attach(session_id=SESSION_ID)
+        worker = service.sessions[owner.id]
+        native = worker.client
+        native.native_effort = "high"
+        await owner.call("metadata", {"value": {"applied_effort": "high"}})
+        await owner.detach()
+        await released(worker)
+
+        def controller():
+            handle = SdkHandle(WrapperConfig(claude_service_socket=owner.connection.socket_path))
+            handle.service_metadata = worker.metadata.copy()
+            handle.service_defer_events = True
+            return handle
+
+        first = controller()
+        try:
+            await first.connect(resume_id=SESSION_ID, cwd="/tmp")
+            assert first.applied_effort == first.native_effort == "high"
+            call = first.client.call
+
+            async def fail_metadata(method, params=None, **kwargs):
+                if method == "metadata":
+                    raise ConnectionError("service did not receive the update")
+                return await call(method, params, **kwargs)
+
+            monkeypatch.setattr(first.client, "call", fail_metadata)
+            first.effort = "medium"
+            assert await first.apply_effort_live("medium")
+            assert first.applied_effort == native.native_effort == "medium"
+            assert worker.metadata["applied_effort"] == "high"
+        finally:
+            await first.detach_for_shutdown()
+        await released(worker)
+
+        resumed = controller()
+        resumed.effort = desired_effort
+        try:
+            await resumed.connect(resume_id=SESSION_ID, cwd="/tmp")
+            assert resumed.client.id == owner.id
+            assert worker.client is native and not native.closed and native.interrupts == 0
+            assert resumed.applied_effort == resumed.native_effort == "medium"
+            assert resumed.effort == (desired_effort or "medium")
+            assert worker.metadata["applied_effort"] == "medium"
+            ctx = SimpleNamespace(sdk=resumed)
+            assert WrapperMachine._claude_effort_change_pending(ctx) is (desired_effort is not None)
+        finally:
+            await resumed.detach_for_shutdown()
+
+
 def test_reattachment_schedules_ask_refresh_without_session_messaging(monkeypatch):
     from cc_remote.config import WrapperConfig
     from cc_remote.wrapper.ask import make_ask_server

@@ -87,6 +87,7 @@ log = logger("cc_remote.wrapper.sdk")
 
 CLAUDE_DEFAULT_MODEL = "claude-opus-5[1m]"
 CLAUDE_DEFAULT_EFFORT = None
+CLAUDE_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 CLAUDE_MAX_BUFFER_SIZE = 16 * 1024 * 1024
 _CLAUDE_1M_MODEL_PINS = {
     "opus": "opus[1m]",
@@ -256,9 +257,12 @@ class SdkHandle:
         self._autonomous_steer_root: dict | None = None
         self.steer_adoption_callback: Callable[[dict], None] | None = None
         self._context_revision = 0
-        # reasoning effort is a spawn-time flag (--effort), not a runtime setter.
         # `effort` is the desired level; `applied_effort` is what the live client
-        # was spawned with — they differ after set_effort until the next reconnect.
+        # runs. A child spawned without --effort leaves applied_effort None while
+        # the CLI resolves its own level (see native_effort). set_effort only
+        # records the desired level: the next turn applies it to the live child
+        # (apply_effort_live) and falls back to a respawn only when the CLI
+        # cannot confirm the change.
         # Omission delegates to Claude's per-model user default on new sessions
         # and resumes alike. A transcript's old effort is not a native override.
         self.effort: str | None = CLAUDE_DEFAULT_EFFORT
@@ -266,6 +270,7 @@ class SdkHandle:
         self._native_effort_model: str | None = None
         self._native_settings_supported: bool | None = None
         self.applied_effort: str | None = None
+        self._live_effort_unavailable = False
         # Automatic compaction is also a spawn-time CLI option. Keep desired and
         # applied values separate so a busy turn can drain to ResultMessage before
         # the wrapper reconnects this exact session with the new threshold.
@@ -671,6 +676,7 @@ class SdkHandle:
             self._service_owner_identity = self.client.owner_identity
         self.service_recovery = getattr(self.client, "recovery", None)
         description = getattr(self.client, "description", {})
+        attached = bool(description.get("attached"))
         self._permission_service_seq = description.get("permission_state_seq", 0)
         self._model_service_seq = description.get("model_state_seq", 0)
         observed_permission = description.get("controls", {}).get("permission_mode")
@@ -678,19 +684,15 @@ class SdkHandle:
                 and observed_permission in CLAUDE_PERMISSION_MODES):
             self.permission_mode = observed_permission
         self.needs_message_tools_refresh = bool(
-            description.get("attached") and self.ask_server is not None
+            attached and self.ask_server is not None
             and not self.work_mode)
         self._message_tools_toggle_started = description.get("metadata", {}).get("message_tools_refresh")
-        if description.get("attached"):
+        if attached:
             controls = description["controls"]
             self.model = controls.get("model")
             self.permission_mode = controls.get("permission_mode") or self.permission_mode
             metadata = description["metadata"]
             launch_effort = metadata.get("applied_effort")
-            # A service attachment does not cold-resume Claude. Keep its live
-            # override instead of causing an unrelated effort reconnect.
-            if self.effort is None:
-                self.effort = launch_effort
             launch_auto_compact = tuple(metadata["applied_auto_compact"])
             await self._enable_attached_thinking_summaries()
         if fork:
@@ -776,7 +778,18 @@ class SdkHandle:
             await self.refresh_goal(resume_id)
         self.applied_effort = launch_effort
         self._native_settings_supported = None
+        self._live_effort_unavailable = False
         await self._refresh_native_effort()
+        if attached:
+            # A live change can outlast a failed metadata write. Prefer the
+            # native readback for a restored override and keep explicit picks.
+            native_effort = self.native_effort
+            if (launch_effort is not None and native_effort is not None
+                    and native_effort != launch_effort):
+                self.applied_effort = native_effort
+                await self._record_service_applied_effort(native_effort)
+            if self.effort is None:
+                self.effort = self.applied_effort
         self.applied_auto_compact_mode = launch_auto_compact[0]
         self.applied_auto_compact_threshold_tokens = (
             launch_auto_compact[1])
@@ -804,7 +817,7 @@ class SdkHandle:
         if not self.service_defer_events:
             self.start_service_events()
         log.info("sdk connected", resume=bool(resume_id), fork=fork, cwd=opts.cwd,
-                 effort=launch_effort, permission_mode=self.permission_mode,
+                 effort=self.applied_effort, permission_mode=self.permission_mode,
                  auto_compact=launch_auto_compact[0],
                  auto_compact_threshold=launch_auto_compact[1],
                  context_probe_suppressed=self.context_probe_suppressed,
@@ -1382,12 +1395,85 @@ class SdkHandle:
             effort = applied.get("effort") if isinstance(applied, dict) else None
             if isinstance(applied, dict):
                 self._native_effort_model = valid_claude_model(applied.get("model"))
-            if effort in {"low", "medium", "high", "xhigh", "max"}:
+            if effort in CLAUDE_EFFORT_LEVELS:
                 self.display_effort = effort
             self._native_settings_supported = True
         except Exception as exc:
             self._native_settings_supported = False
             log.debug("Claude applied effort unavailable", error_type=type(exc).__name__)
+
+    @property
+    def native_effort(self) -> str | None:
+        """Effort the live child reported at its last settings read, if known."""
+        if (self._native_settings_supported is True
+                and self.display_effort in CLAUDE_EFFORT_LEVELS):
+            return self.display_effort
+        return None
+
+    @property
+    def can_apply_effort_live(self) -> bool:
+        """Whether a pending effort change can skip the respawn."""
+        return (self.client is not None
+                and self._native_settings_supported is True
+                and not self._live_effort_unavailable)
+
+    async def apply_effort_live(self, effort: str) -> bool:
+        """Make the running child use ``effort`` without respawning it.
+
+        ``--effort`` is only the launch default: ``apply_flag_settings`` changes
+        the level of a live child, so a change needs neither a reconnect nor an
+        end to background work. The result is confirmed against the child's own
+        ``get_settings`` readout. Returns False when the CLI cannot read or
+        change the level (older CLI, unsupported level for the model), so the
+        caller keeps the respawn path for that case.
+        """
+        if (effort not in CLAUDE_EFFORT_LEVELS or self.client is None
+                or self._native_settings_supported is False):
+            return False
+        async with self._control_request_lock:
+            # A child launched without --effort already runs the user's saved
+            # level; compare with the CLI's own readout instead of guessing.
+            await self._refresh_native_effort()
+            if self._native_settings_supported is not True:
+                return False
+            if self.display_effort != effort:
+                try:
+                    await self.client._query._send_control_request({
+                        "subtype": "apply_flag_settings",
+                        "settings": {"effortLevel": effort},
+                    }, timeout=10.0)
+                except Exception as exc:
+                    # A timeout or transport error does not prove the child
+                    # kept its level: forget the recorded one and the readout.
+                    self.applied_effort = None
+                    self.display_effort = "model-default"
+                    self._live_effort_unavailable = True
+                    log.info("Claude live effort change rejected",
+                             error_type=type(exc).__name__)
+                    return False
+                await self._refresh_native_effort()
+                if self.display_effort != effort:
+                    # The request was sent and may have taken effect even
+                    # though the read-back failed. The old recorded level is
+                    # no longer trustworthy, so mark it unknown and let the
+                    # pending check stay conservative.
+                    self.applied_effort = None
+                    self._live_effort_unavailable = True
+                    log.info("Claude live effort change not confirmed")
+                    return False
+        self.applied_effort = effort
+        await self._record_service_applied_effort(effort)
+        return True
+
+    async def _record_service_applied_effort(self, effort: str) -> None:
+        """Keep a detached service's launch record in step with the live level."""
+        call = getattr(self.client, "call", None)
+        if call is None or self.service_metadata is None:
+            return
+        try:
+            await call("metadata", {"value": {"applied_effort": effort}}, timeout=10)
+        except Exception as exc:
+            log.debug("Claude service effort record failed", error_type=type(exc).__name__)
 
     async def save_user_defaults(
         self, *, model: str | None = None, effort: str | None = None,
