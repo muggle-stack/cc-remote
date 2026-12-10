@@ -2,17 +2,23 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.2
 
-- Apply a Claude reasoning-effort change to the running session instead of
-  restarting it, and treat the level a restarted session already runs as
-  unchanged. A selected effort no longer holds queued messages behind
-  background sub-agents or tasks; a restart is kept only for CLIs that cannot
-  confirm the change. The queue explains when a restart must wait for Claude's
-  background tasks to finish.
-- Open ASCII and binary STL models in the file panel from chat links and Artifacts.
-  Models above the preview limits remain available as original downloads.
-- Wire protocol v102 requires matching Relay, Wrapper, and Web builds.
+- Apply Claude reasoning-effort changes to the running session when the CLI
+  confirms them, and recognize the level a restarted session already uses.
+  If the change requires a restart, the queue shows when it is waiting for
+  Claude background tasks and clears the reason when it can resume.
+- Choose a connected device you can access from the title of a Code file
+  preview. The chat device is selected by default. Downloads, embedded
+  images, and video playback follow the selected device.
+- Open ASCII and binary STL models from chat links and Artifacts. Models
+  above the preview limits remain available as original downloads.
+- Use the Chrome browser extension with the Linux Wrapper. Browser reads
+  that cannot find a requested section now suggest how to inspect the page
+  and locate controls by name.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.2 and wire
+protocol v102. See the bilingual [release notes](docs/releases/v6.0.2.md).
 
 ## v6.0.1
 
