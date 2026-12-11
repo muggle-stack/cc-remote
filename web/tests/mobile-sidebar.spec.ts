@@ -1,4 +1,8 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test as base, type Page } from "@playwright/test";
+
+const test = base.extend<{ liveSidebar: boolean }>({
+  liveSidebar: [false, { option: true }],
+});
 
 async function touch(page: Page, type: string, x: number, y: number, time: number,
   selector = ".thread", count = 1, cancelable = true) {
@@ -48,8 +52,39 @@ async function settled(page: Page, open: boolean) {
   }).toBeLessThan(1);
 }
 
-test.beforeEach(async ({ page }) => {
+function bottomGap(page: Page) {
+  return page.locator(".thread").evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+}
+
+async function trackBottomGap(page: Page) {
+  const samples = await page.locator(".thread").evaluateHandle(node => {
+    const result = { active: true, maxGap: 0 };
+    const sample = () => {
+      if (!result.active) return;
+      result.maxGap = Math.max(result.maxGap, node.scrollHeight - node.clientHeight - node.scrollTop);
+      requestAnimationFrame(() => setTimeout(sample, 0));
+    };
+    requestAnimationFrame(() => setTimeout(sample, 0));
+    return result;
+  });
+  return async () => {
+    const maxGap = await samples.evaluate(result => {
+      result.active = false;
+      return result.maxGap;
+    });
+    await samples.dispose();
+    return maxGap;
+  };
+}
+
+test.beforeEach(async ({ page, liveSidebar }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  if (liveSidebar) {
+    await page.goto("/tests/history-browser.html?mobile-sidebar=1&sidebar-load=1&sidebar-grow-answer=1");
+    await expect(page.locator(".thread")).toContainText("当前输出 0");
+    await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+    return;
+  }
   await page.goto("/tests/history-browser.html?mobile-sidebar=1");
   await expect(page.locator(".thread")).toBeVisible();
   // ChatView first restores its latest-page position after font/layout frames.
@@ -307,58 +342,132 @@ test("mobile sidebar crossfades content continuously when a drag reverses or can
   }
 });
 
-test("horizontal finger noise does not run history layout or pause live output", async ({ page }) => {
-  await page.goto("/tests/history-browser.html?mobile-sidebar=1&sidebar-load=1");
-  await expect(page.locator(".thread")).toContainText("当前输出 0");
-  await expect(page.locator(".scroll-bottom-btn")).not.toBeVisible();
-  const reads = await page.locator(".thread").evaluate(async target => {
-    // Count synchronous layout reads made INSIDE the move handler, not normal
-    // ResizeObserver/virtualizer work between events. Real fingers drift on Y;
-    // perfectly horizontal synthetic moves previously missed this regression.
-    let measuring = false;
-    let reads = 0;
-    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!;
-    Object.defineProperty(target, "scrollHeight", {
-      configurable: true,
-      get() { if (measuring) reads++; return descriptor.get!.call(this); },
-    });
-    const emit = (type: string, x: number, y: number) => {
-      const point = { identifier: 1, target, clientX: x, clientY: y };
-      const event = new Event(type, { bubbles: true, cancelable: true });
-      Object.defineProperties(event, {
-        touches: { value: type === "touchend" ? [] : [point] },
-        changedTouches: { value: [point] },
+test.describe("live output during mobile sidebar use", () => {
+  test.use({ liveSidebar: true });
+
+  test("horizontal finger noise does not run history layout or pause live output", async ({ page }) => {
+    await expect(page.locator(".scroll-bottom-btn")).not.toBeVisible();
+    const reads = await page.locator(".thread").evaluate(async target => {
+      // Count synchronous layout reads made INSIDE the move handler, not normal
+      // ResizeObserver/virtualizer work between events. Real fingers drift on Y;
+      // perfectly horizontal synthetic moves previously missed this regression.
+      let measuring = false;
+      let reads = 0;
+      const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!;
+      Object.defineProperty(target, "scrollHeight", {
+        configurable: true,
+        get() { if (measuring) reads++; return descriptor.get!.call(this); },
       });
-      target.dispatchEvent(event);
-    };
-    try {
-      emit("touchstart", 30, 280);
-      for (let index = 1; index <= 60; index++) {
-        await new Promise<void>(resolve => requestAnimationFrame(() => {
-          measuring = true;
-          emit("touchmove", 30 + index * 4, 280 + index * .15);
-          measuring = false;
-          resolve();
-        }));
+      const emit = (type: string, x: number, y: number) => {
+        const point = { identifier: 1, target, clientX: x, clientY: y };
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          touches: { value: type === "touchend" ? [] : [point] },
+          changedTouches: { value: [point] },
+        });
+        target.dispatchEvent(event);
+      };
+      try {
+        emit("touchstart", 30, 280);
+        for (let index = 1; index <= 60; index++) {
+          await new Promise<void>(resolve => requestAnimationFrame(() => {
+            measuring = true;
+            emit("touchmove", 30 + index * 4, 280 + index * .15);
+            measuring = false;
+            resolve();
+          }));
+        }
+        emit("touchend", 270, 289);
+        return reads;
+      } finally {
+        Reflect.deleteProperty(target, "scrollHeight");
       }
-      emit("touchend", 270, 289);
-      return reads;
-    } finally {
-      Reflect.deleteProperty(target, "scrollHeight");
-    }
+    });
+    expect(reads).toBe(0);
+    await settled(page, true);
+    await page.getByRole("button", { name: "收起", exact: true }).click();
+    await settled(page, false);
+    await page.evaluate(() => window.dispatchEvent(new Event("sidebar-fixture-stream")));
+    await expect(page.locator(".thread")).toContainText("当前输出 1");
+    await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+    await expect(page.locator(".scroll-bottom-btn")).not.toBeVisible();
+    // Synthetic touch events do not produce the native vertical scroll.
+    await touch(page, "touchstart", 60, 280, 3000);
+    await touch(page, "touchmove", 62, 320, 3100);
+    await page.locator(".thread").evaluate(node => { node.scrollTop -= 40; });
+    await touch(page, "touchend", 62, 320, 3300);
+    await expect(page.locator(".scroll-bottom-btn")).toBeVisible();
   });
-  expect(reads).toBe(0);
-  await settled(page, true);
-  await page.getByRole("button", { name: "收起", exact: true }).click();
-  await settled(page, false);
-  await page.evaluate(() => window.dispatchEvent(new Event("sidebar-fixture-stream")));
-  await expect(page.locator(".thread")).toContainText("当前输出 1");
-  await expect(page.locator(".scroll-bottom-btn")).not.toBeVisible();
-  // A vertical pan still transfers follow ownership to the history reader.
-  await touch(page, "touchstart", 60, 280, 3000);
-  await touch(page, "touchmove", 62, 320, 3100);
-  await touch(page, "touchend", 62, 320, 3300);
-  await expect(page.locator(".scroll-bottom-btn")).toBeVisible();
+
+  test("mobile sidebar keeps live output pinned after a native bottom clamp", async ({ page }) => {
+    const thread = page.locator(".thread");
+    const before = await thread.evaluate(node => node.scrollTop);
+    // A change to the viewport during an undecided touch can move scrollTop
+    // without moving the finger or leaving the bottom.
+    await touch(page, "touchstart", 60, 280, 1000);
+    await page.setViewportSize({ width: 390, height: 892 });
+    await expect.poll(() => thread.evaluate(node => node.scrollTop)).toBeLessThan(before - 30);
+    await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+    await touch(page, "touchend", 60, 280, 1400);
+    await page.waitForTimeout(300); // Let the touch idle window expire before growing the answer.
+
+    const stopTracking = await trackBottomGap(page);
+    await page.evaluate(() => window.dispatchEvent(new Event("sidebar-fixture-stream")));
+    await expect(thread).toContainText("新增一行流式回答。");
+    await page.getByTestId("sidebar-toggle").click();
+    await settled(page, true);
+    await page.getByRole("button", { name: "收起", exact: true }).click();
+    await settled(page, false);
+    expect(await stopTracking()).toBeLessThanOrEqual(1);
+  });
+
+  test("mobile sidebar horizontal release keeps bottom follow on a viewport resize", async ({ page }) => {
+    const thread = page.locator(".thread");
+    const resize = await thread.evaluateHandle(node => {
+      const result: { gap: number | null; change: number | null } = { gap: null, change: null };
+      const height = node.clientHeight;
+      node.addEventListener("touchend", () => requestAnimationFrame(() => {
+        const composer = document.querySelector<HTMLElement>(".composer")!;
+        composer.style.minHeight = `${composer.offsetHeight + 48}px`;
+        requestAnimationFrame(() => setTimeout(() => {
+          result.change = height - node.clientHeight;
+          result.gap = node.scrollHeight - node.clientHeight - node.scrollTop;
+        }, 0));
+      }), { once: true });
+      return result;
+    });
+    await touch(page, "touchstart", 55, 280, 1000);
+    await touch(page, "touchmove", 275, 280, 1200);
+    await touch(page, "touchend", 275, 280, 1250);
+    await expect.poll(() => resize.evaluate(result => result.change)).toBeGreaterThanOrEqual(40);
+    expect(await resize.evaluate(result => result.gap)).toBeLessThanOrEqual(1);
+    await resize.dispose();
+    await settled(page, true);
+  });
+
+  for (const duringSwipe of [false, true]) {
+    test(`mobile sidebar keeps completion pinned ${duringSwipe ? "during a horizontal swipe" : "without a swipe"}`, async ({ page }) => {
+      const working = page.locator('[data-turn-id="live"] .turn-working');
+      await expect(working).toBeVisible();
+      const stopTracking = await trackBottomGap(page);
+      if (duringSwipe) {
+        await touch(page, "touchstart", 55, 280, 1000);
+        await touch(page, "touchmove", 275, 280, 1200);
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event("sidebar-fixture-complete")));
+      await expect(page.locator(".shell")).toHaveAttribute("data-complete", "true");
+      if (duringSwipe) {
+        // Hold the same committed turn and status until the gesture releases it.
+        await expect(working).toBeVisible({ timeout: 1000 });
+        await touch(page, "touchend", 275, 280, 1250);
+        await settled(page, true);
+      }
+      await expect(working).toHaveCount(0);
+      await expect(page.locator('[data-turn-id="live"] .turn-done-mark')).toBeVisible();
+      expect(await bottomGap(page)).toBeLessThanOrEqual(1);
+      expect(await stopTracking()).toBeLessThanOrEqual(1);
+    });
+  }
 });
 
 test("sidebar release updates its controls without rebuilding the conversation owner", async ({ page }) => {

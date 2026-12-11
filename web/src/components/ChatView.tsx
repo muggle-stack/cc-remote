@@ -138,8 +138,14 @@ const HISTORY_PAGE_REQUEST_TIMEOUT_MS = HISTORY_REQUEST_TIMEOUT_MS + 1_000;
 // indefinitely after a successful detail response.
 const DETAIL_ANCHOR_QUIET_MS = 300;
 const DETAIL_ANCHOR_MAX_SETTLE_MS = 2_000;
+const NO_AMBIGUOUS_TURN_IDS: readonly string[] = [];
 
 type UserScrollDirection = "history" | "latest" | "unknown";
+
+interface ExternalPlanProgress {
+  turnId: string;
+  itemId: string;
+}
 
 interface CapturedHistoryBoundary extends HistoryAnchorPoint {
   anchorOffset: number;
@@ -180,6 +186,12 @@ interface HistoryViewportPresentation {
   browseMode: boolean;
   hasNewer: boolean;
   windowEpoch: number;
+  // These can change row heights and must be presented with the same turns.
+  activeTurnId: string | null;
+  waitingForSubagents: boolean;
+  ambiguousActiveTurnIds: readonly string[];
+  sessionRunning: boolean;
+  externalPlanProgress: ExternalPlanProgress | null;
 }
 
 interface HistoryPageRequestTransaction {
@@ -210,7 +222,14 @@ function sameHistoryViewportPresentation(
     && left.cursor === right.cursor
     && left.browseMode === right.browseMode
     && left.hasNewer === right.hasNewer
-    && left.windowEpoch === right.windowEpoch;
+    && left.windowEpoch === right.windowEpoch
+    && left.activeTurnId === right.activeTurnId
+    && left.waitingForSubagents === right.waitingForSubagents
+    && left.sessionRunning === right.sessionRunning
+    && left.ambiguousActiveTurnIds.length === right.ambiguousActiveTurnIds.length
+    && left.ambiguousActiveTurnIds.every((id, index) => id === right.ambiguousActiveTurnIds[index])
+    && left.externalPlanProgress?.turnId === right.externalPlanProgress?.turnId
+    && left.externalPlanProgress?.itemId === right.externalPlanProgress?.itemId;
 }
 
 function acceptedHistoryViewportTransition(
@@ -366,13 +385,13 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   onAuthorizeImage,
   historyImageAssets, onLoadHistoryImage,
   onTextSelectionGuardChange,
-  externalPlanProgress,
+  externalPlanProgress: incomingExternalPlanProgress = null,
   onOpenAgent,
   sessionLink, onOpenSession, dshApi, onDshPlugin,
-  activeTurnId = null,
-  waitingForSubagents = false,
-  ambiguousActiveTurnIds = [],
-  sessionRunning = false,
+  activeTurnId: incomingActiveTurnId = null,
+  waitingForSubagents: incomingWaitingForSubagents = false,
+  ambiguousActiveTurnIds: incomingAmbiguousActiveTurnIds = NO_AMBIGUOUS_TURN_IDS,
+  sessionRunning: incomingSessionRunning = false,
   initialReadingState, onReadingStateSave,
   surface = "code", voiceSpeech }: {
   ref?: Ref<ChatViewHandle>;
@@ -437,10 +456,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   ) => boolean;
   onTextSelectionGuardChange?: (guard: TextSelectionGuard | null) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
-  externalPlanProgress?: {
-    turnId: string;
-    itemId: string;
-  } | null;
+  externalPlanProgress?: ExternalPlanProgress | null;
   /** Exact displayed row owned by the still-running native task. Runtime-only:
    * never infer this from array position, final text, or historical activity. */
   activeTurnId?: string | null;
@@ -570,6 +586,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     browseMode: incomingBrowseMode,
     hasNewer: !!incomingHasNewer,
     windowEpoch: incomingHistoryWindowEpoch,
+    activeTurnId: incomingActiveTurnId,
+    waitingForSubagents: incomingWaitingForSubagents,
+    ambiguousActiveTurnIds: incomingAmbiguousActiveTurnIds,
+    sessionRunning: incomingSessionRunning,
+    externalPlanProgress: incomingExternalPlanProgress,
   };
   const latestHistoryPresentationRef =
     useRef<HistoryViewportPresentation>(incomingHistoryPresentation);
@@ -612,6 +633,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     browseMode,
     hasNewer,
     windowEpoch: historyWindowEpoch,
+    activeTurnId,
+    waitingForSubagents,
+    ambiguousActiveTurnIds,
+    sessionRunning,
+    externalPlanProgress,
   } = scopedPresentedHistory;
   const supplemental = useMemo(() => presentAsyncQuestionReplies(turns, pendingReplyId), [turns, pendingReplyId]);
   turnImagePreviewCacheRef.current.update(sid, turns);
@@ -653,6 +679,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     setPresentedHistory((current) =>
       sameHistoryViewportPresentation(current, incoming) ? current : incoming);
   }, [
+    incomingActiveTurnId, incomingAmbiguousActiveTurnIds, incomingExternalPlanProgress,
+    incomingSessionRunning, incomingWaitingForSubagents,
     incomingBrowseMode, incomingHasMore, incomingHasNewer,
     incomingHistoryCursor, incomingHistoryWindowEpoch, incomingTurns,
     incomingHistoryPresentation.authorityScope,
@@ -673,12 +701,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   }, []);
   const activeScrollScopeRef = useRef(scrollScope);
   activeScrollScopeRef.current = scrollScope;
-  const hasOpenTailRef = useRef(false);
   const newestTurn = turns.at(-1);
   const hasOpenTail = !!newestTurn && (
     !newestTurn.done || newestTurn.blocks.some((block) => !block.done)
   );
-  hasOpenTailRef.current = hasOpenTail;
+  const committedOpenTailScopeRef = useRef<string | null>(null);
   const turnKeySnapshot = updateTurnKeySnapshot(
     turnKeySnapshotRef.current,
     turns,
@@ -769,7 +796,17 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       viewId: resolvedHistoryViewId, hasMore: !!hasMore,
       windowEpoch: historyWindowEpoch, hasNewer: canLoadNewer,
     }) === "complete";
+  // An explicit pagination, detail, or selection anchor still owns its row
+  // until its transaction releases the viewport.
+  const shouldRetainReadingBoundary = useCallback(() =>
+    !controllerRef.current?.isFollowing()
+    || historyRequestRef.current !== null
+    || historyAnchorRef.current.current() !== null
+    || detailAnchorRef.current !== null
+    || textSelectionRef.current !== null,
+  []);
   const scopedMeasurementBoundary = measurementBoundary?.scope === scrollScope
+    && shouldRetainReadingBoundary()
     ? measurementBoundary : null;
   const activeTextSelection = textSelection?.scope === scrollScope
     ? textSelection : null;
@@ -821,14 +858,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     visibleRef.current && activeScrollScopeRef.current === scrollScope
       && renderedScrollScopeRef.current === scrollScope
       && !browseMode
-      && !!controllerRef.current?.isFollowing()
+      && !shouldRetainReadingBoundary()
       && !userScrollIntentRef.current
       && touchYRef.current === null
       && !wheelGestureActiveRef.current
-      && textSelectionRef.current === null
-      && historyAnchorRef.current.current() === null
       && !scrollCoordinatorRef.current.isInteractionLocked(),
-  [browseMode, scrollScope]);
+  [browseMode, scrollScope, shouldRetainReadingBoundary]);
   const virtualizer = useVirtualizer({
     count: turns.length,
     getScrollElement: () => scrollRef.current,
@@ -929,7 +964,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     const boundary = retainedMeasurementBoundaryRef.current;
     const el = scrollRef.current;
     const controller = controllerRef.current;
-    if (!el || !controller) return false;
+    if (!el || !controller || !shouldRetainReadingBoundary()) return false;
     const reading = readingPositionRef.current;
     let delta: number | null = null;
     if (reading?.scope === activeScrollScopeRef.current
@@ -975,7 +1010,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       ...readScrollMetrics(el), scrollTop: lastScrollTopRef.current,
     });
     return Math.abs(el.scrollTop - previousTop) > 0.5;
-  }, [measureTurnOffset]);
+  }, [measureTurnOffset, shouldRetainReadingBoundary]);
 
   const rememberReadingPosition = () => {
     if (!visibleRef.current) return;
@@ -1153,16 +1188,20 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   }, [maintainFollowedLiveTail, observeScrollLayout, scrollScope]);
 
   useLayoutEffect(() => {
+    const el = scrollRef.current;
     const content = contentSizerRef.current;
-    if (!content || typeof ResizeObserver === "undefined") return;
+    if (!el || !content || typeof ResizeObserver === "undefined") return;
+    const shell = content.closest(".shell");
+    let measuredWidth = el.clientWidth;
     const followMeasuredTail = () => {
       if (!visibleRef.current) return;
+      measuredWidth = el.clientWidth;
       // TanStack updates the in-flow leading spacer from ResizeObserver
       // measurements. Correct the retained reading row in this same
       // pre-paint notification so the spacer update never becomes a visible
       // intermediate jump.
-      restoreRetainedMeasurementBoundary();
-      if (hasOpenTailRef.current) maintainFollowedLiveTail();
+      if (shouldRetainReadingBoundary()) restoreRetainedMeasurementBoundary();
+      else if (committedOpenTailScopeRef.current === scrollScope) maintainFollowedLiveTail();
       observeScrollLayout();
     };
     const observer = new ResizeObserver((entries) => {
@@ -1186,7 +1225,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     // a bottom command is allowed.
     const mutationObserver = typeof MutationObserver === "undefined"
       ? null
-      : new MutationObserver(followMeasuredTail);
+      : new MutationObserver((records) => {
+        if (records.every(record => record.target === shell)
+            && el.clientWidth === measuredWidth) return;
+        followMeasuredTail();
+      });
     mutationObserver?.observe(content, {
       childList: true,
       characterData: true,
@@ -1194,9 +1237,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       attributes: true,
       attributeFilter: ["style"],
     });
-    // Sidebar state updates the shell without rerendering ChatView. Correct
-    // that width change in the mutation microtask, before the next frame.
-    const shell = content.closest(".shell");
+    // Desktop sidebar changes can reflow the thread without a ChatView commit.
+    // Mobile drawer transforms leave its layout width unchanged.
     if (shell) mutationObserver?.observe(shell, {
       attributes: true, attributeFilter: ["class", "style"],
     });
@@ -1210,8 +1252,8 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
       mutationObserver?.disconnect();
     };
   }, [
-    hasOpenTail, maintainFollowedLiveTail, observeScrollLayout,
-    restoreRetainedMeasurementBoundary, scrollScope, virtualizer,
+    maintainFollowedLiveTail, observeScrollLayout, restoreRetainedMeasurementBoundary,
+    scrollScope, shouldRetainReadingBoundary, virtualizer,
   ]);
 
   const pauseOutputFollow = useCallback(() => {
@@ -2048,13 +2090,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     syncScrollState(controllerRef.current!.pause(readScrollMetrics(el)));
   });
 
-  // React commits streamed text/tool rows before paint. Keep the followed tail
-  // physically pinned in this same commit; ResizeObserver above covers later
-  // font/image/virtualizer measurements without introducing a frame-delayed
-  // second writer.
+  // The commit that closes an open tail still contains its final layout.
+  // Keep that commit pinned before the idle viewport takes over.
   useLayoutEffect(() => {
-    if (!hasOpenTailRef.current) return;
-    maintainFollowedLiveTail();
+    const wasOpen = committedOpenTailScopeRef.current === scrollScope;
+    committedOpenTailScopeRef.current = hasOpenTail ? scrollScope : null;
+    if (hasOpenTail || wasOpen) maintainFollowedLiveTail();
   });
 
   useEffect(() => {
@@ -2085,13 +2126,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     }
     if (touchYRef.current !== null || wheelGestureActiveRef.current
         || scrollbarDragIntentRef.current?.scope === scrollScope) {
-      if (userScrollIntentTimerRef.current !== null) {
-        window.clearTimeout(userScrollIntentTimerRef.current);
-      }
-      userScrollIntentTimerRef.current = window.setTimeout(
-        settleUserScrollIntent,
-        USER_SCROLL_INTENT_IDLE_MS,
-      );
+      scheduleViewportSettle();
       return;
     }
     touchMomentumActiveRef.current = false;
@@ -2143,7 +2178,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     // A tap or a pull beyond the latest edge can leave follow enabled while
     // suppressing a queued resize correction. Catch up only after the native
     // gesture has settled; a history reader keeps their paused state.
-    if (controller?.isFollowing()) maintainFollowedLiveTail();
+    if (!shouldRetainReadingBoundary()) {
+      setMeasurementBoundary(null);
+      rememberReadingPosition();
+      maintainFollowedLiveTail();
+      return;
+    }
     restoreRetainedMeasurementBoundary();
     rememberReadingPosition();
     const point = captureHistoryBoundary();
@@ -2206,6 +2246,16 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     return () => window.clearTimeout(timer);
   }, [pinnedTurnHighlight]);
 
+  const scheduleViewportSettle = () => {
+    if (userScrollIntentTimerRef.current !== null) {
+      window.clearTimeout(userScrollIntentTimerRef.current);
+    }
+    userScrollIntentTimerRef.current = window.setTimeout(
+      settleUserScrollIntent,
+      USER_SCROLL_INTENT_IDLE_MS,
+    );
+  };
+
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingReadingRestoreRef.current = undefined;
     const reveal = historyRevealRef.current;
@@ -2223,13 +2273,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     cancelDetailAnchorFnRef.current?.();
     userScrollIntentRef.current = true;
     userScrollDirectionRef.current = direction;
-    if (userScrollIntentTimerRef.current !== null) {
-      window.clearTimeout(userScrollIntentTimerRef.current);
-    }
-    userScrollIntentTimerRef.current = window.setTimeout(
-      settleUserScrollIntent,
-      USER_SCROLL_INTENT_IDLE_MS,
-    );
+    scheduleViewportSettle();
   };
   selectionScrollIntentFnRef.current = () => markUserScrollIntent("unknown");
 
@@ -2329,7 +2373,11 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     const verifiedTouchMovement = !touchOwnsHistoryAnchor
       || currentHistoryAnchor?.phase === "applied"
       || touchTransactionBoundaryRef.current?.movedAfterCapture === true;
-    const userDrivenScroll = movementDirection !== null && (
+    // A shrinking scroll range can move scrollTop backward during a touch
+    // while the viewport is still at the physical bottom.
+    const clampedAtBottom = movingTowardHistory && controller.isFollowing()
+      && !textSelectionDragging && measureBottom(metrics).atBottom;
+    const userDrivenScroll = movementDirection !== null && !clampedAtBottom && (
       textSelectionDragging
       || postTouchMomentum
       || (userScrollIntentRef.current
@@ -2339,19 +2387,6 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         && (!keyedPrependResponseReady || explicitTransactionMovement))
     );
     const userBoundary = userDrivenScroll ? captureHistoryBoundary() : null;
-    if (userBoundary && !textSelectionDragging) {
-      // Publish the DOM position reached by this native scroll before any
-      // asynchronous measurement or page response can commit. The idle timer
-      // refreshes it once more at the final resting position.
-      setMeasurementBoundary({
-        scope: scrollScope,
-        sid,
-        revision: historyRevision,
-        viewId: resolvedHistoryViewId,
-        turnId: userBoundary.anchorTurnId,
-        anchorOffset: userBoundary.anchorOffset,
-      });
-    }
     if (userDrivenScroll && (postTouchMomentum || intendedDirection)) {
       markUserScrollIntent(postTouchMomentum
         ? movementDirection! : intendedDirection!);
@@ -2418,9 +2453,17 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
         metrics, !browseMode && !textSelectionDragging,
       )
       : controller.recordProgrammaticScroll(metrics);
-    if (nextScrollState.followOutput && !scrollState.followOutput
-        && !historyRequestRef.current) {
+    if (!shouldRetainReadingBoundary()) {
       setMeasurementBoundary(null);
+    } else if (userBoundary && !textSelectionDragging) {
+      setMeasurementBoundary({
+        scope: scrollScope,
+        sid,
+        revision: historyRevision,
+        viewId: resolvedHistoryViewId,
+        turnId: userBoundary.anchorTurnId,
+        anchorOffset: userBoundary.anchorOffset,
+      });
     }
     syncScrollState(nextScrollState);
     rememberReadingPosition();
@@ -2669,6 +2712,15 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     touchYRef.current = null;
     touchOriginRef.current = null;
     historyLoadGateRef.current.endGesture();
+    if (navigationTouch) {
+      touchMomentumActiveRef.current = false;
+      userScrollIntentRef.current = false;
+      userScrollDirectionRef.current = null;
+      // Keep the staged presentation through the first release frame without
+      // treating unrelated layout changes as vertical momentum.
+      scheduleViewportSettle();
+      return;
+    }
     // touchend only releases the finger. Mobile WebKit can keep scrolling for
     // several native frames afterwards, so restart the complete idle window
     // here instead of inheriting a timer armed by the last touchmove. Every
@@ -2678,10 +2730,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
     // A page can finish while the finger is still down. Re-render after the
     // native touch ends so the retained history transaction can correct and
     // release its exact reading boundary without fighting the gesture.
-    // A horizontal navigation gesture did not move the reading boundary. Its
-    // normal idle lease still flushes pending history, but rebuilding the chat
-    // here would block the sidebar's first automatic-animation frame.
-    if (!navigationTouch) setScrollPolicyEpoch((value) => value + 1);
+    setScrollPolicyEpoch((value) => value + 1);
     const anchor = historyAnchorRef.current.current();
     if (anchor?.phase === "applied") {
       scheduleHistoryAnchorRelease(anchor.generation);
