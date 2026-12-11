@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from cc_remote.protocol import (
-    Delta, Hello, Query, TurnEnd, TurnNotificationContext, TurnResult, serialize,
+    PROTOCOL_VERSION, Delta, Hello, Query, TurnEnd, TurnNotificationContext, TurnResult, serialize,
 )
 from cc_remote.relay.forward import ClientConn, SlowClientError
 from cc_remote.relay import pairing
@@ -370,13 +370,14 @@ def test_replacement_is_linearized_after_old_inflight_wrapper_send():
     asyncio.run(run())
 
 
-def test_named_wrappers_route_events_only_to_their_machine_clients():
+@pytest.mark.parametrize("mac_protocol", [PROTOCOL_VERSION, 100])
+def test_named_wrappers_route_events_only_to_their_machine_clients(mac_protocol):
     async def run():
         cfg = SimpleNamespace(client_queue_cap=4, client_queue_bytes=4096)
         hub = RelayHub(cfg)
         wrapper_a, wrapper_b = ScriptedWs(), ScriptedWs()
         await wrapper_a.incoming.put(serialize(Hello(
-            role="wrapper", machine_id="mac", cc_session_id="mac-session")))
+            v=mac_protocol, role="wrapper", machine_id="mac", cc_session_id="mac-session")))
         await wrapper_b.incoming.put(serialize(Hello(
             role="wrapper", machine_id="nono", cc_session_id="nono-session")))
         task_a = asyncio.create_task(hub.serve_wrapper(wrapper_a))
@@ -394,6 +395,15 @@ def test_named_wrappers_route_events_only_to_their_machine_clients():
         client_b.start()
         hub._ensure_clients_for("mac")["phone-a"] = client_a
         hub._ensure_clients_for("nono")["phone-b"] = client_b
+
+        await hub._forward_client_msg(
+            client_a, "phone-a", Query(prompt="one", msg_id="mac-query"), "mac",
+        )
+        await hub._forward_client_msg(
+            client_b, "phone-b", Query(prompt="two", msg_id="nono-query"), "nono",
+        )
+        assert json.loads(wrapper_a.sent[-1])["v"] == mac_protocol
+        assert json.loads(wrapper_b.sent[-1])["v"] == PROTOCOL_VERSION
 
         await hub._on_wrapper_msg(
             Delta(message_id="mac-only", text="a"), "mac")

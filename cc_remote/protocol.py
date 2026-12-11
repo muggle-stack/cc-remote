@@ -3652,15 +3652,21 @@ class ProtocolError(Exception):
     pass
 
 
-def deserialize(raw: str | bytes, *, allow_additive_fields: bool = False) -> AnyMessage:
+def deserialize(
+    raw: str | bytes, *,
+    allow_additive_fields: bool = False,
+    wire_protocol: int | None = None,
+) -> AnyMessage:
     try:
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError, TypeError) as exc:
         raise ProtocolError("invalid JSON payload") from exc
     if not isinstance(data, dict):
         raise ProtocolError("payload must be a JSON object")
-    if data.get("v") != PROTOCOL_VERSION:
-        raise ProtocolError(f"protocol version mismatch; expected v{PROTOCOL_VERSION}")
+    if wire_protocol is None:
+        wire_protocol = PROTOCOL_VERSION
+    if data.get("v") != wire_protocol:
+        raise ProtocolError(f"protocol version mismatch; expected v{wire_protocol}")
     t = data.get("type")
     cls = _TYPE_MAP.get(t)
     if cls is None:

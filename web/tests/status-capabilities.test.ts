@@ -44,7 +44,7 @@ assert.equal(accountStatsNote({
 }), null);
 assert.equal(accountStatsNote(null), null);
 
-const { deviceVersionNotice } = await import("../src/device-version.ts");
+const { deviceProtocolBlocked, deviceVersionNotice } = await import("../src/device-version.ts");
 const sameVersion = { wrapper_version: "4.0.1", relay_version: "4.0.1", wrapper_protocol: 72, relay_protocol: 72 };
 assert.equal(deviceVersionNotice(sameVersion), null);
 assert.equal(deviceVersionNotice(undefined), null);
@@ -52,5 +52,9 @@ assert.match(deviceVersionNotice({ ...sameVersion, wrapper_protocol: 71 })!, /�
 assert.match(deviceVersionNotice({ ...sameVersion, wrapper_protocol: 73 })!, /VPS 服务端执行 cc-remote update/);
 assert.match(deviceVersionNotice({ ...sameVersion, wrapper_version: "4.0.0" })!, /当前仍可连接/);
 assert.match(deviceVersionNotice({ ...sameVersion, wrapper_version: null })!, /设备未上报版本/);
+const legacyChat = { wrapper_version: "6.0.1", relay_version: "6.0.2", wrapper_protocol: 100, relay_protocol: 102 };
+assert.equal(deviceProtocolBlocked(legacyChat), true);
+assert.equal(deviceProtocolBlocked({ ...legacyChat, chat_compatible: true }), false);
+assert.match(deviceVersionNotice({ ...legacyChat, chat_compatible: true })!, /可与服务端 v102 继续聊天/);
 
 console.log("status capability tests passed");

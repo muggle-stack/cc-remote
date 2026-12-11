@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
-import { deviceVersionNotice, type DeviceCompatibility } from "../device-version";
+import { deviceProtocolBlocked, deviceVersionNotice, type DeviceCompatibility } from "../device-version";
 import { PanelCloseButton, PanelRowMenu, RefreshButton } from "./PanelActions";
 
 export interface RemoteDevice {
@@ -244,15 +244,15 @@ export function DeviceSheet({
               <span className="device-glyph"><Icon name="devices" /></span>
               <span><b>{device.label}</b><small>{device.platform || "手工配置"}{device.hostname ? ` · ${device.hostname}` : ""}</small></span>
               <span className={`device-presence ${device.online ? "online" : "offline"}`}>
-                {device.compatibility && device.compatibility.wrapper_protocol !== device.compatibility.relay_protocol
-                  ? "需要更新" : device.online ? "在线" : "离线"}
+                {deviceProtocolBlocked(device.compatibility) ? "需要更新" : device.online ? "在线" : "离线"}
               </span>
             </button>
             {device.managed && <PanelRowMenu label={`管理设备 ${device.label}`} disabled={loading} items={[
               { label: "重命名", onClick: () => { setEditing(device.machine_id); setLabel(device.label); } },
               { label: "移除设备", danger: true, onClick: () => void revoke(device) },
             ]} />}</div>
-            {deviceVersionNotice(device.compatibility) && <p className="device-error">
+            {deviceVersionNotice(device.compatibility) && <p className={deviceProtocolBlocked(device.compatibility)
+              ? "device-error" : "device-version-note"}>
               {deviceVersionNotice(device.compatibility)}
             </p>}
             {editing === device.machine_id && <form className="device-rename"
