@@ -2,6 +2,22 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.3
+
+- Save pinned Q&A per account on the Relay, so pins are available across
+  sessions and browsers after signing back in. Open the source from the
+  same harness.
+- Keep the mobile transcript at the live tail when opening or closing the
+  session drawer. Show the completed Gemini turn's duration on its final
+  process group when timing is available.
+- Let v100 Wrappers continue chatting through a v102 Relay during staged
+  upgrades while active sessions finish.
+- Scope retention checks to dependencies of old releases eligible for
+  cleanup, and rotate managed macOS Wrapper logs.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.3 and wire
+protocol v102. See the bilingual [release notes](docs/releases/v6.0.3.md).
+
 ## v6.0.2
 
 - Apply Claude reasoning-effort changes to the running session when the CLI

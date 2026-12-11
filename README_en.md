@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.2** · Current source uses wire protocol v102
+**Product version: v6.0.3** · Current source uses wire protocol v102
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -420,7 +420,7 @@ procedures, independent of core deployment success.
 ### Web, PWA and Desktop
 
 Web/PWA are the released graphical clients, sharing one UI across all four engines.
-The existing macOS Desktop is an experimental Electron shell. v6.0.2 does not ship a new
+The existing macOS Desktop is an experimental Electron shell. v6.0.3 does not ship a new
 Desktop installer. The compatibility repair loads the configured Relay's pages instead of
 outdated bundled assets, retaining sign-in and native integrations. `cc-remote update` updates
 Relay, Web and Wrapper, not the Electron application. See [Desktop compatibility](docs/desktop.md).
