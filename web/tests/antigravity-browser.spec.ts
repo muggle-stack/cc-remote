@@ -608,12 +608,14 @@ test("Gemini keeps earlier replies in place as later thinking and tools stream",
 
   replay({ type: "tool_result", tool_use_id: "check-build", content: "检查完成", status: "succeeded", is_error: false },
     ...text("last-reply", "unknown", "核对完成。"),
-    { type: "turn_end", result: { subtype: "success", duration_ms: 1200, is_error: false } },
+    { type: "turn_end", result: { subtype: "success", duration_ms: 62_000, is_error: false } },
     { type: "state", state: "idle" });
   await expect(turn.locator(".ai-meta").getByRole("button", { name: "复制", exact: true })).toBeVisible();
   expect(await displayedOrder()).toEqual([...beforeResult, "last-reply"]);
   await expect(firstProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
   await expect(secondProcess.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(firstProcess.locator(".turn-process-label")).toHaveText("已处理");
+  await expect(secondProcess.locator(".turn-process-label")).toHaveText("已处理 1m 2s");
   await expect(firstProcess).toHaveCSS("border-top-width", "1px");
   await expect(secondProcess).toHaveCSS("border-top-width", "1px");
   expect(await original!.evaluate(node => node.isConnected)).toBe(true);
@@ -717,17 +719,19 @@ test("Gemini restores source order when detail pages add work around retained re
   });
   const historyTool = { kind: "tool", message_id: "verify", tool_use_id: "verify",
     tool: "read", category: "file", title: "检查产物", input: {}, sourceOrder: 21, done: true };
-  const envelope = { v: PROTOCOL_VERSION, ts: 1, sid, turn_id: turnId };
+  const envelope = { v: PROTOCOL_VERSION, sid, turn_id: turnId };
+  const startedAt = 1_790_000_000, finishedAt = startedAt + 5;
   const delta = (message_id: string, text: string, channel: string, source_order: number) => ({
     ...envelope, type: "delta", message_id, text, channel, source_order,
   });
   const withUser = (...events: Record<string, unknown>[]) => [
-    { ...envelope, type: "user_msg", msg_id: turnId, prompt },
+    { ...envelope, type: "user_msg", msg_id: turnId, prompt, ts: startedAt },
     ...events,
-    { ...envelope, type: "turn_end", result: { subtype: "success", duration_ms: 5000, is_error: false } },
+    { ...envelope, type: "turn_end", ts: finishedAt, result: { subtype: "success", duration_ms: 0, is_error: false } },
   ];
   relay.useOrderedHistory([
     { id: turnId, prompt, done: true, processDetailState: "present", detailEventCount: 5,
+      ts: startedAt * 1000, doneTs: finishedAt * 1000, durationMs: 0,
       blocks: [
         historyText("a", "已经读过配置。", 2),
         historyText("b", "找到输出目录了。", 10), historyTool,
@@ -755,6 +759,7 @@ test("Gemini restores source order when detail pages add work around retained re
   const second = turn.locator('[data-process-detail-key="after:b"]');
   const head = second.locator(".turn-process-head");
   await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(second.locator(".turn-process-label")).toHaveText("已处理 5s");
   expect(await displayedOrder()).toEqual(["a", "b", "after:b", "c"]);
   await (hasTouch ? head.tap() : head.click());
   await expect(second).toContainText("第二段之后的检查");
@@ -764,6 +769,8 @@ test("Gemini restores source order when detail pages add work around retained re
   await (hasTouch ? earlier.tap() : earlier.click());
   await expect(turn.locator('[data-process-detail-key="after:a"]')).toHaveCount(1);
   expect(await displayedOrder()).toEqual(["a", "after:a", "b", "after:b", "c"]);
+  await expect(turn.locator('[data-process-detail-key="after:a"] .turn-process-label')).toHaveText("已处理");
+  await expect(second.locator(".turn-process-label")).toHaveText("已处理 5s");
   await expect(second).toContainText("第二段之后的检查");
   await expect(head).toHaveAttribute("aria-expanded", "true");
   expect(await openedHeading!.evaluate(node => node.isConnected)).toBe(true);
@@ -771,6 +778,7 @@ test("Gemini restores source order when detail pages add work around retained re
   await page.reload();
   await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
   await expect(second).toHaveCount(1);
+  await expect(second.locator(".turn-process-label")).toHaveText("已处理 5s");
   expect((await displayedOrder()).filter(item => item !== "after:a")).toEqual(["a", "b", "after:b", "c"]);
 });
 

@@ -3380,10 +3380,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 ? `${processOpenKey}\u0000continuation:${segment.renderKey}` : processOpenKey;
               const ownsTerminal = group ? group === geminiGroups.at(-1)
                 : engine !== "claude" || segment === terminalContinuation;
-              const groupDoneTs = group?.blocks.reduce<number | undefined>((latest, block) => {
+              // A completed Gemini turn shows its turn timing once, on the last process group.
+              const useGroupTiming = group != null && (!ownsTerminal || !t.done);
+              const groupDoneTs = useGroupTiming ? blocks.reduce<number | undefined>((latest, block) => {
                 const stamp = block.kind === "process" ? block.terminalTs : block.doneTs;
                 return stamp == null ? latest : Math.max(latest ?? 0, stamp);
-              }, undefined);
+              }, undefined) : undefined;
               const allowsPagination = !segment || engine === "codex" || !!processSummary;
               return (
               <ProcessTimeline blocks={blocks}
@@ -3398,12 +3400,12 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 detailAnchorKey={group?.id}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}
-                durationMs={group || processSummary || segment || engine === "codex" || (lastContinuation
+                durationMs={useGroupTiming || processSummary || segment || engine === "codex" || (lastContinuation
                   && t.doneTs != null && lastContinuation.startedTs != null
                   && t.doneTs > lastContinuation.startedTs) ? undefined : t.durationMs}
-                startTs={group ? blocks[0]?.startedTs
+                startTs={useGroupTiming ? blocks[0]?.startedTs
                   : processSummary?.startedTs ?? segment?.startedTs ?? (engine === "codex" ? t.processStartedTs : t.ts)}
-                doneTs={group ? groupDoneTs
+                doneTs={useGroupTiming ? groupDoneTs
                   : processSummary ? processSummary.doneTs ?? undefined : segment ? segment.doneTs : engine === "codex" ? t.processDoneTs
                   : lastContinuation && t.doneTs != null
                     && lastContinuation.startedTs != null
