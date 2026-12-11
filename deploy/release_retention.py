@@ -32,6 +32,9 @@ BACKUPS = "rollback-config"
 INVENTORY = ".release-cleanup.json"
 STATUS = ".retention-status.json"
 DEFAULT_TZDIR = Path('/usr/share/zoneinfo')
+LAUNCHD_EXECUTABLE_PATHS = tuple(map(Path, ('/usr/bin', '/bin', '/usr/sbin', '/sbin')))
+MAX_SERVICE_FILE = 4 * 1024 * 1024
+MAX_SERVICE_INPUTS = 32 * 1024 * 1024
 SYSTEMD_DIRECTORIES = {b'RuntimeDirectory': Path('/run'), b'StateDirectory': Path('/var/lib'),
                        b'CacheDirectory': Path('/var/cache'), b'LogsDirectory': Path('/var/log'),
                        b'ConfigurationDirectory': Path('/etc')}
@@ -458,6 +461,26 @@ def service_literal_paths(value: str, *, atomic: bool = False) -> set[Path]:
     return paths
 
 
+def reviewed_literal_paths(value: str, *, atomic: bool = False) -> set[Path]:
+    """Keep literal arguments visible even when another argument is opaque."""
+    try:
+        return service_literal_paths(value, atomic=atomic)
+    except ValueError:
+        if atomic:
+            return set()
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return set()
+    paths = set()
+    for word in words:
+        try:
+            paths.update(service_literal_paths(word))
+        except ValueError:
+            continue
+    return paths
+
+
 def executable_search_paths(value: str) -> list[Path]:
     """Validate a literal systemd search path without using the caller's PATH."""
     require(len(value) <= 65536, 'service executable search path exceeds bound')
@@ -491,7 +514,7 @@ def systemd_executable_paths() -> list[Path]:
     ]))
 
 
-def literal_service_command(executable: Path, arguments: list[str]) -> None:
+def literal_service_command(executable: Path, arguments: list[str]) -> Path | None:
     """Do not mistake an interpreter/launcher for its indirectly selected payload.
 
     The service manager's inherited environment and interpreter/module lookup
@@ -528,6 +551,7 @@ def literal_service_command(executable: Path, arguments: list[str]) -> None:
     if remaining and remaining[0] == '--':
         remaining.pop(0)
     require(bool(remaining) and remaining[0].startswith('/'), message)
+    return Path(remaining[0])
 
 
 def service_path_dependencies(path: Path, candidates: list[Path]) -> set[str]:
@@ -589,11 +613,6 @@ def service_files(row: dict) -> set[Path]:
                     "symlinked service directory requires explicit retention inventory")
             files.update(Path(parent) / name for name in names)
             require(len(files) <= 8192, "service dependency scan exceeds bound")
-    if profile := row.get('linux_service'):
-        from deploy.linux_service import config_files, validate
-        validate(profile)
-        files.update(config_files(Path(profile['supervisor_config'])))
-        files.update(Path(profile[key]) for key in ('env_file', 'device_file') if Path(profile[key]).exists())
     return files
 
 
@@ -605,11 +624,8 @@ def service_dependencies(row: dict, candidates: list[Path]) -> list[str]:
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             raise ValueError('native account configuration dependencies could not be inspected') from None
         try:
-            if row.get('review'):
-                from deploy.retention_services import reviewed_dependencies
-                services = reviewed_dependencies(row, candidates)
-            else:
-                services = inspect_service_files(service_files(row), candidates)
+            from deploy.retention_services import dependencies
+            services = dependencies(row, candidates)
             return sorted(set(native + services))
         except FileNotFoundError as error:
             # User-manager teardown can remove a generated file or its ancestor
@@ -677,29 +693,33 @@ def native_configuration_dependencies(row: dict, candidates: list[Path]) -> list
 
 
 def inspect_service_files(files: set[Path], candidates: list[Path], *,
-                          reviewed_inputs: dict[Path, bytes] | None = None) -> list[str]:
+                          observed_inputs: dict[Path, bytes] | None = None,
+                          approved_inputs: frozenset[Path] = frozenset(),
+                          environment_inputs: frozenset[Path] = frozenset(),
+                          supervisor_configs: tuple[Path, ...] = ()) -> list[str]:
     """Read literal commands without sourcing shell or running a service.
 
-    Reviewed bytes must come from the validated, complete service snapshot.
-    They exempt opaque command selection, never literal path/symlink discovery.
+    The observed bytes keep approval and discovery on the same observation.
+    Only individually approved inputs may contain unresolved commands.
     """
     found = set()
     total = 0
     paths_seen = set()
-    executable_commands = set()
+    executable_commands: set[tuple[str, tuple[str, ...], bool]] = set()
     search_paths = set()
+    scripts_seen = set()
     timezone_names = set()
     timezone_directories = {DEFAULT_TZDIR}
     custom_namespace = False
     candidate_names = {str(p) for p in candidates}
     candidate_bytes = [(str(p), os.fsencode(p)) for p in candidates]
 
-    def search_path(value: str) -> None:
-        if reviewed_inputs is None:
+    def search_path(value: str, approved: bool) -> None:
+        if not approved:
             search_paths.update(executable_search_paths(value))
         else:
             for part in value.strip().split(':'):
-                search_paths.update(literal_paths(part, atomic=True))
+                search_paths.update(literal_paths(part, approved, atomic=True))
         require(len(search_paths) <= 256, 'service executable search path exceeds bound')
         for directory in search_paths:
             protect(directory)
@@ -710,33 +730,15 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
             require(len(paths_seen) <= 8192, 'service path discovery exceeds bound')
             found.update(service_path_dependencies(path, candidates))
 
-    def literal_paths(value: str, *, atomic: bool = False) -> set[Path]:
-        try:
-            return service_literal_paths(value, atomic=atomic)
-        except ValueError:
-            if reviewed_inputs is None:
-                raise
-        # An opaque argument must not hide a different, literal argument (e.g.
-        # ExecStart=/srv/bin/worker --option=$VALUE). Dynamic paths themselves
-        # remain covered by the operator's explicit protected inputs.
-        paths = set()
-        if not atomic:
-            try:
-                words = shlex.split(value)
-            except ValueError:
-                words = []
-            for word in words:
-                try:
-                    paths.update(service_literal_paths(word))
-                except ValueError:
-                    continue
-        return paths
+    def literal_paths(value: str, approved: bool, *, atomic: bool = False) -> set[Path]:
+        parse = reviewed_literal_paths if approved else service_literal_paths
+        return parse(value, atomic=atomic)
 
-    def inspect_value(value: str, *, atomic: bool = False) -> None:
-        for path in literal_paths(value, atomic=atomic):
+    def inspect_value(value: str, approved: bool, *, atomic: bool = False) -> None:
+        for path in literal_paths(value, approved, atomic=atomic):
             protect(path)
 
-    def inspect_timezone(key: str, value: str) -> None:
+    def inspect_timezone(key: str, value: str, approved: bool) -> None:
         # Resolve named zones and POSIX rules through zoneinfo, preserving
         # file dependencies and every literal TZDIR override across services.
         if key == 'TZ':
@@ -744,60 +746,110 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
             if name:
                 timezone_names.update((name, 'posixrules'))
         elif value:
-            for directory in literal_paths(value, atomic=True):
+            for directory in literal_paths(value, approved, atomic=True):
                 timezone_directories.add(directory)
                 protect(directory)
 
-    def inspect_plist(value, key: str = '') -> None:
+    def read_input(target: Path) -> bytes:
+        nonlocal total
+        info = target.stat()
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= MAX_SERVICE_FILE,
+                'service dependency scan incomplete or oversized')
+        raw = read_service_bytes(target)
+        total += len(raw)
+        require(len(raw) <= MAX_SERVICE_FILE and total <= MAX_SERVICE_INPUTS,
+                'service dependency scan incomplete or oversized')
+        return raw
+
+    def inspect_command(executable: Path, arguments: list[str], approved: bool) -> None:
+        try:
+            script = literal_service_command(executable, arguments)
+        except ValueError:
+            if approved:
+                return
+            raise
+        if script is None:
+            # A service can launch a shebang script directly. Read its literal
+            # references as well, while leaving native binaries unopened beyond
+            # the two-byte signature.
+            if executable in scripts_seen:
+                return
+            try:
+                target = executable.resolve(strict=True)
+                if not target.is_file():
+                    return
+                with target.open('rb') as stream:
+                    if stream.read(2) != b'#!':
+                        scripts_seen.add(executable)
+                        return
+            except FileNotFoundError:
+                return
+            script = executable
+        if script in scripts_seen:
+            return
+        scripts_seen.add(script)
+        protect(script)
+        try:
+            raw = read_input(script.resolve(strict=True))
+        except FileNotFoundError:
+            return  # An absent script can still have a named release owner.
+        found.update(name for name, marker in candidate_bytes if marker in raw)
+
+    def inspect_plist(value, approved: bool, key: str = '') -> None:
         if isinstance(value, dict):
             if 'Program' in value or 'ProgramArguments' in value:
                 arguments = value.get('ProgramArguments', [])
                 require(isinstance(arguments, list) and all(isinstance(arg, str) for arg in arguments),
                         'invalid service program arguments')
-                executable = value.get('Program') or (arguments[0] if arguments else '')
-                require(isinstance(executable, str) and executable.startswith('/'),
-                        'nonliteral service executable requires explicit retention inventory')
-                if reviewed_inputs is None:
-                    literal_service_command(Path(executable), arguments[1:])
+                executable = value.get('Program', arguments[0] if arguments else '')
+                require(isinstance(executable, str) and executable, 'invalid service executable')
+                if executable.startswith('/'):
+                    inspect_command(Path(executable), arguments[1:], approved)
+                else:
+                    # With no Program key, launchd uses _PATH_STDPATH for argv[0].
+                    require('Program' not in value and re.fullmatch(r'[A-Za-z0-9_+.-]+', executable)
+                            and executable not in {'.', '..'},
+                            'nonliteral service executable requires explicit retention inventory')
+                    for directory in LAUNCHD_EXECUTABLE_PATHS:
+                        resolved = directory / executable
+                        protect(resolved)
+                        if resolved.is_file() and (resolved.stat().st_mode & 0o111):
+                            inspect_command(resolved, arguments[1:], approved)
             for child_key, child in value.items():
                 if key == 'EnvironmentVariables' and child_key in {'TZ', 'TZDIR'}:
                     require(isinstance(child, str), 'invalid service timezone environment')
-                    inspect_timezone(child_key, child)
+                    inspect_timezone(child_key, child, approved)
                     continue
-                inspect_plist(child, child_key)
+                inspect_plist(child, approved, child_key)
         elif isinstance(value, list):
-            for index, child in enumerate(value):
-                inspect_plist(child, 'Program' if key == 'ProgramArguments' and index == 0 else '')
+            for child in value:
+                inspect_plist(child, approved)
         elif isinstance(value, str):
             if key == 'PATH':
-                search_path(value)
+                search_path(value, approved)
                 return
-            inspect_value(value, atomic=value.startswith('/') or key in {
+            inspect_value(value, approved, atomic=value.startswith('/') or key in {
                 'Program', 'WorkingDirectory', 'RootDirectory', 'StandardOutPath', 'StandardErrorPath',
             })
 
-    def inspect(path: Path) -> bytes:
-        nonlocal total, custom_namespace
-        if reviewed_inputs is None:
+    def inspect(path: Path, *, environment: bool = False) -> bytes:
+        nonlocal custom_namespace
+        approved = path in approved_inputs
+        if observed_inputs is None:
             protect(path)
             target = path.resolve(strict=True)
             if str(target) == "/dev/null":  # masked systemd unit
                 return b""
-            info = path.stat()
-            total += info.st_size
-            require(stat.S_ISREG(info.st_mode) and info.st_size <= 4 * 1024 * 1024
-                    and total <= 32 * 1024 * 1024, "service dependency scan incomplete or oversized")
-            raw = read_service_bytes(target)
+            raw = read_input(target)
         else:
-            # The snapshot has already fingerprinted these bounded inputs and
-            # retained all aliases, including reviewed missing/masked units.
+            # The input reader already followed aliases and bounded the read.
             target = path.resolve()
-            raw = reviewed_inputs[path]
+            raw = observed_inputs[path]
             if not raw:
                 return b""
-        if path.suffix == ".plist":
+        if not environment and path not in supervisor_configs and path.suffix == ".plist":
             value = plistlib.loads(raw)
-            inspect_plist(value)
+            inspect_plist(value, approved)
             raw = json.dumps(value, default=str).encode()
         else:
             section = b''
@@ -813,22 +865,26 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
                     # Human-readable metadata and calendar expressions contain
                     # punctuation/specifiers without introducing file inputs.
                     continue
+                if environment and key not in {b'PATH', b'TZ', b'TZDIR'}:
+                    # Other environment assignments are data, not unit directives.
+                    inspect_value(text, approved)
+                    continue
                 if key in {b'RuntimeDirectory', b'StateDirectory', b'CacheDirectory',
                            b'LogsDirectory', b'ConfigurationDirectory'}:
                     try:
                         for directory in systemd_directory_paths(key, text, path):
                             protect(directory)
                     except ValueError:
-                        if reviewed_inputs is None:
+                        if not approved:
                             raise
-                        inspect_value(text)
+                        inspect_value(text, approved)
                     continue
                 if key.strip() == b'EnvironmentFile':
                     continue  # exact single-filename handling below
                 if key in {b'StandardOutput', b'StandardError', b'StandardInput'}:
                     destination = text.partition(':')
                     if destination[0] in {'append', 'file', 'truncate'} and destination[1]:
-                        inspect_value(destination[2], atomic=True)
+                        inspect_value(destination[2], approved, atomic=True)
                         continue
                 if key in {b'RootDirectory', b'RootImage', b'BindPaths', b'BindReadOnlyPaths',
                            b'TemporaryFileSystem'} and text:
@@ -837,38 +893,38 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
                     inherited = set(shlex.split(text))
                     if 'PATH' in inherited:
                         custom_namespace = True
-                    require(reviewed_inputs is not None or inherited.isdisjoint({'TZ', 'TZDIR'}),
+                    require(approved or inherited.isdisjoint({'TZ', 'TZDIR'}),
                             'inherited service timezone requires explicit retention inventory')
                 if key == b'ExecSearchPath':
                     if text:  # keep a superset across resets and drop-ins
-                        search_path(text)
+                        search_path(text, approved)
                     continue
                 if key == b'PATH':  # external EnvironmentFile
                     words = shlex.split(text)
-                    require(reviewed_inputs is not None or len(words) == 1,
+                    require(approved or len(words) == 1,
                             'ambiguous service PATH requires explicit retention inventory')
                     for word in words:
-                        search_path(word)
+                        search_path(word, approved)
                     continue
                 if key in {b'TZ', b'TZDIR'}:
                     words = shlex.split(text)
-                    require(reviewed_inputs is not None or len(words) <= 1,
+                    require(approved or len(words) <= 1,
                             'ambiguous service timezone requires explicit retention inventory')
                     for word in words:
-                        inspect_timezone(key.decode(), word)
+                        inspect_timezone(key.decode(), word, approved)
                     continue
                 if key == b'Environment':
                     for assignment in shlex.split(text):
                         if assignment.startswith('PATH='):
-                            search_path(assignment.removeprefix('PATH='))
+                            search_path(assignment.removeprefix('PATH='), approved)
                         elif assignment.startswith(('TZ=', 'TZDIR=')):
                             name, _, timezone = assignment.partition('=')
-                            inspect_timezone(name, timezone)
+                            inspect_timezone(name, timezone, approved)
                         else:
-                            inspect_value(assignment)
+                            inspect_value(assignment, approved)
                     continue
                 if key in {b'ExecCondition', b'ExecStartPre', b'ExecStart', b'ExecStartPost',
-                           b'ExecReload', b'ExecStop', b'ExecStopPost', b'command'} and text:
+                           b'ExecReload', b'ExecStopPre', b'ExecStop', b'ExecStopPost', b'command'} and text:
                     words = shlex.split(text)
                     require(bool(words), 'service executable is missing')
                     executable = words[0].lstrip('-@:+!')
@@ -877,24 +933,24 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
                     if not executable.startswith('/'):
                         literal = (key != b'command' and re.fullmatch(r'[A-Za-z0-9_+.-]+', executable)
                                    and executable not in {'.', '..'} and '\\' not in text)
-                        require(reviewed_inputs is not None or literal,
+                        require(approved or literal,
                                 'nonliteral service executable requires explicit retention inventory')
                         if literal:
-                            executable_commands.add((executable, tuple(arguments)))
-                    elif reviewed_inputs is None:
-                        literal_service_command(Path(executable), arguments)
-                inspect_value((value if separator else line).decode('utf-8'))
+                            executable_commands.add((executable, tuple(arguments), approved))
+                    else:
+                        inspect_command(Path(executable), arguments, approved)
+                inspect_value((value if separator else line).decode('utf-8'), approved)
         found.update(name for name, marker in candidate_bytes if marker in raw)
         found.update(candidate_names.intersection(map(str, [target, *target.parents])))
         return raw
 
     for path in sorted(files):
         try:
-            raw = inspect(path)
-            for env, optional in service_environment_files(raw) if reviewed_inputs is None else []:
+            raw = inspect(path, environment=path in environment_inputs)
+            for env, optional in service_environment_files(raw) if observed_inputs is None else []:
                 if optional and not env.exists() and not env.is_symlink():
                     continue
-                inspect(env)
+                inspect(env, environment=True)
         except OSError as exc:
             exc.add_note(f"While inspecting service definition {path}")
             raise
@@ -902,9 +958,9 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
             raise ValueError(f"{path}: {exc}") from exc
     for name in timezone_names:
         for directory in timezone_directories:
-            inspect_value(str(directory / name), atomic=True)
+            inspect_value(str(directory / name), False, atomic=True)
     if executable_commands:
-        require(reviewed_inputs is not None or not custom_namespace,
+        require(not custom_namespace or all(approved for _, _, approved in executable_commands),
                 'custom service executable namespace requires explicit retention inventory')
         # Include all literal overrides from definitions, drop-ins and external
         # environment files. Keeping a superset avoids guessing unit precedence
@@ -912,7 +968,7 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
         # cleanup revalidation, including aliases in an earlier search directory.
         search_paths.update(systemd_executable_paths())
         require(len(search_paths) <= 256, 'service executable search path exceeds bound')
-        for name, arguments in executable_commands:
+        for name, arguments, approved in executable_commands:
             resolved = False
             for directory in search_paths:
                 executable = directory / name
@@ -922,10 +978,9 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
                 except FileNotFoundError:
                     continue
                 if stat.S_ISREG(info.st_mode) and info.st_mode & 0o111:
-                    if reviewed_inputs is None:
-                        literal_service_command(executable, list(arguments))
+                    inspect_command(executable, list(arguments), approved)
                     resolved = True
-            require(reviewed_inputs is not None or resolved,
+            require(approved or resolved,
                     'unresolved service executable requires explicit retention inventory')
     return sorted(found)
 
@@ -975,9 +1030,7 @@ def inventory(root: Path, data: dict, row: dict) -> dict | None:
         return None
     service_context = {key: row[key] for key in ("home", "linux_service") if key in row}
     service_context.update(service_file=row['service_file'], native_configuration=row['role'] == 'wrapper')
-    review = root / '.retention-services.json'
-    if review.exists() or review.is_symlink():
-        service_context['review'] = str(review)
+    service_context['review'] = str(root / '.retention-services.json')
     protected.update(service_dependencies(service_context, [Path(p) for p in candidates]))
     # Independent services may intentionally keep their own current pointer,
     # even while stopped. Preserve those targets and their runtime closure.

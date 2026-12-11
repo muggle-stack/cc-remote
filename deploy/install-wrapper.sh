@@ -797,6 +797,7 @@ if [ "$system" = darwin ]; then
     "$target/deploy/com.muggle.cc-remote.wrapper.plist.in" \
     "$service_file" "$current" "$target_home" "$log_dir" \
     "$service_backup" "$service_label" <<'PY'
+import os
 from pathlib import Path
 import plistlib
 import sys
@@ -836,11 +837,32 @@ payload = plistlib.loads(text.encode("utf-8"))
 payload["Label"] = sys.argv[7]
 # Operator configuration (including the independent Claude service endpoint)
 # survives a Wrapper upgrade. New installs still use the secret-free template.
-payload["EnvironmentVariables"].update(previous_environment)
+environment = payload["EnvironmentVariables"]
+environment.update(previous_environment)
+
+def same_log_path(left, right):
+    if not isinstance(left, str) or not isinstance(right, str) or not left or not right:
+        return False
+    if os.path.realpath(left) == os.path.realpath(right):
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
 if previous_plist is not None:
-    for key in ("StandardOutPath", "StandardErrorPath"):
-        if isinstance(previous.get(key), str):
-            payload[key] = previous[key]
+    if isinstance(previous.get("StandardOutPath"), str):
+        payload["StandardOutPath"] = previous["StandardOutPath"]
+    stderr = previous.get("StandardErrorPath")
+    if isinstance(stderr, str) and not any(same_log_path(stderr, path) for path in (
+            str(log_dir / "wrapper.stderr.log"), payload["StandardErrorPath"])):
+        payload["StandardErrorPath"] = stderr
+        if "CC_REMOTE_WRAPPER_LOG_FILE" not in previous_environment:
+            environment.pop("CC_REMOTE_WRAPPER_LOG_FILE", None)
+# A launchd descriptor must never keep appending to the archived inode.
+if any(same_log_path(environment.get("CC_REMOTE_WRAPPER_LOG_FILE"), payload[key])
+       for key in ("StandardOutPath", "StandardErrorPath")):
+    environment.pop("CC_REMOTE_WRAPPER_LOG_FILE", None)
 staged.write_bytes(plistlib.dumps(payload))
 staged.replace(destination)
 PY

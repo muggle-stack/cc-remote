@@ -75,15 +75,19 @@ def read_config(path: Path) -> configparser.ConfigParser:
     return config
 
 
-def config_files(main: Path) -> list[Path]:
-    config = read_config(main)
-    result = [main]
+def include_patterns(main: Path, config: configparser.ConfigParser) -> list[str]:
     patterns = config.get('include', 'files', fallback='').replace('%(here)s', str(main.parent))
     require('%' not in patterns, 'dynamic Supervisor includes require explicit reconciliation')
-    for pattern in shlex.split(patterns):
-        result.extend(Path(p).resolve() for p in sorted(glob.glob(str(main.parent / pattern))))
+    # Supervisor separates glob patterns on whitespace and loads each match in order.
+    return patterns.split()
+
+
+def config_files(main: Path, *, preserve_aliases: bool = False) -> list[Path]:
+    result = [main]
+    for pattern in include_patterns(main, read_config(main)):
+        result.extend(map(Path, sorted(glob.glob(str(main.parent / pattern)))))
     require(len(result) <= 256, 'too many Supervisor include files')
-    return list(dict.fromkeys(result))
+    return result if preserve_aliases else list(dict.fromkeys(path.resolve() for path in result))
 
 
 def supervisor_program(profile: dict, *, optional: bool = False) -> configparser.SectionProxy | None:
@@ -94,10 +98,9 @@ def supervisor_program(profile: dict, *, optional: bool = False) -> configparser
     matches = [(path, read_config(path)) for path in files]
     matches = [(path, config) for path, config in matches if config.has_section(section)]
     if not matches and optional and not expected.exists():
-        config = read_config(main)
         import fnmatch
-        patterns = config.get('include', 'files', fallback='').replace('%(here)s', str(main.parent))
-        require(any(fnmatch.fnmatch(str(expected), str(main.parent / p)) for p in shlex.split(patterns)),
+        patterns = include_patterns(main, read_config(main))
+        require(any(fnmatch.fnmatch(str(expected), str(main.parent / p)) for p in patterns),
                 'new Supervisor program file is not covered by the existing include pattern')
         return None
     require(len(matches) == 1 and matches[0][0] == expected,
