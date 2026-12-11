@@ -147,6 +147,10 @@ def test_unrelated_service_and_package_database_changes_leave_other_releases_eli
     with package_status.open('ab') as stream:
         stream.write(b' ' * (4 * 1024 * 1024))
     (units / 'new.service').write_text('[Service]\nExecStart=/usr/bin/true\n')
+    (units / 'new.service.d').mkdir()
+    (units / 'new.service.d/env.conf').write_text('[Service]\nEnvironment=MODE=preview\n')
+    (units / 'socket.d').mkdir()
+    (units / 'socket.d/env.conf').write_text('[Socket]\nEnvironment=MODE=preview\n')
     (units / 'unrelated-label.service').write_text(f'[Service]\nExecStart={pinned}/payload\n')
     assert retention.service_dependencies(approved, [pinned, eligible]) == [str(pinned)]
 
@@ -186,6 +190,94 @@ def test_review_cannot_approve_new_indirect_service_inputs(site, changed_input):
     else:
         config.write_text('MODE=two\n')
 
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(context, [old])
+
+
+@pytest.mark.parametrize(('unit_name', 'dropin_name', 'alias', 'change'), [
+    ('worker@.service', 'worker@one.service.d', None, 'add'),
+    ('worker@.service', 'worker@one.service.d', None, 'edit'),
+    ('worker@.service', 'worker@one.service.d', None, 'environment-file'),
+    ('worker@.service', 'alias@one.service.d', 'alias@.service', 'remove'),
+    ('team-worker@.service', 'team-@one.service.d', None, 'add'),
+    ('worker.socket', 'worker.socket.d', None, 'edit'),
+    ('worker.socket', 'socket.d', None, 'edit'),
+    ('worker@.socket', 'worker@one.socket.d', None, 'add'),
+])
+def test_scoped_approval_tracks_all_systemd_dropins(site, unit_name, dropin_name, alias, change):
+    _, old, units, _, service, _, approve = site
+    service.unlink()
+    unit = units / unit_name
+    socket = unit.suffix == '.socket'
+    section = 'Socket' if socket else 'Service'
+    launch = 'ExecStartPost' if socket else 'ExecStart'
+    unit.write_text(f'[{section}]\n'
+                    + ('ListenStream=127.0.0.1:18886\n' if socket else '')
+                    + f'Environment=ROOT={old.parent} VERSION={old.name if change == "remove" else "current"}\n'
+                    + f"""{launch}=/bin/sh -c 'exec "$ROOT/$VERSION/payload"'\n""")
+    if alias:
+        (units / alias).symlink_to(unit)
+    override = units / dropin_name / '20-env.conf'
+    env_file = units.parent / 'worker.env'
+    if change != 'add':
+        override.parent.mkdir()
+        override_value = f'EnvironmentFile={env_file}' if change == 'environment-file' else 'Environment=VERSION=current'
+        override.write_text(f'[{section}]\n{override_value}\n')
+    if change == 'environment-file':
+        env_file.write_text('VERSION=current\n')
+    context = approve()
+    assert retention.service_dependencies(context, [old]) == []
+
+    if change == 'remove':
+        override.unlink()
+    elif change == 'environment-file':
+        env_file.write_text(f'VERSION={old.name}\n')
+    else:
+        override.parent.mkdir(exist_ok=True)
+        override.write_text(f'[{section}]\nEnvironment=VERSION={old.name}\n')
+
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(context, [old])
+    assert old.is_dir()
+
+
+def test_review_cannot_reuse_an_opaque_unit_after_its_override_is_removed(site, monkeypatch):
+    _, old, units, _, service, _, approve = site
+    vendor = units.parent / 'vendor'
+    vendor.mkdir()
+    (vendor / service.name).write_text(
+        f'[Service]\nEnvironment=ROOT={old.parent} VERSION={old.name}\n'
+        """ExecStart=/bin/sh -c 'exec "$ROOT/$VERSION/payload"'\n""")
+    service.write_text('[Service]\nExecStart=/usr/bin/true\n')
+    monkeypatch.setattr(retention, 'service_roots', lambda _: [units, vendor])
+    context = approve()
+    assert retention.service_dependencies(context, [old]) == []
+
+    service.unlink()
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(context, [old])
+
+
+def test_socket_stop_pre_rejects_an_unreviewed_indirect_command(site):
+    _, old, units, _, service, context, _ = site
+    service.unlink()
+    (units / 'worker.socket').write_text(
+        '[Socket]\nListenStream=127.0.0.1:18886\nExecStopPre=/bin/sh -c worker\n')
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(context, [old])
+
+
+def test_review_tracks_a_retargeted_unit_alias_in_its_previous_scope(site):
+    _, old, units, _, service, _, approve = site
+    alias = units / 'alias.service'
+    alias.symlink_to(service)
+    replacement = units / 'replacement.service'
+    replacement.write_text('[Service]\nExecStart=/usr/bin/true\n')
+    context = approve()
+    assert retention.service_dependencies(context, [old]) == []
+
+    alias.unlink()
+    alias.symlink_to(replacement)
     with pytest.raises(ValueError, match='indirect service command'):
         retention.service_dependencies(context, [old])
 

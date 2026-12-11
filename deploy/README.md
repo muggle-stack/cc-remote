@@ -250,11 +250,14 @@ limit.
 
 Schema 1 shares the declared extra inputs across its review. Reusing an
 approval for an opaque command requires those inputs, its service definition,
-drop-ins and environment files to match the review. When a declared input
-changes, cleanup can still proceed if the current dependencies can be resolved
-directly. Renew the review for remaining opaque commands. Keep the input list
-limited to files used by those commands. Running processes, rollback paths,
-and transitive runtime links are checked again before removal.
+drop-ins and environment files to match the review. For systemd this includes
+same-name definitions, aliases, template and instance overrides, prefix
+overrides and type-wide drop-ins for the unit type, including socket units.
+When a declared input changes, cleanup can still proceed if the current
+dependencies can be resolved directly. Renew the review for remaining opaque
+commands. Keep the input list limited to files used by those commands. Running
+processes, rollback paths, and transitive runtime links are checked again
+before removal.
 
 Each retention attempt writes `.retention-status.json`, including its outcome,
 defer reason and public reason code, protected dependencies, pending deployment

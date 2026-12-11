@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 import os
@@ -17,6 +18,10 @@ from deploy import cleanup, release_retention as retention
 from deploy.macos_service_scan import read_service_bytes
 
 REVIEW = '.retention-services.json'
+SYSTEMD_UNIT_TYPES = frozenset({
+    'service', 'socket', 'device', 'mount', 'automount', 'swap',
+    'target', 'path', 'timer', 'slice', 'scope',
+})
 
 
 @dataclass
@@ -149,14 +154,79 @@ def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]
     return ServiceObservation(definitions, environment, environments, references, inputs, records)
 
 
-def drop_in_names(name: str) -> set[str]:
-    stem, suffix = name.removesuffix('.service'), '.service.d'
-    prefix, marker, instance = stem.partition('@')
-    names = {'service.d', name + '.d'}
-    if marker and instance:
-        names.add(prefix + '@' + suffix)
-    names.update(prefix[:index + 1] + suffix for index, char in enumerate(prefix) if char == '-')
-    return names
+def systemd_unit_family(name: str) -> str | None:
+    stem, _, kind = name.rpartition('.')
+    if not stem or kind not in SYSTEMD_UNIT_TYPES:
+        return None
+    prefix, template, _ = stem.partition('@')
+    return f'{prefix}@.{kind}' if template else name
+
+
+def systemd_dropin_families(family: str) -> set[str]:
+    stem, _, kind = family.rpartition('.')
+    prefix, template, _ = stem.partition('@')
+    families = {family, kind}
+    for index, char in enumerate(prefix):
+        if char == '-' and index:
+            truncated = prefix[:index + 1]
+            families.add(f'{truncated}.{kind}')
+            if template:
+                families.add(f'{truncated}@.{kind}')
+    return families
+
+
+def systemd_scopes(definitions: set[Path], current: dict[Path, dict],
+                   reviewed: dict[Path, dict]) -> Iterator[set[Path]]:
+    """Group declarations and drop-ins that can contribute to one load."""
+    units: dict[str, set[Path]] = defaultdict(set)
+    dropins: dict[str, set[Path]] = defaultdict(set)
+    targets: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for path in definitions:
+        if path.suffix == '.conf' and path.parent.name.endswith('.d'):
+            name = path.parent.name.removesuffix('.d')
+            family = name if name in SYSTEMD_UNIT_TYPES else systemd_unit_family(name)
+            if family:
+                dropins[family].add(path)
+            continue
+        family = systemd_unit_family(path.name)
+        if not family:
+            continue
+        units[family].add(path)
+        # Keep both bindings so a removed or retargeted alias invalidates
+        # approvals in the family that used to load its drop-ins too.
+        for record in (current.get(path, {}), reviewed.get(path, {})):
+            resolved = record.get('resolved')
+            if not isinstance(resolved, str) or record.get('kind') == 'masked':
+                continue
+            target = Path(resolved)
+            names = targets[resolved, path.suffix]
+            names.add(family)
+            canonical = systemd_unit_family(target.name)
+            if canonical and target.suffix == path.suffix:
+                names.add(canonical)
+
+    aliases: dict[str, set[str]] = defaultdict(set)
+    for names in targets.values():
+        if len(names) > 1:
+            anchor = next(iter(names))
+            for alias in names - {anchor}:
+                aliases[anchor].add(alias)
+                aliases[alias].add(anchor)
+
+    remaining = units.keys() | dropins.keys() | aliases.keys()
+    while remaining:
+        family = remaining.pop()
+        related = {family}
+        pending = [family]
+        while pending:
+            linked = remaining.intersection(aliases.get(pending.pop(), ()))
+            remaining.difference_update(linked)
+            related.update(linked)
+            pending.extend(linked)
+        scope = {path for name in related for path in units.get(name, ())}
+        scope.update(path for name in related for group in systemd_dropin_families(name)
+                     for path in dropins.get(group, ()))
+        yield scope
 
 
 def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra_files: set[Path]) -> frozenset[Path]:
@@ -165,36 +235,16 @@ def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra
     # can reach them through a relative path, a sourced script or variables.
     if not extra_files <= same:
         return frozenset()
-    # Drop-ins share a unit's environment. Include reviewed paths that have
-    # disappeared as well as new files, aliases, templates and type-wide rules.
+    # A template may have instance drop-ins without any separate instance file.
+    # Compare all possible inputs across review and current load paths.
     known_definitions = observed.definitions | (set(saved) - extra_files - observed.environment)
-    drop_ins = defaultdict(set)
-    aliases = defaultdict(set)
-    for path in known_definitions:
-        if path.suffix == '.conf' and path.parent.name.endswith('.d'):
-            drop_ins[path.parent.name].add(path)
-        if path.suffix == '.service':
-            resolved = (observed.records.get(path) or saved.get(path, {})).get('resolved')
-            if isinstance(resolved, str):
-                aliases[resolved].add(path)
-
-    scopes = defaultdict(set)
-    for resolved, paths in aliases.items():
-        related = paths | {
-            drop
-            for name in {Path(resolved).name, *(path.name for path in paths)}
-            for directory in drop_in_names(name)
-            for drop in drop_ins[directory]
-        }
-        for member in related:
-            scopes[member].update(related)
-
-    def unchanged(path: Path) -> bool:
-        related = {path, *scopes[path]}
-        related.update(p for unit in tuple(related) for p in observed.unit_environment.get(unit, ()))
-        return related <= same
-
-    approved = {path for path in observed.definitions & same if unchanged(path)}
+    unchanged = {path for path in observed.definitions & same
+                 if same.issuperset(observed.unit_environment.get(path, ()))}
+    blocked = set()
+    for scope in systemd_scopes(known_definitions, observed.records, saved):
+        if not scope <= unchanged:
+            blocked.update(scope)
+    approved = unchanged - blocked
     unapproved_environment = {env for unit in observed.definitions - approved
                               for env in observed.unit_environment.get(unit, ())}
     return frozenset(approved | ((observed.environment & same) - unapproved_environment))

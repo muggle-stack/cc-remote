@@ -928,7 +928,7 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
                             inspect_value(assignment, approved)
                     continue
                 if key in {b'ExecCondition', b'ExecStartPre', b'ExecStart', b'ExecStartPost',
-                           b'ExecReload', b'ExecStop', b'ExecStopPost', b'command'} and text:
+                           b'ExecReload', b'ExecStopPre', b'ExecStop', b'ExecStopPost', b'command'} and text:
                     words = shlex.split(text)
                     require(bool(words), 'service executable is missing')
                     executable = words[0].lstrip('-@:+!')
