@@ -79,7 +79,7 @@ def test_timezone_files_retain_their_release(tmp_path, monkeypatch, timezone_ser
     if unit.suffix == '.service' and (root / 'timezone.env').exists():
         env = root / 'timezone.env'
         reviewed[env] = env.read_bytes()
-    assert retention.inspect_service_files(set(reviewed), [old], reviewed_inputs=reviewed) == [str(old)]
+    assert retention.inspect_service_files(set(reviewed), [old], observed_inputs=reviewed) == [str(old)]
 
 
 def test_empty_timezone_directory_uses_system_zoneinfo(tmp_path, monkeypatch, timezone_service):
@@ -116,7 +116,7 @@ def test_systemd_directory_names_keep_their_actual_runtime(tmp_path, monkeypatch
     monkeypatch.setattr(retention, 'SYSTEMD_SYSTEM_ROOTS', (root,))
     unit = root / 'system.service'
     unit.write_bytes(b'[Service]\nExecStart=/usr/bin/true\n' + key + b'=worker/nested\n')
-    kwargs = {'reviewed_inputs': {unit: unit.read_bytes()}} if reviewed else {}
+    kwargs = {'observed_inputs': {unit: unit.read_bytes()}} if reviewed else {}
     assert retention.inspect_service_files({unit}, [old], **kwargs) == [str(old)]
 
 
@@ -149,7 +149,11 @@ def test_inherited_timezone_requires_review(tmp_path, variable):
     unit.write_text(f'[Service]\nExecStart=/usr/bin/true\nPassEnvironment={variable}\n')
     with pytest.raises(ValueError, match='inherited service timezone'):
         retention.inspect_service_files({unit}, [])
-    assert retention.inspect_service_files({unit}, [], reviewed_inputs={unit: unit.read_bytes()}) == []
+    observed = {unit: unit.read_bytes()}
+    with pytest.raises(ValueError, match='inherited service timezone'):
+        retention.inspect_service_files({unit}, [], observed_inputs=observed)
+    assert retention.inspect_service_files({unit}, [], observed_inputs=observed,
+                                           approved_inputs=frozenset({unit})) == []
 
 
 @pytest.mark.parametrize('platform', ['linux', 'darwin'])
@@ -458,6 +462,43 @@ def test_deferred_staging_and_runtime_are_collected_by_maintenance(fleet, monkey
     retention_job.run(root)
     assert not stage.exists() and not old.exists() and current.exists()
     assert json.loads((root / retention.STATUS).read_text())['status'] == 'complete'
+
+
+def test_maintenance_retires_only_unreferenced_releases_after_unrelated_service_changes(fleet, tmp_path, monkeypatch):
+    from deploy import retention_services
+
+    root, _, activate = fleet
+    obsolete, _ = activate('obsolete')
+    used, _ = activate('used-by-dormant-service')
+    previous, _ = activate('previous')
+    current, row = activate('current')
+    units = tmp_path / 'units'
+    units.mkdir()
+    (units / 'external.service').write_text(f'[Service]\nExecStart={used}/payload\n')
+    package_status = tmp_path / 'package-status'
+    package_status.write_text('Package: sample\nVersion: 1\n')
+    monkeypatch.setattr(retention, 'service_roots', lambda context: [units])
+    monkeypatch.setattr(retention, 'service_dependencies', SERVICE_DEPENDENCIES)
+    monkeypatch.setattr(retention, 'native_configuration_dependencies', lambda *args: [])
+    review = retention_services.draft(root, row, protected_paths=[],
+                                      extra_files=[str(package_status)], note='Installed service dependencies')
+    cleanup.write_journal(root / retention_services.REVIEW, {**review, 'status': 'reviewed'})
+    package_status.write_text('Package: sample\nVersion: 2\n')
+    (units / 'added.service').write_text('[Service]\nExecStart=/usr/bin/true\n')
+    script = tmp_path / 'worker.sh'
+    script.write_text(f'#!/bin/sh\nexec {obsolete}/payload\n')
+    unreviewed = units / 'indirect.service'
+    unreviewed.write_text(f'[Service]\nExecStart=/bin/sh -c "exec {script}"\n')
+    with pytest.raises(ValueError, match='indirect service command'):
+        prune(root)
+    assert obsolete.is_dir() and used.is_dir()
+    unreviewed.unlink()
+
+    report = prune(root)
+
+    assert not obsolete.exists()
+    assert used.is_dir() and previous.is_dir() and current.is_dir()
+    assert next(item for item in report['candidates'] if item['path'] == str(used))['state'] == 'deferred'
 
 
 def test_unfinished_or_replaced_deployment_staging_is_retained(fleet):

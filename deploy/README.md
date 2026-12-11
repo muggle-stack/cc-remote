@@ -217,6 +217,10 @@ requires recovery of that original transaction. Successful cleanup updates the
 completed UI update receipt, clearing its pending notice. An older runtime still
 in use is reported as a retained dependency. Supervisor installations can use
 the same explicit `cc-remote cleanup` command with their existing job scheduler.
+The managed macOS Wrapper rotates its structured `wrapper.stderr.log` at
+16 MiB and keeps three archives. LaunchAgent startup and unhandled stderr
+go to `wrapper.launchd.stderr.log` to give the rotating file a single writer.
+Existing custom stderr destinations keep their configured behavior.
 An interrupted installation's prepared record is recovered under the original
 activation identity and install lock before another update can begin. The updater
 verifies the live outcome or restores the uncommitted configuration/data snapshot;
@@ -226,44 +230,28 @@ deletion and still require the reviewed agent inventory below. Configuration
 backup `files.json` records each original destination, absence, owner and mode;
 keep it with that generation for administrator-controlled recovery.
 
-For a host whose existing indirect system services have been inspected, an
-operator may reuse that review across deployments. Run
+For an installation with services that compute their release dependencies,
+review those services and declare their dependencies. Run
 `python deploy/retention_services.py --root <installation-root> --output <private-draft>
 --protect <runtime-or-alias> --extra-file <indirect-command-input> --note <review-summary>`.
-Repeat `--protect` for every dependency discovered by reviewing indirect commands,
-and `--extra-file` for their external scripts/configuration inputs. This only
-creates a draft: inspect the complete service inventory and inputs, then mark
-its `status` as `reviewed` and install it as `.retention-services.json` in the
-installation root, mode 0600 and owned by the installation owner. Do not approve
-a draft merely to silence a cleanup error. Secrets remain in their existing
-files; the review stores content fingerprints, not environment-file contents.
+Use `--protect` for versions or aliases selected through scripts or other
+indirection, and `--extra-file` for external inputs with literal paths to
+discover. Verify the draft's service inputs and pins, set its `status` to `reviewed`, and install
+it as `.retention-services.json` in the installation root, mode 0600 and owned
+by the installation owner. Renew the review when an opaque service's launch
+definition, drop-ins, environment file or named external inputs change.
 
-This review is bound to all persistent service definitions, aliases, load paths,
-external environment files (including optional missing files), and declared
-inputs. Changed installer-generated update-broker and retention definitions can
-reuse an existing review only when their complete content, owner, mode and alias
-targets match the installer templates for this installation. Other persistent
-changes invalidate the review and defer cleanup until a fresh review.
-Literal system-manager `RuntimeDirectory`, `StateDirectory`, `CacheDirectory`,
-`LogsDirectory` and `ConfigurationDirectory` names resolve under their standard
-systemd directories, including dependency checks through existing aliases.
-Dynamic names and user-manager directory environments still require inspection.
-Environment-file discovery resolves the deterministic `%p` prefix of a literal
-non-template systemd service and `%h` in that owner's `.config/systemd/user`
-units. Other dynamic inputs still defer.
-Runtime and generated units, including user-manager generators, are scanned
-afresh. A review covers an existing indirect runtime command while its unit,
-aliases and environment inputs match the reviewed bytes. New or changed
-indirect commands require inspection. Removed runtime units leave the
-persistent review usable. Transient login scopes cannot launch a
-dormant command, so their ordinary churn does not invalidate the review; their
-path references and all running processes remain protected. Declared runtime
-aliases are resolved again on every check. The review never suppresses direct
-candidate references, process/open-file checks, or retained dependency closure.
-Literal executable, script, working-directory, environment and search-path
-dependencies are also rediscovered through symlink chains on every check, even
-when an indirect command is covered by the review. They need no separate
-`--protect` declaration; that list covers dependencies hidden by indirection.
+Cleanup reads current service definitions, environment files, aliases and
+declared inputs and protects the release paths they actually reference. It
+resolves literal systemd environment-file paths and deterministic unit
+specifiers (such as `%p` in a non-template unit). Extra files are read as data
+for literal path references. Their size is covered by the aggregate read
+budget, while units and environment files also have a per-file limit.
+Existing reviews retain their pins and can approve an unchanged opaque service
+with unchanged inputs. Other services are discovered independently. An
+unresolved new or changed indirect dependency defers cleanup. Running
+processes, rollback paths, and transitive runtime links are checked again
+before removal.
 
 Each retention attempt writes `.retention-status.json`, including its outcome,
 defer reason and public reason code, protected dependencies, pending deployment

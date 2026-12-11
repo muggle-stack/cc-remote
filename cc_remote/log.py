@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import sys
@@ -38,6 +39,9 @@ _CC_STDERR_RE = re.compile(r"(?is)^\s*cc\s+stderr\s*:.*$")
 _MAX_LOG_STRING = 8192
 _MAX_LOG_ITEMS = 64
 _MAX_LOG_DEPTH = 6
+_WRAPPER_LOG_BYTES = 16 * 1024 * 1024
+_WRAPPER_LOG_BACKUPS = 3
+_wrapper_log_handler: logging.Handler | None = None
 
 
 def _is_redact_key(key: Any) -> bool:
@@ -118,12 +122,41 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+class _WrapperLogHandler(RotatingFileHandler):
+    def _open(self):
+        return open(self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors,
+                    opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600))
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # The launchd fallback stays available if the log directory fills up.
+        # Keep the same redaction even when logging itself fails.
+        try:
+            sys.stderr.write(self.format(record) + "\n")
+        except (OSError, ValueError):
+            pass
+
+
+def enable_wrapper_log_rotation(filename: str) -> None:
+    """Select one rolling handler before importing the managed Wrapper."""
+    global _wrapper_log_handler
+    try:
+        handler = _WrapperLogHandler(filename, maxBytes=_WRAPPER_LOG_BYTES,
+                                     backupCount=_WRAPPER_LOG_BACKUPS, encoding="utf-8")
+    except OSError:
+        logger("cc_remote.wrapper").warning("Wrapper log rotation unavailable; using service stderr")
+        return
+    handler.setFormatter(JsonFormatter())
+    _wrapper_log_handler = handler
+
+
 def setup(name: str = "cc_remote", level: str | None = None) -> logging.Logger:
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
-    h = logging.StreamHandler(sys.stderr)
-    h.setFormatter(JsonFormatter())
+    h = _wrapper_log_handler
+    if h is None:
+        h = logging.StreamHandler(sys.stderr)
+        h.setFormatter(JsonFormatter())
     logger.addHandler(h)
     logger.setLevel(level or os.environ.get("LOG_LEVEL", "INFO"))
     logger.propagate = False

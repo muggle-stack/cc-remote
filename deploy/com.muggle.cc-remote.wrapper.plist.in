@@ -18,6 +18,8 @@
   <dict>
     <key>PYTHON_DOTENV_DISABLED</key>
     <string>1</string>
+    <key>CC_REMOTE_WRAPPER_LOG_FILE</key>
+    <string>__LOG_DIR__/wrapper.stderr.log</string>
     <key>CC_CWD</key>
     <string>__HOME__</string>
     <key>CLAUDE_BIN</key>
@@ -49,6 +51,6 @@
   <key>StandardOutPath</key>
   <string>__LOG_DIR__/wrapper.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>__LOG_DIR__/wrapper.stderr.log</string>
+  <string>__LOG_DIR__/wrapper.launchd.stderr.log</string>
 </dict>
 </plist>
