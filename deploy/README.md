@@ -235,23 +235,26 @@ review those services and declare their dependencies. Run
 `python deploy/retention_services.py --root <installation-root> --output <private-draft>
 --protect <runtime-or-alias> --extra-file <indirect-command-input> --note <review-summary>`.
 Use `--protect` for versions or aliases selected through scripts or other
-indirection, and `--extra-file` for external inputs with literal paths to
-discover. Verify the draft's service inputs and pins, set its `status` to `reviewed`, and install
-it as `.retention-services.json` in the installation root, mode 0600 and owned
-by the installation owner. Renew the review when an opaque service's launch
-definition, drop-ins, environment file or named external inputs change.
+indirection. List external launch scripts and configuration inputs with
+`--extra-file`. Verify the draft's service inputs and pins, set its `status`
+to `reviewed`, and install it as `.retention-services.json` in the installation
+root, mode 0600 and owned by the installation owner.
 
 Cleanup reads current service definitions, environment files, aliases and
 declared inputs and protects the release paths they actually reference. It
 resolves literal systemd environment-file paths and deterministic unit
-specifiers (such as `%p` in a non-template unit). Extra files are read as data
-for literal path references. Their size is covered by the aggregate read
-budget, while units and environment files also have a per-file limit.
-Existing reviews retain their pins and can approve an unchanged opaque service
-with unchanged inputs. Other services are discovered independently. An
-unresolved new or changed indirect dependency defers cleanup. Running
-processes, rollback paths, and transitive runtime links are checked again
-before removal.
+specifiers (such as `%p` in a non-template unit). Extra files are scanned for
+literal paths in values and command arguments. Their size is covered by the
+aggregate read budget, while units and environment files also have a per-file
+limit.
+
+Schema 1 shares the declared extra inputs across its review. Reusing an
+approval for an opaque command requires those inputs, its service definition,
+drop-ins and environment files to match the review. When a declared input
+changes, cleanup can still proceed if the current dependencies can be resolved
+directly. Renew the review for remaining opaque commands. Keep the input list
+limited to files used by those commands. Running processes, rollback paths,
+and transitive runtime links are checked again before removal.
 
 Each retention attempt writes `.retention-status.json`, including its outcome,
 defer reason and public reason code, protected dependencies, pending deployment

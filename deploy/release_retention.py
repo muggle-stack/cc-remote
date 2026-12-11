@@ -461,6 +461,26 @@ def service_literal_paths(value: str, *, atomic: bool = False) -> set[Path]:
     return paths
 
 
+def reviewed_literal_paths(value: str, *, atomic: bool = False) -> set[Path]:
+    """Keep literal arguments visible even when another argument is opaque."""
+    try:
+        return service_literal_paths(value, atomic=atomic)
+    except ValueError:
+        if atomic:
+            return set()
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return set()
+    paths = set()
+    for word in words:
+        try:
+            paths.update(service_literal_paths(word))
+        except ValueError:
+            continue
+    return paths
+
+
 def executable_search_paths(value: str) -> list[Path]:
     """Validate a literal systemd search path without using the caller's PATH."""
     require(len(value) <= 65536, 'service executable search path exceeds bound')
@@ -715,26 +735,8 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
             found.update(service_path_dependencies(path, candidates))
 
     def literal_paths(value: str, approved: bool, *, atomic: bool = False) -> set[Path]:
-        try:
-            return service_literal_paths(value, atomic=atomic)
-        except ValueError:
-            if not approved:
-                raise
-        # An opaque argument must not hide a different, literal argument (e.g.
-        # ExecStart=/srv/bin/worker --option=$VALUE). Dynamic paths themselves
-        # remain covered by the operator's explicit protected inputs.
-        paths = set()
-        if not atomic:
-            try:
-                words = shlex.split(value)
-            except ValueError:
-                words = []
-            for word in words:
-                try:
-                    paths.update(service_literal_paths(word))
-                except ValueError:
-                    continue
-        return paths
+        parse = reviewed_literal_paths if approved else service_literal_paths
+        return parse(value, atomic=atomic)
 
     def inspect_value(value: str, approved: bool, *, atomic: bool = False) -> None:
         for path in literal_paths(value, approved, atomic=atomic):

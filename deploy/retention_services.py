@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import stat
 import sys
-from xml.sax.saxutils import escape
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -123,14 +122,14 @@ def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]
         environment.update(environments[path])
     for path in sorted(environment - inputs.keys()):
         read(path, retention.MAX_SERVICE_FILE)
-    # Extra files are literal path hints. They can include non-unit data such
-    # as package indexes and use the aggregate read budget.
+    # Declared data and scripts use the aggregate budget and a literal path
+    # scan. Unit directive parsing only applies to service definitions.
     extra_paths_seen = set()
     for path in sorted(extra_files - inputs.keys()):
         raw = read(path, retention.MAX_SERVICE_INPUTS)
         if candidates and b'/' in raw:
-            # Recognize simple absolute path values and assignments in data.
-            # Unit directives, quoting rules and other data are left alone.
+            # Include literal operands in script commands and whole path
+            # values, including filenames with spaces.
             for line in raw.splitlines():
                 if b'/' not in line:
                     continue
@@ -138,14 +137,11 @@ def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]
                 if sep and re.fullmatch(rb'(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*', key.strip()):
                     line = value
                 value = os.fsdecode(line.strip())
+                literal = retention.reviewed_literal_paths(value)
                 if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
                     value = value[1:-1]
-                if not value.startswith('/'):
-                    continue
-                try:
-                    literal = retention.service_literal_paths(value, atomic=True)
-                except ValueError:
-                    continue
+                if value.startswith('/'):
+                    literal.update(retention.reviewed_literal_paths(value, atomic=True))
                 for dependency in literal - extra_paths_seen:
                     extra_paths_seen.add(dependency)
                     retention.require(len(extra_paths_seen) <= 8192, 'extra file path discovery exceeds limit')
@@ -165,6 +161,10 @@ def drop_in_names(name: str) -> set[str]:
 
 def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra_files: set[Path]) -> frozenset[Path]:
     same = {path for path, record in observed.records.items() if saved.get(path) == record}
+    # Schema 1 declares extra files for the whole review. An opaque command
+    # can reach them through a relative path, a sourced script or variables.
+    if not extra_files <= same:
+        return frozenset()
     # Drop-ins share a unit's environment. Include reviewed paths that have
     # disappeared as well as new files, aliases, templates and type-wide rules.
     known_definitions = observed.definitions | (set(saved) - extra_files - observed.environment)
@@ -189,25 +189,10 @@ def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra
         for member in related:
             scopes[member].update(related)
 
-    # A declared script can name another declared input. Refresh that closure
-    # before allowing the opaque command, without binding unrelated extras.
-    extra_markers = {path: {os.fsencode(path), os.fsencode(escape(str(path)))} for path in extra_files}
-
     def unchanged(path: Path) -> bool:
         related = {path, *scopes[path]}
         related.update(p for unit in tuple(related) for p in observed.unit_environment.get(unit, ()))
-        if not related <= same:
-            return False
-        pending = list(related)
-        while pending:
-            raw = observed.inputs[pending.pop()]
-            for extra, markers in extra_markers.items():
-                if extra not in related and any(marker in raw for marker in markers):
-                    if extra not in same:
-                        return False
-                    related.add(extra)
-                    pending.append(extra)
-        return True
+        return related <= same
 
     approved = {path for path in observed.definitions & same if unchanged(path)}
     unapproved_environment = {env for unit in observed.definitions - approved

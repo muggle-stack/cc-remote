@@ -133,13 +133,16 @@ def test_review_keeps_direct_references_even_when_candidate_was_not_declared(sit
     assert retention.service_dependencies(approve(), [old]) == [str(old)]
 
 
-def test_unrelated_service_and_package_database_changes_leave_other_releases_eligible(site):
-    _, pinned, units, _, _, _, approve = site
+@pytest.mark.parametrize('declare_package_status', [False, True])
+def test_unrelated_service_and_package_database_changes_leave_other_releases_eligible(site, declare_package_status):
+    _, pinned, units, _, service, _, approve = site
     eligible = pinned.with_name('eligible')
     eligible.mkdir()
     package_status = units.parent / 'package-status'
     package_status.write_text('Package: sample\nVersion: 1\n')
-    approved = approve(extras=[package_status])
+    if declare_package_status:
+        service.write_text('[Service]\nExecStart=/usr/bin/true\n')
+    approved = approve(extras=[package_status] if declare_package_status else [])
     package_status.write_text('Package: sample\nDescription: sample\n Environment="unmatched\n')
     with package_status.open('ab') as stream:
         stream.write(b' ' * (4 * 1024 * 1024))
@@ -332,7 +335,8 @@ def test_reviewed_aliases_are_resolved_again_and_keep_their_runtime(site):
 
 
 def test_indirect_script_input_alias_is_resolved_again(site):
-    _, old, units, _, _, _, approve = site
+    _, old, units, _, service, _, approve = site
+    service.write_text('[Service]\nExecStart=/usr/bin/true\n')
     original = units.parent / 'original-script'
     replacement = old / 'replacement-script'
     original.write_text('same content')
@@ -353,6 +357,38 @@ def test_extra_file_path_value_retains_its_alias_target(site):
     extra = units.parent / 'worker-config'
     extra.write_text(f'WORKER="{alias}"\n')
     assert retention.service_dependencies(approve(extras=[extra]), [old]) == [str(old)]
+
+
+@pytest.mark.parametrize('arguments', ['exec "{alias}"', 'exec "{alias}" --option="$OPTION"'])
+def test_extra_script_retains_literal_alias_in_command_arguments(site, arguments):
+    _, old, units, _, service, _, approve = site
+    alias = units.parent / 'runtime alias'
+    alias.symlink_to(old / 'payload')
+    script = units.parent / 'worker.sh'
+    script.write_text('#!/bin/sh\n' + arguments.format(alias=alias) + '\n')
+    service.write_text(f'[Service]\nExecStart=/bin/sh -c "exec {script}"\n')
+    approved = approve(extras=[script])
+
+    assert retention.service_dependencies(approved, [old]) == [str(old)]
+
+
+@pytest.mark.parametrize('argument', ['./worker.sh', './"$WORKER".sh'])
+def test_changed_declared_input_disables_opaque_launch_approval(site, argument):
+    _, old, units, _, service, _, approve = site
+    outside = units.parent / 'outside'
+    outside.mkdir()
+    script = outside / 'worker.sh'
+    script.write_text('#!/bin/sh\nexit 0\n')
+    service.write_text(f"[Service]\nWorkingDirectory={outside}\n"
+                       f"Environment=WORKER=worker\nExecStart=/bin/sh -c 'exec {argument}'\n")
+    approved = approve(extras=[script])
+    assert not retention.service_dependencies(approved, [old])
+
+    script.write_text(f'#!/bin/sh\nroot={old.parent}\nrelease={old.name}\nexec "$root/$release/payload"\n')
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(approved, [old])
+    assert old.is_dir()
+    assert retention.service_dependencies(approve(protected=[old], extras=[script]), [old]) == [str(old)]
 
 
 def test_dangling_service_alias_is_rechecked_when_its_target_appears(site):
