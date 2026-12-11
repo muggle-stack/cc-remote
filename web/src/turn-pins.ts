@@ -8,6 +8,7 @@ import type { NotificationRoute } from "./notification-route";
 const API = "/api/pinned-turns";
 const EMPTY: PinnedTurn[] = [];
 const PIN_ID = /^[a-f0-9]{32}$/;
+const REFRESH_RETRY_DELAYS = [500, 1500];
 
 function accountPrefix(account: string | null): string {
   return account === null ? "ccr:pinned-qa:v1:" : `ccr:pinned-qa:v2:${JSON.stringify(account)}:`;
@@ -31,6 +32,14 @@ export interface PinnedTurn extends PinSnapshot {
   id: string;
   source: PinSource;
   saved_at: number;
+}
+
+interface PinRefresh {
+  base: PinnedTurn;
+  snapshot: PinSnapshot;
+  controller: AbortController;
+  timer?: number;
+  failed: boolean;
 }
 
 export function samePinSource(left: NotificationRoute | null, right: NotificationRoute): boolean {
@@ -124,6 +133,17 @@ class PinRequestError extends Error {
   }
 }
 
+function canRetryPinRefresh(error: unknown): boolean {
+  if (error instanceof PinRequestError) return error.status === 408 || error.status >= 500;
+  return error instanceof TypeError || (error instanceof DOMException
+    && (error.name === "TimeoutError" || error.name === "AbortError"));
+}
+
+function cancelPinRefresh(refresh: PinRefresh): void {
+  window.clearTimeout(refresh.timer);
+  refresh.controller.abort();
+}
+
 async function savedPin(response: Response): Promise<PinnedTurn | null> {
   const result = await response.json();
   if (result?.pin === null) return null;
@@ -200,9 +220,10 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
   scopeRef.current = scope;
   const [saved, setSaved] = useState<{ scope: typeof scope; pins: PinnedTurn[] } | null>(null);
   const [failure, setFailure] = useState<{ scope: typeof scope; text: string } | null>(null);
+  const [failedRefreshes, setFailedRefreshes] = useState(() => new Set<string>());
   const loading = useRef<AbortController | null>(null);
   const editRevision = useRef(0);
-  const attempted = useRef(new WeakSet<PinnedTurn>());
+  const refreshes = useRef(new Map<string, PinRefresh>());
   const rejectedScope = useRef<typeof scope>(null);
   const pins = scope && saved?.scope === scope ? saved.pins : EMPTY;
   const sourcePins = useMemo(() => pins.filter(pin => samePinSource(source, pin.source)), [pins, source]);
@@ -240,6 +261,7 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
   }, [scope, rejectStaleAccount]);
 
   useEffect(() => {
+    setFailedRefreshes(previous => previous.size ? new Set() : previous);
     if (!scope) {
       setSaved(null);
       setFailure(null);
@@ -248,10 +270,13 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
     void reload();
     const onFocus = () => void reload();
     window.addEventListener("focus", onFocus);
+    const pending = refreshes.current;
     return () => {
       loading.current?.abort();
       loading.current = null;
       window.removeEventListener("focus", onFocus);
+      for (const refresh of pending.values()) cancelPinRefresh(refresh);
+      pending.clear();
     };
   }, [scope, reload]);
 
@@ -269,33 +294,104 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
     });
   }, [scope]);
 
-  const current = useMemo(() => pins.map(pin => {
-    if (!samePinSource(source, pin.source)) return pin;
-    const turn = turns.find(candidate => matchesPinnedTurn(pin, candidate));
+  const discardRefresh = useCallback((id: string) => {
+    const refresh = refreshes.current.get(id);
+    if (!refresh) return;
+    refreshes.current.delete(id);
+    cancelPinRefresh(refresh);
+    setFailedRefreshes(previous => {
+      if (!previous.has(id)) return previous;
+      const next = new Set(previous);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const loadedTurns = useMemo(() => pins.map(pin => samePinSource(source, pin.source)
+    ? turns.find(turn => matchesPinnedTurn(pin, turn)) : undefined), [pins, source, turns]);
+  const current = useMemo(() => pins.map((pin, index) => {
+    const turn = loadedTurns[index];
     if (!turn) return pin;
     const projected = pinSnapshot(turn, pin.source.engine, pin);
     return sameSnapshot(pin, projected) ? pin : { ...pin, ...projected };
-  }), [pins, source, turns]);
+  }), [pins, loadedTurns]);
 
   useEffect(() => {
     if (!scope) return;
+    if (refreshes.current.size) {
+      const savedIds = new Set(pins.map(pin => pin.id));
+      for (const id of refreshes.current.keys()) {
+        if (!savedIds.has(id)) discardRefresh(id);
+      }
+    }
+
+    const writeRefresh = (id: string, refresh: PinRefresh, attempt = 0) => {
+      const signal = refresh.controller.signal;
+      const active = () => scopeRef.current === scope && rejectedScope.current !== scope && !signal.aborted;
+      if (!active()) return;
+      refresh.timer = undefined;
+      const sent = refresh.snapshot;
+      void pinRequest(scope.account, `/${id}`, { method: "PATCH", signal, body: JSON.stringify(sent) })
+        .then(savedPin).then(pin => {
+          if (!active()) return;
+          apply(pin, id);
+          if (pin && !sameSnapshot(sent, refresh.snapshot) && !sameSnapshot(pin, refresh.snapshot)) {
+            writeRefresh(id, refresh);
+          } else {
+            discardRefresh(id);
+          }
+        }).catch(error => {
+          if (!active() || rejectStaleAccount(error)) return;
+          const delay = REFRESH_RETRY_DELAYS[attempt];
+          if (delay !== undefined && canRetryPinRefresh(error)) {
+            refresh.timer = window.setTimeout(() => writeRefresh(id, refresh, attempt + 1), delay);
+          } else {
+            refresh.failed = true;
+            setFailedRefreshes(previous => previous.has(id) ? previous : new Set([...previous, id]));
+          }
+        });
+    };
+
     pins.forEach((before, index) => {
+      const { id } = before;
+      let refresh = refreshes.current.get(id);
+      if (refresh && sameSnapshot(before, refresh.snapshot)) {
+        discardRefresh(id);
+        refresh = undefined;
+      }
       const projected = current[index];
-      if (before === projected || attempted.current.has(before)) return;
-      if (!projected.done && before.ids.length === projected.ids.length) return;
-      attempted.current.add(before);
-      const snapshot = wireSnapshot(projected.done ? projected : { ...before, ids: projected.ids });
-      void pinRequest(scope.account, `/${before.id}`, { method: "PATCH", body: JSON.stringify(snapshot) })
-        .then(savedPin).then(pin => apply(pin, before.id)).catch(rejectStaleAccount);
+      const turn = loadedTurns[index];
+      let snapshot: PinSnapshot | undefined;
+      if (before !== projected && (projected.done || before.ids.length !== projected.ids.length)) {
+        const latest = refresh && turn ? pinSnapshot(turn, before.source.engine, refresh.snapshot) : projected;
+        snapshot = wireSnapshot(latest.done ? latest : { ...before, ids: latest.ids });
+      }
+      if (refresh) {
+        // Keep queued content when the source turn is no longer in the current view.
+        const changed = snapshot && !sameSnapshot(refresh.snapshot, snapshot);
+        const reloaded = refresh.base !== before;
+        refresh.snapshot = snapshot ?? refresh.snapshot;
+        refresh.base = before;
+        if (refresh.failed && (changed || reloaded)) {
+          refresh.failed = false;
+          writeRefresh(id, refresh);
+        }
+      } else if (snapshot) {
+        const pending = { base: before, snapshot, controller: new AbortController(), failed: false };
+        refreshes.current.set(id, pending);
+        writeRefresh(id, pending);
+      }
     });
-  }, [scope, pins, current, apply, rejectStaleAccount]);
+  }, [scope, pins, current, loadedTurns, apply, discardRefresh, rejectStaleAccount]);
 
   const remove = async (id: string): Promise<boolean> => {
     if (!scope) return false;
     try {
       await pinRequest(scope.account, `/${id}`, { method: "DELETE" });
+      if (scopeRef.current !== scope) return false;
+      discardRefresh(id);
       apply(null, id);
-      return scopeRef.current === scope;
+      return true;
     } catch (error) { rejectStaleAccount(error); return false; }
   };
 
@@ -304,7 +400,8 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
     isPinned: (turn: Turn) => sourcePins.some(pin => matchesPinnedTurn(pin, turn)),
     ready: !!scope && saved?.scope === scope,
     loading: !!scope && saved?.scope !== scope && failure?.scope !== scope,
-    error: failure?.scope === scope ? failure?.text ?? "" : "",
+    error: failure?.scope === scope ? failure?.text ?? ""
+      : pins.some(pin => failedRefreshes.has(pin.id)) ? "部分置顶问答尚未同步，重新打开面板可重试。" : "",
     toggle: async (turn: Turn): Promise<boolean> => {
       if (!scope || !source) return false;
       const previous = sourcePins.find(pin => matchesPinnedTurn(pin, turn));
