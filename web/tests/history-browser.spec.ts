@@ -2,6 +2,7 @@ import { expect, test, type Locator } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
+import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
 import { PROTOCOL_VERSION, type ServerEvent } from "../src/protocol";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
@@ -10123,6 +10124,7 @@ test("compact settings and pinned question survive re-login and jump to older hi
     authenticated = true;
     return route.fulfill({ json: { ok: true } });
   });
+  await mockPinnedTurnsApi(page);
   await page.addInitScript(platform => Object.defineProperty(navigator, "platform", { configurable: true, value: platform }),
     isMobile ? "Linux x86_64" : "MacIntel");
   const shortcut = isMobile ? "Alt+Shift+l" : "Meta+Shift+l";
@@ -10176,10 +10178,11 @@ test("compact settings and pinned question survive re-login and jump to older hi
   await page.getByText("Second parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
   await expect(page.getByText("session layout-o", { exact: true })).toBeAttached();
   await page.keyboard.press(shortcut);
-  await expect(pane.getByText("点消息旁的图钉，把这轮问答置顶。")).toBeVisible();
-  await page.keyboard.press(shortcut);
-  await page.getByText("Layout parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
+  await expect(pane.locator("[data-pinned-reply]")).toHaveText(reply);
+  await pane.getByRole("button", { name: "跳到原文", exact: true }).click();
   await expect(page.getByText("session layout-p", { exact: true })).toBeAttached();
+  await expect(pane).toHaveCount(0);
+  await expect(row).toHaveClass(/pinned-turn-highlight/);
   await page.keyboard.press(shortcut);
   await pane.getByRole("button", { name: "取消置顶", exact: true }).click();
   await expect(pane.getByText("点消息旁的图钉，把这轮问答置顶。")).toBeVisible();
@@ -10188,6 +10191,7 @@ test("compact settings and pinned question survive re-login and jump to older hi
 
 test("pinned question picks up the live answer after the panel is closed", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { retained: false });
+  await mockPinnedTurnsApi(page);
   const sid = "layout-parent", id = "pending-pin";
   await page.goto("/");
   await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
@@ -10212,6 +10216,205 @@ test("pinned question picks up the live answer after the panel is closed", async
   await expect(row.getByText("结果已经核对完成。", { exact: true })).toBeVisible();
   await open();
   await expect(pane.locator("[data-pinned-reply]")).toHaveText("结果已经核对完成。");
+});
+
+test("pinned question retries the latest answer after an alias update fails and the user switches sessions", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true });
+  const pins = await mockPinnedTurnsApi(page);
+  const sid = "layout-parent", id = "retry-pin-turn", pinId = "3".repeat(32);
+  const prompt = "记录最后得出的结论", reply = "这是最终结论。";
+  pins.set(pinId, { id: pinId, saved_at: Date.now(), key: id, ids: [id],
+    source: { machine_id: "layout-machine", session_id: sid, engine: "codex", space: "code", title: "来源会话" },
+    prompt, reply: "", done: false, promptTruncated: false, answerTruncated: false });
+  const requests: { done: boolean; reply: string; ids: string[] }[] = [];
+  const firstRequest = Promise.withResolvers<void>();
+  await page.route(`**/api/pinned-turns/${pinId}`, async route => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    requests.push(route.request().postDataJSON());
+    if (requests.length !== 1) return route.fallback();
+    await firstRequest.promise;
+    await route.fulfill({ status: 503 });
+  });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  await expect(page.locator('[aria-label="更多设置"]')).toBeVisible();
+  relay.emit({ type: "user_msg", sid, msg_id: id, client_msg_id: "pin-client-alias", prompt });
+  relay.emit({ type: "state", sid, state: "running" });
+  try {
+    await expect.poll(() => requests[0]).toMatchObject({ done: false, reply: "", ids: [id, "pin-client-alias"] });
+    relay.emit({ type: "delta", sid, message_id: "retry-pin-reply", channel: "final", text: reply });
+    relay.emit({ type: "assistant_msg_end", sid, message_id: "retry-pin-reply", channel: "final" });
+    relay.emit({ type: "turn_end", sid, turn_id: id,
+      result: { subtype: "success", duration_ms: 1000, is_error: false } });
+    relay.emit({ type: "state", sid, state: "idle" });
+    await expect(page.locator(`[data-turn-id="${id}"]`).getByText(reply, { exact: true })).toBeVisible();
+    await page.getByText("Second parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
+    await expect(page.getByText("session layout-o", { exact: true })).toBeAttached();
+    expect(requests).toHaveLength(1);
+  } finally {
+    firstRequest.resolve();
+  }
+  await expect.poll(() => pins.get(pinId)).toMatchObject({ done: true, reply, ids: [id, "pin-client-alias"] });
+  expect(requests).toHaveLength(2);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  await expect(page.getByRole("region", { name: "置顶问答", exact: true }).locator("[data-pinned-reply]")).toHaveText(reply);
+});
+
+test("pinned question reports exhausted retries and syncs when the panel is reopened", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true });
+  const pins = await mockPinnedTurnsApi(page);
+  let requests = 0;
+  let available = false;
+  await page.route(/\/api\/pinned-turns\/[a-f0-9]+$/, route => {
+    if (route.request().method() !== "PATCH") return route.fallback();
+    requests += 1;
+    return available ? route.fallback() : route.fulfill({ status: 503 });
+  });
+  const sid = "layout-parent", id = "unsynced-pin-turn", reply = "稍后补存的回复。";
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  relay.emit({ type: "user_msg", sid, msg_id: id, prompt: "放进置顶问答" });
+  relay.emit({ type: "state", sid, state: "running" });
+  await page.locator(`[data-turn-id="${id}"]`).getByRole("button", { name: "置顶这轮问答", exact: true }).click();
+  const open = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    const loaded = page.waitForResponse(response => new URL(response.url()).pathname === "/api/pinned-turns"
+      && response.request().method() === "GET");
+    await page.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+    expect((await loaded).status()).toBe(200);
+  };
+  await open();
+  const panel = page.getByRole("region", { name: "置顶问答", exact: true });
+  await expect(panel.locator("[data-pinned-reply]")).toHaveText("等待回复");
+  relay.emit({ type: "delta", sid, message_id: "unsynced-pin-reply", channel: "final", text: reply });
+  relay.emit({ type: "assistant_msg_end", sid, message_id: "unsynced-pin-reply", channel: "final" });
+  relay.emit({ type: "turn_end", sid, turn_id: id,
+    result: { subtype: "success", duration_ms: 1000, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle" });
+  const notice = panel.getByText("部分置顶问答尚未同步，重新打开面板可重试。", { exact: true });
+  await expect(notice).toBeVisible();
+  expect(requests).toBe(3);
+  expect([...pins.values()][0]).toMatchObject({ reply: "", done: false });
+  await page.getByText("Second parent", { exact: true }).evaluate(node => (node as HTMLElement).click());
+  await expect(page.getByText("session layout-o", { exact: true })).toBeAttached();
+  await expect(notice).toBeVisible();
+  expect(requests).toBe(3);
+
+  available = true;
+  await panel.getByRole("button", { name: "收起置顶问答", exact: true }).click();
+  await open();
+  await expect(panel.locator("[data-pinned-reply]")).toHaveText(reply);
+  await expect(notice).toHaveCount(0);
+  expect([...pins.values()][0]).toMatchObject({ reply, done: true });
+  expect(requests).toBe(4);
+});
+
+test("pinned question survives explicit logout and is readable across harnesses and browsers", async ({ page, browser }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  const pins = await mockPinnedTurnsApi(page);
+  const id = "0".repeat(32);
+  pins.set(id, { id, saved_at: Date.now(), key: "claude-turn", ids: ["claude-turn"],
+    source: { machine_id: "layout-machine", session_id: "claude-parent", engine: "claude", space: "code", title: "Claude 来源会话" },
+    prompt: "保存的 Claude 问答", reply: "已保存的答复。", done: true, promptTruncated: false, answerTruncated: false });
+  let authenticated = true;
+  await page.route("**/api/session", route => authenticated
+    ? route.fulfill({ json: { username: null } }) : route.fulfill({ status: 401 }));
+  await page.route("**/api/logout", route => {
+    authenticated = false;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**/api/login", route => {
+    authenticated = true;
+    return route.fulfill({ json: { ok: true } });
+  });
+  const openPins = async (target: import("@playwright/test").Page) => {
+    await target.getByRole("button", { name: "更多设置", exact: true }).click();
+    await target.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+    return target.getByRole("region", { name: "置顶问答", exact: true });
+  };
+  await page.goto("/");
+  const panel = await openPins(page);
+  await expect(panel).toContainText("Claude 来源会话");
+  await expect(panel.locator("[data-pinned-reply]")).toHaveText("已保存的答复。");
+  await expect(panel.getByRole("button", { name: "跳到原文", exact: true })).toBeDisabled();
+  await expect(panel).toContainText("切到 Claude 后可跳转");
+  expect(relay.commands.some(command => command.session_id === "claude-parent")).toBe(false);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "退出登录", exact: true }).click();
+  const password = page.getByPlaceholder("访问密码");
+  await expect(password).toBeVisible();
+  await password.fill("test-password");
+  await password.press("Enter");
+  await expect((await openPins(page)).locator("[data-pinned-reply]")).toHaveText("已保存的答复。");
+
+  const fresh = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    const other = await fresh.newPage();
+    await mockRightPanelRelay(other, { retained: false });
+    await mockPinnedTurnsApi(other, pins);
+    await other.goto(page.url());
+    const otherPanel = await openPins(other);
+    await expect(otherPanel.locator("[data-pinned-reply]")).toHaveText("已保存的答复。");
+    await otherPanel.getByRole("button", { name: "取消置顶", exact: true }).click();
+    await expect(otherPanel.getByText("点消息旁的图钉，把这轮问答置顶。")).toBeVisible();
+    expect(pins.size).toBe(0);
+    await page.route("**/api/pinned-turns", route => route.fulfill({ status: 409 }));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(panel.getByText("登录状态已变化，重新登录后可查看置顶问答。")).toBeVisible();
+    await expect(panel.locator("[data-pinned-reply]")).toHaveCount(0);
+  } finally {
+    await fresh.close();
+  }
+});
+
+test("pinned question jumps to its original device within the same harness", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const sid = "pin-laptop-session", turn = "pin-laptop-turn";
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true },
+      { machine_id: "pin-laptop", label: "Laptop", online: true }],
+    sessionIdForMachine: machine => machine === "pin-laptop" ? sid : "layout-parent",
+    historyReply: command => ({ type: "history", sid: String(command.session_id), session_id: String(command.session_id),
+      events: [], turns: command.session_id === sid ? [{ id: turn, prompt: "笔记本上的原文", done: true, blocks: [] }] : [],
+      request_id: String(command.cmd_id), detail: "summary", revision: "layout-history", generation: "layout-generation",
+      has_more: false, oldest_id: turn, newest_id: turn }),
+  });
+  const pins = await mockPinnedTurnsApi(page);
+  const id = "1".repeat(32);
+  pins.set(id, { id, saved_at: Date.now(), key: turn, ids: [turn],
+    source: { machine_id: "pin-laptop", session_id: sid, engine: "codex", space: "code", title: "笔记本会话" },
+    prompt: "笔记本上的原文", reply: "已保存的答复。", done: true, promptTruncated: false, answerTruncated: false });
+  await page.goto("/");
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  await page.getByRole("button", { name: "跳到原文", exact: true }).click();
+  await expect(page.locator(`[data-turn-id="${turn}"]`)).toHaveClass(/pinned-turn-highlight/);
+  await expect(page.locator("html")).toHaveAttribute("data-engine", "codex");
+  expect(relay.connections.some(url => new URL(url).searchParams.get("machine") === "pin-laptop")).toBe(true);
+});
+
+test("pinned question keeps its snapshot after the source session is gone", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  const pins = await mockPinnedTurnsApi(page);
+  const id = "2".repeat(32);
+  pins.set(id, { id, saved_at: Date.now(), key: "deleted-turn", ids: ["deleted-turn"],
+    source: { machine_id: "layout-machine", session_id: "deleted-session", engine: "codex", space: "code", title: "已删除的会话" },
+    prompt: "保留的原问题", reply: "保留的原答复。", done: true, promptTruncated: false, answerTruncated: false });
+  await page.goto("/");
+  await expect(page.getByText("session layout-p", { exact: true })).toBeAttached();
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "置顶问答，1 条", exact: true }).click();
+  const panel = page.getByRole("region", { name: "置顶问答", exact: true });
+  await expect(panel.locator("[data-pinned-reply]")).toHaveText("保留的原答复。");
+  await expect(panel.getByText("来源会话不可用", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "跳到原文", exact: true })).toBeDisabled();
+  expect(pins.has(id)).toBe(true);
+  expect(relay.commands.some(command => command.session_id === "deleted-session")).toBe(false);
 });
 
 async function maxPaintedTurnOffsetShiftThroughAction(
@@ -18947,7 +19150,7 @@ test("Claude model fallback history keeps switch metadata out of the transcript"
 
 test("notification click refreshes stale device validation and keeps the current session intact", async ({ page }) => {
   const relay = await mockRightPanelRelay(page);
-  let unavailable = true;
+  let unavailable = false;
   let reads = 0;
   await page.route("**/api/devices", async route => {
     reads += 1;
@@ -18960,12 +19163,15 @@ test("notification click refreshes stale device validation and keeps the current
   await expect.poll(() => reads).toBeGreaterThan(0);
   const focusBefore = relay.commands.filter(command => command.type === "switch_session").length;
   const readsBefore = reads;
-  unavailable = false;
+  // The selected device must connect before simulating an outage during the
+  // click's validation. A cold 503 prevents the initial WebSocket entirely.
+  unavailable = true;
   await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: {
     type: "cc-remote-notification", notification_id: "completed-turn",
     route: { machine_id: "layout-machine", session_id: "layout-parent", engine: "codex", space: "code" },
   } })));
   await expect.poll(() => reads).toBeGreaterThan(readsBefore);
+  unavailable = false;
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("cc_remote_notification_target"))).toBeNull();
   expect(relay.commands.filter(command => command.type === "switch_session")).toHaveLength(focusBefore);
   await expect(page.locator(".header-feedback").filter({ hasText: "操作未完成" })).toHaveCount(0);
@@ -19007,13 +19213,14 @@ test("notification click retries a transient device outage and consumes the reta
 
 test("notification click can retry the same notification after a failed validation", async ({ page }) => {
   const relay = await mockRightPanelRelay(page);
-  let unavailable = true;
+  let unavailable = false;
   await page.route("**/api/devices", async route => {
     if (unavailable) return route.fulfill({ status: 503, body: "unavailable" });
     return route.fulfill({ json: { devices: [{ machine_id: "layout-machine", label: "Layout", online: true }] } });
   });
   await page.goto("/");
   await expect.poll(() => relay.commands.some(command => command.type === "switch_session")).toBe(true);
+  unavailable = true;
   const clickNotification = () => page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent("message", {
     data: { type: "cc-remote-notification", notification_id: "retryable-turn",
       route: { machine_id: "layout-machine", session_id: "layout-parent", engine: "codex", space: "code" } },

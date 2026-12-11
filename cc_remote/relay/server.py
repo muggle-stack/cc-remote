@@ -39,6 +39,7 @@ from cc_remote.relay.auth import (
     make_session_token, session_token_claims, wrapper_machine_scope,
 )
 from cc_remote.relay.devices import DeviceStore
+from cc_remote.relay.pinned_turns import PinnedTurnStore, pinned_turns_router
 from cc_remote.relay.updates import UpdateRelay, UpdateChannelError
 from cc_remote.relay.server_updates import ServerUpdates
 from cc_remote.relay.voice import DoubaoVoice
@@ -595,6 +596,14 @@ def create_app(
     link_previews = LinkPreviewService()
     link_preview_limiter = LoginRateLimiter(max_per_ip=120)
     devices = device_store or DeviceStore(cfg.device_db_path)
+    app.include_router(pinned_turns_router(
+        PinnedTurnStore(devices.path.with_suffix(".pinned-turns.sqlite3")),
+        lambda req: _active_claims(req, cfg, sessions),
+        lambda req: _request_origin_allowed(req, cfg, allow_missing=req.method == "GET"),
+        lambda claims, machine: _claims_allow_machine(claims, machine, devices),
+        _read_json_limited,
+        cfg.ws_max_size_bytes,
+    ))
 
     async def authorize_voice(req: Request | WebSocket) -> bool:
         return (_request_origin_allowed(req, cfg, allow_missing=(
