@@ -15,6 +15,7 @@ import type { Turn } from "../../src/reducer";
 
 const noop = () => {};
 const stress = new URLSearchParams(location.search).has("sidebar-load");
+const growAnswer = new URLSearchParams(location.search).has("sidebar-grow-answer");
 const delayedCommit = new URLSearchParams(location.search).has("sidebar-delayed-commit");
 const showCode = new URLSearchParams(location.search).has("sidebar-code");
 const showOverlays = new URLSearchParams(location.search).has("sidebar-overlays");
@@ -46,6 +47,7 @@ function SidebarScene() {
   const sidebar = useSidebarController();
   const setOpen = sidebar.setOpen;
   const [revision, setRevision] = useState(0);
+  const [complete, setComplete] = useState(false);
   const [selected, setSelected] = useState("sidebar-0");
   const [preview, setPreview] = useState(false);
   const [pastes, setPastes] = useState(() => [makeComposerPaste("待编辑的粘贴内容", "sidebar-paste")]);
@@ -59,11 +61,14 @@ function SidebarScene() {
     document.documentElement.dataset.theme = "dark";
     document.documentElement.dataset.engine = "codex";
     const update = () => setRevision(value => value + 1);
+    const finish = () => setComplete(true);
     const commit = () => setOpen(pendingOpen.current);
     window.addEventListener("sidebar-fixture-stream", update);
+    window.addEventListener("sidebar-fixture-complete", finish);
     window.addEventListener("sidebar-fixture-commit", commit);
     return () => {
       window.removeEventListener("sidebar-fixture-stream", update);
+      window.removeEventListener("sidebar-fixture-complete", finish);
       window.removeEventListener("sidebar-fixture-commit", commit);
     };
   }, [setOpen]);
@@ -74,12 +79,12 @@ function SidebarScene() {
     id: `history-${index}`, prompt: `历史消息 ${index + 1}`, done: true,
     blocks: [{ kind: "text", message_id: `answer-${index}`, done: true, channel: "final",
       text: stress ? markdown : "保留聊天内容的原始宽度，标题、消息和输入框一起移动。上下滚动仍然浏览历史。" }],
-  })), ...(stress ? [{ id: "live", prompt: "持续输出测试", done: false,
-    blocks: [{ kind: "text" as const, message_id: "live-answer", done: false,
-      text: `${markdown}\n\n当前输出 ${revision}` }],
+  })), ...(stress ? [{ id: "live", prompt: "持续输出测试", done: complete,
+    blocks: [{ kind: "text" as const, message_id: "live-answer", done: complete,
+      text: `${markdown}\n\n当前输出 ${revision}${growAnswer && revision > 0 ? "\n\n新增一行流式回答。" : ""}` }],
   }] : [])];
   return <SidebarShell controller={sidebar} className={revision % 2 ? "fixture-streaming" : ""}
-    data-revision={revision} data-selected={selected}>
+    data-revision={revision} data-selected={selected} data-complete={String(complete)}>
     <SidebarState controller={sidebar}>{open => <SessionsSidebar open={open} onOpenChange={changeOpen} onClose={() => setOpen(false)}
       sessionLayout={sessionLayout}
       engine="codex" space="code" profileScopeKey="sidebar-fixture" sessions={sessions}
@@ -96,7 +101,7 @@ function SidebarScene() {
         <ChatView sid="sidebar-fixture" engine="codex" turns={turns} loading={false}
           hasMore={false} onLoadMore={noop} onEdit={noop} onGetDiff={noop}
           onOpenFile={() => { document.body.dataset.fileRevision = String(revision); }}
-          activeTurnId={stress ? "live" : null} />
+          activeTurnId={stress && !complete ? "live" : null} />
       </Profiler>
       {showCode && <div className="prose" data-testid="sidebar-code" style={{ flexShrink: 0 }}>
         <pre><code>const answer = 42;</code></pre>
