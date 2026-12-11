@@ -59,6 +59,9 @@ finished. The installed service definition is a runtime dependency for retention
 Relay + Web activate as one transaction. Newer product versions can cross chat
 protocol versions through the independent schema-1 maintenance channel. Devices
 can catch up individually, including after their chat link becomes incompatible.
+The v102 Relay can keep v100 Wrappers connected for chat while they catch up.
+Use application updates to queue an upgrade. The Wrapper waits for operations
+that would be interrupted, then installs and reconnects using the current protocol.
 An offline device with previously verified update permission can retain a
 device-scoped update intent at the Relay until it returns. Use the
 repository installers' immutable `releases/` plus atomic `current` switch; never
@@ -600,9 +603,9 @@ Quarantine is temporary transaction state, not another retained backup or Trash.
   migration transaction, restores matching pre-release data before an older
   wrapper is restarted, and verifies both engines' Work ownership backfills.
 
-Publish Relay/Web and Wrapper artifacts from the same tagged commit. The strict
-chat gate requires matching protocol versions. The maintenance channel remains
-available while devices catch up to the server. `setup-vps.sh` verifies that its
+Publish Relay/Web and Wrapper artifacts from the same tagged commit. Chat requires
+the current protocol or an explicitly supported Wrapper transition. The maintenance
+channel remains available while devices catch up to the server. `setup-vps.sh` verifies that its
 Web build matches the Relay. Protocol v102 uses this same flow. Activate Relay/Web
 together, upgrade each Wrapper through maintenance, then reload Web/PWA clients.
 

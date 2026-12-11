@@ -13,7 +13,9 @@ from starlette.websockets import WebSocketDisconnect
 
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
-from cc_remote.protocol import PROTOCOL_VERSION, Hello, deserialize, serialize
+from cc_remote.protocol import (
+    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, Hello, Interrupt, deserialize, serialize,
+)
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
 from cc_remote.relay import server
 from cc_remote.relay.devices import DeviceStore
@@ -157,6 +159,89 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
+def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
+    server._pair_limiter.reset()
+    cfg = _cfg(tmp_path)
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        code = client.post("/api/devices/pairing").json()["code"]
+        paired = client.post("/api/devices/pair", json={
+            "code": code, "label": "old device", "platform": "linux", "hostname": "legacy",
+        }).json()
+        machine_id = paired["machine_id"]
+        headers = {"authorization": f"Bearer {paired['token']}", "x-cc-remote-version": "6.0.1"}
+        browser_url = f"wss://remote.example/ws?machine={machine_id}"
+        browser_headers = {"origin": cfg.public_origin}
+
+        with client.websocket_connect("/ws", headers=headers) as wrong_device:
+            wrong_device.send_text(serialize(Hello(v=100, role="wrapper", machine_id="other-device")))
+            assert wrong_device.receive_json()["code"] == "protocol"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                wrong_device.receive_text()
+            assert closed.value.code == 1008
+
+        with client.websocket_connect("/ws", headers=headers) as wrapper:
+            wrapper.send_text(serialize(Hello(
+                v=100, role="wrapper", machine_id=machine_id, wrapper_generation="old", state="running",
+            )))
+            _wait_for_device_online(client, machine_id)
+            with client.websocket_connect(browser_url, headers=browser_headers) as outdated_browser:
+                outdated_browser.send_text(serialize(Hello(v=100, role="client")))
+                assert outdated_browser.receive_json()["code"] == "protocol"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    outdated_browser.receive_text()
+                assert closed.value.code == 4406
+
+            with client.websocket_connect(browser_url, headers=browser_headers) as browser:
+                browser.send_text(serialize(Hello(role="client", client_id="browser", cursors={"session": 5})))
+                hello = wrapper.receive_json()
+                assert (hello["v"], hello["type"], hello["cursors"]) == (100, "hello", {"session": 5})
+                assert client.get("/api/devices").json()["devices"][0]["compatibility"]["chat_compatible"] is True
+
+                question = AskUser(v=100, sid="session", ask_id="question", question="Continue?",
+                                   options=[{"label": "Yes"}, {"label": "No"}])
+                wrapper.send_text(serialize(Delta(v=100, sid="session", message_id="message", text="working")))
+                wrapper.send_text(serialize(question))
+                received = []
+                for _ in range(3):
+                    frame = deserialize(browser.receive_text())
+                    if frame.type != "wrapper_reconnected":
+                        received.append(frame)
+                    if len(received) == 2:
+                        break
+                assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
+                assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
+
+                browser.send_text(serialize(AnswerQuestion(
+                    sid="session", ask_id="question", answer="Yes", cmd_id="answer",
+                )))
+                browser.send_text(serialize(Interrupt(sid="session", cmd_id="stop")))
+                answer, interrupt = wrapper.receive_json(), wrapper.receive_json()
+                assert (answer["v"], answer["type"], answer["answer"], answer["client_id"]) == (
+                    100, "answer_question", "Yes", "browser",
+                )
+                assert (interrupt["v"], interrupt["type"], interrupt["sid"]) == (100, "interrupt", "session")
+
+            wrapper.send_text(serialize(Delta(sid="session", message_id="wrong-wire", text="drop")))
+            error = wrapper.receive_json()
+            assert (error["v"], error["code"]) == (100, "protocol")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                wrapper.receive_text()
+            assert closed.value.code == 4406
+
+        from cc_remote import __version__
+
+        headers["x-cc-remote-version"] = __version__
+        with client.websocket_connect("/ws", headers=headers) as wrapper:
+            wrapper.send_text(serialize(Hello(role="wrapper", machine_id=machine_id)))
+            _wait_for_device_online(client, machine_id)
+            with client.websocket_connect(browser_url, headers=browser_headers) as browser:
+                browser.send_text(serialize(Hello(role="client", client_id="browser")))
+                assert wrapper.receive_json()["v"] == PROTOCOL_VERSION
+            assert "compatibility" not in client.get("/api/devices").json()["devices"][0]
+
+
 def test_browser_pairs_lists_renames_and_revokes_dynamic_wrapper(tmp_path):
     server._pair_limiter.reset()
     cfg = _cfg(tmp_path)
@@ -211,7 +296,9 @@ def test_browser_pairs_lists_renames_and_revokes_dynamic_wrapper(tmp_path):
         assert client.get("/api/machines").json()["machines"] == []
 
 
-def test_revoke_during_wrapper_hello_prevents_late_registration(tmp_path):
+@pytest.mark.parametrize("wire_protocol", [PROTOCOL_VERSION, 100])
+def test_revoke_during_wrapper_hello_prevents_late_registration(tmp_path, monkeypatch, wire_protocol):
+    monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
     cfg = _cfg(tmp_path)
     with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
@@ -232,10 +319,10 @@ def test_revoke_during_wrapper_hello_prevents_late_registration(tmp_path):
             # not exist until its hello. Revoking in this gap must still win.
             assert client.delete(f"/api/devices/{machine_id}").status_code == 200
             wrapper.send_text(serialize(Hello(
-                role="wrapper", machine_id=machine_id,
+                v=wire_protocol, role="wrapper", machine_id=machine_id,
                 wrapper_generation="late-generation", state="idle",
             )))
-            error = deserialize(wrapper.receive_text())
+            error = deserialize(wrapper.receive_text(), wire_protocol=wire_protocol)
             assert error.type == "error"
             assert error.message == "wrapper credential has been revoked"
             with pytest.raises(WebSocketDisconnect):

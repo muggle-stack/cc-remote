@@ -89,7 +89,7 @@ const WorkDashboardSheet = lazy(() => import("./components/WorkDashboardSheet").
 import type { HookDraft, SkillDraft } from "./components/CapabilitiesSheet";
 import { TerminalControl, TerminalControlPlaceholder } from "./components/TerminalControl";
 import { DeviceSheet, type PairingState, type RemoteDevice } from "./components/DeviceSheet";
-import { deviceVersionNotice } from "./device-version";
+import { deviceProtocolBlocked, deviceVersionNotice } from "./device-version";
 import { EngineSelector } from "./components/EngineSelector";
 import {
   claudeProfileIdForSession,
@@ -6481,9 +6481,6 @@ export default function App() {
   const activeDevice = remoteDevices.find(
     (device) => device.machine_id === machineId);
   const versionNotice = deviceVersionNotice(activeDevice?.compatibility);
-  const compatibleVersionNotice = activeDevice?.compatibility
-    && activeDevice.compatibility.wrapper_protocol === activeDevice.compatibility.relay_protocol
-    ? versionNotice : null;
   const activeDeviceOnline = state.connState === "connected" && state.wrapperOnline;
   // A native client can advance the transcript without a wrapper-owned turn.
   // Present that mirrored activity as running in every status surface while
@@ -6680,7 +6677,7 @@ export default function App() {
             </div>
             <div className="sub">{space === "work" ? "私有工作区 · " : ""}{focusedNativeSessionId ? `session ${shortSessionId(focusedEngine, focusedNativeSessionId)}` : "connected"}</div>
           </div>
-          <HeaderFeedback versionNotice={versionNotice} versionBlocked={!!versionNotice && !compatibleVersionNotice}
+          <HeaderFeedback versionNotice={versionNotice} versionBlocked={deviceProtocolBlocked(activeDevice?.compatibility)}
             engineConnectionError={focusedEngine === "dsh" ? dshConnectionError : null}
             pageReload={{ onReload: webUpdate.reload, updating: webUpdate.updating, message: webUpdate.message }}
             maintenance={maintenanceFeedback}

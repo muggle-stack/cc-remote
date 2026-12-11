@@ -47,9 +47,33 @@ MAX_NAMED_WRAPPERS = 256
 WRAPPER_LIMIT_CLOSE_CODE = 1013
 WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
+# v100 and v102 have the same client command schemas. The v102 additions
+# (STL preview values and the queue wait reason) are Wrapper-to-browser only,
+# so v100 events are a subset of the current decoder. Review both directions
+# before adding another pair.
+LEGACY_WRAPPER_PROTOCOLS = {102: frozenset({100})}
+
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
 WrapperAuthorizer = Callable[[str], Awaitable[bool]]
+
+
+def _wrapper_hello_wire_protocol(raw: str) -> int:
+    try:
+        hello = json.loads(raw)
+    except ValueError:
+        return PROTOCOL_VERSION
+    if isinstance(hello, dict) and hello.get("type") == "hello" and hello.get("role") == "wrapper":
+        version = hello.get("v")
+        if type(version) is int and version in LEGACY_WRAPPER_PROTOCOLS.get(PROTOCOL_VERSION, ()):
+            return version
+    return PROTOCOL_VERSION
+
+
+def _serialize_for_wrapper(msg, wire_protocol: int) -> str:
+    if wire_protocol != PROTOCOL_VERSION:
+        msg = msg.model_copy(update={"v": wire_protocol})
+    return serialize(msg)
 
 
 class RelayHub:
@@ -78,6 +102,7 @@ class RelayHub:
         # wrapper send after that point.
         self._wrapper_send_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._wrapper_versions: OrderedDict[str, dict] = OrderedDict()
+        self._legacy_wrapper_protocols: dict[str, int] = {}
 
     def _wrapper_send_lock_for(self, machine_id: str) -> asyncio.Lock:
         # Hold a strong reference through acquire/release (including waiters).
@@ -104,7 +129,10 @@ class RelayHub:
         info = self._wrapper_versions.get(machine_id)
         if info and (info["wrapper_protocol"] != PROTOCOL_VERSION
                      or info["wrapper_version"] != __version__):
-            return {"compatibility": dict(info)}
+            compatibility = dict(info)
+            if info["wrapper_protocol"] in LEGACY_WRAPPER_PROTOCOLS.get(PROTOCOL_VERSION, ()):
+                compatibility["chat_compatible"] = True
+            return {"compatibility": compatibility}
         return {}
 
     @property
@@ -201,11 +229,14 @@ class RelayHub:
     ) -> None:
         announced = False
         machine_id: str | None = None
+        wire_protocol = PROTOCOL_VERSION
         try:
             while True:
                 raw = await ws.receive_text()
+                if not announced:
+                    wire_protocol = _wrapper_hello_wire_protocol(raw)
                 try:
-                    msg = deserialize(raw)
+                    msg = deserialize(raw, wire_protocol=wire_protocol)
                 except ProtocolError as e:
                     log.warning("bad frame from wrapper", error=str(e))
                     mismatch = "protocol version mismatch" in str(e)
@@ -231,11 +262,11 @@ class RelayHub:
                         except (ValueError, TypeError, AttributeError):
                             pass
                     try:
-                        await ws.send_text(serialize(Error(
+                        await ws.send_text(_serialize_for_wrapper(Error(
                             code=ERR_PROTOCOL,
                             message="wrapper protocol upgrade required"
                             if mismatch else "invalid wrapper protocol frame",
-                        )))
+                        ), wire_protocol))
                         await ws.close(
                             code=(PROTOCOL_MISMATCH_CLOSE_CODE
                                   if mismatch else PROTOCOL_ERROR_CLOSE_CODE),
@@ -248,10 +279,10 @@ class RelayHub:
                 if not announced:
                     if msg.type != "hello" or getattr(msg, "role", None) != "wrapper":
                         try:
-                            await ws.send_text(serialize(Error(
+                            await ws.send_text(_serialize_for_wrapper(Error(
                                 code=ERR_PROTOCOL,
                                 message="first frame must be a wrapper hello",
-                            )))
+                            ), wire_protocol))
                             await ws.close(
                                 code=PROTOCOL_ERROR_CLOSE_CODE,
                                 reason=PROTOCOL_ERROR_CLOSE_REASON,
@@ -263,10 +294,10 @@ class RelayHub:
                     if (expected_machine_id is not None
                             and machine_id != expected_machine_id):
                         try:
-                            await ws.send_text(serialize(Error(
+                            await ws.send_text(_serialize_for_wrapper(Error(
                                 code=ERR_PROTOCOL,
                                 message="wrapper credential is not valid for this machine",
-                            )))
+                            ), wire_protocol))
                             await ws.close(code=1008, reason="machine not authorized")
                         except Exception:
                             pass
@@ -283,12 +314,14 @@ class RelayHub:
                                 self._wrapper_ws = ws
                             else:
                                 self._wrappers[machine_id] = ws
+                            if wire_protocol != PROTOCOL_VERSION:
+                                self._legacy_wrapper_protocols[machine_id] = wire_protocol
                     if over_capacity:
                         try:
-                            await ws.send_text(serialize(Error(
+                            await ws.send_text(_serialize_for_wrapper(Error(
                                 code=ERR_BUSY,
                                 message=WRAPPER_LIMIT_CLOSE_REASON,
-                            )))
+                            ), wire_protocol))
                             await ws.close(
                                 code=WRAPPER_LIMIT_CLOSE_CODE,
                                 reason=WRAPPER_LIMIT_CLOSE_REASON,
@@ -298,10 +331,10 @@ class RelayHub:
                         return
                     if current is not None:
                         try:
-                            await ws.send_text(serialize(Error(
+                            await ws.send_text(_serialize_for_wrapper(Error(
                                 code=ERR_WRAPPER_ALREADY_CONNECTED,
                                 message=f"wrapper {machine_id!r} is already connected",
-                            )))
+                            ), wire_protocol))
                             await ws.close(code=1008)
                         except Exception:
                             pass
@@ -314,18 +347,20 @@ class RelayHub:
                     if (authorize_machine is not None
                             and not await authorize_machine(machine_id)):
                         try:
-                            await ws.send_text(serialize(Error(
+                            await ws.send_text(_serialize_for_wrapper(Error(
                                 code=ERR_PROTOCOL,
                                 message="wrapper credential has been revoked",
-                            )))
+                            ), wire_protocol))
                             await ws.close(code=1008, reason="device revoked")
                         except Exception:
                             pass
                         return
                     log.info("wrapper connected", machine_id=machine_id)
-                    self.remember_wrapper_version(machine_id, PROTOCOL_VERSION,
+                    self.remember_wrapper_version(machine_id, wire_protocol,
                                                   getattr(ws, "headers", {}).get("x-cc-remote-version"))
                 assert machine_id is not None
+                if wire_protocol != PROTOCOL_VERSION:
+                    msg = msg.model_copy(update={"v": PROTOCOL_VERSION})
                 await self._on_wrapper_msg(msg, machine_id)
         except WebSocketDisconnect:
             pass
@@ -415,6 +450,7 @@ class RelayHub:
                 self._wrapper_ws = None
             else:
                 self._wrappers.pop(machine_id, None)
+            self._legacy_wrapper_protocols.pop(machine_id, None)
         log.warning("wrapper disconnected", machine_id=machine_id)
         await self._broadcast(WrapperDisconnected(), machine_id)
 
@@ -572,6 +608,7 @@ class RelayHub:
             async with self._lock:
                 current = self._clients_for(machine_id).get(client_id) is conn
                 wrapper = self._wrapper_for(machine_id)
+                wire_protocol = self._legacy_wrapper_protocols.get(machine_id, PROTOCOL_VERSION)
             if not current:
                 return False
             if wrapper is None:
@@ -586,7 +623,7 @@ class RelayHub:
                     return False
                 return True
             try:
-                await wrapper.send_text(serialize(msg))
+                await wrapper.send_text(_serialize_for_wrapper(msg, wire_protocol))
             except Exception as e:
                 log.warning("forward to wrapper failed", error=str(e))
                 try:

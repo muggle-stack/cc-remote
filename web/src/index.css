@@ -1324,6 +1324,7 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .device-presence.online{ color:color-mix(in srgb,var(--ok) 75%,var(--dim)); }
 .device-presence.online::before{ background:currentColor; }
 .device-list article>.device-error{ margin:0 12px 12px; }
+.device-list article>.device-version-note{ margin:0 15px 12px; color:var(--dim); font-size:12px; }
 .device-rename{ display:flex; flex-wrap:wrap; gap:7px; padding:0 12px 12px; }
 .device-rename input{ flex:1; min-width:100px; padding:7px 9px; border:1px solid var(--accent-line); border-radius:8px; color:var(--text); background:var(--raised); }
 .device-rename button{ padding:6px 9px; border:0; border-radius:7px; color:var(--dim); background:var(--raised); font-size:11px; }
