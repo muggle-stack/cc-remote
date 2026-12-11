@@ -1,40 +1,54 @@
 import assert from "node:assert/strict";
 import { probeSessionIdentity } from "../src/session-auth.ts";
-import { clearAccountPinnedTurns, readPinnedTurns, turnPinScope } from "../src/turn-pins.ts";
+import { migrateLegacyPins, samePinSource } from "../src/turn-pins.ts";
 
-const scope = (account: string | null) => turnPinScope("desktop", "code", "claude", "chat-id", account);
+const source = { machine_id: "desktop", space: "code", engine: "claude", session_id: "chat-id" } as const;
+const key = (account: string | null) => (account === null ? "ccr:pinned-qa:v1:" : `ccr:pinned-qa:v2:${JSON.stringify(account)}:`)
+  + JSON.stringify([source.machine_id, source.space, source.engine, source.session_id]);
 const bookmark = {
   key: "turn-id", ids: ["turn-id"], prompt: "Pinned question", reply: "Pinned answer", done: true,
   promptTruncated: false, answerTruncated: false,
 };
-assert.equal(scope(null), 'ccr:pinned-qa:v1:["desktop","code","claude","chat-id"]',
-  "the original shared-password bookmarks keep their storage key");
 const storage = {
-  [scope(null)]: JSON.stringify([bookmark]),
-  [scope("alice")]: JSON.stringify([bookmark]),
-  getItem(key: string) { return (Reflect.get(this, key) as string | undefined) ?? null; },
-  removeItem(key: string) { Reflect.deleteProperty(this, key); },
-};
+  [key(null)]: JSON.stringify([bookmark]),
+  [key("alice")]: JSON.stringify([bookmark]),
+  [key("bob")]: JSON.stringify([bookmark]),
+  getItem(name: string) { return (Reflect.get(this, name) as string | undefined) ?? null; },
+  removeItem(name: string) { Reflect.deleteProperty(this, name); },
+} as unknown as Storage;
 
-const loggedOut = await probeSessionIdentity(async () => ({ ok: false, status: 401 }), 100);
-assert.deepEqual(loggedOut, { status: "unauthorized" });
-assert.deepEqual(readPinnedTurns(null, storage), []);
-
+assert.deepEqual(await probeSessionIdentity(async () => ({ ok: false, status: 401 }), 100), { status: "unauthorized" });
 const sameUser = await probeSessionIdentity(async () => ({
   ok: true, status: 200, json: async () => ({ username: "alice" }),
 }), 100);
-assert.ok(sameUser.status === "authenticated" && sameUser.username !== undefined);
-assert.deepEqual(readPinnedTurns(scope(sameUser.username), storage), [bookmark]);
-assert.deepEqual(readPinnedTurns(scope("bob"), storage), [], "named accounts must have independent bookmarks");
-
-const sharedLogin = await probeSessionIdentity(async () => ({
-  ok: true, status: 200, json: async () => ({ username: null }),
-}), 100);
-assert.deepEqual(sharedLogin, { status: "authenticated", username: null });
-assert.deepEqual(readPinnedTurns(scope(null), storage), [bookmark]);
+assert.deepEqual(sameUser, { status: "authenticated", username: "alice" });
 assert.deepEqual(await probeSessionIdentity(async () => ({ ok: true, status: 200 }), 100),
-  { status: "authenticated", username: undefined }, "an unverified account must not inherit the shared-password bookmarks");
+  { status: "authenticated", username: undefined }, "an unverified account cannot import shared bookmarks");
 
-clearAccountPinnedTurns("alice", storage);
-assert.deepEqual(readPinnedTurns(scope("alice"), storage), []);
-assert.deepEqual(readPinnedTurns(scope(null), storage), [bookmark]);
+const oldFetch = globalThis.fetch;
+try {
+  let attempts = 0;
+  globalThis.fetch = async (url, options) => {
+    attempts++;
+    assert.equal(url, "/api/pinned-turns");
+    assert.equal(new Headers(options?.headers).get("X-CC-Remote-Pin-Account"), "%22alice%22");
+    assert.deepEqual(JSON.parse(String(options?.body)), { source: { ...source, title: "" }, snapshot: bookmark, importing: true });
+    if (attempts === 1) return Response.json({}, { status: 409 });
+    // A delete tombstone is an acknowledged migration too.
+    return Response.json({ pin: null });
+  };
+  assert.equal(await migrateLegacyPins("alice", new AbortController().signal, storage), false);
+  assert.equal(storage.getItem(key("alice")), JSON.stringify([bookmark]));
+  assert.equal(await migrateLegacyPins("alice", new AbortController().signal, storage), true);
+  assert.equal(storage.getItem(key("alice")), null);
+  assert.equal(storage.getItem(key("bob")), JSON.stringify([bookmark]));
+  assert.equal(storage.getItem(key(null)), JSON.stringify([bookmark]));
+  assert.equal(attempts, 2);
+} finally {
+  globalThis.fetch = oldFetch;
+}
+
+assert.ok(samePinSource(source, source));
+assert.ok(!samePinSource(source, { ...source, engine: "codex" }));
+assert.ok(!samePinSource(source, { ...source, session_id: "another-session" }));
+assert.ok(!samePinSource(source, { ...source, machine_id: "another-machine" }));

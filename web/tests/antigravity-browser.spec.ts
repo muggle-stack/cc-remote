@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { PROTOCOL_VERSION, type AntigravityOption, type NativeCommandInfo } from "../src/protocol";
+import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
 
 const sid = "agy@native-session";
 const messageReceiver = "codex-receiver";
@@ -504,6 +505,7 @@ test("Gemini preserves a goal draft when the selected workspace refuses a new se
 
 test("a session message opens its original Gemini Code session", async ({ page }) => {
   const relay = await mockRelay(page, true, true);
+  await mockPinnedTurnsApi(page);
   await page.goto("/");
   const source = page.getByRole("button", { name: /来自会话.*Gemini session/ });
   await expect(source).toBeEnabled();
