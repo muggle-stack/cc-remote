@@ -613,11 +613,6 @@ def service_files(row: dict) -> set[Path]:
                     "symlinked service directory requires explicit retention inventory")
             files.update(Path(parent) / name for name in names)
             require(len(files) <= 8192, "service dependency scan exceeds bound")
-    if profile := row.get('linux_service'):
-        from deploy.linux_service import config_files, validate
-        validate(profile)
-        files.update(config_files(Path(profile['supervisor_config'])))
-        files.update(Path(profile[key]) for key in ('env_file', 'device_file') if Path(profile[key]).exists())
     return files
 
 
@@ -700,7 +695,8 @@ def native_configuration_dependencies(row: dict, candidates: list[Path]) -> list
 def inspect_service_files(files: set[Path], candidates: list[Path], *,
                           observed_inputs: dict[Path, bytes] | None = None,
                           approved_inputs: frozenset[Path] = frozenset(),
-                          environment_inputs: frozenset[Path] = frozenset()) -> list[str]:
+                          environment_inputs: frozenset[Path] = frozenset(),
+                          supervisor_configs: tuple[Path, ...] = ()) -> list[str]:
     """Read literal commands without sourcing shell or running a service.
 
     The observed bytes keep approval and discovery on the same observation.
@@ -851,7 +847,7 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
             raw = observed_inputs[path]
             if not raw:
                 return b""
-        if not environment and path.suffix == ".plist":
+        if not environment and path not in supervisor_configs and path.suffix == ".plist":
             value = plistlib.loads(raw)
             inspect_plist(value, approved)
             raw = json.dumps(value, default=str).encode()

@@ -282,6 +282,77 @@ def test_review_tracks_a_retargeted_unit_alias_in_its_previous_scope(site):
         retention.service_dependencies(context, [old])
 
 
+@pytest.mark.parametrize('change', ['global', 'add-include', 'remove-include', 'retarget-include',
+                                    'quoted-include-name', 'optional-env', 'legacy-review',
+                                    'unrelated', 'literal-after-change'])
+def test_supervisor_approval_covers_the_whole_configuration(site, monkeypatch, change):
+    from deploy import linux_service
+
+    root, old, units, _, _, context, approve = site
+    supervisor = units.parent / 'supervisor'
+    supervisor.mkdir()
+    main = supervisor / 'supervisord.conf'
+    worker = supervisor / 'program-worker.conf'
+    extra = supervisor / 'program-extra.conf'
+    env = supervisor / 'wrapper.env'
+    current = supervisor / 'current.ini'
+    current.write_text('[program:helper]\ncommand=/usr/bin/true\n')
+    extra_pattern = " '*-extra.conf'" if change == 'quoted-include-name' else ''
+    worker.write_text(f"""[program:worker]
+command=/bin/sh -c 'exec "{old.parent}/$VERSION/payload"'
+autostart=false
+""")
+
+    def configure(version):
+        main.write_text(f'[supervisord]\nenvironment=VERSION="{version}"\n'
+                        f'\n[include]\nfiles=program-*.conf{extra_pattern}\n')
+
+    configure('current')
+    if change in {'remove-include', 'retarget-include'}:
+        extra.symlink_to(current)
+    context['linux_service'] = dict(manager='supervisor', name='worker', user='root', home=str(root),
+                                    service_file=str(worker), env_file=str(env), device_file=str(supervisor / 'device.json'),
+                                    supervisor_config=str(main))
+    monkeypatch.setattr(linux_service, 'trusted', lambda _: None)
+    reviewed = approve()
+    assert retention.service_dependencies(reviewed, [old]) == []
+
+    if change == 'unrelated':
+        (units / 'unrelated.service').write_text('[Service]\nExecStart=/usr/bin/true\n')
+        assert retention.service_dependencies(reviewed, [old]) == []
+        return
+    if change == 'literal-after-change':
+        configure(old.name)
+        alias = supervisor / 'runtime'
+        alias.symlink_to(old)
+        worker.write_text(f'[program:worker]\ncommand=/usr/bin/cat {alias}/payload\n')
+        assert retention.service_dependencies(reviewed, [old]) == [str(old)]
+        return
+    if change == 'global':
+        configure(old.name)
+    elif change == 'add-include':
+        extra.symlink_to(current)
+    elif change == 'quoted-include-name':
+        extra.with_name("'program-extra.conf'").symlink_to(current)
+    elif change == 'remove-include':
+        extra.unlink()
+    elif change == 'retarget-include':
+        replacement = supervisor / 'replacement.ini'
+        replacement.write_bytes(current.read_bytes())
+        extra.unlink()
+        extra.symlink_to(replacement)
+    elif change == 'optional-env':
+        env.write_text(f'VERSION={old.name}\n')
+    else:
+        path = root / reviews.REVIEW
+        previous = json.loads(path.read_text())
+        previous['snapshot'].pop('supervisor_inputs', None)
+        path.write_text(json.dumps(previous))
+
+    with pytest.raises(ValueError, match='indirect service command'):
+        retention.service_dependencies(reviewed, [old])
+
+
 @pytest.mark.parametrize('command', ['{script}', '/bin/sh {script}'])
 def test_new_direct_script_retains_a_release_named_in_the_script(site, command):
     _, old, units, _, _, _, approve = site

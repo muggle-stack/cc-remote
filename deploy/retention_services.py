@@ -32,6 +32,8 @@ class ServiceObservation:
     references: set[Path]
     inputs: dict[Path, bytes]
     records: dict[Path, dict]
+    supervisor_configs: tuple[Path, ...]
+    supervisor_inputs: list[Path]
 
 
 def observe(path: Path, limit: int) -> tuple[dict, bytes, list[Path]]:
@@ -94,12 +96,23 @@ def environment_files(path: Path, raw: bytes, *, home: Path | None = None) -> li
     return result
 
 
+def supervisor_files(context: dict) -> tuple[tuple[Path, ...], list[Path]]:
+    profile = context.get('linux_service')
+    if not profile:
+        return (), []
+    from deploy.linux_service import config_files, validate
+    validate(profile)
+    configs = config_files(Path(profile['supervisor_config']), preserve_aliases=True)
+    return tuple(configs), [Path(profile[key]) for key in ('env_file', 'device_file')]
+
+
 def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]) -> ServiceObservation:
     definitions = retention.service_files(context)
     home = Path(context['home'])
-    profile = context.get('linux_service')
-    environment = ({Path(profile[key]) for key in ('env_file', 'device_file')} & definitions
-                   if profile else set())
+    supervisor_configs, supervisor_environment = supervisor_files(context)
+    definitions.update(supervisor_configs)
+    # Record absence as well, so creating an optional input invalidates the review.
+    environment = set(supervisor_environment) - set(supervisor_configs)
     definitions -= environment
     markers = [(p, os.fsencode(p)) for p in candidates]
     references, inputs, records = set(), {}, {}
@@ -151,7 +164,8 @@ def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]
                     extra_paths_seen.add(dependency)
                     retention.require(len(extra_paths_seen) <= 8192, 'extra file path discovery exceeds limit')
                     references.update(map(Path, retention.service_path_dependencies(dependency, candidates)))
-    return ServiceObservation(definitions, environment, environments, references, inputs, records)
+    return ServiceObservation(definitions, environment, environments, references, inputs, records,
+                              supervisor_configs, [*supervisor_configs, *supervisor_environment])
 
 
 def systemd_unit_family(name: str) -> str | None:
@@ -229,7 +243,8 @@ def systemd_scopes(definitions: set[Path], current: dict[Path, dict],
         yield scope
 
 
-def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra_files: set[Path]) -> frozenset[Path]:
+def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra_files: set[Path],
+                    reviewed_supervisor: object) -> frozenset[Path]:
     same = {path for path, record in observed.records.items() if saved.get(path) == record}
     # Schema 1 declares extra files for the whole review. An opaque command
     # can reach them through a relative path, a sourced script or variables.
@@ -244,10 +259,17 @@ def approved_inputs(observed: ServiceObservation, saved: dict[Path, dict], extra
     for scope in systemd_scopes(known_definitions, observed.records, saved):
         if not scope <= unchanged:
             blocked.update(scope)
+    # Supervisor merges one shared configuration in include order. An unchanged
+    # program can inherit different settings from any member of the tree.
+    if observed.supervisor_inputs and (
+        reviewed_supervisor != [str(path) for path in observed.supervisor_inputs]
+        or not same.issuperset(observed.supervisor_inputs)
+    ):
+        blocked.update(observed.supervisor_inputs)
     approved = unchanged - blocked
     unapproved_environment = {env for unit in observed.definitions - approved
                               for env in observed.unit_environment.get(unit, ())}
-    return frozenset(approved | ((observed.environment & same) - unapproved_environment))
+    return frozenset(approved | ((observed.environment & same) - unapproved_environment - blocked))
 
 
 def draft(root: Path, context: dict, *, protected_paths: list[str], extra_files: list[str], note: str) -> dict:
@@ -257,9 +279,12 @@ def draft(root: Path, context: dict, *, protected_paths: list[str], extra_files:
     retention.require(all(p == os.path.normpath(p) for p in extra_files),
                       'review inputs must be normalized')
     observed = observe_inputs(context, set(map(Path, extra_files)), [])
+    snapshot = {'files': {str(path): record for path, record in observed.records.items()}}
+    if observed.supervisor_inputs:
+        snapshot['supervisor_inputs'] = list(map(str, observed.supervisor_inputs))
     return {'schema': 1, 'status': 'draft', 'installation_root': str(root), 'home': context['home'],
             'protected_paths': protected_paths, 'extra_files': extra_files,
-            'note': note, 'snapshot': {'files': {str(path): record for path, record in observed.records.items()}}}
+            'note': note, 'snapshot': snapshot}
 
 
 def referenced_candidates(references: set[Path] | list[Path], candidates: list[Path]) -> set[str]:
@@ -301,7 +326,11 @@ def dependencies(context: dict, candidates: list[Path]) -> list[str]:
     home = context.get('home')
     review = cleanup.absolute_path(context['review']) if context.get('review') else None
     if review is None or not (review.exists() or review.is_symlink()):
-        return retention.inspect_service_files(retention.service_files(context), candidates)
+        files = retention.service_files(context)
+        configs, environment = supervisor_files(context)
+        files.update(configs)
+        files.update(path for path in environment if path.exists())
+        return retention.inspect_service_files(files, candidates, supervisor_configs=configs)
     pins, digest = read_review(review, home)
     extra_files = set(map(Path, pins['extra_files']))
     observed = observe_inputs(context, extra_files, candidates)
@@ -310,13 +339,16 @@ def dependencies(context: dict, candidates: list[Path]) -> list[str]:
     for entries in (snapshot.get('files', {}) if isinstance(snapshot, dict) else {}, pins.get('runtime_inputs', {})):
         if isinstance(entries, dict):
             saved.update({Path(path): record for path, record in entries.items() if isinstance(record, dict)})
-    approved = approved_inputs(observed, saved, extra_files)
+    reviewed_supervisor = snapshot.get('supervisor_inputs') if isinstance(snapshot, dict) else None
+    approved = approved_inputs(observed, saved, extra_files, reviewed_supervisor)
     found = referenced_candidates(observed.references, candidates)
     # Login scopes group existing processes and cannot start a dormant command.
     units = {p for p in observed.definitions if not p.name.endswith('.scope') and not p.parent.name.endswith('.scope.d')}
+    units.update(observed.supervisor_configs)
     found.update(retention.inspect_service_files(units | observed.environment, candidates, observed_inputs=observed.inputs,
                                                  approved_inputs=approved,
-                                                 environment_inputs=frozenset(observed.environment)))
+                                                 environment_inputs=frozenset(observed.environment),
+                                                 supervisor_configs=observed.supervisor_configs))
     for dependency in pins['protected_paths']:
         found.update(retention.service_path_dependencies(Path(dependency), candidates))
     retention.require(read_review(review, home)[1] == digest, 'service review changed during inspection')

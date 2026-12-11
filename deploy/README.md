@@ -253,6 +253,11 @@ approval for an opaque command requires those inputs, its service definition,
 drop-ins and environment files to match the review. For systemd this includes
 same-name definitions, aliases, template and instance overrides, prefix
 overrides and type-wide drop-ins for the unit type, including socket units.
+For Supervisor, it includes the main configuration, the ordered include files
+and their aliases, and the bound environment and device files, including
+recorded absences. An older review without this list still provides its
+explicit pins. Renew it if a Supervisor command still requires an opaque
+approval.
 When a declared input changes, cleanup can still proceed if the current
 dependencies can be resolved directly. Renew the review for remaining opaque
 commands. Keep the input list limited to files used by those commands. Running
