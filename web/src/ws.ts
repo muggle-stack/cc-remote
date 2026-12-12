@@ -88,6 +88,11 @@ const OUTBOX_MAX_BYTES = 64 * 1024 * 1024;
 // that can enter the 64 MiB aggregate outbox but can never cross the relay.
 const OUTBOX_MAX_FRAME_BYTES = 14 * 1024 * 1024;
 const MAX_REPLAY_SESSIONS = 128;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const HEARTBEAT_IDLE_LIMIT_MS = 45_000;
+const SOCKET_PROBE_TIMEOUT_MS = 3_000;
+const RECONNECT_BACKOFF_LIMIT_MS = 5_000;
+const TRANSPORT_CLOSE_CODES = new Set([1000, 1001, 1005, 1006]);
 const PROTOCOL_RELOAD_KEY = "cc-remote:protocol-reload";
 const PROTOCOL_RECOVERY_POLL_MS = 1000;
 const PROTOCOL_RECOVERY_TIMEOUT_MS = 120000;
@@ -240,9 +245,14 @@ export class RelayWs {
   > = {};
   private readonly clientId: string;
   private readonly url: string;
-  private backoff = 1;
+  private backoff = 1_000;
   private stopped = false;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private compatibleFrameSeen = false;
+  private lastFastReconnectAt = -Infinity;
+  private pendingReconnect: {
+    timer: ReturnType<typeof setTimeout>;
+    kind: "fast" | "backoff";
+  } | null = null;
   private protocolRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private protocolRecoveryStartedAt = 0;
   private protocolRecoveryGeneration = 0;
@@ -253,6 +263,7 @@ export class RelayWs {
   // Heartbeat: detect a HALF-OPEN link (dead TCP with no close event) and recover.
   private lastRecvAt = 0;
   private hbTimer: ReturnType<typeof setInterval> | null = null;
+  private socketProbeTimer: ReturnType<typeof setTimeout> | null = null;
   private pingSeq = 0;
   private wrapperGeneration: string | null = null;
   private lastGenerationChangeNotice: string | null = null;
@@ -274,12 +285,20 @@ export class RelayWs {
   }
 
   start(): void {
+    document.addEventListener("visibilitychange", this.onPageActivity);
+    window.addEventListener("pageshow", this.onPageActivity);
+    window.addEventListener("focus", this.onPageActivity);
+    window.addEventListener("online", this.onPageActivity);
     this.connect();
   }
 
   stop(): void {
     this.stopped = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    document.removeEventListener("visibilitychange", this.onPageActivity);
+    window.removeEventListener("pageshow", this.onPageActivity);
+    window.removeEventListener("focus", this.onPageActivity);
+    window.removeEventListener("online", this.onPageActivity);
+    this.cancelReconnect();
     this.cancelProtocolRecovery();
     this.stopHeartbeat();
     this.listReadRetries.clear();
@@ -294,24 +313,65 @@ export class RelayWs {
     ws?.close();
   }
 
-  // App-level heartbeat. The browser's WS onclose does NOT fire for a HALF-OPEN
-  // link (dead TCP with no FIN — common behind mobile NAT / TUN proxies), so the
-  // client would sit "connected" receiving nothing until a manual refresh (this
-  // is exactly the "只能强行刷新才能看到" symptom). Ping every 20s; if NO frame at
-  // all arrives for 45s (i.e. pongs stopped), force-close → onclose → reconnect.
+  private readonly onPageActivity = (): void => {
+    if (this.stopped) return;
+    if (document.hidden) {
+      this.cancelSocketProbe();
+      return;
+    }
+    const ws = this.ws;
+    if (ws?.readyState === WebSocket.OPEN) {
+      if (Date.now() - this.lastRecvAt >= SOCKET_PROBE_TIMEOUT_MS) this.probeOpenSocket(ws);
+    } else if (ws === null && this.pendingReconnect?.kind === "fast") {
+      this.connectFast();
+    }
+  };
+
+  // Background suspension can delay heartbeat timers while the socket stays open.
+  // Give an idle socket a fresh round trip before replacing it in the foreground.
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.lastRecvAt = Date.now();
     this.hbTimer = setInterval(() => {
       const ws = this.ws;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - this.lastRecvAt > 45000) { ws.close(); return; }
-      this.sendUntracked({ v: PROTOCOL_VERSION, type: "ping", n: ++this.pingSeq, ts: nowTs() });
-    }, 20000);
+      if (ws?.readyState !== WebSocket.OPEN || this.socketProbeTimer !== null) return;
+      if (!document.hidden && Date.now() - this.lastRecvAt > HEARTBEAT_IDLE_LIMIT_MS) {
+        this.probeOpenSocket(ws);
+      } else {
+        this.sendHeartbeat();
+      }
+    }, HEARTBEAT_INTERVAL_MS);
   }
 
   private stopHeartbeat(): void {
-    if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
+    if (this.hbTimer !== null) { clearInterval(this.hbTimer); this.hbTimer = null; }
+    this.cancelSocketProbe();
+  }
+
+  private sendHeartbeat(): void {
+    this.sendUntracked({ v: PROTOCOL_VERSION, type: "ping", n: ++this.pingSeq, ts: nowTs() });
+  }
+
+  private probeOpenSocket(ws: WebSocket): void {
+    if (this.socketProbeTimer !== null) return;
+    const sentAt = Date.now();
+    this.socketProbeTimer = setTimeout(() => {
+      this.socketProbeTimer = null;
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || document.hidden) return;
+      if (Date.now() - sentAt >= SOCKET_PROBE_TIMEOUT_MS * 2) {
+        // A timer that ran late may have resumed ahead of pending WebSocket events.
+        this.probeOpenSocket(ws);
+        return;
+      }
+      this.handleSocketClose(ws);
+    }, SOCKET_PROBE_TIMEOUT_MS);
+    this.sendHeartbeat();
+  }
+
+  private cancelSocketProbe(): void {
+    if (this.socketProbeTimer === null) return;
+    clearTimeout(this.socketProbeTimer);
+    this.socketProbeTimer = null;
   }
 
   /** Highest seq across all known sessions (used by the App's IDB persist). */
@@ -1901,11 +1961,10 @@ export class RelayWs {
     this.invalidatedListRefreshByScope.clear();
     this.invalidatedListScopeByRequest.clear();
     const ws = new WebSocket(this.url);
-    let compatibleFrameSeen = false;
+    this.compatibleFrameSeen = false;
     this.ws = ws;
     ws.onopen = () => {
       if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
-      this.backoff = 1;
       this.sendRecoveryPreamble();
       this.startHeartbeat();  // detect a half-open link and auto-recover
       this.cb.onConnState("connected");  // triggers sendListSessions
@@ -1914,7 +1973,7 @@ export class RelayWs {
       if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
       try {
         const decoded = JSON.parse(e.data) as ServerEvent;
-        if (!compatibleFrameSeen && decoded.type === "error"
+        if (!this.compatibleFrameSeen && decoded.type === "error"
             && decoded.code === "protocol" && !decoded.sid
             && !decoded.request_id && !decoded.msg_id) {
           // A mismatched relay sends this uncorrelated handshake error just
@@ -1923,9 +1982,11 @@ export class RelayWs {
           // even after the connection repairs itself.
           return;
         }
-        compatibleFrameSeen = true;
+        if (!this.compatibleFrameSeen) this.backoff = 1_000;
+        this.compatibleFrameSeen = true;
         this.protocolRejected = false;
         this.lastRecvAt = Date.now();  // any valid JSON frame proves the link is alive
+        this.cancelSocketProbe();
         // A real frame proves that this bundle and the relay agree. Clear the
         // one-shot mismatch guard so a future deployment may refresh once too.
         clearProtocolReloadMarker();
@@ -2325,31 +2386,43 @@ export class RelayWs {
       }
     };
     ws.onclose = (ev: CloseEvent) => {
-      if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
-      this.listReadRetries.clear();
-      if (this.ws === ws) this.ws = null;
-      this.stopHeartbeat();
-      if (ev.code === 4406) {
-        this.protocolRejected = true;
-        this.beginProtocolRecovery();
-        return;
-      }
-      if (ev.code === 1008) {
-        this.cb.onAuthFail?.();
-        return;
-      }
-      if (!this.stopped) {
-        // Browsers commonly hide an HTTP/WebSocket auth rejection behind 1006,
-        // especially during the opening handshake. Ask the HTTP session endpoint
-        // before retrying so an expired/revoked cookie cannot loop forever.
-        this.cb.onConnState("reconnecting");
-        void this.reconnectAfterSessionProbe();
-      }
+      if (socketGeneration !== this.connectionGeneration) return;
+      this.handleSocketClose(ws, ev.code);
     };
     ws.onerror = () => {
       if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
       /* onclose will follow */
     };
+  }
+
+  private handleSocketClose(ws: WebSocket, code?: number): void {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    this.stopHeartbeat();
+    this.listReadRetries.clear();
+    if (code === undefined) ws.close(); // Retire an unresponsive local socket.
+    if (code === 4406) {
+      this.protocolRejected = true;
+      this.beginProtocolRecovery();
+      return;
+    }
+    if (code === 1008) {
+      this.cb.onAuthFail?.();
+      return;
+    }
+
+    this.cb.onConnState("reconnecting");
+    const canReconnectFast = this.compatibleFrameSeen
+      && (code === undefined || TRANSPORT_CLOSE_CODES.has(code))
+      && Date.now() - this.lastFastReconnectAt >= RECONNECT_BACKOFF_LIMIT_MS;
+    if (canReconnectFast) {
+      // A new handshake validates the existing cookie at the relay. Allow one
+      // immediate retry for a proven link, then back off on a flapping link.
+      if (document.hidden) this.scheduleReconnect("fast");
+      else this.connectFast();
+    } else {
+      void this.reconnectAfterSessionProbe();
+    }
   }
 
   private beginProtocolRecovery(): void {
@@ -2436,12 +2509,26 @@ export class RelayWs {
     this.scheduleReconnect();
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, this.backoff * 1000);
-    this.backoff = Math.min(this.backoff * 2, 5);  // cap at 5s so reconnect recovers fast
+  private connectFast(): void {
+    this.cancelReconnect();
+    this.lastFastReconnectAt = Date.now();
+    this.connect();
+  }
+
+  private cancelReconnect(): void {
+    if (this.pendingReconnect === null) return;
+    clearTimeout(this.pendingReconnect.timer);
+    this.pendingReconnect = null;
+  }
+
+  private scheduleReconnect(kind: "fast" | "backoff" = "backoff"): void {
+    if (this.pendingReconnect !== null) return;
+    const timer = setTimeout(() => {
+      this.pendingReconnect = null;
+      if (kind === "fast") this.connectFast();
+      else this.connect();
+    }, this.backoff);
+    this.pendingReconnect = { timer, kind };
+    if (kind === "backoff") this.backoff = Math.min(this.backoff * 2, RECONNECT_BACKOFF_LIMIT_MS);
   }
 }

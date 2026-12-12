@@ -229,9 +229,10 @@ class FakeWebSocket {
 }
 
 Object.assign(globalThis, {
-  window: {
+  window: Object.assign(new EventTarget(), {
     location: { protocol: "http:", host: "relay.test" },
-  },
+  }),
+  document: Object.assign(new EventTarget(), { hidden: false }),
   WebSocket: FakeWebSocket,
 });
 
