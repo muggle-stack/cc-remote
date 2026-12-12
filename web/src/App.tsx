@@ -293,8 +293,11 @@ import {
 import {
   ENGINE_SPACES_KEY,
   LEGACY_SPACE_KEY,
+  readDeviceSurface,
   readEngineSpaces,
   rememberEngineSpace,
+  writeDeviceSurface,
+  type DeviceSurfacePreference,
 } from "./surface-preferences";
 import {
   activeTurnCandidateIds,
@@ -582,6 +585,8 @@ export default function App() {
   });
   const pinNavigationTarget = !pendingNotificationTarget && pinJump?.navigating ? pinJump.pin.source : null;
   const sessionNavigationTarget = pendingNotificationTarget ?? pinNavigationTarget;
+  const sessionNavigationTargetRef = useRef(sessionNavigationTarget);
+  sessionNavigationTargetRef.current = sessionNavigationTarget;
   const pendingNotificationTargetRef = useRef(pendingNotificationTarget);
   pendingNotificationTargetRef.current = pendingNotificationTarget;
   const [notificationListRevision, bumpNotificationListRevision] = useReducer(
@@ -836,9 +841,8 @@ export default function App() {
   const sessionListsBySurfaceRef = useRef<Record<string, SessionInfo[]>>({});
   const historySessionListsRef = useRef<Record<string, SessionInfo[]>>({});
   const deviceViewsRef = useRef(new DeviceViewCache());
-  useLayoutEffect(() => {
-    if (!authed) deviceViewsRef.current.clear();
-  }, [authed]);
+  const deviceSurfacesRef = useRef(new Map<string, DeviceSurfacePreference>());
+  const discoveredDevicesRef = useRef(false);
   const findMessageSession = (id: string) => resolveRelatedSession(id, focusedSid,
     [...state.sessions, ...Object.values(sessionListsBySurfaceRef.current).flat()]);
   // Cached lists are paint-only during a surface switch. A surface may choose
@@ -851,6 +855,27 @@ export default function App() {
   const preferredSurfaceFocusRef = useRef<{
     key: string; sid: string; resumeRequired?: boolean;
   } | null>(null);
+  useLayoutEffect(() => {
+    deviceViewsRef.current.clear();
+    deviceSurfacesRef.current.clear();
+    lastFocusBySurfaceRef.current = {};
+    discoveredDevicesRef.current = false;
+  }, [authed, pinAccount]);
+  const deviceSurfaceFor = useCallback((id: string) => (
+    deviceSurfacesRef.current.get(id)
+      ?? (pinAccount === undefined ? undefined : readDeviceSurface(localStorage, pinAccount, id))
+  ), [pinAccount]);
+  const openRememberedDevice = useCallback((id: string) => {
+    const surface = deviceSurfaceFor(id);
+    preferredSurfaceFocusRef.current = surface?.sid ? {
+      key: sessionScopeKey(id, surface.engine, surface.space), sid: surface.sid,
+    } : null;
+    if (surface) {
+      setEngine(surface.engine);
+      setSpace(surface.space);
+    }
+    setMachineId(id);
+  }, [deviceSurfaceFor]);
   const activeBtwByParentRef = useRef<Map<
     string, { requestId: string; sid: string }
   >>(new Map());
@@ -1032,14 +1057,22 @@ export default function App() {
     const departing = stateRef.current;
     const departingSession = departing.sessions.find(
       session => session.session_id === departing.focusedSid);
-    if (authed && remoteDevices.some(device => device.machine_id === previous)) {
+    if (authed && departingSession && remoteDevices.some(device => device.machine_id === previous)) {
       deviceViewsRef.current.remember(previous,
-        departingSession?.engine === "codex" || departingSession?.engine === "dsh" || departingSession?.engine === "antigravity"
-          ? departingSession.engine : "claude",
-        departingSession?.space === "work" ? "work" : "code", departing);
+        departingSession.engine ?? "claude",
+        departingSession.space ?? "code", departing);
     }
-    const restored = deviceViewsRef.current.get(
-      machineId, engineRef.current, spaceRef.current);
+    const scope = sessionScopeKey(machineId, engineRef.current, spaceRef.current);
+    const requested = preferredSurfaceFocusRef.current?.key === scope
+      ? preferredSurfaceFocusRef.current : null;
+    const cached = deviceViewsRef.current.get(machineId, engineRef.current, spaceRef.current);
+    const restored = cached && (!requested || cached.sid === requested.sid) ? cached : undefined;
+    const sid = restored?.sid ?? requested?.sid ?? lastFocusBySurfaceRef.current[scope];
+    // Engine effects must not send the destination's requests on the old socket.
+    wsLifecycleEpochRef.current += 1;
+    const departingWs = wsRef.current;
+    wsRef.current = null;
+    departingWs?.stop();
     previousMachineRef.current = machineId;
     panelViewsBySurfaceRef.current.clear();
     localStorage.setItem(MACHINE_KEY, machineId);
@@ -1067,10 +1100,8 @@ export default function App() {
     planProgressCacheRef.current.reset();
     sessionListsBySurfaceRef.current = deviceViewsRef.current.sessionLists(machineId);
     historySessionListsRef.current = { ...sessionListsBySurfaceRef.current };
-    preferredSurfaceFocusRef.current = restored ? {
-      key: sessionScopeKey(machineId, engineRef.current, spaceRef.current),
-      sid: restored.sid,
-      resumeRequired: true,
+    preferredSurfaceFocusRef.current = sid ? {
+      key: scope, sid, resumeRequired: !!restored,
     } : null;
     authoritativeSurfaceListsRef.current.clear();
     notificationListRequestRef.current = null;
@@ -1369,6 +1400,23 @@ export default function App() {
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
   const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
+  const devicePreferenceSid = visibleParentSid && !visibleParentSid.startsWith("tmp-")
+    && (focusedSession?.engine ?? "claude") === engine
+    && (focusedSession?.space ?? "code") === space
+    ? focusedSession?.session_id : undefined;
+  useEffect(() => {
+    if (!authed || !hasSelectedDevice || !ownsDeviceState || sessionNavigationTarget) return;
+    const saved = deviceSurfaceFor(machineId);
+    const sameSurface = saved?.engine === engine && saved.space === space;
+    const sid = devicePreferenceSid ?? (sameSurface ? saved.sid : undefined);
+    if (sameSurface && saved.sid === sid) return;
+    const surface = { engine, space, sid };
+    deviceSurfacesRef.current.set(machineId, surface);
+    if (pinAccount !== undefined) writeDeviceSurface(localStorage, pinAccount, machineId, surface);
+  }, [
+    authed, devicePreferenceSid, deviceSurfaceFor, engine, hasSelectedDevice,
+    machineId, ownsDeviceState, pinAccount, sessionNavigationTarget, space,
+  ]);
   const pinSourceTitle = (focusedSession?.summary || focusedSession?.first_prompt || "")
     .slice(0, 512).replace(/[\uD800-\uDBFF]$/, "");
   const pinSource = useMemo<PinSource | null>(() => visibleParentSid && !visibleParentSid.startsWith("tmp-")
@@ -1965,12 +2013,15 @@ export default function App() {
         if (cancelled) return validDevices;
         const available = validDevices.map((device) => device.machine_id);
         deviceViewsRef.current.retainMachines(available);
+        const selected = available.includes(machineId) ? machineId : available[0];
+        if (selected && (!discoveredDevicesRef.current || selected !== machineId)) {
+          discoveredDevicesRef.current = true;
+          if (!sessionNavigationTargetRef.current) openRememberedDevice(selected);
+          else if (selected !== machineId) setMachineId(selected);
+        }
         setRemoteDevices(validDevices);
         setDevicesLoadState("ready");
         setDevicePairing(payload.pairing ?? { enabled: false, expires_at: null });
-        if (available.length && !available.includes(machineId)) {
-          setMachineId(available[0]);
-        }
         return validDevices;
       } catch {
         if (!cancelled) setDevicesLoadState("error");
@@ -1987,7 +2038,7 @@ export default function App() {
       refreshDevicesRef.current = null;
       window.clearInterval(timer);
     };
-  }, [authed, machineId, state.connState, state.wrapperOnline]);
+  }, [authed, machineId, openRememberedDevice, state.connState, state.wrapperOnline]);
 
   useEffect(() => {
     const target = sessionNavigationTarget;
@@ -2235,15 +2286,16 @@ export default function App() {
       });
     }
   }, []);
+  useLayoutEffect(() => {
+    document.documentElement.setAttribute("data-space", space);
+  }, [space]);
   useEffect(() => {
-    document.documentElement.setAttribute("data-engine", engine);
     localStorage.setItem(ENGINE_KEY, engine);
     wsRef.current?.setSurface(engine, space);
     wsRef.current?.sendListSessions(engine, space);
     if (space === "work") wsRef.current?.sendGetWorkDashboard(engine);
   }, [engine, space]);
   useEffect(() => {
-    document.documentElement.setAttribute("data-space", space);
     localStorage.setItem(LEGACY_SPACE_KEY, space);
     spacesByEngineRef.current = rememberEngineSpace(
       spacesByEngineRef.current, engine, space);
@@ -7704,14 +7756,16 @@ export default function App() {
       <DeviceSheet open={deviceSheetOpen}
         currentId={machineId}
         devices={remoteDevices}
+        surfaceFor={id => id === machineId ? { engine, space } : deviceSurfaceFor(id)}
         pairing={devicePairing}
         onDevices={(nextDevices, nextPairing) => {
           setRemoteDevices(nextDevices);
           setDevicePairing(nextPairing);
         }}
         onSelect={(nextMachineId) => {
+          if (nextMachineId !== machineId && !confirmArtifactDiscard()) return;
           cancelPendingNotificationTarget();
-          if (nextMachineId !== machineId) setMachineId(nextMachineId);
+          if (nextMachineId !== machineId) openRememberedDevice(nextMachineId);
           setDeviceSheetOpen(false);
         }}
         onClose={() => setDeviceSheetOpen(false)} />

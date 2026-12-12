@@ -1317,9 +1317,16 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .device-main{ display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; flex:1; min-width:0; padding:15px 8px 15px 15px; border-radius:13px; text-align:left; }
 .device-glyph{ display:grid; place-items:center; width:32px; height:32px; flex:none; border-radius:9px; color:var(--dim); background:var(--raised); }
 .device-main>span:nth-child(2){ display:flex; min-width:0; flex-direction:column; gap:4px; }
+.device-name-line{ display:flex; align-items:baseline; gap:5px; min-width:0; }
 .device-main b,.device-main small{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.device-main b{ font-size:14px; font-weight:var(--font-weight-600); }
+.device-main b{ min-width:0; font-size:14px; font-weight:var(--font-weight-600); }
 .device-main small{ color:var(--dim); font-size:10.5px; }
+.device-engine-label{ flex:none; color:var(--dim); font-size:12px; font-weight:var(--font-weight-500); white-space:nowrap; }
+.device-engine-label>span{ color:var(--dim); }
+.device-engine-label.claude{ color:#a64b2c; }
+.device-engine-label.codex{ color:#625bc2; }
+:root[data-theme="dark"] .device-engine-label.claude{ color:#eb9679; }
+:root[data-theme="dark"] .device-engine-label.codex{ color:#bcb0f4; }
 .device-presence{ display:flex; align-items:center; gap:5px; color:var(--dim); font-size:11px; white-space:nowrap; }
 .device-presence::before{ content:""; width:6px; height:6px; border-radius:50%; background:var(--border-strong); }
 .device-presence.online{ color:color-mix(in srgb,var(--ok) 75%,var(--dim)); }

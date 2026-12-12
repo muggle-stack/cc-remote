@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../icons";
 import { deviceProtocolBlocked, deviceVersionNotice, type DeviceCompatibility } from "../device-version";
+import { ENGINE_LABELS } from "../protocol";
+import type { DeviceSurfacePreference } from "../surface-preferences";
 import { PanelCloseButton, PanelRowMenu, RefreshButton } from "./PanelActions";
 
 export interface RemoteDevice {
@@ -25,6 +27,7 @@ interface Props {
   open: boolean;
   currentId: string;
   devices: RemoteDevice[];
+  surfaceFor: (machineId: string) => Pick<DeviceSurfacePreference, "engine" | "space"> | undefined;
   pairing: PairingState;
   onDevices: (devices: RemoteDevice[], pairing: PairingState) => void;
   onSelect: (machineId: string) => void;
@@ -41,7 +44,7 @@ async function responseError(response: Response): Promise<string> {
 }
 
 export function DeviceSheet({
-  open, currentId, devices, pairing, onDevices, onSelect, onClose,
+  open, currentId, devices, surfaceFor, pairing, onDevices, onSelect, onClose,
 }: Props) {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -237,32 +240,47 @@ export function DeviceSheet({
         <section className="device-list">
           <h3>我的设备 <span>{devices.length}</span></h3>
           {!devices.length && !loading && <div className="device-empty">尚未发现设备</div>}
-          {devices.map((device) => <article key={device.machine_id}
-            className={device.machine_id === currentId ? "current" : ""}>
-            <div className="device-row"><button className="device-main" aria-current={device.machine_id === currentId ? "true" : undefined}
-              onClick={() => onSelect(device.machine_id)}>
-              <span className="device-glyph"><Icon name="devices" /></span>
-              <span><b>{device.label}</b><small>{device.platform || "手工配置"}{device.hostname ? ` · ${device.hostname}` : ""}</small></span>
-              <span className={`device-presence ${device.online ? "online" : "offline"}`}>
-                {deviceProtocolBlocked(device.compatibility) ? "需要更新" : device.online ? "在线" : "离线"}
-              </span>
-            </button>
-            {device.managed && <PanelRowMenu label={`管理设备 ${device.label}`} disabled={loading} items={[
-              { label: "重命名", onClick: () => { setEditing(device.machine_id); setLabel(device.label); } },
-              { label: "移除设备", danger: true, onClick: () => void revoke(device) },
-            ]} />}</div>
-            {deviceVersionNotice(device.compatibility) && <p className={deviceProtocolBlocked(device.compatibility)
-              ? "device-error" : "device-version-note"}>
-              {deviceVersionNotice(device.compatibility)}
-            </p>}
-            {editing === device.machine_id && <form className="device-rename"
-              onSubmit={(event) => { event.preventDefault(); void saveLabel(device); }}>
-              <input autoFocus aria-label="设备名称" maxLength={64} value={label}
-                onChange={(event) => setLabel(event.target.value)} />
-              <button type="submit" disabled={loading}>保存</button>
-              <button type="button" onClick={() => setEditing(null)}>取消</button>
-            </form>}
-          </article>)}
+          {devices.map((device) => {
+            const surface = surfaceFor(device.machine_id);
+            const platform = device.platform === "darwin" ? "macOS"
+              : device.platform === "linux" ? "Linux" : device.platform || "手工配置";
+            const workspace = surface && (surface.space === "work" ? "Work" : "Code");
+            const detail = [platform, workspace, device.hostname].filter(Boolean).join(" · ");
+            return <article key={device.machine_id}
+              className={device.machine_id === currentId ? "current" : ""}>
+              <div className="device-row"><button className="device-main" aria-current={device.machine_id === currentId ? "true" : undefined}
+                onClick={() => onSelect(device.machine_id)}>
+                <span className="device-glyph"><Icon name="devices" /></span>
+                <span>
+                  <span className="device-name-line">
+                    <b title={device.label}>{device.label}</b>
+                    {surface && <span className={`device-engine-label ${surface.engine}`}>
+                      <span aria-hidden="true">· </span>{ENGINE_LABELS[surface.engine]}
+                    </span>}
+                  </span>
+                  <small title={detail}>{detail}</small>
+                </span>
+                <span className={`device-presence ${device.online ? "online" : "offline"}`}>
+                  {deviceProtocolBlocked(device.compatibility) ? "需要更新" : device.online ? "在线" : "离线"}
+                </span>
+              </button>
+              {device.managed && <PanelRowMenu label={`管理设备 ${device.label}`} disabled={loading} items={[
+                { label: "重命名", onClick: () => { setEditing(device.machine_id); setLabel(device.label); } },
+                { label: "移除设备", danger: true, onClick: () => void revoke(device) },
+              ]} />}</div>
+              {deviceVersionNotice(device.compatibility) && <p className={deviceProtocolBlocked(device.compatibility)
+                ? "device-error" : "device-version-note"}>
+                {deviceVersionNotice(device.compatibility)}
+              </p>}
+              {editing === device.machine_id && <form className="device-rename"
+                onSubmit={(event) => { event.preventDefault(); void saveLabel(device); }}>
+                <input autoFocus aria-label="设备名称" maxLength={64} value={label}
+                  onChange={(event) => setLabel(event.target.value)} />
+                <button type="submit" disabled={loading}>保存</button>
+                <button type="button" onClick={() => setEditing(null)}>取消</button>
+              </form>}
+            </article>;
+          })}
         </section>
       </div>
     </section>

@@ -1500,6 +1500,117 @@ for (const engine of ["claude", "codex", "dsh"] as const) {
   });
 }
 
+test("device return restores the remembered harness, workspace and cached session", async ({ page }) => {
+  const sid = "same-native-session";
+  const mac = { machine_id: "layout-machine", label: "Mac", platform: "darwin", online: true };
+  const vps = { machine_id: "second-machine", label: "VPS", platform: "linux", online: true };
+  const macSession = { session_id: sid, engine: "claude", space: "work",
+    summary: "Remembered Mac work", cwd: "/workspace/mac", state: "idle", last_modified: "100" } as const;
+  const vpsSession = { session_id: sid, engine: "codex", space: "code",
+    summary: "VPS code session", cwd: "/workspace/vps", state: "idle", last_modified: "100" } as const;
+  const newerMacSession = { ...macSession, session_id: "newer-mac-session", last_modified: "200" };
+  let holdMac = false;
+  let includeNewer = false;
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false, parentSid: sid, devices: [mac, vps],
+    listReply: (command, machine) => {
+      const selected = machine === mac.machine_id ? macSession : vpsSession;
+      const matches = command.engine === selected.engine && command.space === selected.space;
+      if (matches && machine === mac.machine_id && holdMac) return null;
+      return { type: "session_list", engine: command.engine, space: command.space,
+        request_id: String(command.cmd_id), sessions: !matches ? []
+          : includeNewer && machine === mac.machine_id ? [newerMacSession, selected] : [selected] };
+    },
+    historyReply: (command, machine) => {
+      if (machine === mac.machine_id && holdMac) return null;
+      const sessionId = String(command.session_id);
+      const text = sessionId === newerMacSession.session_id ? "Newer Mac reply"
+        : machine === mac.machine_id ? "Cached Claude Work reply" : "Cached Codex Code reply";
+      return { type: "history", session_id: sessionId, sid: sessionId, detail: "summary",
+        revision: "remembered-device-history", generation: "layout-generation", events: [],
+        turns: [{ id: "remembered-device-turn", prompt: "Check device", done: true,
+          blocks: [{ kind: "text", message_id: "remembered-device-answer", channel: "final", text, done: true }] }],
+      };
+    },
+  });
+  await page.addInitScript(() => {
+    if (!localStorage.getItem("cc_remote_spaces_by_engine_v1")) {
+      localStorage.setItem("cc_remote_space", "work");
+    }
+  });
+  const deviceButton = page.getByRole("button", { name: "设备中心", exact: true });
+  const sheet = page.getByRole("dialog", { name: "设备中心", exact: true });
+  const deviceRow = (device: string) => sheet.locator(".device-main").filter({ hasText: device });
+  const root = page.locator("html");
+  const macReply = page.getByText("Cached Claude Work reply", { exact: true });
+  const vpsReply = page.getByText("Cached Codex Code reply", { exact: true });
+  await page.goto("/");
+  await expect(macReply).toBeVisible();
+  await expect(root).toHaveAttribute("data-space", "work");
+  await deviceButton.click();
+  await expect(deviceRow("Mac")).toContainText("macOS · Work");
+  await expect(deviceRow("VPS").locator(".device-engine-label")).toHaveCount(0);
+  await deviceRow("VPS").click();
+  await expect(deviceButton).toHaveAttribute("title", /^VPS ·/);
+  await expect(root).toHaveAttribute("data-engine", "claude");
+
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+  await expect(vpsReply).toBeVisible();
+  await expect(root).toHaveAttribute("data-space", "code");
+  await deviceButton.click();
+  await expect(deviceRow("VPS")).toContainText("Linux · Code");
+  await expect(deviceRow("VPS").locator(".device-engine-label")).toContainText("Codex");
+  await expect(deviceRow("Mac").locator(".device-engine-label")).toContainText("Claude");
+  await expect(deviceRow("Mac")).toContainText("macOS · Work");
+
+  holdMac = true;
+  await page.evaluate(() => {
+    const observe = () => {
+      if (localStorage.getItem("cc_remote_machine") !== "layout-machine") {
+        requestAnimationFrame(observe);
+        return;
+      }
+      const { dataset } = document.documentElement;
+      dataset.deviceReturnFrame = [
+        dataset.engine, dataset.space,
+        document.body.textContent?.includes("Cached Claude Work reply") ? "mac" : "empty",
+        document.body.textContent?.includes("Cached Codex Code reply") ? "vps" : "isolated",
+      ].join("/");
+    };
+    requestAnimationFrame(observe);
+  });
+  const returnStart = relay.commands.length;
+  await deviceRow("Mac").click();
+  await expect(root).toHaveAttribute("data-device-return-frame", "claude/work/mac/isolated");
+  await expect(macReply).toBeVisible();
+  await expect(vpsReply).toHaveCount(0);
+  await expect.poll(() => relay.commands.slice(returnStart).some(command =>
+    command.type === "list_sessions" && command.engine === "claude" && command.space === "work")).toBe(true);
+  const list = relay.commands.slice(returnStart).findLast(command =>
+    command.type === "list_sessions" && command.engine === "claude" && command.space === "work")!;
+  holdMac = false;
+  includeNewer = true;
+  relay.emit({ type: "session_list", engine: "claude", space: "work",
+    request_id: String(list.cmd_id), sessions: [newerMacSession, macSession] });
+  await expect.poll(() => relay.commands.slice(returnStart).some(command =>
+    command.type === "switch_session" && command.session_id === sid
+    && command.engine === "claude" && command.space === "work")).toBe(true);
+
+  // Preferences also survive a cold page and win over another tab's global workspace.
+  await page.evaluate(() => localStorage.setItem("cc_remote_spaces_by_engine_v1", '{"claude":"code","codex":"code"}'));
+  await page.reload();
+  await expect(root).toHaveAttribute("data-space", "work");
+  await expect(macReply).toBeVisible();
+  await expect(page.getByText("Newer Mac reply", { exact: true })).toHaveCount(0);
+  await deviceButton.click();
+  await expect(deviceRow("VPS").locator(".device-engine-label")).toContainText("Codex");
+  await deviceRow("VPS").click();
+  await expect(root).toHaveAttribute("data-engine", "codex");
+  await expect(root).toHaveAttribute("data-space", "code");
+  await expect(vpsReply).toBeVisible();
+});
+
 test("device switching preserves background push bindings for every authorized device", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "Web Push APIs are exercised in Chromium");
   const devices = [
