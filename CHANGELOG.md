@@ -2,6 +2,16 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.6
+
+- Show the remaining weekly Fable quota and its reset time in Claude when the
+  SDK reports them.
+- Remember the last harness and workspace for each device. Switching back
+  restores the previous session and shows its cached content while it syncs.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.6 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.6.md).
+
 ## v6.0.5
 
 - Check the existing WebSocket when the mobile client returns to the foreground
