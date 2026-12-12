@@ -126,6 +126,7 @@ const THREAD_CONTENT_BOTTOM_PX = 8;
 const WORK_THREAD_CONTENT_TOP_PX = 26;
 const WORK_THREAD_CONTENT_BOTTOM_PX = 20;
 const USER_SCROLL_INTENT_IDLE_MS = 260;
+const SIDEBAR_PRESENTATION_MAX_DELAY_MS = 450;
 // Overlay scrollbars do not subtract their painted width from clientWidth.
 // Keep a small right-edge hit region for the native thumb while still
 // requiring the event target to be the scroll container itself.
@@ -231,6 +232,19 @@ function sameHistoryViewportPresentation(
     && left.ambiguousActiveTurnIds.every((id, index) => id === right.ambiguousActiveTurnIds[index])
     && left.externalPlanProgress?.turnId === right.externalPlanProgress?.turnId
     && left.externalPlanProgress?.itemId === right.externalPlanProgress?.itemId;
+}
+
+function sameLiveHistoryWindow(
+  current: HistoryViewportPresentation,
+  incoming: HistoryViewportPresentation,
+): boolean {
+  return !current.browseMode && !incoming.browseMode
+    && current.scope === incoming.scope
+    && current.authorityScope === incoming.authorityScope
+    && current.windowEpoch === incoming.windowEpoch
+    && current.cursor === incoming.cursor
+    && current.hasMore === incoming.hasMore
+    && current.hasNewer === incoming.hasNewer;
 }
 
 function acceptedHistoryViewportTransition(
@@ -381,7 +395,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   historyCursor: incomingHistoryCursor = null,
   browseMode: incomingBrowseMode = false, hasNewer: incomingHasNewer = false,
   onLoadMore, onLoadNewer, onReturnLatest, onPrefetchOlder,
-  onLoadDetail, onEdit, onRewind, onToggleTurnPin, isTurnPinned, pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile,
+  onLoadDetail, onEdit, onRewind, onToggleTurnPin, isTurnPinned, pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile: openFile,
   onOpenArtifacts, onFork, forkingPointId, imageAssets, onLoadImage,
   onAuthorizeImage,
   historyImageAssets, onLoadHistoryImage,
@@ -489,9 +503,17 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const [scrollState, setScrollState] = useState<ScrollFollowSnapshot>(() =>
     controllerRef.current!.snapshot());
   const [zoom, setZoom] = useState<ChatImageSelection | null>(null);
-  const previewImage = (image: ChatImageSource) => {
+  const openFileRef = useRef(openFile);
+  useLayoutEffect(() => { openFileRef.current = openFile; }, [openFile]);
+  const openCurrentFile = useCallback((file: string, line?: number) => {
+    openFileRef.current?.(file, line);
+  }, []);
+  const onOpenFile = openFile ? openCurrentFile : undefined;
+  const previewImage = useCallback((image: ChatImageSource) => {
     setZoom({ images: [{ key: "single", image }], index: 0 });
-  };
+  }, []);
+  const previewInlineImage = useCallback((src: string, alt: string) =>
+    previewImage({ kind: "data", src, alt }), [previewImage]);
   const previewGallery = (key: string, openedImage?: ChatImageSource) => {
     const images = chatImageGallery(turns, turnImagePreviewCacheRef.current);
     const index = images.findIndex((entry) => entry.key === key);
@@ -547,7 +569,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const lastScrollTopRef = useRef(0);
   const renderedScrollScopeRef = useRef<string | null>(null);
   const touchYRef = useRef<number | null>(null);
-  const touchOriginRef = useRef<{ x: number; y: number; vertical: boolean } | null>(null);
+  const touchOriginRef = useRef<{
+    x: number;
+    y: number;
+    intent: "pending" | "vertical" | "sidebar";
+  } | null>(null);
   const touchMomentumActiveRef = useRef(false);
   const touchEventClockOffsetRef = useRef<number | null>(null);
   const touchTransactionBoundaryRef =
@@ -604,6 +630,47 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     useRef<HistoryViewportScopeTransition | null>(null);
   const [presentedHistory, setPresentedHistory] =
     useState<HistoryViewportPresentation>(incomingHistoryPresentation);
+  const presentedHistoryRef = useRef(presentedHistory);
+  presentedHistoryRef.current = presentedHistory;
+  const sidebarShellRef = useRef<HTMLElement | null>(null);
+  const sidebarPresentationTimerRef = useRef<number | null>(null);
+  const cancelSidebarPresentation = useCallback(() => {
+    const timer = sidebarPresentationTimerRef.current;
+    if (timer === null) return;
+    sidebarPresentationTimerRef.current = null;
+    window.clearTimeout(timer);
+  }, []);
+  useLayoutEffect(() => cancelSidebarPresentation, [cancelSidebarPresentation]);
+
+  const flushSidebarPresentation = useCallback(() => {
+    if (sidebarPresentationTimerRef.current === null) return;
+    cancelSidebarPresentation();
+    if (historyViewportLeaseRef.current) return;
+    const incoming = latestHistoryPresentationRef.current;
+    setPresentedHistory(current =>
+      sameLiveHistoryWindow(current, incoming)
+        && !sameHistoryViewportPresentation(current, incoming) ? incoming : current);
+  }, [cancelSidebarPresentation]);
+
+  const presentHistory = useCallback((incoming: HistoryViewportPresentation) => {
+    const current = presentedHistoryRef.current;
+    if (sameHistoryViewportPresentation(current, incoming)) {
+      cancelSidebarPresentation();
+      return;
+    }
+    if (visibleRef.current && sidebarShellRef.current?.hasAttribute("data-sidebar-motion")
+        && sameLiveHistoryWindow(current, incoming)) {
+      // Each snapshot is cumulative. Bound the wait from the first pending
+      // update so continuous output and a held swipe cannot postpone it.
+      sidebarPresentationTimerRef.current ??= window.setTimeout(
+        flushSidebarPresentation, SIDEBAR_PRESENTATION_MAX_DELAY_MS,
+      );
+      return;
+    }
+    cancelSidebarPresentation();
+    setPresentedHistory(incoming);
+  }, [cancelSidebarPresentation, flushSidebarPresentation]);
+
   const transitionPresentation = acceptedHistoryViewportTransition(
     historyViewportLeaseRef.current,
     historyViewportTransitionRef.current,
@@ -641,16 +708,34 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     sessionRunning,
     externalPlanProgress,
   } = scopedPresentedHistory;
+  const hasHistoryViewport = turns.length > 0 || (sessionRunning && !browseMode);
   const supplemental = useMemo(() => presentAsyncQuestionReplies(turns, pendingReplyId), [turns, pendingReplyId]);
   turnImagePreviewCacheRef.current.update(sid, turns);
 
   useLayoutEffect(() => {
+    if (!hasHistoryViewport) return;
+    const shell = scrollRef.current?.closest<HTMLElement>(".shell");
+    if (!shell || typeof MutationObserver === "undefined") return;
+    sidebarShellRef.current = shell;
+    const observer = new MutationObserver(() => {
+      if (!shell.hasAttribute("data-sidebar-motion")) flushSidebarPresentation();
+    });
+    observer.observe(shell, { attributes: true, attributeFilter: ["data-sidebar-motion"] });
+    return () => {
+      sidebarShellRef.current = null;
+      observer.disconnect();
+    };
+  }, [flushSidebarPresentation, hasHistoryViewport]);
+
+  useLayoutEffect(() => {
     const incoming = latestHistoryPresentationRef.current;
     if (retainPendingHistory) {
+      cancelSidebarPresentation();
       pendingHistoryPresentationRef.current = incoming;
       return;
     }
     if (presentedHistory.scope !== incoming.scope) {
+      cancelSidebarPresentation();
       const retained = acceptedHistoryViewportTransition(
         historyViewportLeaseRef.current,
         historyViewportTransitionRef.current,
@@ -678,15 +763,15 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       pendingHistoryPresentationRef.current = incoming;
       return;
     }
-    setPresentedHistory((current) =>
-      sameHistoryViewportPresentation(current, incoming) ? current : incoming);
+    presentHistory(incoming);
   }, [
+    cancelSidebarPresentation,
     incomingActiveTurnId, incomingAmbiguousActiveTurnIds, incomingExternalPlanProgress,
     incomingSessionRunning, incomingWaitingForSubagents,
     incomingBrowseMode, incomingHasMore, incomingHasNewer,
     incomingHistoryCursor, incomingHistoryWindowEpoch, incomingTurns,
     incomingHistoryPresentation.authorityScope,
-    incomingScrollScope, presentedHistory, retainPendingHistory,
+    incomingScrollScope, presentHistory, presentedHistory, retainPendingHistory,
   ]);
 
   const beginHistoryViewportLease = useCallback(() => {
@@ -698,9 +783,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const pending = pendingHistoryPresentationRef.current
       ?? latestHistoryPresentationRef.current;
     pendingHistoryPresentationRef.current = null;
-    setPresentedHistory((current) =>
-      sameHistoryViewportPresentation(current, pending) ? current : pending);
-  }, []);
+    presentHistory(pending);
+  }, [presentHistory]);
   const activeScrollScopeRef = useRef(scrollScope);
   activeScrollScopeRef.current = scrollScope;
   const newestTurn = turns.at(-1);
@@ -2612,24 +2696,39 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     touchYRef.current = event.touches[0]?.clientY ?? null;
     const touch = event.touches[0];
     touchOriginRef.current = touch
-      ? { x: touch.clientX, y: touch.clientY, vertical: false } : null;
+      ? { x: touch.clientX, y: touch.clientY, intent: "pending" } : null;
   };
 
   const onTouchMove = (event: TouchEvent<HTMLDivElement>) => {
+    const origin = touchOriginRef.current;
+    if (event.touches.length !== 1 || origin?.intent === "sidebar") return;
+    const touch = event.touches[0];
+    const intent = origin?.intent === "pending"
+      ? sidebarDragIntent(touch.clientX - origin.x, touch.clientY - origin.y) : "vertical";
+    if (origin && intent === "horizontal" && historyViewportLeaseRef.current
+        && sidebarShellRef.current?.dataset.sidebarMotion === "dragging"
+        && !wheelGestureActiveRef.current && !scrollbarDragIntentRef.current
+        && !historyRequestRef.current && !historyAnchorRef.current.current()
+        && sameLiveHistoryWindow(presentedHistoryRef.current, latestHistoryPresentationRef.current)) {
+      // Hand the provisional touch lease to the drawer's bounded batching
+      // once it claims the gesture. Its batches can now keep the tail pinned.
+      origin.intent = "sidebar";
+      touchYRef.current = null;
+      userScrollIntentRef.current = false;
+      userScrollDirectionRef.current = null;
+      if (userScrollIntentTimerRef.current !== null) {
+        window.clearTimeout(userScrollIntentTimerRef.current);
+        userScrollIntentTimerRef.current = null;
+      }
+      flushHistoryViewportLease();
+      return;
+    }
     // The shell's native listener claims sidebar navigation before React's
     // delegated listener runs. Do not read layout after it writes transforms,
     // cancel history transactions, or pause output for a horizontal swipe.
-    if (event.defaultPrevented || event.touches.length !== 1) return;
-    const touch = event.touches[0];
-    const origin = touchOriginRef.current;
-    if (origin && !origin.vertical) {
-      // Even before the sidebar reaches its claim threshold, small vertical
-      // finger noise must not be mistaken for reading older messages. Once a
-      // vertical pan wins, keep its history semantics through later reversals.
-      if (sidebarDragIntent(touch.clientX - origin.x, touch.clientY - origin.y)
-          !== "vertical") return;
-      origin.vertical = true;
-    }
+    if (event.defaultPrevented || intent !== "vertical") return;
+    // Once a vertical pan wins, retain its history semantics on reversals.
+    if (origin) origin.intent = "vertical";
     const currentY = event.touches[0]?.clientY;
     const previousY = touchYRef.current;
     if (currentY == null || previousY == null) return;
@@ -2708,8 +2807,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     // Chrome may make touchend non-cancelable after a pending first movement,
     // even for a CSS-reserved horizontal gesture. It still must not rebuild
     // history on the first release-animation frame.
-    const navigationTouch = origin && !origin.vertical && (event.defaultPrevented
-      || (touch && sidebarDragIntent(touch.clientX - origin.x, touch.clientY - origin.y) === "horizontal"));
+    const navigationTouch = origin?.intent === "sidebar" || (origin?.intent === "pending" && (
+      event.defaultPrevented || (touch
+        && sidebarDragIntent(touch.clientX - origin.x, touch.clientY - origin.y) === "horizontal")
+    ));
     // Mobile WebKit may defer React's scroll event until touchend. Capture the
     // DOM's already-moved reading row before clearing the touch lock, otherwise
     // the residual prepend correction can restore the pre-gesture row first.
@@ -3093,7 +3194,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       && activityRequest.sid === sid)
     ? historyPageActivity : null;
 
-  if (turns.length === 0 && !showSessionWorking) {
+  if (!hasHistoryViewport) {
     if (loading) {
       return (
         <div className={surface === "work"
@@ -3480,7 +3581,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onItemOpenChange={(key, open) => rememberProcessDisclosure(
                   `${disclosureKey}\u0000${key}`, open,
                 )}
-                onPreviewImage={(src, alt) => previewImage({ kind: "data", src, alt })} />
+                onPreviewImage={previewInlineImage} />
               );
             };
             const renderAnswer = (block: TextBlock) => (
@@ -3491,7 +3592,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   done={block.done} onOpenFile={onOpenFile}
                   imageAssets={imageAssets} onLoadImage={onLoadImage}
                   onAuthorizeImage={onAuthorizeImage}
-                  onPreviewImage={(src, alt) => previewImage({ kind: "data", src, alt })} />
+                  onPreviewImage={previewInlineImage} />
               </div>
             );
             const historyImagesReady = !!t.imageRefs?.length

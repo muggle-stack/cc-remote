@@ -345,6 +345,43 @@ test("mobile sidebar crossfades content continuously when a drag reverses or can
 test.describe("live output during mobile sidebar use", () => {
   test.use({ liveSidebar: true });
 
+  test("mobile sidebar batches live text and catches up during a held swipe and on release", async ({ page }) => {
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 200));
+    const shell = page.locator(".shell");
+    const liveTurn = page.locator('[data-turn-id="live"]');
+    const stream = async (revision: number) => {
+      await page.evaluate(() => window.dispatchEvent(new Event("sidebar-fixture-stream")));
+      await expect(shell).toHaveAttribute("data-revision", String(revision));
+    };
+
+    await touch(page, "touchstart", 32, 280, 1000);
+    await touch(page, "touchmove", 170, 280, 1200);
+    await expect(shell).toHaveAttribute("data-sidebar-motion", "dragging");
+    await stream(1);
+    await page.clock.runFor(240);
+    await expect(liveTurn).toContainText("当前输出 0");
+    await stream(2);
+    await page.clock.runFor(240);
+    // Markdown paints the published snapshot on its own short render timer.
+    await page.clock.runFor(100);
+    // A newer delta must not postpone the first batch while the finger is held.
+    await expect(liveTurn).toContainText("当前输出 2");
+    await expect(shell).toHaveAttribute("data-sidebar-motion", "dragging");
+    await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+
+    await stream(3);
+    await expect(liveTurn).toContainText("当前输出 2");
+    // Drag to the exact endpoint to finish without waiting for a CSS animation.
+    await touch(page, "touchmove", 385, 280, 1600);
+    await touch(page, "touchend", 385, 280, 1800);
+    await page.clock.runFor(120);
+    await settled(page, true);
+    await page.clock.runFor(100);
+    await expect(liveTurn).toContainText("当前输出 3");
+    await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+  });
+
   test("horizontal finger noise does not run history layout or pause live output", async ({ page }) => {
     await expect(page.locator(".scroll-bottom-btn")).not.toBeVisible();
     const reads = await page.locator(".thread").evaluate(async target => {
