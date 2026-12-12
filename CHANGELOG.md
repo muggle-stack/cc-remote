@@ -2,6 +2,16 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.5
+
+- Check the existing WebSocket when the mobile client returns to the foreground
+  and keep it if data can still arrive.
+- Reconnect a dropped connection with a direct handshake, then recover missed
+  output. Repeated failures use backoff and expired sessions prompt for login.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.5 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.5.md).
+
 ## v6.0.4
 
 - Upload audio and up to 512 MiB of video from Codex Code chat. Resume an
