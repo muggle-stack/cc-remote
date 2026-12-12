@@ -81,6 +81,39 @@ def test_native_unified_windows_survive_sdk_projection_and_cache_reload(
     assert "must-not-persist" not in store.path.read_text()
 
 
+@pytest.mark.parametrize(("native_name", "nested"), [
+    ("seven_day_overage_included", False),
+    ("seven_day_overage_included", True),
+    ("seven_day_fable", True),
+])
+def test_native_fable_limit_survives_sdk_service_and_cache(tmp_path, native_name, nested):
+    now = int(time.time())
+    reset = now + 86_400
+    window = {"utilization": 0.62, "resetsAt": reset}
+    event = _unified_event(
+        now,
+        rateLimitType="seven_day" if nested else native_name,
+        utilization=0.42 if nested else window["utilization"],
+        resetsAt=reset,
+        unifiedWindows={native_name: window} if nested else None,
+    )
+    event = decode_sdk(encode_sdk(event))
+    store = ClaudeRateLimitStore(tmp_path)
+    updates = store.observe(event.rate_limit_info, now=now)
+
+    reloaded = ClaudeRateLimitStore(tmp_path)
+    for projected in (updates, reloaded.snapshot(now=now)):
+        rows = {update.limit_id: update for update in projected}
+        fable = rows["claude-seven-day-fable"]
+        assert fable.name == "Fable"
+        assert fable.primary.used_percent == 62
+        assert fable.primary.resets_at == reset
+        if nested:
+            assert rows["claude"].secondary.used_percent == 42
+    assert store.revisions["seven_day_fable"] == 1
+    assert reloaded.snapshot(now=reset) == ()
+
+
 @pytest.mark.parametrize("rate_type", [None, "overage", "future-window"])
 def test_unified_windows_do_not_require_a_known_top_level_limit(tmp_path, rate_type):
     now = int(time.time())
@@ -94,27 +127,33 @@ def test_unified_windows_do_not_require_a_known_top_level_limit(tmp_path, rate_t
     assert update.reached_type == "", "an unrelated rejection must not exhaust these windows"
 
 
-@pytest.mark.parametrize("rejected_type", ["five_hour", "seven_day", "seven_day_opus"])
+@pytest.mark.parametrize("rejected_type", [
+    "five_hour", "seven_day", "seven_day_opus", "seven_day_overage_included",
+])
 def test_unified_rejection_applies_only_to_its_own_window(tmp_path, rejected_type):
     now = int(time.time())
     store = ClaudeRateLimitStore(tmp_path)
     windows = {
         name: {"utilization": used, "resetsAt": now + 10_000}
         for name, used in (("five_hour", 0.01), ("seven_day", 0),
-                          ("seven_day_opus", 0.23), ("seven_day_sonnet", 0.45))
+                          ("seven_day_opus", 0.23), ("seven_day_sonnet", 0.45),
+                          ("seven_day_overage_included", 0.62))
     }
     windows["unknown"] = {"utilization": 1, "credential": "must-not-persist"}
     updates = store.observe(_unified_event(
         now, rateLimitType=rejected_type, status="rejected", unifiedWindows=windows,
     ).rate_limit_info, now=now)
     for projected in (updates, ClaudeRateLimitStore(tmp_path).snapshot(now=now)):
-        main, opus, sonnet = projected
+        main, opus, sonnet, fable = projected
         assert main.primary.used_percent == (100 if rejected_type == "five_hour" else 1)
         assert main.secondary.used_percent == (100 if rejected_type == "seven_day" else 0)
-        assert main.reached_type == (rejected_type if rejected_type != "seven_day_opus" else "")
+        assert main.reached_type == (rejected_type if rejected_type in {"five_hour", "seven_day"} else "")
         assert opus.limit_id == "claude-seven-day-opus"
         assert opus.primary.used_percent == (100 if rejected_type == "seven_day_opus" else 23)
         assert sonnet.primary.used_percent == 45 and sonnet.reached_type == ""
+        fable_rejected = rejected_type == "seven_day_overage_included"
+        assert fable.primary.used_percent == (100 if fable_rejected else 62)
+        assert fable.reached_type == ("seven_day_fable" if fable_rejected else "")
     assert "unknown" not in store.path.read_text()
     assert "credential" not in store.path.read_text()
 
