@@ -27,6 +27,8 @@ from cc_remote.wrapper.child_env import claude_profile_child_env
 _VERSION = 1
 _MAX_FILE_BYTES = 32 * 1024
 _MAX_NATIVE_ACCOUNT_FILE_BYTES = 4 * 1024 * 1024
+_FABLE_WINDOW = "seven_day_fable"
+_NATIVE_FABLE_WINDOW = "seven_day_overage_included"
 _RATE_LIMITS: dict[str, tuple[str, str, str, int | None]] = {
     "five_hour": ("claude", "Claude", "primary", 300),
     "seven_day": ("claude", "Claude", "secondary", 10_080),
@@ -37,7 +39,7 @@ _RATE_LIMITS: dict[str, tuple[str, str, str, int | None]] = {
     "seven_day_sonnet": (
         "claude-seven-day-sonnet", "Sonnet", "primary", 10_080,
     ),
-    "seven_day_fable": (
+    _FABLE_WINDOW: (
         "claude-seven-day-fable", "Fable", "primary", 10_080,
     ),
 }
@@ -258,7 +260,7 @@ class ClaudeRateLimitStore:
             entry = limits.get(rate_type)
             if entry is None:
                 continue
-            if rate_type == "seven_day_fable" and (
+            if rate_type == _FABLE_WINDOW and (
                 entry.get("used_percent") is None or entry.get("resets_at") is None
             ):
                 continue
@@ -284,6 +286,9 @@ class ClaudeRateLimitStore:
     def observe(self, info: Any, *, now: int | None = None) -> tuple[RateLimitUpdate, ...]:
         observed_at = int(time.time()) if now is None else int(now)
         rate_type = getattr(info, "rate_limit_type", None)
+        # Claude Code's Fable event and the usage helper share one cached window.
+        if rate_type == _NATIVE_FABLE_WINDOW:
+            rate_type = _FABLE_WINDOW
         windows: dict[str, tuple[Any, Any, Any]] = {}
         if isinstance(rate_type, str) and rate_type in _RATE_LIMITS:
             windows[rate_type] = (
@@ -299,6 +304,8 @@ class ClaudeRateLimitStore:
         if isinstance(unified, dict):
             for name in _RATE_LIMITS:
                 window = unified.get(name)
+                if name == _FABLE_WINDOW and not isinstance(window, dict):
+                    window = unified.get(_NATIVE_FABLE_WINDOW)
                 if not isinstance(window, dict) or not (
                     "utilization" in window or "resetsAt" in window
                 ):
@@ -342,14 +349,14 @@ class ClaudeRateLimitStore:
         observed_at = int(time.time()) if now is None else int(now)
         plan_type = _plan_name(payload.get("plan_display_name"))
         scoped_limits = payload.get("limits")
-        if "seven_day_fable" not in payload and isinstance(scoped_limits, list):
+        if _FABLE_WINDOW not in payload and isinstance(scoped_limits, list):
             for limit in scoped_limits:
                 if not isinstance(limit, dict) or limit.get("kind") != "weekly_scoped":
                     continue
                 scope = limit.get("scope")
                 model = scope.get("model") if isinstance(scope, dict) else None
                 if isinstance(model, dict) and model.get("display_name") == "Fable":
-                    payload = {**payload, "seven_day_fable": {
+                    payload = {**payload, _FABLE_WINDOW: {
                         "utilization": limit.get("percent"),
                         "resets_at": limit.get("resets_at"),
                     }}
@@ -366,7 +373,7 @@ class ClaudeRateLimitStore:
                 raise ValueError("invalid usage window")
             used = window.get("utilization")
             raw_reset = window.get("resets_at")
-            if name == "seven_day_fable" and (used is None or raw_reset is None):
+            if name == _FABLE_WINDOW and (used is None or raw_reset is None):
                 parsed[name] = None
                 continue
             if (isinstance(used, bool) or not isinstance(used, (int, float))
