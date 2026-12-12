@@ -8,6 +8,7 @@ import { viewerPageCandidates } from "../src/viewer-page-candidates.ts";
 import type { Turn } from "../src/domain/conversation.ts";
 import { selectSurfaceSession } from "../src/session-order.ts";
 import { scopedFocusForSessionList } from "../src/session-list.ts";
+import { readDeviceSurface, writeDeviceSurface } from "../src/surface-preferences.ts";
 import {
   isLocalViewerUrl, isRegisteredViewerLink, matchingViewer, matchingViewers, readViewerSelections, setViewerSelection,
   viewerScopeKey, writeViewerSelections, type ViewerSelection, type ViewerSite,
@@ -66,6 +67,24 @@ assert.equal(Object.keys(remembered).at(-1), viewerKey);
 let viewerStored = "";
 writeViewerSelections({ setItem: (_, value) => { viewerStored = value; } }, remembered);
 assert.deepEqual(readViewerSelections({ getItem: () => viewerStored }), remembered);
+
+const devicePreferences = new Map<string, string>();
+const deviceStorage = {
+  getItem: (key: string) => devicePreferences.get(key) ?? null,
+  setItem: (key: string, value: string) => { devicePreferences.set(key, value); },
+};
+writeDeviceSurface(deviceStorage, "alice", "mac", { engine: "claude", space: "work", sid: "first" });
+writeDeviceSurface(deviceStorage, "alice", "linux", { engine: "codex", space: "code", sid: "second" });
+assert.deepEqual(readDeviceSurface(deviceStorage, "alice", "mac"),
+  { engine: "claude", space: "work", sid: "first" });
+assert.deepEqual(readDeviceSurface(deviceStorage, "alice", "linux"),
+  { engine: "codex", space: "code", sid: "second" });
+assert.equal(readDeviceSurface(deviceStorage, "bob", "mac"), undefined);
+assert.equal(readDeviceSurface({ getItem: () => '{"engine":"toString","space":"code"}' }, null, "mac"), undefined);
+assert.deepEqual(readDeviceSurface({
+  getItem: () => '{"engine":"antigravity","space":"work","sid":"old-work-session"}',
+}, null, "mac"), { engine: "antigravity", space: "code", sid: undefined });
+
 assert.equal(isLocalViewerUrl("http://192.168.1.10:8000/viewer/index.html"), true);
 assert.equal(isLocalViewerUrl("http://localhost:9000/viewer/index.html"), true);
 assert.equal(isLocalViewerUrl("https://example.com/viewer/index.html"), false);
