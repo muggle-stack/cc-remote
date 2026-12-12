@@ -707,7 +707,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const hasOpenTail = !!newestTurn && (
     !newestTurn.done || newestTurn.blocks.some((block) => !block.done)
   );
-  const committedOpenTailScopeRef = useRef<string | null>(null);
+  const committedTailRef = useRef<{
+    scope: string;
+    open: boolean;
+    topInset: number;
+  } | null>(null);
   const turnKeySnapshot = updateTurnKeySnapshot(
     turnKeySnapshotRef.current,
     turns,
@@ -1202,8 +1206,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       // measurements. Correct the retained reading row in this same
       // pre-paint notification so the spacer update never becomes a visible
       // intermediate jump.
+      const tail = committedTailRef.current;
       if (shouldRetainReadingBoundary()) restoreRetainedMeasurementBoundary();
-      else if (committedOpenTailScopeRef.current === scrollScope) maintainFollowedLiveTail();
+      else if (tail?.open && tail.scope === scrollScope) maintainFollowedLiveTail();
       observeScrollLayout();
     };
     const observer = new ResizeObserver((entries) => {
@@ -2092,12 +2097,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     syncScrollState(controllerRef.current!.pause(readScrollMetrics(el)));
   });
 
-  // The commit that closes an open tail still contains its final layout.
-  // Keep that commit pinned before the idle viewport takes over.
+  // A closing turn still needs its final layout pinned. An idle cached view
+  // also needs that correction when a history reply adds the older-page inset.
   useLayoutEffect(() => {
-    const wasOpen = committedOpenTailScopeRef.current === scrollScope;
-    committedOpenTailScopeRef.current = hasOpenTail ? scrollScope : null;
-    if (hasOpenTail || wasOpen) maintainFollowedLiveTail();
+    const previous = committedTailRef.current;
+    committedTailRef.current = { scope: scrollScope, open: hasOpenTail, topInset: historyTopInset };
+    const needsCorrection = previous?.scope === scrollScope
+      && (previous.open || previous.topInset !== historyTopInset);
+    if (hasOpenTail || needsCorrection) maintainFollowedLiveTail();
   });
 
   useEffect(() => {

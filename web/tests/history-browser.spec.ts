@@ -1611,6 +1611,123 @@ test("device return restores the remembered harness, workspace and cached sessio
   await expect(vpsReply).toBeVisible();
 });
 
+test.describe("device return after history refresh", () => {
+  test.use({ viewport: { width: 1310, height: 835 }, isMobile: false, hasTouch: false });
+
+  for (const following of [true, false]) {
+    test(`keeps the ${following ? "completed reply at the bottom" : "reading position"} on the first refreshed frame`, async ({ page }) => {
+      const claudeSid = "vps-claude-restore";
+      const codexSid = "mac-codex-restore";
+      const claudeTurns = Array.from({ length: 4 }, (_, turn) => ({
+        id: `restore-turn-${turn}`, prompt: `Review sample ${turn}`, done: true,
+        blocks: [{
+          kind: "text" as const, channel: "final" as const,
+          message_id: `restore-answer-${turn}`, done: true,
+          text: Array.from({ length: 16 }, (_, paragraph) =>
+            `Sample ${turn}, paragraph ${paragraph}. Review the measurements in the original reading order.`).join("\n\n"),
+        }],
+      }));
+      const codexTurns = [{
+        id: "mac-turn", prompt: "Check local work", done: true,
+        blocks: [{ kind: "text" as const, message_id: "mac-answer", done: true, text: "Mac check completed" }],
+      }];
+      const history = (sid: string) => ({
+        type: "history" as const, sid, session_id: sid, detail: "summary" as const, events: [],
+        revision: `restore-history-${sid}`, generation: "layout-generation",
+        has_more: sid === claudeSid, oldest_id: sid === claudeSid ? claudeTurns[0].id : undefined,
+        turns: sid === claudeSid ? claudeTurns : codexTurns,
+      });
+      let holdClaudeHistory = false;
+      const relay = await mockRightPanelRelay(page, {
+        engine: "claude", retained: false,
+        devices: [
+          { machine_id: "layout-machine", label: "VPS", online: true },
+          { machine_id: "mac-machine", label: "Mac", online: true },
+        ],
+        sessionIdForMachine: machine => machine === "layout-machine" ? claudeSid : codexSid,
+        listReply: (command, machine) => {
+          const onVps = machine === "layout-machine";
+          const engine = onVps ? "claude" : "codex";
+          return {
+            type: "session_list", engine: command.engine, space: command.space,
+            request_id: String(command.cmd_id),
+            sessions: command.engine === engine && command.space === "code"
+              ? [{ session_id: onVps ? claudeSid : codexSid, engine, space: "code",
+                   summary: `${engine} session`, cwd: "/tmp/layout", state: "idle" }]
+              : [],
+          };
+        },
+        historyReply: command => holdClaudeHistory && command.session_id === claudeSid
+          ? null : history(String(command.session_id)),
+      });
+      const selectDevice = async (label: string) => {
+        await page.getByRole("button", { name: "设备中心", exact: true }).click();
+        await page.getByRole("dialog", { name: "设备中心", exact: true })
+          .getByRole("button", { name: new RegExp(label) }).click();
+      };
+      const thread = page.getByRole("region", { name: "对话记录" });
+      const older = thread.getByTestId("load-older-history");
+      const spark = thread.getByRole("button", { name: "Claude 已完成", exact: true });
+      const distanceToBottom = () => thread.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+
+      await page.goto("/");
+      await expect(older).toBeAttached();
+      await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+      await expect(spark).toBeInViewport({ ratio: 1 });
+      const bookmark = following ? null : await navigateReadingToMiddle(page);
+
+      await selectDevice("Mac");
+      await page.getByRole("button", { name: "切换新会话引擎" }).click();
+      await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+      await expect(thread.getByText("Mac check completed", { exact: true })).toBeVisible();
+
+      holdClaudeHistory = true;
+      const returnStart = relay.commands.length;
+      await selectDevice("VPS");
+      await expect(spark).toBeAttached();
+      await expect(older).toHaveCount(0);
+      await expect.poll(() => relay.commands.slice(returnStart).some(command =>
+        command.type === "get_history" && command.session_id === claudeSid)).toBe(true);
+      if (bookmark) await expect.poll(() => navigationReadingAnchor(page)).toEqual(bookmark);
+      else await expect(spark).toBeInViewport({ ratio: 1 });
+
+      // Capture the first frame with the restored older-history entry, even if
+      // another scroll correction can make the final viewport look right.
+      await thread.evaluate((node, anchor) => {
+        const sample = () => {
+          if (!node.isConnected) return;
+          if (!node.querySelector('[data-testid="load-older-history"]')) {
+            requestAnimationFrame(sample);
+            return;
+          }
+          const viewport = node.getBoundingClientRect();
+          const marker = node.querySelector(".turn-done-mark button")?.getBoundingClientRect();
+          const paragraph = [...node.querySelectorAll(".prose p")].find(p => p.textContent === anchor);
+          node.dataset.refreshFrame = JSON.stringify({
+            distance: node.scrollHeight - node.clientHeight - node.scrollTop,
+            sparkInside: !!marker && marker.top >= viewport.top && marker.bottom <= viewport.bottom,
+            paragraphOffset: paragraph ? paragraph.getBoundingClientRect().top - viewport.top : null,
+          });
+        };
+        requestAnimationFrame(sample);
+      }, bookmark?.text ?? null);
+      holdClaudeHistory = false;
+      relay.emit(history(claudeSid));
+      await expect(thread).toHaveAttribute("data-refresh-frame", /.+/);
+      const frame = JSON.parse((await thread.getAttribute("data-refresh-frame"))!);
+      if (bookmark) {
+        expect(frame.paragraphOffset).not.toBeNull();
+        expect(Math.abs(frame.paragraphOffset - bookmark.offset)).toBeLessThanOrEqual(2);
+        await expect.poll(() => navigationReadingAnchor(page)).toEqual(bookmark);
+      } else {
+        expect(frame.distance).toBeLessThanOrEqual(2);
+        expect(frame.sparkInside).toBe(true);
+        await expect(spark).toBeInViewport({ ratio: 1 });
+      }
+    });
+  }
+});
+
 test("device switching preserves background push bindings for every authorized device", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "Web Push APIs are exercised in Chromium");
   const devices = [
