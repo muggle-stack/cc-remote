@@ -17637,13 +17637,16 @@ const browserSessionStorage = {
 };
 let protocolReloads = 0;
 const nativeFetch = globalThis.fetch;
-Object.assign(globalThis, {
-  window: {
-    location: {
-      protocol: "http:", host: "relay.test",
-      reload: () => { protocolReloads += 1; },
-    },
+const browserDocument = Object.assign(new EventTarget(), { hidden: false });
+const browserWindow = Object.assign(new EventTarget(), {
+  location: {
+    protocol: "http:", host: "relay.test",
+    reload: () => { protocolReloads += 1; },
   },
+});
+Object.assign(globalThis, {
+  window: browserWindow,
+  document: browserDocument,
   WebSocket: FakeWebSocket,
   sessionStorage: browserSessionStorage,
 });
@@ -17725,6 +17728,7 @@ assert.equal(rollingMismatchEvents.length, 0,
   "a relay handshake mismatch must not leave a stale refresh banner");
 rollingSocket?.onclose?.({ code: 4406 });
 await new Promise((resolve) => setTimeout(resolve, 0));
+browserWindow.dispatchEvent(new Event("pageshow"));
 assert.equal(protocolReloads, 0,
   "split relay and web tiers must not trigger a premature reload");
 assert.equal(FakeWebSocket.instances.length, rollingSocketCount,
@@ -17928,6 +17932,214 @@ Object.assign(globalThis, {
   fetch: nativeFetch,
   sessionStorage: browserSessionStorage,
 });
+
+function setPageHidden(hidden: boolean): void {
+  browserDocument.hidden = hidden;
+  browserDocument.dispatchEvent(new Event("visibilitychange"));
+}
+
+function heartbeatFrames(socket: FakeWebSocket): Array<{ n: number }> {
+  return socket.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === "ping");
+}
+
+function assertForegroundKeepsLiveSocket(): void {
+  const states: string[] = [];
+  const client = new RelayWs({
+    onEvent() {}, onConnState: state => { states.push(state); },
+  });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    // Simulate the delayed interval reaching the client before foreground events.
+    mock.timers.setTime(Date.now() + 60_000);
+    mock.timers.tick(0);
+    assert.equal(socket.readyState, FakeWebSocket.OPEN,
+      "a late heartbeat must first check the still-open connection");
+    setPageHidden(false);
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    browserWindow.dispatchEvent(new Event("online"));
+    browserWindow.dispatchEvent(new Event("focus"));
+    assert.equal(heartbeatFrames(socket).length, 1,
+      "one foreground transition needs only one outstanding probe");
+    socket.receive({ type: "pong", n: heartbeatFrames(socket)[0].n });
+    browserWindow.dispatchEvent(new Event("focus"));
+    assert.equal(heartbeatFrames(socket).length, 1,
+      "recent traffic is enough to reuse the existing connection");
+    mock.timers.tick(3_000);
+    assert.equal(socket.readyState, FakeWebSocket.OPEN);
+    assert.deepEqual(states, ["connecting", "connected"],
+      "a healthy retained connection must not publish a reconnect state");
+
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    setPageHidden(true);
+    mock.timers.tick(60_000);
+    assert.equal(socket.readyState, FakeWebSocket.OPEN,
+      "going into the background must cancel the foreground probe deadline");
+    const beforeWake = heartbeatFrames(socket).length;
+    setPageHidden(false);
+    assert.equal(heartbeatFrames(socket).length, beforeWake + 1,
+      "becoming visible must probe immediately even between heartbeat ticks");
+    socket.receive({ type: "pong", n: heartbeatFrames(socket).at(-1)!.n });
+    assert.equal(FakeWebSocket.instances.at(-1), socket);
+  } finally {
+    client.stop();
+    browserDocument.hidden = false;
+    mock.timers.reset();
+  }
+}
+assertForegroundKeepsLiveSocket();
+
+async function assertForegroundRecoversDeadSocket(): Promise<void> {
+  let sessionStatus = 200;
+  let authFailures = 0;
+  let sessionChecks = 0;
+  Object.assign(globalThis, { fetch: async () => {
+    sessionChecks++;
+    return new Response(null, { status: sessionStatus });
+  } });
+  const states: string[] = [];
+  const client = new RelayWs({
+    onEvent() {}, onConnState: state => { states.push(state); },
+    onAuthFail: () => { authFailures++; },
+  });
+  const flushSessionCheck = () => new Promise<void>(resolve => setImmediate(resolve));
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  try {
+    client.start();
+    const originalCount = FakeWebSocket.instances.length;
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    socket.receive({ type: "pong", n: 1 });
+    client.setFocusedSid("wake-session", "codex", "code");
+    client.setLastSeq("wake-session", 32);
+    assert.equal(client.sendQuery("one pending message", "wake-message"), true);
+    const queryId = JSON.parse(socket.sent.at(-1)!).cmd_id;
+
+    mock.timers.tick(3_000);
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    mock.timers.setTime(Date.now() + 60_000);
+    mock.timers.tick(0);
+    assert.equal(heartbeatFrames(socket).length, 2,
+      "a probe deadline delayed by suspension must give the socket a fresh chance");
+    mock.timers.tick(2_999);
+    assert.equal(socket.readyState, FakeWebSocket.OPEN);
+    mock.timers.tick(1);
+    assert.equal(socket.readyState, 3);
+    assert.equal(sessionChecks, 0,
+      "a proven connection gets one handshake before an HTTP session check");
+    assert.equal(FakeWebSocket.instances.length, originalCount + 1,
+      "an unresponsive socket must be replaced even without its close event");
+    const replacement = FakeWebSocket.instances.at(-1)!;
+    replacement.onopen?.();
+    const frames = replacement.sent.map(raw => JSON.parse(raw));
+    assert.equal(frames[0].client_id, JSON.parse(socket.sent[0]).client_id);
+    assert.equal(frames[0].cursors["wake-session"], 32);
+    assert.equal(frames.filter(frame => frame.cmd_id === queryId).length, 1,
+      "the original command identity must survive the reconnect");
+    socket.onclose?.({ code: 1006 });
+    assert.equal(states.filter(state => state === "reconnecting").length, 1,
+      "late close events from the retired socket must have no effect");
+
+    replacement.receive({ type: "pong", n: 2 });
+    mock.timers.tick(5_000);
+    setPageHidden(true);
+    replacement.onclose?.({ code: 1006 });
+    assert.equal(sessionChecks, 0);
+    assert.equal(FakeWebSocket.instances.length, originalCount + 1);
+    setPageHidden(false);
+    const pendingHandshake = FakeWebSocket.instances.at(-1)!;
+    pendingHandshake.readyState = 0;
+    browserWindow.dispatchEvent(new Event("online"));
+    mock.timers.tick(5_000);
+    assert.equal(FakeWebSocket.instances.length, originalCount + 2,
+      "foreground recovery must advance the scheduled retry exactly once");
+
+    sessionStatus = 401;
+    pendingHandshake.onclose?.({ code: 1006 });
+    await flushSessionCheck();
+    assert.equal(sessionChecks, 1);
+    assert.equal(authFailures, 1);
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    mock.timers.tick(5_000);
+    assert.equal(FakeWebSocket.instances.length, originalCount + 2,
+      "foreground recovery must respect a rejected session cookie");
+  } finally {
+    client.stop();
+    browserDocument.hidden = false;
+    Object.assign(globalThis, { fetch: nativeFetch });
+    mock.timers.reset();
+  }
+}
+await assertForegroundRecoversDeadSocket();
+
+async function assertUnstableSocketKeepsReconnectBackoff(): Promise<void> {
+  let sessionChecks = 0;
+  let authFailures = 0;
+  Object.assign(globalThis, { fetch: async () => {
+    sessionChecks++;
+    return new Response(null, { status: 503 });
+  } });
+  const client = new RelayWs({
+    onEvent() {}, onConnState() {}, onAuthFail: () => { authFailures++; },
+  });
+  const flushSessionCheck = () => new Promise<void>(resolve => setImmediate(resolve));
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  try {
+    client.start();
+    const initial = FakeWebSocket.instances.at(-1)!;
+    initial.onopen?.();
+    initial.receive({ type: "pong", n: 1 });
+    const initialCount = FakeWebSocket.instances.length;
+    initial.onclose?.({ code: 1006 });
+    assert.equal(FakeWebSocket.instances.length, initialCount + 1);
+    assert.equal(sessionChecks, 0);
+
+    const fast = FakeWebSocket.instances.at(-1)!;
+    fast.onopen?.();
+    fast.receive({ type: "pong", n: 2 });
+    fast.onclose?.({ code: 1006 });
+    await flushSessionCheck();
+    assert.equal(sessionChecks, 1,
+      "a briefly restored link must not enter a loop of immediate reconnects");
+    setPageHidden(false);
+    browserWindow.dispatchEvent(new Event("online"));
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    mock.timers.tick(999);
+    assert.equal(FakeWebSocket.instances.length, initialCount + 1,
+      "visibility and network events must preserve fallback backoff");
+    mock.timers.tick(1);
+    assert.equal(FakeWebSocket.instances.length, initialCount + 2);
+
+    const retry = FakeWebSocket.instances.at(-1)!;
+    retry.onopen?.();
+    retry.onclose?.({ code: 1006 });
+    await flushSessionCheck();
+    assert.equal(sessionChecks, 2);
+    mock.timers.tick(1_999);
+    assert.equal(FakeWebSocket.instances.length, initialCount + 2,
+      "an open event without compatible data must not reset backoff");
+    mock.timers.tick(1);
+    const accepted = FakeWebSocket.instances.at(-1)!;
+    assert.equal(FakeWebSocket.instances.length, initialCount + 3);
+    accepted.onopen?.();
+    accepted.receive({ type: "pong", n: 3 });
+    mock.timers.tick(5_000);
+    accepted.onclose?.({ code: 1008 });
+    await flushSessionCheck();
+    browserWindow.dispatchEvent(new Event("pageshow"));
+    mock.timers.tick(5_000);
+    assert.equal(authFailures, 1, "explicit policy rejections must keep the auth failure path");
+    assert.equal(sessionChecks, 2);
+    assert.equal(FakeWebSocket.instances.length, initialCount + 3);
+  } finally {
+    client.stop();
+    Object.assign(globalThis, { fetch: nativeFetch });
+    mock.timers.reset();
+  }
+}
+await assertUnstableSocketKeepsReconnectBackoff();
 
 function assertAutomaticPreviewReads() {
   const previewRelay = new RelayWs({ onEvent: () => {}, onConnState: () => {} });

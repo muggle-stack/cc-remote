@@ -25,7 +25,9 @@ const harness = await createServer({ root: process.cwd(), appType: "custom", log
 try {
 const { initialState, reduce } = await harness.ssrLoadModule("/src/reducer.ts") as typeof import("../src/reducer.ts");
 Object.assign(globalThis, {
-  window: { location: { protocol: "http:", host: "relay.test" } }, WebSocket: Socket,
+  window: Object.assign(new EventTarget(), { location: { protocol: "http:", host: "relay.test" } }),
+  document: Object.assign(new EventTarget(), { hidden: false }),
+  WebSocket: Socket,
   sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
 });
 for (const machineId of [undefined, "default", "secondary-device"]) {
