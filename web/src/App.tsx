@@ -1307,6 +1307,7 @@ export default function App() {
     }),
   ) as Record<string, CompletionBadgeKind>;
   const activeScopeKey = sessionScopeKey(machineId, engine, space);
+  const activeDeviceOnline = ownsDeviceState && state.connState === "connected" && state.wrapperOnline;
   useEffect(() => () => goalApiRef.current?.reset(), [activeScopeKey]);
   useEffect(() => () => dshApi.reset(), [activeScopeKey, dshApi]);
   const activeWorkDashboard = workDashboardMachineId === machineId
@@ -4875,9 +4876,11 @@ export default function App() {
     includeBrowseProjection = true,
   ): boolean => {
     const current = stateRef.current;
+    const ws = wsRef.current;
     const sid = current.focusedSid;
     const runtime = sid ? current.runtimes[sid] : null;
-    if (!sid || !runtime?.historyRevision || runtime.historyInvalidated) return false;
+    if (!ws || current.connState !== "connected" || !current.wrapperOnline
+        || !sid || !runtime?.historyRevision || runtime.historyInvalidated) return false;
     const browse = includeBrowseProjection && current.historyBrowse?.sid === sid
       ? current.historyBrowse : null;
     const displayed = (browse?.turns ?? runtime.turns).find(
@@ -4909,10 +4912,7 @@ export default function App() {
         };
     const registration = historyDetailRequestsRef.current.register(context);
     if (!registration.accepted) return false;
-    const sent = !registration.send || (
-      wsRef.current?.sendGetTurnDetail(
-        sid, turnId, context.revision, before) ?? false
-    );
+    const sent = !registration.send || ws.sendGetTurnDetail(sid, turnId, context.revision, before);
     if (!sent) {
       historyDetailRequestsRef.current.cancel(context);
       return false;
@@ -4976,6 +4976,7 @@ export default function App() {
     state.wrapperOnline,
   ]);
   useEffect(() => {
+    if (!activeDeviceOnline) return;
     const current = stateRef.current;
     const sid = current.focusedSid;
     const runtime = sid ? current.runtimes[sid] : null;
@@ -4987,9 +4988,10 @@ export default function App() {
       turn.detailRestorePending === true && turn.detailLoading !== true);
     if (!target) return;
     loadHistoryTurnDetail(target.id, undefined, false);
-  }, [loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
+  }, [activeDeviceOnline, loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
     state.focusedSid]);
   useEffect(() => {
+    if (!activeDeviceOnline) return;
     const current = stateRef.current;
     const sid = current.focusedSid;
     const runtime = sid ? current.runtimes[sid] : null;
@@ -4999,7 +5001,7 @@ export default function App() {
     const next = nextAutoLoadDetailTurn(turns);
     if (!next) return;
     loadHistoryTurnDetail(next.turnId, next.before);
-  }, [loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
+  }, [activeDeviceOnline, loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
     state.focusedSid]);
 
   // Prime the ring as soon as the focused session is usable. Previously the
@@ -6586,7 +6588,13 @@ export default function App() {
   const activeDevice = remoteDevices.find(
     (device) => device.machine_id === machineId);
   const versionNotice = deviceVersionNotice(activeDevice?.compatibility);
-  const activeDeviceOnline = state.connState === "connected" && state.wrapperOnline;
+  const connectionPhase = ownsDeviceState
+    ? headerConnectionPhase(state.connState, state.wrapperOnline,
+        rt.replaying || historyView.recovering, state.banner, state.wrapperConnection)
+    : "connecting";
+  const connectionSyncing = connectionPhase === "connecting" || connectionPhase === "syncing";
+  const canLoadTurnDetail = activeDeviceOnline && !!rt.historyRevision
+    && !rt.historyInvalidated && !historyView.recovering;
   // A native client can advance the transcript without a wrapper-owned turn.
   // Present that mirrored activity as running in every status surface while
   // leaving Composer on the authoritative write state (so a read-only App turn
@@ -6790,8 +6798,7 @@ export default function App() {
             id: webUpdate.id, version: webUpdate.version!, message: webUpdate.message,
             updating: webUpdate.updating, onReload: webUpdate.reload,
           } : undefined} deviceScope={machineId} sessionScope={`${activeScopeKey}:${focusedSid ?? "new"}`}
-            phase={headerConnectionPhase(state.connState, state.wrapperOnline,
-              rt.replaying || historyView.recovering, state.banner, state.wrapperConnection)}
+            phase={connectionPhase}
             banner={state.banner} bannerRevision={state.bannerRevision}
             notices={rt.notices.filter(isHeaderNotice)}
             onDismissBanner={(banner, revision) => dispatch({ type: "dismiss_banner", banner, revision })}
@@ -6804,8 +6811,9 @@ export default function App() {
           {space === "code" && !isCodeOnlyEngine(focusedEngine) && (
             focusedSid && !state.newChat && !archivedBrowse ? (
               <TerminalControl control={rt.control} engine={focusedEngine}
-                availability={state.connState !== "connected" || !state.wrapperOnline
-                  ? "offline" : rt.replaying || !rt.syncReady ? "syncing" : "online"}
+                availability={!activeDeviceOnline
+                  ? (connectionSyncing ? "syncing" : "offline")
+                  : rt.replaying || !rt.syncReady ? "syncing" : "online"}
                 legacyExternal={!rt.control && !!rt.external}
                 legacyTakeoverPending={rt.takeoverPending}
                 legacyMessage={rt.takeoverMessage}
@@ -7028,8 +7036,7 @@ export default function App() {
               onPrefetchOlder={prefetchOlderHistoryPage}
               onLoadNewer={loadNewerHistoryPage}
               onReturnLatest={returnToLatestHistory}
-              onLoadDetail={historyView.recovering
-                ? undefined : loadHistoryTurnDetail}
+              onLoadDetail={canLoadTurnDetail ? loadHistoryTurnDetail : undefined}
               onEdit={historyView.recovering
                 ? undefined : (prompt) => setEditPrompt(prompt)}
               onRewind={focusedEngine === "claude" && space === "code" ? turn => {
@@ -7246,7 +7253,8 @@ export default function App() {
           catalog={focusedCatalog}
           onRequestModels={requestFocusedModels}
           connState={state.connState}
-          wrapperOnline={state.wrapperOnline}
+          wrapperOnline={activeDeviceOnline}
+          connectionPhase={connectionPhase}
           queue={rt.queue}
           pendingSend={rt.pendingSend}
           failedDeferred={rt.failedDeferred}

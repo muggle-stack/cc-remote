@@ -914,9 +914,10 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   const elapsed = rawElapsed != null && rawElapsed >= 500
     ? rawElapsed : null;
   const requestDetail = (load = onLoadDetail) => {
+    if (!load) return;
     detailAttempt.current = { turn: historyTurnId, requested: true };
     setLocalDetailError(null);
-    if (load?.() === false) {
+    if (load() === false) {
       setLocalDetailError(DETAIL_REQUEST_ERROR);
     }
   };
@@ -997,7 +998,7 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
         {visibleDetailError && (
           <div className="process-detail-error" role="alert">
             <span>{visibleDetailError}</span>
-            <button type="button" disabled={detailLoading}
+            <button type="button" disabled={detailLoading || (!onRetryDetail && !onLoadDetail)}
               onClick={(event) => {
                 event.stopPropagation();
                 requestDetail(onRetryDetail ?? onLoadDetail);
