@@ -2,6 +2,17 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Upload audio and up to 512 MiB of video from Codex Code chat. Resume an
+  interrupted upload and play the original from chat or Artifacts.
+- Send audio to models that advertise native audio input. Give Codex an
+  opening sample of an attached video and let it inspect later time ranges.
+- Accept the Persistent reasoning option and restore Codex conversation
+  revert with the current App Server.
+- Advance the source to wire protocol v103. The Relay can still bridge v100
+  and v102 Wrapper chat during a staged upgrade.
+
 ## v6.0.3
 
 - Save pinned Q&A per account on the Relay, so pins are available across

@@ -9088,6 +9088,16 @@ test("artifact-audio explains decoder errors and recovers on the next file", asy
   await expect.poll(() => page.locator("audio").evaluate((node) => (node as HTMLAudioElement).duration)).toBe(3);
 });
 
+test("artifact-audio reports a failed stream and links to the original download", async ({ page }) => {
+  await page.route("**/api/media/media-test-device/**", route => route.fulfill({
+    status: 404, contentType: "application/json", body: "{}",
+  }));
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-audio=stream");
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("link", { name: "下载音频", exact: true }))
+    .toHaveAttribute("href", /\/api\/media\/media-test-device\/a{32}\?download=1$/);
+});
+
 test("artifact-audio decodes an optional operator WAV sample without conversion", async ({ page }, testInfo) => {
   const path = process.env.CC_REMOTE_AUDIO_TEST_FILE;
   test.skip(!path, "No operator audio sample selected");

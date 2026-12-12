@@ -24,12 +24,21 @@ class ArtifactService:
     def __init__(self, machine):
         self.machine = machine
         self._store = None
+        self._media = None
 
     @property
     def store(self):
         if self._store is None:
             self._store = SessionArtifactStore(self.machine.cfg.state_dir)
         return self._store
+
+    @property
+    def media(self):
+        if self._media is None:
+            from cc_remote.wrapper.media_uploads import MediaUploads
+
+            self._media = MediaUploads(self)
+        return self._media
 
     def scope(self, engine, space, sid):
         # Wire SIDs include account identity; never use the unqualified native UUID.
@@ -139,6 +148,16 @@ class ArtifactService:
                 response = FilePreview(path=path, request_id=cmd.request_id, format="image",
                     data=base64.b64encode(data).decode(), media_type="image/webp",
                     size=len(data), writable=False, sid=sid, to=cmd.client_id)
+            elif row["identity"].startswith("media:"):
+                media_id = row["identity"].removeprefix("media:")
+                description = await asyncio.to_thread(self.media.status, cmd.owner_id, media_id)
+                mime = description["media_type"]
+                if not mime:
+                    raise FileNotFoundError("media attachment unavailable")
+                response = FilePreview(path=path, request_id=cmd.request_id,
+                    format="audio" if mime.startswith("audio/") else "video",
+                    media_id=media_id, media_type=mime, size=description["offset"],
+                    writable=False, sid=sid, to=cmd.client_id)
             elif row["image_id"]:
                 image = await self.history_image_reader(cmd.engine)(GetHistoryImage(
                     session_id=sid, turn_id=row["turn_id"], image_id=row["image_id"],

@@ -179,7 +179,7 @@ hook 和 Wrapper 应使用相同的 `CC_REMOTE_STATE_DIR`；日志默认为
 | `WRAPPER_INBOX_BYTES` / `WRAPPER_SEND_QUEUE_BYTES` | `33554432` / `33554432` | wrapper 入站/出站队列序列化字节硬上限。 |
 | `TURN_READER_QUEUE_CAP` | `4` | 单回合引擎事件消费队列；Codex app-server stdout 另有独立、有字节上限的突发缓冲，避免 Relay 变慢时阻塞 RPC 和终态。 |
 
-单次消息最多 8 个附件，单个最多 6 MiB，解码后合计最多 8 MiB；超限会在启动模型前拒绝。
+单次消息最多 8 个附件。普通附件单个最多 6 MiB，解码后合计最多 8 MiB。Codex Code 的网页音视频附件分块上传，单个音频最多 50 MiB，单个视频最多 512 MiB。
 
 ### 语音输入与朗读
 

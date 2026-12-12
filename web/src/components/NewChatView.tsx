@@ -26,6 +26,8 @@ import { ImeSubmitGuard } from "../ime-submit";
 import { useClipboardPasteGuard } from "../use-clipboard-paste-guard";
 import type { PasteReceipt } from "../clipboard-paste-guard";
 import { PendingImageAttachments } from "./PendingImageAttachments";
+import { ChatMediaUploadProgress, DraftFileAttachments } from "./ChatMediaAttachment";
+import { useChatMediaUpload } from "../use-chat-media-upload";
 import { CommandSheet } from "./CommandSheet";
 import { CenteredSheet } from "./CenteredSheet";
 import { ChoicePicker } from "./ChoicePicker";
@@ -271,8 +273,8 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   useEffect(() => {
     if (editPrompt != null) { setText(editPrompt); onEditConsumed?.(); }
   }, [editPrompt, onEditConsumed, setText]);
-  const [importing, setImporting] = useState(false);
-  const importingRef = useRef(false);
+  const mediaUpload = useChatMediaUpload(key);
+  const { importing } = mediaUpload;
   const [creating, setCreating] = useState(false);
   const [sheetKind, setSheetKind] =
     useState<"models" | "efforts" | null>(null);
@@ -464,9 +466,10 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   }))];
 
   const onPick = async (fl: FileList | File[] | null, clipboard?: ClipboardImport, paste?: PasteReceipt) => {
-    if (importingRef.current) return;
-    importingRef.current = true;
-    setImporting(true);
+    const targetDraftKey = draftKeyRef.current;
+    const operation = mediaUpload.begin(targetDraftKey);
+    if (!operation) return;
+    const finishImport = drafts.beginImport();
     try {
       const [{ pickFiles }, imported] = await Promise.all([
         import("../attachment-import"),
@@ -474,17 +477,29 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
           : Promise.resolve(snapshotAttachmentFiles(fl, images.length + files.length)),
       ]);
       const batch = await pickFiles(
-        imported.files, images.length + files.length, attachmentBytes(images, files));
+        imported.files, images.length + files.length, attachmentBytes(images, files),
+        operation.media);
+      if (!operation.active()) return;
       if (paste && !pasteGuard.acceptAttachments(paste, batch)) return;
-      if (batch.images.length) setImages((previous) => [...previous, ...batch.images]);
-      if (batch.files.length) setFiles((previous) => [...previous, ...batch.files]);
+      if (draftKeyRef.current === targetDraftKey) {
+        if (batch.images.length) setImages(previous => [...previous, ...batch.images]);
+        if (batch.files.length) setFiles(previous => [...previous, ...batch.files]);
+      } else if (batch.images.length || batch.files.length) {
+        const prior = drafts.get(targetDraftKey);
+        drafts.set(targetDraftKey, { ...prior,
+          images: [...prior.images, ...batch.images], files: [...prior.files, ...batch.files] });
+      }
       const errors = [...imported.errors, ...batch.errors];
-      if (errors.length) window.alert(errors.join("；"));
+      if (errors.length && draftKeyRef.current === targetDraftKey && !operation.signal.aborted) {
+        window.alert(errors.join("；"));
+      }
     } catch {
-      window.alert("附件导入失败，请重新添加；已输入的文字会保留。");
+      if (draftKeyRef.current === targetDraftKey && !operation.signal.aborted) {
+        window.alert("附件导入失败，请重新添加；已输入的文字会保留。");
+      }
     } finally {
-      importingRef.current = false;
-      setImporting(false);
+      operation.finish();
+      finishImport();
     }
   };
 
@@ -516,7 +531,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       return false;
     }
     const prompt = composed.prompt;
-    if ((!prompt && !hasAttachments) || creating || importingRef.current
+    if ((!prompt && !hasAttachments) || creating || mediaUpload.isImporting()
         || selectedProfileMissing) return false;
     setCreating(true);
     const queued = onSend(
@@ -692,7 +707,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const send = (value = taRef.current?.value ?? text) => {
-    if (creating || importingRef.current || selectedProfileMissing || setupBlocked) return;
+    if (creating || mediaUpload.isImporting() || selectedProfileMissing || setupBlocked) return;
     const route = routeComposerInput(value, engine, space);
     if (route.kind === "empty") return;
     if (route.kind === "blocked") { setAutoCompactNotice(route.message); return; }
@@ -702,7 +717,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
 
   const pickCommand = (slash: string) => {
     if (commandMatches.find(command => command.slash === slash)?.unavailable) return;
-    if (creating || importingRef.current || selectedProfileMissing) return;
+    if (creating || mediaUpload.isImporting() || selectedProfileMissing) return;
     if (slash !== "autocompact" && isClientSlash(engine, slash)) {
       runClientSlash(slash, "");
     } else {
@@ -935,18 +950,14 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
           </div>
         )}
 
+        {mediaUpload.progress && <ChatMediaUploadProgress progress={mediaUpload.progress} onCancel={mediaUpload.cancel} />}
         {(hasAttachments || pastes.length > 0) && (
           <div className="attach show newchat-attach">
             <PendingImageAttachments images={images}
               onRemove={(index) => setImages((previous) =>
                 previous.filter((_, candidate) => candidate !== index))} />
-            {files.map((f, i) => (
-              <span key={i} className="attach-file">
-                <Icon name="read" size={14} />
-                <span className="attach-fn">{f.filename}</span>
-                <button className="attach-x" onClick={() => setFiles(files.filter((_, j) => j !== i))} aria-label="移除"><Icon name="close" size={12} /></button>
-              </span>
-            ))}
+            <DraftFileAttachments draftKey={key} files={files} onRemove={(index) =>
+              setFiles(previous => previous.filter((_, i) => i !== index))} />
             <PasteCards pastes={pastes} onChange={setPastes}
               disabled={creating || importing} />
           </div>

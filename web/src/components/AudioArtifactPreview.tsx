@@ -9,11 +9,12 @@ const AUDIO_TYPES: Record<string, string> = {
 // Same bounded, requester-only envelope as image/PDF artifact previews.
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 
-export function AudioArtifactPreview({ data, mediaType, title, size }: {
+export function AudioArtifactPreview({ data, mediaType, title, size, streamUrl }: {
   data?: string;
   mediaType?: string;
   title: string;
   size?: number;
+  streamUrl?: string;
 }) {
   const visible = useContext(PanelVisible);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -29,22 +30,24 @@ export function AudioArtifactPreview({ data, mediaType, title, size }: {
     setUrl(undefined);
     setError(undefined);
     try {
-      if (!data || !mediaType || !Object.hasOwn(AUDIO_TYPES, mediaType)) {
-        throw new Error("音频数据不可用，请刷新文件重试。");
+      if (!streamUrl) {
+        if (!data || !mediaType || !Object.hasOwn(AUDIO_TYPES, mediaType)) {
+          throw new Error("音频数据不可用，请刷新文件重试。");
+        }
+        if (data.length > Math.ceil(MAX_AUDIO_BYTES / 3) * 4) {
+          throw new Error("音频超过 8 MiB 预览上限。");
+        }
+        const decoded = atob(data);
+        if (decoded.length > MAX_AUDIO_BYTES) {
+          throw new Error("音频超过 8 MiB 预览上限。");
+        }
+        const bytes = new Uint8Array(decoded.length);
+        for (let index = 0; index < decoded.length; index++) {
+          bytes[index] = decoded.charCodeAt(index);
+        }
+        objectUrl = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
       }
-      if (data.length > Math.ceil(MAX_AUDIO_BYTES / 3) * 4) {
-        throw new Error("音频超过 8 MiB 预览上限。");
-      }
-      const decoded = atob(data);
-      if (decoded.length > MAX_AUDIO_BYTES) {
-        throw new Error("音频超过 8 MiB 预览上限。");
-      }
-      const bytes = new Uint8Array(decoded.length);
-      for (let index = 0; index < decoded.length; index++) {
-        bytes[index] = decoded.charCodeAt(index);
-      }
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
-      setUrl(objectUrl);
+      setUrl(streamUrl ? new URL(streamUrl, document.baseURI).href : objectUrl);
     } catch (cause) {
       setError(cause instanceof Error && !(cause instanceof DOMException)
         ? cause.message : "音频数据读取失败，请刷新文件重试。");
@@ -56,7 +59,7 @@ export function AudioArtifactPreview({ data, mediaType, title, size }: {
       audio?.load();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [data, mediaType]);
+  }, [data, mediaType, streamUrl]);
 
   const fileSize = size == null ? "" : size >= 1024 * 1024
     ? `${(size / (1024 * 1024)).toFixed(1)} MiB`
@@ -80,7 +83,8 @@ export function AudioArtifactPreview({ data, mediaType, title, size }: {
       <audio ref={audioRef} controls preload="metadata" src={url}
         aria-label={`${title} 播放器`}
         onError={(event) => {
-          if (url && event.currentTarget.currentSrc === url) {
+          const { error: mediaError, currentSrc, src } = event.currentTarget;
+          if (mediaError && url && (currentSrc || src) === url) {
             setError("此浏览器无法播放该音频编码，可下载原文件试听。");
           }
         }} />
@@ -92,7 +96,7 @@ export function AudioArtifactPreview({ data, mediaType, title, size }: {
           }}>
           {[0.75, 1, 1.25, 1.5, 2].map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
         </select></label>
-        {url && <a href={url} download={title}>下载音频</a>}
+        {url && <a href={streamUrl ? `${url}?download=1` : url} download={title}>下载音频</a>}
       </div>
     </section>
   </div>;

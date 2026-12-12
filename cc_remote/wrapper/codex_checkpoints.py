@@ -1240,14 +1240,13 @@ class CodexCheckpointJournal:
         manifest["restore"] = None
         self._save_manifest(manifest)
 
-    def rollback(self, num_turns: int = 1, *, consume: bool = True) -> RollbackResult:
+    def rollback(self, num_turns: int = 1, *, consume: bool = True,
+                 preview: bool = False) -> RollbackResult:
         """Restore completed turns newest-first after an all-path preflight.
 
-        ``consume=False`` keeps count alignment with native conversation turns.
-        It is the integration mode for file-only restore and for the first half
-        of a combined restore. A later successful conversation rollback calls
-        :meth:`discard` to consume the corresponding records. Repeating the
-        same non-consuming restore is idempotent.
+        ``consume=False`` keeps count alignment for file-only restore.
+        A preview validates the worktree, index and checkpoint objects without
+        applying their contents.
         """
         if (
             not isinstance(num_turns, int)
@@ -1390,6 +1389,12 @@ class CodexCheckpointJournal:
             if changed_files:
                 raise CheckpointConflict(changed_files)
 
+            result = RollbackResult(
+                turn_ids=tuple(str(record["turn_id"]) for record in reversed(selected)),
+                restored_paths=tuple(sorted(touched)),
+            )
+            if preview:
+                return result
             if needs_apply:
                 original_targets = {path: current_entries.get(path) for path in touched}
                 original_modes = {
@@ -1460,10 +1465,7 @@ class CodexCheckpointJournal:
                     for record in selected:
                         record["files_restored"] = True
                 self._save_manifest(manifest)
-            return RollbackResult(
-                turn_ids=tuple(str(record["turn_id"]) for record in reversed(selected)),
-                restored_paths=tuple(sorted(touched)),
-            )
+            return result
 
     def discard(
         self, num_turns: int = 1, *, allow_partial: bool = False
@@ -1635,6 +1637,26 @@ class CodexCheckpointJournal:
             except (FileNotFoundError, OSError):
                 return
             current = current.parent
+
+    def detach_for_revert(self) -> None:
+        """Keep this instance's files usable without exposing them to a new session.
+
+        A lost native revert reply may mean the durable history already shrank.
+        The normal checkpoint path must never reopen the old tail after a crash.
+        """
+        with self._locked():
+            manifest = self._load_manifest()
+            if manifest.get("active") is not None or manifest.get("restore") is not None:
+                raise CheckpointError("Cannot detach a busy checkpoint journal")
+            destination = self.session_dir.with_name(
+                f".{self.session_dir.name}.delete-{uuid.uuid4().hex}"
+            )
+            os.replace(self.session_dir, destination)
+            self.session_dir = destination
+            self.objects_dir = destination / "objects"
+            self.temp_dir = destination / "tmp"
+            self.manifest_path = destination / "manifest.json"
+            self.lock_path = destination / "journal.lock"
 
     def cleanup(self, *, force: bool = False) -> None:
         """Remove the manifest and private object database for this session."""

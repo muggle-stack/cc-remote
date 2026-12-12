@@ -1,5 +1,6 @@
 @import "./themes.css";
 @import "./typography.css";
+@import "./chat-media.css";
 
 /* cc-remote — warm paper theme (absorbed from design/prototype.html) */
 *,*::before,*::after{box-sizing:border-box}

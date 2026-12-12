@@ -815,6 +815,18 @@ def create_app(
         return await media_response(req, viewers, machine_id, media_id,
                                     lambda claims: _btw_owner_id(claims, cfg.session_secret))
 
+    @app.post("/api/chat-uploads/{machine_id}")
+    async def begin_chat_upload(req: Request, machine_id: str):
+        from cc_remote.relay.media_uploads import upload_response
+        return await upload_response(req, viewers, machine_id,
+                                     lambda claims: _btw_owner_id(claims, cfg.session_secret))
+
+    @app.api_route("/api/chat-uploads/{machine_id}/{upload_id}", methods=["GET", "PUT", "DELETE"])
+    async def chat_upload(req: Request, machine_id: str, upload_id: str):
+        from cc_remote.relay.media_uploads import upload_response
+        return await upload_response(req, viewers, machine_id,
+                                     lambda claims: _btw_owner_id(claims, cfg.session_secret), upload_id)
+
     @app.post("/api/device-previews/{machine_id}")
     async def device_file_preview(req: Request, machine_id: str):
         from cc_remote.relay.media import device_preview_response

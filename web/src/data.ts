@@ -203,6 +203,8 @@ export const permissionProfileLabel = (
 /** Live catalogs by engine, as reported by the wrapper (`models` frame). */
 export type Catalog = Record<string, CatalogModel[]>;
 
+const PERSISTENT_EFFORT = { ds: "在多轮对话中持续推理", ic: "gauge5" };
+
 const fromCatalog = (entries: CatalogModel[], engine?: string): Model[] =>
   entries.map((e) => ({
     id: e.id,
@@ -211,7 +213,10 @@ const fromCatalog = (entries: CatalogModel[], engine?: string): Model[] =>
     ic: "cpu",
     // Empty native capabilities stay empty, including before discovery.
     efforts: e.efforts.map((id) => engine === "codex" || engine === "antigravity"
-      ? { id, name: e.effort_names?.[id] ?? id, ds: e.effort_descriptions?.[id] ?? "", ic: "gauge3" }
+      ? { id, name: e.effort_names?.[id] ?? id,
+        ds: e.effort_descriptions?.[id]
+          || (engine === "codex" && id === "persistent" ? PERSISTENT_EFFORT.ds : ""),
+        ic: engine === "codex" && id === "persistent" ? PERSISTENT_EFFORT.ic : "gauge3" }
       : effort(id)),
   }));
 

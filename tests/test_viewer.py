@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -219,7 +220,7 @@ def test_viewer_opt_in_preserves_private_http_login(tmp_path):
 
 @asynccontextmanager
 async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, media_previews=None,
-                      file_preview=None):
+                      file_preview=None, media_uploads=None):
     site, registry = publication
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -240,7 +241,7 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
     app.state.viewer_page_store = pages.store
     transport = ViewerTransport(f"ws://127.0.0.1:{port}/ws", cfg.wrapper_token, "device", registry,
                                 session_pages=pages, home_pages=home_pages, media_previews=media_previews,
-                                file_preview=file_preview)
+                                file_preview=file_preview, media_uploads=media_uploads)
     wrapper = asyncio.create_task(transport.run())
     async def connected():
         while "device" not in app.state.viewers.peers:
@@ -258,6 +259,64 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
         server.should_exit = True
         await asyncio.wait_for(server_task, 5)
         listener.close()
+
+
+def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, publication):
+    from cc_remote.media_upload import MEDIA_UPLOAD_CHUNK_BYTES
+    from cc_remote.wrapper.media_uploads import MediaUploads
+    from cc_remote.wrapper.session_artifacts import SessionArtifactStore
+
+    store = SessionArtifactStore(tmp_path / "wrapper")
+    uploads = MediaUploads(SimpleNamespace(store=store))
+
+    async def run():
+        async with live_viewer(tmp_path, publication, mode="bridge", media_uploads=lambda: uploads) as (
+            client, app, cfg, _site,
+        ):
+            chunk = MEDIA_UPLOAD_CHUNK_BYTES
+            body = b"\x00\x00\x00\x18ftypisom" + bytes(range(256)) * (7 * chunk // 256)
+            identifier = "a" * 32
+            begin = "/api/chat-uploads/device"
+            endpoint = f"{begin}/{identifier}"
+            origin = {"Origin": cfg.public_origin}
+            spec = {"upload_id": identifier, "filename": "clip.mp4", "size": len(body), "sid": "session"}
+            assert (await client.post(begin, json=spec)).status_code == 403
+            assert (await client.post(begin, json=spec, headers=origin)).json()["offset"] == 0
+            assert (await client.get(f"/api/media/device/{identifier}")).status_code == 404
+            # Simulate a hard-stop after a short write, before any application
+            # cleanup or acknowledgement could run.
+            (store.root / f"media-{identifier}.mp4").write_bytes(body[:1237])
+            checkpoint = (await client.get(endpoint)).json()
+            assert checkpoint["offset"] == 1237
+            assert checkpoint["prefix_digest"] == hashlib.sha256(
+                hashlib.sha256(body[:1237]).digest()).hexdigest()
+            wrong_partial = bytearray(body[:chunk])
+            wrong_partial[100] ^= 1
+            assert (await client.put(f"{endpoint}?offset=0", content=bytes(wrong_partial), headers=origin)).status_code == 400
+            response = await client.put(f"{endpoint}?offset=0", content=body[:chunk], headers=origin)
+            assert response.json()["offset"] == chunk
+            resumed = await client.post(begin, json=spec, headers=origin)
+            assert resumed.json()["offset"] == chunk
+            lost_ack = await client.put(f"{endpoint}?offset=0", content=body[:chunk], headers=origin)
+            assert lost_ack.json()["offset"] == chunk
+            wrong_bytes = await client.put(f"{endpoint}?offset=0", content=b"different", headers=origin)
+            assert wrong_bytes.status_code == 400
+            oversized = await client.put(f"{endpoint}?offset={chunk}", content=body[:chunk + 1], headers=origin)
+            assert oversized.status_code == 413
+            for offset in range(chunk, len(body), chunk):
+                response = await client.put(f"{endpoint}?offset={offset}", content=body[offset:offset + chunk], headers=origin)
+                assert response.status_code == 200, response.text
+            assert response.json()["media_type"] == "video/mp4"
+            media = f"/api/media/device/{identifier}"
+            tail = await client.get(media, headers={"Range": "bytes=-64"})
+            assert tail.status_code == 206 and tail.content == body[-64:]
+            assert tail.headers["content-type"] == "video/mp4"
+            assert (await client.get(media)).content == body
+            assert (await client.delete(endpoint, headers=origin)).status_code == 200
+            assert (await client.get(media)).status_code == 404
+            assert app.state.viewers.peers["device"].media_uploads
+
+    asyncio.run(run())
 
 
 def test_page_store_persists_deduplicates_and_scopes(tmp_path):

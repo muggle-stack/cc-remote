@@ -20,11 +20,12 @@ from contextlib import contextmanager
 from urllib.parse import unquote, urlsplit
 
 from cc_remote.attachments import MAX_IMAGE_PIXELS, decode_attachment, validate_attachments
+from cc_remote.media_upload import media_storage_name
 
 
 # Extra durable copies, not the user's working files or native transcripts.
 # Reject new copies at the limit; never silently evict an existing attachment.
-MAX_SESSION_UPLOAD_BYTES = 256 * 1024 * 1024
+MAX_SESSION_UPLOAD_BYTES = 1024 * 1024 * 1024
 MAX_SESSION_UPLOAD_FILES = 512
 MAX_TOTAL_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TOTAL_UPLOAD_FILES = 4096
@@ -273,7 +274,15 @@ class SessionArtifactStore:
                 );
                 CREATE TABLE IF NOT EXISTS scope_aliases (old TEXT PRIMARY KEY, current TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS artifact_page ON artifacts(scope, created_at DESC, seq DESC);
+                CREATE TABLE IF NOT EXISTS media_uploads (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, filename TEXT NOT NULL,
+                    size INTEGER NOT NULL, sid TEXT, expires REAL NOT NULL, mime TEXT,
+                    scope TEXT, msg_id TEXT, queued_by TEXT
+                );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "queued_by" not in {row["name"] for row in db.execute("PRAGMA table_info(media_uploads)")}:
+                db.execute("ALTER TABLE media_uploads ADD COLUMN queued_by TEXT")
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -322,6 +331,9 @@ class SessionArtifactStore:
         forget those bytes on restart. Scans stop as soon as a limit is exceeded.
         """
         session_files = dict(incoming)
+        for row in db.execute("""SELECT id,filename,size FROM media_uploads
+                WHERE scope=? AND queued_by IS NOT NULL""", (scope,)):
+            session_files[self.root / media_storage_name(row["id"], row["filename"])] = row["size"]
         for row in db.execute("""SELECT path FROM artifacts WHERE scope=?
                 AND source='upload' AND image_id IS NULL""", (scope,)):
             path = Path(row[0])
@@ -339,6 +351,10 @@ class SessionArtifactStore:
         if not new_files:
             return  # Idempotent replay consumes no additional disk space.
         total_count, total_bytes = len(new_files), sum(new_files.values())
+        reservations = {media_storage_name(row["id"], row["filename"]): row["size"]
+                        for row in db.execute("SELECT id,filename,size FROM media_uploads WHERE scope IS NULL AND expires>?",
+                                              (time.time(),))}
+        reserved_bytes = 0
         database_files = {"index.sqlite3", "index.sqlite3-journal",
                           "index.sqlite3-wal", "index.sqlite3-shm"}
         with os.scandir(self.root) as entries:
@@ -349,12 +365,14 @@ class SessionArtifactStore:
                 if not stat.S_ISREG(info.st_mode):
                     raise OSError("unsafe artifact storage entry")
                 total_count += 1
-                total_bytes += info.st_size
+                reserved = max(0, reservations.get(entry.name, 0) - info.st_size)
+                total_bytes += info.st_size + reserved
+                reserved_bytes += reserved
                 if total_count > MAX_TOTAL_UPLOAD_FILES or total_bytes > MAX_TOTAL_UPLOAD_BYTES:
                     raise ArtifactStorageFull("total attachment storage limit")
         if total_count > MAX_TOTAL_UPLOAD_FILES or total_bytes > MAX_TOTAL_UPLOAD_BYTES:
             raise ArtifactStorageFull("total attachment storage limit")
-        if shutil.disk_usage(self.root).free - sum(new_files.values()) < MIN_FREE_UPLOAD_BYTES:
+        if shutil.disk_usage(self.root).free - sum(new_files.values()) - reserved_bytes < MIN_FREE_UPLOAD_BYTES:
             raise ArtifactStorageFull("attachment disk reserve")
 
     def uploads(self, scope, msg_id, files=None, images=None):
@@ -460,6 +478,8 @@ class SessionArtifactStore:
             uploaded = any(self.has_uploads(scope, key) for key in (turn.id, turn.clientMsgId) if key)
             if not uploaded:
                 for i, file in enumerate(turn.files or []):
+                    if file.get("media_id"):
+                        continue
                     name = file.get("filename", "attachment")
                     identity = f"missing:{turn.id}:{i}:{name}"
                     self.add(scope, identity, name, f"artifacts/unavailable/{i}/{name}",
@@ -524,6 +544,7 @@ class SessionArtifactStore:
                 return
             db.execute("INSERT OR REPLACE INTO scope_aliases VALUES (?,?)", (old_scope, new_scope))
             db.execute("UPDATE OR IGNORE artifacts SET scope=? WHERE scope=?", (new_scope, old_scope))
+            db.execute("UPDATE media_uploads SET scope=? WHERE scope=?", (new_scope, old_scope))
 
 
 def public_entry(row):

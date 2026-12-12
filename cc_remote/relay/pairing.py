@@ -27,7 +27,7 @@ from cc_remote import __version__
 from cc_remote.config import RelayConfig
 from cc_remote.log import logger
 from cc_remote.protocol import (
-    Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
+    CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
     PROTOCOL_VERSION, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
 )
@@ -47,11 +47,9 @@ MAX_NAMED_WRAPPERS = 256
 WRAPPER_LIMIT_CLOSE_CODE = 1013
 WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
-# v100 and v102 have the same client command schemas. The v102 additions
-# (STL preview values and the queue wait reason) are Wrapper-to-browser only,
-# so v100 events are a subset of the current decoder. Review both directions
-# before adding another pair.
-LEGACY_WRAPPER_PROTOCOLS = {102: frozenset({100})}
+# Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
+# rejects v103-specific attachment references and effort commands at dispatch.
+LEGACY_WRAPPER_PROTOCOLS = {103: frozenset({100, 102})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -619,6 +617,21 @@ class RelayHub:
                         request_id=getattr(msg, "request_id", None),
                         msg_id=getattr(msg, "msg_id", None),
                     ))
+                except (SlowClientError, ConnectionError):
+                    return False
+                return True
+            if wire_protocol != PROTOCOL_VERSION and (
+                getattr(msg, "effort", None) == "persistent"
+                or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
+            ):
+                cmd_id = getattr(msg, "cmd_id", None)
+                try:
+                    await conn.send(Error(code="wrapper_upgrade_required", sid=getattr(msg, "sid", None),
+                        request_id=getattr(msg, "request_id", None) or cmd_id,
+                        msg_id=getattr(msg, "msg_id", None),
+                        message="请先更新会话设备的 Wrapper，再使用此功能。"))
+                    if cmd_id is not None:
+                        await conn.send(CommandAck(cmd_id=cmd_id, client_id=client_id, to=client_id))
                 except (SlowClientError, ConnectionError):
                     return False
                 return True

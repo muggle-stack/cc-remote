@@ -40,6 +40,7 @@ from __future__ import annotations
 from cc_remote.wrapper import claude_service
 from cc_remote.claude_permissions import native_permission_mode
 from cc_remote.device_preview import DEVICE_FILE_PREVIEW_SCOPE, DevicePreviewRequest
+from cc_remote.media_upload import chat_media_title, split_chat_media_prompt
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 
@@ -3725,7 +3726,8 @@ class WrapperMachine:
 
     @classmethod
     def _clean_notification_title(cls, value: object) -> Optional[str]:
-        if not isinstance(value, str):
+        value = chat_media_title(value)
+        if value is None:
             return None
         # Newlines become word boundaries; other control/format characters are
         # removed. A small input cap prevents a first prompt from turning title
@@ -11454,7 +11456,7 @@ class WrapperMachine:
                 ctx, cmd, ERR_BAD_PROMPT,
                 "消息内容为空，请输入内容或添加附件。",
             )
-        attachment_error = validate_attachments(cmd.images, cmd.files)
+        attachment_error = validate_attachments(cmd.images, self._inline_query_files(cmd.files))
         if attachment_error:
             return await self._emit_deferred_query_error(
                 ctx, cmd, ERR_BAD_PROMPT,
@@ -11578,6 +11580,16 @@ class WrapperMachine:
                             )
                         return error
 
+                    try:
+                        await self._claim_chat_media(
+                            ctx, cmd, queued=True,
+                            replaces=replaced.msg_id if replace_index is not None else None)
+                    except (OSError, ValueError):
+                        error = Error(code=ERR_BAD_PROMPT,
+                            message="附件上传未完成或不属于该会话，请重新选择文件。",
+                            msg_id=cmd.msg_id, sid=self._ctx_wire_sid(ctx), to=cmd.client_id)
+                        await self.transport.send(error)
+                        return error
                     if replace_index is not None:
                         ctx.queued_queries.pop(replace_index)
                         ctx.queued_query_errors.pop(replaced.msg_id, None)
@@ -11585,6 +11597,7 @@ class WrapperMachine:
                         ctx.queued_query_bytes -= replaced_size
                         self._queued_query_count -= 1
                         self._queued_query_bytes -= replaced_size
+                        await self._release_queued_chat_media(ctx, replaced)
                     if cmd.delivery == "replace":
                         ctx.queued_queries.insert(0, cmd)
                     else:
@@ -11673,6 +11686,7 @@ class WrapperMachine:
                         ctx.queued_query_bytes -= size
                         self._queued_query_count -= 1
                         self._queued_query_bytes -= size
+                        await self._release_queued_chat_media(ctx, removed)
                 try:
                     await self._emit_locked(
                         ctx, self._query_queue_state(ctx))
@@ -11994,6 +12008,7 @@ class WrapperMachine:
                                     ctx.queued_query_bytes -= size
                                     self._queued_query_count -= 1
                                     self._queued_query_bytes -= size
+                                    await self._release_queued_chat_media(ctx, removed)
                                 ctx.queued_query_errors.pop(
                                     command.msg_id, None)
                                 ctx.queued_query_blocked.discard(command.msg_id)
@@ -12112,6 +12127,7 @@ class WrapperMachine:
         """Release bounded queue accounting before a resident is destroyed."""
         async with ctx.emit_lock:
             async with ctx.queued_query_lock:
+                discarded = ctx.queued_queries
                 self._queued_query_count -= len(ctx.queued_queries)
                 self._queued_query_bytes -= ctx.queued_query_bytes
                 ctx.queued_queries = []
@@ -12119,6 +12135,8 @@ class WrapperMachine:
                 ctx.queued_query_errors = {}
                 ctx.queued_query_blocked.clear()
                 ctx.queued_query_starting_msg_id = None
+                for command in discarded:
+                    await self._release_queued_chat_media(ctx, command)
                 if publish:
                     await self._emit_locked(
                         ctx, self._query_queue_state(ctx))
@@ -17681,6 +17699,7 @@ class WrapperMachine:
         # Routing and command correlation are requester-specific; never mutate
         # the shared task's History instance in place.
         hist = template.model_copy(deep=True)
+        await self._decorate_chat_media_history(sid, hist)
         if (
             hist.authoritative is not False
             and hist.detail == "summary"
@@ -19434,6 +19453,32 @@ class WrapperMachine:
         await self.transport.send(error)
         return error
 
+    @staticmethod
+    def _inline_query_files(files):
+        return [item for item in (files or ()) if "upload_id" not in item] or None
+
+    async def _claim_chat_media(self, ctx, cmd, *, queued=False, replaces=None):
+        references = [item for item in (getattr(cmd, "files", None) or ()) if "upload_id" in item]
+        if not references:
+            return []
+        if ctx.engine != "codex" or ctx.space != "code" or ctx.btw or not cmd.owner_id:
+            raise ValueError("media attachments require an authorized Codex Code session")
+        scope = self._artifacts.context_scope(ctx)
+        return await asyncio.to_thread(
+            lambda: self._artifacts.media.claim(cmd.owner_id, scope, cmd.msg_id, references,
+                                                queued=queued, replaces=replaces))
+
+    async def _release_queued_chat_media(self, ctx, cmd):
+        identifiers = [item["upload_id"] for item in (cmd.files or ()) if "upload_id" in item]
+        if identifiers and cmd.owner_id:
+            try:
+                await asyncio.to_thread(
+                    self._artifacts.media.release_queued, cmd.owner_id,
+                    self._artifacts.context_scope(ctx), cmd.msg_id, identifiers)
+            except (OSError, ValueError, sqlite3.Error):
+                log.warning("queued media cleanup unavailable",
+                            session_id=self._ctx_wire_sid(ctx), msg_id=cmd.msg_id)
+
     async def _handle_query(self, cmd):
         sid = getattr(cmd, "sid", None)
         ctx = self._ctx_for(sid)
@@ -19599,7 +19644,7 @@ class WrapperMachine:
                 msg_id=getattr(cmd, "msg_id", None))
             return await self._reject_query(ctx, cmd, error)
         attachment_error = validate_attachments(
-            getattr(cmd, "images", None), getattr(cmd, "files", None))
+            getattr(cmd, "images", None), self._inline_query_files(getattr(cmd, "files", None)))
         if attachment_error:
             error = Error(
                 code=ERR_BAD_PROMPT,
@@ -19662,6 +19707,15 @@ class WrapperMachine:
                 collision = await self._handle_codex_query_collision(ctx, cmd)
                 if collision is not None:
                     return collision
+        try:
+            media_attachments = await self._claim_chat_media(
+                ctx, cmd, queued=launch_receipt is not None)
+        except (ValueError, OSError):
+            return await self._reject_query(ctx, cmd, Error(code=ERR_BAD_PROMPT,
+                message="附件上传未完成或不属于该会话，请重新选择文件。", msg_id=cmd.msg_id))
+        if media_attachments and (ctx.state != "idle" or getattr(ctx.sdk, "turn_active", False)):
+            return await self._reject_query(ctx, cmd, Error(code=ERR_BUSY,
+                message="会话已开始新回合，请稍后重试或排队发送。", msg_id=cmd.msg_id))
         # All synchronous rejection paths have passed. A new conversation may
         # now finish before the next sidebar catalog read, so remember its first
         # accepted prompt under the temporary key; capture migrates it to the
@@ -19686,13 +19740,14 @@ class WrapperMachine:
             ctx,
             cmd.prompt,
             getattr(cmd, "images", None),
-            getattr(cmd, "files", None),
+            self._inline_query_files(getattr(cmd, "files", None)),
         )
-        runner_coro = (
-            runner(*runner_args)
-            if launch_receipt is None
-            else runner(*runner_args, launch_receipt=launch_receipt)
-        )
+        runner_options = {"media_attachments": media_attachments} if media_attachments else {}
+        if launch_receipt is not None:
+            runner_options["launch_receipt"] = launch_receipt
+            if media_attachments:
+                runner_options["queued_media_query"] = cmd
+        runner_coro = runner(*runner_args, **runner_options)
         turn_task = asyncio.create_task(runner_coro)
         ctx.turn_task = turn_task
         if launch_receipt is not None:
@@ -19842,8 +19897,8 @@ class WrapperMachine:
             return await reject(
                 ERR_NOT_STEERABLE,
                 "消息内容为空，请输入内容或添加附件。")
-        attachment_error = validate_attachments(
-            getattr(cmd, "images", None), getattr(cmd, "files", None))
+        files = self._inline_query_files(getattr(cmd, "files", None))
+        attachment_error = validate_attachments(getattr(cmd, "images", None), files)
         if attachment_error:
             return await reject(
                 ERR_NOT_STEERABLE,
@@ -19852,9 +19907,12 @@ class WrapperMachine:
         original_prompt = cmd.prompt
         prompt = original_prompt
         images = getattr(cmd, "images", None)
-        files = getattr(cmd, "files", None)
+        try:
+            media_attachments = await self._claim_chat_media(ctx, cmd)
+        except (ValueError, OSError):
+            return await reject(ERR_BAD_PROMPT, "附件上传未完成或不属于该会话，请重新选择文件。")
         file_meta = ([{"filename": item.get("filename", "attachment")}
-                      for item in (files or [])] or None)
+                      for item in (files or [])] + [meta for _, meta in media_attachments]) or None
         temp_dir: str | None = None
         persistent_attachments = False
         accepted = False
@@ -19947,6 +20005,7 @@ class WrapperMachine:
                     prompt,
                     images=image_paths,
                     client_user_message_id=cmd.msg_id,
+                    **({"media_attachments": media_attachments} if media_attachments else {}),
                     **callback_target,
                 )
                 turn_id = str(steer_acceptance)
@@ -24369,6 +24428,7 @@ class WrapperMachine:
             if user.client_id is not None:
                 await self._remember_codex_live_user_alias(ctx, user)
 
+            visible_input = await self._live_codex_user_fields(ctx, user.prompt)
             anchor_id = ctx.codex_spontaneous_anchor_id
             reconciles_recovered = bool(
                 anchor_id is not None
@@ -24390,8 +24450,8 @@ class WrapperMachine:
                 await self._emit(ctx, UserMsg(
                     msg_id=user.message_id,
                     client_msg_id=user.client_id,
-                    prompt=user.prompt,
                     source_thread_id=user.source_thread_id,
+                    **visible_input,
                 ))
                 await self._emit(ctx, TurnBinding(
                     msg_id=user.message_id,
@@ -24422,8 +24482,8 @@ class WrapperMachine:
                 await self._emit(ctx, UserMsg(
                     msg_id=user.message_id,
                     client_msg_id=user.client_id,
-                    prompt=user.prompt,
                     source_thread_id=user.source_thread_id,
+                    **visible_input,
                 ))
                 await self._emit(ctx, TurnBinding(
                     msg_id=user.client_id,
@@ -24444,8 +24504,8 @@ class WrapperMachine:
             await self._emit(ctx, TurnSteered(
                 msg_id=user.message_id,
                 turn_id=current_turn_id,
-                prompt=user.prompt,
                 source_thread_id=user.source_thread_id,
+                **visible_input,
             ))
             return True
 
@@ -25358,7 +25418,7 @@ class WrapperMachine:
     ) -> bool:
         """Retire every file checkpoint before native history rollback.
 
-        ``thread/rollback`` has no transaction id that can be reconciled after a
+        ``thread/revert`` has no transaction id that can be reconciled after a
         lost app-server response.  Keeping count-based file records until after
         that RPC therefore leaves a fatal crash window: history may already be
         shorter while the checkpoint tail still names the removed turns.  Remove
@@ -29980,7 +30040,7 @@ class WrapperMachine:
                         str(self._codex_target(wire_sid)[0].home), native_sid), []),
                     summary=(record.title if record and record.title
                              else row.get("summary")),
-                    first_prompt=row.get("first_prompt"),
+                    first_prompt=chat_media_title(row.get("first_prompt")),
                     cwd=(
                         resident_cwd.get(wire_sid)
                         or cwd_overrides.get(wire_sid)
@@ -30500,7 +30560,7 @@ class WrapperMachine:
 
     async def _handle_new_session(self, cmd) -> None:
         attachment_error = validate_attachments(
-            getattr(cmd, "images", None), getattr(cmd, "files", None))
+            getattr(cmd, "images", None), self._inline_query_files(getattr(cmd, "files", None)))
         if attachment_error:
             error = Error(
                 code=ERR_BAD_PROMPT,
@@ -30753,6 +30813,7 @@ class WrapperMachine:
                 msg_id=cmd.msg_id,
                 images=images,
                 files=files,
+                owner_id=cmd.owner_id,
             ))
             if getattr(query_result, "type", None):
                 cached_responses.append(query_result)
@@ -35135,15 +35196,16 @@ class WrapperMachine:
         conversation_blocked = False
         claude_rewound_turns = 0
         claude_combined = ctx.engine == "claude" and restore == "both"
+        codex_combined = ctx.engine == "codex" and restore == "both"
 
-        async def restore_files_now() -> None:
+        async def restore_files_now(*, preview: bool = False) -> None:
             nonlocal files, files_may_have_changed, codex_journal, conflicts
             try:
-                files_may_have_changed = True
+                files_may_have_changed = not preview
                 if ctx.engine == "claude":
                     await ctx.sdk.rewind_files(cmd.checkpoint_id)
                 else:
-                    journal = ctx.codex_checkpoint
+                    journal = codex_journal or ctx.codex_checkpoint
                     if journal is False:
                         raise NotGitWorkspaceError(
                             "Code rollback requires a Git repository"
@@ -35159,9 +35221,11 @@ class WrapperMachine:
                         ctx.codex_checkpoint = journal
                     codex_journal = journal
                     await asyncio.to_thread(
-                        journal.rollback, cmd.num_turns, consume=False
+                        journal.rollback, cmd.num_turns, consume=False,
+                        **({"preview": True} if preview else {}),
                     )
-                files = "succeeded"
+                if not preview:
+                    files = "succeeded"
             except CheckpointConflict as exc:
                 files = "failed"
                 conflicts = list(dict.fromkeys((*exc.paths, *exc.index_paths)))
@@ -35244,17 +35308,12 @@ class WrapperMachine:
                     error_type=type(exc).__name__,
                 )
 
-        # Claude's native conversation target can still reject as stale after
-        # capability probing. For a combined restore, do not mutate files until
-        # that target has actually been accepted. Codex keeps its existing
-        # file-first checkpoint transaction because its native rollback is
-        # count-based and the journal is retired at the mutation boundary.
+        # Combined restore validates files before submitting the native target.
+        # The worktree is written only after the conversation has changed.
         if wants_files and not conversation_blocked and not claude_combined:
-            await restore_files_now()
+            await restore_files_now(preview=codex_combined)
 
-        # Codex remains file-first: a failed checkpoint restore leaves its
-        # conversation untouched. Claude combined restore is conversation-first
-        # and reaches this block while ``files`` is still skipped.
+        detached_checkpoint = False
         if (wants_conversation and not conversation_blocked
                 and not (restore == "both" and files == "failed")):
             try:
@@ -35263,11 +35322,6 @@ class WrapperMachine:
                     # native history rollback.  There is no app-server mutation
                     # id with which to reconcile a lost response after restart;
                     # pre-retirement makes every success/error/crash path safe.
-                    codex_checkpoint_retired = (
-                        await self._prepare_codex_conversation_rollback(ctx)
-                    )
-                    codex_journal = None
-                    conversation_may_have_changed = True
                     native_turns = cmd.num_turns
                     rollout = self._codex_rollout_for_wire(sid)
                     if rollout:
@@ -35289,6 +35343,16 @@ class WrapperMachine:
                             logical_turns=cmd.num_turns,
                             native_turns=native_turns,
                         )
+                    if codex_combined:
+                        await asyncio.to_thread(codex_journal.detach_for_revert)
+                        detached_checkpoint = codex_checkpoint_retired = True
+                        self._clear_codex_checkpoint_tracking(ctx)
+                        ctx.codex_checkpoint = None
+                    else:
+                        codex_checkpoint_retired = (
+                            await self._prepare_codex_conversation_rollback(ctx)
+                        )
+                    conversation_may_have_changed = True
                     await ctx.sdk.rollback_thread(native_turns)
                 else:
                     conversation_may_have_changed = True
@@ -35359,8 +35423,15 @@ class WrapperMachine:
                     error_type=type(exc).__name__,
                 )
 
-        if claude_combined and conversation == "succeeded":
-            await restore_files_now()
+        try:
+            if (claude_combined or codex_combined) and conversation == "succeeded":
+                await restore_files_now()
+        finally:
+            if detached_checkpoint:
+                try:
+                    await asyncio.to_thread(codex_journal.cleanup, force=True)
+                except (OSError, CheckpointError):
+                    log.warning("detached Codex checkpoint cleanup failed", session_id=sid)
 
         if (ctx.engine == "claude"
                 and (conversation == "succeeded" or claude_rewound_turns > 0)):
@@ -40407,6 +40478,10 @@ class WrapperMachine:
     @staticmethod
     def _strip_attachment_paths(prompt: str) -> tuple[str, list[dict[str, str]]]:
         """Remove private attachment paths from transcript-facing history."""
+        if split_chat_media_prompt(prompt)[1]:
+            # The scoped history projection resolves these references first and
+            # then strips any preceding legacy attachment paths.
+            return prompt, []
         path_re = re.compile(
             r"(?:/\S*cc-remote-turn-[A-Za-z0-9_-]+|"
             r"/\S*/cc-remote/work/chats/work-[0-9a-f]+/"
@@ -40435,6 +40510,53 @@ class WrapperMachine:
                     [{"filename": match.group("name")} for match in matches],
                 )
         return prompt, []
+
+    def _present_chat_media(self, sid, original, identifiers, existing=None):
+        original, ordinary = self._strip_attachment_paths(original)
+        base = existing or ordinary
+        try:
+            scope = self._artifacts.scope("codex", "code", sid)
+            restored = self._artifacts.media.history_files(scope, identifiers)
+        except (OSError, ValueError, sqlite3.Error):
+            log.warning("chat media history unavailable", session_id=sid)
+            restored = []
+        known = {item.get("media_id") for item in base}
+        files = [*base, *(item for item in restored if item["media_id"] not in known)]
+        return original, files[:8] or None
+
+    async def _live_codex_user_fields(self, ctx, prompt):
+        original, identifiers, _ = split_chat_media_prompt(prompt)
+        if not identifiers:
+            return {"prompt": prompt}
+        prompt, files = await asyncio.to_thread(
+            self._present_chat_media, self._ctx_wire_sid(ctx), original, identifiers)
+        return {"prompt": prompt, "files": files}
+
+    async def _decorate_chat_media_history(self, sid, history):
+        def projections():
+            for turn in history.turns:
+                original, identifiers, _ = split_chat_media_prompt(turn.prompt or "")
+                if identifiers:
+                    yield turn, original, identifiers
+            for event in history.events:
+                if event.get("type") == "user_msg":
+                    original, identifiers, _ = split_chat_media_prompt(event.get("prompt") or "")
+                    if identifiers:
+                        yield event, original, identifiers
+
+        items = list(projections())
+        if not items:
+            return
+
+        def decorate_page():
+            for item, original, identifiers in items:
+                if isinstance(item, dict):
+                    item["prompt"], item["files"] = self._present_chat_media(
+                        sid, original, identifiers, item.get("files"))
+                else:
+                    item.prompt, item.files = self._present_chat_media(
+                        sid, original, identifiers, item.files)
+        await asyncio.to_thread(decorate_page)
 
     def _stash_images(
         self,
@@ -40758,6 +40880,8 @@ class WrapperMachine:
         images: Optional[list] = None,
         files: Optional[list] = None,
         *,
+        media_attachments=(),
+        queued_media_query: Query | None = None,
         launch_receipt: asyncio.Future[bool] | None = None,
         _recover_service: bool = False,
         _adopt_steer: bool = False,
@@ -40814,7 +40938,7 @@ class WrapperMachine:
         codex_seen_user_items: set[str] = set()
         codex_seen_user_clients: set[str] = set()
         file_meta = ([{"filename": item.get("filename", "attachment")}
-                      for item in (files or [])] or None)
+                      for item in (files or [])] + [meta for _, meta in media_attachments]) or None
         prelaunch_terminal_emitted = False
 
         def settle_launch(accepted: bool) -> None:
@@ -41043,14 +41167,15 @@ class WrapperMachine:
                     # A late echo must not steal activity from a newer input.
                     return
                 codex_seen_user_clients.add(user.client_id)
+            visible_input = await self._live_codex_user_fields(ctx, user.prompt)
             msg_id = user.client_id or user.message_id
             ctx.active_msg_id = msg_id
             self._rebind_codex_turn(ctx, user.turn_id, msg_id)
             await self._emit(ctx, TurnSteered(
                 msg_id=msg_id,
                 turn_id=user.turn_id,
-                prompt=user.prompt,
                 source_thread_id=user.source_thread_id,
+                **visible_input,
             ))
             if user.client_id is not None:
                 # Reconcile the canonical history id only after the boundary;
@@ -41058,8 +41183,8 @@ class WrapperMachine:
                 await self._emit(ctx, UserMsg(
                     msg_id=user.message_id,
                     client_msg_id=user.client_id,
-                    prompt=user.prompt,
                     source_thread_id=user.source_thread_id,
+                    **visible_input,
                 ))
 
         async def emit_codex_event(event) -> None:
@@ -41625,11 +41750,17 @@ class WrapperMachine:
                             await self._abort_codex_checkpoint(ctx)
                             await close_unsubmitted_turn()
                             return
+                        if queued_media_query is not None:
+                            # Claim the reservation immediately before the native
+                            # submission. An unconfirmed native start must keep
+                            # its files while Codex's turn is reconciled.
+                            media_attachments = await self._claim_chat_media(ctx, queued_media_query)
                         query_generation = getattr(ctx.sdk, "_generation", None)
                         native_turn_id = await ctx.sdk.query(
                             prompt,
                             images=img_paths,
                             client_user_message_id=ctx.active_msg_id,
+                            **({"media_attachments": media_attachments} if media_attachments else {}),
                         )
                         if self._session_messages is not None:
                             self._session_messages.accepted(ctx.active_msg_id)

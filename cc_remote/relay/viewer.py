@@ -22,6 +22,7 @@ from fastapi import Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cc_remote.media_upload import MEDIA_UPLOAD_MAX_BYTES, pack_upload_chunk
 from cc_remote.protocol import PROTOCOL_VERSION
 from cc_remote.relay.viewer_html import preview_html
 from cc_remote.viewer import (
@@ -139,6 +140,7 @@ class PendingRead:
     expected: int = 0
     received: int = 0
     head: bool = False
+    max_bytes: int = MAX_FILE_BYTES
 
 
 class ViewerPeer:
@@ -154,6 +156,8 @@ class ViewerPeer:
         self.session_pages = False
         self.media_previews = False
         self.file_previews = False
+        self.media_uploads = False
+        self.upload_slots = asyncio.Semaphore(4)
         self.metadata_pending: dict[str, asyncio.Future] = {}
 
     def publication(self, site_id: str):
@@ -181,16 +185,25 @@ class ViewerPeer:
         return result
 
     async def metadata(self, action: str, payload: dict):
+        return await self._metadata_request(
+            lambda request_id: {"type": "metadata", "request_id": request_id,
+                                "action": action, "payload": payload},
+            verify_pages=action in {"locate", "verify"},
+        )
+
+    async def write_upload(self, chunk, data: bytes):
+        return await self._metadata_request(lambda request_id: pack_upload_chunk(request_id, chunk, data))
+
+    async def _metadata_request(self, build, *, verify_pages=False):
         if self.closed or len(self.metadata_pending) >= 4:
             raise ViewerError(503 if self.closed else 429, "viewer_busy")
         request_id = secrets.token_hex(16)
         future = asyncio.get_running_loop().create_future()
         self.metadata_pending[request_id] = future
         try:
-            await self.send({"type": "metadata", "request_id": request_id,
-                             "action": action, "payload": payload})
+            await self.send(build(request_id))
             result = await asyncio.wait_for(future, 15)
-            return self.page_publications(result) if action in {"locate", "verify"} else result
+            return self.page_publications(result) if verify_pages else result
         finally:
             self.metadata_pending.pop(request_id, None)
 
@@ -198,17 +211,19 @@ class ViewerPeer:
         if self.closed:
             raise ViewerError(503, "device_offline")
         async with self.lock:
-            await asyncio.wait_for(self.ws.send_json(message), timeout=10)
+            send = self.ws.send_bytes if isinstance(message, bytes) else self.ws.send_json
+            await asyncio.wait_for(send(message), timeout=10)
 
     async def read(self, site: PublicSite, path: str, method: str, headers: dict):
         return await self._read({"type": "request", "site_id": site.id,
                                  "revision": site.revision, "path": path}, method, headers)
 
     async def read_media(self, media_id: str, owner_id: str, method: str, headers: dict):
-        if not self.media_previews:
+        if not (self.media_previews or self.media_uploads):
             raise ViewerError(503, "video_unavailable")
         return await self._read({"type": "media_request", "media_id": media_id,
-                                 "owner_id": owner_id}, method, headers)
+                                 "owner_id": owner_id}, method, headers,
+                                max_bytes=MEDIA_UPLOAD_MAX_BYTES if self.media_uploads else MAX_FILE_BYTES)
 
     async def read_file_preview(self, payload: dict, owner_id: str):
         if not self.file_previews:
@@ -216,7 +231,7 @@ class ViewerPeer:
         return await self._read({"type": "file_preview_request", "payload": payload,
                                  "owner_id": owner_id}, "GET", {})
 
-    async def _read(self, payload: dict, method: str, headers: dict):
+    async def _read(self, payload: dict, method: str, headers: dict, *, max_bytes=MAX_FILE_BYTES):
         if self.closed:
             raise ViewerError(503, "device_offline")
         if self.waiting_reads >= MAX_REQUESTS * 8:
@@ -234,7 +249,7 @@ class ViewerPeer:
             self.read_slots.release()
             raise ViewerError(503, "device_offline")
         request_id = secrets.token_hex(16)
-        pending = PendingRead(head=method == "HEAD")
+        pending = PendingRead(head=method == "HEAD", max_bytes=max_bytes)
         self.pending[request_id] = pending
         try:
             await self.send({**payload, "request_id": request_id,
@@ -348,7 +363,7 @@ class ViewerPeer:
                                 for key, value in headers.items())):
                         raise ValueError("invalid resource metadata")
                     size = int(headers.get("content-length", "0"))
-                    if not 0 <= size <= MAX_FILE_BYTES:
+                    if not 0 <= size <= pending.max_bytes:
                         raise ValueError("invalid resource size")
                     if status in {200, 206} and not {"content-length", "content-type"} <= headers.keys():
                         raise ValueError("incomplete resource metadata")
@@ -406,6 +421,7 @@ class ViewerRelay:
         self.grants: dict[str, Grant] = {}
         self.challenges: dict[str, Challenge] = {}
         self.api_slots = asyncio.Semaphore(32)
+        self.upload_slots = asyncio.Semaphore(16)
 
     def prune(self):
         now = time.time()
@@ -464,7 +480,7 @@ class ViewerRelay:
                 raise ValueError("catalog too large")
             hello = json.loads(first)
             if (not isinstance(hello, dict) or hello.get("type") != "hello"
-                    or hello.get("v") != PROTOCOL_VERSION):
+                    or hello.get("v") not in {102, PROTOCOL_VERSION}):
                 raise ValueError("Viewer protocol mismatch")
             machine_id = hello.get("machine_id")
             from cc_remote.config import valid_machine_id
@@ -478,6 +494,7 @@ class ViewerRelay:
             peer.session_pages = hello.get("session_pages") is True
             peer.media_previews = hello.get("media_previews") is True
             peer.file_previews = hello.get("file_previews") is True
+            peer.media_uploads = hello.get("v") == PROTOCOL_VERSION and hello.get("media_uploads") is True
             self.peers[machine_id] = peer
             async def check_credential():
                 while True:

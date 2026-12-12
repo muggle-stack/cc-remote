@@ -2831,13 +2831,16 @@ function AudioPreviewFixture() {
     }).audioFixture;
     return supplied ?? { data: buildAudioFixture(), name: "reference.wav" };
   }, []);
-  const invalid = new URLSearchParams(location.search).get("artifact-audio") === "invalid";
+  const mode = new URLSearchParams(location.search).get("artifact-audio");
+  const streaming = mode === "stream";
   return <main style={{ height: "100dvh" }}>
     {closed ? <p data-testid="audio-preview-closed">已关闭</p> : <ArtifactPanel
       artifact={{ kind: "audio", file: revision ? "second.wav" : fixture.name,
         sid: "audio-session", requestId: `audio-request-${revision}`,
-        data: invalid && !revision ? window.btoa("RIFF0000WAVE") : fixture.data,
+        data: streaming ? undefined : mode === "invalid" && !revision ? window.btoa("RIFF0000WAVE") : fixture.data,
+        mediaId: streaming ? "a".repeat(32) : undefined,
         mediaType: "audio/wav", size: atob(fixture.data).length }}
+      machineId={streaming ? "media-test-device" : undefined}
       active="diff" hasBtw={false} onTab={() => {}}
       onRefresh={() => setRevision((value) => value + 1)}
       onClose={() => setClosed(true)} />}

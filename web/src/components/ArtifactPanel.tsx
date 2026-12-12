@@ -925,7 +925,8 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
           <PdfArtifactPreview data={artifact.data} title={title} />
         ) : artifact.kind === "audio" ? (
           <AudioArtifactPreview key={artifactKey} data={artifact.data}
-            mediaType={artifact.mediaType} title={title} size={artifact.size} />
+            mediaType={artifact.mediaType} title={title} size={artifact.size}
+            streamUrl={artifact.data ? undefined : original} />
         ) : artifact.kind === "video" ? (
           <VideoArtifactPreview machineId={previewMachineId} mediaId={artifact.mediaId}
             title={title} size={artifact.size} />

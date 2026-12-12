@@ -34,6 +34,7 @@ from cc_remote.attachments import (
     decode_attachment,
     image_dimensions,
 )
+from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import (
     AssistantMsgStart, Delta, ToolUse, ToolDelta, ToolResult, AssistantMsgEnd,
     AsyncQuestionSpec,
@@ -2132,7 +2133,7 @@ def codex_history_boundary_user(
                 ts=0,
             )
             if pending_images:
-                event.images = pending_images
+                event.images = original_chat_images(user.prompt, pending_images) or None
             raw_ts = row.get("timestamp")
             if isinstance(raw_ts, str):
                 try:
@@ -2258,7 +2259,7 @@ def codex_native_rollback_turns(path: str, logical_turns: int) -> int:
     The private account-switch continuation is persisted by ``turn/start`` as a
     native user message but merged into the preceding logical browser turn.
     Count those exact envelopes with their preceding visible prompt so
-    ``thread/rollback`` removes the whole logical turn. Other internal context
+    a native revert removes the whole logical turn. Other internal context
     rows are not real rollback boundaries and remain ignored.
     """
     if (
@@ -4967,7 +4968,7 @@ def codex_translate_history(
                         prompt=msg,
                     )
                     if pending_images:
-                        um.images = pending_images
+                        um.images = original_chat_images(msg, pending_images) or None
                     if ts is not None:
                         um.ts = ts
                     append_event(um)

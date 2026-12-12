@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.3** · Current source uses wire protocol v102
+**Product version: v6.0.3** · Current source uses wire protocol v103
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -193,7 +193,10 @@ Opening a file replaces the list with
 its preview; Back returns to the list. New uploads have durable private copies,
 while delivered files reference their original paths. Older sessions are indexed
 one history page at a time; previously deleted temporary uploads cannot be recovered.
-Private attachment copies are capped at 256 MiB / 512 files per session and
+After upload retries run out, you can reselect the same file in the original
+browser tab. The browser checks the bytes already on the session device before
+resuming. The device keeps unfinished drafts for 24 hours.
+Private attachment copies are capped at 1 GiB / 512 files per session and
 2 GiB / 4096 files per Wrapper state directory, with 256 MiB of disk space reserved.
 At a limit, new copies are skipped and logged; existing attachments are preserved
 and sending continues. Later previews depend on files still available in native history.
@@ -242,7 +245,7 @@ Symlinks and special files are not opened.
 | Source, text, Markdown | Line navigation and rendered previews; Markdown successfully written by this session supports conflict-safe editing |
 | Images | Lightbox and zoom. The device renders HEIC/HEIF, TIFF and BMP previews, with original-file downloads |
 | PDF | Fit to width, pagination, zoom, text selection and search. Search needs a text layer in the document |
-| Audio and video | Audio supports seeking and speed control up to 8 MiB. MP4/M4V and video WebM stream up to 256 MiB. Codec support depends on the browser |
+| Audio and video | Codex Code chat uploads and plays WAV, MP3, M4A, OGG and audio WebM up to 50 MiB, and MP4 or video WebM up to 512 MiB. Video analysis uses `ffmpeg` and `ffprobe` on the session device. Existing file previews support audio up to 8 MiB and stream video up to 256 MiB. Codec support depends on the browser |
 | XLSX and UTF-8 CSV/TSV | Paged cell previews. XLSX includes worksheet tabs and common date, time and percentage formats. Formulas use saved results. The preview indicates truncation |
 | PPTX and DOCX | Browser rendering for PPTX. DOCX uses sandboxed PDF conversion when available and falls back to browser rendering |
 | DOC/ODT/RTF, XLS/ODS, PPT/ODP | Temporary PDF conversion with LibreOffice and bubblewrap on a Linux Wrapper |

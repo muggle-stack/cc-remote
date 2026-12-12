@@ -10,19 +10,22 @@ from websockets.asyncio.client import connect
 
 from cc_remote.device_preview import DevicePreviewRequest, MAX_DEVICE_PREVIEW_BYTES
 from cc_remote.log import logger
+from cc_remote.media_upload import MEDIA_UPLOAD_FRAME_BYTES, BeginMediaUpload, unpack_upload_chunk
 from cc_remote.protocol import PROTOCOL_VERSION
 from cc_remote.viewer import (
     CHUNK_SIZE, MAX_REQUESTS, PULL_WINDOW, REQUEST_ID_RE, load_sites, open_resource,
     resource_headers,
 )
 from cc_remote.viewer_pages import locate_pages, verify_page
+from cc_remote.wrapper.session_artifacts import ArtifactStorageFull
 
 log = logger("cc_remote.wrapper.viewer")
 
 
 class ViewerTransport:
     def __init__(self, url: str, token: str, machine_id: str, registry: Path,
-                 session_pages=None, home_pages=None, media_previews=None, file_preview=None):
+                 session_pages=None, home_pages=None, media_previews=None, file_preview=None,
+                 media_uploads=None):
         parts = urlsplit(url)
         self.url = urlunsplit((parts.scheme, parts.netloc, "/ws/viewer", "", ""))
         self.token = token
@@ -32,6 +35,7 @@ class ViewerTransport:
         self.home_pages = home_pages
         self.media_previews = media_previews
         self.file_preview = file_preview
+        self.media_uploads = media_uploads
 
     def resource_sites(self):
         manual = load_sites(self.registry)
@@ -43,11 +47,12 @@ class ViewerTransport:
             try:
                 sites = await asyncio.to_thread(load_sites, self.registry)
                 if (not sites and self.session_pages is None and self.media_previews is None
-                        and self.file_preview is None):
+                        and self.file_preview is None and self.media_uploads is None):
                     await asyncio.sleep(5)
                     continue
                 options = {"additional_headers": {"Authorization": f"Bearer {self.token}"},
-                           "max_size": 64 * 1024, "max_queue": 4,
+                           "max_size": MEDIA_UPLOAD_FRAME_BYTES if self.media_uploads else 64 * 1024,
+                           "max_queue": 4,
                            "compression": None}
                 if urlsplit(self.url).hostname in {"localhost", "127.0.0.1", "::1"}:
                     options["proxy"] = None
@@ -75,8 +80,16 @@ class ViewerTransport:
 
         async def catalog():
             previous = None
+            next_upload_prune = 0.0
+            loop = asyncio.get_running_loop()
             try:
                 while True:
+                    if self.media_uploads is not None and loop.time() >= next_upload_prune:
+                        next_upload_prune = loop.time() + 3600
+                        try:
+                            await asyncio.to_thread(lambda: self.media_uploads().prune())
+                        except Exception:
+                            log.warning("expired media upload cleanup unavailable")
                     current = await asyncio.to_thread(load_sites, self.registry)
                     public = [site.public() for site in current.values()]
                     if public != previous:
@@ -122,6 +135,20 @@ class ViewerTransport:
                     result = await asyncio.to_thread(verify)
                 elif action == "session" and self.session_pages is not None:
                     result = await self.session_pages(payload)
+                elif action == "media_upload" and self.media_uploads is not None:
+                    def operation():
+                        store = self.media_uploads()
+                        owner = payload.get("owner", "")
+                        operation = payload.get("action")
+                        if operation == "begin":
+                            return store.begin(owner, BeginMediaUpload.model_validate(payload.get("spec")))
+                        upload_id = payload.get("upload_id", "")
+                        if operation == "status":
+                            return store.resume_status(owner, upload_id)
+                        if operation == "cancel":
+                            return store.cancel(owner, upload_id)
+                        raise ValueError("invalid upload operation")
+                    result = await upload_result(operation)
                 else:
                     raise ValueError("unsupported metadata")
                 await send({"type": "metadata", "request_id": message["request_id"], "result": result})
@@ -130,16 +157,42 @@ class ViewerTransport:
             except Exception:
                 await send({"type": "metadata", "request_id": message["request_id"], "error": "page_request_failed"})
 
+        async def upload_result(operation):
+            try:
+                return await asyncio.to_thread(operation)
+            except ArtifactStorageFull:
+                return {"error": "capacity"}
+            except FileNotFoundError:
+                return {"error": "missing"}
+            except ValueError:
+                return {"error": "invalid"}
+            except Exception:
+                log.warning("media upload operation failed")
+                return {"error": "unavailable"}
+
+        async def write_upload(request_id, header, data):
+            result = await upload_result(lambda: self.media_uploads().append(header, data))
+            await send({"type": "metadata", "request_id": request_id, "result": result})
+
         async def request(message, ready):
             request_id = message["request_id"]
             stream = None
             began = False
             try:
                 media = message.get("type") == "media_request"
+                uploaded_media = False
+                media_id, owner_id = message.get("media_id"), message.get("owner_id")
                 if media:
-                    if self.media_previews is None:
-                        raise PermissionError("video unavailable")
-                    open_args = (self.media_previews.open, message.get("media_id"), message.get("owner_id"))
+                    try:
+                        if self.media_previews is None:
+                            raise FileNotFoundError("ephemeral preview unavailable")
+                        await self.media_previews.check_remote(media_id, owner_id)
+                        open_args = (self.media_previews.open, media_id, owner_id)
+                    except FileNotFoundError:
+                        if self.media_uploads is None:
+                            raise
+                        uploaded_media = True
+                        open_args = (lambda: self.media_uploads().open(media_id, owner_id),)
                 else:
                     sites = await asyncio.to_thread(self.resource_sites)
                     site = sites.get(message.get("site_id"))
@@ -154,8 +207,6 @@ class ViewerTransport:
                                or not isinstance(v, str) or len(v) > 256
                                for k, v in headers.items())):
                     raise ValueError("invalid headers")
-                if media:
-                    await self.media_previews.check_remote(message.get("media_id"), message.get("owner_id"))
                 opening = asyncio.create_task(asyncio.to_thread(*open_args))
                 try:
                     stream, info, mime = await asyncio.shield(opening)
@@ -178,18 +229,19 @@ class ViewerTransport:
                 while True:
                     await asyncio.wait_for(ready.get(), timeout=45)
                     # Removal / configuration change revokes even an ongoing download.
-                    if media:
-                        await self.media_previews.check_remote(message.get("media_id"), message.get("owner_id"))
+                    if media and not uploaded_media:
+                        await self.media_previews.check_remote(media_id, owner_id)
                         await asyncio.to_thread(self.media_previews.validate,
-                            message.get("media_id"), message.get("owner_id"), stream)
-                    else:
+                            media_id, owner_id, stream)
+                    elif not media:
                         current = (await asyncio.to_thread(self.resource_sites)).get(site.id)
                         if current is None or current.revision != site.revision:
                             raise PermissionError("publication revoked")
                     def read_chunk():
                         import os
                         now = os.fstat(stream.fileno())
-                        if now.st_size != info.st_size or now.st_mtime_ns != info.st_mtime_ns:
+                        if (now.st_size != info.st_size or now.st_mtime_ns != info.st_mtime_ns
+                                or uploaded_media and now.st_nlink != 1):
                             raise OSError("resource changed during transfer")
                         return stream.read(min(CHUNK_SIZE, remaining))
                     chunk = await asyncio.to_thread(read_chunk)
@@ -239,10 +291,21 @@ class ViewerTransport:
                     "session_pages": self.session_pages is not None,
                     "media_previews": self.media_previews is not None,
                     "file_previews": self.file_preview is not None,
+                    "media_uploads": self.media_uploads is not None,
                     "sites": [site.public() for site in initial_sites.values()]})
         catalog_task = asyncio.create_task(catalog())
         try:
             async for raw in ws:
+                if isinstance(raw, bytes) and self.media_uploads is not None:
+                    request_id, header, data = unpack_upload_chunk(raw)
+                    metadata_tasks = {key: task for key, task in metadata_tasks.items() if not task.done()}
+                    if request_id in metadata_tasks or len(metadata_tasks) >= 4:
+                        await send({"type": "metadata", "request_id": request_id, "result": {"error": "busy"}})
+                        continue
+                    task = asyncio.create_task(write_upload(request_id, header, data))
+                    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                    metadata_tasks[request_id] = task
+                    continue
                 if not isinstance(raw, str) or len(raw) > 64 * 1024:
                     raise ValueError("invalid Viewer command")
                 message = json.loads(raw)

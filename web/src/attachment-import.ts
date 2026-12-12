@@ -73,6 +73,8 @@ export async function downscaleImage(file: File): Promise<QueryImg> {
   });
 }
 
+import { isChatMedia, uploadChatMedia, type MediaUploadOptions } from "./media-upload";
+
 export interface AttachmentBatch {
   images: QueryImg[];
   files: QueryFile[];
@@ -84,6 +86,7 @@ export async function pickFiles(
   list: FileList | File[] | null,
   existingCount = 0,
   existingBytes = 0,
+  media?: MediaUploadOptions,
 ): Promise<AttachmentBatch> {
   const result: AttachmentBatch = { images: [], files: [], errors: [] };
   if (!list) return result;
@@ -99,6 +102,18 @@ export async function pickFiles(
       break;
     }
     try {
+      if (media?.signal.aborted) break;
+      if (media && isChatMedia(file)) {
+        const uploaded = await uploadChatMedia(file, media);
+        if (uploaded) {
+          result.files.push(uploaded);
+          count++;
+          continue;
+        }
+        if (file.size > MAX_SINGLE_ATTACHMENT_BYTES) {
+          throw new Error("请先更新会话设备的 Wrapper，再上传大音视频");
+        }
+      }
       let item: QueryImg | QueryFile;
       let image = false;
       if (file.type.startsWith("image/")) {
@@ -112,7 +127,7 @@ export async function pickFiles(
         const dataUrl = await readDataUrl(file);
         item = { filename: file.name, data: dataUrl.split(",", 2)[1] || "" };
       }
-      const size = decodedSize(item.data);
+      const size = decodedSize(item.data ?? "");
       if (size > MAX_SINGLE_ATTACHMENT_BYTES) throw new Error(`${file.name || "附件"} 超过 6 MiB`);
       if (totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES) throw new Error("附件解码后合计不能超过 8 MiB");
       if (image) result.images.push(item as QueryImg);
@@ -120,6 +135,7 @@ export async function pickFiles(
       count++;
       totalBytes += size;
     } catch (error) {
+      if (media?.signal.aborted) break;
       result.errors.push(error instanceof Error ? error.message : "附件读取失败");
     }
   }
