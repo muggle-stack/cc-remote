@@ -730,6 +730,7 @@ async function mockRightPanelRelay(
   { visible = false, retained = true, engine = "codex", seedTurns = [], parentSid = "layout-parent",
     secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
     imageAssets = false, imageData, externalPreview, historyReply, listReply, capabilityReply,
+    holdSnapshot,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
@@ -748,6 +749,7 @@ async function mockRightPanelRelay(
     historyReply?: (command: Record<string, unknown>, machineId: string) => PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> | null;
     listReply?: (command: Record<string, unknown>, machineId: string) => PanelRelayEvent | null | undefined;
     capabilityReply?: (command: Record<string, unknown>) => PanelRelayEvent | undefined;
+    holdSnapshot?: (machineId: string) => boolean;
   } = {},
 ) {
   const btwSid = "btw-layout-child";
@@ -787,6 +789,7 @@ async function mockRightPanelRelay(
       v: PROTOCOL_VERSION, ts: Date.now() / 1000, ...message,
     }));
     const snapshot = (sid: string) => {
+      if (holdSnapshot?.(machineId)) return;
       emit({ type: "snapshot", sid, cc_session_id: sid,
         state: sid === btwSid ? (btwReadOnly ? "idle" : "running") : parentState, tail_text: "",
         cwd: "/tmp/layout", generation: "layout-generation",
@@ -1609,6 +1612,227 @@ test("device return restores the remembered harness, workspace and cached sessio
   await expect(root).toHaveAttribute("data-engine", "codex");
   await expect(root).toHaveAttribute("data-space", "code");
   await expect(vpsReply).toBeVisible();
+});
+
+test.describe("device return after history refresh", () => {
+  test.use({ viewport: { width: 1310, height: 835 }, isMobile: false, hasTouch: false });
+
+  for (const following of [true, false]) {
+    test(`keeps the ${following ? "completed reply at the bottom" : "reading position"} on the first refreshed frame`, async ({ page }) => {
+      const claudeSid = "vps-claude-restore";
+      const codexSid = "mac-codex-restore";
+      const claudeTurns = Array.from({ length: 4 }, (_, turn) => ({
+        id: `restore-turn-${turn}`, prompt: `Review sample ${turn}`, done: true,
+        blocks: [{
+          kind: "text" as const, channel: "final" as const,
+          message_id: `restore-answer-${turn}`, done: true,
+          text: Array.from({ length: 16 }, (_, paragraph) =>
+            `Sample ${turn}, paragraph ${paragraph}. Review the measurements in the original reading order.`).join("\n\n"),
+        }],
+      }));
+      const codexTurns = [{
+        id: "mac-turn", prompt: "Check local work", done: true,
+        blocks: [{ kind: "text" as const, message_id: "mac-answer", done: true, text: "Mac check completed" }],
+      }];
+      const history = (sid: string) => ({
+        type: "history" as const, sid, session_id: sid, detail: "summary" as const, events: [],
+        revision: `restore-history-${sid}`, generation: "layout-generation",
+        has_more: sid === claudeSid, oldest_id: sid === claudeSid ? claudeTurns[0].id : undefined,
+        turns: sid === claudeSid ? claudeTurns : codexTurns,
+      });
+      let holdClaudeHistory = false;
+      const relay = await mockRightPanelRelay(page, {
+        engine: "claude", retained: false,
+        devices: [
+          { machine_id: "layout-machine", label: "VPS", online: true },
+          { machine_id: "mac-machine", label: "Mac", online: true },
+        ],
+        sessionIdForMachine: machine => machine === "layout-machine" ? claudeSid : codexSid,
+        listReply: (command, machine) => {
+          const onVps = machine === "layout-machine";
+          const engine = onVps ? "claude" : "codex";
+          return {
+            type: "session_list", engine: command.engine, space: command.space,
+            request_id: String(command.cmd_id),
+            sessions: command.engine === engine && command.space === "code"
+              ? [{ session_id: onVps ? claudeSid : codexSid, engine, space: "code",
+                   summary: `${engine} session`, cwd: "/tmp/layout", state: "idle" }]
+              : [],
+          };
+        },
+        historyReply: command => holdClaudeHistory && command.session_id === claudeSid
+          ? null : history(String(command.session_id)),
+      });
+      const selectDevice = async (label: string) => {
+        await page.getByRole("button", { name: "设备中心", exact: true }).click();
+        await page.getByRole("dialog", { name: "设备中心", exact: true })
+          .getByRole("button", { name: new RegExp(label) }).click();
+      };
+      const thread = page.getByRole("region", { name: "对话记录" });
+      const older = thread.getByTestId("load-older-history");
+      const spark = thread.getByRole("button", { name: "Claude 已完成", exact: true });
+      const distanceToBottom = () => thread.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+
+      await page.goto("/");
+      await expect(older).toBeAttached();
+      await expect.poll(distanceToBottom).toBeLessThanOrEqual(2);
+      await expect(spark).toBeInViewport({ ratio: 1 });
+      const bookmark = following ? null : await navigateReadingToMiddle(page);
+
+      await selectDevice("Mac");
+      await page.getByRole("button", { name: "切换新会话引擎" }).click();
+      await page.getByRole("menuitemradio", { name: "Codex", exact: true }).click();
+      await expect(thread.getByText("Mac check completed", { exact: true })).toBeVisible();
+
+      holdClaudeHistory = true;
+      const returnStart = relay.commands.length;
+      await selectDevice("VPS");
+      await expect(spark).toBeAttached();
+      await expect(older).toHaveCount(0);
+      await expect.poll(() => relay.commands.slice(returnStart).some(command =>
+        command.type === "get_history" && command.session_id === claudeSid)).toBe(true);
+      if (bookmark) await expect.poll(() => navigationReadingAnchor(page)).toEqual(bookmark);
+      else await expect(spark).toBeInViewport({ ratio: 1 });
+
+      // Capture the first frame with the restored older-history entry, even if
+      // another scroll correction can make the final viewport look right.
+      await thread.evaluate((node, anchor) => {
+        const sample = () => {
+          if (!node.isConnected) return;
+          if (!node.querySelector('[data-testid="load-older-history"]')) {
+            requestAnimationFrame(sample);
+            return;
+          }
+          const viewport = node.getBoundingClientRect();
+          const marker = node.querySelector(".turn-done-mark button")?.getBoundingClientRect();
+          const paragraph = [...node.querySelectorAll(".prose p")].find(p => p.textContent === anchor);
+          node.dataset.refreshFrame = JSON.stringify({
+            distance: node.scrollHeight - node.clientHeight - node.scrollTop,
+            sparkInside: !!marker && marker.top >= viewport.top && marker.bottom <= viewport.bottom,
+            paragraphOffset: paragraph ? paragraph.getBoundingClientRect().top - viewport.top : null,
+          });
+        };
+        requestAnimationFrame(sample);
+      }, bookmark?.text ?? null);
+      holdClaudeHistory = false;
+      relay.emit(history(claudeSid));
+      await expect(thread).toHaveAttribute("data-refresh-frame", /.+/);
+      const frame = JSON.parse((await thread.getAttribute("data-refresh-frame"))!);
+      if (bookmark) {
+        expect(frame.paragraphOffset).not.toBeNull();
+        expect(Math.abs(frame.paragraphOffset - bookmark.offset)).toBeLessThanOrEqual(2);
+        await expect.poll(() => navigationReadingAnchor(page)).toEqual(bookmark);
+      } else {
+        expect(frame.distance).toBeLessThanOrEqual(2);
+        expect(frame.sparkInside).toBe(true);
+        await expect(spark).toBeInViewport({ ratio: 1 });
+      }
+    });
+  }
+});
+
+test("device return to a running Codex session waits for sync before reading process details", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 820 });
+  const codexSid = "running-mac-codex";
+  const claudeSid = "idle-vps-claude";
+  const activeTurn = "mac-running-turn";
+  const completedTurn = "mac-completed-turn";
+  const activeText = "Inspecting the Mac run.";
+  const macTurns = [{
+    id: completedTurn, prompt: "Check the baseline", done: true,
+    processDetailState: "present" as const, detailEventCount: 10,
+    blocks: [
+      { kind: "text" as const, channel: "commentary" as const, message_id: "old-progress",
+        text: "Checking previous measurements.", done: true },
+      { kind: "text" as const, channel: "final" as const, message_id: "old-answer",
+        text: "Baseline confirmed.", done: true },
+    ],
+  }, {
+    id: activeTurn, prompt: "Review the current run", done: false,
+    processDetailState: "present" as const, detailEventCount: 29,
+    blocks: [{ kind: "text" as const, channel: "commentary" as const, message_id: "active-progress",
+      text: activeText, done: true }],
+  }];
+  let holdMacSync = false;
+  const relay = await mockRightPanelRelay(page, {
+    engine: "codex", retained: false, parentState: "running",
+    devices: [
+      { machine_id: "layout-machine", label: "Mac", online: true },
+      { machine_id: "vps-machine", label: "VPS", online: true },
+    ],
+    sessionIdForMachine: machine => machine === "layout-machine" ? codexSid : claudeSid,
+    holdSnapshot: machine => machine === "layout-machine" && holdMacSync,
+    listReply: (command, machine) => {
+      const onMac = machine === "layout-machine";
+      if (onMac && holdMacSync) return null;
+      const engine = onMac ? "codex" : "claude";
+      return { type: "session_list", engine: command.engine, space: command.space,
+        request_id: String(command.cmd_id), sessions: command.engine === engine && command.space === "code"
+          ? [{ session_id: onMac ? codexSid : claudeSid, engine, space: "code", cwd: "/tmp/layout",
+               state: onMac ? "running" : "idle", summary: `${engine} session` }]
+          : [] };
+    },
+    historyReply: command => {
+      const sid = String(command.session_id);
+      const onMac = sid === codexSid;
+      if (onMac && holdMacSync) return null;
+      return {
+        type: "history", sid, session_id: sid, revision: `history-${sid}`,
+        generation: "layout-generation", detail: "summary", events: [],
+        in_progress: onMac, has_more: onMac, oldest_id: onMac ? completedTurn : undefined,
+        newest_id: onMac ? activeTurn : undefined,
+        turns: onMac ? macTurns : [{ id: "vps-turn", prompt: "Open the VPS", done: true,
+          blocks: [{ kind: "text", channel: "final", message_id: "vps-answer", text: "VPS connected.", done: true }] }],
+      };
+    },
+  });
+  const selectDevice = async (label: string) => {
+    await page.getByRole("button", { name: "设备中心", exact: true }).click();
+    await page.getByRole("dialog", { name: "设备中心", exact: true })
+      .getByRole("button", { name: new RegExp(label) }).click();
+  };
+  const composer = page.locator("textarea[data-chat-composer]");
+  const detailError = page.getByText("详情请求失败", { exact: true });
+  await page.goto("/");
+  await expect(page.getByText(activeText, { exact: true })).toBeVisible();
+  await expect(composer).toHaveAttribute("placeholder", "补充当前任务…");
+  await selectDevice("VPS");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
+  await expect(page.getByText("VPS connected.", { exact: true })).toBeVisible();
+
+  holdMacSync = true;
+  const returnStart = relay.commands.length;
+  const details = () => relay.commands.slice(returnStart).filter(command => command.type === "get_turn_detail");
+  await selectDevice("Mac");
+  await expect(page.getByText(activeText, { exact: true })).toBeVisible();
+  await expect(composer).toHaveAttribute("placeholder", "正在同步会话状态…");
+  await expect(composer).toBeDisabled();
+  await expect(page.getByRole("button", { name: "终端状态：终端状态待确认" })).toBeVisible();
+  await expect(detailError).toHaveCount(0);
+  const olderProcess = page.locator(`[data-turn-id="${completedTurn}"] .turn-process-head`);
+  await olderProcess.click();
+  await expect(olderProcess).toHaveAttribute("aria-expanded", "true");
+  await expect(detailError).toHaveCount(0);
+  await expect.poll(() => relay.commands.slice(returnStart).some(command => command.type === "hello")).toBe(true);
+  expect(details()).toHaveLength(0);
+
+  holdMacSync = false;
+  relay.emit({ type: "snapshot", sid: codexSid, cc_session_id: codexSid,
+    state: "running", tail_text: "", cwd: "/tmp/layout", generation: "layout-generation" });
+  relay.emit({ type: "replay_end", sid: codexSid, to_seq: 0, truncated: false });
+  await expect(composer).toHaveAttribute("placeholder", "补充当前任务…");
+  await expect.poll(() => details().map(command => command.turn_id).sort()).toEqual(
+    [completedTurn, activeTurn].sort());
+  await expect(detailError).toHaveCount(0);
+
+  relay.emit({ type: "turn_detail", sid: codexSid, session_id: codexSid, turn_id: completedTurn,
+    revision: `history-${codexSid}`, authoritative: false, has_more: false, events: [],
+    error: "无法读取这轮的过程详情" });
+  await expect(page.getByText("无法读取这轮的过程详情", { exact: true })).toBeVisible();
+  relay.emit({ type: "wrapper_disconnected" });
+  await expect(composer).toHaveAttribute("placeholder", "机器离线 — 等待重连…");
+  await expect(page.getByRole("button", { name: "终端状态：连接中断" })).toBeVisible();
 });
 
 test("device switching preserves background push bindings for every authorized device", async ({ page, browserName }) => {

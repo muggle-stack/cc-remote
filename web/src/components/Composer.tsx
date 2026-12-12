@@ -25,6 +25,7 @@ import type {
 } from "../protocol";
 import { presentLegacyExternalControl, presentSessionControl } from "../session-control-ui";
 import type { ConnState } from "../ws";
+import type { ConnectionPhase } from "../header-feedback";
 import { Icon } from "../icons";
 import { AttachmentPicker } from "./AttachmentPicker";
 import { parseContextCapacity } from "../codex-context";
@@ -106,6 +107,7 @@ interface Props {
   retainedState?: State | null;
   connState: ConnState;
   wrapperOnline: boolean;
+  connectionPhase?: ConnectionPhase | null;
   queue: PendingQuery[];
   pendingSend: PendingQuery | null;
   failedDeferred: PendingQuery[];
@@ -320,7 +322,11 @@ export function Composer(p: Props) {
   const state = displayedState ?? "idle";
   const inputState = p.waitingForSubagents && state === "running" ? "idle" : state;
   const busy = isComposerBusy(inputState);
-  const offline = !p.wrapperOnline || p.connState !== "connected";
+  const connectionBlocked = !p.wrapperOnline || p.connState !== "connected";
+  const connectionPlaceholder = p.connectionPhase === "offline" ? "机器离线 — 等待重连…"
+    : p.connState === "disconnected" ? "连接已中断…"
+    : p.connState === "reconnecting" ? "正在重新连接…"
+    : "正在同步会话状态…";
   const legacyControl = !p.control && p.external
     ? presentLegacyExternalControl(
         p.engine === "codex" ? "codex" : "claude",
@@ -329,7 +335,7 @@ export function Composer(p: Props) {
       ) : null;
   const controlUi = p.control ? presentSessionControl(p.control) : legacyControl;
   // The connection and authoritative write state independently gate input.
-  const locked = offline || !!controlUi?.locked || p.archived === true || p.maintenance === true;
+  const locked = connectionBlocked || !!controlUi?.locked || p.archived === true || p.maintenance === true;
   const externalClaudeOwner = p.engine === "claude"
     ? (p.control?.control_mode === "external_cli" ? "外部 CLI"
       : p.control?.control_mode === "agent_view" ? "Agent View"
@@ -891,7 +897,7 @@ export function Composer(p: Props) {
       value={displayedInput}
       placeholder={importing ? "正在安全导入附件…"
         : p.maintenance ? "设备正在更新，草稿已保留…"
-        : offline ? "机器离线 — 等待重连…"
+        : connectionBlocked ? connectionPlaceholder
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
         : (controlUi?.placeholder

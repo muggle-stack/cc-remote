@@ -1370,7 +1370,9 @@ assert.match(historyAppSource,
   /historyViewRevision=\{historyView\.viewRevision\}/,
   "an atomic recovery replacement must retain the prior virtual-scroll scope");
 assert.match(historyAppSource,
-  /phase=\{headerConnectionPhase\(state\.connState, state\.wrapperOnline,\s*rt\.replaying \|\| historyView\.recovering/,
+  /const connectionPhase = ownsDeviceState\s*\? headerConnectionPhase\(state\.connState, state\.wrapperOnline,\s*rt\.replaying \|\| historyView\.recovering/,
+  "a retained projection must contribute to the shared connection phase");
+assert.match(historyAppSource, /phase=\{connectionPhase\}/,
   "the retained projection must remain visibly marked as synchronizing");
 assert.match(historyAppSource,
   /onEdit=\{historyView\.recovering\s*\? undefined/,
@@ -18820,7 +18822,7 @@ assert.match(newChatSource, /executionControls\.scopeKey === controlScopeKey/,
 const composerSource = readFileSync(
   resolve(process.cwd(), "src/components/Composer.tsx"), "utf8");
 assert.match(composerSource,
-  /locked = offline \|\| !!controlUi\?\.locked \|\| p\.archived === true/,
+  /locked = connectionBlocked \|\| !!controlUi\?\.locked \|\| p\.archived === true/,
   "archived history must keep the composer read-only");
 assert.match(composerSource,
   /loading=\{p\.statusLoading\}[\s\S]{0,80}disabled=\{locked\}[\s\S]{0,100}if \(locked\) return/,
