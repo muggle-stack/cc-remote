@@ -1,3 +1,5 @@
+import type { SessionArtifactInfo } from "./protocol";
+
 export type PreviewTarget =
   | { kind: "local"; value: string }
   | { kind: "external"; value: string }
@@ -76,6 +78,12 @@ export function isMarkdownPath(path: string): boolean {
 
 export function isAbsolutePreviewPath(path: string): boolean {
   return path.startsWith("/") && !path.startsWith("//");
+}
+
+export function isDevicePreviewArtifact(entry: SessionArtifactInfo): boolean {
+  // Delivered files are indexed with absolute paths. History images use virtual
+  // relative paths, and uploads are resolved by the session's artifact ID.
+  return entry.source === "delivered" && isAbsolutePreviewPath(entry.path);
 }
 
 export function artifactMediaUrl(machineId?: string | null, mediaId?: string): string | undefined {

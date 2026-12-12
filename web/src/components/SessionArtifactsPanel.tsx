@@ -1,10 +1,12 @@
 import { Fragment, lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, type ComponentProps } from "react";
 import { PanelVisible } from "../right-panel-presentation";
 import { Icon } from "../icons";
+import { isAbsolutePreviewPath, isDevicePreviewArtifact } from "../preview-path";
 import { uuid } from "../util";
 import type { Engine, FilePreview, Space, SessionArtifactInfo, SessionArtifacts } from "../protocol";
 import type { RelayWs } from "../ws";
 import type { ArtifactPanel as ArtifactPanelType } from "./ArtifactPanel";
+import { ArtifactDevicePicker, type PreviewDeviceSelection } from "./ArtifactHeader";
 import { PanelExpandButton, PanelFrame } from "./RightPanelPresentation";
 import { PanelResizer } from "./PanelResizer";
 import { useArtifactThumbnails } from "./artifact-thumbnails";
@@ -31,11 +33,12 @@ type PreviewProps = Omit<ComponentProps<typeof ArtifactPanelType>, "active" | "h
 };
 
 export default function SessionArtifactsPanel({ sid, engine, space, ws, revision, onListen,
-  selected, onSelect, onBack, onClose, preview }: {
+  selected, onSelect, onBack, onClose, previewDevice, preview }: {
   sid: string; engine: Engine; space: Space; ws: RelayWs | null; revision: string;
   onListen: (listener: (message: SessionArtifacts | FilePreview) => boolean) => () => void;
   selected: SessionArtifactInfo | null;
   onSelect: (entry: SessionArtifactInfo) => void; onBack: () => void; onClose: () => void;
+  previewDevice?: PreviewDeviceSelection;
   preview: PreviewProps;
 }) {
   const visible = useContext(PanelVisible);
@@ -59,7 +62,12 @@ export default function SessionArtifactsPanel({ sid, engine, space, ws, revision
   const scrollRef = useRef<HTMLDivElement>(null);
   const hasPreview = !!selected && !!preview.artifact;
   const visibleEntries = filter === "all" ? entries : entries.filter(entry => entry.kind === filter);
-  const thumbnails = useArtifactThumbnails(scrollRef, visibleEntries, visible && !hasPreview, ws, sid, engine, space);
+  const remotePreview = previewDevice && previewDevice.current.id !== previewDevice.sessionDevice;
+  // Catalog thumbnails and sizes describe the session device's file. Hide
+  // them for path-based deliveries when a different device serves the preview.
+  const thumbnailEntries = remotePreview
+    ? visibleEntries.filter(entry => !isDevicePreviewArtifact(entry)) : visibleEntries;
+  const thumbnails = useArtifactThumbnails(scrollRef, thumbnailEntries, visible && !hasPreview, ws, sid, engine, space);
   const receiveThumbnail = thumbnails.receive;
 
   const request = useCallback((before: number | null = null, scan = false, historyBefore: string | null = null) => {
@@ -138,8 +146,9 @@ export default function SessionArtifactsPanel({ sid, engine, space, ws, revision
   return <PanelFrame className="session-artifacts-panel" label="Artifacts">
     <PanelResizer ariaLabel="调整 Artifacts 面板宽度" />
     <div className="session-artifacts-list" hidden={hasPreview}>
-      <div className="artifact-head">
+      <div className={`artifact-head${previewDevice ? " with-preview-device" : ""}`}>
         <div className="artifact-title"><Icon name="archive" size={18} /><b>Artifacts</b></div>
+        {previewDevice && !hasPreview && <ArtifactDevicePicker selection={previewDevice} />}
         <RefreshButton label="刷新 Artifacts" busy={busy} failed={!!error} onClick={() => {
           thumbnails.refresh(); firstScan.current = false; request();
         }} />
@@ -158,24 +167,32 @@ export default function SessionArtifactsPanel({ sid, engine, space, ws, revision
           <Icon name="archive" size={32} /><p>还没有文件</p><small>上传的附件和回答中的文件会整理在这里。</small>
         </div>}
         {!!entries.length && !visibleEntries.length && <p className="session-artifacts-empty">已加载的文件中没有此类型</p>}
-        {visibleEntries.map((entry, index) => <Fragment key={entry.id}>
-          {(index === 0 || dateGroup(entry.created_at) !== dateGroup(visibleEntries[index - 1].created_at)) &&
-            <h3 className="session-artifacts-date">{dateGroup(entry.created_at)}</h3>}
-          <button className="session-artifact-row" data-artifact-image={entry.kind === "image" ? entry.id : undefined}
-          title={entry.path} disabled={!entry.available} onClick={() => onSelect(entry)}>
-          <span className={`session-artifact-icon ${entry.kind}`}>
-            {entry.kind === "image" && thumbnails.sources.get(entry.id)
-              ? <img src={thumbnails.sources.get(entry.id)!} alt="" decoding="async" />
-              : <Icon name={entry.kind === "image" ? "image" : entry.kind === "file" ? "code" : "read"} size={22} />}
-          </span>
-          <span className="session-artifact-info"><b>{entry.name}</b><small>
-            {entry.kind === "image" ? "图片" : entry.kind === "document" ? "文档" : "文件"}
-            {entry.size >= 0 && ` · ${entry.size < 1024 ? `${entry.size} B` : entry.size < 1048576
-              ? `${(entry.size / 1024).toFixed(1)} KB` : `${(entry.size / 1048576).toFixed(1)} MB`}`}
-            {` · ${entry.source === "upload" ? "上传附件" : "AI 交付"}`}
-            {!entry.available && " · 文件已移动或删除"}
-          </small></span><Icon name="chevron-right" size={16} />
-        </button></Fragment>)}
+        {visibleEntries.map((entry, index) => {
+          const canSwitchDevice = !!previewDevice && isDevicePreviewArtifact(entry);
+          const showSessionFileMetadata = !remotePreview || !canSwitchDevice;
+          const thumbnail = showSessionFileMetadata && thumbnails.sources.get(entry.id);
+          const showSize = entry.available && showSessionFileMetadata
+            && (entry.size > 0 || (entry.size === 0 && isAbsolutePreviewPath(entry.path)));
+          return <Fragment key={entry.id}>
+            {(index === 0 || dateGroup(entry.created_at) !== dateGroup(visibleEntries[index - 1].created_at)) &&
+              <h3 className="session-artifacts-date">{dateGroup(entry.created_at)}</h3>}
+            <button className="session-artifact-row" data-artifact-image={entry.kind === "image" ? entry.id : undefined}
+              title={entry.path} disabled={!entry.available && !canSwitchDevice} onClick={() => onSelect(entry)}>
+              <span className={`session-artifact-icon ${entry.kind}`}>
+                {entry.kind === "image" && thumbnail
+                  ? <img src={thumbnail} alt="" decoding="async" />
+                  : <Icon name={entry.kind === "image" ? "image" : entry.kind === "file" ? "code" : "read"} size={22} />}
+              </span>
+              <span className="session-artifact-info"><b>{entry.name}</b><small>
+                {entry.kind === "image" ? "图片" : entry.kind === "document" ? "文档" : "文件"}
+                {showSize && ` · ${entry.size < 1024 ? `${entry.size} B` : entry.size < 1048576
+                  ? `${(entry.size / 1024).toFixed(1)} KB` : `${(entry.size / 1048576).toFixed(1)} MB`}`}
+                {` · ${entry.source === "upload" ? "上传附件" : "AI 交付"}`}
+                {!entry.available && (canSwitchDevice ? " · 会话设备上不可用" : " · 文件已移动或删除")}
+              </small></span><Icon name="chevron-right" size={16} />
+            </button>
+          </Fragment>;
+        })}
         {error && <p className="session-artifacts-error" role="alert">{error}</p>}
         {(busy || more || history.more || error) && <div className="session-artifacts-footer"><button
           className="session-artifacts-more" disabled={busy} onClick={() => {
@@ -192,11 +209,8 @@ export default function SessionArtifactsPanel({ sid, engine, space, ws, revision
         <ArtifactPanel key={`${preview.artifact?.sid}:${preview.artifact?.file}:${preview.artifact?.requestId}`}
           {...preview} artifact={preview.artifact!} active="diff" hasBtw={false} onTab={() => {}}
           onBack={onBack} backLabel="返回 Artifacts"
-          displayName={selected?.path === preview.artifact?.file ? selected?.name : undefined}
-          onRefresh={(path, line) => {
-            if (selected?.path === path) onSelect(selected);
-            else preview.onRefresh?.(path, line);
-          }} />
+          displayName={selected?.path === (preview.artifact?.fileSource?.sessionPath ?? preview.artifact?.file)
+            ? selected?.name : undefined} />
       </Suspense>
     </>}
   </PanelFrame>;

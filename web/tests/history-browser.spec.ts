@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
-import { PROTOCOL_VERSION, type ServerEvent } from "../src/protocol";
+import { PROTOCOL_VERSION, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 740 });
@@ -18691,6 +18691,111 @@ test("right panel layout session Artifacts list and preview stay separate and re
     entries, next_before: 1, has_more: false, history_more: true });
   await expect(panel.locator(".session-artifact-row")).toHaveCount(0);
   expect(relay.commands.some(c => ["query", "steer", "interrupt"].includes(String(c.type)))).toBe(false);
+});
+
+test("right panel layout Artifacts reads selected-device deliveries and keeps session-owned files on their source", async ({ page }, info) => {
+  if (info.project.name === "chromium") await page.setViewportSize({ width: 1440, height: 900 });
+  else await page.setViewportSize({ width: 360, height: 800 });
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, devices: [
+    { machine_id: "layout-machine", label: "VPS", online: true },
+    { machine_id: "mac", label: "Mac", online: true, file_preview: true },
+    { machine_id: "offline-wrapper", label: "Backup", online: false, file_preview: true },
+    { machine_id: "old-wrapper", label: "Old Wrapper", online: true },
+  ] });
+  const original = "/tmp/layout/report.md";
+  const corrected = "/tmp/deliverables/report.md";
+  const mediaId = "a".repeat(32);
+  const remoteReads: string[] = [];
+  await page.route("**/api/device-previews/mac", async route => {
+    const { path } = route.request().postDataJSON();
+    remoteReads.push(path);
+    await route.fulfill({ json: { type: "file_preview", path, format: "markdown", size: 48,
+      content: path === corrected ? "# Mac 上的报告" : "", error: path === corrected ? null : "文件不存在",
+      writable: true, media_id: path === corrected ? mediaId : undefined, mtime_ns: "1", revision: "1" } });
+  });
+  await page.goto("/");
+  await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "打开 Artifacts", exact: true }).click();
+
+  const lists = () => relay.commands.filter(c => c.type === "get_session_artifacts");
+  const fullPreviews = () => relay.commands.filter(
+    c => c.type === "get_session_artifact_preview" && c.variant !== "thumbnail",
+  );
+  const entries: SessionArtifactInfo[] = [
+    { id: "delivery", name: "report.md", path: original, source: "delivered", kind: "document",
+      available: false, size: 0, created_at: Date.now() / 1000 },
+    { id: "attachment", name: "attachment.md", path: "/tmp/layout/attachment.md", source: "upload", kind: "document",
+      available: true, size: 28, created_at: Date.now() / 1000 - 1 },
+    { id: "history-image", name: "generated.png", path: "artifacts/generated.png", source: "delivered", kind: "image",
+      available: true, size: 0, created_at: Date.now() / 1000 - 2 },
+  ];
+  for (const index of [0, 1]) {
+    await expect.poll(() => lists().length).toBe(index + 1);
+    const request = lists()[index];
+    relay.emit({ type: "session_artifacts", sid: "layout-parent", request_id: String(request.request_id),
+      entries, has_more: false, history_more: false });
+  }
+  const panel = page.locator(".session-artifacts-panel:visible");
+  const list = panel.locator(".session-artifacts-list");
+  const preview = panel.locator(".artifact-panel");
+  const picker = panel.getByRole("dialog", { name: "切换预览设备" });
+  const deviceButton = (label: string) => panel.getByRole("button", { name: `预览设备：${label}`, exact: true });
+  const goBack = () => preview.getByRole("button", { name: "返回 Artifacts" }).click();
+  const report = list.getByRole("button", { name: /report\.md/ });
+  await expect(report).toBeEnabled();
+  await expect(report).toContainText("会话设备上不可用");
+  await expect(report).not.toContainText("0 B");
+  const sessionDeviceLabel = deviceButton("会话设备").locator("span");
+  expect(await sessionDeviceLabel.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  await deviceButton("会话设备").click();
+  await expect(picker.getByRole("button", { name: /会话设备.*VPS/ })).toHaveAttribute("aria-current", "true");
+  await expect(picker.getByRole("button", { name: /Backup/ })).toBeDisabled();
+  await expect(picker.getByRole("button", { name: /Old Wrapper/ })).toBeDisabled();
+  const header = list.locator(".artifact-head");
+  expect(await header.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  await panel.screenshot({ path: info.outputPath("artifacts-device-picker.png"), animations: "disabled" });
+  await picker.getByRole("button", { name: /Mac/ }).click();
+  await expect(list).toBeVisible();
+  expect(remoteReads).toEqual([]);
+
+  await report.click();
+  await expect(preview.getByText("文件不存在", { exact: true })).toBeVisible();
+  expect(remoteReads).toEqual([original]);
+  expect(fullPreviews()).toHaveLength(0);
+  await deviceButton("Mac").click();
+  await picker.getByRole("button", { name: "更正文件路径" }).click();
+  await picker.getByLabel("Mac 上的绝对文件路径").fill(corrected);
+  await picker.getByRole("button", { name: "打开", exact: true }).click();
+  await expect(preview.getByRole("heading", { name: "Mac 上的报告" })).toBeVisible();
+  await expect(preview.getByRole("link", { name: "下载原文件" }))
+    .toHaveAttribute("href", `/api/media/mac/${mediaId}?download=1`);
+  await panel.screenshot({ path: info.outputPath("artifacts-device-preview.png"), animations: "disabled" });
+  await preview.getByRole("button", { name: "源码", exact: true }).click();
+  await expect(preview.locator(".markdown-editor")).toHaveJSProperty("readOnly", true);
+  await goBack();
+  await expect(deviceButton("Mac")).toBeVisible();
+
+  for (const [index, entry] of entries.slice(1).entries()) {
+    await list.getByRole("button", { name: new RegExp(entry.name) }).click();
+    await expect.poll(() => fullPreviews().length).toBe(index + 1);
+    const request = fullPreviews()[index];
+    expect(request).toMatchObject({ sid: "layout-parent", artifact_id: entry.id });
+    await expect(preview.getByRole("button", { name: /^预览设备/ })).toHaveCount(0);
+    await goBack();
+    await expect(deviceButton("Mac")).toBeVisible();
+  }
+
+  await report.click();
+  await expect(preview.getByRole("heading", { name: "Mac 上的报告" })).toBeVisible();
+  expect(remoteReads).toEqual([original, corrected, corrected]);
+  await deviceButton("Mac").click();
+  await picker.getByRole("button", { name: /会话设备/ }).click();
+  await expect.poll(() => fullPreviews().length).toBe(3);
+  expect(fullPreviews().at(-1)).toMatchObject({ sid: "layout-parent", artifact_id: "delivery" });
+  await expect(deviceButton("会话设备")).toBeVisible();
+  expect(lists().every(request => request.sid === "layout-parent")).toBe(true);
+  expect(relay.connections.map(url => new URL(url).searchParams.get("machine"))).toEqual(["layout-machine"]);
 });
 
 test("right panel layout Artifacts thumbnails load visible rows without replacing previews or crossing sessions", async ({ page }) => {

@@ -160,7 +160,7 @@ import { matchesBtwRequest,
   type SessionControl, type History,
   sessionControlLocksInput } from "./protocol";
 import type { AntigravityAuthMethod, EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
-import { isAbsolutePreviewPath, isMarkdownPath } from "./preview-path";
+import { isAbsolutePreviewPath, isDevicePreviewArtifact, isMarkdownPath } from "./preview-path";
 import { viewerRequest } from "./viewer-request";
 import { parseGitDiff } from "./diff";
 import {
@@ -476,7 +476,8 @@ export default function App() {
   } | null>(null);
   const [sessionArtifacts, setSessionArtifacts] = useState<{
     parentSid: string; sid: string; machineId: string; engine: Engine; space: Space;
-    selected: SessionArtifactInfo | null; id: string;
+    selected: SessionArtifactInfo | null; previewDeviceId: string; id: string;
+    devicePaths: Record<string, string>;
   } | null>(null);
   const panelViewsBySurfaceRef = useRef(new Map<string, {
     rightView: RightPanelView;
@@ -6190,35 +6191,48 @@ export default function App() {
     }));
     return true;
   };
+  const canPreviewOnDevice = (id: string) => remoteDevices.some(
+    device => device.machine_id === id && device.online && device.file_preview === true,
+  );
   const switchPreviewDevice = (id: string, suppliedPath?: string): boolean => {
     const artifact = stateRef.current.artifact;
     const source = artifact?.fileSource;
     if (!artifact?.sid || !source || spaceRef.current !== "code") return false;
     if (id === machineId) return previewFileForSid(artifact.sid, source.sessionPath, artifact.line, !!fileBrowser?.preview);
-    if (!remoteDevices.some(device => device.machine_id === id && device.online && device.file_preview === true)) return false;
+    if (!canPreviewOnDevice(id)) return false;
     const path = suppliedPath ?? source.device?.path ?? source.sessionPath;
     return previewDeviceFile(artifact.sid, { ...source, device: { id, path } }, artifact.line);
   };
-  const artifactSource = state.artifact?.fileSource;
-  let previewDevice: PreviewDeviceSelection | undefined;
-  if (space === "code" && artifactSource && (artifactSource.device
-      || remoteDevices.some(device => device.machine_id !== machineId))) {
-    const choices = remoteDevices.map(device => ({
+  const makePreviewDeviceSelection = (id: string, onSelect: PreviewDeviceSelection["onSelect"],
+    { path, pathToEdit, labelSessionDevice = false }: {
+      path?: string; pathToEdit?: string; labelSessionDevice?: boolean;
+    } = {}): PreviewDeviceSelection => {
+    const choices: PreviewDeviceSelection["choices"] = remoteDevices.map(device => ({
       id: device.machine_id, label: device.label, online: device.online,
       available: device.online && (device.machine_id === machineId || device.file_preview === true),
     }));
     if (!choices.some(device => device.id === machineId)) {
       choices.unshift({ id: machineId, label: machineId, online: state.wrapperOnline, available: state.wrapperOnline });
     }
-    const id = artifactSource.device?.id ?? machineId;
-    previewDevice = {
+    if (labelSessionDevice) {
+      const [sessionDevice] = choices.splice(choices.findIndex(device => device.id === machineId), 1);
+      choices.unshift({ ...sessionDevice, label: "会话设备", detail: sessionDevice.label });
+    }
+    return {
       choices, sessionDevice: machineId,
       current: choices.find(device => device.id === id) ?? { id, label: id, online: false, available: false },
-      needsFilePath: !isAbsolutePreviewPath(artifactSource.device?.path ?? artifactSource.sessionPath),
+      needsFilePath: path !== undefined && !isAbsolutePreviewPath(path),
+      pathToEdit,
       onOpen: () => { void refreshDevicesRef.current?.(); },
-      onSelect: switchPreviewDevice,
+      onSelect,
     };
-  }
+  };
+  const artifactSource = state.artifact?.fileSource;
+  const previewDevice = space === "code" && !artifactsShowing && artifactSource
+    && (artifactSource.device || remoteDevices.some(device => device.machine_id !== machineId))
+    ? makePreviewDeviceSelection(artifactSource.device?.id ?? machineId, switchPreviewDevice, {
+        path: artifactSource.device?.path ?? artifactSource.sessionPath,
+      }) : undefined;
   const refreshArtifactFile = (file: string, line?: number) => {
     const artifact = stateRef.current.artifact;
     const source = artifact?.fileSource;
@@ -6253,16 +6267,40 @@ export default function App() {
     setFileBrowser(null);
     dispatch({ type: "clear_artifact" });
     setSessionArtifacts({ parentSid: visibleParentSid, sid, machineId,
-      engine: focusedEngine, space, selected: null, id: uuid() });
+      engine: focusedEngine, space, selected: null, previewDeviceId: machineId, devicePaths: {}, id: uuid() });
   };
-  const selectSessionArtifact = (entry: SessionArtifactInfo) => {
-    if (!sessionArtifacts || !confirmArtifactDiscard()) return;
-    const requestId = uuid();
-    if (!wsRef.current?.sendGetSessionArtifactPreview(sessionArtifacts.sid,
-      sessionArtifacts.engine, sessionArtifacts.space, entry.id, requestId)) return;
-    setSessionArtifacts({ ...sessionArtifacts, selected: entry });
-    dispatch({ type: "open_file_loading", file: entry.path, sid: sessionArtifacts.sid,
-      requestId, kind: isMarkdownPath(entry.path) ? "md" : "file" });
+  const selectSessionArtifact = (entry: SessionArtifactInfo, requestedDevice?: string,
+    { file = entry.path, devicePath, line }: {
+      file?: string; devicePath?: string; line?: number;
+    } = {}): boolean => {
+    const owner = sessionArtifacts;
+    if (!owner || !artifactsShowing) return false;
+    const switchable = owner.space === "code" && isDevicePreviewArtifact(entry);
+    if (!entry.available && !switchable) return false;
+    const id = requestedDevice ?? owner.previewDeviceId;
+    const remote = switchable && id !== owner.machineId;
+    const pathKey = JSON.stringify([id, file]);
+    if (remote) {
+      const path = devicePath ?? owner.devicePaths[pathKey] ?? file;
+      if (!previewDeviceFile(owner.sid, { sessionPath: file, device: { id, path } }, line)) return false;
+    } else if (file !== entry.path) {
+      if (!previewFileForSid(owner.sid, file, line, true)) return false;
+    } else {
+      if (!confirmArtifactDiscard()) return false;
+      const requestId = uuid();
+      if (!wsRef.current?.sendGetSessionArtifactPreview(owner.sid,
+        owner.engine, owner.space, entry.id, requestId)) return false;
+      dispatch({ type: "open_file_loading", file, sid: owner.sid,
+        requestId, kind: isMarkdownPath(file) ? "md" : "file", line,
+        fileSource: switchable ? { sessionPath: file } : undefined });
+    }
+    setSessionArtifacts(current => {
+      if (current?.id !== owner.id) return current;
+      const devicePaths = remote && devicePath !== undefined && devicePath !== (current.devicePaths[pathKey] ?? file)
+        ? { ...current.devicePaths, [pathKey]: devicePath } : current.devicePaths;
+      return { ...current, selected: entry, previewDeviceId: switchable ? id : current.previewDeviceId, devicePaths };
+    });
+    return true;
   };
   const authorizePreview = (
     authorization: PreviewAuthorizationState,
@@ -7425,6 +7463,25 @@ export default function App() {
       {(() => {
         if (visibleRightPanel === "artifacts" && sessionArtifacts) {
           const owner = sessionArtifacts;
+          const selected = owner.selected;
+          const artifact = state.artifact?.sid === owner.sid ? state.artifact : null;
+          const source = artifact?.fileSource;
+          const maySelectDevice = (id: string) => id === owner.machineId || canPreviewOnDevice(id);
+          const catalogDevice = owner.space === "code"
+            ? makePreviewDeviceSelection(owner.previewDeviceId, id => {
+                if (!maySelectDevice(id)) return false;
+                setSessionArtifacts(current => current?.id === owner.id
+                  ? { ...current, previewDeviceId: id } : current);
+                return true;
+              }, { labelSessionDevice: true }) : undefined;
+          const fileDevice = catalogDevice && selected && artifact && source && isDevicePreviewArtifact(selected)
+            ? makePreviewDeviceSelection(source.device?.id ?? owner.machineId, (id, suppliedPath) =>
+                maySelectDevice(id) && selectSessionArtifact(selected, id, {
+                  file: source.sessionPath, line: artifact.line, devicePath: suppliedPath,
+                }), {
+                  labelSessionDevice: true,
+                  path: source.device?.path ?? source.sessionPath, pathToEdit: source.device?.path,
+                }) : undefined;
           const close = () => {
             if (!confirmArtifactDiscard()) return;
             setSessionArtifacts(null);
@@ -7433,16 +7490,23 @@ export default function App() {
           return <Suspense fallback={<div className="artifact-panel" role="status">加载 Artifacts…</div>}>
             <SessionArtifactsPanel key={owner.id} sid={owner.sid} engine={owner.engine} space={owner.space}
               ws={wsRef.current} revision={`${state.connState}:${state.runtimes[owner.sid]?.state}:${state.runtimes[owner.sid]?.turns.length}`}
-              onListen={listenArtifacts} selected={owner.selected} onSelect={selectSessionArtifact}
+              onListen={listenArtifacts} selected={selected} onSelect={selectSessionArtifact}
+              previewDevice={catalogDevice}
               onClose={close} onBack={() => {
                 if (!confirmArtifactDiscard()) return;
                 setSessionArtifacts({ ...owner, selected: null });
                 dispatch({ type: "clear_artifact" });
-              }} preview={{ artifact: state.artifact, theme, machineId,
+              }} preview={{ artifact, theme, machineId, previewDevice: fileDevice,
                 onRefresh: (path, line) => {
-                  previewFileForSid(owner.sid, path, line, true);
+                  if (selected) selectSessionArtifact(selected, source?.device?.id ?? owner.machineId, {
+                    file: source?.sessionPath ?? path, devicePath: source?.device?.path, line,
+                  });
                 },
-                onOpenFile: (path, line) => { previewFileForSid(owner.sid, path, line, true); },
+                onOpenFile: (path, line) => {
+                  if (selected) selectSessionArtifact(selected, source?.device?.id ?? owner.machineId, {
+                    file: path, line,
+                  });
+                },
                 onLoadPreviewAsset: loadPreviewAsset, onAuthorizePreview: authorizePreview,
                 onEvictPreviewAssets: evictPreviewAssets,
                 onSaveMarkdown: saveMarkdown, onDirtyChange: setArtifactDirty, onClose: close }} />
