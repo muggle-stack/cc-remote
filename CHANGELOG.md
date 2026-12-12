@@ -2,6 +2,18 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.7
+
+- Keep the reading position or bottom follow when switching back to a cached
+  session. Load expanded turn details after the destination Wrapper reconnects.
+- Reduce stutter when opening and closing the mobile session sidebar during
+  a streaming response.
+- Choose a connected device in Code Artifacts to preview delivered files.
+  The session device is selected by default.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.7 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.7.md).
+
 ## v6.0.6
 
 - Show the remaining weekly Fable quota and its reset time in Claude when the
