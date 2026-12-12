@@ -2,7 +2,7 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.4
 
 - Upload audio and up to 512 MiB of video from Codex Code chat. Resume an
   interrupted upload and play the original from chat or Artifacts.
@@ -12,6 +12,9 @@
   revert with the current App Server.
 - Advance the source to wire protocol v103. The Relay can still bridge v100
   and v102 Wrapper chat during a staged upgrade.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.4 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.4.md).
 
 ## v6.0.3
 

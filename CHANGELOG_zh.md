@@ -2,12 +2,14 @@
 
 [English](CHANGELOG.md)
 
-## 未发布
+## v6.0.4
 
 - Codex Code 聊天支持上传音频和最大 512 MiB 的视频。上传中断后可以续传，原文件可在聊天或 Artifacts 中播放。
 - 支持原生音频输入的模型可直接接收录音。发送视频时，Codex 会收到开头的样本，并可按时间段查看后续画面与音轨。
 - 修复 Persistent 思考强度设置，适配新版 Codex App Server 的对话回退。
 - 当前源码采用通信协议 v103（wire protocol v103）。分阶段升级时，Relay 仍支持 v100 和 v102 Wrapper 的兼容聊天。
+
+Relay、Wrapper 和随 Relay 发布的 Web 均为 6.0.4，使用通信协议 v103。详见中英双语[发布说明](docs/releases/v6.0.4.md)。
 
 ## v6.0.3
 
