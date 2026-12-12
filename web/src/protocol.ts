@@ -16,7 +16,7 @@ export type ProcessPhase = "start" | "update" | "end" | "snapshot";
 export type ProcessStatus = "pending" | "running" | "succeeded" | "failed" | "declined" | "cancelled" | "interrupted" | "unknown";
 export type ProcessAppendTarget = "summary" | "detail" | "output" | "diff" | "progress";
 export type CodexThreadStatus = "notLoaded" | "idle" | "systemError" | "active";
-export type EffortLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type EffortLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type AutoCompactMode = "inherit" | "auto" | "custom";
 export type AutoCompactPhase = "stable" | "waiting_terminal" | "compacting" | "reconnecting" | "blocked";
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "auto" | "bypassPermissions" | "never" | "on-request" | "untrusted";
@@ -63,7 +63,10 @@ export interface Hello extends Base {
   wrapper_generation?: string | null;
 }
 export interface QueryImg { media_type: "image/png" | "image/jpeg" | "image/jpg" | "image/webp"; data: string }
-export interface QueryFile { filename: string; data: string }
+export type ChatMediaType = "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/webm"
+  | "video/mp4" | "video/webm";
+export interface UserFileMeta { filename: string; media_id?: string; media_type?: ChatMediaType; size?: number }
+export interface QueryFile extends UserFileMeta { data?: string; upload_id?: string }
 export interface Query extends Base { type: "query"; prompt: string; msg_id: string; images?: QueryImg[] | null; files?: QueryFile[] | null; delivery?: "immediate" | "queue" | "replace" }
 export interface CancelQueuedQuery extends Base { type: "cancel_queued_query"; sid: string; msg_id: string; cmd_id: string; client_id: string }
 export interface ReorderQueuedQueries extends Base { type: "reorder_queued_queries"; sid: string; cmd_id: string; client_id: string; expected: string[]; order: string[] }
@@ -206,8 +209,8 @@ export interface TimedTaskInfo {
   task_id: string; title: string; next_message_at: number; interval_seconds: number;
   sent_count: number; total_count: number; valid_until: number;
 }
-export interface UserMsg extends Base { type: "user_msg"; source_thread_id?: string | null; msg_id: string; client_msg_id?: string | null; timed_task?: TimedMessage | null; prompt: string; images?: QueryImg[] | null; files?: { filename: string }[] | null }
-export interface TurnSteered extends Base { type: "turn_steered"; source_thread_id?: string | null; preserve_open_tools?: boolean; msg_id: string; turn_id: string; prompt: string; images?: QueryImg[] | null; files?: { filename: string }[] | null }
+export interface UserMsg extends Base { type: "user_msg"; source_thread_id?: string | null; msg_id: string; client_msg_id?: string | null; timed_task?: TimedMessage | null; prompt: string; images?: QueryImg[] | null; files?: UserFileMeta[] | null }
+export interface TurnSteered extends Base { type: "turn_steered"; source_thread_id?: string | null; preserve_open_tools?: boolean; msg_id: string; turn_id: string; prompt: string; images?: QueryImg[] | null; files?: UserFileMeta[] | null }
 export interface AssistantMsgStart extends Base { type: "assistant_msg_start"; message_id: string; turn_id?: string | null; background?: boolean | null; channel?: AssistantChannel }
 export interface Delta extends Base { replace?: boolean; type: "delta"; message_id: string; turn_id?: string | null; background?: boolean | null; text: string; channel?: AssistantChannel }
 export interface ToolUse extends Base {
@@ -887,7 +890,7 @@ export type ServerEvent = SessionArtifacts | FilesListed | CodexContext | Antigr
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 102;
+export const PROTOCOL_VERSION = 103;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

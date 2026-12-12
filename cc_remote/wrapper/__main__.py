@@ -44,6 +44,7 @@ async def run_wrapper() -> None:
         cfg.relay_url, cfg.wrapper_token, cfg.machine_id, registry_path(),
         session_pages=machine.viewer_pages, media_previews=machine.media_previews,
         file_preview=machine.device_file_preview,
+        media_uploads=lambda: machine._artifacts.media,
         home_pages=HomePages(cfg.state_dir / "viewer-home-pages.json")).run())
     try:
         # The installer verifies Work schemas independently of optional Codex

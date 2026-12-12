@@ -1,6 +1,254 @@
+import { createHash } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
 const url = "/tests/composer-queue.html";
+
+function recording() {
+  const waveform = Buffer.alloc(44 + 24_000 * 2 * 2);
+  waveform.write("RIFF", 0); waveform.writeUInt32LE(waveform.length - 8, 4);
+  waveform.write("WAVEfmt ", 8); waveform.writeUInt32LE(16, 16);
+  waveform.writeUInt16LE(1, 20); waveform.writeUInt16LE(1, 22);
+  waveform.writeUInt32LE(24_000, 24); waveform.writeUInt32LE(48_000, 28);
+  waveform.writeUInt16LE(2, 32); waveform.writeUInt16LE(16, 34);
+  waveform.write("data", 36); waveform.writeUInt32LE(waveform.length - 44, 40);
+  for (let frame = 0; frame < 48_000; frame++) waveform.writeInt16LE(
+    Math.round(5500 * Math.sin(2 * Math.PI * 880 * frame / 24_000)), 44 + 2 * frame);
+  return waveform;
+}
+
+test("Codex chat media tells users to update a legacy Wrapper for large files", async ({ page }) => {
+  await page.route("**/api/chat-uploads/test-device**", route => route.fulfill({
+    status: 501, json: { error: "media_uploads_unavailable" },
+  }));
+  await page.goto(`${url}?engine=codex&media=1`);
+  const picker = page.locator('input[aria-label="添加文件"]');
+  await picker.setInputFiles({ name: "large.mp4", mimeType: "video/mp4", buffer: Buffer.alloc(6 * 1024 * 1024 + 1) });
+  await expect(page.getByText(/请先更新会话设备的 Wrapper/)).toBeVisible();
+  await picker.setInputFiles({ name: "small.wav", mimeType: "audio/wav", buffer: recording() });
+  await expect(page.locator(".attach-fn")).toHaveText("small.wav");
+  await page.locator("textarea").fill("发送普通附件");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.getByTestId("events")).toContainText("data");
+  await expect(page.getByTestId("events")).not.toContainText("upload_id");
+});
+
+test("Codex chat media keeps simultaneous uploads scoped to their drafts", async ({ page }) => {
+  const sessions = new Map<string, string>();
+  const cancelled: string[] = [];
+  let releaseFirst: () => void = () => {};
+  const inFlight = new Promise<void>(resolve => { releaseFirst = resolve; });
+  await page.route("**/api/chat-uploads/test-device**", async route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const spec = request.postDataJSON();
+      sessions.set(spec.upload_id, spec.sid);
+      await route.fulfill({ json: { upload_id: spec.upload_id, offset: 0 } });
+      return;
+    }
+    const id = new URL(request.url()).pathname.split("/").at(-1)!;
+    if (request.method() === "DELETE") {
+      cancelled.push(id);
+      await route.fulfill({ json: {} });
+      return;
+    }
+    if (sessions.get(id) === "queue-fixture") await inFlight;
+    await route.fulfill({
+      json: { upload_id: id, offset: 64, media_type: "video/mp4" },
+    });
+  });
+  await page.goto(`${url}?engine=codex&media=1&switch-draft=1`);
+  const picker = page.locator('input[aria-label="添加文件"]');
+  const cancel = page.getByRole("button", { name: "取消上传" });
+  try {
+    await picker.setInputFiles({ name: "first.mp4", mimeType: "video/mp4", buffer: Buffer.alloc(64) });
+    await expect.poll(() => [...sessions.values()]).toEqual(["queue-fixture"]);
+    await expect(cancel).toBeVisible();
+    await page.getByTestId("switch-draft").click();
+    await expect(cancel).toHaveCount(0);
+    await expect(page.getByText("first.mp4")).toHaveCount(0);
+
+    await picker.setInputFiles({ name: "second.mp4", mimeType: "video/mp4", buffer: Buffer.alloc(64) });
+    await expect.poll(() => [...sessions.values()]).toEqual(["queue-fixture", "second-session"]);
+    await expect(page.locator(".attach-fn")).toHaveText("second.mp4");
+    await page.locator("textarea").fill("发送 B 的文件");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(page.getByTestId("events")).toContainText("second.mp4");
+    await expect(page.getByTestId("events")).not.toContainText("first.mp4");
+
+    await page.getByTestId("switch-draft").click();
+    await expect(cancel).toBeVisible();
+    await expect(page.locator(".attach-fn")).toHaveText("first.mp4");
+    releaseFirst();
+    await expect(cancel).toHaveCount(0);
+    await expect(page.locator(".attach-fn")).toHaveText("first.mp4");
+    expect(cancelled).toEqual([]);
+  } finally { releaseFirst(); }
+});
+
+for (const changeFile of [false, true]) {
+  test(`Codex chat media ${changeFile ? "starts a different file from zero" : "resumes the same file after a reload"}`, async ({ page }) => {
+    const chunk = 1024 * 1024;
+    const offset = chunk + 7;
+    const original = Buffer.alloc(chunk + 29, 0x76);
+    const selected = Buffer.from(original);
+    if (changeFile) selected[0] ^= 1;
+    const digest = createHash("sha256")
+      .update(createHash("sha256").update(original.subarray(0, chunk)).digest())
+      .update(createHash("sha256").update(original.subarray(chunk, offset)).digest()).digest("hex");
+    const ids: string[] = [];
+    const continued: { id: string; offset: number }[] = [];
+    let failed = 0, statusReads = 0, deletes = 0;
+    let online = false;
+    await page.addInitScript(() => {
+      const delay = window.setTimeout.bind(window);
+      window.setTimeout = (callback, ms, ...args) => delay(callback,
+        ms && ms >= 500 && ms <= 5000 && ms % 500 === 0 ? 1 : ms, ...args);
+    });
+    await page.route("**/api/chat-uploads/test-device**", async route => {
+      const request = route.request();
+      const target = new URL(request.url());
+      const id = target.pathname.split("/").at(-1)!;
+      if (request.method() === "POST") {
+        const spec = request.postDataJSON();
+        ids.push(spec.upload_id);
+        await route.fulfill({ json: { upload_id: spec.upload_id, offset: 0 } });
+      } else if (request.method() === "GET") {
+        statusReads++;
+        expect(id).toBe(ids[0]);
+        await route.fulfill({ json: { upload_id: id, offset, prefix_digest: digest } });
+      } else if (request.method() === "DELETE") {
+        deletes++;
+        await route.fulfill({ json: {} });
+      } else {
+        const start = Number(target.searchParams.get("offset"));
+        if (!online && start > 0) {
+          failed++;
+          await route.fulfill({ status: 503, json: { error: "device_offline" } });
+          return;
+        }
+        const body = request.postDataBuffer()!;
+        const end = start + body.length;
+        expect(body.equals((online ? selected : original).subarray(start, end))).toBe(true);
+        if (online) continued.push({ id, offset: start });
+        await route.fulfill({ json: {
+          upload_id: id, offset: end, media_type: end === selected.length ? "video/mp4" : null,
+        } });
+      }
+    });
+    await page.goto(`${url}?engine=codex&media=1`);
+    const picker = page.locator('input[aria-label="添加文件"]');
+    await picker.setInputFiles({ name: "resume.mp4", mimeType: "video/mp4", buffer: original });
+    await expect(page.getByText(/重新选择同一文件可继续上传/)).toBeVisible();
+    expect(failed).toBe(13);
+    expect(deletes).toBe(0);
+    online = true;
+    await page.reload();
+    await picker.setInputFiles({ name: "resume.mp4", mimeType: "video/mp4", buffer: selected });
+    await expect(page.locator(".attach-fn")).toHaveText("resume.mp4");
+    await expect(page.getByRole("button", { name: "取消上传" })).toHaveCount(0);
+    expect(statusReads).toBe(1);
+    expect(deletes).toBe(0);
+    if (changeFile) {
+      expect(ids).toHaveLength(2);
+      expect(continued).toEqual([{ id: ids[1], offset: 0 }, { id: ids[1], offset: chunk }]);
+    } else {
+      expect(ids).toHaveLength(1);
+      expect(continued).toEqual([{ id: ids[0], offset }]);
+    }
+  });
+}
+
+test("Codex chat media keeps the audio player usable after failed play and source changes", async ({ page }) => {
+  await page.addInitScript(() => {
+    const play = HTMLMediaElement.prototype.play;
+    let attempts = 0;
+    HTMLMediaElement.prototype.play = function () {
+      if (++attempts === 1) return Promise.reject(new DOMException("play was interrupted", "AbortError"));
+      if (attempts === 2) return Promise.reject(new DOMException("network lost", "NetworkError"));
+      return play.call(this);
+    };
+  });
+  const wav = recording();
+  await page.route("**/api/media/test-device/**", async route => {
+    const range = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/);
+    const first = range ? Number(range[1]) : 0;
+    const end = range?.[2] ? Math.min(Number(range[2]), wav.length - 1) : wav.length - 1;
+    const body = wav.subarray(first, end + 1);
+    await route.fulfill({ status: range ? 206 : 200, contentType: "audio/wav", body, headers: {
+      "accept-ranges": "bytes", "content-length": String(body.length),
+      ...(range ? { "content-range": `bytes ${first}-${end}/${wav.length}` } : {}),
+    } });
+  });
+  await page.goto(`${url}?engine=codex&player=1`);
+  const play = page.getByRole("button", { name: "播放 sample.wav", exact: true });
+  await play.click();
+  await expect(play).toBeEnabled();
+  await play.click();
+  const retry = page.getByRole("button", { name: "重试播放 sample.wav" });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(page.getByRole("button", { name: "暂停 sample.wav" })).toBeVisible();
+  await page.locator("audio").evaluate(node => { node.currentTime = 1; });
+  await expect.poll(() => page.locator("audio").evaluate(node => node.currentTime)).toBeGreaterThan(0.9);
+  await page.getByTestId("swap-audio").click();
+  await expect(page.locator("audio")).toHaveAttribute("src", "/api/media/test-device/second");
+  await expect(play).toBeEnabled();
+  await expect.poll(() => page.locator("audio").evaluate(node => node.currentTime)).toBe(0);
+  await expect(page.getByRole("link", { name: "下载音频" })).toHaveCount(0);
+});
+
+for (const fresh of [false, true]) {
+  test(`Codex chat media keeps audio playable from the ${fresh ? "new" : "existing"} draft into the message`, async ({ page }) => {
+    const waveform = recording();
+    let mediaId = "";
+    let attempts = 0;
+    await page.route("**/api/chat-uploads/test-device**", async (route) => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const source = request.postDataJSON();
+        expect(source.sid).toBe(fresh ? null : "queue-fixture");
+        mediaId = source.upload_id;
+        await route.fulfill({ json: { upload_id: mediaId, offset: 0 } });
+        return;
+      }
+      expect(request.method()).toBe("PUT");
+      expect(request.url()).toContain("offset=0");
+      expect(request.postDataBuffer()).toEqual(waveform);
+      if (++attempts === 1) {
+        await route.fulfill({ status: 503, json: { error: "device_offline" } });
+        return;
+      }
+      await route.fulfill({ json: { upload_id: mediaId, offset: waveform.length, media_type: "audio/wav" } });
+    });
+    await page.route("**/api/media/test-device/**", async (route) => {
+      const range = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/);
+      const first = range ? Number(range[1]) : 0;
+      const end = range?.[2] ? Math.min(Number(range[2]), waveform.length - 1) : waveform.length - 1;
+      const body = waveform.subarray(first, end + 1);
+      await route.fulfill({ status: range ? 206 : 200, contentType: "audio/wav", body, headers: {
+        "accept-ranges": "bytes", "content-length": String(body.length),
+        ...(range ? { "content-range": `bytes ${first}-${end}/${waveform.length}` } : {}),
+      } });
+    });
+    await page.goto(`${url}?engine=codex&media=1${fresh ? "&new=1" : ""}`);
+    await page.locator('input[aria-label="添加文件"]').setInputFiles({ name: "联调录音.wav", mimeType: "audio/wav", buffer: waveform });
+    const draft = page.locator(".chat-audio.compact");
+    await expect(draft).toBeVisible();
+    await expect(draft.locator(".chat-audio-meta")).toContainText("0:02");
+    await draft.getByRole("button", { name: "播放 联调录音.wav" }).click();
+    await expect(draft.getByRole("button", { name: "暂停 联调录音.wav" })).toBeVisible();
+    expect(attempts).toBe(2);
+    await page.locator("textarea").fill("帮我听一下这段录音");
+    await page.getByRole("button", { name: fresh ? "开始" : "发送", exact: true }).click();
+    await expect(page.getByTestId("events")).toContainText("upload_id");
+    await expect(page.getByTestId("events")).not.toContainText('"data"');
+    const sent = page.locator(".ubub-files .chat-audio");
+    await sent.getByRole("button", { name: "播放 联调录音.wav" }).click();
+    await expect(sent.locator(".chat-audio-wave i")).toHaveCount(48);
+    await sent.getByRole("slider").press("End");
+    await expect(sent.locator(".chat-audio-meta")).toContainText("0:02 / 0:02");
+  });
+}
 
 for (const fresh of [false, true]) {
   test(`voice streams to the ${fresh ? "new" : "existing"} chat draft before the desktop click or mobile release`, async ({ page }, testInfo) => {

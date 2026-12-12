@@ -111,10 +111,10 @@ attachment and optional App-control MCP tools are separate user choices.
   transport, never the caller's Origin. Uvicorn trusts forwarded transport
   metadata only from loopback Caddy. Never put tokens in URLs or protocol
   message bodies; logging redacts token/password fields.
-- **Protocol version gate**: current wire protocol v102 is declared by
+- **Protocol version gate**: current wire protocol v103 is declared by
   `PROTOCOL_VERSION` in both `protocol.py` and `web/src/protocol.ts`.
   `deserialize` checks the expected version, and `_Base` is `extra="forbid"`.
-  Relay pins current clients to v102 and can bridge a v100 Wrapper during a
+  Relay pins current clients to v103 and can bridge v100 and v102 Wrappers during a
   phased upgrade. Relay and Web activate together. The schema-1 maintenance channel
   stays available across chat-protocol mismatches, allowing devices to upgrade
   independently and reconnect afterwards. Newer releases are eligible for

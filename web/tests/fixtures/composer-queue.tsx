@@ -3,9 +3,10 @@ import { createRoot } from "react-dom/client";
 import { NewChatView } from "../../src/components/NewChatView";
 import { Composer } from "../../src/components/Composer";
 import { BtwPanel } from "../../src/components/BtwPanel";
-import { ComposerDraftStore } from "../../src/composer-drafts";
-import { createRuntime, type PendingQuery } from "../../src/reducer";
-import type { State } from "../../src/protocol";
+import { AudioMessageAttachment } from "../../src/components/ChatMediaAttachment";
+import { ComposerDraftStore, composerDraftKey } from "../../src/composer-drafts";
+import { createRuntime, type PendingQuery, type Turn } from "../../src/reducer";
+import type { QueryFile, State } from "../../src/protocol";
 import "../../src/index.css";
 import "../../src/App.css";
 
@@ -15,6 +16,7 @@ const side = params.has("side");
 const work = params.has("work");
 const fresh = params.has("new");
 const voice = params.has("voice");
+const media = params.has("media");
 const ChatView = lazy(() => import("../../src/components/ChatView").then(({ ChatView }) => ({ default: ChatView })));
 const profiles = [
   { id: "cc_remote_work", allowed: true },
@@ -23,9 +25,14 @@ const profiles = [
   { id: ":danger-full-access", allowed: true },
 ];
 const sid = "queue-fixture";
+const mediaMachine = "test-device";
 export function Fixture() {
+  const [activeSid, setActiveSid] = useState(sid);
+  const [audioSource, setAudioSource] = useState("first");
+  const draftKey = media ? composerDraftKey(mediaMachine, "code", "codex", fresh ? "new" : activeSid) : sid;
   const [visible, setVisible] = useState(true);
-  const [state, setState] = useState<State>(voice ? "idle" : "running");
+  const [state, setState] = useState<State>(voice || media ? "idle" : "running");
+  const [mediaTurn, setMediaTurn] = useState<Turn | null>(null);
   const [perm, setPerm] = useState(engine === "codex" ? "never" : work ? "acceptEdits" : "bypassPermissions");
   const [profile, setProfile] = useState<string | null>(work ? "cc_remote_work" : null);
   const [search, setSearch] = useState<"cached" | "live">("cached");
@@ -44,8 +51,13 @@ export function Fixture() {
     setEvents(current => [...current, { kind, prompt }]);
     return true;
   };
+  const recordMedia = (prompt: string, files?: QueryFile[]) => {
+    setMediaTurn({ id: "sent-media", prompt, blocks: [], done: true,
+      files: files?.map(({ upload_id, ...file }) => ({ ...file, media_id: upload_id })) });
+    return record("media", JSON.stringify(files));
+  };
   const common = {
-    draftKey: sid, draftStore: drafts, engine, catalog: {},
+    draftKey, draftStore: drafts, engine, catalog: {},
     unconfirmedQueued: [], unconfirmedReplaceable: [],
     queueCapacity: params.has("full") ? { maxCount: 0 } : {}, replaceQueueCapacity: {},
     onInterrupt: () => record("stop"),
@@ -61,7 +73,15 @@ export function Fixture() {
     onSetServiceTier: () => record("speed"), onSetAutoCompact: () => true,
   };
   const runtime = { ...createRuntime(), state, queue, model: "opus", effort: "high" };
+  if (params.has("player")) return <>
+    <button data-testid="swap-audio" onClick={() => setAudioSource("second")}>换源</button>
+    <AudioMessageAttachment
+      src={`/api/media/test-device/${audioSource}`}
+      file={{ filename: "sample.wav", media_type: "audio/wav" }} />
+  </>;
   return <>
+    {params.has("switch-draft") && <button data-testid="switch-draft"
+      onClick={() => setActiveSid(activeSid === sid ? "second-session" : sid)}>切会话</button>}
     <button data-testid="state" onClick={() => setState(state === "running" ? "idle" : "running")}>Toggle state</button>
     <output data-testid="events">{JSON.stringify(events)}</output>
     {params.has("reply") && <div style={{ height: 300, display: "flex" }}>
@@ -70,14 +90,17 @@ export function Fixture() {
         blocks: [{ kind: "text", message_id: "answer", text: "你好，测试朗读。", done: true }],
       }]} /></Suspense>
     </div>}
+    {mediaTurn && <div style={{ height: 240, display: "flex" }}>
+      <Suspense fallback={null}><ChatView sid={sid} machineId={mediaMachine} turns={[mediaTurn]} /></Suspense>
+    </div>}
     {fresh && <button data-testid="auth-remount" onClick={() => setVisible(value => !value)}>Toggle login</button>}
     {fresh ? visible && <NewChatView engine={engine} space={work ? "work" : "code"}
       voiceEnabled={voice}
-      draftKey={sid} draftStore={drafts}
+      draftKey={draftKey} draftStore={drafts}
       cwd="/tmp" controlScopeKey={`${engine}:${work}:new`} onPickCwd={() => {}}
       onGetPermissionProfiles={() => record("catalog")} permissionProfiles={profiles}
-      onSend={(prompt, _images, _files, _collaboration, permission, permissionProfile, webSearch) =>
-        record("create", JSON.stringify({ prompt, permission, permissionProfile, webSearch }))} />
+      onSend={(prompt, _images, files, _collaboration, permission, permissionProfile, webSearch) =>
+        media ? recordMedia(prompt, files) : record("create", JSON.stringify({ prompt, permission, permissionProfile, webSearch }))} />
       : side ? <BtwPanel {...common} sid={sid} rt={runtime}
       chats={[{ sid, engine, title: "Test", state, needsAnswer: false }]}
       active="btw" hasArtifact={false} onTab={() => {}} onNew={() => {}}
@@ -90,7 +113,8 @@ export function Fixture() {
         model="opus" effort="high" perm={perm}
         permissionProfile={profile} permissionProfiles={profiles} webSearch={search}
         collaborationMode="default" editPrompt={null} onEditConsumed={() => {}}
-        onSendQuery={prompt => record("send", prompt)} onSteerQuery={prompt => record("steer", prompt)}
+        onSendQuery={(prompt, _images, files) => media ? recordMedia(prompt, files) : record("send", prompt)}
+        onSteerQuery={prompt => record("steer", prompt)}
         onSetPerm={value => { record("permission", value); if (!params.has("reject-control")) setPerm(value); }}
         onSetPermissionProfile={value => { record("profile", value); if (!params.has("reject-control")) setProfile(value); }}
         onGetPermissionProfiles={() => record("catalog")}

@@ -21,6 +21,7 @@ from typing import Any, Iterable, Optional
 
 from cc_remote.wrapper.rollout_io import rollout_first_line, rollout_open, rollout_size
 from cc_remote.log import logger
+from cc_remote.media_upload import chat_media_title
 from cc_remote.wrapper.codex_rpc import codex_rpc, codex_history_rpc_scope
 from cc_remote.wrapper.codex_organization import PINNED_SECTION_ID, native_pinned, native_read_state
 
@@ -243,7 +244,7 @@ def _normalize_thread(thread: Any, *, archived: bool) -> Optional[dict[str, Any]
     return {
         "session_id": session_id,
         "summary": _bounded_text(thread.get("name"), 500),
-        "first_prompt": _bounded_text(thread.get("preview"), 2000),
+        "first_prompt": _bounded_text(chat_media_title(thread.get("preview")), 2000),
         "cwd": _bounded_text(thread.get("cwd"), 4096),
         "last_modified": last_modified,
         "git_branch": _bounded_text(branch, 500),
@@ -1040,7 +1041,7 @@ def codex_exact_catalog_rows(
         rows.append({
             "session_id": session_id,
             "summary": _bounded_text(record.get("name"), 500),
-            "first_prompt": _bounded_text(preview, 2000),
+            "first_prompt": _bounded_text(chat_media_title(preview), 2000),
             "cwd": _bounded_text(record.get("cwd"), 4096),
             "last_modified": modified_text,
             "git_branch": _bounded_text(record.get("git_branch"), 500),

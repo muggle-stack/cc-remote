@@ -251,6 +251,7 @@ import {
   summaryHistoryTurns,
 } from "./history-summary";
 import { ComposerDraftStore, composerDraftKey } from "./composer-drafts";
+import { clearChatMediaResumes } from "./media-upload";
 import { useClaudeRewind } from "./use-claude-rewind";
 import { rewindChoices } from "./claude-rewind";
 const RollbackSheet = lazy(() => import("./components/RollbackSheet").then(m => ({ default: m.RollbackSheet })));
@@ -6468,6 +6469,7 @@ export default function App() {
       clearHistoryDetailRequests();
       historyPageScopesRef.current.clear();
       composerDraftsRef.current.clear();
+      clearChatMediaResumes();
       btwDraftsRef.current.clear();
       questionDraftsRef.current.clear();
       asyncQuestions.clear();
@@ -6919,7 +6921,7 @@ export default function App() {
             <Suspense fallback={<div className="thread" />}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
               ref={pinnedChatRef}
               {...chatReadingMemory}
-              sid={focusedSid} turns={historyView.turns}
+              sid={focusedSid} machineId={machineId} turns={historyView.turns}
               isTurnPinned={turnPins.isPinned}
               onToggleTurnPin={pinSource && turnPins.ready ? turn => {
                 void turnPins.toggle(turn).then(ok => {

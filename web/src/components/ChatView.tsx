@@ -1,4 +1,5 @@
 import type { Engine } from "../protocol";
+import { ChatMediaAttachment } from "./ChatMediaAttachment";
 import {
   Fragment,
   lazy,
@@ -370,7 +371,7 @@ export interface ChatViewHandle {
   revealTurn: (turnId: string) => boolean;
 }
 
-export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", loading,
+export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "claude", loading,
   hasMore: incomingHasMore,
   historyPagingReady = true,
   historyRevision = null, historyViewRevision = historyRevision,
@@ -400,6 +401,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
   dshApi?: DshApiClient;
   onDshPlugin?: (name: string) => void;
   sid: string | null;
+  machineId?: string;
   turns: Turn[];
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
@@ -3578,7 +3580,7 @@ export function ChatView({ ref, sid, turns: incomingTurns, engine = "claude", lo
                 {t.files && t.files.length > 0 && (
                   <div className="ubub-files">
                     {t.files.map((f, i) => (
-                      <span key={i} className="ubub-file"><Icon name="read" size={14} />{f.filename}</span>
+                      <ChatMediaAttachment key={f.media_id ?? i} file={f} machineId={machineId} />
                     ))}
                   </div>
                 )}

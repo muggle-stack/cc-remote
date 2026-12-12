@@ -30,7 +30,7 @@ function draftBytes(draft: ComposerDraft): number {
   return draft.input.length * 2
     + draft.images.reduce((total, image) => total + image.data.length, 0)
     + draft.files.reduce(
-      (total, file) => total + file.filename.length * 2 + file.data.length,
+      (total, file) => total + file.filename.length * 2 + (file.data?.length ?? 0) + (file.upload_id?.length ?? 0),
       0,
     )
     + draft.pastes.reduce((total, paste) => total + paste.text.length * 2, 0);

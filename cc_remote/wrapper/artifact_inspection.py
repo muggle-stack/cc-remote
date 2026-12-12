@@ -31,6 +31,7 @@ from cc_remote.wrapper.artifact_rendering import (
 from cc_remote.wrapper.artifact_tables import inspect_table
 from cc_remote.wrapper.presentation_preview import prepare_word_preview, validate_presentation_preview
 from cc_remote.wrapper.session_files import PreviewAuthorizationNeeded, read_session_file
+from cc_remote.wrapper.video_inspection import VIDEO_TOOL, VIDEO_TOOL_SPEC, inspect_video
 
 SERVER_NAME = "cc_remote_artifact_preview"
 TOOL_NAME = "inspect_file"
@@ -93,6 +94,10 @@ def prepare_codex_scope(
                 cwd TEXT, device TEXT, inode TEXT, UNIQUE (account, thread_id)
             )
         """)
+        connection.execute("""CREATE TABLE IF NOT EXISTS videos (
+            scope TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
+            PRIMARY KEY(scope, id)
+        )""")
         connection.execute(
             "INSERT OR IGNORE INTO scopes (key, account, thread_id) VALUES (?, ?, ?)",
             (key, codex_home, thread_id),
@@ -122,6 +127,33 @@ def discard_pending_codex_scope(scope: CodexArtifactScope) -> None:
     database, key = scope
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as connection, connection:
         connection.execute("DELETE FROM scopes WHERE key = ? AND thread_id IS NULL", (key,))
+
+
+def register_codex_videos(scope: CodexArtifactScope, videos: list[tuple[str, str]]) -> None:
+    database, key = scope
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as connection, connection:
+        for identifier, path in videos:
+            _validate_video_path(database, identifier, path)
+            connection.execute("INSERT OR REPLACE INTO videos (scope,id,path) VALUES (?,?,?)",
+                               (key, identifier, path))
+
+
+def _validate_video_path(database: Path, identifier: str, filename: str) -> Path:
+    path = Path(filename)
+    if (len(identifier) != 32 or any(c not in "0123456789abcdef" for c in identifier)
+            or path.parent != database.parent.parent / "session-artifacts"
+            or path.suffix not in {".mp4", ".webm"} or path.stem != "media-" + identifier):
+        raise ValueError("This video is unavailable to the current conversation.")
+    return path
+
+
+def _codex_video_path(scope: CodexArtifactScope, identifier: str) -> Path:
+    database, key = scope
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        row = connection.execute("SELECT path FROM videos WHERE scope=? AND id=?", (key, identifier)).fetchone()
+    if row is None:
+        raise ValueError("This video is unavailable to the current conversation.")
+    return _validate_video_path(database, identifier, row[0])
 
 
 def _codex_workspace(scope: CodexArtifactScope) -> _Workspace:
@@ -278,13 +310,14 @@ async def inspect_artifact(
 
 def _make_artifact_server(
     workspace: Callable[[], _Workspace], *, before_inspect: Callable[[], Awaitable[object]] | None = None,
+    video_path: Callable[[str], Path] | None = None,
 ) -> Server:
     server = Server(SERVER_NAME)
     limit = asyncio.Lock()
 
     @server.list_tools()
     async def list_tools():
-        return [types.Tool(
+        files = [types.Tool(
             name=TOOL_NAME,
             description=(
                 "Inspect files inside this session's workspace without opening a desktop app. "
@@ -327,9 +360,18 @@ def _make_artifact_server(
                 readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
             ),
         )]
+        return [*files, VIDEO_TOOL_SPEC] if video_path is not None else files
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
+        if name == VIDEO_TOOL and video_path is not None:
+            identifier = arguments.get("video_id")
+            if not isinstance(identifier, str):
+                raise ValueError("A video ID is required.")
+            async with limit:
+                path = await asyncio.to_thread(video_path, identifier)
+                return await inspect_video(path, arguments.get("start_seconds"),
+                    arguments.get("seconds", 4), arguments.get("frames", 3), arguments.get("audio", True))
         if name != TOOL_NAME:
             raise ValueError("Unknown artifact inspection tool.")
         async with limit:
@@ -363,7 +405,8 @@ def make_artifact_server(
 
 
 async def _serve(scope: CodexArtifactScope) -> None:
-    server = _make_artifact_server(lambda: _codex_workspace(scope))
+    server = _make_artifact_server(lambda: _codex_workspace(scope),
+                                   video_path=lambda identifier: _codex_video_path(scope, identifier))
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
 

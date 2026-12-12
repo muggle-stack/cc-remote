@@ -39,9 +39,17 @@ class _FakeJournal:
         self.restores: list[tuple[int, bool]] = []
         self.discards: list[tuple[int, bool]] = []
         self.cleaned = False
+        self.detached = False
+        self.previews: list[int] = []
 
-    def rollback(self, num_turns: int, *, consume: bool = True):
+    def rollback(self, num_turns: int, *, consume: bool = True, preview: bool = False):
+        if preview:
+            self.previews.append(num_turns)
+            return
         self.restores.append((num_turns, consume))
+
+    def detach_for_revert(self):
+        self.detached = True
 
     def discard(self, num_turns: int, *, allow_partial: bool = False):
         self.discards.append((num_turns, allow_partial))
@@ -62,6 +70,15 @@ def test_combined_rollback_retires_checkpoint_before_native_history_mutation(
         ctx.sdk = _FakeCodex()
         journal = _FakeJournal()
         ctx.codex_checkpoint = journal
+        native_revert = ctx.sdk.rollback_thread
+
+        async def verify_before_revert(count):
+            assert journal.detached
+            assert journal.previews == [2]
+            assert not journal.restores
+            return await native_revert(count)
+
+        ctx.sdk.rollback_thread = verify_before_revert
         machine.sessions[ctx.key] = ctx
 
         async def code_context(_cmd, _action):

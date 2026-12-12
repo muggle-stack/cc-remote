@@ -100,12 +100,11 @@ a separate choice; sharing alone does not authorize them.
   `useLayoutEffect` is deliberately dependency-free — late virtualizer/image
   measurements settle without a React render, and constraining it to its read
   set reintroduces a full-viewport jump on touch release.
-- **Protocol version gate**: current wire protocol v102 is declared by
-  `PROTOCOL_VERSION` in both `protocol.py` and `web/src/protocol.ts`.
-  `deserialize` hard-rejects a version mismatch, and
-  `_Base` is `extra="forbid"`, so ANY protocol change must be deployed to all
-  three tiers together (wrapper + relay + web) and the relay restarted — the
-  relay imports `protocol.py` and drops frames it can't parse.
+- **Protocol version gate**: current wire protocol v103 is declared by
+  `PROTOCOL_VERSION` in `protocol.py` and `web/src/protocol.ts`. Keep the Relay
+  and bundled Web in lockstep. During staged upgrades, the Relay bridges
+  compatible v100 and v102 Wrapper chat messages. Media uploads and Persistent
+  reasoning require a v103 Wrapper.
 - **Device scope is an authorization boundary**: one relay can serve multiple
   wrappers. Every browser command, event, push subscription, and pairing token
   is scoped by `machine_id`; a credential for one enrolled device must never be

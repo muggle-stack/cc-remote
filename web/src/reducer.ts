@@ -2700,7 +2700,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         clientMsgId: action.type === "steer_sent"
           ? action.msg_id : undefined,
         images: action.images,
-        files: action.files?.map((file) => ({ filename: file.filename, data: "" })),
+        files: action.files?.map(({ upload_id, data: _data, ...file }) => ({ ...file, media_id: upload_id ?? file.media_id })),
         ts: action.ts,
       };
       let runtimes = reduceTargetedRuntime(
@@ -6574,7 +6574,7 @@ function reduceEvent(
           || turnHasIdentityAlias(turn, e.client_msg_id));
         const imgs = (e.images && e.images.length) ? e.images : undefined;
         const fileMeta = (e.files && e.files.length)
-          ? e.files.map((file) => ({ filename: file.filename, data: "" }))
+          ? e.files.map((file) => ({ ...file, data: "" }))
           : undefined;
         // Server time correlates the optimistic id with transcript history. The
         // client clock may drift, so authoritative echo time replaces it.
@@ -6589,7 +6589,7 @@ function reduceEvent(
           if (!existing.images && imgs) existing.images = imgs;
           if (fileMeta) existing.files = fileMeta;
           else if (existing.files) existing.files = existing.files.map(
-            (file) => ({ filename: file.filename, data: "" }));
+            (file) => ({ ...file, data: "" }));
           if (stamp) existing.ts = stamp;
           if (e.client_msg_id) existing.clientMsgId ??= e.client_msg_id;
           if (e.client_msg_id === existing.id && e.msg_id !== existing.id) {
@@ -6638,7 +6638,7 @@ function reduceEvent(
         const turns = cloneTurns(rt.turns);
         const imgs = (e.images && e.images.length) ? e.images : undefined;
         const fileMeta = (e.files && e.files.length)
-          ? e.files.map((file) => ({ filename: file.filename, data: "" }))
+          ? e.files.map((file) => ({ ...file, data: "" }))
           : undefined;
         const stamp = eventTimestampMs(e.ts);
         const doneTs = stamp ?? Date.now();

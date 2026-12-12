@@ -199,7 +199,7 @@ Common settings below; [config.py](../cc_remote/config.py) and the deployment en
 | `WRAPPER_INBOX_BYTES` / `WRAPPER_SEND_QUEUE_BYTES` | `33554432` / `33554432` | Hard serialized-byte bounds for the wrapper's inbound and outbound queues. |
 | `TURN_READER_QUEUE_CAP` | `4` | Per-turn engine-event consumer queue. Codex app-server stdout has a separate byte-bounded burst buffer so slow relay I/O cannot block RPCs or terminal events. |
 
-Each message accepts at most 8 attachments, at most 6 MiB each and 8 MiB decoded in total; oversized input is rejected before a model turn starts.
+Each message accepts up to 8 attachments. Inline attachments are limited to 6 MiB each and 8 MiB decoded in total. The Codex Code web composer streams audio files up to 50 MiB and videos up to 512 MiB to the session device.
 
 ## Auth model
 

@@ -20,6 +20,7 @@ from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
 
+from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
@@ -282,7 +283,7 @@ def _user_message(item: dict[str, Any], *, ts: float | None) -> UserMsg:
         "client_msg_id": _optional_wire_id(
             item.get("clientId"), "client-message"),
         "prompt": delegation.prompt if delegation else prompt,
-        "images": images or None,
+        "images": original_chat_images(prompt, images) or None,
     }
     if ts is not None:
         kwargs["ts"] = ts

@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 102
+PROTOCOL_VERSION = 103
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -64,7 +64,7 @@ ProcessStatus = Literal[
 ProcessAppendTarget = Literal["summary", "detail", "output", "diff", "progress"]
 CodexThreadStatus = Literal["notLoaded", "idle", "systemError", "active"]
 EffortLevel = Literal[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 ]
 AutoCompactMode = Literal["inherit", "auto", "custom"]
 AutoCompactPhase = Literal[
@@ -240,9 +240,38 @@ class QueryFile(TypedDict):
     data: AttachmentData
 
 
+ChatMediaType = Literal[
+    "audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm", "video/mp4", "video/webm",
+]
+ChatMediaId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+ChatMediaSize = Annotated[int, Field(ge=1, le=512 * 1024 * 1024)]
+
+
+class _ChatAttachment(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+    filename: AttachmentFilename
+    data: NotRequired[AttachmentData]
+    upload_id: NotRequired[ChatMediaId]
+    media_type: NotRequired[ChatMediaType]
+    size: NotRequired[ChatMediaSize]
+
+
+def _check_chat_attachment(file: _ChatAttachment) -> _ChatAttachment:
+    inline = "data" in file
+    if inline == ("upload_id" in file) or inline and ("media_type" in file or "size" in file):
+        raise ValueError("expected inline data or one uploaded media reference")
+    return file
+
+
+ChatAttachment = Annotated[_ChatAttachment, AfterValidator(_check_chat_attachment)]
+
+
 class UserFileMeta(TypedDict):
     __pydantic_config__ = ConfigDict(extra="forbid")
     filename: AttachmentFilename
+    media_id: NotRequired[ChatMediaId]
+    media_type: NotRequired[ChatMediaType]
+    size: NotRequired[ChatMediaSize]
 
 
 class AskOption(TypedDict):
@@ -349,7 +378,7 @@ class Query(_Command):
     prompt: str = Field(max_length=2 * 1024 * 1024)
     msg_id: WireId
     images: Optional[list[QueryImage]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
-    files: Optional[list[QueryFile]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
+    files: Optional[list[ChatAttachment]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
     # `queue` and `replace` transfer ownership to the always-on wrapper
     # immediately. The wrapper starts them after the active turn reaches its
     # authoritative terminal boundary, even if every browser has disconnected.
@@ -488,7 +517,7 @@ class Steer(_Command):
     msg_id: WireId
     images: Optional[list[QueryImage]] = Field(
         default=None, max_length=MAX_ATTACHMENT_COUNT)
-    files: Optional[list[QueryFile]] = Field(
+    files: Optional[list[ChatAttachment]] = Field(
         default=None, max_length=MAX_ATTACHMENT_COUNT)
 
     @model_validator(mode="after")
@@ -1411,7 +1440,7 @@ class NewSession(_Command):
     prompt: Optional[str] = Field(default=None, max_length=2 * 1024 * 1024)
     msg_id: Optional[WireId] = None
     images: Optional[list[QueryImage]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
-    files: Optional[list[QueryFile]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
+    files: Optional[list[ChatAttachment]] = Field(default=None, max_length=MAX_ATTACHMENT_COUNT)
 
     @model_validator(mode="after")
     def initial_query_requires_message_id(self):

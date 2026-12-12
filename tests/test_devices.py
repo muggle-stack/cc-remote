@@ -14,7 +14,8 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, Hello, Interrupt, deserialize, serialize,
+    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, Hello, Interrupt, Query, SetEffort,
+    deserialize, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
 from cc_remote.relay import server
@@ -98,6 +99,7 @@ def test_pairing_code_is_single_use_and_plaintext_credential_is_not_stored(tmp_p
 def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnect(tmp_path):
     cfg = _cfg(tmp_path)
     app = create_app(cfg)
+    unsupported_version = 101
     with TestClient(app, base_url=cfg.public_origin) as client:
         client.post("/api/login", json={"password": cfg.login_password})
         code = client.post("/api/devices/pairing").json()["code"]
@@ -109,7 +111,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
         for claimed in ("another-device", machine_id):
             with client.websocket_connect("/ws", headers=headers) as wrapper:
                 wrapper.send_text(json.dumps({
-                    "v": PROTOCOL_VERSION - 1, "type": "hello", "role": "wrapper",
+                    "v": unsupported_version, "type": "hello", "role": "wrapper",
                     "machine_id": claimed,
                 }))
                 assert wrapper.receive_json()["code"] == "protocol"
@@ -121,7 +123,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 assert "compatibility" not in rows[0]
         assert rows[0]["online"] is False
         info = rows[0]["compatibility"]
-        assert info["wrapper_protocol"] == PROTOCOL_VERSION - 1
+        assert info["wrapper_protocol"] == unsupported_version
         assert info["relay_protocol"] == PROTOCOL_VERSION
         assert info["wrapper_version"] == "4.0.0"
         with TestClient(app, base_url=cfg.public_origin) as stranger:
@@ -159,7 +161,8 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_version", [100, 102])
+def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
     cfg = _cfg(tmp_path)
@@ -175,7 +178,7 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
         browser_headers = {"origin": cfg.public_origin}
 
         with client.websocket_connect("/ws", headers=headers) as wrong_device:
-            wrong_device.send_text(serialize(Hello(v=100, role="wrapper", machine_id="other-device")))
+            wrong_device.send_text(serialize(Hello(v=legacy_version, role="wrapper", machine_id="other-device")))
             assert wrong_device.receive_json()["code"] == "protocol"
             with pytest.raises(WebSocketDisconnect) as closed:
                 wrong_device.receive_text()
@@ -183,11 +186,11 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
 
         with client.websocket_connect("/ws", headers=headers) as wrapper:
             wrapper.send_text(serialize(Hello(
-                v=100, role="wrapper", machine_id=machine_id, wrapper_generation="old", state="running",
+                v=legacy_version, role="wrapper", machine_id=machine_id, wrapper_generation="old", state="running",
             )))
             _wait_for_device_online(client, machine_id)
             with client.websocket_connect(browser_url, headers=browser_headers) as outdated_browser:
-                outdated_browser.send_text(serialize(Hello(v=100, role="client")))
+                outdated_browser.send_text(serialize(Hello(v=legacy_version, role="client")))
                 assert outdated_browser.receive_json()["code"] == "protocol"
                 with pytest.raises(WebSocketDisconnect) as closed:
                     outdated_browser.receive_text()
@@ -196,12 +199,12 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
             with client.websocket_connect(browser_url, headers=browser_headers) as browser:
                 browser.send_text(serialize(Hello(role="client", client_id="browser", cursors={"session": 5})))
                 hello = wrapper.receive_json()
-                assert (hello["v"], hello["type"], hello["cursors"]) == (100, "hello", {"session": 5})
+                assert (hello["v"], hello["type"], hello["cursors"]) == (legacy_version, "hello", {"session": 5})
                 assert client.get("/api/devices").json()["devices"][0]["compatibility"]["chat_compatible"] is True
 
-                question = AskUser(v=100, sid="session", ask_id="question", question="Continue?",
+                question = AskUser(v=legacy_version, sid="session", ask_id="question", question="Continue?",
                                    options=[{"label": "Yes"}, {"label": "No"}])
-                wrapper.send_text(serialize(Delta(v=100, sid="session", message_id="message", text="working")))
+                wrapper.send_text(serialize(Delta(v=legacy_version, sid="session", message_id="message", text="working")))
                 wrapper.send_text(serialize(question))
                 received = []
                 for _ in range(3):
@@ -213,19 +216,29 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
 
+                browser.send_text(serialize(SetEffort(sid="session", effort="persistent")))
+                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                browser.send_text(serialize(Query(
+                    sid="session", msg_id="media-message", prompt="read clip", cmd_id="media-command",
+                    files=[{"filename": "clip.mp4", "upload_id": "a" * 32}],
+                )))
+                rejection = browser.receive_json()
+                assert (rejection["code"], rejection["msg_id"]) == ("wrapper_upgrade_required", "media-message")
+                assert browser.receive_json()["cmd_id"] == "media-command"
+
                 browser.send_text(serialize(AnswerQuestion(
                     sid="session", ask_id="question", answer="Yes", cmd_id="answer",
                 )))
                 browser.send_text(serialize(Interrupt(sid="session", cmd_id="stop")))
                 answer, interrupt = wrapper.receive_json(), wrapper.receive_json()
                 assert (answer["v"], answer["type"], answer["answer"], answer["client_id"]) == (
-                    100, "answer_question", "Yes", "browser",
+                    legacy_version, "answer_question", "Yes", "browser",
                 )
-                assert (interrupt["v"], interrupt["type"], interrupt["sid"]) == (100, "interrupt", "session")
+                assert (interrupt["v"], interrupt["type"], interrupt["sid"]) == (legacy_version, "interrupt", "session")
 
             wrapper.send_text(serialize(Delta(sid="session", message_id="wrong-wire", text="drop")))
             error = wrapper.receive_json()
-            assert (error["v"], error["code"]) == (100, "protocol")
+            assert (error["v"], error["code"]) == (legacy_version, "protocol")
             with pytest.raises(WebSocketDisconnect) as closed:
                 wrapper.receive_text()
             assert closed.value.code == 4406

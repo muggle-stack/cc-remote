@@ -36,6 +36,7 @@ from collections import OrderedDict, deque
 from typing import Any, Awaitable, Callable, Optional
 
 from cc_remote import __version__
+from cc_remote.media_upload import MEDIA_PROMPT_MARKER
 from cc_remote.wrapper.artifact_inspection import SERVER_NAME as ARTIFACT_PREVIEW_SERVER
 from cc_remote.wrapper.artifact_inspection import (
     CodexArtifactScope,
@@ -43,12 +44,14 @@ from cc_remote.wrapper.artifact_inspection import (
     codex_mcp_config,
     discard_pending_codex_scope,
     prepare_codex_scope,
+    register_codex_videos,
 )
 from cc_remote.wrapper.rollout_io import rollout_open, rollout_size
 from cc_remote.log import logger
 from cc_remote.task_store import parse_task_receipt
 from cc_remote.wrapper.token_usage import CodexUsageTracker
 from cc_remote.wrapper.btw_history import CodexBtwCompletions
+from cc_remote.wrapper.video_inspection import VIDEO_TOOL, inspect_video
 from cc_remote.protocol import (
     MAX_SAFE_WIRE_INTEGER,
     MAX_SAFE_WIRE_TIMESTAMP_SECONDS,
@@ -146,6 +149,7 @@ _PROXY_MESSAGE_MAX = 16 * 1024 * 1024
 _DAEMON_GENERATION_CONNECT_ATTEMPTS = 2
 _TURN_START_RECONCILE_PAGE_SIZE = 8
 _LIGHTWEIGHT_RESUME_MIN_VERSION = (0, 144, 6)
+_THREAD_REVERT_MIN_VERSION = (0, 154, 0)
 # The managed shared daemon intentionally follows Codex's standalone release
 # channel.  The desktop app can temporarily bundle a newer official app-server
 # core.  Only very large rollouts opt into that private core; normal Code
@@ -178,6 +182,7 @@ _HTTP_PROVIDER_PERSISTING_METHODS = frozenset({
     "thread/compact/start",
     "thread/goal/clear",
     "thread/goal/set",
+    "thread/revert",
     "thread/rollback",
     "thread/settings/update",
     "turn/start",
@@ -2699,12 +2704,79 @@ class CodexHandle:
         log.info("codex connected", thread_id=self.thread_id, cwd=self._cwd,
                  resume=bool(resume_id), fork=fork)
 
+    async def _media_input(self, prompt, images, attachments):
+        if not attachments:
+            return _to_input(prompt, images)
+        audio = []
+        videos = []
+        ids = []
+        instructions = []
+        modalities = {"text", "image"}
+        if _semantic_version(self.app_server_version) >= (0, 177, 3):
+            try:
+                catalog = await self._request("model/list", {"limit": 100})
+                for model in (catalog or {}).get("data", []):
+                    selected = (self.model in (model.get("model"), model.get("id"))
+                                if self.model else model.get("isDefault"))
+                    if selected:
+                        modalities = set(model.get("inputModalities") or modalities)
+                        break
+            except (OSError, RuntimeError, asyncio.TimeoutError):
+                log.warning("Codex media input capabilities unavailable")
+        overview_files = []
+        for path, meta in attachments:
+            identifier = meta["media_id"]
+            ids.append(identifier)
+            if meta["media_type"].startswith("audio/") and "audio" in modalities:
+                audio.append(path)
+            elif meta["media_type"].startswith("video/"):
+                title = json.dumps(meta["filename"], ensure_ascii=False)
+                overview_files.append((path, title))
+                if self._artifact_scope is not None:
+                    videos.append((identifier, path))
+                    tool_name = f"mcp__{ARTIFACT_PREVIEW_SERVER}__{VIDEO_TOOL}"
+                    instructions.append(f"Use the {tool_name} tool to inspect video_id {identifier} "
+                                        f"({title}), including any time range requested by the user.")
+                else:
+                    instructions.append(f"Video {title} is available at {json.dumps(path, ensure_ascii=False)}.")
+            else:
+                instructions.append(f"An attached file is available on this device at {json.dumps(path, ensure_ascii=False)}.")
+        if videos:
+            await asyncio.to_thread(register_codex_videos, self._artifact_scope, videos)
+        display = prompt if isinstance(prompt, str) else str(prompt)
+        marker = MEDIA_PROMPT_MARKER + ",".join(ids) + f"\noriginal-images:{len(images or ())}\n"
+        inputs = _to_input(display + marker + "\n".join(instructions), images, audio)
+        # Include an opening sample so a video becomes useful on the first
+        # request, even while the native tool catalog is still loading.
+        if overview_files and ("image" in modalities or "audio" in modalities):
+            try:
+                async with asyncio.timeout(10):
+                    for path, title in overview_files:
+                        try:
+                            sample = await inspect_video(
+                                Path(path), start_seconds=0, seconds=2,
+                                frames=2 if "image" in modalities else 0, audio="audio" in modalities,
+                            )
+                        except (OSError, ValueError):
+                            log.warning("Codex video opening sample unavailable")
+                            continue
+                        inputs.append({"type": "text", "text": f"Opening sample (first 2 seconds) of {title}:"})
+                        for item in sample:
+                            if item.type == "text":
+                                inputs.append({"type": "text", "text": item.text})
+                            else:
+                                inputs.append({"type": item.type, "url": f"data:{item.mimeType};base64,{item.data}"})
+            except TimeoutError:
+                log.warning("Codex video opening sample timed out")
+        return inputs
+
     async def query(
         self,
         prompt,
         images=None,
         *,
         client_user_message_id: Optional[str] = None,
+        media_attachments=(),
     ) -> Optional[str]:
         if self.thread_id and (
             self.proc is None or self._dead or self.proc.returncode is not None
@@ -2712,6 +2784,7 @@ class CodexHandle:
             await self.force_reconnect(self.thread_id, self._cwd, reason="app-server unavailable")
         await self._release_managed_compaction_continuation()
         assert self.proc is not None and self.thread_id, "connect() first"
+        input_items = await self._media_input(prompt, images, media_attachments)
         thread_id = self.thread_id
         self._open_managed_stream()
         if self.btw_completions is not None:
@@ -2719,7 +2792,7 @@ class CodexHandle:
         queue = self._turn_q
         params = {
             "threadId": thread_id,
-            "input": _to_input(prompt, images),
+            "input": input_items,
             "approvalPolicy": self.approval_policy,
         }
         if self.permission_profile:
@@ -2851,6 +2924,7 @@ class CodexHandle:
         *,
         client_user_message_id: Optional[str] = None,
         task_callback_turn_id: str | None = None,
+        media_attachments=(),
     ) -> str:
         """Append input to the exact active turn without changing lifecycle."""
         await self._wait_managed_compaction_settled()
@@ -2858,6 +2932,7 @@ class CodexHandle:
             self.proc is None or self._dead or self.proc.returncode is not None
         ):
             raise RuntimeError("codex app-server unavailable during steer")
+        input_items = await self._media_input(prompt, images, media_attachments)
         if not (
             self.proc and self.thread_id and self.turn_active and self.turn_id
         ):
@@ -2878,7 +2953,7 @@ class CodexHandle:
         params: dict[str, Any] = {
             "threadId": thread_id,
             "expectedTurnId": turn_id,
-            "input": _to_input(prompt, images),
+            "input": input_items,
         }
         if client_user_message_id:
             params["clientUserMessageId"] = client_user_message_id
@@ -5640,14 +5715,52 @@ class CodexHandle:
         if not isinstance(num_turns, int) or isinstance(num_turns, bool) \
                 or not 1 <= num_turns <= 1000:
             raise ValueError("num_turns must be between 1 and 1000")
-        result = await self._request("thread/rollback", {
-            "threadId": self.thread_id,
-            "numTurns": num_turns,
-        })
+        thread_id = self.thread_id
+        version = _semantic_version(self.app_server_version)
+        if (0,) <= version < _THREAD_REVERT_MIN_VERSION:
+            # Older App Servers already support count-based rollback. Choose the
+            # RPC before mutating history and never replay a rejected revert.
+            result = await self._request("thread/rollback", {
+                "threadId": thread_id, "numTurns": num_turns,
+            })
+        else:
+            target = await self._find_revert_boundary(thread_id, num_turns)
+            result = await self._request("thread/revert", {
+                "threadId": thread_id, "beforeTurnId": target,
+            })
         thread = (result or {}).get("thread")
         if not isinstance(thread, dict):
             raise RuntimeError("codex app-server did not return the rolled back thread")
         return thread
+
+    async def _find_revert_boundary(self, thread_id: str, num_turns: int) -> str:
+        cursor = None
+        remaining = num_turns
+        while True:
+            page = await self._request("thread/turns/list", {
+                "threadId": thread_id,
+                "cursor": cursor,
+                "limit": min(remaining, 50),
+                "sortDirection": "desc",
+                "itemsView": "notLoaded",
+            })
+            turns = page.get("data") if isinstance(page, dict) else None
+            if not isinstance(turns, list) or not turns:
+                raise RuntimeError("Codex rollback target is no longer available")
+            if (self.thread_id != thread_id or self.turn_active
+                    or any(not isinstance(turn, dict) or turn.get("status") == "inProgress"
+                           for turn in turns)):
+                raise RuntimeError("Codex thread changed before rollback")
+            if len(turns) >= remaining:
+                target = turns[remaining - 1].get("id")
+                if not isinstance(target, str) or not target:
+                    raise RuntimeError("Codex rollback target has no native turn ID")
+                return target
+            remaining -= len(turns)
+            next_cursor = page.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                raise RuntimeError("Codex rollback target is no longer available")
+            cursor = next_cursor
 
     async def _publish_goal(self, goal: Optional[dict[str, Any]]) -> None:
         """Forward one sanitized goal notification without killing the reader."""
@@ -7735,12 +7848,14 @@ class CodexHandle:
             pass
 
 
-def _to_input(prompt, images=None) -> list:
+def _to_input(prompt, images=None, audio=None) -> list:
     """Build codex turn input: a text item + one localImage item per attached
     image path (verified codex reads localImage). `images` is a list of /tmp paths."""
     out = [{"type": "text", "text": prompt if isinstance(prompt, str) else str(prompt)}]
     for path in (images or []):
         out.append({"type": "localImage", "path": path})
+    for path in (audio or []):
+        out.append({"type": "localAudio", "path": path})
     return out
 
 

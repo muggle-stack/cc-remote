@@ -64,6 +64,8 @@ import {
   makeComposerPaste,
 } from "../composer-pastes";
 import { PendingImageAttachments } from "./PendingImageAttachments";
+import { ChatMediaUploadProgress, DraftFileAttachments } from "./ChatMediaAttachment";
+import { useChatMediaUpload } from "../use-chat-media-upload";
 import { QueuedQueryChip } from "./QueuedQueryChip";
 import { UsageMeter } from "./UsageMeter";
 import { VoiceInputButton, VoiceInputStatus } from "./VoiceInputButton";
@@ -231,8 +233,8 @@ export function Composer(p: Props) {
   const workSettingsRef = useRef<HTMLDetailsElement>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<number | null>(null);
-  const [importing, setImporting] = useState(false);
-  const importingRef = useRef(false);
+  const mediaUpload = useChatMediaUpload(p.draftKey);
+  const { importing } = mediaUpload;
   const taRef = useRef<HTMLTextAreaElement>(null);
   const pasteGuard = useClipboardPasteGuard(taRef, p.draftKey);
   const [referenceCaret, setReferenceCaret] = useState(0);
@@ -433,11 +435,10 @@ export function Composer(p: Props) {
     fl: FileList | File[] | null, clipboard?: ClipboardImport, paste?: PasteReceipt,
   ) => {
     if (locked) return;
-    if (importingRef.current) { flash("附件正在导入，请稍候"); return; }
     const targetDraftKey = draftKeyRef.current;
-    importingRef.current = true;
+    const operation = mediaUpload.begin(targetDraftKey);
+    if (!operation) { flash("附件正在导入，请稍候"); return; }
     const finishImport = p.draftStore.beginImport();
-    setImporting(true);
     try {
       const [{ pickFiles }, imported] = await Promise.all([
         import("../attachment-import"),
@@ -445,7 +446,9 @@ export function Composer(p: Props) {
           : Promise.resolve(snapshotAttachmentFiles(fl, images.length + files.length)),
       ]);
       const batch = await pickFiles(
-        imported.files, images.length + files.length, attachmentBytes(images, files));
+        imported.files, images.length + files.length, attachmentBytes(images, files),
+        operation.media);
+      if (!operation.active()) return;
       if (paste && !pasteGuard.acceptAttachments(paste, batch)) return;
       if (draftKeyRef.current === targetDraftKey) {
         if (batch.images.length) {
@@ -463,13 +466,16 @@ export function Composer(p: Props) {
         });
       }
       const errors = [...imported.errors, ...batch.errors];
-      if (errors.length) flash(errors.join("；"), 10_000);
+      if (errors.length && draftKeyRef.current === targetDraftKey && !operation.signal.aborted) {
+        flash(errors.join("；"), 10_000);
+      }
     } catch {
-      flash("附件导入失败，请重新添加；已输入的文字会保留。", 10_000);
+      if (draftKeyRef.current === targetDraftKey && !operation.signal.aborted) {
+        flash("附件导入失败，请重新添加；已输入的文字会保留。", 10_000);
+      }
     } finally {
       finishImport();
-      importingRef.current = false;
-      setImporting(false);
+      operation.finish();
     }
   };
   const dragOver = useAttachmentDrop("main", locked || importing, onPickFiles);
@@ -514,7 +520,7 @@ export function Composer(p: Props) {
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
     if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return false; }
-    if (importing) { flash("请等待附件导入完成"); return false; }
+    if (mediaUpload.isImporting()) { flash("请等待附件导入完成"); return false; }
     if (locked) return false;
     const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt));
     if (!composed.ok) {
@@ -755,7 +761,7 @@ export function Composer(p: Props) {
   };
 
   const send = (value = taRef.current?.value ?? input, mode: SendMode = "steer") => {
-    if (locked || importing) return;
+    if (locked || mediaUpload.isImporting()) return;
     const route = routeComposerInput(value, p.engine, p.surface);
     if (route.kind === "blocked") { flash(route.message); return; }
     const raw = value.trim();
@@ -1032,18 +1038,14 @@ export function Composer(p: Props) {
           </div>
         )}
 
+        {mediaUpload.progress && <ChatMediaUploadProgress progress={mediaUpload.progress} onCancel={mediaUpload.cancel} />}
         {(hasAttachments || pastes.length > 0) && (
           <div className="attach show">
             <PendingImageAttachments key={p.draftKey} images={images}
               onRemove={(index) => setImages((previous) =>
                 previous.filter((_, candidate) => candidate !== index))} />
-            {files.map((f, i) => (
-              <span key={i} className="attach-file">
-                <Icon name="read" size={14} />
-                <span className="attach-fn">{f.filename}</span>
-                <button className="attach-x" onClick={() => setFiles(files.filter((_, j) => j !== i))} aria-label="移除"><Icon name="close" size={12} /></button>
-              </span>
-            ))}
+            <DraftFileAttachments draftKey={p.draftKey} files={files} onRemove={(index) =>
+              setFiles(previous => previous.filter((_, i) => i !== index))} />
             <PasteCards pastes={pastes}
               onChange={(nextPastes) => updateDraft((current) => ({
                 ...current, pastes: nextPastes,

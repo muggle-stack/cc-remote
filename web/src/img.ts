@@ -23,7 +23,7 @@ export const decodedSize = (base64: string): number => {
 };
 
 export function attachmentBytes(images: QueryImg[], files: QueryFile[]): number {
-  return [...images, ...files].reduce((sum, item) => sum + decodedSize(item.data), 0);
+  return [...images, ...files].reduce((sum, item) => sum + decodedSize(item.data ?? ""), 0);
 }
 
 /** Snapshot before the picker is cleared or the drop event returns. Never
