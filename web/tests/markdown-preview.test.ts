@@ -680,6 +680,28 @@ try {
   }, "literal \\\\)");
   assert.equal(escapedSplit.active, false,
     "an even trailing slash run must stay escaped across the append boundary");
+  const prices = "**Pro $500 档**，主打 **Astra Ultrafast**，现在还是 $500。";
+  assert.equal(hasMathDelimiters(prices), false, "plain prices do not load KaTeX");
+  let streamedPrice = { source: "", normalized: "", active: false };
+  for (const source of [
+    "原价 $500，现价 $",
+    "原价 $500，现价 $600",
+    "原价 $500，现价 $600。公式 $x^2$",
+  ]) {
+    streamedPrice = advanceMarkdownMathState(streamedPrice, source);
+    assert.equal(streamedPrice.active, source.endsWith("x^2$"));
+  }
+  const ambiguousPrice = advanceMarkdownMathState({
+    source: "", normalized: "", active: false,
+  }, "$500$");
+  assert.equal(ambiguousPrice.active, true, "a numeric formula is valid on its own");
+  assert.equal(advanceMarkdownMathState(ambiguousPrice, "$500$600").active, false,
+    "a digit in the next chunk can reveal that the previous dollar opens a price");
+  const explicitNumber = advanceMarkdownMathState({ source: "", normalized: "", active: false },
+    String.raw`\(500\)`);
+  assert.equal(explicitNumber.normalized, "$500$");
+  assert.equal(advanceMarkdownMathState(explicitNumber, String.raw`\(500\)2`).normalized, "$ 500 $2",
+    "an explicit bracketed formula stays math when a digit arrives next");
   const { ArtifactPanel } = await harness.ssrLoadModule(
     "/src/components/ArtifactPanel.tsx");
   const { buildSandboxDocument } = await harness.ssrLoadModule(
@@ -929,6 +951,29 @@ $$`,
   assert.match(completedDollarMath, /class="katex"/);
   assert.match(completedDollarMath, /class="katex-display"/,
     "both dollar-delimited inline and display math remain supported");
+  for (const done of [false, true]) {
+    const markup = renderToStaticMarkup(createElement(MessageBlock, { text: prices, done }));
+    assert.match(markup, /<strong>Pro \$500 档<\/strong>，主打 <strong>Astra Ultrafast<\/strong>，现在还是 \$500。/);
+    assert.doesNotMatch(markup, /class="katex/);
+    const mixedPrices = renderToStaticMarkup(createElement(MessageBlock, {
+      text: "原价 $1,234.50，见公式$x^2$。 "
+        + "Pay $9.99 per month and use $y=2$. **现价 $500**，原价 $600。",
+      done,
+    }));
+    assert.match(mixedPrices, /原价 \$1,234\.50，见公式<span class="katex">/);
+    assert.match(mixedPrices, /Pay \$9\.99 per month and use <span class="katex">/);
+    assert.match(mixedPrices, /<strong>现价 \$500<\/strong>，原价 \$600。/);
+    assert.deepEqual([...mixedPrices.matchAll(/encoding="application\/x-tex">([^<]+)/g)]
+      .map((match) => match[1]), ["x^2", "y=2"],
+    "only actual formulas render when mixed with prices in the same paragraph");
+  }
+  const numericMath = renderToStaticMarkup(createElement(MessageBlock, {
+    text: String.raw`$500$、$2 x$、$2 + 3 $、$2, 4$、\(500\)2。价格 \$500，[报价](https://example.com/$500)。`,
+    done: true,
+  }));
+  assert.equal((numericMath.match(/class="katex"/g) ?? []).length, 5);
+  assert.match(numericMath, /价格 \$500，/);
+  assert.match(numericMath, /<a href="https:\/\/example\.com\/\$500"[^>]*>报价<\/a>/);
   const streamingMathMarkup = renderToStaticMarkup(createElement(MessageBlock, {
     text: String.raw`\[ r = \frac{h}{\sin |\alpha|} \]`,
     done: false,
@@ -1650,7 +1695,9 @@ $$`,
       sid: "session-1",
       requestId: "preview-math",
       kind: "md",
-      content: String.raw`\[ r = \frac{h}{\sin |\alpha|} \]`,
+      content: String.raw`\[ r = \frac{h}{\sin |\alpha|} \]
+
+费用 $500，**升级后**为 $600。`,
       size: 42,
       mtimeNs: "4",
       revision: "c".repeat(64),
@@ -1663,6 +1710,7 @@ $$`,
   }));
   assert.match(mathPreviewMarkup, /class="katex-display"/,
     "artifact Markdown preview and chat messages must share math rendering");
+  assert.match(mathPreviewMarkup, /费用 \$500，<strong>升级后<\/strong>为 \$600。/);
   assert.doesNotMatch(mathPreviewMarkup, /aria-label="复制代码"/);
 
   const messageMarkup = renderToStaticMarkup(createElement(MessageBlock, {

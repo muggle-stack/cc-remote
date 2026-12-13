@@ -1,9 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import "katex/dist/katex.min.css";
+import { remarkPlugins } from "./markdown-math-plugins";
 import "./artifact-inspection.css";
 import { isMermaidFenceClass, mermaidPreviewSvg, renderMermaidSvg } from "./mermaid";
 import { rehypePreviewHtml } from "./markdown-preview-html";
@@ -29,7 +27,7 @@ async function diagramImage(source: string) {
 
 async function prepareMarkdown(source: string) {
   capture.innerHTML = renderToStaticMarkup(<article className="markdown">
-    <Markdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypePreviewHtml, rehypeKatex]}>
+    <Markdown remarkPlugins={remarkPlugins} rehypePlugins={[rehypePreviewHtml, rehypeKatex]}>
       {source}
     </Markdown>
   </article>);
