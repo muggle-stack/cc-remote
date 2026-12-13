@@ -12798,11 +12798,10 @@ test("completed chat formulas lazy-load accessible KaTeX markup", async ({
   await expect(page.locator(".katex-display")).toHaveCount(1);
   await expect(page.locator(".katex")).toHaveCount(2);
   await expect(page.locator(".katex-mathml math")).toHaveCount(2);
-  await expect(page.locator('[data-turn-id="math"]')).toContainText(
-    "Inline:",
-  );
-  await expect(page.locator('[data-turn-id="math"] .message-code-copy'))
-    .toHaveCount(0);
+  const turn = page.locator('[data-turn-id="math"]');
+  await expect(turn).toContainText("Inline: 原价 $500，现价 $600。");
+  await expect(turn.locator("strong")).toHaveText("原价 $500");
+  await expect(turn.locator(".message-code-copy")).toHaveCount(0);
 });
 
 test("a completed streaming formula renders while following the live tail", async ({
@@ -12812,14 +12811,16 @@ test("a completed streaming formula renders while following the live tail", asyn
   const viewport = page.locator(".thread");
   await viewport.evaluate((node) => { node.scrollTop = node.scrollHeight; });
   await waitForScrollIdle(page);
-  await expect(page.locator('[data-turn-id="streaming-math"] .katex'))
-    .toHaveCount(0);
+  const turn = page.locator('[data-turn-id="streaming-math"]');
+  await expect(turn.locator(".katex")).toHaveCount(0);
+  await expect(turn).toContainText("原价 $500，现价为 $600。");
 
   await page.getByTestId("close-streaming-formula").evaluate(
     (button: HTMLButtonElement) => button.click(),
   );
-  await expect(page.locator('[data-turn-id="streaming-math"] .katex'))
-    .toHaveCount(1);
+  await expect(turn.locator(".katex")).toHaveCount(1);
+  await expect(turn.locator("strong")).toHaveText("现价");
+  await expect(turn).toContainText("原价 $500，现价为 $600。");
   await expect.poll(async () => viewport.evaluate((node) =>
     node.scrollHeight - node.scrollTop - node.clientHeight,
   )).toBeLessThan(2);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Options as ReactMarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { isCurrencyMathSpan } from "./markdown-math-delimiters";
 
 type RemarkPlugins = NonNullable<ReactMarkdownOptions["remarkPlugins"]>;
 type RehypePlugins = NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
@@ -152,8 +153,14 @@ function scanCompleteMath(source: string): MathScan {
             if (dollarOpen === null || dollarOpen.width !== width) {
               dollarOpen = { width, index };
             } else if (index > dollarOpen.index + width) {
-              hasDollarSpan = true;
-              dollarOpen = null;
+              if (width === 1 && isCurrencyMathSpan(
+                source.slice(dollarOpen.index + 1, index), source.charCodeAt(index + 1),
+              )) {
+                dollarOpen = { width, index };
+              } else {
+                hasDollarSpan = true;
+                dollarOpen = null;
+              }
             }
             index += width;
             continue;
@@ -189,8 +196,11 @@ function analyzeMath(source: string): MathAnalysis {
   const replacements = new Map<number, { width: number; text: string }>();
   for (const span of scan.bracketSpans) {
     if (span.kind === "bracket-inline") {
-      replacements.set(span.open, { width: 2, text: "$" });
-      replacements.set(span.close, { width: 2, text: "$" });
+      const body = source.slice(span.open + span.width, span.close);
+      const needsPadding = isCurrencyMathSpan(body, source.charCodeAt(span.close + span.width));
+      // Brackets explicitly mark math. Remark trims a pair of padding spaces.
+      replacements.set(span.open, { width: 2, text: needsPadding ? "$ " : "$" });
+      replacements.set(span.close, { width: 2, text: needsPadding ? " $" : "$" });
     } else if (span.kind === "bracket-display") {
       replacements.set(span.open, { width: 2, text: "\n$$\n" });
       replacements.set(span.close, { width: 2, text: "\n$$\n" });
@@ -239,9 +249,8 @@ function hasOddTrailingBackslashRun(source: string): boolean {
 /** Advance the streaming math scan without rescanning ordinary text deltas.
  *
  * A bracket delimiter can be split exactly between its slash and bracket, so
- * inspecting only the appended delta misses `\\)` / `\\]` in that case.  The
- * boundary check keeps the common token-stream fast path while making that
- * split equivalent to receiving the delimiter in one delta.
+ * inspecting only the appended delta misses `\\)` / `\\]` in that case. A digit
+ * arriving after `$` can also turn an apparent closer into a price opener.
  */
 export function advanceMarkdownMathState(
   previous: MarkdownMathSourceState,
@@ -253,7 +262,8 @@ export function advanceMarkdownMathState(
     && delta.length > 0
     && hasOddTrailingBackslashRun(previous.source)
     && ["(", ")", "[", "]"].includes(delta[0]);
-  if (appended && !delimiterCrossesBoundary
+  const currencyCrossesBoundary = previous.normalized.endsWith("$") && /^[0-9]/.test(delta);
+  if (appended && !delimiterCrossesBoundary && !currencyCrossesBoundary
     && !delta.includes("\\") && !delta.includes("$")) {
     return {
       source,

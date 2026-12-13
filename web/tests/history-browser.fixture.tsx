@@ -292,7 +292,7 @@ function streamingMathTurn(complete: boolean): Turn {
       kind: "text",
       message_id: "streaming-math-message",
       channel: "final",
-      text: String.raw`推导：\(x^2 + y^2 = r^2${complete ? String.raw`\)` : ""}`,
+      text: String.raw`原价 $500，**现价**为 $600。推导：\(x^2 + y^2 = r^2${complete ? String.raw`\)` : ""}`,
       done: false,
     }],
     done: false,
@@ -488,7 +488,7 @@ function mathTurn(): Turn {
       channel: "final",
       text: String.raw`\[ r = \frac{h}{\sin |\alpha|} \]
 
-Inline: \(h = r \sin \alpha\).`,
+Inline: **原价 $500**，现价 $600。\(h = r \sin \alpha\).`,
       done: true,
     }],
     done: true,
