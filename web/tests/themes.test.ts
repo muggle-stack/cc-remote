@@ -99,6 +99,13 @@ assert.equal(current.claude?.sessionLayout, "compact", "layout changes preserve 
 current = saveAppearanceChange(storage, current, "codex", { mode: "light" });
 assert.equal(readAppearancePreferences(storage).codex?.sessionLayout, "comfortable", "layout survives mode changes and reloads");
 assert.deepEqual(current.claude?.light, beforeLayout.claude?.light, "layout changes preserve existing colors and fonts");
+assert.equal(readAppearancePreferences(storage).turnNavigation ?? false, false, "navigation is disabled for existing profiles");
+const beforeNavigation = current;
+current = saveAppearanceChange(storage, current, "codex", { turnNavigation: true });
+current = saveAppearanceChange(storage, beforeNavigation, "claude", { target: "dark", replace: {} });
+assert.equal(readAppearancePreferences(storage).turnNavigation, true, "engine and appearance edits keep the global switch");
+current = saveAppearanceChange(storage, current, "dsh", { turnNavigation: false });
+assert.equal(readAppearancePreferences(storage).turnNavigation, false, "the switch can be disabled from a different engine");
 values.set(APPEARANCE_STORAGE_KEY, JSON.stringify({ codex: { mode: "light", light: {
   accent: "red; background: url(https://example.com)", background: "#abc", foreground: "#12345G",
   preset: "__proto__", font: "constructor", evil: "ignored",

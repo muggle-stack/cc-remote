@@ -91,25 +91,44 @@
   }
 }
 @media (hover: none), (pointer: coarse) {
-  .turn-navigation:not([data-mobile-open="true"]) { display: none; }
   .turn-navigation {
-    inset: 10px auto 16px 6px;
-    --turn-navigation-width: 38px;
-    justify-content: flex-start; gap: 5px;
+    inset: 12px auto 16px 1px;
+    --turn-navigation-width: 30px;
+    gap: 5px;
   }
+  .turn-navigation[data-mobile-open="true"] { justify-content: flex-start; }
   .turn-navigation-close {
     display: grid; place-items: center; flex: none; width: 100%; height: 38px;
     background: var(--raised); border: 1px solid var(--border); border-radius: 9px;
     color: var(--muted); pointer-events: auto;
   }
   .turn-navigation-strip {
-    max-height: calc(100% - 43px); border-radius: 9px;
-    background: var(--turn-navigation-bg); box-shadow: inset 0 0 0 1px var(--border);
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 180ms ease, visibility 0s linear 180ms;
   }
-  .turn-navigation-track { border-radius: inherit; }
-  .turn-navigation-tick { padding-inline-start: 9px; }
+  .turn-navigation[data-mobile-open="true"] .turn-navigation-strip { max-height: calc(100% - 43px); }
+  .turn-navigation:is([data-touch-phase="hint"],[data-touch-phase="active"]) .turn-navigation-strip {
+    opacity: .85; visibility: visible; pointer-events: auto;
+    transition: opacity 90ms ease;
+  }
+  .turn-navigation[data-touch-phase="hint"] .turn-navigation-strip { opacity: .52; }
+  .turn-navigation[data-touch-phase="hint"] .turn-navigation-track { filter: blur(.34px); }
+  .turn-navigation-strip::before, .turn-navigation-strip::after { display: none; }
+  .turn-navigation-strip[data-older="true"] { --rail-fade-start: transparent; }
+  .turn-navigation-strip[data-newer="true"] { --rail-fade-end: transparent; }
+  .turn-navigation-track {
+    mask-image: linear-gradient(var(--rail-fade-start, #000), #000 24px,
+      #000 calc(100% - 22px), var(--rail-fade-end, #000));
+  }
+  .turn-navigation-tick { padding-inline-start: 4px; }
+  .turn-navigation-tick span { width: 7px; }
+  .turn-navigation-tick[data-major="true"] span { width: 10px; }
+  .turn-navigation-tick:is([aria-current="true"],[aria-expanded="true"]) span { width: 15px; }
   .turn-navigation-status {
     top: 0; inset-inline-start: calc(100% + 4px);
     background: var(--raised); border-radius: 8px;
   }
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-navigation[data-touch-phase] .turn-navigation-strip { transition: none; }
 }

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
 import { PROTOCOL_VERSION, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
+import { APPEARANCE_STORAGE_KEY } from "../src/appearance";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 740 });
@@ -938,6 +939,9 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   test.skip(isMobile, "Desktop hover and mouse wheel");
   await page.setViewportSize({ width: 1568, height: 940 });
   await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
   // Simulate the browser losing its cached pages. The evicted summary must be
   // fetched by its cursor even though this turn is already indexed.
   await page.addInitScript(() => {
@@ -1024,6 +1028,9 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
 test("turn navigation mobile keeps the transcript full width and separates preview, pin and jump", async ({ page, isMobile, browserName }, testInfo) => {
   test.skip(!isMobile, "Touch layout and touch actions");
   await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
   const relay = await mockTurnNavigationRelay(page);
   const pins = await mockPinnedTurnsApi(page);
   await page.goto("/");
@@ -1099,6 +1106,97 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   await expect(pinned).toBeHidden();
   await expect(target).toHaveClass(/pinned-turn-highlight/);
   expect(relay.olderRequests()).toHaveLength(requestCount);
+});
+
+test("turn navigation mobile defaults off and reveals only during reader scrolling", async ({ page, isMobile, browserName }, testInfo) => {
+  test.skip(!isMobile, "Touch layout and touch actions");
+  await page.emulateMedia({ colorScheme: "dark" });
+  const relay = await mockTurnNavigationRelay(page);
+  await page.goto("/");
+  const nav = page.locator(".turn-navigation");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const settings = page.getByRole("button", { name: "更多设置", exact: true });
+  const appearance = page.getByRole("dialog", { name: "外观", exact: true });
+  const toggle = appearance.getByRole("switch", { name: "会话导航", exact: true });
+  const openAppearance = async () => {
+    await settings.tap();
+    await page.getByRole("button", { name: "外观", exact: true }).tap();
+  };
+  const done = () => appearance.getByRole("button", { name: "完成", exact: true }).tap();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect(nav).toHaveCount(0);
+  await openAppearance();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.tap();
+  await done();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(nav).toHaveAttribute("inert", "");
+  const layout = () => thread.locator(".thread-in").evaluate(el => {
+    const box = el.getBoundingClientRect(), style = getComputedStyle(el);
+    return { left: box.left, width: box.width, padding: style.paddingLeft, filter: style.filter };
+  });
+  const originalLayout = await layout();
+  const positionForSwipe = async () => {
+    await thread.evaluate(el => new Promise<void>(resolve => {
+      el.scrollTop = (el.scrollHeight - el.clientHeight) / 4;
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(10);
+    await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  };
+  const swipe = async () => {
+    if (browserName === "chromium") {
+      const box = (await thread.boundingBox())!;
+      const cdp = await page.context().newCDPSession(page);
+      const x = Math.round(box.x + box.width / 2);
+      const y = Math.round(box.y + 220);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      for (let offset = 16; offset <= 96; offset += 16) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - offset }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await cdp.detach();
+    } else {
+      await dispatchTouchPhase(page, "touchstart", 220);
+      await dispatchTouchPhase(page, "touchmove", 140);
+      await thread.evaluate(el => { el.scrollTop += 65; });
+      await dispatchTouchPhase(page, "touchend", 140);
+    }
+  };
+  await positionForSwipe();
+  expect(relay.olderRequests()).toEqual([]);
+  relay.hold("nav-81");
+  await swipe();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hint");
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
+  expect(await layout()).toEqual(originalLayout);
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0");
+  await positionForSwipe();
+  await swipe();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hint");
+  await nav.getByRole("button", { name: "定位问题 84", exact: true }).tap();
+  const card = nav.getByRole("button", { name: "跳到 定位问题 84", exact: true });
+  await expect(card).toBeVisible();
+  await expect(nav).toHaveAttribute("data-touch-phase", "active");
+  relay.deliver("nav-81");
+  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  await card.tap();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toHaveClass(/pinned-turn-highlight/);
+  await positionForSwipe();
+  await swipe();
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
+  await page.screenshot({ path: testInfo.outputPath("turn-navigation-scroll-hint.png") });
+
+  await page.reload();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await openAppearance();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.tap();
+  await done();
+  await expect(nav).toHaveCount(0);
 });
 
 test("running Codex shows progress before its current turn binding is restored", async ({ page }) => {

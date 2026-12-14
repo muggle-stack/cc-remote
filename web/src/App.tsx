@@ -381,6 +381,7 @@ const MAX_TERMINAL_HISTORY_REPAIR_ATTEMPTS = 2;
 // persistent column on desktop. So auto-close it after picking a session
 // ONLY on mobile; on desktop keep it open.
 const isMobile = () => window.matchMedia("(max-width: 979px)").matches;
+const NO_NAVIGATION_TURNS: readonly Turn[] = [];
 
 /** Present one account's catalog under the historical engine key used by
  * model pickers. The underlying cache remains profile-keyed, so a missing
@@ -1468,22 +1469,24 @@ export default function App() {
       scopeKey, cacheScope, generation: rt.historyGeneration };
   }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
     rt.historyInvalidated, historyView.recovering, machineId, space, focusedEngine]);
-  const turnNavigation = useTurnNavigation(turnNavigationSource, rt.turns,
+  const turnNavigation = useTurnNavigation(turnNavigationSource,
+    appearance.turnNavigation ? rt.turns : NO_NAVIGATION_TURNS,
     rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current, readTurnNavigationPage);
   const clearTurnNavigation = turnNavigation.clear;
   const turnNavigationKey = turnNavigationSource?.key;
   const turnNavigationKeyRef = useRef(turnNavigationKey);
   turnNavigationKeyRef.current = turnNavigationKey;
-  const canNavigateTurns = !!turnNavigationKey
+  const canNavigateTurns = appearance.turnNavigation && !!turnNavigationKey
     && (turnNavigation.marks.length > 1 || (turnNavigation.marks.length === 1 && turnNavigation.hasOlder));
   const [mobileNavigationKey, setMobileNavigationKey] = useState<string | null>(null);
+  const closeMobileNavigation = useCallback(() => setMobileNavigationKey(null), []);
   const turnNavigationJump = useRef<object | null>(null);
   const navigationReveal = useRef<{ key: string; viewId: string | null; id: string } | null>(null);
   useLayoutEffect(() => {
     turnNavigationJump.current = null;
     navigationReveal.current = null;
     setMobileNavigationKey(null);
-  }, [turnNavigationKey]);
+  }, [turnNavigationKey, appearance.turnNavigation]);
   useEffect(() => {
     if (authed && engine === "antigravity" && geminiReady) requestGeminiQuota();
   }, [authed, engine, geminiReady, requestGeminiQuota]);
@@ -7167,7 +7170,7 @@ export default function App() {
                 onPin: pinSource && turnPins.ready ? toggleNavigationPin : undefined,
                 isPinned: turnPins.isPinned,
                 mobileOpen: mobileNavigationKey === turnNavigationKey,
-                onClose: () => setMobileNavigationKey(null),
+                onClose: closeMobileNavigation,
               } : undefined}
               isTurnPinned={turnPins.isPinned}
               onToggleTurnPin={pinSource && turnPins.ready ? turn => {
