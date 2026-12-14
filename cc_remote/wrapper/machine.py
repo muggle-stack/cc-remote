@@ -464,6 +464,7 @@ from cc_remote.wrapper.session_files import (
 from cc_remote.wrapper.transport import WrapperTransport
 
 log = logger("cc_remote.wrapper.machine")
+_CODEX_RESUME_CWD_UNAVAILABLE = "原工作目录暂不可用，恢复后请重新打开会话"
 
 CLAUDE_PERMISSION_MODES = frozenset({
     "default", "acceptEdits", "plan", "auto", "bypassPermissions",
@@ -1559,10 +1560,11 @@ class _BtwSpawnFailure(Exception):
 class _SpawnFailure(Exception):
     """Synchronous new-session failure routed only to its initiating client."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, cwd: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.cwd = cwd
 
 
 class _ClaudeBackgroundReconnectBlocked(RuntimeError):
@@ -3592,6 +3594,12 @@ class WrapperMachine:
         if home is None:
             return codex_session_cwd(native_sid)
         return codex_session_cwd(native_sid, codex_home=home)
+
+    def _codex_resume_cwd_for_wire(self, wire_sid: str) -> str | None:
+        profile, native_sid = self._codex_target(wire_sid)
+        rows = codex_exact_catalog_rows([native_sid], codex_home=self._codex_home(profile))
+        cwd = rows[0].get("cwd") if rows else None
+        return cwd or self._codex_cwd_for_wire(wire_sid)
 
     def _codex_fork_meta_for_wire(
         self, thread_source: str, parent_wire_sid: str, cwd: str,
@@ -8391,35 +8399,6 @@ class WrapperMachine:
                 error_type=type(exc).__name__,
             )
             return CodexControls()
-
-    async def _reconcile_codex_cwd_override(
-        self,
-        session_id: str,
-        controls: CodexControls,
-    ) -> CodexControls:
-        """Return a live override, atomically discarding a missing target."""
-        for _attempt in range(4):
-            cwd = controls.cwd_override
-            if cwd is None or await asyncio.to_thread(os.path.isdir, cwd):
-                return controls
-            if self._codex_controls is None:
-                raise CodexControlStoreError(
-                    "Codex cwd override store is unavailable"
-                )
-            controls = await asyncio.to_thread(
-                self._codex_controls.clear_cwd_override_if_matches,
-                session_id,
-                cwd,
-            )
-            self._invalidate_codex_session_catalog()
-            log.warning(
-                "discarded missing Codex cwd override",
-                session_id=session_id,
-                cwd=cwd,
-            )
-        raise CodexControlStoreError(
-            "Codex cwd override changed repeatedly during validation"
-        )
 
     async def _read_claude_handoff_controls(
         self, ctx: SessionContext,
@@ -14095,7 +14074,7 @@ class WrapperMachine:
         raw = set(scan.holders.get(sid, ()))
         seeded: set[str] = w.setdefault("seeded_external_turns", set())
         scan_complete = WrapperMachine._codex_scan_complete_for_sid(scan, sid)
-        if seeded and scan_complete:
+        if seeded and scan_complete and not w.get("seeded_checked"):
             # A tail marker is only a cold-start candidate. Without any live
             # foreign writer, an unmatched historical task_started is a crashed
             # orphan and must not manufacture a fresh 60-second read-only lock.
@@ -14103,7 +14082,8 @@ class WrapperMachine:
                 active = w.setdefault("active_external_turns", {})
                 for turn_id in seeded:
                     active.pop(turn_id, None)
-            seeded.clear()
+                seeded.clear()
+            w["seeded_checked"] = True
             w["preserve_seeded_without_holder"] = False
         ignored: set[ProcessIdentity] = w.setdefault("takeover_holders", set())
         ignored_interactive: set[ProcessIdentity] = w.setdefault(
@@ -14352,6 +14332,37 @@ class WrapperMachine:
         w.setdefault("pending_wrapper_turns", {}).clear()
         w["takeover_pending"] = None
 
+    async def _codex_cold_turn_ended(
+        self, sid: str, sdk, path: str, snapshot: os.stat_result,
+        turn_id: str, now: float,
+    ) -> bool:
+        """Confirm an orphaned tail start against the same thread and source."""
+        read_activity = getattr(sdk, "read_shared_thread_activity", None)
+        if not callable(read_activity) or not getattr(sdk, "using_daemon_proxy", False):
+            return False
+        try:
+            _profile, native_sid = self._codex_target(sid)
+            state, latest = await asyncio.wait_for(read_activity(native_sid), timeout=1.0)
+            if (not isinstance(latest, dict) or latest.get("id") != turn_id
+                    or latest.get("status") not in ("completed", "failed", "interrupted")):
+                return False
+            if state != "idle" and not (
+                state == "notLoaded" and latest.get("completedAt") is not None
+            ):
+                return False
+            started = latest.get("startedAt")
+            # An independent App may use short-lived FDs, while a read from the
+            # shared daemon can reconstruct a fresh external turn as interrupted.
+            if type(started) not in (int, float) or not 0 <= started <= now - self.EXTERNAL_TTL:
+                return False
+            current = await asyncio.to_thread(rollout_stat, path)
+        except Exception:
+            return False
+        return (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns,
+                current.st_ctime_ns) == (
+                    snapshot.st_dev, snapshot.st_ino, snapshot.st_size,
+                    snapshot.st_mtime_ns, snapshot.st_ctime_ns)
+
     async def _poll_codex_watch(
         self, sid: str, w: dict, holders: set[ProcessIdentity], now: float,
         *, writers: Optional[set[ProcessIdentity]] = None,
@@ -14454,6 +14465,7 @@ class WrapperMachine:
             w["partial"] = b""
             w["active_external_turns"].clear()
             w.setdefault("seeded_external_turns", set()).clear()
+            w["seeded_checked"] = False
             w["preserve_seeded_without_holder"] = False
             w.setdefault("observed_external_turns", set()).clear()
             w["pending_wrapper_turns"].clear()
@@ -14479,7 +14491,11 @@ class WrapperMachine:
         sdk = ctx.sdk if ctx is not None else None
         own_turn_ids = set(getattr(sdk, "owned_turn_ids", ())) if sdk else set()
         active: dict[str, float] = w["active_external_turns"]
+        seeded: set[str] = w.setdefault("seeded_external_turns", set())
         observed: set[str] = w.setdefault("observed_external_turns", set())
+        if holders or private_holders:
+            observed.update(seeded)
+            seeded.clear()
         pending: dict[str, dict[str, object]] = w["pending_wrapper_turns"]
         attribution_pending = bool(
             sdk is not None and getattr(
@@ -14502,6 +14518,7 @@ class WrapperMachine:
         # may identify a marker after an earlier implementation already promoted it.
         for turn_id in own_turn_ids:
             active.pop(turn_id, None)
+            seeded.discard(turn_id)
             observed.discard(turn_id)
         for turn_id, record in list(pending.items()):
             seen_at = float(record.get("seen_at", now))
@@ -14612,11 +14629,12 @@ class WrapperMachine:
                     # governed by the active marker below.
                     self._revoke_codex_takeover(w, holders, writers)
                     self._remember_watch_turn(active, turn_id, now)
-                    if replaced and not (holders or writers or private_holders):
-                        # Without a live writer yet, the next scan must confirm
-                        # this cold tail against the replacement's inode.
-                        w["seeded_external_turns"].add(turn_id)
+                    if replaced and not (holders or private_holders):
+                        seeded.add(turn_id)
+                        if writers:
+                            w["seeded_checked"] = True
                     else:
+                        seeded.discard(turn_id)
                         observed.add(turn_id)
                     while len(observed) > self.CODEX_TURN_TRACK_MAX:
                         observed.pop()
@@ -14627,6 +14645,7 @@ class WrapperMachine:
                 elif turn_id in active:
                     external_growth = True
                     active.pop(turn_id, None)
+                seeded.discard(turn_id)
                 observed.discard(turn_id)
 
             if holders or active:
@@ -14669,6 +14688,20 @@ class WrapperMachine:
             candidates.pop(turn_id, None)
             external_growth = True
 
+        # A shared daemon holds idle rollouts open indefinitely. For a turn
+        # known only from the initial tail, check its current native activity
+        # before allowing a passive FD to keep the old start alive.
+        cold_turn = next(iter(seeded.intersection(active)), None)
+        cold_activity_cleared = False
+        if (cold_turn and shared_affinity and ownership_scan_complete
+                and not holders and not private_holders and not attribution_pending
+                and now >= w.get("next_cold_activity_check", 0.0)):
+            w["next_cold_activity_check"] = now + 10.0
+            if await self._codex_cold_turn_ended(sid, sdk, w["path"], st, cold_turn, now):
+                active.pop(cold_turn, None)
+                seeded.discard(cold_turn)
+                cold_activity_cleared = True
+
         if holders or (active and writers):
             w["external_ts"] = now
         elif external_growth:
@@ -14677,6 +14710,7 @@ class WrapperMachine:
             # Fallback for a crashed short-lived writer that never recorded a
             # terminal marker. A live writer's FD keeps the session locked.
             active.clear()
+            seeded.clear()
             observed.clear()
 
         # Clicking takeover during a live terminal response records the user's
@@ -14743,7 +14777,7 @@ class WrapperMachine:
                 state="running" if sidebar_running else "idle",
             ))
 
-        if (external_growth or visible_user_growth
+        if (external_growth or visible_user_growth or cold_activity_cleared
                 or is_external != was_external or takeover_cleared):
             ownership_changed = is_external != was_external
             logger_method = log.info if ownership_changed else log.debug
@@ -29932,32 +29966,6 @@ class WrapperMachine:
                 if space == "code" and self._codex_controls is not None
                 else {}
             )
-            if cwd_overrides:
-                listed_ids = {
-                    row.get("session_id")
-                    for row in raw
-                    if isinstance(row.get("session_id"), str)
-                }
-                valid_overrides: dict[str, str] = {}
-                for session_id in listed_ids:
-                    override = cwd_overrides.get(session_id)
-                    if override is None:
-                        continue
-                    try:
-                        controls = await self._reconcile_codex_cwd_override(
-                            session_id,
-                            CodexControls(cwd_override=override),
-                        )
-                    except Exception as exc:
-                        log.warning(
-                            "Codex sidebar cwd override could not be reconciled",
-                            session_id=session_id,
-                            error_type=type(exc).__name__,
-                        )
-                        continue
-                    if controls.cwd_override is not None:
-                        valid_overrides[session_id] = controls.cwd_override
-                cwd_overrides = valid_overrides
             store = self._work.for_engine("codex")
             work_records = await asyncio.to_thread(
                 store.records_by_profile_session)
@@ -30218,7 +30226,34 @@ class WrapperMachine:
                 self._claude_spawn_profile_kwargs(claude_profile))
             spawn_kwargs.update(
                 self._codex_spawn_profile_kwargs(codex_profile))
-            ctx = await self._spawn(**spawn_kwargs)
+            if engine == "codex":
+                spawn_kwargs["raise_on_failure"] = True
+            try:
+                ctx = await self._spawn(**spawn_kwargs)
+            except _SpawnFailure as exc:
+                client = getattr(cmd, "client_id", None)
+                if (engine == "codex" and exc.code == ERR_INVALID_CWD
+                        and exc.message == _CODEX_RESUME_CWD_UNAVAILABLE):
+                    revision = self._control_revision_epochs.get(sid, -1) + 1
+                    self._control_revision_epochs[sid] = revision
+                    self.focused_sid = sid
+                    snapshot = Snapshot(
+                        sid=sid, to=client, cc_session_id=sid, cwd=exc.cwd,
+                        state="idle", generation=self.instance_id,
+                        control=SessionControl(
+                            control_mode="remote", write_state="read_only",
+                            terminal_attached=False, reason=exc.message,
+                            can_takeover=False, generation=self.instance_id,
+                            revision=revision,
+                        ),
+                    )
+                    focus = SessionFocus(sid=sid, to=client, session_id=sid, cwd=exc.cwd)
+                    await self.transport.send(snapshot)
+                    await self.transport.send(focus)
+                    return snapshot, focus
+                error = Error(code=exc.code, message=exc.message, sid=sid, to=client)
+                await self.transport.send(error)
+                return error
             if ctx is None:
                 # Surface it on the session the user switched INTO (not the stale
                 # focused one). _spawn has already emitted the specific cause;
@@ -32604,13 +32639,11 @@ class WrapperMachine:
 
         for path in paths:
             try:
-                stat_result = await asyncio.to_thread(os.stat, path)
+                stat_result, (active_turns, _, _, _) = await asyncio.to_thread(
+                    self._read_codex_watch_snapshot, path,
+                )
             except OSError:
                 continue
-            active_turns, _partial = self._codex_tail_state(
-                path,
-                stat_result.st_size,
-            )
             ephemeral_watch = {
                 "active_external_turns": {
                     turn_id: time.time()
@@ -32631,7 +32664,7 @@ class WrapperMachine:
                     {sid: path},
                     extra_handles=(own_handle,),
                 )
-                _interactive, writers, _private = self._codex_holder_sets(
+                interactive, writers, private = self._codex_holder_sets(
                     ephemeral_watch,
                     scan,
                     sid,
@@ -32640,15 +32673,14 @@ class WrapperMachine:
                     scan,
                     sid,
                 )
-            if (
-                not scan_complete
-                or ephemeral_watch["active_external_turns"]
-                # A foreign profile can keep the old copied-catalog source
-                # open while idle. Rebinding away from that inode is safe only
-                # after every writer has released it.
-                or (path in strict_paths and writers)
-            ):
-                return True
+                # A copied catalog source must be released before rebinding.
+                if not scan_complete or (path in strict_paths and writers):
+                    return True
+                for turn_id in ephemeral_watch["active_external_turns"]:
+                    if (interactive or private or not await self._codex_cold_turn_ended(
+                        sid, own_handle, path, stat_result, turn_id, time.time(),
+                    )):
+                        return True
         return False
 
     async def _reconcile_loaded_codex_delete(
@@ -37950,6 +37982,91 @@ class WrapperMachine:
         async with self._conversation_tree_mutation_lock("codex", sid):
             return await self._handle_migrate_session_in_tree_lane(cmd)
 
+    async def _migrate_unavailable_codex_cwd(
+        self, cmd, sid: str, native_sid: str, previous_cwd: str, target_cwd: str,
+    ) -> SessionMigrated | Error:
+        """Save the confirmed directory before the next resume of a cold thread."""
+        store = self._codex_controls
+        if store is None:
+            return await self._send_session_migration_error(
+                cmd, ERR_INTERNAL, "会话目录迁移状态暂时无法保存", sid=sid,
+            )
+        controls = await self._load_codex_session_controls(sid)
+        handle = None
+        try:
+            handle = await self._codex_shared_control_for_wire(sid)
+            path = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
+            blocked = await self._cold_codex_delete_blocked(sid, path, own_handle=handle)
+            state, latest = await handle.read_shared_thread_activity(native_sid)
+        except Exception as exc:
+            log.warning("cold Codex migration activity check failed", session_id=sid,
+                        error_type=type(exc).__name__)
+            return await self._send_session_migration_error(
+                cmd, ERR_INTERNAL, "无法确认 Codex 会话状态，迁移未开始", sid=sid,
+            )
+        finally:
+            if handle is not None:
+                await handle.disconnect()
+        if (blocked or state not in {"idle", "notLoaded"}
+                or (latest is not None and latest.get("status") == "inProgress")
+                or self._ctx_by_sid(sid) is not None):
+            return await self._send_session_migration_error(
+                cmd, ERR_BUSY, "会话正在使用，请等当前回合结束后再迁移", sid=sid,
+            )
+        profile = self._codex_target(sid)[0]
+        error = await self._codex_migration_profile_error(
+            cmd, sid, profile, target_cwd, controls.permission_profile)
+        if error is not None:
+            return error
+        try:
+            await asyncio.to_thread(store.set_cwd_override, sid, target_cwd)
+        except Exception as exc:
+            log.warning("cold Codex migration persistence failed", session_id=sid,
+                        error_type=type(exc).__name__)
+            try:
+                await asyncio.to_thread(
+                    store.restore_cwd_override_after_failed_set,
+                    sid, target_cwd, controls.cwd_override,
+                )
+            except Exception:
+                log.exception("cold Codex migration persistence cleanup failed", session_id=sid)
+            return await self._send_session_migration_error(
+                cmd, ERR_INTERNAL, "迁移状态无法保存，请重新打开会话后重试", sid=sid,
+            )
+        await self._drop_preview_session("codex", sid, delete_history=False)
+        self._invalidate_codex_session_catalog()
+        await self._emit_to_sid(sid, ArtifactInvalidated(
+            session_id=sid, reason="session_migration"))
+        event = SessionMigrated(
+            session_id=sid, previous_cwd=previous_cwd, cwd=target_cwd,
+            request_id=cmd.request_id,
+        )
+        await self._emit_to_sid(sid, event)
+        await self._list_codex_sessions(cmd)
+        return event
+
+    async def _codex_migration_profile_error(
+        self, cmd, sid: str, profile: CodexProfile, cwd: str,
+        permission_profile: str | None,
+    ) -> Error | None:
+        if not isinstance(permission_profile, str) or not permission_profile:
+            return None
+        try:
+            home = self._codex_home(profile)
+            profiles = (await codex_permission_profiles(cwd) if home is None else
+                        await codex_permission_profiles(cwd, codex_home=home))
+        except Exception as exc:
+            log.warning("migration permission profile lookup failed", session_id=sid,
+                        error_type=type(exc).__name__)
+            return await self._send_session_migration_error(
+                cmd, ERR_INTERNAL, "目标目录的执行环境状态无法确认，迁移未开始", sid=sid,
+            )
+        if not any(p["id"] == permission_profile and p["allowed"] for p in profiles):
+            return await self._send_session_migration_error(
+                cmd, ERR_AUTH, "当前执行环境不允许访问目标目录，请先切换执行环境", sid=sid,
+            )
+        return None
+
     async def _handle_migrate_session_in_tree_lane(self, cmd):
         """Revalidate and migrate one thread inside its catalog lane."""
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
@@ -38026,6 +38143,10 @@ class WrapperMachine:
                     **self._codex_spawn_profile_kwargs(codex_profile),
                 )
             except _SpawnFailure as exc:
+                if (exc.code == ERR_INVALID_CWD and exc.cwd
+                        and exc.message == _CODEX_RESUME_CWD_UNAVAILABLE):
+                    return await self._migrate_unavailable_codex_cwd(
+                        cmd, sid, native_sid, exc.cwd, target_cwd)
                 return await self._send_session_migration_error(
                     cmd, exc.code, exc.message, sid=sid)
             except Exception as exc:
@@ -38116,40 +38237,12 @@ class WrapperMachine:
                 previous_cwd_override = (
                     self._codex_controls.get(sid).cwd_override
                 )
-                permission_profile = getattr(
-                    ctx.sdk, "permission_profile", None)
-                if isinstance(permission_profile, str) and permission_profile:
-                    try:
-                        home = self._codex_home(codex_profile)
-                        profiles = (
-                            await codex_permission_profiles(target_cwd)
-                            if home is None else
-                            await codex_permission_profiles(
-                                target_cwd, codex_home=home)
-                        )
-                    except Exception as exc:
-                        log.warning(
-                            "migration permission profile lookup failed",
-                            session_id=sid,
-                            error_type=type(exc).__name__,
-                        )
-                        return await self._send_session_migration_error(
-                            cmd,
-                            ERR_INTERNAL,
-                            "目标目录的执行环境状态无法确认，迁移未开始",
-                            sid=sid,
-                        )
-                    if not any(
-                        profile["id"] == permission_profile
-                        and profile["allowed"]
-                        for profile in profiles
-                    ):
-                        return await self._send_session_migration_error(
-                            cmd,
-                            ERR_AUTH,
-                            "当前执行环境不允许访问目标目录，请先切换执行环境",
-                            sid=sid,
-                        )
+                profile_error = await self._codex_migration_profile_error(
+                    cmd, sid, codex_profile, target_cwd,
+                    getattr(ctx.sdk, "permission_profile", None),
+                )
+                if profile_error is not None:
+                    return profile_error
                 try:
                     await ctx.sdk.set_cwd(
                         target_cwd,
@@ -38556,9 +38649,10 @@ class WrapperMachine:
             route: str = "focused",
             sid: Optional[str] = None,
             typed_code: Optional[str] = None,
+            unavailable_cwd: str | None = None,
         ) -> None:
             if raise_on_failure:
-                raise _SpawnFailure(typed_code or code, message)
+                raise _SpawnFailure(typed_code or code, message, cwd=unavailable_cwd)
             error = Error(code=code, message=message)
             if route == "sid":
                 await self._emit_to_sid(sid, error)
@@ -38614,28 +38708,6 @@ class WrapperMachine:
             )
             return None
 
-        if space == "code" and saved_codex_controls.cwd_override is not None:
-            try:
-                saved_codex_controls = (
-                    await self._reconcile_codex_cwd_override(
-                        wire_resume_id,
-                        saved_codex_controls,
-                    )
-                )
-            except Exception as exc:
-                log.warning(
-                    "missing Codex cwd override could not be reconciled",
-                    session_id=wire_resume_id,
-                    error_type=type(exc).__name__,
-                )
-                await reject(
-                    ERR_INTERNAL,
-                    "保存的 Codex 迁移目录已失效，且本地状态无法修复",
-                    route="sid",
-                    sid=wire_resume_id,
-                )
-                return None
-
         if wire_resume_id and wire_resume_id in self._private_btw_sessions:
             log.warning("refusing cold resume of private btw transcript",
                         session_id=wire_resume_id)
@@ -38678,6 +38750,19 @@ class WrapperMachine:
                     route="sid", sid=resume_id)
                 return None
 
+        if resume_id and engine == "codex":
+            # thread/resume can persist the requested cwd even without a turn.
+            # A missing mount must not replace this thread's working directory.
+            target_cwd = saved_codex_controls.cwd_override or await asyncio.to_thread(
+                self._codex_resume_cwd_for_wire, wire_resume_id)
+            if (not isinstance(target_cwd, str) or not os.path.isabs(target_cwd)
+                    or not await asyncio.to_thread(os.path.isdir, target_cwd)):
+                await reject(
+                    ERR_INVALID_CWD, _CODEX_RESUME_CWD_UNAVAILABLE,
+                    route="sid", sid=wire_resume_id, unavailable_cwd=target_cwd,
+                )
+                return None
+
         # Concurrency cap (bootstrap always allowed). When full, evict an idle,
         # non-focused session (tear down its subprocess; the client keeps its
         # runtime and re-spawns on re-focus). Only reject if ALL are running —
@@ -38688,29 +38773,6 @@ class WrapperMachine:
             return None
         # Resolve the target cwd.
         if resume_id and engine == "codex":
-            # Codex sessions live in ~/.codex/sessions (not the Claude SDK's store),
-            # so resolve cwd from the rollout meta, not get_session_info. An
-            # explicit Remote migration wins because thread/resume's cwd is a
-            # runtime default and does not rewrite thread/list metadata until a
-            # later turn materializes the new context.
-            cwd_hint = await asyncio.to_thread(
-                self._codex_cwd_for_wire, wire_resume_id)
-            target_cwd = saved_codex_controls.cwd_override
-            if target_cwd is None:
-                target_cwd = next((
-                    candidate
-                    for candidate in (cwd_hint, self.cfg.cc_cwd)
-                    if isinstance(candidate, str)
-                    and os.path.isdir(candidate)
-                ), None)
-            if target_cwd is None:
-                await reject(
-                    ERR_INVALID_CWD,
-                    "Codex 会话和默认工作目录均已不存在，未连接该会话",
-                    route="sid",
-                    sid=wire_resume_id,
-                )
-                return None
             target_cwd = os.path.realpath(target_cwd)
         elif resume_id and broker_handle is not None:
             # A freshly launched broker session has a durable, preassigned

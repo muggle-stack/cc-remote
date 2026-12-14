@@ -229,6 +229,7 @@ def test_provider_mismatch_never_bootstraps_a_replacement_thread(tmp_path, monke
     async def run():
         machine, transport = _machine(tmp_path)
         machine.cfg.cc_cwd = str(tmp_path)
+        monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _sid: str(tmp_path))
         machine._resolve_codex_profile_model = AsyncMock(return_value=(None, []))
         connect = AsyncMock(side_effect=CodexAppServerError({
             "code": -32600, "data": {"type": "modelProviderMismatch"},

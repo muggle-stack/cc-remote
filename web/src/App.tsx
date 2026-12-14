@@ -74,6 +74,7 @@ import type { QueuedQueryEditor } from "./components/QueuedQueryDialog";
 import { HeaderFeedback } from "./components/HeaderFeedback";
 import { headerConnectionPhase, isHeaderNotice } from "./header-feedback";
 import { presentCommandProblem } from "./problem-presentation";
+import { sessionControlNeedsCwd } from "./session-control-ui";
 const LoginForm = lazy(() => import("./components/LoginForm").then(m => ({ default: m.LoginForm })));
 import {
   compatibleNewChatEffort,
@@ -3783,6 +3784,12 @@ export default function App() {
             setMigrateCreating(false);
             setMigrateError(null);
             setMigrateSession(null);
+            const current = stateRef.current;
+            if (current.focusedSid === msg.session_id && engineRef.current === "codex"
+                && spaceRef.current === "code" && !current.newChat
+                && sessionControlNeedsCwd(current.runtimes[msg.session_id]?.control)) {
+              ws.sendSwitchSession(msg.session_id, "codex", "code");
+            }
           }
           if (msg.type === "error"
               && msg.request_id && msg.code !== "wrapper_offline") {
