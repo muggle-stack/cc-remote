@@ -74,13 +74,16 @@ export interface HistoryBrowseProjection {
   latestDirty: boolean;
 }
 
-export interface CreateHistoryBrowseInput {
+interface HistoryBrowseIdentity {
   scopeKey: string;
   sid: string;
   revision: string;
   generation?: string | null;
   /** Stable for this browse lifetime. App owns generation of this value. */
   viewId: string;
+}
+
+export interface CreateHistoryBrowseInput extends HistoryBrowseIdentity {
   baseTurns: readonly Turn[];
   basePageKey: string;
   hasOlder: boolean;
@@ -404,6 +407,26 @@ function unchanged(projection: HistoryBrowseProjection): HistoryBrowseMutation {
   return { projection, evictedPages: [] };
 }
 
+export function openHistoryBrowsePage(
+  input: HistoryBrowseIdentity, page: HistoryBrowsePage,
+): HistoryBrowseProjection {
+  const segment = pageToSegment(page);
+  return materializeProjection({
+    scopeKey: input.scopeKey,
+    sid: input.sid,
+    revision: input.revision,
+    generation: input.generation ?? null,
+    viewId: input.viewId,
+    windowEpoch: 0,
+    segments: [segment],
+    hasOlder: segment.hasOlder,
+    olderCursor: segment.olderCursor,
+    hasNewer: segment.hasNewer,
+    newerPageKey: segment.newerPageKey,
+    latestDirty: false,
+  });
+}
+
 export function createHistoryBrowse(
   input: CreateHistoryBrowseInput,
 ): HistoryBrowseMutation {
@@ -416,20 +439,7 @@ export function createHistoryBrowse(
     newerPageKey: null,
     isLatest: true,
   };
-  const projection = materializeProjection({
-    scopeKey: input.scopeKey,
-    sid: input.sid,
-    revision: input.revision,
-    generation: input.generation ?? null,
-    viewId: input.viewId,
-    windowEpoch: 0,
-    segments: [pageToSegment(basePage)],
-    hasOlder: input.hasOlder,
-    olderCursor: input.olderCursor,
-    hasNewer: false,
-    newerPageKey: null,
-    latestDirty: false,
-  });
+  const projection = openHistoryBrowsePage(input, basePage);
   if (!input.olderPage) return { projection, evictedPages: [] };
   return prependOlderPage(projection, input.olderPage, {
     expectedScopeKey: input.scopeKey,

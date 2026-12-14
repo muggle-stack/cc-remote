@@ -3,7 +3,8 @@ import { createContext, lazy, Suspense, isValidElement, useCallback, useContext,
   type ComponentProps, type ComponentPropsWithoutRef, type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode, type RefObject } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import { find, ident, parse, walk, type CssNode } from "css-tree";
+import { find, ident, parse, tokenize, tokenTypes, walk, type CssNode } from "css-tree";
+import { defaultTreeAdapter, parse as parseHtml, type DefaultTreeAdapterTypes } from "parse5";
 import type {
   Artifact,
   PreviewAssetState,
@@ -18,6 +19,7 @@ import { artifactMediaUrl, classifyPreviewTarget } from "../preview-path";
 import { parseLocalFileTarget } from "../file-link";
 import {
   buildInteractiveSandboxDocument,
+  type HtmlPreviewRootAttributes,
   type HtmlPreviewTheme,
 } from "../html-preview";
 import { isMermaidFenceClass } from "../mermaid";
@@ -54,10 +56,29 @@ const INLINE_CSS_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9
 const CSS_RESOURCE_RULES = new Set(["import", "namespace"]);
 const CSS_RESOURCE_FUNCTIONS = new Set(["expression", "src", "url"]);
 const CSS_STRING_IMAGE_FUNCTIONS = new Set(["image", "image-set", "-webkit-image-set"]);
+const PREVIEW_ROOT_ATTRIBUTE = /^(?:class|id|lang|dir|data-[a-z0-9_.-]+)$/;
+
+/** css-tree can leave valid nested selectors unparsed. Inspect their tokens
+ * for resource syntax before allowing the browser to interpret them. */
+function blockedRawCss(source: string): boolean {
+  let blocked = false;
+  tokenize(source, (type, start, end) => {
+    if (blocked) return;
+    if (type === tokenTypes.Url || type === tokenTypes.BadUrl) {
+      blocked = true;
+    } else if (type === tokenTypes.AtKeyword) {
+      blocked = CSS_RESOURCE_RULES.has(ident.decode(source.slice(start + 1, end)).toLowerCase());
+    } else if (type === tokenTypes.Function) {
+      const name = ident.decode(source.slice(start, end - 1)).toLowerCase();
+      blocked = CSS_RESOURCE_FUNCTIONS.has(name) || CSS_STRING_IMAGE_FUNCTIONS.has(name);
+    }
+  });
+  return blocked;
+}
 
 function blockedCssValue(value: CssNode | null): boolean {
   return value !== null && !!find(value, node => {
-    if (node.type === "Raw") return true;
+    if (node.type === "Raw") return blockedRawCss(node.value);
     if (node.type === "Url") return !INLINE_CSS_IMAGE.test(node.value);
     if (node.type !== "Function") return false;
     const name = ident.decode(node.name).toLowerCase();
@@ -77,7 +98,7 @@ function prunePreviewCss(source: string, context: "stylesheet" | "declarationLis
         || (node.type === "Atrule" && (CSS_RESOURCE_RULES.has(ident.decode(node.name).toLowerCase())
           || blockedCssValue(node.prelude)))
         || (node.type === "Raw" && (list === this.block?.children || list === this.stylesheet?.children
-          || (tree.type === "DeclarationList" && list === tree.children)));
+          || (tree.type === "DeclarationList" && list === tree.children)) && blockedRawCss(node.value));
       if (blocked && node.loc) {
         retained.push(source.slice(start, node.loc.start.offset));
         start = node.loc.end.offset;
@@ -138,6 +159,29 @@ function prepareHtml(content: string, file: string) {
   const root = template.content;
   const images = new Set<string>();
   let blocked = !!root.querySelector('link[rel~="stylesheet"],script[src]');
+  // Templates intentionally discard the document wrappers. Parse those
+  // attributes in a tree with no browsing context or resource loading.
+  let attributes: HtmlPreviewRootAttributes | undefined;
+  if (/<(?:html|body)[\s/>]/i.test(content)) {
+    const doc = parseHtml(content);
+    const html = doc.childNodes.find(defaultTreeAdapter.isElementNode);
+    const body = html?.childNodes.find((node): node is DefaultTreeAdapterTypes.Element =>
+      "tagName" in node && node.tagName === "body");
+    const collect = (element?: DefaultTreeAdapterTypes.Element): Record<string, string> => {
+      const result: Record<string, string> = {};
+      for (const { name, value } of element?.attrs ?? []) {
+        if (name === "style") {
+          const css = prunePreviewCss(value, "declarationList");
+          blocked ||= css !== value;
+          if (css) result.style = css;
+        } else if (PREVIEW_ROOT_ATTRIBUTE.test(name)) {
+          result[name] = value;
+        } else if (name === "background" && value) blocked = true;
+      }
+      return result;
+    };
+    attributes = { html: collect(html), body: collect(body) };
+  }
   root.querySelectorAll("iframe,object,embed,form,base,link,meta[http-equiv],script[src]")
     .forEach(element => element.remove());
   for (const element of root.querySelectorAll("*")) {
@@ -177,7 +221,7 @@ function prepareHtml(content: string, file: string) {
       style.textContent = css;
     }
   }
-  return { template, images: [...images], blocked };
+  return { template, images: [...images], blocked, attributes };
 }
 
 function HtmlArtifactPreview({ content, artifact, machineId, theme, requestAsset, onAuthorizePreview }: {
@@ -223,7 +267,10 @@ function HtmlArtifactPreview({ content, artifact, machineId, theme, requestAsset
       }
       missing.add(path);
     }
-    return { document: buildInteractiveSandboxDocument(template.innerHTML, "", theme), missing: [...missing] };
+    return {
+      document: buildInteractiveSandboxDocument(template.innerHTML, "", theme, prepared.attributes),
+      missing: [...missing],
+    };
   }, [ready, prepared, artifact.assets, theme]);
   const interactiveDocument = documentPreview?.document ?? null;
   const frameRevision = useRef({ doc: interactiveDocument, revision: 0 });

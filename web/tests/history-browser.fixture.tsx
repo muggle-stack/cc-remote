@@ -2930,6 +2930,15 @@ function ArtifactPreviewFixture({ kind }: {
   const cssImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3x8AAAAASUVORK5CYII=";
   const blockedCss = "https://cc-remote-preview-test.invalid";
   const mixedCss = new URLSearchParams(location.search).has("mixed-css");
+  const documentAttributes = new URLSearchParams(location.search).has("document-attributes");
+  const htmlAttributes = documentAttributes
+    ? ' lang="zh-CN" dir="rtl" class="report" data-theme="light" data-engine="codex" data-label="布局 &quot;示例&quot; &amp; 属性" style="--report-inset:11px"'
+    : "";
+  const bodyAttributes = documentAttributes
+    ? ` id="report-body" class="report-page" data-mode="compact"
+        style="padding-inline-start:var(--report-inset);${mixedCss ? `background-image:url(${blockedCss}/root.png)` : ""}"
+        onload="document.body.dataset.rootHandlerRan='yes'"`
+    : "";
   const artifact = kind === "pdf"
     ? {
       file: "report.pdf",
@@ -2960,8 +2969,13 @@ function ArtifactPreviewFixture({ kind }: {
       sid: "artifact-preview-session",
       requestId: "artifact-preview-request",
       kind: "html" as const,
-      content: `<!doctype html><html><head>
+      content: `<!doctype html><html${htmlAttributes}><head>
         <style>#head-style { color: rgb(12, 34, 56); }</style>
+        ${documentAttributes ? `<style id="document-style">
+          html.report[data-engine="codex"] body.report-page[data-mode="compact"] .report-section {
+            .nested-label { color: rgb(23, 45, 67); }
+          }
+        </style>` : ""}
         ${mixedCss ? `<style id="mixed-css">
           @import "${blockedCss}/style.css";
           @media (min-width: 1px) {
@@ -2972,8 +2986,12 @@ function ArtifactPreviewFixture({ kind }: {
               cursor: url("${blockedCss}/cursor.png"), auto;
             }
           }
+          .nested-resource {
+            .external-image { background-image: url("${blockedCss}/nested.png"); }
+          }
         </style>` : ""}
-        </head><body><div id="head-style">head css retained</div>
+        </head><body${bodyAttributes}><div id="head-style">head css retained</div>
+        ${documentAttributes ? `<div class="report-section"><span class="nested-label">Nested CSS</span></div>` : ""}
         ${mixedCss ? `<div id="mixed-style">CSS grid</div>
           <div id="mixed-inline" style="padding:12px; list-style-image:url(${blockedCss}/bullet.png);
             background-image:url(${cssImage}); color:rgb(12,34,56)">Inline style</div>` : ""}

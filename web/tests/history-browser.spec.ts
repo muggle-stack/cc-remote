@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
 import { PROTOCOL_VERSION, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
+import { APPEARANCE_STORAGE_KEY } from "../src/appearance";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 740 });
@@ -899,6 +900,304 @@ async function mockRightPanelRelay(
   return { commands, connections, emit: (message: PanelRelayEvent) => emit(message),
     disconnect: (code: number) => closeSocket(code) };
 }
+
+async function mockTurnNavigationRelay(page: import("@playwright/test").Page) {
+  const sid = "layout-parent";
+  const turns = Array.from({ length: 84 }, (_, index) => ({
+    id: `nav-${index + 1}`, prompt: `定位问题 ${index + 1}`, done: true,
+    blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+      message_id: `nav-answer-${index + 1}`,
+      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(11)}` }],
+  }));
+  function reply(before: string | undefined) {
+    const end = before ? turns.findIndex(turn => turn.id === before) : turns.length;
+    const start = Math.max(0, end - (before ? 12 : 4));
+    return { type: "history" as const, sid, session_id: sid, revision: "layout-history",
+      generation: "layout-generation", detail: "summary" as const, authoritative: true,
+      events: [], before, turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0 };
+  }
+  let heldBefore: string | undefined;
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    historyReply: command => {
+      const before = command.before as string | undefined;
+      return before && before === heldBefore ? null : reply(before);
+    },
+  });
+  return {
+    hold: (before: string) => { heldBefore = before; },
+    deliver: (before: string) => relay.emit(reply(before)),
+    appendLive: () => {
+      relay.emit({ type: "user_msg", sid, msg_id: "nav-live", prompt: "正在生成的新一轮" });
+      relay.emit({ type: "delta", sid, message_id: "nav-live-answer", text: "定位到旧消息后收到的新输出。" });
+    },
+    olderRequests: () => relay.commands.flatMap(command =>
+      command.type === "get_history" && typeof command.before === "string" ? [command.before] : []),
+  };
+}
+
+test("turn navigation desktop leaves text clear and jumps with one specific history request", async ({ page, isMobile }, testInfo) => {
+  test.skip(isMobile, "Desktop hover and mouse wheel");
+  await page.setViewportSize({ width: 1568, height: 940 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  // Simulate the browser losing its cached pages. The evicted summary must be
+  // fetched by its cursor even though this turn is already indexed.
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, version) {
+      if (name === "cc_remote_history_page_cache") throw new DOMException("Disabled in fixture", "SecurityError");
+      return open.call(this, name, version);
+    };
+  });
+  const relay = await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  const shell = page.locator(".shell");
+  const rail = page.getByRole("navigation", { name: "会话导航", exact: true });
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const latestTick = rail.getByRole("button", { name: "定位问题 84", exact: true });
+  const contentLeft = () => thread.locator(".thread-in").evaluate(el =>
+    el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
+  const scrollTop = () => thread.evaluate(el => el.scrollTop);
+  await expect(latestTick).toBeInViewport();
+  expect(relay.olderRequests()).toEqual([]);
+  if (!await shell.evaluate(el => el.classList.contains("sidebar-open"))) {
+    await page.locator(".surface-head-title").click();
+  }
+  await expect(shell).toHaveClass(/sidebar-open/);
+  await page.setViewportSize({ width: 1120, height: 940 });
+  await expect.poll(async () => {
+    const box = (await rail.boundingBox())!;
+    return await contentLeft() - box.x - box.width;
+  }).toBeGreaterThan(2);
+  await page.setViewportSize({ width: 1568, height: 940 });
+  const beforeScroll = await scrollTop();
+  await latestTick.hover();
+  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  await expect(rail.locator('.turn-navigation-strip[data-older="true"]')).toBeVisible();
+  const card = rail.locator(".turn-navigation-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("定位问题 84");
+  const wideCard = (await card.boundingBox())!;
+  expect(wideCard.x + wideCard.width).toBeLessThan(await contentLeft());
+  const track = rail.locator(".turn-navigation-track");
+  const visibleTicks = await track.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return [...el.querySelectorAll(".turn-navigation-tick span")].filter(span => {
+      const rect = span.getBoundingClientRect();
+      const center = rect.top + rect.height / 2;
+      return center >= box.top && center < box.bottom;
+    }).length;
+  });
+  expect(visibleTicks).toBe(50);
+  await page.screenshot({ path: testInfo.outputPath("turn-navigation-desktop.png"), animations: "disabled" });
+  await page.mouse.wheel(0, -600);
+  await expect.poll(() => relay.olderRequests().length).toBeGreaterThan(4);
+  expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
+  const targetTick = rail.getByRole("button", { name: "定位问题 72", exact: true });
+  await track.hover();
+  await page.mouse.wheel(0, 1200);
+  await expect(targetTick).toBeInViewport();
+  relay.hold("nav-81");
+  const requestCount = relay.olderRequests().length;
+  await targetTick.click();
+  await expect.poll(() => relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+  expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
+  await expect(thread.locator('[data-turn-id="nav-72"]')).toHaveCount(0);
+  relay.deliver("nav-81");
+  const target = thread.locator('[data-turn-id="nav-72"]');
+  await expect(target).toHaveClass(/pinned-turn-highlight/);
+  await expect(target).toBeInViewport();
+  expect(relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+  const selectedScroll = await scrollTop();
+  relay.appendLive();
+  await expect(thread.getByText("定位到旧消息后收到的新输出。")).toHaveCount(0);
+  expect(await scrollTop()).toBeCloseTo(selectedScroll, 0);
+  await page.getByRole("button", { name: "回到最新", exact: true }).click();
+  await expect(thread.getByText("定位到旧消息后收到的新输出。")).toBeInViewport();
+  await targetTick.click();
+  await expect(target).toHaveClass(/pinned-turn-highlight/);
+  await rail.getByRole("button", { name: "定位问题 83", exact: true }).click();
+  await expect(thread.locator('[data-turn-id="nav-83"]')).toHaveClass(/pinned-turn-highlight/);
+  await expect(thread.locator('[data-turn-id="nav-83"]')).toBeInViewport();
+  expect(relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+});
+
+test("turn navigation mobile keeps the transcript full width and separates preview, pin and jump", async ({ page, isMobile, browserName }, testInfo) => {
+  test.skip(!isMobile, "Touch layout and touch actions");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page);
+  const pins = await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  const rail = page.getByRole("navigation", { name: "会话导航", exact: true });
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect(rail).toBeHidden();
+  expect(relay.olderRequests()).toEqual([]);
+  const readingGeometry = () => thread.evaluate(el => {
+    const inner = el.querySelector(".thread-in")!;
+    const rect = inner.getBoundingClientRect();
+    return { left: rect.left, width: rect.width, padding: getComputedStyle(inner).paddingLeft, top: el.scrollTop };
+  });
+  const original = await readingGeometry();
+  await page.screenshot({ path: testInfo.outputPath("turn-navigation-mobile-closed.png"), animations: "disabled" });
+  const settings = page.getByRole("button", { name: "更多设置", exact: true });
+  await settings.tap();
+  await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+  await expect(rail).toBeVisible();
+  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  expect(await readingGeometry()).toEqual(original);
+  if (browserName === "chromium") {
+    const track = rail.locator(".turn-navigation-track");
+    const box = (await track.boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = async (type: "touchStart" | "touchMove" | "touchEnd", distance: number) => {
+      await cdp.send("Input.dispatchTouchEvent", { type,
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width / 2, y: box.y + 90 + distance }],
+      });
+    };
+    await touch("touchStart", 0);
+    for (let distance = 35; distance <= 315; distance += 35) await touch("touchMove", distance);
+    await touch("touchEnd", 315);
+    await cdp.detach();
+    await expect.poll(() => relay.olderRequests().length).toBeGreaterThan(4);
+    await expect(rail.locator('.turn-navigation-strip[data-newer="true"]')).toBeVisible();
+    expect(await readingGeometry()).toEqual(original);
+    // The native fling may reach different older rows depending on frame
+    // delivery. Return to the newest end before tapping a fixed fixture row.
+    await rail.getByRole("button", { name: "收起会话导航", exact: true }).tap();
+    await expect(rail).toBeHidden();
+    await settings.tap();
+    await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+    await expect(rail.locator('.turn-navigation-strip[data-newer="false"]')).toBeVisible();
+  }
+  const tick = rail.getByRole("button", { name: "定位问题 52", exact: true });
+  await tick.tap();
+  const copy = rail.getByRole("button", { name: "跳到 定位问题 52", exact: true });
+  await expect(copy).toContainText("答复 52。");
+  expect(await readingGeometry()).toEqual(original);
+  const pin = rail.getByRole("button", { name: "置顶这轮问答", exact: true });
+  await pin.tap();
+  await expect(rail.getByRole("button", { name: "取消置顶这轮问答" })).toHaveAttribute("aria-pressed", "true");
+  expect(pins.size).toBe(1);
+  expect(await readingGeometry()).toEqual(original);
+  await page.screenshot({ path: testInfo.outputPath("turn-navigation-mobile-open.png"), animations: "disabled" });
+  const requestCount = relay.olderRequests().length;
+  await copy.tap();
+  await expect(rail).toBeHidden();
+  const target = thread.locator('[data-turn-id="nav-52"]');
+  await expect(target).toHaveClass(/pinned-turn-highlight/);
+  await expect(target).toBeInViewport();
+  expect(relay.olderRequests()).toHaveLength(requestCount);
+  await settings.tap();
+  await page.getByRole("button", { name: "置顶问答，1 条" }).tap();
+  const pinned = page.getByRole("region", { name: "置顶问答", exact: true });
+  await expect(pinned.getByRole("button", { name: "定位问题 52", exact: true })).toBeVisible();
+  await pinned.getByRole("button", { name: "收起置顶问答", exact: true }).tap();
+  await page.getByRole("button", { name: "回到最新", exact: true }).tap();
+  await settings.tap();
+  await page.getByRole("button", { name: "置顶问答，1 条" }).tap();
+  await pinned.getByRole("button", { name: "跳到原文", exact: true }).tap();
+  await expect(pinned).toBeHidden();
+  await expect(target).toHaveClass(/pinned-turn-highlight/);
+  expect(relay.olderRequests()).toHaveLength(requestCount);
+});
+
+test("turn navigation mobile defaults off and reveals only during reader scrolling", async ({ page, isMobile, browserName }, testInfo) => {
+  test.skip(!isMobile, "Touch layout and touch actions");
+  await page.emulateMedia({ colorScheme: "dark" });
+  const relay = await mockTurnNavigationRelay(page);
+  await page.goto("/");
+  const nav = page.locator(".turn-navigation");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const settings = page.getByRole("button", { name: "更多设置", exact: true });
+  const appearance = page.getByRole("dialog", { name: "外观", exact: true });
+  const toggle = appearance.getByRole("switch", { name: "会话导航", exact: true });
+  const openAppearance = async () => {
+    await settings.tap();
+    await page.getByRole("button", { name: "外观", exact: true }).tap();
+  };
+  const done = () => appearance.getByRole("button", { name: "完成", exact: true }).tap();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect(nav).toHaveCount(0);
+  await openAppearance();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.tap();
+  await done();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(nav).toHaveAttribute("inert", "");
+  const layout = () => thread.locator(".thread-in").evaluate(el => {
+    const box = el.getBoundingClientRect(), style = getComputedStyle(el);
+    return { left: box.left, width: box.width, padding: style.paddingLeft, filter: style.filter };
+  });
+  const originalLayout = await layout();
+  const positionForSwipe = async () => {
+    await thread.evaluate(el => new Promise<void>(resolve => {
+      el.scrollTop = (el.scrollHeight - el.clientHeight) / 4;
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(10);
+    await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  };
+  const swipe = async () => {
+    if (browserName === "chromium") {
+      const box = (await thread.boundingBox())!;
+      const cdp = await page.context().newCDPSession(page);
+      const x = Math.round(box.x + box.width / 2);
+      const y = Math.round(box.y + 220);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      for (let offset = 16; offset <= 96; offset += 16) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - offset }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await cdp.detach();
+    } else {
+      await dispatchTouchPhase(page, "touchstart", 220);
+      await dispatchTouchPhase(page, "touchmove", 140);
+      await thread.evaluate(el => { el.scrollTop += 65; });
+      await dispatchTouchPhase(page, "touchend", 140);
+    }
+  };
+  await positionForSwipe();
+  expect(relay.olderRequests()).toEqual([]);
+  relay.hold("nav-81");
+  await swipe();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hint");
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
+  expect(await layout()).toEqual(originalLayout);
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0");
+  await positionForSwipe();
+  await swipe();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hint");
+  await nav.getByRole("button", { name: "定位问题 84", exact: true }).tap();
+  const card = nav.getByRole("button", { name: "跳到 定位问题 84", exact: true });
+  await expect(card).toBeVisible();
+  await expect(nav).toHaveAttribute("data-touch-phase", "active");
+  relay.deliver("nav-81");
+  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  await card.tap();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toHaveClass(/pinned-turn-highlight/);
+  await positionForSwipe();
+  await swipe();
+  await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
+  await page.screenshot({ path: testInfo.outputPath("turn-navigation-scroll-hint.png") });
+
+  await page.reload();
+  await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  await openAppearance();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.tap();
+  await done();
+  await expect(nav).toHaveCount(0);
+});
 
 test("running Codex shows progress before its current turn binding is restored", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -9186,7 +9485,7 @@ test("HTML preview retains inline CSS images and adjacent layout declarations", 
     outbound.push(route.request().url());
     return route.fulfill({ body: "unexpected network request" });
   });
-  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&mixed-css=1");
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&mixed-css=1&document-attributes=1");
   const frame = page.frameLocator('iframe[title="HTML 交互预览"]');
   const grid = frame.locator("#mixed-style");
   const inline = frame.locator("#mixed-inline");
@@ -9197,8 +9496,30 @@ test("HTML preview retains inline CSS images and adjacent layout declarations", 
   await expect(inline).toHaveCSS("color", "rgb(12, 34, 56)");
   expect(await frame.locator("#mixed-css").textContent()).not.toContain("cc-remote-preview-test.invalid");
   expect(await inline.getAttribute("style")).not.toContain("cc-remote-preview-test.invalid");
+  expect(await frame.locator("body").getAttribute("style")).not.toContain("cc-remote-preview-test.invalid");
+  await expect(frame.locator("body")).toHaveCSS("padding-right", "11px");
+  await expect(frame.locator(".nested-label")).toHaveCSS("color", "rgb(23, 45, 67)");
   await expect(page.getByText("部分资源未加载。")).toBeVisible();
   expect(outbound).toHaveLength(0);
+});
+
+test("HTML preview retains document root attributes and resource-free nested CSS in the sandbox", async ({ page }) => {
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&document-attributes=1");
+  const iframe = page.locator('iframe[title="HTML 交互预览"]');
+  await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+  const frame = iframe.contentFrame();
+  await expect(frame.locator("html")).toHaveAttribute("lang", "zh-CN");
+  await expect(frame.locator("html")).toHaveAttribute("dir", "rtl");
+  await expect(frame.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(frame.locator("html")).toHaveAttribute("data-label", '布局 "示例" & 属性');
+  await expect(frame.locator("body")).toHaveAttribute("id", "report-body");
+  await expect(frame.locator("body")).toHaveClass("report-page");
+  await expect(frame.locator("body")).toHaveAttribute("data-script-ran", "yes");
+  await expect(frame.locator("body")).not.toHaveAttribute("data-root-handler-ran");
+  await expect(frame.locator("body")).toHaveCSS("padding-right", "11px");
+  await expect(frame.locator(".nested-label")).toHaveCSS("color", "rgb(23, 45, 67)");
+  await expect(frame.locator("#visualization-theme")).toHaveCSS("color", "rgb(17, 23, 38)");
+  await expect(page.getByText("部分资源未加载。")).toHaveCount(0);
 });
 
 test("Codex visualize output opens its local HTML through the preview callback", async ({

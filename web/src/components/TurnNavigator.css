@@ -1,0 +1,134 @@
+.has-turn-navigation {
+  --turn-navigation-inset: 8px;
+  --turn-navigation-width: 34px;
+  container-type: inline-size;
+}
+.turn-navigation {
+  --turn-navigation-bg: var(--bg);
+  position: absolute;
+  inset: 22px auto 24px var(--turn-navigation-inset);
+  z-index: 8;
+  width: var(--turn-navigation-width);
+  display: flex; flex-direction: column; justify-content: flex-end;
+  pointer-events: none;
+}
+.turn-navigation-close { display: none; }
+.work-thread-shell .turn-navigation { --turn-navigation-bg: var(--raised); }
+.turn-navigation-strip { position: relative; max-height: 100%; flex: none; pointer-events: auto; }
+.turn-navigation-track {
+  height: 100%; overflow: hidden auto; scrollbar-width: none;
+  overscroll-behavior: contain; overflow-anchor: none; touch-action: pan-y;
+}
+.turn-navigation-track::-webkit-scrollbar { display: none; }
+.turn-navigation-strip::before, .turn-navigation-strip::after {
+  content: ""; position: absolute; inset-inline: 0; height: min(33px, 40%);
+  z-index: 1; opacity: 0; pointer-events: none;
+}
+.turn-navigation-strip::before {
+  top: 0; background: linear-gradient(to bottom, var(--turn-navigation-bg), transparent);
+}
+.turn-navigation-strip::after {
+  bottom: 0; background: linear-gradient(to top, var(--turn-navigation-bg), transparent);
+}
+.turn-navigation-strip[data-older="true"]::before, .turn-navigation-strip[data-newer="true"]::after { opacity: 1; }
+.turn-navigation-ticks { position: relative; }
+.turn-navigation-ticks > div { position: absolute; inset-inline: 0; }
+.turn-navigation-tick {
+  display: flex; align-items: center; width: 100%; height: 12px;
+  padding: 0 5px; color: var(--dim); cursor: pointer; touch-action: pan-y;
+}
+.turn-navigation-tick span {
+  width: 8px; height: 2px; border-radius: 2px; background: currentColor; opacity: .58;
+}
+.turn-navigation-tick[data-major="true"] span { width: 11px; }
+.turn-navigation-tick[aria-current="true"] span,
+.turn-navigation-tick[aria-expanded="true"] span {
+  width: 21px; background: var(--accent); opacity: 1;
+}
+.turn-navigation-tick:focus-visible { outline-offset: -1px; }
+.turn-navigation-card {
+  position: absolute; inset-inline-start: calc(100% + 5px);
+  width: min(312px, calc(100vw - 58px)); width: min(312px, calc(100cqw - 58px));
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--raised); box-shadow: var(--shadow); pointer-events: auto;
+}
+.turn-navigation-copy {
+  display: grid; gap: 6px; width: 100%; padding: 12px 13px;
+  text-align: start; cursor: pointer; color: var(--text);
+}
+.turn-navigation-copy strong {
+  overflow: hidden; padding-right: 30px; font-size: 14px; line-height: 1.5;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.turn-navigation-copy span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+  overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 13px;
+}
+.turn-navigation-pin {
+  position: absolute; right: 6px; top: 6px; display: grid; place-items: center;
+  width: 34px; height: 32px; border-radius: 7px; color: var(--dim); cursor: pointer;
+}
+.turn-navigation-pin svg { transform: rotate(32deg); }
+.turn-navigation-pin:hover, .turn-navigation-pin[aria-pressed="true"] {
+  color: var(--accent-ink); background: var(--accent-weak);
+}
+.turn-navigation-status {
+  position: absolute; top: -21px; inset-inline-start: 1px;
+  display: grid; place-items: center; width: 24px; height: 20px;
+  color: var(--muted); pointer-events: auto;
+}
+@media (hover: hover) and (pointer: fine) {
+  /* Keep the transcript centered when its existing margin already fits the rail. */
+  .has-turn-navigation > .thread > .thread-in {
+    padding-inline-start: max(var(--thread-content-inset),
+      calc(var(--turn-navigation-inset) + var(--turn-navigation-width) + 8px
+        - (100% - min(100%, var(--thread-content-width))) / 2));
+  }
+  @container (min-width: 1200px) {
+    .turn-navigation-card {
+      width: min(312px, calc((100cqw - var(--thread-content-width)) / 2 + var(--thread-content-inset) - 56px));
+    }
+  }
+}
+@media (hover: none), (pointer: coarse) {
+  .turn-navigation {
+    inset: 12px auto 16px 1px;
+    --turn-navigation-width: 30px;
+    gap: 5px;
+  }
+  .turn-navigation[data-mobile-open="true"] { justify-content: flex-start; }
+  .turn-navigation-close {
+    display: grid; place-items: center; flex: none; width: 100%; height: 38px;
+    background: var(--raised); border: 1px solid var(--border); border-radius: 9px;
+    color: var(--muted); pointer-events: auto;
+  }
+  .turn-navigation-strip {
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 180ms ease, visibility 0s linear 180ms;
+  }
+  .turn-navigation[data-mobile-open="true"] .turn-navigation-strip { max-height: calc(100% - 43px); }
+  .turn-navigation:is([data-touch-phase="hint"],[data-touch-phase="active"]) .turn-navigation-strip {
+    opacity: .85; visibility: visible; pointer-events: auto;
+    transition: opacity 90ms ease;
+  }
+  .turn-navigation[data-touch-phase="hint"] .turn-navigation-strip { opacity: .52; }
+  .turn-navigation[data-touch-phase="hint"] .turn-navigation-track { filter: blur(.34px); }
+  .turn-navigation-strip::before, .turn-navigation-strip::after { display: none; }
+  .turn-navigation-strip[data-older="true"] { --rail-fade-start: transparent; }
+  .turn-navigation-strip[data-newer="true"] { --rail-fade-end: transparent; }
+  .turn-navigation-track {
+    mask-image: linear-gradient(var(--rail-fade-start, #000), #000 24px,
+      #000 calc(100% - 22px), var(--rail-fade-end, #000));
+  }
+  .turn-navigation-tick { padding-inline-start: 4px; }
+  .turn-navigation-tick span { width: 7px; }
+  .turn-navigation-tick[data-major="true"] span { width: 10px; }
+  .turn-navigation-tick:is([aria-current="true"],[aria-expanded="true"]) span { width: 15px; }
+  .turn-navigation-status {
+    top: 0; inset-inline-start: calc(100% + 4px);
+    background: var(--raised); border-radius: 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-navigation[data-touch-phase] .turn-navigation-strip { transition: none; }
+}

@@ -34,6 +34,8 @@ import { ENGINE_LABELS, type Space } from "../protocol";
 import type { SessionMessageNavigation } from "../session-messages";
 import type { LoadTurnFilePage } from "../turn-file-pages";
 import { MessageBlock } from "./MessageBlock";
+import { canonicalTurnId } from "../history-browse";
+import { TurnNavigator, type TurnNavigatorHandle, type TurnNavigatorProps } from "./TurnNavigator";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
@@ -408,7 +410,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ambiguousActiveTurnIds: incomingAmbiguousActiveTurnIds = NO_AMBIGUOUS_TURN_IDS,
   sessionRunning: incomingSessionRunning = false,
   initialReadingState, onReadingStateSave,
-  surface = "code", voiceSpeech }: {
+  surface = "code", voiceSpeech, turnNavigator }: {
   ref?: Ref<ChatViewHandle>;
   sessionLink?: SessionMessageNavigation["sessionLink"];
   onOpenSession?: (nativeId: string) => void;
@@ -417,6 +419,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   sid: string | null;
   machineId?: string;
   turns: Turn[];
+  turnNavigator?: TurnNavigatorProps;
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
@@ -488,6 +491,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   visibleRef.current = visible;
   const recommendations = useDshRecommendations(engine === "dsh" ? dshApi : undefined, sid, incomingTurns);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const turnNavigatorRef = useRef<TurnNavigatorHandle>(null);
   const contentSizerRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<ScrollFollowController | null>(null);
   if (!controllerRef.current) {
@@ -569,6 +573,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const lastScrollTopRef = useRef(0);
   const renderedScrollScopeRef = useRef<string | null>(null);
   const touchYRef = useRef<number | null>(null);
+  const navigationVerticalTouchRef = useRef(false);
   const touchOriginRef = useRef<{
     x: number;
     y: number;
@@ -2316,6 +2321,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       const index = turns.findIndex(turn => turn.id === turnId);
       const el = scrollRef.current;
       if (index < 0 || !el || !controllerRef.current) return false;
+      navigationVerticalTouchRef.current = false;
       markUserScrollIntent("history");
       cancelHistoryAnchor();
       setMeasurementBoundary(null);
@@ -2479,6 +2485,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         && verifiedTouchMovement
         && (!keyedPrependResponseReady || explicitTransactionMovement))
     );
+    if (userDrivenScroll && !textSelectionDragging && !applyingScrollCommandRef.current
+        && (wheelGestureActiveRef.current || (navigationVerticalTouchRef.current
+          && (touchOriginRef.current?.intent === "vertical" || postTouchMomentum)))) {
+      turnNavigatorRef.current?.showScrollHint();
+    }
     const userBoundary = userDrivenScroll ? captureHistoryBoundary() : null;
     if (userDrivenScroll && (postTouchMomentum || intendedDirection)) {
       markUserScrollIntent(postTouchMomentum
@@ -2686,6 +2697,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   };
 
   const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    navigationVerticalTouchRef.current = false;
     touchMomentumActiveRef.current = false;
     beginHistoryViewportLease();
     markUserScrollIntent("unknown");
@@ -2732,6 +2744,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const currentY = event.touches[0]?.clientY;
     const previousY = touchYRef.current;
     if (currentY == null || previousY == null) return;
+    if (currentY !== previousY) navigationVerticalTouchRef.current = true;
     // Publish the newest finger position before a paging request can
     // synchronously capture its transaction boundary.
     touchYRef.current = currentY;
@@ -2823,6 +2836,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     touchOriginRef.current = null;
     historyLoadGateRef.current.endGesture();
     if (navigationTouch) {
+      navigationVerticalTouchRef.current = false;
       touchMomentumActiveRef.current = false;
       userScrollIntentRef.current = false;
       userScrollDirectionRef.current = null;
@@ -2851,6 +2865,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const el = scrollRef.current;
     const controller = controllerRef.current;
     if (!el || !controller) return;
+    navigationVerticalTouchRef.current = false;
     const requestActivityKey = historyRequestRef.current?.activityKey;
     cancelDetailAnchorFnRef.current?.();
     cancelHistoryAnchor();
@@ -3222,6 +3237,12 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     );
   }
 
+  const navigationTurn = !turnNavigator ? undefined
+    : pinnedTurnHighlight?.scope === scrollScope
+      ? turns.find(turn => turn.id === pinnedTurnHighlight.id)
+      : scrollState.atBottom && !browseMode ? turns.at(-1)
+        : turns[measuredVirtualItems.find(item =>
+          item.end > (virtualizer.scrollOffset ?? 0) + 8)?.index ?? -1];
   return (
     <div className={surface === "work" ? "thread-shell work-thread-shell" : "thread-shell"}>
       {visibleHistoryPageActivity && (
@@ -3232,7 +3253,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             ? "正在加载更早历史…" : "正在加载更新历史…"}</span>
         </div>
       )}
-      <div className="thread-frame">
+      <div className={turnNavigator ? "thread-frame has-turn-navigation" : "thread-frame"}>
         {/* Native keyboard scrolling must target this surface, not document.body. */}
         <div className="thread" ref={scrollRef} tabIndex={0}
         role="region" aria-label="对话记录"
@@ -3821,6 +3842,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           )}
         </div>
         </div>
+        {turnNavigator && <TurnNavigator key={turnNavigator.scopeKey} ref={turnNavigatorRef} {...turnNavigator}
+          activeId={navigationTurn ? canonicalTurnId(navigationTurn) : undefined} />}
         {(browseMode || (!scrollState.atBottom
           && (!scrollState.followOutput || !scrollState.nearBottom))) && (
           <div className="scroll-bottom-wrap">

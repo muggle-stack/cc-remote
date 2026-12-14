@@ -56,6 +56,8 @@ import {
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
 import { matchesPinnedTurn, pinnedTurnsShortcut, samePinSource, usePinnedTurns, type PinnedTurn, type PinSource } from "./turn-pins";
+import { matchesNavigationTurn, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
+import { useTurnNavigation, type TurnNavigationSource } from "./use-turn-navigation";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
 import { Icon } from "./icons";
@@ -232,6 +234,7 @@ import {
   cachedLatestRequiresLiveRuntime,
   canonicalTurnId,
   createHistoryBrowse,
+  openHistoryBrowsePage,
   prependOlderPage,
   type HistoryBrowsePage,
   type HistoryBrowseProjection,
@@ -378,6 +381,7 @@ const MAX_TERMINAL_HISTORY_REPAIR_ATTEMPTS = 2;
 // persistent column on desktop. So auto-close it after picking a session
 // ONLY on mobile; on desktop keep it open.
 const isMobile = () => window.matchMedia("(max-width: 979px)").matches;
+const NO_NAVIGATION_TURNS: readonly Turn[] = [];
 
 /** Present one account's catalog under the historical engine key used by
  * model pickers. The underlying cache remains profile-keyed, so a missing
@@ -774,6 +778,10 @@ export default function App() {
   } | null>(null);
   const capabilitiesScopeRef = useRef<SkillCatalogRequest | null>(null);
   const historyRequestsRef = useRef(new HistoryRequestCoordinator());
+  const turnNavigationReads = useRef(new Map<string, (history: History | null) => void>());
+  const clearTurnNavigationReads = useCallback(() => {
+    for (const finish of turnNavigationReads.current.values()) finish(null);
+  }, []);
   const historyPrefetchRef = useRef<HistoryPagePrefetch | null>(null);
   const historyPrefetchLoaderRef = useRef<Promise<HistoryPagePrefetch> | null>(null);
   useEffect(() => {
@@ -802,6 +810,7 @@ export default function App() {
   ) => {
     for (const request of cancelled) {
       const browse = request.browse;
+      if (browse.turnNavigationRequest) turnNavigationReads.current.get(browse.turnNavigationRequest)?.(null);
       if (browse.cacheOnly) continue;
       dispatch({
         type: "history_browse_page_failed",
@@ -1002,6 +1011,31 @@ export default function App() {
       resolveHistoryCwdHint(historySessionListsRef.current, sid),
     ), settleCancelledHistoryBrowse, requestOptions);
   }, [settleCancelledHistoryBrowse]);
+  const readTurnNavigationPage = useCallback((
+    source: TurnNavigationSource, before: string,
+  ): Promise<History | null> => {
+    const { sid, revision } = source.cacheScope;
+    const current = stateRef.current;
+    const runtime = current.runtimes[sid];
+    if (current.focusedSid !== sid || current.connState !== "connected" || !current.wrapperOnline
+        || !runtime || runtime.historyInvalidated || runtime.historyRevision !== revision
+        || runtime.historyGeneration !== source.generation
+        || isHistoryRecoveryPending(current.historyRecovery, sid)) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const id = uuid();
+      const finish = (history: History | null) => {
+        window.clearTimeout(timer);
+        turnNavigationReads.current.delete(id);
+        resolve(history);
+      };
+      const timer = window.setTimeout(() => finish(null), HISTORY_REQUEST_TIMEOUT_MS);
+      turnNavigationReads.current.set(id, finish);
+      if (!requestHistory(sid, before, HISTORY_MORE_PAGE, source.generation, revision, {
+        scopeKey: source.scopeKey, viewId: "", windowEpoch: 0, pendingBefore: before,
+        sourcePageKey: null, cacheOnly: true, turnNavigationRequest: id,
+      })) finish(null);
+    });
+  }, [requestHistory]);
   const settleTerminalHistoryRepair = useCallback((
     sid: string,
     causalKey: string,
@@ -1128,6 +1162,7 @@ export default function App() {
     ));
     deferredStatusRefreshRef.current.clear();
     historyRequestsRef.current.clear();
+    clearTurnNavigationReads();
     clearHistoryDetailRequests();
     historyPageScopesRef.current.clear();
     prefetchedSurfacesRef.current.clear();
@@ -1148,7 +1183,7 @@ export default function App() {
       });
       pendingNotificationErrorRef.current = null;
     }
-  }, [authed, clearForkFocusLease, clearHistoryDetailRequests, machineId, remoteDevices]);
+  }, [authed, clearForkFocusLease, clearHistoryDetailRequests, clearTurnNavigationReads, machineId, remoteDevices]);
 
   // The focused session's runtime (turns/state/model/perm/queue/...). Falls back
   // to an empty runtime before any session is focused.
@@ -1425,6 +1460,33 @@ export default function App() {
     ? { machine_id: machineId, space, engine: focusedEngine, session_id: visibleParentSid, title: pinSourceTitle }
     : null, [visibleParentSid, machineId, space, focusedEngine, pinSourceTitle]);
   const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
+  const turnNavigationSource = useMemo<TurnNavigationSource | null>(() => {
+    if (!authed || pinAccount === undefined || !visibleParentSid || visibleParentSid.startsWith("tmp-")
+        || !rt.historyRevision || rt.historyInvalidated || historyView.recovering) return null;
+    const cacheScope = { machineId, space, engine: focusedEngine, sid: visibleParentSid, revision: rt.historyRevision };
+    const scopeKey = historyPageCacheScopeKey(cacheScope);
+    return { key: JSON.stringify([pinAccount, scopeKey, rt.historyGeneration]),
+      scopeKey, cacheScope, generation: rt.historyGeneration };
+  }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
+    rt.historyInvalidated, historyView.recovering, machineId, space, focusedEngine]);
+  const turnNavigation = useTurnNavigation(turnNavigationSource,
+    appearance.turnNavigation ? rt.turns : NO_NAVIGATION_TURNS,
+    rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current, readTurnNavigationPage);
+  const clearTurnNavigation = turnNavigation.clear;
+  const turnNavigationKey = turnNavigationSource?.key;
+  const turnNavigationKeyRef = useRef(turnNavigationKey);
+  turnNavigationKeyRef.current = turnNavigationKey;
+  const canNavigateTurns = appearance.turnNavigation && !!turnNavigationKey
+    && (turnNavigation.marks.length > 1 || (turnNavigation.marks.length === 1 && turnNavigation.hasOlder));
+  const [mobileNavigationKey, setMobileNavigationKey] = useState<string | null>(null);
+  const closeMobileNavigation = useCallback(() => setMobileNavigationKey(null), []);
+  const turnNavigationJump = useRef<object | null>(null);
+  const navigationReveal = useRef<{ key: string; viewId: string | null; id: string } | null>(null);
+  useLayoutEffect(() => {
+    turnNavigationJump.current = null;
+    navigationReveal.current = null;
+    setMobileNavigationKey(null);
+  }, [turnNavigationKey, appearance.turnNavigation]);
   useEffect(() => {
     if (authed && engine === "antigravity" && geminiReady) requestGeminiQuota();
   }, [authed, engine, geminiReady, requestGeminiQuota]);
@@ -3278,6 +3340,15 @@ export default function App() {
               historyRequestsRef.current.complete(msg);
             settledHistoryCausalKey = completedHistory.settledCausalKey;
             const browseWaiters = completedHistory.matched.filter(waiter => !waiter.cacheOnly);
+            for (const waiter of completedHistory.matched) {
+              if (waiter.turnNavigationRequest) {
+                turnNavigationReads.current.get(waiter.turnNavigationRequest)?.(
+                  msg.authoritative === false ? null : msg);
+              }
+            }
+            for (const waiter of completedHistory.stale) {
+              if (waiter.turnNavigationRequest) turnNavigationReads.current.get(waiter.turnNavigationRequest)?.(null);
+            }
             historyPrefetchRef.current?.complete(msg, completedHistory.matched);
             const staleBrowseWaiters = completedHistory.stale.filter(waiter => !waiter.cacheOnly);
             for (const browse of staleBrowseWaiters) {
@@ -4394,6 +4465,8 @@ export default function App() {
           bumpInlineImageRevision();
           bumpHistoryImageRevision();
           historyRequestsRef.current.clear();
+          clearTurnNavigationReads();
+          clearTurnNavigation();
           clearHistoryDetailRequests();
           historyPageScopesRef.current.clear();
           void historyPageCacheRef.current.clear();
@@ -4500,6 +4573,7 @@ export default function App() {
       if (wsRef.current === effectWs) wsRef.current = null;
       historyRequests.clear();
       clearHistoryDetailRequests();
+      clearTurnNavigationReads();
       historyPrefetchRef.current?.clear();
       turnFileRequests.clear();
       recoverableReads.clear();
@@ -4516,6 +4590,8 @@ export default function App() {
     webUpdate.check,
     clearForkFocusLease,
     clearHistoryDetailRequests,
+    clearTurnNavigation,
+    clearTurnNavigationReads,
     installBrowseHistoryPage,
     invalidateHistoryPageScopes,
     machineId,
@@ -5189,7 +5265,62 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [state.artifact]);
 
+  const revealNavigationMark = async (mark: TurnNavigationMark) => {
+    if (!turnNavigationSource) return;
+    const { key, cacheScope, scopeKey, generation } = turnNavigationSource;
+    const { sid, revision } = cacheScope;
+    const jump = {};
+    turnNavigationJump.current = jump;
+    navigationReveal.current = null;
+    const visible = historyView.turns.find(turn => matchesNavigationTurn(mark, turn));
+    if (visible && pinnedChatRef.current?.revealTurn(visible.id)) return;
+
+    const latest = rt.turns.find(turn => matchesNavigationTurn(mark, turn));
+    if (latest && historyView.browsing) {
+      navigationReveal.current = { key, viewId: null, id: latest.id };
+      dispatch({ type: "return_to_latest", sid });
+      return;
+    }
+
+    const target = await turnNavigation.resolve(mark);
+    if (turnNavigationJump.current !== jump || turnNavigationKeyRef.current !== key) return;
+    if (!target) {
+      dispatch({ type: "command_error", detail: "暂时无法定位这轮问答，请重试。" });
+      return;
+    }
+    const viewId = uuid();
+    historyPageScopesRef.current.set(scopeKey, cacheScope);
+    navigationReveal.current = { key, viewId, id: target.turn.id };
+    dispatch({ type: "restore_history_browse",
+      projection: openHistoryBrowsePage({ sid, revision, generation, scopeKey, viewId }, target.page) });
+  };
+  useLayoutEffect(() => {
+    const target = navigationReveal.current;
+    if (!target) return;
+    if (target.key !== turnNavigationKey) {
+      navigationReveal.current = null;
+    } else if (target.viewId === historyView.viewId && pinnedChatRef.current?.revealTurn(target.id)) {
+      navigationReveal.current = null;
+    }
+  }, [turnNavigationKey, historyView.viewId, historyView.turns]);
+  const toggleNavigationPin = async (mark: TurnNavigationMark) => {
+    const key = turnNavigationKey;
+    const turn = pinSources.find(candidate => matchesNavigationTurn(mark, candidate))
+      ?? (await turnNavigation.resolve(mark))?.turn;
+    if (turnNavigationKeyRef.current !== key) return;
+    if (!turn || !await turnPins.toggle(turn)) {
+      dispatch({ type: "command_error", detail: "无法保存置顶问答，请重试。" });
+    }
+  };
   const closePinsForReveal = useEffectEvent(() => hidePinnedTurns(true));
+  const revealIndexedPin = useEffectEvent((pin: PinnedTurn) => {
+    const mark = turnNavigation.find(turn => matchesPinnedTurn(pin, turn));
+    if (!mark) return false;
+    hidePinnedTurns(true);
+    setPinJump(null);
+    void revealNavigationMark(mark);
+    return true;
+  });
   const loadPageForPin = useEffectEvent(() => loadOlderHistoryPage());
   const pinJumpBlockReason = (pin: PinnedTurn): string | null => {
     const source = pin.source;
@@ -5234,7 +5365,8 @@ export default function App() {
       });
       return () => window.cancelAnimationFrame(frame);
     }
-    if (!pinsShowing || !historyView.pagingReady || rt.loading) return;
+    if (!pinsShowing || !historyView.pagingReady || rt.loading || !rt.historyHeadKnown) return;
+    if (revealIndexedPin(pinJump.pin)) return;
     if (!pinJump.fromLatest && historyView.hasNewer) {
       returnToLatestHistory();
       setPinJump({ ...pinJump, fromLatest: true });
@@ -5249,7 +5381,7 @@ export default function App() {
     setPinJump(null);
     setPinNotice(historyView.hasMore ? "暂时无法加载历史，请重试" : "当前会话已找不到这轮问答");
   }, [authReady, authed, pinJump, pinSource, pinsShowing, historyView.turns, historyView.pagingReady,
-    historyView.hasNewer, historyView.hasMore, historyView.oldestId, rt.loading]);
+    historyView.hasNewer, historyView.hasMore, historyView.oldestId, rt.loading, rt.historyHeadKnown]);
   useEffect(() => {
     if (!pinJump) return;
     const timer = window.setTimeout(() => {
@@ -5670,13 +5802,14 @@ export default function App() {
     // The synthetic latest page is written to IndexedDB asynchronously. A
     // quick down-swipe can reach it before that write completes; its stable
     // page key is already sufficient to return to the authoritative live tail.
-    if (cachedLatestRequiresLiveRuntime(browse, null, latestPageKey)) {
+    if (frozen.pageKey === TURN_NAVIGATION_LATEST
+        || cachedLatestRequiresLiveRuntime(browse, null, latestPageKey)) {
       dispatch({ type: "return_to_latest", sid: frozen.sid });
       return true;
     }
     void (async () => {
-      const page = await historyPageCacheRef.current.getPage(
-        scope, frozen.pageKey);
+      const page = await turnNavigation.readIndexedPage(frozen.pageKey)
+        ?? await historyPageCacheRef.current.getPage(scope, frozen.pageKey);
       const currentState = stateRef.current;
       const current = currentState.historyBrowse;
       if (currentState.focusedSid !== frozen.sid
@@ -6558,6 +6691,8 @@ export default function App() {
       historyInvalidationGenerationsRef.current.clear();
       historyCacheEpochRef.current.clear();
       historyRequestsRef.current.clear();
+      clearTurnNavigationReads();
+      clearTurnNavigation();
       clearHistoryDetailRequests();
       historyPageScopesRef.current.clear();
       composerDraftsRef.current.clear();
@@ -6891,6 +7026,10 @@ export default function App() {
             onOpenUsageActivity={openUsageActivity}
             onOpenBtw={btwPanelKey && !archivedBrowse ? () => openBtw() : undefined}
             onOpenPins={pinPanelScope ? openPinnedTurns : undefined}
+            onOpenTurnNavigation={canNavigateTurns && turnNavigationKey ? () => {
+              if (pinsShowing) hidePinnedTurns();
+              setMobileNavigationKey(turnNavigationKey);
+            } : undefined}
             pinnedTurnCount={turnPins.pins.length}
             onOpenViewer={visibleParentSid ? () => openViewer() : undefined}
             onOpenArtifacts={visibleParentSid && state.wrapperOnline ? () => openSessionArtifacts() : undefined}
@@ -7020,6 +7159,19 @@ export default function App() {
               ref={pinnedChatRef}
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={historyView.turns}
+              turnNavigator={canNavigateTurns && turnNavigationKey ? {
+                scopeKey: turnNavigationKey,
+                marks: turnNavigation.marks,
+                hasOlder: turnNavigation.hasOlder,
+                loading: turnNavigation.loading,
+                error: turnNavigation.error,
+                onLoadOlder: turnNavigation.loadOlder,
+                onJump: mark => void revealNavigationMark(mark),
+                onPin: pinSource && turnPins.ready ? toggleNavigationPin : undefined,
+                isPinned: turnPins.isPinned,
+                mobileOpen: mobileNavigationKey === turnNavigationKey,
+                onClose: closeMobileNavigation,
+              } : undefined}
               isTurnPinned={turnPins.isPinned}
               onToggleTurnPin={pinSource && turnPins.ready ? turn => {
                 void turnPins.toggle(turn).then(ok => {

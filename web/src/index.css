@@ -262,6 +262,9 @@ body{
 .header-menu-card.compact .header-menu-items{ padding-top:0; }
 .header-menu-item{ width:100%; min-height:54px; display:flex; align-items:center;
   gap:11px; padding:8px 10px; border-radius:10px; text-align:left; color:var(--dim); }
+@media (hover:hover) and (pointer:fine){
+  .header-menu-item.header-menu-turn-navigation{ display:none; }
+}
 .header-menu-items > .header-menu-item{ position:relative; min-height:44px; gap:10px; padding:7px 8px; border-radius:7px; }
 .header-menu-items > .header-menu-item + .header-menu-item::before{ content:""; position:absolute; top:0; left:8px; right:8px; border-top:1px solid var(--divider); pointer-events:none; }
 .header-menu-items > .header-menu-item > b{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -365,7 +368,10 @@ body{
 
 /* THREAD */
 .thread-shell{ flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
-.thread-frame{ flex:1; min-height:0; position:relative; display:flex; }
+.thread-frame{ flex:1; min-height:0; position:relative; display:flex;
+  --thread-content-width:792px; --thread-content-inset:16px; }
+.work-thread-shell .thread-frame{
+  --thread-content-width:820px; --thread-content-inset:clamp(24px,4vw,48px); }
 .assistant-answer-segment{ display:contents; }
 .background-followup-boundary{ display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin:14px 0 8px;
   padding-top:10px; border-top:1px solid var(--border); color:var(--dim); font-size:11px; line-height:1.4; }
@@ -401,9 +407,9 @@ body{
 /* Keep scroll geometry entirely in the virtualizer and in-flow content. The
    scroll container itself stays padding-free so keyed offset restoration has
    one coordinate system across Chromium and WebKit. */
-.thread-in{ width:100%; max-width:792px; margin:0 auto; padding:0 16px; }
+.thread-in{ width:100%; max-width:var(--thread-content-width,792px); margin:0 auto; padding:0 16px; }
 .work-thread-shell .thread{ background:var(--raised); }
-.work-thread-shell .thread-in{ width:calc(100% - 32px); max-width:820px; min-height:100%; margin:22px auto 0; padding:0 clamp(24px,4vw,48px);
+.work-thread-shell .thread-in{ width:calc(100% - 32px); max-width:var(--thread-content-width,820px); min-height:100%; margin:22px auto 0; padding:0 clamp(24px,4vw,48px);
   background:var(--bg); border:1px solid var(--border); border-bottom:0; border-radius:18px 18px 0 0;
   box-shadow:var(--shadow-sm); }
 .load-more-wrap{ display:flex; justify-content:center; padding:4px 0 16px; }

@@ -9,6 +9,10 @@ const INTERACTIVE_PREVIEW_CSP =
   STATIC_PREVIEW_CSP + "; script-src 'unsafe-inline'";
 
 export type HtmlPreviewTheme = "light" | "dark";
+export interface HtmlPreviewRootAttributes {
+  html: Record<string, string>;
+  body: Record<string, string>;
+}
 
 const LIGHT_THEME = "color-scheme:light;--foreground:#111726;--background:#fff;"
   + "--card:#f7f9fc;--card-foreground:#111726;--primary:#2e6ff0;"
@@ -41,14 +45,25 @@ function previewThemeStyle(theme?: HtmlPreviewTheme): string {
   return `:root{${LIGHT_THEME}}@media(prefers-color-scheme:dark){:root{${DARK_THEME}}}`;
 }
 
+function serializeAttributes(attributes: Record<string, string>): string {
+  return Object.entries(attributes).map(([name, value]) => {
+    const serialized = value.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+      .replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    return ` ${name}="${serialized}"`;
+  }).join("");
+}
+
 function documentWithCsp(
   head: string,
   body: string,
   csp: string,
   theme?: HtmlPreviewTheme,
+  attributes?: HtmlPreviewRootAttributes,
 ): string {
-  const themeAttribute = theme ? ` data-theme="${theme}"` : "";
-  return `<!doctype html><html${themeAttribute}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${previewThemeStyle(theme)}${BASE_STYLE}</style>${head}</head><body>${body}</body></html>`;
+  const html = { ...(theme ? { "data-theme": theme } : {}), ...attributes?.html };
+  const authoredTheme = html["data-theme"];
+  const scheme = authoredTheme === "light" || authoredTheme === "dark" ? authoredTheme : theme;
+  return `<!doctype html><html${serializeAttributes(html)}><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${previewThemeStyle(scheme)}${BASE_STYLE}</style>${head}</head><body${serializeAttributes(attributes?.body ?? {})}>${body}</body></html>`;
 }
 
 export function buildSandboxDocument(
@@ -63,7 +78,8 @@ export function buildInteractiveSandboxDocument(
   body: string,
   head = "",
   theme?: HtmlPreviewTheme,
+  attributes?: HtmlPreviewRootAttributes,
 ): string {
   return documentWithCsp(`<script>(${installPreviewEscape.toString()})();(${installViewerZoom.toString()})();</script>${head}`,
-    body, INTERACTIVE_PREVIEW_CSP, theme);
+    body, INTERACTIVE_PREVIEW_CSP, theme, attributes);
 }

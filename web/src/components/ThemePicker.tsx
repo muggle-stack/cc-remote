@@ -68,14 +68,19 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
           <span className="header-menu-switch" aria-hidden="true" />
         </button>
       </section>
-      {onBoldText && <section className="appearance-reading-section" aria-label="阅读设置">
+      <section className="appearance-reading-section" aria-label="阅读设置">
         <h3>阅读设置 <small>适用于所有引擎</small></h3>
-        <button type="button" className="header-menu-item" role="switch" aria-label="加粗字体"
+        {onBoldText && <button type="button" className="header-menu-item" role="switch" aria-label="加粗字体"
           aria-checked={!!boldText} onClick={() => onBoldText(!boldText)}>
           <span><b>加粗字体</b><small>整页文字加粗，更易阅读</small></span>
           <span className="header-menu-switch" aria-hidden="true" />
+        </button>}
+        <button type="button" className="header-menu-item" role="switch" aria-label="会话导航"
+          aria-checked={appearance.turnNavigation} onClick={() => appearance.setTurnNavigation(!appearance.turnNavigation)}>
+          <span><b>会话导航</b><small>在聊天左侧显示历史刻度，手机滑动时浮现</small></span>
+          <span className="header-menu-switch" aria-hidden="true" />
         </button>
-      </section>}
+      </section>
     </div>
     <footer className="theme-picker-footer">
       <button type="button" className="appearance-reset" onClick={() => replaceLook({})}

@@ -28,6 +28,9 @@ export interface HistoryBrowseRequestContext {
   anchorTurnId?: string | null;
   /** Warm one page without starting a viewport/browse transaction. */
   cacheOnly?: boolean;
+  /** Independent ruler read. The history request coordinator still shares
+   * the wire read with any ordinary pagination waiter for the same page. */
+  turnNavigationRequest?: string;
 }
 
 export function sameBrowseWaiter(
@@ -40,6 +43,7 @@ export function sameBrowseWaiter(
     && left.pendingBefore === right.pendingBefore
     && left.sourcePageKey === right.sourcePageKey
     && !!left.cacheOnly === !!right.cacheOnly
+    && left.turnNavigationRequest === right.turnNavigationRequest
     && (left.anchorTurnId ?? null) === (right.anchorTurnId ?? null);
 }
 
