@@ -2,6 +2,21 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.9
+
+- Open the conversation navigator from Appearance to jump to earlier turns.
+  The feature starts off. On phones, the rail fades in while scrolling, and
+  tapping a mark opens an excerpt with jump and pin actions.
+- Edit side-chat messages in the composer and send the revised message when ready.
+- Preserve document attributes and supported nested CSS in embedded HTML previews.
+- Reconcile stale Codex turns that still appear to be running. Keep history
+  readable when a workspace is unavailable, and resume when it returns or
+  move the session to a new directory explicitly.
+- Preserve WebSocket disconnect cleanup when the Relay session expiry task is stopping.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.9 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.9.md).
+
 ## v6.0.8
 
 - Open sessions active in the past seven days from Recent in the Claude,
