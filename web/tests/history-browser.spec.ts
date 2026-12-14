@@ -9387,7 +9387,7 @@ test("HTML preview retains inline CSS images and adjacent layout declarations", 
     outbound.push(route.request().url());
     return route.fulfill({ body: "unexpected network request" });
   });
-  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&mixed-css=1");
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&mixed-css=1&document-attributes=1");
   const frame = page.frameLocator('iframe[title="HTML 交互预览"]');
   const grid = frame.locator("#mixed-style");
   const inline = frame.locator("#mixed-inline");
@@ -9398,8 +9398,30 @@ test("HTML preview retains inline CSS images and adjacent layout declarations", 
   await expect(inline).toHaveCSS("color", "rgb(12, 34, 56)");
   expect(await frame.locator("#mixed-css").textContent()).not.toContain("cc-remote-preview-test.invalid");
   expect(await inline.getAttribute("style")).not.toContain("cc-remote-preview-test.invalid");
+  expect(await frame.locator("body").getAttribute("style")).not.toContain("cc-remote-preview-test.invalid");
+  await expect(frame.locator("body")).toHaveCSS("padding-right", "11px");
+  await expect(frame.locator(".nested-label")).toHaveCSS("color", "rgb(23, 45, 67)");
   await expect(page.getByText("部分资源未加载。")).toBeVisible();
   expect(outbound).toHaveLength(0);
+});
+
+test("HTML preview retains document root attributes and resource-free nested CSS in the sandbox", async ({ page }) => {
+  await gotoWithProductionCsp(page, "/tests/history-browser.html?artifact-html=1&document-attributes=1");
+  const iframe = page.locator('iframe[title="HTML 交互预览"]');
+  await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+  const frame = iframe.contentFrame();
+  await expect(frame.locator("html")).toHaveAttribute("lang", "zh-CN");
+  await expect(frame.locator("html")).toHaveAttribute("dir", "rtl");
+  await expect(frame.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(frame.locator("html")).toHaveAttribute("data-label", '布局 "示例" & 属性');
+  await expect(frame.locator("body")).toHaveAttribute("id", "report-body");
+  await expect(frame.locator("body")).toHaveClass("report-page");
+  await expect(frame.locator("body")).toHaveAttribute("data-script-ran", "yes");
+  await expect(frame.locator("body")).not.toHaveAttribute("data-root-handler-ran");
+  await expect(frame.locator("body")).toHaveCSS("padding-right", "11px");
+  await expect(frame.locator(".nested-label")).toHaveCSS("color", "rgb(23, 45, 67)");
+  await expect(frame.locator("#visualization-theme")).toHaveCSS("color", "rgb(17, 23, 38)");
+  await expect(page.getByText("部分资源未加载。")).toHaveCount(0);
 });
 
 test("Codex visualize output opens its local HTML through the preview callback", async ({

@@ -38,6 +38,7 @@
     "mermaid": "11.16.0",
     "mp4box": "2.5.0",
     "parse-srcset": "1.0.2",
+    "parse5": "7.3.0",
     "pdfjs-dist": "5.4.624",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
