@@ -2,6 +2,17 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.10
+
+- Prefetch older history as you approach the top and keep the current reading
+  position steady when earlier messages arrive.
+- Load the conversation navigator's question-and-answer index in advance. Select
+  a mark to open its history page directly, even for early turns in long sessions.
+- Allow the navigator to use paged history with older Relay or Wrapper versions.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.10 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.10.md).
+
 ## v6.0.9
 
 - Open the conversation navigator from Appearance to jump to earlier turns.
