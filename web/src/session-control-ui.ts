@@ -31,6 +31,11 @@ export function sessionControlDisconnected(control: SessionControl): boolean {
   return DISCONNECTED_REASON.test(control.reason?.trim() ?? "");
 }
 
+export function sessionControlNeedsCwd(control?: SessionControl | null): boolean {
+  return control?.control_mode === "remote" && control.write_state === "read_only"
+    && control.reason?.startsWith("原工作目录暂不可用") === true;
+}
+
 function writeLabel(control: SessionControl, disconnected: boolean): string {
   if (disconnected) return "等待恢复";
   if (control.control_mode === "external_cli"
@@ -166,7 +171,8 @@ export function presentSessionControl(control: SessionControl): ControlPresentat
             : locked ? "当前 Remote 会话暂时只读。"
               : "当前会话由 Remote 直接控制，没有终端占用。"),
         placeholder: locked
-          ? (pending ? "正在等待控制权接管…" : "当前会话暂时只读")
+          ? (pending ? "正在等待控制权接管…"
+            : sessionControlNeedsCwd(control) ? reason : "当前会话暂时只读")
           : undefined,
         connection: "Remote 直连",
         backend: "未使用共享后台",

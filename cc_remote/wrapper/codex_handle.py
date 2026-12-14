@@ -4561,6 +4561,41 @@ class CodexHandle:
             raise RuntimeError("Codex thread/read returned an invalid parent")
         return parent
 
+    async def read_shared_thread_activity(
+        self, thread_id: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Read activity on the shared daemon without resuming the thread."""
+        if not self.using_daemon_proxy or self.thread_id not in (None, thread_id):
+            raise RuntimeError("Codex thread activity requires its shared daemon")
+        generation = self._generation
+        response = await self._request("thread/read", {
+            "threadId": thread_id, "includeTurns": False,
+        })
+        thread = response.get("thread") if isinstance(response, dict) else None
+        status = thread.get("status") if isinstance(thread, dict) else None
+        state = status.get("type") if isinstance(status, dict) else None
+        if (not isinstance(thread, dict) or thread.get("id") != thread_id
+                or not isinstance(state, str) or state not in _THREAD_STATUSES):
+            raise RuntimeError("Codex thread/read returned invalid activity")
+        latest = None
+        if state in {"idle", "notLoaded"}:
+            page = await self._request("thread/turns/list", {
+                "threadId": thread_id, "cursor": None, "limit": 1,
+                "sortDirection": "desc", "itemsView": "summary",
+            })
+            turns = page.get("data") if isinstance(page, dict) else None
+            if not isinstance(turns, list) or len(turns) > 1:
+                raise RuntimeError("Codex returned an invalid latest-turn page")
+            if turns:
+                latest = turns[0]
+                if (not isinstance(latest, dict) or not isinstance(latest.get("id"), str)
+                        or latest.get("status") not in (
+                            "completed", "interrupted", "failed", "inProgress")):
+                    raise RuntimeError("Codex returned invalid latest-turn activity")
+        if generation != self._generation or not self.using_daemon_proxy:
+            raise RuntimeError("Codex daemon connection changed during activity read")
+        return state, latest
+
     async def list_thread_delete_candidates(
         self,
     ) -> tuple[tuple[str, bool], ...]:

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from urllib.parse import quote
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -723,6 +724,31 @@ def test_expiry_guard_cancels_client_handler_and_closes_socket():
         server.SESSION_EXPIRED_CLOSE_CODE,
         server.SESSION_EXPIRED_CLOSE_REASON,
     )
+
+
+def test_expiry_guard_preserves_asgi_cancellation_during_disconnect():
+    async def run():
+        guard_waiting = asyncio.Event()
+        scope = anyio.CancelScope()
+
+        class RevocationEvent(asyncio.Event):
+            async def wait(self):
+                guard_waiting.set()
+                return await super().wait()
+
+        class DisconnectingHub:
+            async def serve_client(self, websocket):
+                await asyncio.wait_for(guard_waiting.wait(), timeout=5)
+                # Cancel the ASGI task while it joins the expiry guard.
+                asyncio.get_running_loop().call_soon(scope.cancel)
+
+        with scope:
+            await server._serve_client_until_expiry(
+                object(), DisconnectingHub(), int(time.time()) + 60, RevocationEvent(),
+            )
+        assert scope.cancelled_caught
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("origin", ["", "https://evil.example", "https://remote.example/"])

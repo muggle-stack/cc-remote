@@ -6,6 +6,7 @@ import json
 import os
 import time
 from argparse import Namespace
+from collections.abc import Callable
 
 import pytest
 from fastapi.testclient import TestClient
@@ -40,14 +41,14 @@ def _wait_for_device_online(
     client: TestClient,
     machine_id: str,
     *,
+    ready: Callable[[dict], bool] | None = None,
     timeout: float = 1.0,
 ) -> None:
-    """Wait for the server task to consume the wrapper hello.
+    """Wait for the wrapper route and any required device metadata.
 
     ``send_text`` only hands the frame to TestClient's in-memory transport; it
     does not acknowledge that ``serve_wrapper`` has registered the route yet.
-    Keep the assertion on the public device-list contract, but make that
-    asynchronous boundary explicit and bounded.
+    The version metadata is published later, after a credential recheck.
     """
     deadline = time.monotonic() + timeout
     while True:
@@ -55,11 +56,11 @@ def _wait_for_device_online(
         device = next(
             item for item in devices if item["machine_id"] == machine_id
         )
-        if device["online"]:
+        if device["online"] and (ready is None or ready(device)):
             return
         if time.monotonic() >= deadline:
             pytest.fail(
-                f"device {machine_id!r} did not become online within {timeout}s"
+                f"device {machine_id!r} did not reach the expected online state within {timeout}s"
             )
         time.sleep(0.01)
 
@@ -188,7 +189,10 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
             wrapper.send_text(serialize(Hello(
                 v=legacy_version, role="wrapper", machine_id=machine_id, wrapper_generation="old", state="running",
             )))
-            _wait_for_device_online(client, machine_id)
+            _wait_for_device_online(
+                client, machine_id,
+                ready=lambda device: device.get("compatibility", {}).get("chat_compatible") is True,
+            )
             with client.websocket_connect(browser_url, headers=browser_headers) as outdated_browser:
                 outdated_browser.send_text(serialize(Hello(v=legacy_version, role="client")))
                 assert outdated_browser.receive_json()["code"] == "protocol"
@@ -200,7 +204,6 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 browser.send_text(serialize(Hello(role="client", client_id="browser", cursors={"session": 5})))
                 hello = wrapper.receive_json()
                 assert (hello["v"], hello["type"], hello["cursors"]) == (legacy_version, "hello", {"session": 5})
-                assert client.get("/api/devices").json()["devices"][0]["compatibility"]["chat_compatible"] is True
 
                 question = AskUser(v=legacy_version, sid="session", ask_id="question", question="Continue?",
                                    options=[{"label": "Yes"}, {"label": "No"}])
@@ -248,11 +251,12 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
         headers["x-cc-remote-version"] = __version__
         with client.websocket_connect("/ws", headers=headers) as wrapper:
             wrapper.send_text(serialize(Hello(role="wrapper", machine_id=machine_id)))
-            _wait_for_device_online(client, machine_id)
+            _wait_for_device_online(
+                client, machine_id, ready=lambda device: "compatibility" not in device,
+            )
             with client.websocket_connect(browser_url, headers=browser_headers) as browser:
                 browser.send_text(serialize(Hello(role="client", client_id="browser")))
                 assert wrapper.receive_json()["v"] == PROTOCOL_VERSION
-            assert "compatibility" not in client.get("/api/devices").json()["devices"][0]
 
 
 def test_browser_pairs_lists_renames_and_revokes_dynamic_wrapper(tmp_path):

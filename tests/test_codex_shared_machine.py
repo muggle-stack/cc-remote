@@ -7,6 +7,8 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from cc_remote.codex_daemon_restart import (
     CodexDaemonRestartState,
     write_restart_state,
@@ -1607,6 +1609,66 @@ def test_shared_context_attach_preserves_running_private_app_turn(tmp_path):
         assert ctx.control_mode == "desktop"
         assert ctx.write_state == "read_only"
         assert ctx.terminal_attached is True
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("activity", ["interrupted", "native-active", "private", "append"])
+def test_watched_cold_start_requires_matching_native_terminal(
+    tmp_path, monkeypatch, activity,
+):
+    async def go() -> None:
+        machine, transport = _mk_machine()
+        sid = "sid"
+        path = tmp_path / "rollout.jsonl"
+        path.write_bytes(_event("task_started", "old-turn"))
+        monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: str(path))
+        monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+        await machine._watch_session(sid, sidebar=True)
+        watch = machine._watch[sid]
+        watch["sidebar_running"] = True
+        # Only settings are written when the old conversation is resumed.
+        with path.open("ab") as stream:
+            stream.write(_event("thread_settings_applied", "old-turn"))
+
+        ctx = _mk_ctx(sid, sid)
+        ctx.engine = "codex"
+        ctx.sdk = _SharedSdk()
+        machine.sessions[sid] = ctx
+
+        async def read_activity(_sid):
+            if activity == "native-active":
+                return "active", None
+            if activity == "append":
+                with path.open("ab") as stream:
+                    stream.write(_event("task_started", "new-turn"))
+            return "idle", {"id": "old-turn", "status": "interrupted", "startedAt": 1}
+
+        ctx.sdk.read_shared_thread_activity = AsyncMock(side_effect=read_activity)
+        writer = ProcessIdentity(105, 1005)
+        private = {writer} if activity == "private" else set()
+        scan = HolderScan({sid: {writer}}, True, {sid: {writer}},
+                          private_holders={sid: private})
+        holders, writers, private_holders = machine._codex_holder_sets(watch, scan, sid)
+        await machine._poll_codex_watch(sid, watch, holders, 1000.0,
+                                        writers=writers, private_holders=private_holders)
+        events = [x for x in transport.sent if isinstance(x, SessionActivity)]
+        if activity == "interrupted":
+            assert watch["active_external_turns"] == {}
+            assert ctx.control_mode == "codex_shared"
+            assert ctx.write_state == "writable"
+            assert [x.state for x in events] == ["idle"]
+            await machine._poll_codex_watch(sid, watch, holders, 1120.0, writers=writers)
+            assert not watch["external"]
+        else:
+            assert "old-turn" in watch["active_external_turns"]
+            assert ctx.control_mode == "desktop"
+            assert ctx.write_state == "read_only"
+            assert not events
+        if activity == "private":
+            ctx.sdk.read_shared_thread_activity.assert_not_awaited()
+        else:
+            ctx.sdk.read_shared_thread_activity.assert_awaited_once_with(sid)
 
     asyncio.run(go())
 

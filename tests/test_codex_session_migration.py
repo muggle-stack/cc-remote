@@ -2,6 +2,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,13 +16,16 @@ from cc_remote.protocol import (
     ERR_INTERNAL,
     ERR_INVALID_CWD,
     MigrateSession,
+    SessionActivity,
     SessionMigrated,
+    SwitchSession,
     deserialize,
     is_downstream,
     serialize,
 )
+from cc_remote.wrapper.codex_external import HolderScan, ProcessIdentity
 from cc_remote.wrapper.codex_handle import CodexHandle
-from tests.test_codex_external import _RunTurnSdk
+from tests.test_codex_external import _RunTurnSdk, _event
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 
@@ -817,7 +821,7 @@ def test_codex_session_list_overlays_durable_migrated_cwd(
     asyncio.run(run())
 
 
-def test_codex_session_list_discards_a_missing_cwd_override(
+def test_codex_session_list_keeps_an_unavailable_cwd_override(
     monkeypatch, tmp_path,
 ):
     async def run():
@@ -845,18 +849,93 @@ def test_codex_session_list_discards_a_missing_cwd_override(
             }],
         )
 
-        assert event.sessions[0].cwd == str(native)
+        assert event.sessions[0].cwd == str(missing)
         assert machine._codex_controls.get(
-            "thread-1").cwd_override is None
+            "thread-1").cwd_override == str(missing)
 
     asyncio.run(run())
 
 
-def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
-    monkeypatch, tmp_path,
+@pytest.mark.parametrize(("watched", "condition"), [
+    (False, "idle"),
+    (True, "idle"),
+    (True, "active"),
+    (True, "private"),
+    (True, "incomplete"),
+    (True, "different_turn"),
+])
+def test_migrate_unavailable_cwd_with_passive_writer(
+    monkeypatch, tmp_path, watched, condition,
+):
+    async def run():
+        sid = "thread-1"
+        missing = tmp_path / "unavailable"
+        target = tmp_path / "target"
+        target.mkdir()
+        rollout = tmp_path / "rollout.jsonl"
+        rollout.write_bytes(_event("task_started", "old-turn"))
+
+        machine, transport = _mk_machine()
+        latest = {
+            "id": "other-turn" if condition == "different_turn" else "old-turn",
+            "status": "interrupted",
+            "startedAt": int(time.time() - machine.EXTERNAL_TTL - 60),
+        }
+        handle = SimpleNamespace(
+            using_daemon_proxy=True,
+            read_shared_thread_activity=AsyncMock(return_value=(
+                ("active", None) if condition == "active" else ("idle", latest)
+            )),
+            disconnect=AsyncMock(),
+        )
+        writer = ProcessIdentity(77, 456)
+        scan = HolderScan(
+            {sid: {writer}}, complete=condition != "incomplete",
+            passive_holders={sid: {writer}},
+            private_holders={sid: {writer}} if condition == "private" else {},
+        )
+        monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _: str(missing))
+        monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(rollout))
+        monkeypatch.setattr(machine, "_is_codex_session", AsyncMock(return_value=True))
+        monkeypatch.setattr(machine, "_codex_shared_control_for_wire", AsyncMock(return_value=handle))
+        monkeypatch.setattr(machine, "_probe_codex_holders", AsyncMock(return_value=scan))
+        monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+        monkeypatch.setattr(machine, "_list_codex_sessions", AsyncMock())
+        if watched:
+            await machine._watch_session(sid, sidebar=True)
+            watch = machine._watch[sid]
+            assert watch["seeded_external_turns"] == {"old-turn"}
+            watch["next_cold_activity_check"] = time.time() + 10.0
+
+        result = await machine._handle_migrate_session(_command(str(target)))
+
+        handle.disconnect.assert_awaited_once()
+        assert machine._ctx_by_sid(sid) is None
+        if condition == "idle":
+            assert isinstance(result, SessionMigrated)
+            assert result.previous_cwd == str(missing)
+            assert machine._codex_controls.get(sid).cwd_override == str(target)
+            assert [call.args for call in handle.read_shared_thread_activity.await_args_list] == [
+                (sid,), (sid,),
+            ]
+            if watched:
+                assert not watch["active_external_turns"]
+                assert any(isinstance(event, SessionActivity) and event.state == "idle"
+                           for event in transport.sent)
+        else:
+            assert result.code == ERR_BUSY
+            assert machine._codex_controls.get(sid).cwd_override is None
+            assert watch["active_external_turns"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("recovery", ["remount", "migrate", "busy"])
+def test_switch_keeps_unavailable_cwd_until_recovery(
+    monkeypatch, tmp_path, recovery,
 ):
     class FakeCodexHandle:
-        resumed_cwd = None
+        connect_calls = []
 
         def __init__(
             self,
@@ -883,7 +962,6 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
             self.shared_daemon_affinity = False
             self.using_daemon_proxy = False
             self.last_thread_status = None
-            self.connect_calls = []
             self.cwd_calls = []
 
         @property
@@ -898,7 +976,7 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
         async def connect(self, **kwargs):
             self.connect_calls.append(kwargs)
             self.thread_id = kwargs["resume_id"]
-            self.cwd = self.resumed_cwd or kwargs["cwd"]
+            self.cwd = kwargs["cwd"]
 
         async def set_cwd(self, cwd, *, reason="thread cwd update"):
             self.cwd_calls.append((cwd, reason))
@@ -915,11 +993,13 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
         missing_cwd = tmp_path / "deleted-migration"
         native_cwd.mkdir()
         default_cwd.mkdir()
-        machine, _ = _mk_machine()
+        machine, transport = _mk_machine()
         machine.cfg.cc_cwd = str(default_cwd)
-        machine._codex_controls.set_cwd_override(
-            thread_id, str(missing_cwd))
-        FakeCodexHandle.resumed_cwd = str(missing_cwd)
+        if recovery == "remount":
+            machine._codex_controls.set_cwd_override(thread_id, str(missing_cwd))
+        else:
+            monkeypatch.setattr(machine_module, "codex_exact_catalog_rows",
+                                lambda *_args, **_kwargs: [{"cwd": str(missing_cwd)}])
 
         monkeypatch.setattr(machine_module, "CodexHandle", FakeCodexHandle)
         monkeypatch.setattr(
@@ -947,6 +1027,50 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
         monkeypatch.setattr(
             machine, "_prime_codex_sidebar_watches", AsyncMock(side_effect=lambda _raw: None))
 
+        frames = await machine._handle_switch_session(SwitchSession(
+            session_id=thread_id, engine="codex", space="code", client_id="browser",
+        ))
+        snapshot, focus = frames
+        assert snapshot.cc_session_id == focus.session_id == thread_id
+        assert snapshot.cwd == focus.cwd == str(missing_cwd)
+        assert snapshot.control.write_state == "read_only"
+        assert "原工作目录暂不可用" in snapshot.control.reason
+        assert snapshot.to == focus.to == "browser"
+        assert transport.sent == [snapshot, focus]
+        assert machine._ctx_by_sid(thread_id) is None
+        assert FakeCodexHandle.connect_calls == []
+
+        if recovery == "remount":
+            assert machine._codex_controls.get(thread_id).cwd_override == str(missing_cwd)
+            missing_cwd.mkdir()
+            resumed_cwd = missing_cwd
+        else:
+            handle = SimpleNamespace(
+                read_shared_thread_activity=AsyncMock(return_value=(
+                    "active" if recovery == "busy" else "notLoaded", None)),
+                disconnect=AsyncMock(),
+            )
+            monkeypatch.setattr(machine, "_codex_shared_control_for_wire",
+                                AsyncMock(return_value=handle))
+            monkeypatch.setattr(machine, "_cold_codex_delete_blocked",
+                                AsyncMock(return_value=False))
+            monkeypatch.setattr(machine, "_is_codex_session", AsyncMock(return_value=True))
+            monkeypatch.setattr(machine, "_list_codex_sessions", AsyncMock())
+            result = await machine._handle_migrate_session(MigrateSession(
+                session_id=thread_id, cwd=str(native_cwd), request_id="migrate",
+            ))
+            assert FakeCodexHandle.connect_calls == []
+            handle.read_shared_thread_activity.assert_awaited_once_with(thread_id)
+            handle.disconnect.assert_awaited_once()
+            if recovery == "busy":
+                assert result.code == ERR_BUSY
+                assert machine._codex_controls.get(thread_id).cwd_override is None
+                return
+            assert result.session_id == thread_id
+            assert result.previous_cwd == str(missing_cwd)
+            assert result.cwd == str(native_cwd)
+            resumed_cwd = native_cwd
+
         ctx = await machine._spawn(
             resume_id=thread_id,
             engine="codex",
@@ -954,17 +1078,17 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
         )
 
         assert ctx is not None
-        assert ctx.cwd == str(native_cwd)
+        assert ctx.cwd == str(resumed_cwd)
         assert ctx.sdk.connect_calls == [{
             "resume_id": thread_id,
-            "cwd": str(native_cwd),
+            "cwd": str(resumed_cwd),
             "preserve_controls": False,
         }]
-        assert ctx.sdk.cwd_calls == [(
-            str(native_cwd),
-            "resume cwd reconciliation",
-        )]
-        assert machine._codex_controls.get(thread_id).cwd_override is None
+        assert ctx.sdk.cwd_calls == []
+        control = machine._session_control(ctx)
+        assert control.write_state == "writable"
+        assert control.revision > snapshot.control.revision
+        assert machine._codex_controls.get(thread_id).cwd_override == str(resumed_cwd)
 
         event = await machine._send_codex_session_list(
             SimpleNamespace(space="code", client_id="client-1"),
@@ -981,7 +1105,7 @@ def test_restart_clears_missing_override_before_runtime_and_sidebar_resume(
             }],
         )
 
-        assert event.sessions[0].cwd == ctx.cwd == str(native_cwd)
+        assert event.sessions[0].cwd == ctx.cwd == str(resumed_cwd)
 
     asyncio.run(run())
 
