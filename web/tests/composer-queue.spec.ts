@@ -418,6 +418,31 @@ test("new-chat controls retain private draft and attachments across login remoun
   await expect(page.locator(".attach-file")).toHaveCount(0);
   await expect(page.getByTestId("events")).toHaveText("[]");
 });
+for (const engine of ["claude", "codex"]) {
+  test(`${engine} side chat edits a previous message in its composer`, async ({ page }) => {
+    await page.goto(`${url}?side=1&edit-turn=1&engine=${engine}`);
+    const input = page.locator("[data-btw-composer]");
+    const events = page.getByTestId("events");
+    await input.fill("当前草稿");
+    await page.getByRole("button", { name: "编辑", exact: true }).click();
+    await expect(input).toHaveValue("之前发过的侧聊消息");
+    await expect(input).toBeFocused();
+    await expect(events).toHaveText("[]");
+
+    await input.fill("修改后的侧聊消息");
+    await input.press("Enter");
+    await expect(events).toHaveText(JSON.stringify([{ kind: "send", prompt: "修改后的侧聊消息" }]));
+    await expect(page.getByText("之前发过的侧聊消息", { exact: true })).toBeVisible();
+  });
+}
+
+test("read-only side chat hides the message edit action", async ({ page }) => {
+  await page.goto(`${url}?side=1&edit-turn=1&read-only=1`);
+  await expect(page.getByText("之前发过的侧聊消息", { exact: true })).toBeVisible();
+  await expect(page.locator("[data-btw-composer]")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "编辑", exact: true })).toHaveCount(0);
+});
+
 for (const side of [false, true]) {
   for (const engine of ["claude", "codex", "dsh"]) {
     test(`${engine} ${side ? "side" : "main"} composer queues only this Tab submission`, async ({ page }) => {

@@ -17,6 +17,7 @@ const work = params.has("work");
 const fresh = params.has("new");
 const voice = params.has("voice");
 const media = params.has("media");
+const editTurn = params.has("edit-turn");
 const ChatView = lazy(() => import("../../src/components/ChatView").then(({ ChatView }) => ({ default: ChatView })));
 const profiles = [
   { id: "cc_remote_work", allowed: true },
@@ -31,7 +32,7 @@ export function Fixture() {
   const [audioSource, setAudioSource] = useState("first");
   const draftKey = media ? composerDraftKey(mediaMachine, "code", "codex", fresh ? "new" : activeSid) : sid;
   const [visible, setVisible] = useState(true);
-  const [state, setState] = useState<State>(voice || media ? "idle" : "running");
+  const [state, setState] = useState<State>(voice || media || editTurn ? "idle" : "running");
   const [mediaTurn, setMediaTurn] = useState<Turn | null>(null);
   const [perm, setPerm] = useState(engine === "codex" ? "never" : work ? "acceptEdits" : "bypassPermissions");
   const [profile, setProfile] = useState<string | null>(work ? "cc_remote_work" : null);
@@ -73,6 +74,10 @@ export function Fixture() {
     onSetServiceTier: () => record("speed"), onSetAutoCompact: () => true,
   };
   const runtime = { ...createRuntime(), state, queue, model: "opus", effort: "high" };
+  if (editTurn) {
+    runtime.turns = [{ id: "edit-turn", prompt: "之前发过的侧聊消息", blocks: [], done: true }];
+    runtime.external = params.has("read-only");
+  }
   if (params.has("player")) return <>
     <button data-testid="swap-audio" onClick={() => setAudioSource("second")}>换源</button>
     <AudioMessageAttachment
