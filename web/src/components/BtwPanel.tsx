@@ -181,7 +181,7 @@ export function BtwPanel(props: Props) {
   const inputLockedRef = useRef(inputLocked);
   inputLockedRef.current = inputLocked;
   const awaitingFirstChat = !!p.opening && !p.sid;
-  const attachmentsLocked = inputLocked || awaitingFirstChat || !p.sid;
+  const composerDisabled = inputLocked || awaitingFirstChat || !p.sid;
   const activeTurnCandidates = activeTurnCandidateIds(
     turns,
     displayActiveTurnOwnerId(
@@ -250,6 +250,10 @@ export function BtwPanel(props: Props) {
       input: typeof next === "function" ? next(current.input) : next,
     }));
   }, [updateDraft]);
+  const editPrompt = useCallback((prompt: string) => {
+    updateDraft((current) => ({ ...current, input: prompt, pastes: [] }));
+    taRef.current?.focus({ preventScroll: true });
+  }, [updateDraft]);
   const clearDraft = useCallback(() => {
     updateDraft(() => ({ input: "", images: [], files: [], pastes: [] }));
   }, [updateDraft]);
@@ -300,7 +304,7 @@ export function BtwPanel(props: Props) {
   const onPickFiles = async (
     selected: FileList | File[] | null, clipboard?: ClipboardImport, paste?: PasteReceipt,
   ) => {
-    if (attachmentsLocked) return;
+    if (composerDisabled) return;
     if (importingRef.current) { flash("附件正在导入，请稍候"); return; }
     const targetKey = draftKeyRef.current;
     importingRef.current = true;
@@ -335,9 +339,9 @@ export function BtwPanel(props: Props) {
       setImporting(false);
     }
   };
-  const dragOver = useAttachmentDrop("btw", attachmentsLocked || importing, onPickFiles);
+  const dragOver = useAttachmentDrop("btw", composerDisabled || importing, onPickFiles);
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (attachmentsLocked) return;
+    if (composerDisabled) return;
     const clipboard = readClipboardImport(event.clipboardData, images.length + files.length);
     const paste = pasteGuard.capture(event.currentTarget, clipboard);
     const { text } = clipboard;
@@ -492,7 +496,7 @@ export function BtwPanel(props: Props) {
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "btw-send"
     + (stopping ? " interrupt" : "");
-  const sendDisabled = attachmentsLocked || importing
+  const sendDisabled = composerDisabled || importing
     || (!runtimeBusy && !hasContent)
     || isSettlingStopDisabled(submitState, hasContent);
 
@@ -582,7 +586,8 @@ export function BtwPanel(props: Props) {
             : <ChatView key={p.sid} ref={p.chatViewRef} sid={p.sid ?? null} turns={turns}
                 engine={p.engine}
                 activeTurnId={activeTurnId}
-                onEdit={() => {}} onGetDiff={() => {}}
+                onEdit={visible && !composerDisabled ? editPrompt : undefined}
+                onGetDiff={() => {}}
                 onOpenFile={p.onOpenFile}
                 imageAssets={p.imageAssets}
                 onLoadImage={visible ? p.onLoadImage : undefined}
@@ -672,7 +677,7 @@ export function BtwPanel(props: Props) {
                 }))}><Icon name="close" size={12} /></button>
             </span>)}
             <PasteCards pastes={pastes}
-              disabled={attachmentsLocked}
+              disabled={composerDisabled}
               onChange={(pastes) => updateDraft((current) => ({
                 ...current, pastes,
               }))} />
@@ -681,7 +686,7 @@ export function BtwPanel(props: Props) {
         <div className="btw-input-card">
           <div className="btw-input">
             <AttachmentPicker key={p.draftKey} onPick={onPickFiles}
-              disabled={attachmentsLocked || importing} />
+              disabled={composerDisabled || importing} />
             <textarea
               ref={taRef}
               data-btw-composer
@@ -692,7 +697,7 @@ export function BtwPanel(props: Props) {
                   ? "补充当前任务…"
                   : "问点什么")}
               rows={1}
-              disabled={inputLocked || awaitingFirstChat || !p.sid}
+              disabled={composerDisabled}
               onChange={(event) => {
                 setInput(event.target.value);
                 grow(event.target);
@@ -744,7 +749,7 @@ export function BtwPanel(props: Props) {
             disabled={inputLocked || busy || !p.sid}>{effortName ?? "强度读取中"}</button>
           {p.engine === "codex" && <SpeedPicker
             model={p.rt?.model} catalog={p.catalog} value={p.rt?.serviceTier}
-            scopeKey={p.sid ?? ""} disabled={attachmentsLocked}
+            scopeKey={p.sid ?? ""} disabled={composerDisabled}
             onRefresh={p.onRequestModels}
             onChange={(tier) => {
               if (!p.onSetServiceTier(tier)) flash("速度设置暂未发送，请稍后重试。");
