@@ -566,7 +566,8 @@ async def _serve_client_until_expiry(
     finally:
         if not guard_task.done():
             guard_task.cancel()
-        await asyncio.gather(guard_task, return_exceptions=True)
+        # Keep the ASGI task's cancellation reason intact while the guard exits.
+        await asyncio.shield(asyncio.gather(guard_task, return_exceptions=True))
 
 
 def create_app(
