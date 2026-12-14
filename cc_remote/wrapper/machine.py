@@ -14102,17 +14102,17 @@ class WrapperMachine:
         self,
         sid: str,
         *,
-        extra_handles: tuple[CodexHandle, ...] = (),
+        cold_control: CodexHandle | None = None,
     ) -> bool:
         """Atomically consume growth and refresh one owner before History/Query."""
         w = self._watch.get(sid)
         if not w or w.get("engine") != "codex":
             return False
         async with self._codex_watch_lock:
-            if extra_handles:
+            if cold_control is not None:
                 scan = await self._probe_codex_holders(
                     {sid: w["path"]},
-                    extra_handles=extra_handles,
+                    extra_handles=(cold_control,),
                 )
             else:
                 scan = await self._probe_codex_holders({sid: w["path"]})
@@ -14126,7 +14126,7 @@ class WrapperMachine:
             await self._poll_codex_watch(
                 sid, w, holders, time.time(), writers=writers,
                 private_holders=private_holders,
-                ownership_scan_complete=scan_complete)
+                ownership_scan_complete=scan_complete, cold_control=cold_control)
             return self._is_external(sid)
 
     @classmethod
@@ -14368,6 +14368,7 @@ class WrapperMachine:
         *, writers: Optional[set[ProcessIdentity]] = None,
         private_holders: Optional[set[ProcessIdentity]] = None,
         ownership_scan_complete: bool = True,
+        cold_control: CodexHandle | None = None,
     ) -> None:
         if writers is None:
             writers = set(holders)
@@ -14691,13 +14692,21 @@ class WrapperMachine:
         # A shared daemon holds idle rollouts open indefinitely. For a turn
         # known only from the initial tail, check its current native activity
         # before allowing a passive FD to keep the old start alive.
+        activity_sdk = sdk if shared_affinity else None
+        if ctx is None:
+            activity_sdk = cold_control
         cold_turn = next(iter(seeded.intersection(active)), None)
         cold_activity_cleared = False
-        if (cold_turn and shared_affinity and ownership_scan_complete
+        if (cold_turn and activity_sdk is not None and ownership_scan_complete
                 and not holders and not private_holders and not attribution_pending
-                and now >= w.get("next_cold_activity_check", 0.0)):
-            w["next_cold_activity_check"] = now + 10.0
-            if await self._codex_cold_turn_ended(sid, sdk, w["path"], st, cold_turn, now):
+                and (ctx is None or now >= w.get("next_cold_activity_check", 0.0))):
+            # A cold mutation already has a control connection and needs a
+            # fresh answer even if the former resident was recently polled.
+            if ctx is not None:
+                w["next_cold_activity_check"] = now + 10.0
+            if await self._codex_cold_turn_ended(
+                sid, activity_sdk, w["path"], st, cold_turn, now,
+            ):
                 active.pop(cold_turn, None)
                 seeded.discard(cold_turn)
                 cold_activity_cleared = True
@@ -32606,7 +32615,7 @@ class WrapperMachine:
         if watch is not None and watch.get("engine") == "codex":
             external = await self._prime_codex_ownership(
                 sid,
-                extra_handles=(own_handle,),
+                cold_control=own_handle,
             )
             watch = self._watch.get(sid)
             if watch is None or watch.get("engine") != "codex":

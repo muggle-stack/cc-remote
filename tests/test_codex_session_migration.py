@@ -2,6 +2,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,14 +16,16 @@ from cc_remote.protocol import (
     ERR_INTERNAL,
     ERR_INVALID_CWD,
     MigrateSession,
+    SessionActivity,
     SessionMigrated,
     SwitchSession,
     deserialize,
     is_downstream,
     serialize,
 )
+from cc_remote.wrapper.codex_external import HolderScan, ProcessIdentity
 from cc_remote.wrapper.codex_handle import CodexHandle
-from tests.test_codex_external import _RunTurnSdk
+from tests.test_codex_external import _RunTurnSdk, _event
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 
@@ -849,6 +852,80 @@ def test_codex_session_list_keeps_an_unavailable_cwd_override(
         assert event.sessions[0].cwd == str(missing)
         assert machine._codex_controls.get(
             "thread-1").cwd_override == str(missing)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("watched", "condition"), [
+    (False, "idle"),
+    (True, "idle"),
+    (True, "active"),
+    (True, "private"),
+    (True, "incomplete"),
+    (True, "different_turn"),
+])
+def test_migrate_unavailable_cwd_with_passive_writer(
+    monkeypatch, tmp_path, watched, condition,
+):
+    async def run():
+        sid = "thread-1"
+        missing = tmp_path / "unavailable"
+        target = tmp_path / "target"
+        target.mkdir()
+        rollout = tmp_path / "rollout.jsonl"
+        rollout.write_bytes(_event("task_started", "old-turn"))
+
+        machine, transport = _mk_machine()
+        latest = {
+            "id": "other-turn" if condition == "different_turn" else "old-turn",
+            "status": "interrupted",
+            "startedAt": int(time.time() - machine.EXTERNAL_TTL - 60),
+        }
+        handle = SimpleNamespace(
+            using_daemon_proxy=True,
+            read_shared_thread_activity=AsyncMock(return_value=(
+                ("active", None) if condition == "active" else ("idle", latest)
+            )),
+            disconnect=AsyncMock(),
+        )
+        writer = ProcessIdentity(77, 456)
+        scan = HolderScan(
+            {sid: {writer}}, complete=condition != "incomplete",
+            passive_holders={sid: {writer}},
+            private_holders={sid: {writer}} if condition == "private" else {},
+        )
+        monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _: str(missing))
+        monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(rollout))
+        monkeypatch.setattr(machine, "_is_codex_session", AsyncMock(return_value=True))
+        monkeypatch.setattr(machine, "_codex_shared_control_for_wire", AsyncMock(return_value=handle))
+        monkeypatch.setattr(machine, "_probe_codex_holders", AsyncMock(return_value=scan))
+        monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+        monkeypatch.setattr(machine, "_list_codex_sessions", AsyncMock())
+        if watched:
+            await machine._watch_session(sid, sidebar=True)
+            watch = machine._watch[sid]
+            assert watch["seeded_external_turns"] == {"old-turn"}
+            watch["next_cold_activity_check"] = time.time() + 10.0
+
+        result = await machine._handle_migrate_session(_command(str(target)))
+
+        handle.disconnect.assert_awaited_once()
+        assert machine._ctx_by_sid(sid) is None
+        if condition == "idle":
+            assert isinstance(result, SessionMigrated)
+            assert result.previous_cwd == str(missing)
+            assert machine._codex_controls.get(sid).cwd_override == str(target)
+            assert [call.args for call in handle.read_shared_thread_activity.await_args_list] == [
+                (sid,), (sid,),
+            ]
+            if watched:
+                assert not watch["active_external_turns"]
+                assert any(isinstance(event, SessionActivity) and event.state == "idle"
+                           for event in transport.sent)
+        else:
+            assert result.code == ERR_BUSY
+            assert machine._codex_controls.get(sid).cwd_override is None
+            assert watch["active_external_turns"]
 
     asyncio.run(run())
 

@@ -1114,8 +1114,8 @@ def test_parent_delete_rejects_active_cold_watched_descendant(
         }
         ownership_calls = []
 
-        async def prime_ownership(sid, *, extra_handles=()):
-            ownership_calls.append((sid, extra_handles))
+        async def prime_ownership(sid, *, cold_control=None):
+            ownership_calls.append((sid, cold_control))
             return False
 
         monkeypatch.setattr(
@@ -1131,8 +1131,8 @@ def test_parent_delete_rejects_active_cold_watched_descendant(
         assert root_handle.parent_calls == ["cold-child"]
         assert root_handle.calls == []
         assert ownership_calls == [
-            ("codex-thread", ()),
-            ("cold-child", (root_handle,)),
+            ("codex-thread", None),
+            ("cold-child", root_handle),
         ]
 
     asyncio.run(run())
@@ -1899,9 +1899,9 @@ def test_cold_codex_delete_rejects_active_watched_holder(
             lambda _sid: str(tmp_path),
         )
 
-        async def active_holder(sid, *, extra_handles=()):
+        async def active_holder(sid, *, cold_control=None):
             assert sid == "codex-thread"
-            assert extra_handles == (_ColdDeleteHandle.created[0],)
+            assert cold_control is _ColdDeleteHandle.created[0]
             watch = machine._watch[sid]
             watch["scan_complete"] = True
             watch["active_external_turns"] = {"turn-1": 1.0}

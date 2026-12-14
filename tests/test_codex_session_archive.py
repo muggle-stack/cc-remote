@@ -866,8 +866,8 @@ def test_cold_archive_honors_external_owner_from_existing_watch(monkeypatch):
             "active_external_turns": {},
         }
 
-        async def external_owner(_sid, *, extra_handles=()):
-            assert extra_handles == (handle,)
+        async def external_owner(_sid, *, cold_control=None):
+            assert cold_control is handle
             return True
 
         monkeypatch.setattr(
