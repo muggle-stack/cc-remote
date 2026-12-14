@@ -23,9 +23,9 @@ import { ScrollCoordinator } from "../src/scroll-coordinator.ts";
 import { updateTurnKeySnapshot } from "../src/virtual-turn-keys.ts";
 
 {
-  const long = { scrollHeight: 10_600, clientHeight: 600, scrollTop: 5_000 };
+  const long = { scrollHeight: 10_600, clientHeight: 600, scrollTop: 1_800 };
   assert.equal(shouldPrefetchOlderHistory(long, true, true), true);
-  assert.equal(shouldPrefetchOlderHistory({ ...long, scrollTop: 5_001 }, true, true), false);
+  assert.equal(shouldPrefetchOlderHistory({ ...long, scrollTop: 1_801 }, true, true), false);
   assert.equal(shouldPrefetchOlderHistory(long, false, true), false);
   assert.equal(shouldPrefetchOlderHistory(long, true, false), false);
   assert.equal(shouldPrefetchOlderHistory({ ...long, scrollHeight: 2_600, scrollTop: 1_100 }, true, true), true);

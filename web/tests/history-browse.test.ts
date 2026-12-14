@@ -24,6 +24,14 @@ import {
   installTurnDetailProjectionPage,
   nextAutoLoadDetailTurn,
 } from "../src/history-detail-projection.ts";
+import {
+  TURN_NAVIGATION_LATEST,
+  TurnNavigationIndex,
+  mergeTurnNavigationMarks,
+  turnNavigationMark,
+  turnNavigationPageCursor,
+  turnNavigationPageKey,
+} from "../src/turn-navigation.ts";
 import type { ProcessEvent, ServerEvent } from "../src/protocol.ts";
 import type { Turn } from "../src/reducer.ts";
 
@@ -1041,3 +1049,29 @@ assert.equal(cachedLatestRequiresLiveRuntime(
 assert.equal(markBrowseLatestDirty(dirty, {
   expectedScopeKey: scopeKey,
 }), dirty);
+
+const navigationIndex = new TurnNavigationIndex();
+const entry = (id: string) => ({ id, question: `prompt-${id}`, answer: `answer-${id}` });
+navigationIndex.install(scopeKey, "turn:4", [
+  { before: "turn:4", limit: 48, entries: [entry("turn:2"), entry("turn:3")] },
+  { before: "turn:2", limit: 48, entries: [entry("turn:1")] },
+]);
+const formerPageKey = turnNavigationPageKey("turn:4", 48);
+assert.equal(navigationIndex.newerPageKey(scopeKey, "turn:2"), formerPageKey);
+assert.equal(turnNavigationPageCursor(formerPageKey), "turn:4");
+assert.notEqual(formerPageKey, turnNavigationPageKey("turn:4"));
+assert.equal(navigationIndex.isComplete(scopeKey, "turn:5"), false);
+assert.deepEqual(navigationIndex.older(scopeKey, "turn:5").marks.map(mark => mark.id),
+  ["turn:1", "turn:2", "turn:3"], "rotating the live cursor keeps the previous index readable");
+navigationIndex.install(scopeKey, "turn:5", [
+  { before: "turn:5", limit: 48, entries: [entry("turn:3"), entry("turn:4")] },
+  { before: "turn:3", limit: 48, entries: [entry("turn:1"), entry("turn:2")] },
+]);
+assert.equal(navigationIndex.isComplete(scopeKey, "turn:5"), true);
+assert.equal(navigationIndex.newerPageKey(scopeKey, "turn:2"), formerPageKey);
+assert.equal(navigationIndex.newerPageKey(scopeKey, "turn:4"), TURN_NAVIGATION_LATEST);
+assert.deepEqual(mergeTurnNavigationMarks(navigationIndex.older(scopeKey, "turn:5").marks,
+  [turnNavigationMark(turn("turn:4"), null)!, turnNavigationMark(turn("turn:5"), null)!])
+  .map(mark => [mark.id, mark.before]), [
+  ["turn:1", "turn:3"], ["turn:2", "turn:3"], ["turn:3", "turn:5"], ["turn:4", null], ["turn:5", null],
+]);

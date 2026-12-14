@@ -427,6 +427,9 @@ body{
 .history-page-activity-spinner{ width:12px; height:12px; flex:none; border-radius:50%;
   border:1.5px solid var(--border-strong); border-top-color:var(--accent);
   animation:spin .72s linear infinite; }
+.history-older-gap{ pointer-events:none; align-items:center; opacity:0;
+  animation:history-gap-visible 1ms 240ms forwards; }
+@keyframes history-gap-visible{ to{ opacity:1; } }
 .scroll-bottom-wrap{ position:absolute; left:0; right:0; bottom:16px; display:flex; justify-content:center; pointer-events:none; z-index:5; }
 .scroll-bottom-btn{ pointer-events:auto; width:40px; height:40px; border-radius:50%; background:rgba(254,253,251,.72); backdrop-filter:blur(14px) saturate(1.4); -webkit-backdrop-filter:blur(14px) saturate(1.4); border:1px solid var(--border); box-shadow:var(--shadow); display:grid; place-items:center; color:var(--dim); transition:.16s; }
 :root[data-theme="dark"] .scroll-bottom-btn{ background:rgba(37,36,32,.72); }

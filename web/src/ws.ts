@@ -10,7 +10,7 @@ import { allowedDuringUpdate, isUpdateMaintenance } from "./update-maintenance.t
 // commands that target a session stamp `sid: focusedSid`.
 import type {
   AntigravityAuth, AntigravityAuthMethod, AntigravityConfigCategory, AskDismissAction, AutoCompactMode, DiffTheme, DshGoalAction, DshReadKind,
-  Engine, GetAntigravityQuota, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
+  Engine, GetAntigravityQuota, GetTurnNavigation, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
 } from "./protocol.ts";
 import {
   compareSessionControl,
@@ -1212,6 +1212,18 @@ export class RelayWs {
     if (revision) frame.revision = revision;
     if (before) frame.before = before;
     return this.send(frame);
+  }
+
+  sendGetTurnNavigation(
+    sessionId: string, revision: string, before: string, requestId: string,
+    cwd?: string, limit?: number,
+  ): boolean {
+    const frame: GetTurnNavigation = {
+      v: PROTOCOL_VERSION, type: "get_turn_navigation", session_id: sessionId,
+      client_id: this.clientId, revision, before, request_id: requestId, ts: nowTs(),
+      ...(cwd ? { cwd } : {}), ...(limit ? { limit } : {}),
+    };
+    return this.send({ ...frame });
   }
 
   sendGetAgentDetail(

@@ -25,7 +25,7 @@ from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, AcknowledgeCompletion, AnswerQuestion, AntigravityAuth, ArchiveSession,
     BackgroundProcessItem, DeleteSession,
     GetAgentDetail, GetAntigravityQuota, GetContext, GetEngineCapabilities, GetFilePreview,
-    GetHistory, GetHistoryImage, GetModels, GetTurnDetail, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
+    GetHistory, GetHistoryImage, GetModels, GetTurnDetail, GetTurnNavigation, Hello, Interrupt, ListSessions, NewSession, Query, RenameSession,
     SetAntigravityOption, Steer, SwitchSession,
     deserialize, serialize,
 )
@@ -836,7 +836,7 @@ async def test_gemini_history_replay_keeps_original_message_times(wire):
 
 @pytest.mark.asyncio
 async def test_cold_gemini_history_pages_and_details_use_only_local_transcript(wire, monkeypatch):
-    machine, _, runtime, client = wire
+    machine, transport, runtime, client = wire
     native_id = _KEEP_NATIVE_ID
     sid = f"agy@{native_id}"
     image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7lQAAAAASUVORK5CYII="
@@ -867,6 +867,22 @@ async def test_cold_gemini_history_pages_and_details_use_only_local_transcript(w
     older = await machine._handle(request.model_copy(update={"before": newest.oldest_id}))
     assert not older.has_more and older.revision == newest.revision
     assert [turn.prompt for turn in older.turns] == ["old question"]
+
+    navigation = GetTurnNavigation(
+        session_id=sid, request_id="navigation", client_id="browser",
+        revision=newest.revision, before=newest.oldest_id,
+    )
+    await machine._handle(navigation)
+    positions, done = transport.sent[-2:]
+    mark, = positions.page.entries
+    assert (mark.question, mark.answer) == ("old question", "old answer")
+    assert done.status == "complete" and done.generation == newest.generation
+    await machine._handle(navigation.model_copy(update={
+        "request_id": "seek", "limit": positions.page.limit,
+    }))
+    seek = transport.sent[-1]
+    assert seek.status == "history" and seek.history.revision == newest.revision
+    assert seek.history.turns[0].id == mark.id
 
     detail_cmd = GetTurnDetail(session_id=sid, turn_id=turn.id, revision=newest.revision, client_id="browser")
     detail = await machine._handle(detail_cmd)

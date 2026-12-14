@@ -105,6 +105,9 @@ from cc_remote.codex_profiles import (
     CodexProfileTopologyTransition,
 )
 from cc_remote.wrapper import claude_catalog
+from cc_remote.wrapper.history_navigation import (
+    HistoryNavigation, HistoryNavigationUnavailable,
+)
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
@@ -143,7 +146,8 @@ from cc_remote.protocol import (
     RateLimitUpdate, DiffReport, FilePreview,
     FileSaveResult, PreviewAsset,
     PreviewAuthorizationRequired, PreviewAuthorizationResult,
-    ConversationTurn, CodexTerminalFence, History, TurnDetail, AgentDetail,
+    ConversationTurn, CodexTerminalFence, History, GetHistory, TurnNavigation,
+    TurnDetail, AgentDetail,
     HistoryImage,
     HistoryInvalidated, ArtifactInvalidated, AskQuestion, AskUser, AskUserSync,
     AskUserClosed, AssistantMsgEnd,
@@ -2128,7 +2132,7 @@ class WrapperMachine:
     # These commands address a session through ``session_id`` instead.
     BTW_SESSION_COMMANDS = frozenset({
         "get_rewind_preview",
-        "get_history", "get_turn_detail", "get_agent_detail",
+        "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail",
         "get_history_image", "switch_session",
         "rename_session", "archive_session", "pin_session",
         "delete_work_session", "delete_session", "rollback_session",
@@ -2519,6 +2523,7 @@ class WrapperMachine:
         ] = {}
         self._history_refresh_dirty: set[tuple[str, str, int, str]] = set()
         self._finished_history_pages = HistoryPageCache()
+        self._history_navigation = HistoryNavigation()
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:
             self._turn_change_archive = TurnChangeArchive(cfg.state_dir)
@@ -4080,6 +4085,7 @@ class WrapperMachine:
 
     def _invalidate_history_pages(self, sid: str) -> None:
         self._finished_history_pages.invalidate(sid)
+        self._history_navigation.invalidate(sid)
         pending = self._history_page_prefetch
         if pending is not None and pending[0][0] == sid and not pending[1].done():
             try:
@@ -9798,6 +9804,7 @@ class WrapperMachine:
             if history_tasks:
                 await asyncio.gather(*history_tasks, return_exceptions=True)
             self._history_command_tasks.clear()
+            await self._history_navigation.close()
             if self._history_page_prefetch is not None:
                 self._history_page_prefetch[1].cancel()
                 await asyncio.gather(self._history_page_prefetch[1], return_exceptions=True)
@@ -12313,7 +12320,7 @@ class WrapperMachine:
             return
         # DSH streams/export packaging can wait on native I/O. Independent read
         # tasks keep focus/create commands and export cancellation responsive.
-        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_detail", "get_agent_detail", "get_turn_file_changes", "read_dsh", "download_dsh"}
+        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail", "get_turn_file_changes", "read_dsh", "download_dsh"}
                 or (cmd.type == "get_diff" and getattr(cmd, "turn_id", None))):
             self._start_history_command(cmd)
             return
@@ -16808,6 +16815,7 @@ class WrapperMachine:
         limit: int | None,
         _identity_retry: bool = True,
         _minimum_user_segments: dict[str, int] | None = None,
+        _index_only: bool = False,
     ) -> History:
         """Build one summary page from Codex's persisted app-server turns.
 
@@ -17034,9 +17042,21 @@ class WrapperMachine:
                         before=before,
                         limit=limit,
                         _identity_retry=False,
+                        **({"_index_only": True} if _index_only else {}),
                     )
                 raise OSError(
                     "Codex rollout identity changed during History read")
+
+        if _index_only:
+            # The prepared summary already restores source-proven steer
+            # segments. For marks, skip artifact, diff and process hydration.
+            return History(
+                session_id=sid, generation=self.instance_id, revision=revision,
+                detail="summary", before=before, oldest_id=page.oldest_id,
+                newest_id=page.newest_id, has_more=page.has_more,
+                authoritative=self._history_revision(sid) == revision,
+                turns=[ConversationTurn.model_validate(turn) for turn in page.turns],
+            )
 
         generated_image_turns: set[str] = set()
         if before is not None and source_path and source_before is not None:
@@ -17455,6 +17475,7 @@ class WrapperMachine:
         cwd: str | None,
         detail: str,
         _background: bool = False,
+        _index_only: bool = False,
     ) -> History:
         """Build one requester-neutral page shared by concurrent clients."""
         await self._watch_session(sid)
@@ -17504,8 +17525,10 @@ class WrapperMachine:
                 return await with_terminal_snapshot(history)
             try:
                 history = await self._build_official_codex_history(
-                    sid, before=before, limit=limit)
-                history = await self._annotate_timed_history(sid, history)
+                    sid, before=before, limit=limit,
+                    **({"_index_only": True} if _index_only else {}))
+                if not _index_only:
+                    history = await self._annotate_timed_history(sid, history)
                 if (
                     not _background and before is None
                     and history.authoritative is False
@@ -17730,6 +17753,73 @@ class WrapperMachine:
                 await dismiss()
         else:
             await dismiss()
+
+    async def _handle_get_turn_navigation(self, cmd) -> None:
+        if not cmd.client_id:
+            return
+        sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
+        envelope = dict(
+            sid=sid, session_id=sid, request_id=cmd.request_id,
+            revision=cmd.revision, generation=self.instance_id, to=cmd.client_id,
+            owner_id=cmd.owner_id,
+        )
+        dsh = self._dsh.targets(cmd)
+        gemini = self._antigravity.targets(cmd)
+        indexing = cmd.limit is None
+
+        async def read_page(before: str, limit: int) -> History:
+            if not (dsh or gemini):
+                read = self._read_requested_history if indexing else self._build_requested_history
+                options = {"_index_only": True} if indexing else {}
+                for _ in range(2):
+                    if self._history_revision(sid) != cmd.revision:
+                        raise HistoryNavigationUnavailable
+                    history = await read(
+                        sid, before=before, limit=limit, cwd=cmd.cwd, detail="summary",
+                        _background=True, **options,
+                    )
+                    # Resuming Claude can append a native record during this
+                    # read. Retry a sampled page once with the same cursor and
+                    # revision. A real history error or revision change still
+                    # requires the browser to refresh its index.
+                    if history.authoritative or history.error is not None or history.revision != cmd.revision:
+                        return history
+                return history
+            page_cmd = GetHistory(
+                session_id=sid, before=before, limit=limit, detail="summary",
+                client_id=cmd.client_id, owner_id=cmd.owner_id,
+            )
+            if dsh:
+                await self._dsh.connection()
+                return await self._dsh.handle_get_history(
+                    page_cmd, publish=False, index_only=indexing)
+            return await self._antigravity.handle_get_history(
+                page_cmd, publish=False, revision=cmd.revision)
+
+        try:
+            if cmd.limit is not None:
+                history = await read_page(cmd.before, cmd.limit)
+                if history.revision != cmd.revision or not history.authoritative or history.error:
+                    raise HistoryNavigationUnavailable
+                if not (dsh or gemini):
+                    await self._decorate_chat_media_history(sid, history)
+                    if self._history_revision(sid) != cmd.revision:
+                        raise HistoryNavigationUnavailable
+                await self.transport.send(TurnNavigation(
+                    **envelope, status="history", history=history))
+                return
+            pages = await self._history_navigation.read(
+                sid, cmd.revision, cmd.before, read_page)
+            if not (dsh or gemini) and self._history_revision(sid) != cmd.revision:
+                raise HistoryNavigationUnavailable
+        except Exception as exc:
+            log.info("history navigation unavailable", session_id=sid,
+                     error_type=type(exc).__name__)
+            await self.transport.send(TurnNavigation(**envelope, status="error"))
+            return
+        for page in pages:
+            await self.transport.send(TurnNavigation(**envelope, status="page", page=page))
+        await self.transport.send(TurnNavigation(**envelope, status="complete"))
 
     async def _handle_get_history(self, cmd) -> None:
         """Client opened a session: return its history as ONE bulk frame, routed to

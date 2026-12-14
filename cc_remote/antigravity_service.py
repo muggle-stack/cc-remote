@@ -326,6 +326,7 @@ class GeminiService:
         if self.machine._session_messages:
             await self.machine._session_messages.close()
         await self.machine._command_scheduler.close()
+        await self.machine._history_navigation.close()
         await self.machine._antigravity.close()
 
 

@@ -85,7 +85,6 @@ import {
   isAtLatestEdge,
   measureBottom,
   OlderHistoryLoadGate,
-  shouldAutoLoadOlderHistory,
   shouldPrefetchOlderHistory,
   shouldAutoLoadNewerHistory,
   ScrollFollowController,
@@ -207,6 +206,7 @@ interface HistoryPageRequestTransaction {
   before: string | null;
   windowEpoch: number;
   activityKey: number;
+  automatic: boolean;
 }
 
 interface HistoryViewportScopeTransition {
@@ -529,9 +529,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
   };
   const historyAnchorRef = useRef(new HistoryAnchorController());
+  const automaticHistoryGeneration = useRef<number | null>(null);
   const historyPageActivityRef = useRef(new HistoryPageActivityController());
   const [historyPageActivity, setHistoryPageActivity] =
     useState<HistoryPageActivity | null>(null);
+  const [failedOlderPage, setFailedOlderPage] = useState<{
+    scope: string;
+    before: string | null;
+  } | null>(null);
   const beginHistoryPageActivity = useCallback((
     input: Omit<HistoryPageActivity, "key">,
   ): HistoryPageActivity => {
@@ -545,6 +550,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     return true;
   }, []);
   const historyRequestRef = useRef<HistoryPageRequestTransaction | null>(null);
+  const prepareAutomaticPrepend = useRef<(next: HistoryViewportPresentation) => boolean>(() => false);
   const turnNodeRefs = useRef(new Map<string, HTMLDivElement>());
   const turnSizeObserverRef = useRef<ResizeObserver | null>(null);
   const textSelectionCandidateRef = useRef<TextSelectionCandidate | null>(null);
@@ -764,6 +770,19 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       setPresentedHistory(incoming);
       return;
     }
+    const request = historyRequestRef.current;
+    if (request?.automatic && request.authorityScope === incoming.authorityScope
+        && request.windowEpoch === presentedHistory.windowEpoch
+        && request.before === presentedHistory.cursor
+        && request.windowEpoch !== incoming.windowEpoch && request.before !== incoming.cursor
+        && prepareAutomaticPrepend.current(incoming)) {
+      // An older-page prepend affects only the space before the retained row.
+      // Commit it under the gesture lease; live-tail updates still wait.
+      pendingHistoryPresentationRef.current = null;
+      cancelSidebarPresentation();
+      setPresentedHistory(incoming);
+      return;
+    }
     if (historyViewportLeaseRef.current) {
       pendingHistoryPresentationRef.current = incoming;
       return;
@@ -811,6 +830,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const [activeHistoryGeneration, setActiveHistoryGeneration] = useState<number | null>(null);
   const [measurementBoundary, setMeasurementBoundary] =
     useState<RetainedMeasurementBoundary | null>(null);
+  const navigationBoundaryRef = useRef<RetainedMeasurementBoundary | null>(null);
   const readingPositionRef = useRef<ReadingPosition | null>(null);
   const [processDisclosureOpen, setProcessDisclosureOpen] = useState<
     Record<string, boolean>
@@ -841,6 +861,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         : "ready";
   const showOlderHistory = olderHistoryAvailability !== "unavailable";
   const canLoadOlder = olderHistoryAvailability === "ready";
+  const warmOlderRef = useRef(onPrefetchOlder);
+  warmOlderRef.current = onPrefetchOlder;
+  useEffect(() => {
+    if (visible && canLoadOlder && !historyRequestRef.current
+        && (!browseMode || automaticHistoryGeneration.current !== null)) {
+      warmOlderRef.current?.();
+    }
+  }, [visible, canLoadOlder, browseMode, scrollScope, historyCursor]);
   const deferredOlderIntentRef = useRef<{
     authorityScope: string;
     viewId: string;
@@ -1054,7 +1082,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     return node.getBoundingClientRect().top - el.getBoundingClientRect().top;
   }, []);
 
-  const restoreRetainedMeasurementBoundary = useCallback((): boolean => {
+  const restoreRetainedMeasurementBoundary = useCallback((duringLayout = false): boolean => {
     if (!visibleRef.current) return false;
     const boundary = retainedMeasurementBoundaryRef.current;
     const el = scrollRef.current;
@@ -1084,17 +1112,41 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     // already-clamped position would move the reading paragraph twice.
     const clampedDistance = delta != null && delta < 0 && el.scrollTop >= maxScrollTop - 0.5
       ? Math.max(0, lastScrollTopRef.current - maxScrollTop) : 0;
-    const nativeMotion = delta == null ? 0
+    let nativeMotion = delta == null ? 0
       : el.scrollTop + clampedDistance - lastScrollTopRef.current;
     if (delta != null) delta += clampedDistance;
     if (delta == null) {
+      const request = historyRequestRef.current;
+      const presented = presentedHistoryRef.current;
+      const committingOlderPage = request?.automatic
+        && request.authorityScope === presented.authorityScope
+        && request.windowEpoch !== presented.windowEpoch
+        && request.before !== presented.cursor;
+      const historyAnchor = historyAnchorRef.current.current();
+      const retainingAutomaticPage = historyAnchor?.phase === "applied"
+        && historyAnchor.generation === automaticHistoryGeneration.current;
+      const placingNavigationTurn = boundary != null && boundary === navigationBoundaryRef.current;
       if (!boundary || boundary.scope !== activeScrollScopeRef.current
-          || userScrollIntentRef.current || touchYRef.current !== null
-          || wheelGestureActiveRef.current
-          || scrollCoordinatorRef.current.isInteractionLocked()) return false;
+          || scrollCoordinatorRef.current.isInteractionLocked()
+          || (placingNavigationTurn && !duringLayout)
+          || (!committingOlderPage && !retainingAutomaticPage && !placingNavigationTurn && (userScrollIntentRef.current
+            || touchYRef.current !== null || wheelGestureActiveRef.current))) return false;
       const offset = measureTurnOffset(boundary.turnId);
       if (offset == null) return false;
       delta = offset - boundary.anchorOffset;
+      if (retainingAutomaticPage) {
+        // A late image/Markdown resize can land between native scroll events.
+        // Correct only the reflow component; the scroll delta still belongs to
+        // the reader, who can keep moving into the next prefetched page.
+        nativeMotion = el.scrollTop - lastScrollTopRef.current;
+        delta += nativeMotion;
+      }
+      if (placingNavigationTurn && (Math.abs(delta) <= 0.5
+          || (delta > 0 && el.scrollTop >= maxScrollTop - 0.5))) {
+        navigationBoundaryRef.current = null;
+        setMeasurementBoundary({ ...boundary, anchorOffset: offset });
+        return false;
+      }
     }
     if (Math.abs(delta) <= 0.5) return false;
     const previousTop = el.scrollTop;
@@ -1191,6 +1243,19 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     },
     [firstTurnId, historyTopInset, measureTurnOffset],
   );
+  prepareAutomaticPrepend.current = next => {
+    if (textSelectionRef.current?.dragging || touchOriginRef.current?.intent === "sidebar"
+        || scrollCoordinatorRef.current.isInteractionLocked()) return false;
+    const anchor = historyAnchorRef.current.current();
+    const point = anchor && captureHistoryBoundary();
+    if (!anchor || !point || !next.turns.some(turn => turn.id === point.anchorTurnId)
+        || !historyAnchorRef.current.rebasePending(anchor.generation, point)) return false;
+    setMeasurementBoundary({
+      scope: next.scope, sid, revision: historyRevision, viewId: resolvedHistoryViewId,
+      turnId: point.anchorTurnId, anchorOffset: point.anchorOffset,
+    });
+    return true;
+  };
 
   const clearHistoryRequestTimeout = useCallback((generation?: number) => {
     const pending = historyRequestTimeoutRef.current;
@@ -1205,6 +1270,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       historyAnchorRef.current.current()?.generation ?? null;
     const cancelled = historyAnchorRef.current.cancel(generation);
     if (!cancelled) return false;
+    if (automaticHistoryGeneration.current === activeGeneration) {
+      automaticHistoryGeneration.current = null;
+    }
     if (historyRevealRef.current?.generation === activeGeneration) {
       historyRevealRef.current = null;
     }
@@ -1672,7 +1740,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   // Cached-newer paging may append at the tail and evict rows at the head, so
   // it deliberately uses the same keyed measurement transaction as prepend.
   const doLoadPage = (
-    direction: HistoryPageDirection, trigger?: "button",
+    direction: HistoryPageDirection, trigger?: "button" | "automatic",
   ): boolean => {
     if (!visibleRef.current) return false;
     if (historyAnchorRef.current.current() || historyRequestRef.current) {
@@ -1710,6 +1778,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       completeHistoryLoadGates();
       return false;
     }
+    if (direction === "older") setFailedOlderPage(null);
     const requestGeneration = acceptance
         && Object.prototype.hasOwnProperty.call(acceptance, "generation")
       ? acceptance.generation ?? null
@@ -1741,6 +1810,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       before: direction === "older" ? historyCursor : null,
       windowEpoch: historyWindowEpoch,
       activityKey: activity.key,
+      automatic: trigger === "automatic",
     };
     historyRequestRef.current = request;
     if (historyViewportLeaseRef.current
@@ -1787,6 +1857,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         oldestTurnId: point.oldestTurnId,
         anchorOffset: point.anchorOffset,
       });
+      automaticHistoryGeneration.current = request.automatic ? generation : null;
       historyRevealRef.current = trigger === "button"
         && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
         ? { generation, authorityScope: requestAuthorityScope, target: null, position: null, step: 0 }
@@ -1816,6 +1887,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           || pending.activityKey !== activity.key) return;
       historyRequestTimeoutRef.current = null;
       historyRequestRef.current = null;
+      if (request.direction === "older") {
+        setFailedOlderPage({ scope: request.authorityScope, before: request.before });
+      }
       if (timeoutGeneration != null) cancelHistoryAnchor(timeoutGeneration);
       completeHistoryPageActivity(activity.key);
       completeHistoryLoadGates();
@@ -1897,9 +1971,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     stageDeferredOlderIntent, visible,
   ]);
 
-  // Scroll/touch events can repeat many times while a finger or wheel remains
-  // pinned at the top. Touch/wheel gates allow one request per gesture; plain
-  // scroll/keyboard events additionally use the visible boundary as their gate.
+  // Each accepted cursor can advance once. Legacy views that load at the very
+  // top still gate repeated requests by gesture.
   const maybeAutoLoadOlder = (
     movingTowardHistory: boolean,
     source: "touch" | "wheel" | "other",
@@ -1907,32 +1980,31 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const el = scrollRef.current;
     if (!el || !movingTowardHistory) return;
     const metrics = readScrollMetrics(el);
-    if (!historyRequestRef.current && !historyAnchorRef.current.current()
-        && shouldPrefetchOlderHistory(metrics, true, canLoadOlder)) {
-      onPrefetchOlder?.();
-    }
-    if (!isAtHistoryEdge(metrics)) return;
-    if (olderHistoryAvailability === "pending") {
+    if (isAtHistoryEdge(metrics) && olderHistoryAvailability === "pending") {
       stageDeferredOlderIntent(source);
       return;
     }
-    if (!shouldAutoLoadOlderHistory(
-      readScrollMetrics(el), true, canLoadOlder,
-    )) return;
+    const early = !!onPrefetchOlder;
+    const inRange = early ? shouldPrefetchOlderHistory(metrics, true, canLoadOlder)
+      : canLoadOlder && isAtHistoryEdge(metrics);
+    if (!inRange || historyRequestRef.current) return;
+    const anchor = historyAnchorRef.current.current();
+    if (anchor && (!early || anchor.phase !== "applied"
+        || anchor.generation !== automaticHistoryGeneration.current)) return;
     const boundary = [
       "older", incomingHistoryPresentation.authorityScope,
       sid ?? "", resolvedHistoryViewId, turns[0]?.id ?? "",
       turns.length, historyRevision ?? "", historyCursor ?? "", hasMore ? 1 : 0,
     ].join("\u0000");
-    if (source === "other" && autoLoadedBoundaryRef.current === boundary) return;
-    const gestureGate = source === "touch"
-      ? historyLoadGateRef.current
-      : source === "wheel" ? wheelHistoryLoadGateRef.current : null;
-    if (gestureGate && !gestureGate.acquire()) return;
-    if (doLoadMore()) {
+    if (autoLoadedBoundaryRef.current === boundary) return;
+    const gate = early || source === "other" ? null
+      : source === "touch" ? historyLoadGateRef.current : wheelHistoryLoadGateRef.current;
+    if (gate && !gate.acquire()) return;
+    if (anchor) cancelHistoryAnchor(anchor.generation);
+    if (doLoadPage("older", early ? "automatic" : undefined)) {
       autoLoadedBoundaryRef.current = boundary;
     } else {
-      gestureGate?.complete();
+      gate?.complete();
     }
   };
 
@@ -1968,7 +2040,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   // residual correction, not a frame loop: later renders write only when a
   // real row measurement changed the retained offset.
   useLayoutEffect(() => {
-    restoreRetainedMeasurementBoundary();
+    restoreRetainedMeasurementBoundary(true);
   });
 
   useLayoutEffect(() => {
@@ -1985,12 +2057,20 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         ? request.before !== historyCursor || !hasMore
         : request.windowEpoch !== historyWindowEpoch || !canLoadNewer
     );
-    if (requestScopeChanged || requestCompleted) {
+    const olderRequestFailed = !requestScopeChanged && request?.direction === "older"
+      && !requestCompleted && request.windowEpoch !== historyWindowEpoch;
+    if (requestScopeChanged || requestCompleted || olderRequestFailed) {
       historyRequestRef.current = null;
       clearHistoryRequestTimeout();
       completeHistoryPageActivity(request?.activityKey);
     }
     const anchor = historyAnchorRef.current.current();
+    if (olderRequestFailed) {
+      setFailedOlderPage({ scope: request.authorityScope, before: request.before });
+      cancelHistoryAnchor(anchor?.generation);
+      completeHistoryLoadGates();
+      return;
+    }
     if (!anchor) {
       if (requestScopeChanged || requestCompleted) completeHistoryLoadGates();
       return;
@@ -2324,7 +2404,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       navigationVerticalTouchRef.current = false;
       markUserScrollIntent("history");
       cancelHistoryAnchor();
-      setMeasurementBoundary(null);
+      readingPositionRef.current = null;
+      const boundary = {
+        scope: scrollScope, sid, revision: historyRevision, viewId: resolvedHistoryViewId,
+        turnId, anchorOffset: contentTopInset,
+      };
+      navigationBoundaryRef.current = boundary;
+      setMeasurementBoundary(boundary);
       pauseOutputFollow();
       applyingScrollCommandRef.current = true;
       try {
@@ -2357,6 +2443,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
 
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingReadingRestoreRef.current = undefined;
+    if (navigationBoundaryRef.current !== null) {
+      navigationBoundaryRef.current = null;
+      setMeasurementBoundary(null);
+    }
     const reveal = historyRevealRef.current;
     if (reveal) {
       historyRevealRef.current = null;
@@ -2501,7 +2591,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           currentHistoryAnchor.generation,
           userBoundary,
         );
-      } else if (postTouchMomentum) {
+      } else if (historyRequestRef.current?.automatic || postTouchMomentum) {
         if (userBoundary) historyAnchorRef.current.rebasePending(
           currentHistoryAnchor.generation,
           userBoundary,
@@ -3245,12 +3335,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           item.end > (virtualizer.scrollOffset ?? 0) + 8)?.index ?? -1];
   return (
     <div className={surface === "work" ? "thread-shell work-thread-shell" : "thread-shell"}>
-      {visibleHistoryPageActivity && (
+      {visibleHistoryPageActivity?.direction === "newer" && (
         <div className="history-page-activity"
           data-testid="history-page-activity" role="status" aria-live="polite">
           <span className="history-page-activity-spinner" aria-hidden="true" />
-          <span>{visibleHistoryPageActivity.direction === "older"
-            ? "正在加载更早历史…" : "正在加载更新历史…"}</span>
+          <span>正在加载更新历史…</span>
         </div>
       )}
       <div className={turnNavigator ? "thread-frame has-turn-navigation" : "thread-frame"}>
@@ -3276,6 +3365,12 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             height: `${virtualLeadingPad}px`,
             overflowAnchor: "none",
           }} />
+          {visibleHistoryPageActivity?.direction === "older" && (
+            <div className="load-more-wrap virtual-history-loader history-older-gap"
+              data-testid="history-page-activity" role="status" aria-label="正在加载更早历史">
+              <span className="history-page-activity-spinner" aria-hidden="true" />
+            </div>
+          )}
           {showOlderHistory
               && visibleHistoryPageActivity?.direction !== "older" && (
             <div className="load-more-wrap virtual-history-loader">
@@ -3284,7 +3379,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                     <button className="load-more-btn"
                       data-testid="load-older-history"
                       onClick={() => doLoadPage("older", "button")}>
-                      加载更早的历史
+                      {failedOlderPage?.scope === scopedPresentedHistory.authorityScope
+                        && failedOlderPage?.before === historyCursor
+                        ? "重试加载更早的历史" : "加载更早的历史"}
                     </button>
                   )
                 : (

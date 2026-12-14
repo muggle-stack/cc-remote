@@ -7447,6 +7447,7 @@ function reduceEvent(
     case "rewind_preview":
     case "queued_query_updated":
     case "history_image":
+    case "turn_navigation":
     case "session_forked":
     case "session_list_invalidated":
     case "hello":

@@ -28,6 +28,7 @@ from cc_remote.config import RelayConfig
 from cc_remote.log import logger
 from cc_remote.protocol import (
     CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
+    GetTurnNavigation, TurnNavigation, TURN_NAVIGATION_HEADER,
     PROTOCOL_VERSION, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
 )
@@ -616,6 +617,17 @@ class RelayHub:
                         message="wrapper is not connected",
                         request_id=getattr(msg, "request_id", None),
                         msg_id=getattr(msg, "msg_id", None),
+                    ))
+                except (SlowClientError, ConnectionError):
+                    return False
+                return True
+            if isinstance(msg, GetTurnNavigation) and (
+                getattr(wrapper, "headers", {}).get(TURN_NAVIGATION_HEADER.lower()) != "1"
+            ):
+                try:
+                    await conn.send(TurnNavigation(
+                        session_id=msg.session_id, request_id=msg.request_id,
+                        revision=msg.revision, status="unsupported",
                     ))
                 except (SlowClientError, ConnectionError):
                     return False

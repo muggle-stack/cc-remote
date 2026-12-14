@@ -28,10 +28,11 @@ from claude_agent_sdk.types import (
     UserMessage,
 )
 
+from cc_remote.media_upload import MEDIA_PROMPT_MARKER
 from cc_remote.protocol import (
     MAX_SAFE_WIRE_INTEGER,
     serialize, deserialize,
-    CodexTerminalFence, GetHistory, GetHistoryImage, GetTurnDetail, History,
+    CodexTerminalFence, GetHistory, GetHistoryImage, GetTurnDetail, GetTurnNavigation, History,
     HistoryImage,
     TurnDetail, HistoryInvalidated,
     BackgroundProcessSync,
@@ -66,6 +67,7 @@ from cc_remote.wrapper.history_store import (
     history_image_id,
     materialize_history_turns,
 )
+from cc_remote.wrapper.history_navigation import NAVIGATION_PAGE_TURNS
 from cc_remote.wrapper.session_ctx import ActiveTurnBinding
 from cc_remote.wrapper.stream import (
     StreamTranslator,
@@ -102,6 +104,107 @@ def _empty_summary_turn(
     if native_turn_id is not None:
         turn["forkPointId"] = native_turn_id
     return turn
+
+
+def test_turn_navigation_indexes_once_and_reads_only_the_selected_page(monkeypatch):
+    machine, transport = _mk_machine()
+    sid = "navigation-session"
+    revision = machine._history_revision(sid)
+    visible = _empty_summary_turn("old-question", client_message_id="optimistic")
+    media_suffix = MEDIA_PROMPT_MARKER + "1" * 32 + "\noriginal-images:0\nInternal details"
+    visible["prompt"] = "  Old question\n with whitespace" + media_suffix
+    visible["blocks"] = [
+        {"kind": "text", "channel": "final", "text": "Old answer"},
+        {"kind": "text", "channel": "final", "delivery": "async", "text": "Background reply"},
+    ]
+    attachment = _empty_summary_turn("attachment")
+    attachment["prompt"] = media_suffix.strip()
+
+    async def read(sid, *, before, limit, **kwargs):
+        assert limit == NAVIGATION_PAGE_TURNS
+        newest = before == "head"
+        return History(
+            session_id=sid, revision=revision, generation=machine.instance_id,
+            detail="summary", before=before, has_more=newest,
+            oldest_id="middle" if newest else "old-question",
+            turns=([{"id": "middle", "done": True}] if newest else [visible, attachment]),
+        )
+
+    index_read = AsyncMock(side_effect=read)
+    target_read = AsyncMock(side_effect=read)
+    monkeypatch.setattr(machine, "_read_requested_history", index_read)
+    monkeypatch.setattr(machine, "_build_requested_history", target_read)
+    command = GetTurnNavigation(
+        session_id=sid, client_id="browser", request_id="first", before="head",
+        revision=revision,
+    )
+
+    async def run():
+        await machine._handle(command)
+        first, older, done = transport.sent
+        assert first.page.before == "head" and first.page.entries == []
+        assert older.page.before == "middle"
+        assert older.page.entries[0].model_dump() == {
+            "id": "old-question", "client_msg_id": "optimistic",
+            "question": "Old question with whitespace", "answer": "Old answer",
+        }
+        assert older.page.entries[1].question == "图片或附件"
+        assert done.status == "complete"
+        assert all(message.to == "browser" and not is_downstream(message)
+                   for message in transport.sent)
+        assert index_read.await_count == 2
+        assert target_read.await_count == 0
+
+        await machine._handle(command.model_copy(update={"request_id": "reopen"}))
+        assert index_read.await_count == 2
+        await machine._handle(command.model_copy(update={
+            "request_id": "jump", "before": "middle", "limit": NAVIGATION_PAGE_TURNS,
+        }))
+        target = transport.sent[-1]
+        assert target.status == "history" and target.request_id == "jump"
+        assert [turn.id for turn in target.history.turns] == ["old-question", "attachment"]
+        assert target_read.await_count == 1
+        assert deserialize(serialize(target)) == target
+
+        machine._bump_history_revision(sid)
+        await machine._handle(command.model_copy(update={"request_id": "stale"}))
+        assert transport.sent[-1].status == "error"
+        assert index_read.await_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("indexing", [True, False])
+@pytest.mark.parametrize("changed_revision", [True, False])
+def test_turn_navigation_retries_sampled_page_only_with_current_revision(
+    monkeypatch, indexing, changed_revision,
+):
+    machine, transport = _mk_machine()
+    sid = "moving-history"
+    revision = machine._history_revision(sid)
+    page = History(
+        session_id=sid, revision=revision, detail="summary", before="head",
+        turns=[{**_empty_summary_turn("earlier"), "prompt": "An older question"}],
+    )
+
+    async def sampled(*args, **kwargs):
+        if read.await_count == 1:
+            if changed_revision:
+                machine._bump_history_revision(sid)
+            return page.model_copy(update={"authoritative": False})
+        return page
+
+    read = AsyncMock(side_effect=sampled)
+    reader = "_read_requested_history" if indexing else "_build_requested_history"
+    monkeypatch.setattr(machine, reader, read)
+    asyncio.run(machine._handle(GetTurnNavigation(
+        session_id=sid, revision=revision, before="head", request_id="current-read",
+        client_id="browser", limit=None if indexing else NAVIGATION_PAGE_TURNS,
+    )))
+    expected = ["error"] if changed_revision else ["page", "complete"] if indexing else ["history"]
+    assert [frame.status for frame in transport.sent] == expected
+    assert read.await_count == (1 if changed_revision else 2)
+    assert all(call.kwargs["before"] == "head" for call in read.await_args_list)
 
 
 def test_codex_process_clock_overlay_requires_exact_logical_and_native_owner(
