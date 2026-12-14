@@ -23,7 +23,7 @@ from cc_remote.protocol import (
     AgentDetail, BackgroundProcessItem, BackgroundProcessSync, AskQuestion, DshCommandInfo, DshCommandResult, DshGoal, DshState, Effort, EngineCapabilities, Error, FilePreview, FilesListed, History, HistoryImage, Model,
     Models, Perm, Query, SessionActivity, SessionFocus, SessionForked, SessionInfo,
     SessionList, SessionListInvalidated, StateEvent, TurnBinding, TurnDetail,
-    TurnEnd, TurnFileChanges, UserMsg,
+    TurnEnd, TurnFileChanges, TurnNavigation, UserMsg,
 )
 from cc_remote.log import logger
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
@@ -46,6 +46,7 @@ _COMMON = frozenset({
     "get_preview_asset", "authorize_preview", "get_diff", "get_turn_file_changes",
     "answer_question", "acknowledge_completion", "cancel_queued_query",
     "get_queued_query", "update_queued_query", "reorder_queued_queries", "query",
+    "get_turn_navigation",
     *_ARTIFACT_READS,
 })
 log = logger("dsh_runtime")
@@ -283,6 +284,11 @@ class DshRuntime:
                 authoritative=False, error=str(exc), to=cmd.client_id)
             await self.machine.transport.send(msg)
             return msg
+        if cmd.type == "get_turn_navigation":
+            msg = TurnNavigation(session_id=sid, sid=sid, to=cmd.client_id,
+                request_id=cmd.request_id, revision=cmd.revision, status="error")
+            await self.machine.transport.send(msg)
+            return msg
         if cmd.type == "get_history_image":
             msg = self.history_image_response(cmd, error=str(exc)[:512])
             await self.machine.transport.send(msg)
@@ -418,7 +424,7 @@ class DshRuntime:
         while len(self.fork_boundaries) > 8192:
             self.fork_boundaries.popitem(last=False)
 
-    async def handle_get_history(self, cmd, *, publish=True):
+    async def handle_get_history(self, cmd, *, publish=True, index_only=False):
         sid = cmd.session_id
         ctx = self.machine.sessions.get(sid)
         # A page may race live deltas. Its replacement fence covers only events
@@ -439,7 +445,7 @@ class DshRuntime:
         snapshot = self.sidechats.filter_snapshot(sid, snapshot)
         projection, frames = self._project(snapshot)
         changes = {}
-        for owner, reference in projection.change_refs.items():
+        for owner, reference in (() if index_only else projection.change_refs.items()):
             capture = getattr(cmd, "capture_changes", True)
             summary = await self.changes.capture(sid, owner, reference, read_native=capture)
             if summary is None and not capture and ctx:
@@ -449,7 +455,8 @@ class DshRuntime:
             changes[owner] = summary or {"revision": f"dsh-missing-{reference[0]}", "files": []}
             frames.append(TurnFileChanges(turn_id=owner, changes=changes[owner]))
         events = history_events(frames)
-        self._cache_history(sid, snapshot, projection, events)
+        if not index_only:
+            self._cache_history(sid, snapshot, projection, events)
         rows = list(materialize_history_turns(events, include_live_detail=True))
         owners = {frame.msg_id: frame.turn_id for frame in frames if isinstance(frame, TurnBinding)}
         for row in rows:
@@ -487,7 +494,7 @@ class DshRuntime:
         )
         if publish:
             await self.machine.transport.send(result)
-        if ctx:
+        if ctx and not index_only:
             await self.snapshot_projections(ctx, snapshot)
         return result
 

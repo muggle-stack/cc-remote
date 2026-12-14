@@ -26,7 +26,7 @@ from cc_remote.protocol import (
     EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm,
     ProcessEvent, ProcessStatus, Query, SessionActivity,
     SessionFocus, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
-    TurnBinding, TurnDetail, TurnSteered, TurnUsage, UserMsg,
+    TurnBinding, TurnDetail, TurnNavigation, TurnSteered, TurnUsage, UserMsg,
 )
 from cc_remote.session_messages import reference
 from cc_remote.wrapper.antigravity_client import (
@@ -74,6 +74,7 @@ _SUBAGENT_REFRESH_INTERVAL = 1.5
 _SUBAGENT_DISPATCH_TIMEOUT = 30
 _NEW_WORK = frozenset({"new_session", "query", "steer", "get_models", "antigravity_auth"})
 _COMMON = frozenset({
+    "get_turn_navigation",
     "hello", "ping", "list_dir", "answer_question",
     "acknowledge_completion", "cancel_queued_query", "get_queued_query", "update_queued_query",
     "reorder_queued_queries", "browse_files", "get_file_preview", "save_markdown",
@@ -370,6 +371,10 @@ class AntigravityRuntime:
             return await self.send(History(
                 session_id=sid, revision=self.machine.instance_id, detail=cmd.detail,
                 before=cmd.before, authoritative=False, error=str(exc), **target))
+        if cmd.type == "get_turn_navigation":
+            return await self.send(TurnNavigation(
+                session_id=sid, request_id=cmd.request_id, revision=cmd.revision,
+                status="unsupported" if exc.code == "service" else "error", **target))
         if cmd.type == "get_history_image":
             return await self.history_image(cmd, self.machine.instance_id, error=str(exc))
         if cmd.type == "get_turn_detail":
@@ -1913,8 +1918,8 @@ class AntigravityRuntime:
                 self.cached_history.popitem(last=False)
             return history, ctx
 
-    async def handle_get_history(self, cmd, *, publish=True):
-        handle, ctx = await self.history_source(cmd.session_id)
+    async def handle_get_history(self, cmd, *, publish=True, revision=None):
+        handle, ctx = await self.history_source(cmd.session_id, revision=revision)
         keys = list(handle.transcript.groups)
         if cmd.before is not None and cmd.before not in keys:
             raise AcpError("history_changed", "Gemini 历史已更新，请重新打开会话。")

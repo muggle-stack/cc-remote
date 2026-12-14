@@ -730,7 +730,7 @@ async function mockRightPanelRelay(
   page: import("@playwright/test").Page,
   { visible = false, retained = true, engine = "codex", seedTurns = [], parentSid = "layout-parent",
     secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
-    imageAssets = false, imageData, externalPreview, historyReply, listReply, capabilityReply,
+    imageAssets = false, imageData, externalPreview, historyReply, navigationReply, listReply, capabilityReply,
     holdSnapshot,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
@@ -748,6 +748,7 @@ async function mockRightPanelRelay(
     imageData?: { data: string; width: number; height: number };
     externalPreview?: "allow" | "replace";
     historyReply?: (command: Record<string, unknown>, machineId: string) => PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> | null;
+    navigationReply?: (command: Record<string, unknown>) => PanelRelayEvent[];
     listReply?: (command: Record<string, unknown>, machineId: string) => PanelRelayEvent | null | undefined;
     capabilityReply?: (command: Record<string, unknown>) => PanelRelayEvent | undefined;
     holdSnapshot?: (machineId: string) => boolean;
@@ -836,6 +837,13 @@ async function mockRightPanelRelay(
           revision: "layout-history", generation: "layout-generation",
           detail: "summary" as const, events: [], turns: seedTurns, has_more: false };
         if (response) emit(response);
+      } else if (command.type === "get_turn_navigation") {
+        const responses = navigationReply?.(command) ?? [{
+          type: "turn_navigation" as const, status: "unsupported" as const,
+          session_id: String(command.session_id), request_id: String(command.request_id),
+          revision: String(command.revision),
+        }];
+        for (const response of responses) emit(response);
       } else if (externalPreview && (command.type === "get_file_preview" || command.type === "get_preview_asset")) {
         const requestId = String(command.request_id);
         const path = String(command.path);
@@ -909,23 +917,49 @@ async function mockTurnNavigationRelay(page: import("@playwright/test").Page) {
       message_id: `nav-answer-${index + 1}`,
       text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(11)}` }],
   }));
-  function reply(before: string | undefined) {
+  function reply(before: string | undefined, limit = before ? 12 : 4) {
     const end = before ? turns.findIndex(turn => turn.id === before) : turns.length;
-    const start = Math.max(0, end - (before ? 12 : 4));
+    const start = Math.max(0, end - limit);
     return { type: "history" as const, sid, session_id: sid, revision: "layout-history",
       generation: "layout-generation", detail: "summary" as const, authoritative: true,
       events: [], before, turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0 };
   }
   let heldBefore: string | undefined;
+  let heldSeek: PanelRelayEvent | undefined;
   const relay = await mockRightPanelRelay(page, { retained: false,
-    historyReply: command => {
-      const before = command.before as string | undefined;
-      return before && before === heldBefore ? null : reply(before);
+    historyReply: command => reply(command.before as string | undefined),
+    navigationReply: command => {
+      const envelope = { type: "turn_navigation" as const, session_id: sid,
+        request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
+      const before = String(command.before);
+      if (typeof command.limit === "number") {
+        const result = { ...envelope, status: "history" as const,
+          history: { ...reply(before, command.limit), ts: 0, v: PROTOCOL_VERSION } };
+        if (heldBefore !== before) return [result];
+        heldSeek = result;
+        return [];
+      }
+      const pages: PanelRelayEvent[] = [];
+      for (let cursor: string | undefined = before; cursor;) {
+        const group = reply(cursor, 48);
+        pages.push({ ...envelope, status: "page", page: { before: cursor, limit: 48,
+          entries: group.turns.map(turn => ({ id: turn.id, question: turn.prompt,
+            answer: turn.blocks[0].text.slice(0, 110) })) } });
+        cursor = group.has_more ? group.oldest_id : undefined;
+      }
+      return [...pages, { ...envelope, status: "complete" }];
     },
   });
   return {
     hold: (before: string) => { heldBefore = before; },
-    deliver: (before: string) => relay.emit(reply(before)),
+    deliver: () => {
+      if (heldSeek) relay.emit(heldSeek);
+      heldBefore = undefined;
+      heldSeek = undefined;
+    },
+    indexRequests: () => relay.commands.filter(command => command.type === "get_turn_navigation" && !command.limit),
+    seeks: () => relay.commands.flatMap(command =>
+      command.type === "get_turn_navigation" && command.limit ? [command.before] : []),
     appendLive: () => {
       relay.emit({ type: "user_msg", sid, msg_id: "nav-live", prompt: "正在生成的新一轮" });
       relay.emit({ type: "delta", sid, message_id: "nav-live-answer", text: "定位到旧消息后收到的新输出。" });
@@ -962,7 +996,8 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
     el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
   const scrollTop = () => thread.evaluate(el => el.scrollTop);
   await expect(latestTick).toBeInViewport();
-  expect(relay.olderRequests()).toEqual([]);
+  await expect.poll(() => relay.indexRequests().length).toBe(1);
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
   if (!await shell.evaluate(el => el.classList.contains("sidebar-open"))) {
     await page.locator(".surface-head-title").click();
   }
@@ -975,7 +1010,7 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   await page.setViewportSize({ width: 1568, height: 940 });
   const beforeScroll = await scrollTop();
   await latestTick.hover();
-  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  await expect(rail.getByRole("status")).toHaveCount(0);
   await expect(rail.locator('.turn-navigation-strip[data-older="true"]')).toBeVisible();
   const card = rail.locator(".turn-navigation-card");
   await expect(card).toBeVisible();
@@ -993,24 +1028,23 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   });
   expect(visibleTicks).toBe(50);
   await page.screenshot({ path: testInfo.outputPath("turn-navigation-desktop.png"), animations: "disabled" });
-  await page.mouse.wheel(0, -600);
-  await expect.poll(() => relay.olderRequests().length).toBeGreaterThan(4);
-  expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
-  const targetTick = rail.getByRole("button", { name: "定位问题 72", exact: true });
   await track.hover();
-  await page.mouse.wheel(0, 1200);
-  await expect(targetTick).toBeInViewport();
-  relay.hold("nav-81");
-  const requestCount = relay.olderRequests().length;
-  await targetTick.click();
-  await expect.poll(() => relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+  await page.mouse.wheel(0, -2000);
   expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
-  await expect(thread.locator('[data-turn-id="nav-72"]')).toHaveCount(0);
-  relay.deliver("nav-81");
-  const target = thread.locator('[data-turn-id="nav-72"]');
+  const targetTick = rail.getByRole("button", { name: "定位问题 1", exact: true });
+  await expect(targetTick).toBeInViewport();
+  expect(relay.olderRequests()).toEqual(["nav-81"]);
+  expect(relay.indexRequests()).toHaveLength(1);
+  relay.hold("nav-33");
+  await targetTick.click();
+  await expect.poll(relay.seeks).toEqual(["nav-33"]);
+  expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
+  await expect(thread.locator('[data-turn-id="nav-1"]')).toHaveCount(0);
+  relay.deliver();
+  const target = thread.locator('[data-turn-id="nav-1"]');
   await expect(target).toHaveClass(/pinned-turn-highlight/);
   await expect(target).toBeInViewport();
-  expect(relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+  expect(relay.seeks()).toEqual(["nav-33"]);
   const selectedScroll = await scrollTop();
   relay.appendLive();
   await expect(thread.getByText("定位到旧消息后收到的新输出。")).toHaveCount(0);
@@ -1019,10 +1053,12 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   await expect(thread.getByText("定位到旧消息后收到的新输出。")).toBeInViewport();
   await targetTick.click();
   await expect(target).toHaveClass(/pinned-turn-highlight/);
+  await track.hover();
+  await page.mouse.wheel(0, 2000);
   await rail.getByRole("button", { name: "定位问题 83", exact: true }).click();
   await expect(thread.locator('[data-turn-id="nav-83"]')).toHaveClass(/pinned-turn-highlight/);
   await expect(thread.locator('[data-turn-id="nav-83"]')).toBeInViewport();
-  expect(relay.olderRequests().slice(requestCount)).toEqual(["nav-81"]);
+  expect(relay.seeks()).toEqual(["nav-33"]);
 });
 
 test("turn navigation mobile keeps the transcript full width and separates preview, pin and jump", async ({ page, isMobile, browserName }, testInfo) => {
@@ -1038,7 +1074,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
   await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
   await expect(rail).toBeHidden();
-  expect(relay.olderRequests()).toEqual([]);
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
   const readingGeometry = () => thread.evaluate(el => {
     const inner = el.querySelector(".thread-in")!;
     const rect = inner.getBoundingClientRect();
@@ -1050,7 +1086,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   await settings.tap();
   await page.getByRole("button", { name: "会话导航", exact: true }).tap();
   await expect(rail).toBeVisible();
-  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  await expect.poll(() => relay.indexRequests().length).toBe(1);
   expect(await readingGeometry()).toEqual(original);
   if (browserName === "chromium") {
     const track = rail.locator(".turn-navigation-track");
@@ -1065,8 +1101,8 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     for (let distance = 35; distance <= 315; distance += 35) await touch("touchMove", distance);
     await touch("touchEnd", 315);
     await cdp.detach();
-    await expect.poll(() => relay.olderRequests().length).toBeGreaterThan(4);
     await expect(rail.locator('.turn-navigation-strip[data-newer="true"]')).toBeVisible();
+    expect(relay.olderRequests()).toEqual(["nav-81"]);
     expect(await readingGeometry()).toEqual(original);
     // The native fling may reach different older rows depending on frame
     // delivery. Return to the newest end before tapping a fixed fixture row.
@@ -1164,8 +1200,7 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
     }
   };
   await positionForSwipe();
-  expect(relay.olderRequests()).toEqual([]);
-  relay.hold("nav-81");
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
   await swipe();
   await expect(nav).toHaveAttribute("data-touch-phase", "hint");
   await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
@@ -1180,8 +1215,7 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
   const card = nav.getByRole("button", { name: "跳到 定位问题 84", exact: true });
   await expect(card).toBeVisible();
   await expect(nav).toHaveAttribute("data-touch-phase", "active");
-  relay.deliver("nav-81");
-  await expect.poll(relay.olderRequests).toEqual(["nav-81", "nav-69", "nav-57", "nav-45"]);
+  expect(relay.indexRequests()).toHaveLength(1);
   await card.tap();
   await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
   await expect(thread.locator('[data-turn-id="nav-84"]')).toHaveClass(/pinned-turn-highlight/);
@@ -2531,7 +2565,7 @@ for (const engine of ["claude", "codex"] as const) {
 
 for (const engine of ["claude", "codex"] as const) {
   for (const pending of [false, true]) {
-    test(`history prefetch ${engine} keeps the reading window stable and shares ${pending ? "pending" : "ready"} pages`, async ({ page, isMobile }) => {
+    test(`history prefetch ${engine} prepends ahead of one continuous gesture with ${pending ? "pending" : "warmed"} data`, async ({ page, isMobile }) => {
       const turns = (start: number, count: number) => Array.from({ length: count }, (_, i) => ({
         id: `prefetch-${start + i}`, prompt: `Question ${start + i}`, done: true,
         blocks: [{ kind: "text" as const, message_id: `answer-${start + i}`,
@@ -2549,85 +2583,72 @@ for (const engine of ["claude", "codex"] as const) {
       const olderRequests = () => relay.commands.filter(c => c.type === "get_history" && c.before);
       await page.goto("/");
       const thread = page.locator(".pane .thread");
-      const scrollUp = async (ratio: number) => {
-        if (isMobile) {
-          await dispatchTouchPhase(page, "touchstart", 160);
-          await dispatchTouchPhase(page, "touchmove", 220);
-        } else {
-          await thread.dispatchEvent("wheel", { deltaY: -100 });
-        }
-        await thread.evaluate((el, ratio) => {
-          el.scrollTop = (el.scrollHeight - el.clientHeight) * ratio;
-          el.dispatchEvent(new Event("scroll"));
-        }, ratio);
-      };
       await expect(thread.locator('[data-turn-id="prefetch-24"]')).toBeAttached();
       await page.evaluate(() => document.fonts.ready);
       await waitForScrollIdle(page);
-      expect(olderRequests()).toHaveLength(0);
-      // Layout-driven movement alone must not fetch anything.
-      await thread.evaluate(el => {
-        el.scrollTop = (el.scrollHeight - el.clientHeight) * 0.65;
-        el.dispatchEvent(new Event("scroll"));
-      });
-      await waitForScrollIdle(page);
-      expect(olderRequests()).toHaveLength(0);
-      await scrollUp(0.45);
-      if (isMobile) await dispatchTouchPhase(page, "touchend", 220);
-      await expect.poll(() => olderRequests().length).toBe(1);
+      await expect.poll(olderRequests).toHaveLength(1);
       expect(olderRequests()[0]).toMatchObject({ before: "prefetch-21", limit: 12 });
+      // Start away from the boundary even when the mobile engine has not
+      // finished the initial virtualized scroll-to-tail.
+      await thread.evaluate(el => { el.scrollTop = 680; });
+      await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(300);
       await waitForScrollIdle(page);
-      const before = await thread.evaluate(el => ({ top: el.scrollTop, height: el.scrollHeight }));
+
       const respond = () => relay.emit({ ...base, before: "prefetch-21",
         turns: turns(9, 12), oldest_id: "prefetch-9" });
       if (!pending) respond();
-      await page.waitForTimeout(200);
-      const after = await thread.evaluate(el => ({ top: el.scrollTop, height: el.scrollHeight }));
-      expect(Math.abs(after.top - before.top)).toBeLessThan(2);
-      expect(after.height).toBe(before.height);
       await expect(thread.locator('[data-turn-id="prefetch-20"]')).toHaveCount(0);
-      await scrollUp(0);
-      const anchorTop = await thread.locator('[data-turn-id="prefetch-21"]').evaluate(el => el.getBoundingClientRect().top);
-      if (pending) { await page.waitForTimeout(150); respond(); }
-      if (isMobile) await dispatchTouchPhase(page, "touchend", 220);
-      await expect(thread.locator('[data-turn-id="prefetch-20"]')).toBeAttached();
-      await waitForScrollIdle(page);
-      expect(olderRequests()).toHaveLength(1);
-      const retainedTop = await thread.locator('[data-turn-id="prefetch-21"]').evaluate(el => el.getBoundingClientRect().top);
-      expect(Math.abs(retainedTop - anchorTop)).toBeLessThan(3);
-      await page.waitForTimeout(400);
-      expect(olderRequests(), "an arriving page must not recursively prefetch history").toHaveLength(1);
-      if (!pending) {
-        await scrollUp(0.45);
-        if (isMobile) await dispatchTouchPhase(page, "touchend", 220);
-        await expect.poll(() => olderRequests().length).toBe(2);
-        expect(olderRequests()[1]).toMatchObject({ before: "prefetch-9", limit: 12 });
-        relay.emit({ ...base, before: "prefetch-9", turns: turns(1, 8),
-          oldest_id: "prefetch-1", has_more: false });
-        await waitForScrollIdle(page);
-        await expect(thread.locator('[data-turn-id="prefetch-8"]')).toHaveCount(0);
-        await scrollUp(0);
-        const secondAnchor = await thread.locator('[data-turn-id="prefetch-9"]')
-          .evaluate(el => el.getBoundingClientRect().top);
-        const beforeGeometry = await thread.evaluate(el => ({
-          top: el.getBoundingClientRect().top, scroll: el.scrollTop,
-          height: el.scrollHeight,
-          row: el.querySelector('[data-turn-id="prefetch-9"]')?.getBoundingClientRect().toJSON(),
-        }));
-        if (isMobile) await dispatchTouchPhase(page, "touchend", 220);
-        await expect(thread.locator('[data-turn-id="prefetch-8"]')).toBeAttached();
-        await waitForScrollIdle(page);
-        const secondTop = await thread.locator('[data-turn-id="prefetch-9"]')
-          .evaluate(el => el.getBoundingClientRect().top);
-        const afterGeometry = await thread.evaluate(el => ({
-          top: el.getBoundingClientRect().top, scroll: el.scrollTop,
-          height: el.scrollHeight,
-          row: el.querySelector('[data-turn-id="prefetch-9"]')?.getBoundingClientRect().toJSON(),
-        }));
-        expect(Math.abs(secondTop - secondAnchor), JSON.stringify({ beforeGeometry, afterGeometry, secondAnchor, secondTop })).toBeLessThan(3);
-        expect(olderRequests()).toHaveLength(2);
-        await expect(thread.getByRole("button", { name: "加载更早的历史", exact: true })).toHaveCount(0);
+      const measurePoint = (id: string) => thread.locator(`[data-turn-id="${id}"]`)
+        .evaluate(el => el.getBoundingClientRect().top);
+      const moveUp = async (finger: number, top: number, id: string) => {
+        if (isMobile) await dispatchTouchPhase(page, "touchmove", finger);
+        else await thread.dispatchEvent("wheel", { deltaY: -120 });
+        return await thread.evaluate((el, { top, id }) => {
+          el.scrollTop = top;
+          const point = el.querySelector(`[data-turn-id="${id}"]`)!.getBoundingClientRect().top;
+          el.dispatchEvent(new Event("scroll"));
+          return point;
+        }, { top, id });
+      };
+
+      if (isMobile) await dispatchTouchPhase(page, "touchstart", 140);
+      const firstPoint = await moveUp(195, 160, "prefetch-21");
+      if (pending) {
+        await expect.poll(olderRequests).toHaveLength(1);
+        await expect(page.getByTestId("history-page-activity")).not.toBeInViewport();
+        respond();
       }
+      await expect(thread.locator('[data-turn-id="prefetch-20"]')).toBeAttached();
+      await expect.poll(async () => Math.abs(await measurePoint("prefetch-21") - firstPoint)).toBeLessThan(3);
+      await expect(page.getByTestId("history-page-activity")).toHaveCount(0);
+      await expect.poll(olderRequests).toHaveLength(2);
+      expect(olderRequests()[1]).toMatchObject({ before: "prefetch-9", limit: 12 });
+      await expect(thread.locator('[data-turn-id="prefetch-8"]')).toHaveCount(0);
+      const shift = await thread.evaluate(async el => {
+        const anchor = el.querySelector('[data-turn-id="prefetch-21"]')!;
+        const prior = anchor.getBoundingClientRect().top;
+        const older = el.querySelector<HTMLElement>('[data-turn-id="prefetch-20"]')!;
+        older.style.paddingTop = "180px";
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return Math.abs(anchor.getBoundingClientRect().top - prior);
+      });
+      expect(shift).toBeLessThan(3);
+
+      // Move the same gesture to the next boundary. A prepended page must
+      // release its transaction without waiting for wheel/touch release.
+      if (isMobile) await dispatchTouchPhase(page, "touchmove", 250);
+      else await thread.dispatchEvent("wheel", { deltaY: -600 });
+      await thread.evaluate(el => { el.scrollTop = 160; el.dispatchEvent(new Event("scroll")); });
+      await expect.poll(olderRequests).toHaveLength(2);
+      expect(olderRequests()[1]).toMatchObject({ before: "prefetch-9", limit: 12 });
+      const secondPoint = await measurePoint("prefetch-9");
+      relay.emit({ ...base, before: "prefetch-9", turns: turns(1, 8),
+        oldest_id: "prefetch-1", has_more: false });
+      await expect(thread.locator('[data-turn-id="prefetch-8"]')).toBeAttached();
+      await expect.poll(async () => Math.abs(await measurePoint("prefetch-9") - secondPoint)).toBeLessThan(3);
+      await expect(page.getByTestId("history-page-activity")).toHaveCount(0);
+      if (isMobile) await dispatchTouchPhase(page, "touchend", 250);
+      await expect(thread.getByRole("button", { name: "加载更早的历史", exact: true })).toHaveCount(0);
     });
   }
 }
@@ -11791,9 +11812,10 @@ test("a history page waits for the active touch to release before mounting", asy
   await dispatchTouchPhase(page, "touchmove", 220);
   await expect(page.getByTestId("load-count")).toHaveText("1");
   const pageActivity = page.getByTestId("history-page-activity");
-  await expect(pageActivity).toContainText("正在加载更早历史");
+  await expect(pageActivity).toHaveAttribute("aria-label", "正在加载更早历史");
+  await expect(pageActivity).toHaveClass(/history-older-gap/);
   await expect(pageActivity).toHaveCSS("pointer-events", "none");
-  await page.waitForTimeout(100);
+  await expect(pageActivity).toHaveCSS("opacity", "1");
   await expect(page.locator('[data-turn-id="n8"]')).toHaveCount(0);
   await expect(pageActivity).toBeVisible();
   const held = await readingAnchor(page);

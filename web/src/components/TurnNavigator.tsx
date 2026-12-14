@@ -22,6 +22,7 @@ export interface TurnNavigatorProps {
   scopeKey: string;
   marks: readonly TurnNavigationMark[];
   hasOlder: boolean;
+  paged: boolean;
   loading: boolean;
   error: boolean;
   onLoadOlder: () => void;
@@ -32,7 +33,7 @@ export interface TurnNavigatorProps {
   onClose: () => void;
 }
 
-export function TurnNavigator({ marks, hasOlder, loading, error, onLoadOlder, onJump, onPin,
+export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOlder, onJump, onPin,
   isPinned, activeId, mobileOpen, onClose, ref }: TurnNavigatorProps & {
     activeId?: string;
     ref?: Ref<TurnNavigatorHandle>;
@@ -156,9 +157,9 @@ export function TurnNavigator({ marks, hasOlder, loading, error, onLoadOlder, on
 
   useEffect(() => {
     const browsing = touchInput ? touchVisibility !== "hidden" : engaged;
-    if (browsing && trackRef.current?.clientHeight
+    if (paged && browsing && trackRef.current?.clientHeight
         && marks.length < MAX_VISIBLE && hasOlder && !loading && !error) onLoadOlder();
-  }, [engaged, touchInput, touchVisibility, marks.length, hasOlder, loading, error, onLoadOlder, position.height]);
+  }, [paged, engaged, touchInput, touchVisibility, marks.length, hasOlder, loading, error, onLoadOlder, position.height]);
 
   useEffect(() => {
     if (!peek && !mobileOpen && touchVisibility !== "active") return;
@@ -204,7 +205,7 @@ export function TurnNavigator({ marks, hasOlder, loading, error, onLoadOlder, on
     hideTouch();
     onClose();
   };
-  const loadOlder = () => { if (hasOlder && !loading) onLoadOlder(); };
+  const loadOlder = () => { if (paged && hasOlder && !loading && !error) onLoadOlder(); };
   const scroll = (event: UIEvent<HTMLDivElement>) => {
     const track = event.currentTarget;
     const towardOlder = track.scrollTop < (previous.current?.top ?? 0);
@@ -283,10 +284,10 @@ export function TurnNavigator({ marks, hasOlder, loading, error, onLoadOlder, on
           </div>
         </div>
       </div>
-      {loading && position.top <= ROW_HEIGHT && <span className="turn-navigation-status" role="status"
-        aria-label="正在加载更早的历史"><span className="process-spin" aria-hidden="true" /></span>}
-      {error && position.top <= ROW_HEIGHT && <button type="button" className="turn-navigation-status"
-        aria-label="重试加载更早的历史" title="重试加载更早的历史" onClick={loadOlder}><Icon name="refresh" size={14} /></button>}
+      {loading && (!paged || position.top <= ROW_HEIGHT) && <span className="turn-navigation-status" role="status"
+        aria-label="正在准备会话导航"><span className="process-spin" aria-hidden="true" /></span>}
+      {error && (!paged || position.top <= ROW_HEIGHT) && <button type="button" className="turn-navigation-status"
+        aria-label="重试会话导航" title="重试会话导航" onClick={onLoadOlder}><Icon name="refresh" size={14} /></button>}
     </div>
     {peek && <div className="turn-navigation-card" ref={cardRef}>
       <button type="button" className="turn-navigation-copy" onClick={() => jump(peek)}

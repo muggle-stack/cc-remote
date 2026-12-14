@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from cc_remote.protocol import (
-    DshState, GetContext, GetEngineCapabilities, GetHistory, GetHistoryImage, GetTurnDetail, Hello, ListSessions, Models, NewSession, Query, SetDshControl,
+    DshState, GetContext, GetEngineCapabilities, GetHistory, GetHistoryImage, GetTurnDetail, GetTurnNavigation, Hello, ListSessions, Models, NewSession, Query, SetDshControl,
     SwitchSession, TurnEnd, TurnResult, deserialize, is_downstream, serialize,
 )
 from cc_remote.wrapper.dsh_client import DshError
@@ -438,6 +438,38 @@ async def long_native_snapshot(client, *, completed=False, steps=64):
     snapshot["cursor"] = len(records) - 1
     snapshot["projections"]["asOfSeq"] = snapshot["cursor"]
     return snapshot
+
+
+@pytest.mark.asyncio
+async def test_turn_navigation_reads_dsh_history_without_attaching(monkeypatch):
+    machine, transport, runtime, client = setup_runtime()
+    sid = "dsh@session"
+    snapshot = await long_native_snapshot(client, completed=True, steps=1)
+    before = snapshot["cursor"] + 1
+
+    async def read_history(session_id, *, before_seq, max_messages):
+        assert session_id == sid and before_seq == before and max_messages == 100
+        return snapshot
+
+    monkeypatch.setattr(client, "history_snapshot", read_history)
+    command = GetTurnNavigation(
+        session_id=sid, client_id="viewer", request_id="index",
+        revision=machine.instance_id, before=f"dsh-seq-{before}",
+    )
+    await machine._handle(command)
+    positions, done = transport.sent
+    mark, = positions.page.entries
+    assert mark.question == "inspect the project"
+    assert mark.answer.endswith("inspection complete")
+    assert done.status == "complete" and not machine.sessions
+    await machine._handle(command.model_copy(update={
+        "request_id": "seek", "limit": positions.page.limit,
+    }))
+    seek = transport.sent[-1]
+    assert seek.status == "history" and seek.to == "viewer"
+    assert [turn.id for turn in seek.history.turns] == [mark.id]
+    assert not machine.sessions
+    await runtime.close()
 
 
 @pytest.mark.parametrize("truncated", [False, True])

@@ -15,7 +15,8 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, Hello, Interrupt, Query, SetEffort,
+    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
+    TURN_NAVIGATION_HEADER, TurnNavigation,
     deserialize, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
@@ -219,6 +220,11 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
 
+                browser.send_text(serialize(GetTurnNavigation(
+                    session_id="session", request_id="index", revision="rev", before="head")))
+                unavailable = deserialize(browser.receive_text())
+                assert isinstance(unavailable, TurnNavigation)
+                assert unavailable.status == "unsupported" and unavailable.request_id == "index"
                 browser.send_text(serialize(SetEffort(sid="session", effort="persistent")))
                 assert browser.receive_json()["code"] == "wrapper_upgrade_required"
                 browser.send_text(serialize(Query(
@@ -257,6 +263,38 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
             with client.websocket_connect(browser_url, headers=browser_headers) as browser:
                 browser.send_text(serialize(Hello(role="client", client_id="browser")))
                 assert wrapper.receive_json()["v"] == PROTOCOL_VERSION
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_turn_navigation_capability_routes_only_to_supporting_wrapper(tmp_path, monkeypatch, supported):
+    monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
+    cfg = _cfg(tmp_path)
+    headers = {"authorization": f"Bearer {cfg.wrapper_token}"}
+    if supported:
+        headers[TURN_NAVIGATION_HEADER] = "1"
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        with client.websocket_connect("/ws", headers=headers) as wrapper:
+            wrapper.send_text(serialize(Hello(role="wrapper", wrapper_generation="nav-gen")))
+            _wait_for_device_online(client, "default")
+            with client.websocket_connect("wss://remote.example/ws", headers={"origin": cfg.public_origin}) as browser:
+                browser.send_text(serialize(Hello(role="client", client_id="reader")))
+                assert wrapper.receive_json()["type"] == "hello"
+                browser.send_text(serialize(GetTurnNavigation(
+                    session_id="session", request_id="nav-id", revision="rev", before="head",
+                    client_id="spoofed-reader",
+                )))
+                if supported:
+                    received = deserialize(wrapper.receive_text())
+                    assert isinstance(received, GetTurnNavigation) and received.client_id == "reader"
+                    wrapper.send_text(serialize(TurnNavigation(
+                        session_id="session", request_id="nav-id", revision="rev", to="reader",
+                        status="complete", generation="nav-gen",
+                    )))
+                result = deserialize(browser.receive_text())
+                assert isinstance(result, TurnNavigation)
+                assert result.status == ("complete" if supported else "unsupported")
+                assert result.request_id == "nav-id"
 
 
 def test_browser_pairs_lists_renames_and_revokes_dynamic_wrapper(tmp_path):

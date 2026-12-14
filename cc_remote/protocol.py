@@ -2986,6 +2986,47 @@ class GetHistory(_Command):
     detail: Literal["summary", "full"] = "full"
 
 
+TURN_NAVIGATION_HEADER = "X-CC-Remote-Turn-Navigation"
+
+
+class GetTurnNavigation(_Command):
+    """Requester-scoped position index for the history older than ``before``."""
+    type: Literal["get_turn_navigation"] = "get_turn_navigation"
+    session_id: WireId
+    request_id: WireId
+    revision: WireId
+    before: WireId
+    cwd: Optional[str] = Field(default=None, max_length=4096)
+    limit: Optional[int] = Field(default=None, ge=1, le=200)  # seek one indexed page
+
+
+class TurnNavigationEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: WireId
+    client_msg_id: Optional[WireId] = None
+    question: str = Field(max_length=180)
+    answer: str = Field(max_length=320)
+
+
+class TurnNavigationPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    before: WireId
+    limit: int = Field(ge=1, le=200)
+    entries: list[TurnNavigationEntry] = Field(max_length=256)
+
+
+class TurnNavigation(_Base):
+    """A bounded piece of an index, sent newest-first, outside replay."""
+    type: Literal["turn_navigation"] = "turn_navigation"
+    session_id: WireId
+    request_id: WireId
+    revision: WireId
+    generation: Optional[WireId] = None
+    page: Optional[TurnNavigationPage] = None
+    history: Optional[History] = None
+    status: Literal["page", "complete", "history", "unsupported", "error"]
+
+
 class SessionMessageReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
     itemId: WireId
@@ -3547,6 +3588,8 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "get_preview_asset": GetPreviewAsset,
     "authorize_preview": AuthorizePreview,
     "get_history": GetHistory,
+    "get_turn_navigation": GetTurnNavigation,
+    "turn_navigation": TurnNavigation,
     "get_turn_detail": GetTurnDetail,
     "get_agent_detail": GetAgentDetail,
     "get_history_image": GetHistoryImage,

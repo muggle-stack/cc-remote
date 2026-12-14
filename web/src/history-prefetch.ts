@@ -8,8 +8,8 @@ import {
 
 /** One speculative summary page, scoped to the exact view that requested it.
  * Foreground reads still use HistoryRequestCoordinator, sharing an in-flight
- * prefetch rather than issuing another wire command. No timers or cascading
- * reads: only another upward gesture can request the next page. */
+ * prefetch rather than issuing another wire command. The viewport warms the
+ * next cursor after it attaches a page during upward browsing. */
 export class HistoryPagePrefetch {
   private entry: {
     key: string;

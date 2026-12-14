@@ -57,7 +57,7 @@ import {
 import type { Turn } from "./domain/conversation";
 import { matchesPinnedTurn, pinnedTurnsShortcut, samePinSource, usePinnedTurns, type PinnedTurn, type PinSource } from "./turn-pins";
 import { matchesNavigationTurn, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
-import { useTurnNavigation, type TurnNavigationSource } from "./use-turn-navigation";
+import { useTurnNavigation, type TurnNavigationResult, type TurnNavigationSource } from "./use-turn-navigation";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
 import { Icon } from "./icons";
@@ -160,7 +160,7 @@ import { matchesBtwRequest,
   type CodexWebSearchMode, type PermissionProfileInfo,
   type CodexServiceTier, type CollaborationModeName,
   type Engine, type Space,
-  type SessionControl, type History,
+  type SessionControl, type History, type TurnNavigation, type TurnNavigationPage,
   sessionControlLocksInput } from "./protocol";
 import type { AntigravityAuthMethod, EngineCapabilities, EngineCapabilityItem, EngineCapabilityKind, WorkArtifactInfo, WorkDashboard } from "./protocol";
 import { isAbsolutePreviewPath, isDevicePreviewArtifact, isMarkdownPath } from "./preview-path";
@@ -780,8 +780,10 @@ export default function App() {
   const capabilitiesScopeRef = useRef<SkillCatalogRequest | null>(null);
   const historyRequestsRef = useRef(new HistoryRequestCoordinator());
   const turnNavigationReads = useRef(new Map<string, (history: History | null) => void>());
+  const turnNavigationFrames = useRef(new Map<string, (frame: TurnNavigation | null) => void>());
   const clearTurnNavigationReads = useCallback(() => {
     for (const finish of turnNavigationReads.current.values()) finish(null);
+    for (const finish of turnNavigationFrames.current.values()) finish(null);
   }, []);
   const historyPrefetchRef = useRef<HistoryPagePrefetch | null>(null);
   const historyPrefetchLoaderRef = useRef<Promise<HistoryPagePrefetch> | null>(null);
@@ -1012,9 +1014,60 @@ export default function App() {
       resolveHistoryCwdHint(historySessionListsRef.current, sid),
     ), settleCancelledHistoryBrowse, requestOptions);
   }, [settleCancelledHistoryBrowse]);
+  const requestTurnNavigation = useCallback((
+    source: TurnNavigationSource, before: string, limit?: number,
+  ): Promise<{ index: TurnNavigationResult; history: History | null }> => {
+    const { sid, revision } = source.cacheScope;
+    const current = stateRef.current;
+    const runtime = current.runtimes[sid];
+    const failure = { index: { status: "error" } as const, history: null };
+    if (current.focusedSid !== sid || current.connState !== "connected" || !current.wrapperOnline
+        || !runtime || runtime.historyInvalidated || runtime.historyRevision !== revision
+        || runtime.historyGeneration !== source.generation
+        || isHistoryRecoveryPending(current.historyRecovery, sid)) return Promise.resolve(failure);
+    return new Promise(resolve => {
+      const id = uuid();
+      const pages: TurnNavigationPage[] = [];
+      const finish = (result: { index: TurnNavigationResult; history: History | null }) => {
+        window.clearTimeout(timer);
+        turnNavigationFrames.current.delete(id);
+        resolve(result);
+      };
+      const timer = window.setTimeout(() => finish(failure),
+        limit ? HISTORY_REQUEST_TIMEOUT_MS : 65_000);
+      turnNavigationFrames.current.set(id, frame => {
+        if (!frame || frame.session_id !== sid || frame.revision !== revision) {
+          finish(failure);
+          return;
+        }
+        if (frame.status === "unsupported") {
+          finish({ index: { status: "unsupported" }, history: null });
+          return;
+        }
+        if (source.generation && frame.generation !== source.generation) {
+          finish(failure);
+          return;
+        }
+        if (frame.status === "page" && frame.page && !limit) pages.push(frame.page);
+        else if (frame.status === "complete" && !limit) {
+          finish({ index: { status: "ready", pages }, history: null });
+        } else if (frame.status === "history" && frame.history?.before === before
+            && frame.history.session_id === sid && frame.history.revision === revision && limit) {
+          finish({ ...failure, history: frame.history });
+        } else {
+          finish(failure);
+        }
+      });
+      if (!wsRef.current?.sendGetTurnNavigation(sid, revision, before, id,
+        resolveHistoryCwdHint(historySessionListsRef.current, sid), limit)) finish(failure);
+    });
+  }, []);
+  const readTurnNavigationIndex = useCallback(async (source: TurnNavigationSource, before: string) =>
+    (await requestTurnNavigation(source, before)).index, [requestTurnNavigation]);
   const readTurnNavigationPage = useCallback((
-    source: TurnNavigationSource, before: string,
+    source: TurnNavigationSource, before: string, limit?: number,
   ): Promise<History | null> => {
+    if (limit) return requestTurnNavigation(source, before, limit).then(result => result.history);
     const { sid, revision } = source.cacheScope;
     const current = stateRef.current;
     const runtime = current.runtimes[sid];
@@ -1036,7 +1089,7 @@ export default function App() {
         sourcePageKey: null, cacheOnly: true, turnNavigationRequest: id,
       })) finish(null);
     });
-  }, [requestHistory]);
+  }, [requestHistory, requestTurnNavigation]);
   const settleTerminalHistoryRepair = useCallback((
     sid: string,
     causalKey: string,
@@ -1463,16 +1516,19 @@ export default function App() {
   const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
   const turnNavigationSource = useMemo<TurnNavigationSource | null>(() => {
     if (!authed || pinAccount === undefined || !visibleParentSid || visibleParentSid.startsWith("tmp-")
-        || !rt.historyRevision || rt.historyInvalidated || historyView.recovering) return null;
+        || !rt.historyRevision || rt.historyInvalidated) return null;
     const cacheScope = { machineId, space, engine: focusedEngine, sid: visibleParentSid, revision: rt.historyRevision };
     const scopeKey = historyPageCacheScopeKey(cacheScope);
     return { key: JSON.stringify([pinAccount, scopeKey, rt.historyGeneration]),
       scopeKey, cacheScope, generation: rt.historyGeneration };
   }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
-    rt.historyInvalidated, historyView.recovering, machineId, space, focusedEngine]);
+    rt.historyInvalidated, machineId, space, focusedEngine]);
   const turnNavigation = useTurnNavigation(turnNavigationSource,
     appearance.turnNavigation ? rt.turns : NO_NAVIGATION_TURNS,
-    rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current, readTurnNavigationPage);
+    rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current,
+    readTurnNavigationPage, readTurnNavigationIndex,
+    (appearance.turnNavigation || (!!pinJump && !pinJump.navigating && samePinSource(pinSource, pinJump.pin.source)))
+      && state.connState === "connected" && state.wrapperOnline && !historyView.recovering);
   const clearTurnNavigation = turnNavigation.clear;
   const turnNavigationKey = turnNavigationSource?.key;
   const turnNavigationKeyRef = useRef(turnNavigationKey);
@@ -2809,6 +2865,14 @@ export default function App() {
         },
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
+          if (msg.type === "turn_navigation") {
+            turnNavigationFrames.current.get(msg.request_id)?.(msg);
+            return;
+          }
+          if (msg.type === "error" && msg.request_id && turnNavigationFrames.current.has(msg.request_id)) {
+            turnNavigationFrames.current.get(msg.request_id)?.(null);
+            return;
+          }
           if (acceptGeminiQuota(ws, msg)) return;
           if (msg.type === "antigravity_auth_result") {
             setGeminiLogin(current => current?.device === machineId && current.request === msg.request_id
@@ -5374,6 +5438,7 @@ export default function App() {
     }
     if (!pinsShowing || !historyView.pagingReady || rt.loading || !rt.historyHeadKnown) return;
     if (revealIndexedPin(pinJump.pin)) return;
+    if (turnNavigation.loading) return;
     if (!pinJump.fromLatest && historyView.hasNewer) {
       returnToLatestHistory();
       setPinJump({ ...pinJump, fromLatest: true });
@@ -5388,16 +5453,17 @@ export default function App() {
     setPinJump(null);
     setPinNotice(historyView.hasMore ? "暂时无法加载历史，请重试" : "当前会话已找不到这轮问答");
   }, [authReady, authed, pinJump, pinSource, pinsShowing, historyView.turns, historyView.pagingReady,
-    historyView.hasNewer, historyView.hasMore, historyView.oldestId, rt.loading, rt.historyHeadKnown]);
+    historyView.hasNewer, historyView.hasMore, historyView.oldestId, rt.loading, rt.historyHeadKnown,
+    turnNavigation.loading]);
   useEffect(() => {
     if (!pinJump) return;
     const timer = window.setTimeout(() => {
       if (pinJump.navigating) cancelPendingNotificationTarget();
       else setPinJump(null);
       setPinNotice("定位原文超时，请重试");
-    }, HISTORY_REQUEST_TIMEOUT_MS + 1000);
+    }, turnNavigation.loading ? 66_000 : HISTORY_REQUEST_TIMEOUT_MS + 1000);
     return () => window.clearTimeout(timer);
-  }, [pinJump, cancelPendingNotificationTarget]);
+  }, [pinJump, cancelPendingNotificationTarget, turnNavigation.loading]);
 
   if (!authReady) {
     return <div className="login" aria-busy="true">正在连接中继…</div>;
@@ -5713,17 +5779,20 @@ export default function App() {
     };
   };
   const prefetchOlderHistoryPage = async () => {
-    // Only history readers need the speculative cache. Keep it off startup.
-    const current = stateRef.current;
+    const started = olderHistoryRequest();
+    if (!started) return;
     try {
       const cache = historyPrefetchRef.current ?? await (
         historyPrefetchLoaderRef.current ??= import("./history-prefetch")
           .then(({ HistoryPagePrefetch }) =>
             historyPrefetchRef.current = new HistoryPagePrefetch())
       );
-      if (stateRef.current !== current) return;
       const request = olderHistoryRequest();
-      if (!request || !cache.begin(request)) return;
+      if (!request || request.before !== started.before || request.sid !== started.sid
+          || request.revision !== started.revision || request.generation !== started.generation
+          || request.browse.scopeKey !== started.browse.scopeKey
+          || request.browse.windowEpoch !== started.browse.windowEpoch
+          || request.browse.viewId !== started.browse.viewId || !cache.begin(request)) return;
       requestHistory(request.sid, request.before, request.limit,
         request.generation, request.revision, request.browse);
     } catch {
@@ -7170,6 +7239,7 @@ export default function App() {
                 scopeKey: turnNavigationKey,
                 marks: turnNavigation.marks,
                 hasOlder: turnNavigation.hasOlder,
+                paged: turnNavigation.paged,
                 loading: turnNavigation.loading,
                 error: turnNavigation.error,
                 onLoadOlder: turnNavigation.loadOlder,
