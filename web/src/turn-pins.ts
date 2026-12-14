@@ -4,6 +4,7 @@ import type { Turn } from "./domain/conversation";
 import { finalTextBlocks } from "./process-blocks.ts";
 import type { Engine } from "./protocol";
 import type { NotificationRoute } from "./notification-route";
+import type { TurnIdentity } from "./turn-navigation.ts";
 
 const API = "/api/pinned-turns";
 const EMPTY: PinnedTurn[] = [];
@@ -47,12 +48,12 @@ export function samePinSource(left: NotificationRoute | null, right: Notificatio
     && left.space === right.space && left.session_id === right.session_id;
 }
 
-function turnIds(turn: Turn): string[] {
+function turnIds(turn: TurnIdentity): string[] {
   return [...new Set([turn.historyTurnId, turn.id, turn.clientMsgId]
     .filter((id): id is string => !!id))];
 }
 
-export function matchesPinnedTurn(pin: PinSnapshot, turn: Turn): boolean {
+export function matchesPinnedTurn(pin: PinSnapshot, turn: TurnIdentity): boolean {
   return turnIds(turn).some(id => pin.ids.includes(id));
 }
 
@@ -397,7 +398,7 @@ export function usePinnedTurns(account: string | null | undefined, source: PinSo
 
   return {
     pins: current, reload, remove,
-    isPinned: (turn: Turn) => sourcePins.some(pin => matchesPinnedTurn(pin, turn)),
+    isPinned: (turn: TurnIdentity) => sourcePins.some(pin => matchesPinnedTurn(pin, turn)),
     ready: !!scope && saved?.scope === scope,
     loading: !!scope && saved?.scope !== scope && failure?.scope !== scope,
     error: failure?.scope === scope ? failure?.text ?? ""

@@ -27,6 +27,7 @@ interface Props {
   onOpenUsageActivity: () => void;
   onOpenBtw?: () => void;
   onOpenPins?: () => void;
+  onOpenTurnNavigation?: () => void;
   pinnedTurnCount?: number;
   onOpenViewer?: () => void;
   onOpenDshTools?: () => void;
@@ -64,6 +65,7 @@ export function HeaderMenu({
   onOpenUsageActivity,
   onOpenBtw,
   onOpenPins,
+  onOpenTurnNavigation,
   pinnedTurnCount = 0,
   onOpenViewer,
   onOpenFiles,
@@ -201,6 +203,15 @@ export function HeaderMenu({
                   <Icon name="pin" size={18} />
                   <b>置顶问答</b>
                   {pinnedTurnCount > 0 && <span className="header-menu-count" aria-hidden="true">{pinnedTurnCount}</span>}
+                  <Icon name="chevron-right" size={16} />
+                </button>}
+                {onOpenTurnNavigation && <button type="button" className="header-menu-item header-menu-turn-navigation"
+                  onClick={() => {
+                    close();
+                    onOpenTurnNavigation();
+                  }}>
+                  <Icon name="history" size={18} />
+                  <b>会话导航</b>
                   <Icon name="chevron-right" size={16} />
                 </button>}
                 {onOpenViewer && <button ref={onOpenBtw || onOpenPins ? undefined : firstRef} type="button" className="header-menu-item" onClick={() => {

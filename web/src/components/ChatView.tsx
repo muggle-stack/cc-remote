@@ -34,6 +34,8 @@ import { ENGINE_LABELS, type Space } from "../protocol";
 import type { SessionMessageNavigation } from "../session-messages";
 import type { LoadTurnFilePage } from "../turn-file-pages";
 import { MessageBlock } from "./MessageBlock";
+import { canonicalTurnId } from "../history-browse";
+import { TurnNavigator, type TurnNavigatorProps } from "./TurnNavigator";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
@@ -408,7 +410,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ambiguousActiveTurnIds: incomingAmbiguousActiveTurnIds = NO_AMBIGUOUS_TURN_IDS,
   sessionRunning: incomingSessionRunning = false,
   initialReadingState, onReadingStateSave,
-  surface = "code", voiceSpeech }: {
+  surface = "code", voiceSpeech, turnNavigator }: {
   ref?: Ref<ChatViewHandle>;
   sessionLink?: SessionMessageNavigation["sessionLink"];
   onOpenSession?: (nativeId: string) => void;
@@ -417,6 +419,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   sid: string | null;
   machineId?: string;
   turns: Turn[];
+  turnNavigator?: TurnNavigatorProps;
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
@@ -3222,6 +3225,12 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     );
   }
 
+  const navigationTurn = !turnNavigator ? undefined
+    : pinnedTurnHighlight?.scope === scrollScope
+      ? turns.find(turn => turn.id === pinnedTurnHighlight.id)
+      : scrollState.atBottom && !browseMode ? turns.at(-1)
+        : turns[measuredVirtualItems.find(item =>
+          item.end > (virtualizer.scrollOffset ?? 0) + 8)?.index ?? -1];
   return (
     <div className={surface === "work" ? "thread-shell work-thread-shell" : "thread-shell"}>
       {visibleHistoryPageActivity && (
@@ -3232,7 +3241,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             ? "正在加载更早历史…" : "正在加载更新历史…"}</span>
         </div>
       )}
-      <div className="thread-frame">
+      <div className={turnNavigator ? "thread-frame has-turn-navigation" : "thread-frame"}>
         {/* Native keyboard scrolling must target this surface, not document.body. */}
         <div className="thread" ref={scrollRef} tabIndex={0}
         role="region" aria-label="对话记录"
@@ -3821,6 +3830,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           )}
         </div>
         </div>
+        {turnNavigator && <TurnNavigator key={turnNavigator.scopeKey} {...turnNavigator}
+          activeId={navigationTurn ? canonicalTurnId(navigationTurn) : undefined} />}
         {(browseMode || (!scrollState.atBottom
           && (!scrollState.followOutput || !scrollState.nearBottom))) && (
           <div className="scroll-bottom-wrap">
