@@ -1,5 +1,5 @@
 import { ENGINE_LABELS, isCodeOnlyEngine } from "../protocol";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent } from "react";
 import type { ClaudeProfileInfo, CodexProfileInfo, Engine, SessionInfo, Space, State } from "../protocol";
 import type { CompletionBadgeKind } from "../completion-badges";
 import type { SessionLayout } from "../appearance";
@@ -10,6 +10,7 @@ const NO_ACCOUNT_PROFILES: never[] = [];
 import {
   compareSessionsByActivity,
   orderCodeDirectoryGroups,
+  sessionActivityTime,
   visibleDirectorySessions,
 } from "../session-order";
 import {
@@ -87,9 +88,75 @@ function sessionDateGroup(value?: string | null): { key: string; label: string }
   return { key: "older", label: "更早" };
 }
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const RECENT_WINDOW_MS = 7 * DAY_MS;
+const recentTimeFormat = new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" });
+
+function sessionTitle(session: SessionInfo): string {
+  return session.summary || session.first_prompt?.slice(0, 40) || session.session_id.slice(0, 8);
+}
+
+function recentActivityLabel(activity: number, now: number): string {
+  const age = now - activity;
+  if (age < MINUTE_MS) return "刚刚";
+  if (age < HOUR_MS) return recentTimeFormat.format(-Math.floor(age / MINUTE_MS), "minute");
+  if (age < DAY_MS) return recentTimeFormat.format(-Math.floor(age / HOUR_MS), "hour");
+  return recentTimeFormat.format(-Math.floor(age / DAY_MS), "day");
+}
+
+function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSelect }: {
+  sidebarOpen: boolean;
+  scopeKey: string;
+  sessions: SessionInfo[];
+  activeSessionId: string | null;
+  onSelect: (session: SessionInfo) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const listId = useId();
+  const recent = useMemo(() => sessions.filter((session) => session.tag !== "archived"
+    && sessionActivityTime(session.last_modified) >= now - RECENT_WINDOW_MS)
+    .sort(compareSessionsByActivity), [sessions, now]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const refresh = () => setNow(Date.now());
+    refresh();
+    const timer = window.setInterval(refresh, MINUTE_MS);
+    return () => window.clearInterval(timer);
+  }, [sidebarOpen]);
+
+  return <>
+    <button type="button" className="s-recent-toggle" aria-label={`Recent，${recent.length} 个会话`}
+      aria-expanded={expanded} aria-controls={expanded ? listId : undefined}
+      onClick={() => { setNow(Date.now()); setExpanded((value) => !value); }}>
+      <Icon name="clock" size={16} />
+      Recent
+      <span className="s-recent-count">{recent.length}</span>
+      <Icon name="chev" size={15} />
+    </button>
+    {expanded && <ul key={scopeKey} id={listId} className="s-recent-list" role="list" aria-label="最近 7 天的会话">
+      {recent.map((session) => (
+        <li key={session.session_id}>
+          <button type="button" className="s-recent-item" onClick={() => onSelect(session)}
+            aria-current={session.session_id === activeSessionId ? "true" : undefined}>
+            <span className="s-recent-title" title={session.summary || session.first_prompt || session.session_id}>
+              {sessionTitle(session)}
+            </span>
+            <span className="scard-time">{recentActivityLabel(sessionActivityTime(session.last_modified), now)}</span>
+          </button>
+        </li>
+      ))}
+      {recent.length === 0 && <li className="s-recent-empty">最近 7 天暂无会话</li>}
+    </ul>}
+  </>;
+}
+
 export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, onDshSearch,
-  profileScopeKey, machineId, claudeProfiles = [], defaultClaudeProfileId,
-  codexProfiles = [], defaultCodexProfileId,
+  profileScopeKey, machineId, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
+  codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose, onOpenChange,
   onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate, onDirectoryAction }: Props) {
@@ -131,32 +198,28 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     ));
   };
 
-  const profilePresentationFor = (session: SessionInfo) =>
+  const profilePresentationFor = useCallback((session: SessionInfo) =>
     codexProfilePresentation(
       accountProfiles,
       defaultAccountProfileId,
       engine === "codex"
         ? session.codex_profile_id : session.claude_profile_id,
-    );
+    ), [accountProfiles, defaultAccountProfileId, engine]);
   const filter = q.toLowerCase();
-  const matches = (s: SessionInfo) => {
-    const profilePresentation = profilePresentationFor(s);
-    return (
-      (!showProfileManagement
-        || profileFilter === "all"
-        || (engine === "codex"
-          ? s.codex_profile_id : s.claude_profile_id) === profileFilter)
-      && (!filter
-        || (s.summary || "").toLowerCase().includes(filter)
-        || (s.first_prompt || "").toLowerCase().includes(filter)
-        || (s.cwd || "").toLowerCase().includes(filter)
-        || (s.claude_profile_label || "").toLowerCase().includes(filter)
-        || (s.codex_profile_label || "").toLowerCase().includes(filter)
-        || (profilePresentation?.fullLabel ?? "").toLowerCase().includes(filter)
-        || (s.native_session_id || s.session_id).toLowerCase().includes(filter))
-    );
-  };
-  const filtered = sessions.filter(matches);
+  const filtered = useMemo(() => sessions.filter((s) => (
+    (!showProfileManagement
+      || profileFilter === "all"
+      || (engine === "codex"
+        ? s.codex_profile_id : s.claude_profile_id) === profileFilter)
+    && (!filter
+      || (s.summary || "").toLowerCase().includes(filter)
+      || (s.first_prompt || "").toLowerCase().includes(filter)
+      || (s.cwd || "").toLowerCase().includes(filter)
+      || (s.claude_profile_label || "").toLowerCase().includes(filter)
+      || (s.codex_profile_label || "").toLowerCase().includes(filter)
+      || (profilePresentationFor(s)?.fullLabel ?? "").toLowerCase().includes(filter)
+      || (s.native_session_id || s.session_id).toLowerCase().includes(filter))
+  )), [sessions, showProfileManagement, engine, profileFilter, filter, profilePresentationFor]);
   const archived = filtered.filter((s) => s.tag === "archived");
   const active = filtered.filter((s) => s.tag !== "archived");
   const pinned = active.filter((s) => s.pinned).sort(compareSessionsByActivity);
@@ -282,6 +345,12 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     if (dx > 10 || dy > 10) cancelPress();
   };
 
+  const selectSession = (session: SessionInfo) => {
+    if (onSelect(session.session_id) !== false && machineId) {
+      manualUnread.update({ machineId, engine: session.engine ?? engine, space: session.space ?? space }, session.session_id, false);
+    }
+  };
+
   const renderCard = (s: SessionInfo) => {
     const isActive = s.session_id === activeSessionId;
     const isArchived = s.tag === "archived";
@@ -333,9 +402,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
         return;
       }
       if (lifting) { closeMenu(); return; }
-      if (onSelect(s.session_id) !== false && machineId) {
-        manualUnread.update({ machineId, engine: s.engine ?? engine, space: s.space ?? space }, s.session_id, false);
-      }
+      selectSession(s);
     };
     // Prefer live runtime state (resident session) over the list snapshot.
     const st = liveStates?.[s.session_id] ?? s.state;
@@ -357,7 +424,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
       && isSessionArchiveBlockedByState(st));
     const deleteBlocked = maintenance || isSessionDeleteBlockedByState(st);
     const profilePresentation = profilePresentationFor(s);
-    const title = s.summary || (s.first_prompt || "").slice(0, 40) || s.session_id.slice(0, 8);
+    const title = sessionTitle(s);
     return (
       <div
         key={s.session_id}
@@ -588,13 +655,17 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
               placeholder={space === "work" ? "搜索工作…" : "搜索会话、路径…"}
               aria-label={space === "work" ? "搜索工作" : "搜索会话"} />
           </div>
-          <div className="s-scroll" onClick={closeMenu} onScrollCapture={cancelPress}>
-            {engine === "dsh" && q.trim() && readDsh && onDshSearch && (activeSessionId || sessions.length > 0) && <Suspense fallback={null}><DshSearch key={profileScopeKey} query={q} sid={activeSessionId ?? sessions[0].session_id} read={readDsh} onSelect={onDshSearch} /></Suspense>}
-            {filtered.length === 0 && <div className="s-group">{sessions.length === 0 ? "暂无会话" : "无匹配"}</div>}
-            {pinned.length > 0 && renderGroup("__pinned__", pinned, "置顶")}
-            {groupKeys.map((k) => renderGroup(k, groups[k]))}
-            {archived.length > 0 && renderGroup("archived", archived, engine === "antigravity" ? "已隐藏" : "已归档")}
-            <div className={"s-lift-scrim" + (lifting ? " show" : "")} onClick={closeMenu} />
+          <div className="s-lists">
+            <div className="s-scroll" onClick={closeMenu} onScrollCapture={cancelPress}>
+              {engine === "dsh" && q.trim() && readDsh && onDshSearch && (activeSessionId || sessions.length > 0) && <Suspense fallback={null}><DshSearch key={profileScopeKey} query={q} sid={activeSessionId ?? sessions[0].session_id} read={readDsh} onSelect={onDshSearch} /></Suspense>}
+              {filtered.length === 0 && <div className="s-group">{sessions.length === 0 ? "暂无会话" : "无匹配"}</div>}
+              {pinned.length > 0 && renderGroup("__pinned__", pinned, "置顶")}
+              {groupKeys.map((k) => renderGroup(k, groups[k]))}
+              {archived.length > 0 && renderGroup("archived", archived, engine === "antigravity" ? "已隐藏" : "已归档")}
+              <div className={"s-lift-scrim" + (lifting ? " show" : "")} onClick={closeMenu} />
+            </div>
+            <RecentSessions sidebarOpen={open} scopeKey={JSON.stringify([profileScopeKey, profileFilter, filter])}
+              sessions={filtered} activeSessionId={activeSessionId} onSelect={selectSession} />
           </div>
           <div className="s-foot">
             <button disabled={maintenance} title={maintenance ? "设备正在更新" : undefined} className="newbtn" onClick={() => onNew(

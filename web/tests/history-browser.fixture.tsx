@@ -35,6 +35,7 @@ import {
 } from "../src/reducer";
 import type {
   CodexProfileInfo,
+  Engine,
   PermissionProfileInfo,
   QueryFile,
   QueryImg,
@@ -2263,6 +2264,8 @@ function ProfileSidebarFixture() {
     return () => window.removeEventListener("directory-response", receive);
   }, []);
   const params = new URLSearchParams(window.location.search);
+  const recentCase = params.has("recent-sidebar");
+  const engine = recentCase ? (params.get("engine") ?? "codex") as Engine : "codex";
   const theme = params.get("theme") === "dark"
     ? "dark"
     : "light";
@@ -2270,7 +2273,8 @@ function ProfileSidebarFixture() {
     params.get("profile-sidebar") === "work" ? "work" : "code",
   );
   const [newProfileId, setNewProfileId] = useState("none");
-  const [activeSessionId, setActiveSessionId] = useState("profile-sidebar-active");
+  const [activeSessionId, setActiveSessionId] = useState(recentCase ? "recent-0" : "profile-sidebar-active");
+  const [recentTime] = useState(Date.now);
   const [timedTasks, setTimedTasks] = useState(() => params.has("timed-tasks") ? [{
     task_id: "timer-test", title: "每分钟向当前会话发送测试",
     next_message_at: Date.now() / 1000 + 42, interval_seconds: 60,
@@ -2280,7 +2284,7 @@ function ProfileSidebarFixture() {
     const root = document.documentElement;
     const previousEngine = root.dataset.engine;
     const previousTheme = root.dataset.theme;
-    root.dataset.engine = "codex";
+    root.dataset.engine = engine;
     root.dataset.theme = theme;
     return () => {
       if (previousEngine === undefined) delete root.dataset.engine;
@@ -2288,12 +2292,12 @@ function ProfileSidebarFixture() {
       if (previousTheme === undefined) delete root.dataset.theme;
       else root.dataset.theme = previousTheme;
     };
-  }, [theme]);
+  }, [engine, theme]);
   const profiles: CodexProfileInfo[] = [
     { id: "primary", label: "Main" },
     { id: "stack", label: "Stack" },
   ];
-  const sessions: SessionInfo[] = [{
+  const baseSessions: SessionInfo[] = [{
     session_id: "profile-sidebar-active",
     first_prompt: "看看当前仓库。",
     cwd: "/repo/cc-remote",
@@ -2314,10 +2318,27 @@ function ProfileSidebarFixture() {
     codex_profile_id: "primary",
     codex_profile_label: "Main",
   }];
+  const recentSession = (index: number): SessionInfo => {
+    const time = recentTime - index * 3_600_000;
+    return {
+      session_id: `recent-${index}`, summary: `最近会话 ${String(index + 1).padStart(2, "0")}`,
+      cwd: "/repo/atlas", engine, space, pinned: index === 0,
+      codex_profile_id: index % 2 === 0 ? "stack" : "primary",
+      last_modified: index % 3 === 0 ? new Date(time).toISOString()
+        : String(index % 3 === 1 ? Math.floor(time / 1000) : time),
+    };
+  };
+  const sessions: SessionInfo[] = recentCase ? [
+    ...Array.from({ length: 12 }, (_, index) => recentSession(11 - index)),
+    { ...recentSession(169), summary: "超过一周的会话" },
+    { ...recentSession(0), session_id: "recent-archived", summary: "已归档的新会话", tag: "archived", pinned: false },
+    { ...recentSession(13), summary: "活动时间无效的会话", last_modified: "invalid" },
+  ] : baseSessions;
   const noop = () => {};
   return (
     <>
       <output data-testid="new-work-profile" hidden>{newProfileId}</output>
+      {recentCase && <output data-testid="recent-focus" hidden>{activeSessionId}</output>}
       {params.has("timed-tasks") && <div style={{ position: "fixed", left: 400, top: 80 }}>
         <button data-testid="finish-timed-task" onClick={() => setTimedTasks([])}>结束定时任务</button>
         <div className="ubub"><TimedMessageTag task={{
@@ -2327,9 +2348,9 @@ function ProfileSidebarFixture() {
       </div>}
       <SessionsSidebar
         open
-        engine="codex"
+        engine={engine}
         space={space}
-        profileScopeKey={`fixture:codex:${space}`}
+        profileScopeKey={`fixture:${engine}:${space}`}
         codexProfiles={profiles}
         defaultCodexProfileId="primary"
         sessions={sessions}

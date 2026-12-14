@@ -17680,6 +17680,70 @@ test("Work multi-account controls filter labels and seed a new immutable owner",
   await expect(page.locator(".scard")).toHaveCount(2);
 });
 
+for (const [engine, space] of [["codex", "code"], ["claude", "work"], ["dsh", "code"], ["antigravity", "code"]] as const) {
+  test(`Recent session shortcuts stay compact and open the original ${engine} ${space} session`, async ({ page, isMobile }) => {
+    await page.setViewportSize({ width: isMobile ? 390 : 1200, height: isMobile ? 430 : 850 });
+    await page.goto(`/tests/history-browser.html?profile-sidebar=${space}&recent-sidebar=1&engine=${engine}&theme=dark`);
+    const recent = page.getByRole("button", { name: "Recent，12 个会话", exact: true });
+    const list = page.getByRole("list", { name: "最近 7 天的会话" });
+    const projects = page.locator(".s-scroll");
+    const newSession = page.getByRole("button", { name: space === "work" ? "新工作" : "新会话", exact: true });
+    await expect(recent).toHaveAttribute("aria-expanded", "false");
+    await expect(list).toHaveCount(0);
+    const footer = await newSession.boundingBox();
+
+    await recent.click();
+    await expect(recent).toHaveAttribute("aria-expanded", "true");
+    const shortcuts = list.getByRole("button");
+    await expect(shortcuts).toHaveCount(12);
+    await expect(shortcuts.first()).toContainText("最近会话 01");
+    await expect(shortcuts.first()).toHaveAttribute("aria-current", "true");
+    await expect(shortcuts.last()).toContainText("最近会话 12");
+    await expect(projects.getByRole("button", { name: /已归档|已隐藏/ })).toBeVisible();
+    await expect(list).not.toContainText(/超过一周|已归档|活动时间无效/);
+    const geometry = await list.evaluate((node) => {
+      const sidebar = node.closest("aside")!;
+      return {
+        height: node.clientHeight, scrollHeight: node.scrollHeight, sidebarHeight: sidebar.clientHeight,
+        projectsHeight: sidebar.querySelector(".s-scroll")!.clientHeight,
+      };
+    });
+    expect(geometry.height).toBeLessThanOrEqual(Math.min(220, geometry.sidebarHeight * 0.3));
+    expect(geometry.projectsHeight).toBeGreaterThanOrEqual(geometry.height - 1);
+    expect(geometry.projectsHeight).toBeGreaterThanOrEqual(44);
+    expect(geometry.scrollHeight).toBeGreaterThan(geometry.height);
+    expect(await newSession.boundingBox()).toEqual(footer);
+    if (space === "code") await expect(projects.getByText("最近会话 12", { exact: true })).toHaveCount(0);
+
+    const projectTop = await projects.evaluate((node) => node.scrollTop);
+    await shortcuts.last().click();
+    await expect(page.getByTestId("recent-focus")).toHaveText("recent-11");
+    await expect(shortcuts.last()).toHaveAttribute("aria-current", "true");
+    expect(await list.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+    expect(await projects.evaluate((node) => node.scrollTop)).toBe(projectTop);
+    await recent.click();
+    await expect(list).toHaveCount(0);
+    expect(await newSession.boundingBox()).toEqual(footer);
+  });
+}
+
+test("Recent session shortcuts respect account and search filters and expire while open", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/tests/history-browser.html?profile-sidebar=code&recent-sidebar=1");
+  const list = page.getByRole("list", { name: "最近 7 天的会话" });
+  await page.getByRole("button", { name: /Recent/ }).click();
+  await page.getByRole("button", { name: "nyx · Stack" }).click();
+  await expect(list.getByRole("button")).toHaveCount(6);
+  const search = page.getByRole("textbox", { name: "搜索会话" });
+  await search.fill("最近会话 03");
+  await expect(list.getByRole("button")).toHaveCount(1);
+  await expect(list).toContainText("最近会话 03");
+  await search.clear();
+  await page.clock.fastForward(7 * 86_400_000 + 60_000);
+  await expect(page.getByRole("button", { name: "Recent，0 个会话" })).toHaveAttribute("aria-expanded", "true");
+  await expect(list).toHaveText("最近 7 天暂无会话");
+});
+
 test("profile dots stay outside session highlights without shifting titles", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/tests/history-browser.html?profile-sidebar=1&theme=dark");
