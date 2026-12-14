@@ -2,6 +2,16 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.8
+
+- Open sessions active in the past seven days from Recent in the Claude,
+  Codex, Gemini, and DSH sidebars. Recent starts collapsed and scrolls
+  independently when expanded, leaving room for project sessions on short screens.
+- Render prices such as `$500` as text in Markdown chat and document previews.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.8 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.8.md).
+
 ## v6.0.7
 
 - Keep the reading position or bottom follow when switching back to a cached
