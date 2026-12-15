@@ -1,7 +1,7 @@
 import type { Engine } from "./protocol";
 import type { ResponseProcessSummary } from "./protocol";
 import type { Block, ProcessBlock, TextBlock, Turn } from "./domain/conversation";
-import { finalTextBlocks } from "./process-blocks.ts";
+import { finalTextBlocks, isCodexTaskReceipt } from "./process-blocks.ts";
 import { isReturnReceipt, isSyntheticReturnReceipt, returnedAgents, hasParentContinuation, returnAnchorIds } from "./agent-returns.ts";
 
 export interface AssistantContinuation {
@@ -107,9 +107,7 @@ export function assistantContinuations(blocks: Block[], answers: TextBlock[], en
     if (isSyntheticReturnReceipt(block)) continue;
     let begins: boolean;
     if (codex) {
-      const receipt = block.kind === "process" && block.processKind === "task"
-        && block.server === "cc_remote_tasks" && block.tool === "task_result"
-        && block.phase === "end";
+      const receipt = isCodexTaskReceipt(block);
       // Consecutive receipts consumed together share one source label.
       begins = receipt && (!current || answered);
       if (!current && !receipt) {

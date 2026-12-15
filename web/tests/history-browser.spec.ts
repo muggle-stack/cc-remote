@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
-import { PROTOCOL_VERSION, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
+import { PROTOCOL_VERSION, type ConversationTurn, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
 import { APPEARANCE_STORAGE_KEY } from "../src/appearance";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
@@ -1011,6 +1011,80 @@ test("complete turn navigation waits for the archive and jumps without a history
   expect(relay.indexRequests()).toHaveLength(1);
 });
 
+for (const truncated of [false, true]) {
+  test(`Codex turn navigation keeps answers at their background receipt with a legacy archive (truncated=${truncated})`, async ({ page }) => {
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const sid = "layout-parent";
+    const final = (message_id: string, text: string) => ({
+      kind: "text" as const, channel: "final" as const, done: true, message_id, text,
+    });
+    const previousAnswer = final("before-receipt", "后台消息到达前的答复。");
+    const completeAnswer = final("after-receipt", "核对完成。这里是后台消息后的完整答复。");
+    const receipt = {
+      kind: "process" as const, item_id: "native-task-receipt", processKind: "task" as const,
+      phase: "end" as const, status: "succeeded" as const, done: true, title: "验证结果",
+      server: "cc_remote_tasks", tool: "task_result",
+    };
+    const latest: ConversationTurn = {
+      id: "task-parent", prompt: "核对验证结果", done: true, detailLoaded: false,
+      detailReasons: ["process"], processDetailState: "present" as const, detailEventCount: 1,
+      blocks: [previousAnswer, receipt, completeAnswer],
+    };
+    const summary: ConversationTurn = truncated ? { ...latest, detailReasons: ["process", "answer_truncated"],
+      blocks: [previousAnswer, receipt, { ...completeAnswer, text: "核对完成。" }] } : latest;
+    const older = { id: "archive-older", prompt: "较早的问题", done: true, blocks: [] };
+    const legacyArchive = [older, { ...latest, blocks: [previousAnswer, completeAnswer] }];
+    let archiveReads = 0;
+    const relay = await mockRightPanelRelay(page, { retained: false,
+      devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+      historyReply: () => ({
+        type: "history", sid, session_id: sid, revision: "layout-history",
+        generation: "layout-generation", detail: "summary", authoritative: true, events: [],
+        turns: [summary], has_more: true, oldest_id: latest.id, newest_id: latest.id,
+      }),
+      navigationReply: command => {
+        if (command.archive !== true || command.archive_ack != null) return [];
+        archiveReads++;
+        const base = {
+          type: "turn_navigation" as const, session_id: sid, request_id: String(command.request_id),
+          revision: "layout-history", generation: "layout-generation",
+        };
+        return [
+          { ...base, status: "archive", archive_turns: legacyArchive },
+          { ...base, status: "complete", archive_total: legacyArchive.length },
+        ];
+      },
+    });
+    const turn = page.locator('[data-turn-id="task-parent"]');
+    const continuation = turn.locator(".background-followup");
+    const check = async () => {
+      await expect(page.locator('[data-turn-id="archive-older"]')).toBeAttached();
+      await expect(continuation).toHaveCount(1);
+      await expect(continuation.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+      await expect(turn.getByText(previousAnswer.text, { exact: true })).toBeVisible();
+      await expect(continuation.getByText(previousAnswer.text, { exact: true })).toHaveCount(0);
+      await expect(continuation.getByText(completeAnswer.text, { exact: true })).toBeVisible();
+      expect(relay.commands.filter(command => command.type === "get_turn_detail"
+        && command.turn_id === latest.id)).toHaveLength(0);
+    };
+    await page.goto("/");
+    await check();
+    await expect.poll(() => page.evaluate(async session => {
+      const { HistoryPageCache, historyPageCacheScopeKey } = await import("/src/history-page-cache.ts");
+      const scope = { sid: session, machineId: "layout-machine", engine: "codex" as const,
+        space: "code" as const, revision: "layout-history" };
+      const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
+      const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v4:${key}`);
+      return cached?.turns.length;
+    }, sid)).toBe(legacyArchive.length);
+    await page.reload();
+    await check();
+    expect(archiveReads).toBe(1);
+  });
+}
+
 test("complete turn navigation refreshes an unfinished cached answer before restoring full text", async ({ page, isMobile }) => {
   test.skip(isMobile, "Desktop navigation rail fixture");
   await page.addInitScript(key => {
@@ -1057,7 +1131,7 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
     const scope = { sid, machineId: "layout-machine", engine: "codex" as const,
       space: "code" as const, revision: "layout-history" };
     const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
-    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v3:${key}`);
+    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v4:${key}`);
     return cached?.turns.at(-1)?.done;
   }, sid)).toBe(false);
 

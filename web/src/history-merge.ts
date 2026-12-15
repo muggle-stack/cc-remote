@@ -8,7 +8,7 @@ import {
   type TurnDetailProjection,
 } from "./domain/conversation.ts";
 import { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
-import { generatedImageIdentity, generatedOutputImages } from "./process-blocks.ts";
+import { generatedImageIdentity, generatedOutputImages, isCodexTaskReceipt } from "./process-blocks.ts";
 import { codexTransportInterruption } from "./problem-presentation.ts";
 import { anchorClaudeReturnReceipts, compactReturnReceipt, isSyntheticReturnReceipt, restoreReturnReceipts } from "./agent-returns.ts";
 export { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
@@ -521,7 +521,9 @@ export function mergeDetailWithLiveTail(
   // A summary retains return links even when the selected detail window starts
   // after them. Reinsert only missing metadata before its shared native anchor;
   // appending it after the answer would silently lose continuation attribution.
-  if (!filteredLive.some(isSyntheticReturnReceipt)) return merged;
+  if (!filteredLive.some(isSyntheticReturnReceipt)) {
+    return orderCodexTaskReceipts(filteredDetail, filteredLive, merged);
+  }
   const detailIds = new Set(filteredDetail.map(blockIdentity));
   return restoreReturnReceipts(merged.filter(block => !isSyntheticReturnReceipt(block)
     || detailIds.has(blockIdentity(block))), filteredLive);
@@ -676,6 +678,18 @@ function anchoredOrder<T>(
   }
   ordered.push(...observed.slice(cursor).filter(item => !sourceIds.has(identity(item))));
   return ordered;
+}
+
+/** Retain exact summary order around a Codex task receipt even when a legacy
+ * archive omitted the receipt or restored detail only contains the process. */
+function orderCodexTaskReceipts(source: Block[], observed: Block[], merged: Block[]): Block[] {
+  if (!source.length || !observed.length
+      || (!source.some(isCodexTaskReceipt) && !observed.some(isCodexTaskReceipt))) return merged;
+  const ordered = anchoredOrder(source, observed, blockIdentity);
+  const payloads = new Map(merged.map(block => [blockIdentity(block), block]));
+  if (ordered.length !== merged.length || payloads.size !== merged.length) return merged;
+  const aligned = ordered.map(block => payloads.get(blockIdentity(block)));
+  return aligned.every(block => block != null) ? aligned : merged;
 }
 
 function compactionTurnAliases(turn: Turn): Set<string> {
@@ -1163,9 +1177,9 @@ function mergeTurn(
   // the server-advertised collapsed "已处理" affordance. Synthetic return
   // receipts are summary attribution and likewise prove no loaded detail.
   const hasLoadedDetailPayload = blocks.some(isLoadedDetailBlock);
-  const hasDetailProjection = detailProjection && (
-    detailProjection.segments.length > 0
-    || detailProjection.blocks.some(isLoadedDetailBlock));
+  // Restored cache/live process blocks can paint immediately, but do not
+  // count as an accepted detail page until a source segment is installed.
+  const hasDetailProjection = !!detailProjection?.segments.length;
   // A completed background reply is still one ordered response. A lightweight
   // summary retains its final answer but omits the preceding tools/reasoning;
   // appending that retained live detail after the answer invents another empty
@@ -1308,6 +1322,7 @@ function mergeTurn(
 export function mergeHistoryPageCopies(
   turns: readonly Turn[],
   position: "first" | "last" = "last",
+  { preserveCodexReceiptOrder = false }: { preserveCodexReceiptOrder?: boolean } = {},
 ): (Turn | null)[] {
   const canonicalId = (turn: Turn) => turn.historyTurnId || turn.id;
   const aliases = new Map<string, Set<string>>();
@@ -1339,6 +1354,9 @@ export function mergeHistoryPageCopies(
     if (previousIndex == null) return;
     const previous = result[previousIndex]!;
     const merged = mergeTurn(previous, turn, !turn.done, "second");
+    if (preserveCodexReceiptOrder && turn.done) {
+      merged.blocks = orderCodexTaskReceipts(previous.blocks, turn.blocks, merged.blocks);
+    }
     result[previousIndex] = null;
     result[index] = null;
     result[retainedIndex] = {
