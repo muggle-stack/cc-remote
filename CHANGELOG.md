@@ -2,7 +2,19 @@
 
 [中文](CHANGELOG_zh.md)
 
-## v6.0.10
+## v6.0.11
+
+- Enable Conversation Navigator in Appearance to jump from the left rail to earlier questions and answers. Older history prefetches while you scroll. The view keeps its reading position while loading missing turns, and archived Codex and DSH turns retain their available image and file links. Codex Goal objectives also appear in the navigator.
+- Reopen a session with its saved model, reasoning effort, permissions, and context readout visible while the current settings sync. Scroll wide Markdown tables horizontally and reach newly opened side chats even when their tabs are offscreen.
+- Edit side-chat messages in the composer. Embedded HTML previews preserve page attributes and supported nested CSS.
+- Keep Claude messages and attachments queued when fork recovery defers a send.
+- Keep dismissed Codex async questions dismissed across devices and sign-ins. Use the catalog's current transcript when a session has multiple continuations, reconcile stale running states, and keep history readable when the workspace is unavailable.
+- Fix a race during Relay WebSocket disconnect cleanup.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.11 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.11.md).
+
+## v6.0.10 (withdrawn)
 
 - Prefetch older history as you approach the top and keep the current reading
   position steady when earlier messages arrive.
@@ -13,7 +25,7 @@
 Relay, Wrapper, and the bundled Web client use product version 6.0.10 and wire
 protocol v103. See the bilingual [release notes](docs/releases/v6.0.10.md).
 
-## v6.0.9
+## v6.0.9 (withdrawn)
 
 - Open the conversation navigator from Appearance to jump to earlier turns.
   The feature starts off. On phones, the rail fades in while scrolling, and
