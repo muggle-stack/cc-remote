@@ -8,27 +8,24 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 
-from cc_remote.wrapper.codex_stream import (
-    HISTORY_FILE_CHANGE_ITEM_BYTES, HISTORY_FILE_CHANGE_READ_BYTES, codex_file_change_events,
-)
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends,
 )
 
 
 _Row = TypeVar("_Row")
-ReadFileChanges = Callable[[str, list[str]], tuple[list[dict], bool]]
+ReadNavigationItem = Callable[[str, dict, int], tuple[dict | None, int]]
 
 
 def read_codex_navigation(
     home: Path, native_id: str, rollout: str,
-    project: Callable[[dict, ReadFileChanges], list[_Row]],
+    project: Callable[[dict, ReadNavigationItem], list[_Row]],
 ) -> list[_Row] | None:
     """Use a known native schema at an exact rollout cut, or let history fall back.
 
     Codex owns this database and advances its projection on append. Use a read
-    transaction for visible messages and targeted file edits. The ordinary
-    history reader handles missing or lagging projections.
+    transaction for visible messages, file edits and generated images. The
+    ordinary history reader handles missing or lagging projections.
     """
     db = home / "thread_history_1.sqlite"
     if not db.is_file():
@@ -66,9 +63,9 @@ def read_codex_navigation(
             for tid, iid, item_type, data in conn.execute(
                 """
                 SELECT turn_id, item_id, item_type,
-                    CASE WHEN item_type != 'fileChange' THEN item_json END
+                    CASE WHEN item_type NOT IN ('fileChange', 'imageGeneration') THEN item_json END
                 FROM thread_items
-                WHERE thread_id=? AND (item_type IN ('userMessage', 'agentMessage', 'fileChange')
+                WHERE thread_id=? AND (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
                     OR CASE WHEN item_type='functionCallOutput' THEN
                         json_extract(item_json, '$.namespace')='codex_app'
                         AND json_extract(item_json, '$.name') IN
@@ -77,14 +74,15 @@ def read_codex_navigation(
                 ORDER BY rollout_ordinal
                 """, (native_id,),
             ):
-                # Keep mutation positions for steer ownership. Read their
-                # bodies separately so a long history never retains all diffs.
-                item = {"id": iid, "type": item_type} if item_type == "fileChange" else json.loads(data)
+                # Retain item order for steering and read large bodies only
+                # while projecting their own segment.
+                deferred = item_type in {"fileChange", "imageGeneration"}
+                item = {"id": iid, "type": item_type} if deferred else json.loads(data)
                 if (tid not in turns or not isinstance(item, dict)
                         or item.get("id") != iid or item.get("type") != item_type):
                     return None
                 native = turns[tid]
-                if item_type != "fileChange":
+                if not deferred:
                     native["anchors"].discard(iid)
                 if item_type == "userMessage":
                     content = item.get("content")
@@ -99,41 +97,34 @@ def read_codex_navigation(
                     or not history_source_extends(source, HistorySourceFingerprint.capture(rollout))):
                 return None
 
-            def read_changes(turn_id: str, item_ids: list[str]) -> tuple[list[dict], bool]:
-                events = []
-                remaining = HISTORY_FILE_CHANGE_READ_BYTES
-                incomplete = False
-                for item_id in item_ids:
-                    if remaining <= 0:
-                        incomplete = True
-                        break
-                    row = conn.execute(
-                        """
-                        SELECT CASE WHEN length(CAST(item_json AS BLOB)) <= ?
-                            THEN CAST(item_json AS BLOB) END
-                        FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=?
-                            AND item_type='fileChange'
-                        """, (min(remaining, HISTORY_FILE_CHANGE_ITEM_BYTES), native_id, turn_id, item_id),
-                    ).fetchone()
-                    if row is None or row[0] is None:
-                        incomplete = True
-                        continue
-                    raw = row[0]
-                    remaining -= len(raw)
-                    try:
-                        item = json.loads(raw)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        incomplete = True
-                        continue
-                    if (not isinstance(item, dict) or item.get("id") != item_id
-                            or item.get("type") != "fileChange"
-                            or not isinstance(item.get("changes"), (list, dict))):
-                        incomplete = True
-                        continue
-                    events.extend(codex_file_change_events(item))
-                return events, incomplete
+            def read_item(turn_id: str, marker: dict, limit: int) -> tuple[dict | None, int]:
+                row = conn.execute(
+                    """
+                    SELECT CASE
+                        WHEN length(CAST(item_json AS BLOB)) <= ? THEN CAST(item_json AS BLOB)
+                        WHEN item_type = 'imageGeneration' THEN CAST(json_object(
+                            'id', json_extract(item_json, '$.id'),
+                            'type', json_extract(item_json, '$.type'),
+                            'status', substr(json_extract(item_json, '$.status'), 1, 64),
+                            'savedPath', substr(json_extract(item_json, '$.savedPath'), 1, 16384)
+                        ) AS BLOB)
+                    END
+                    FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=? AND item_type=?
+                    """, (limit, native_id, turn_id, marker["id"], marker["type"]),
+                ).fetchone()
+                if row is None or row[0] is None:
+                    return None, 0
+                raw = row[0]
+                try:
+                    item = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return None, len(raw)
+                if (not isinstance(item, dict) or item.get("id") != marker["id"]
+                        or item.get("type") != marker["type"]):
+                    return None, len(raw)
+                return item, len(raw)
 
-            rows = [row for turn in turns.values() for row in project(turn, read_changes)]
+            rows = [row for turn in turns.values() for row in project(turn, read_item)]
         current = HistorySourceFingerprint.capture(rollout)
         return rows if history_source_extends(source, current) else None
     except (OSError, sqlite3.Error, ValueError, TypeError):

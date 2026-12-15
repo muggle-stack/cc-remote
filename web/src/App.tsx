@@ -1550,7 +1550,7 @@ export default function App() {
   const navigationArchive = useNavigationArchive(
     appearance.turnNavigation ? turnNavigationSource : null,
     rt.historyHeadKnown ? archiveAnchor?.historyTurnId ?? archiveAnchor?.id ?? null : null,
-    historyPageCacheRef.current, readNavigationArchive,
+    rt.turns, historyPageCacheRef.current, readNavigationArchive,
     archiveSupported && state.connState === "connected" && state.wrapperOnline && !baseHistoryView.recovering,
   );
   const archive = navigationArchive.turns;

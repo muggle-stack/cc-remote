@@ -22,21 +22,39 @@ export type TurnNavigationResult =
   | { status: "ready"; pages: readonly TurnNavigationPage[] }
   | { status: "unsupported" | "error" };
 
+function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean {
+  return turns.some(turn => turn.id === anchor || turn.historyTurnId === anchor || turn.clientMsgId === anchor);
+}
+
+function archivePageKey(source: TurnNavigationSource): string {
+  // Older Codex archives omitted generated image cards.
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v2" : "complete-navigation";
+  return `${prefix}:${source.key}`;
+}
+
 export function useNavigationArchive(
   source: TurnNavigationSource | null,
   anchor: string | null,
+  currentTurns: readonly Turn[],
   cache: HistoryPageCache,
   request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | null>,
   connected: boolean,
 ) {
-  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] } | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[]; verifyOpenTurns: boolean } | null>(null);
   const [failed, setFailed] = useState<{ key: string; anchor: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const archive = useMemo(() => {
     if (!source || !anchor || loaded?.key !== source.key) return null;
-    return loaded.turns.some(turn => turn.id === anchor || turn.historyTurnId === anchor
-        || turn.clientMsgId === anchor) ? loaded.turns : null;
+    return containsArchiveAnchor(loaded.turns, anchor) ? loaded.turns : null;
   }, [source, anchor, loaded]);
+
+  const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
+    setLoaded({ key: authority.key, turns, verifyOpenTurns: false });
+    void cache.putPage(authority.cacheScope, {
+      pageKey: archivePageKey(authority), turns, hasOlder: false, hasNewer: false,
+      olderCursor: null, newerPageKey: null, isLatest: false,
+    }, true);
+  }, [cache]);
 
   useEffect(() => {
     if (!source) {
@@ -45,32 +63,53 @@ export function useNavigationArchive(
     }
     if (!anchor || archive) return;
     let cancelled = false;
-    const pageKey = `complete-navigation:${source.key}`;
-    const containsAnchor = (turns: readonly Turn[]) => turns.some(turn =>
-      turn.id === anchor || turn.historyTurnId === anchor || turn.clientMsgId === anchor);
     void (async () => {
-      const cached = await cache.getPage(source.cacheScope, pageKey);
+      const cached = await cache.getPage(source.cacheScope, archivePageKey(source));
       if (cancelled) return;
-      if (cached && containsAnchor(cached.turns)) {
-        setLoaded({ key: source.key, turns: [...cached.turns] });
+      if (cached && containsArchiveAnchor(cached.turns, anchor)) {
+        setLoaded({ key: source.key, turns: [...cached.turns], verifyOpenTurns: true });
         return;
       }
       if (!connected) return;
       setFailed(null);
       const turns = await request(source, anchor).catch(() => null);
       if (cancelled) return;
-      if (!turns || !containsAnchor(turns)) {
+      if (!turns || !containsArchiveAnchor(turns, anchor)) {
         setFailed({ key: source.key, anchor });
         return;
       }
-      setLoaded({ key: source.key, turns });
-      void cache.putPage(source.cacheScope, {
-        pageKey, turns, hasOlder: false, hasNewer: false, olderCursor: null,
-        newerPageKey: null, isLatest: false,
-      }, true);
+      install(source, turns);
     })();
     return () => { cancelled = true; };
-  }, [source, anchor, archive, cache, request, connected, loaded, attempt]);
+  }, [source, anchor, archive, cache, request, connected, loaded, attempt, install]);
+
+  useEffect(() => {
+    if (connected) return;
+    setLoaded(previous => previous?.turns.some(turn => !turn.done) && !previous.verifyOpenTurns
+      ? { ...previous, verifyOpenTurns: true } : previous);
+  }, [connected]);
+
+  const openArchiveIds = useMemo(() => archive?.filter(turn => !turn.done).map(canonicalTurnId),
+    [archive]);
+  const refreshKey = useMemo(() => {
+    if (!openArchiveIds?.length) return null;
+    const current = new Map(currentTurns.map(turn => [canonicalTurnId(turn), turn.done]));
+    const finished = openArchiveIds.filter(id => current.get(id) === true);
+    if (finished.length) return JSON.stringify(finished);
+    return loaded?.verifyOpenTurns && openArchiveIds.some(id => !current.has(id))
+      ? "open-turn-outside-current-page" : null;
+  }, [openArchiveIds, currentTurns, loaded?.verifyOpenTurns]);
+
+  useEffect(() => {
+    // Keep previously browsable turns visible while refreshing a stale tail.
+    if (!source || !anchor || !connected || refreshKey === null) return;
+    let cancelled = false;
+    void request(source, anchor).then(turns => {
+      if (!cancelled && turns && containsArchiveAnchor(turns, anchor)) install(source, turns);
+    }).catch(() => { /* The existing archive remains available for browsing. */ });
+    return () => { cancelled = true; };
+  }, [source, anchor, connected, refreshKey, request, install]);
+
   return {
     turns: archive,
     failed: !archive && connected && !!source && failed?.key === source.key && failed.anchor === anchor,
@@ -86,22 +125,31 @@ export function mergeNavigationArchive(
   archive: readonly Turn[], current: readonly Turn[],
 ): Turn[] {
   const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
-  return mergeHistoryPageCopies([...archive, ...current], "first").flatMap(turn => {
+  const finished = new Set(current.filter(turn => turn.done).map(canonicalTurnId));
+  const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
+    ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
+    : turn);
+  return mergeHistoryPageCopies([...readable, ...current], "first").flatMap(turn => {
     if (!turn) return [];
     const original = exact.get(canonicalTurnId(turn));
-    if (!original || !turn.done || turn.detailLoaded
-        || !turn.detailReasons?.some(reason => reason === "prompt_truncated" || reason === "answer_truncated")) {
-      return [turn];
-    }
+    if (!original || !turn.done || turn.detailLoaded || !turn.detailReasons) return [turn];
+    const restorePrompt = !!original.prompt && turn.detailReasons.includes("prompt_truncated")
+      && !original.detailReasons?.includes("prompt_truncated");
+    const archivedAnswer = turn.detailReasons.includes("answer_truncated") && original.done
+      && !original.detailReasons?.includes("answer_truncated")
+      ? original.blocks.filter(block => block.kind === "text" && block.channel === "final") : [];
+    const restoreAnswer = archivedAnswer.length > 0 && archivedAnswer.every(block => block.done);
+    if (!restorePrompt && !restoreAnswer) return [turn];
     return [{
       ...turn,
-      prompt: turn.detailReasons.includes("prompt_truncated") ? original.prompt : turn.prompt,
-      blocks: turn.detailReasons.includes("answer_truncated")
+      prompt: restorePrompt ? original.prompt : turn.prompt,
+      blocks: restoreAnswer
         ? [...turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final"),
-          ...original.blocks.filter(block => block.kind === "text" && block.channel === "final")]
+          ...archivedAnswer]
         : turn.blocks,
       detailReasons: turn.detailReasons.filter(reason =>
-        reason !== "prompt_truncated" && reason !== "answer_truncated"),
+        !(restorePrompt && reason === "prompt_truncated")
+        && !(restoreAnswer && reason === "answer_truncated")),
     }];
   });
 }

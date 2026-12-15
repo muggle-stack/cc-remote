@@ -1,17 +1,19 @@
 import asyncio
+import base64
 import json
 import sqlite3
 from contextlib import closing
 
 import pytest
 
-from cc_remote.protocol import GetDiff, GetTurnNavigation, History, NavigationTurn, serialize
-from cc_remote.wrapper import codex_navigation, history_navigation
+from cc_remote.protocol import GetDiff, GetHistoryImage, GetTurnNavigation, History, NavigationTurn, serialize
+from cc_remote.wrapper import codex_history, history_navigation
 from cc_remote.wrapper.codex_history import CodexOfficialHistory
 from cc_remote.wrapper.history_navigation import (
     HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.turn_changes import project_turn_changes
+from tests.test_codex_generated_images import _image, _item, _rows
 from tests.test_multisession import _mk_machine
 
 
@@ -58,6 +60,66 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_native_archive_keeps_generated_images_on_their_visible_segment(tmp_path, monkeypatch, oversized):
+    raw, encoded = _image()
+    rollout = tmp_path / "session.jsonl"
+    records = _rows(encoded)
+    for row in records:
+        if row["payload"].get("turn_id") == "native-1":
+            row["payload"]["turn_id"] = "task"
+    rollout.write_text("".join(json.dumps(row) + "\n" for row in records))
+    saved = tmp_path / "generated.png"
+    saved.write_bytes(raw)
+    image = _item(encoded, id="raw-image-call", savedPath=str(saved))
+    if oversized:
+        monkeypatch.setattr(codex_history, "_NAVIGATION_IMAGE_ITEM_BYTES", 512)
+        image["result"] = "A" * 4096
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "draw"}]},
+        image,
+        {"id": "user-b", "type": "userMessage", "content": [{"type": "text", "text": "next"}]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "done"},
+    ])
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    machine, transport = _mk_machine()
+    sid = "native"
+    machine._watch[sid] = {"engine": "codex", "cwd": str(tmp_path)}
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: str(rollout))
+
+    async def already_watching(_sid):
+        pass
+
+    monkeypatch.setattr(machine, "_watch_session", already_watching)
+    revision = machine._history_revision(sid)
+    await machine._handle(GetTurnNavigation(
+        session_id=sid, before="user-b", revision=revision,
+        client_id="browser", request_id="images", archive=True,
+    ))
+    chunk, done = transport.sent
+    assert chunk.status == "archive" and done.status == "complete"
+    assert encoded not in serialize(chunk)
+    first, second = chunk.archive_turns
+    assert (first.id, second.id) == ("user-a", "user-b")
+    generated, = [block for block in first.blocks if block.get("tool") == "image_generation"]
+    assert all(block.get("tool") != "image_generation" for block in second.blocks)
+    assert generated["input"]["file_path"] == str(saved)
+    if oversized:
+        assert "history_image" not in generated["input"]
+        return
+    ref = generated["input"]["history_image"]
+    for variant in ("thumbnail", "full"):
+        receipt = await machine._handle(GetHistoryImage(
+            session_id=sid, turn_id=first.id, image_id=ref["image_id"], variant=variant,
+            revision=revision, client_id="browser", request_id=variant,
+        ))
+        assert receipt.error is None and receipt.data
+        if variant == "full":
+            assert base64.b64decode(receipt.data) == raw
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("second_source", ["native", "oversized", "saved"])
 async def test_native_archive_keeps_exact_diffs_for_each_steer_segment(tmp_path, monkeypatch, second_source):
     rollout = tmp_path / "session.jsonl"
@@ -78,7 +140,7 @@ async def test_native_archive_keeps_exact_diffs_for_each_steer_segment(tmp_path,
          "content": [{"type": "text", "text": "second"}]},
     ]
     if second_source == "oversized":
-        monkeypatch.setattr(codex_navigation, "HISTORY_FILE_CHANGE_ITEM_BYTES", 512)
+        monkeypatch.setattr(codex_history, "HISTORY_FILE_CHANGE_ITEM_BYTES", 512)
         items.append(change("large-edit", "B", "C" * 512))
     second_edit = change("edit-b", "B", "C")
     if second_source != "saved":

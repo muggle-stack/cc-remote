@@ -22,11 +22,12 @@ from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
 
+from cc_remote.attachments import MAX_SINGLE_ATTACHMENT_BYTES
 from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
-from cc_remote.wrapper.codex_navigation import ReadFileChanges, read_codex_navigation
+from cc_remote.wrapper.codex_navigation import ReadNavigationItem, read_codex_navigation
 from cc_remote.wrapper.codex_rpc import (
     CodexRpcRejected,
     CodexRpcResponseTooLarge,
@@ -34,7 +35,10 @@ from cc_remote.wrapper.codex_rpc import (
 )
 from cc_remote.wrapper.codex_stream import (
     CodexStreamTranslator,
+    HISTORY_FILE_CHANGE_ITEM_BYTES,
+    HISTORY_FILE_CHANGE_READ_BYTES,
     MIN_PROCESS_DURATION_MS,
+    codex_file_change_events,
 )
 from cc_remote.wrapper.history_store import HistorySourceFingerprint, materialize_history_turns
 from cc_remote.wrapper.history_metrics import history_timed
@@ -71,6 +75,8 @@ _MAX_DETAIL_CACHE_ENTRIES = 64
 _MAX_DETAIL_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_ACTIVE_TURN_CACHE_ENTRIES = 4
 _MAX_TERMINAL_REFRESH_FALLBACKS = 64
+# Base64 for one supported image plus the native JSON envelope and caption.
+_NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
 
@@ -343,6 +349,7 @@ def _translate_segment(
     segment_index: int,
     segment_count: int,
     tool_result_max: int,
+    load_image: Callable[[dict], dict | None] | None = None,
 ) -> list[dict[str, Any]]:
     native_turn_id = _wire_id(turn["id"], "turn")
     started = turn.get("startedAt")
@@ -382,6 +389,11 @@ def _translate_segment(
         events.append(serialized(anchor, started_ts))
 
     for item in segment:
+        if load_image is not None and item["type"] == "imageGeneration":
+            image = load_image(item)
+            if image is None:
+                continue
+            item = image
         if item.get("type") == "userMessage":
             event = _user_message(item, ts=started_ts)
             events.append(serialized(event, started_ts))
@@ -589,17 +601,22 @@ class CodexOfficialHistory:
         self, sid: str, native_id: str, home: Path, rollout: str,
         *, summarize_changes: Callable[[dict, list[dict], bool], dict | None] | None = None,
     ) -> list[NavigationTurn] | None:
-        def project(turn: dict, read_changes: ReadFileChanges):
+        def project(turn: dict, read_item: ReadNavigationItem):
             if not turn["items"] and not turn["has_process"]:
                 return []
             turn = _validated_turn(turn, expected_view="full")
             segments = _segments(turn["items"])
             users = {i["id"]: i for i in turn["items"] if i["type"] == "userMessage"}
             rows = []
+
+            def load_image(marker):
+                return read_item(turn["id"], marker, _NAVIGATION_IMAGE_ITEM_BYTES)[0]
+
             for index, items in enumerate(segments):
                 segment = _translate_segment(
                     sid, turn, [item for item in items if item["type"] != "fileChange"],
                     segment_index=index, segment_count=len(segments), tool_result_max=self.tool_result_max,
+                    load_image=load_image,
                 )
                 projected = materialize_history_turns(segment, complete_text=True)
                 if len(projected) != 1:
@@ -614,8 +631,19 @@ class CodexOfficialHistory:
                     row["detailReasons"] = [*row["detailReasons"], "image_deferred"]
                     row["detailEventCount"] += 1
                 if summarize_changes:
-                    change_ids = [item["id"] for item in items if item["type"] == "fileChange"]
-                    changes, incomplete = read_changes(turn["id"], change_ids) if change_ids else ([], False)
+                    changes = []
+                    remaining = HISTORY_FILE_CHANGE_READ_BYTES
+                    incomplete = False
+                    for marker in (item for item in items if item["type"] == "fileChange"):
+                        if remaining <= 0:
+                            incomplete = True
+                            break
+                        item, size = read_item(turn["id"], marker, min(remaining, HISTORY_FILE_CHANGE_ITEM_BYTES))
+                        remaining -= size
+                        if item is None or not isinstance(item.get("changes"), (list, dict)):
+                            incomplete = True
+                            continue
+                        changes.extend(codex_file_change_events(item))
                     summary = summarize_changes(row, changes, incomplete)
                     if summary is not None:
                         row["fileChanges"] = summary

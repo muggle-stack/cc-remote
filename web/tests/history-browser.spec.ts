@@ -1011,6 +1011,70 @@ test("complete turn navigation waits for the archive and jumps without a history
   expect(relay.indexRequests()).toHaveLength(1);
 });
 
+test("complete turn navigation refreshes an unfinished cached answer before restoring full text", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop navigation rail fixture");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const textTurn = (id: string, prompt: string, text: string, done = true) => ({
+    id, prompt, done,
+    blocks: [{ kind: "text", channel: "final", message_id: id + "-answer", text, done }],
+  });
+  const older = textTurn("nav-old", "更早的问题", "仍可浏览这段历史");
+  const anchor = textTurn("nav-anchor", "共同的锚点", "最近历史");
+  const running = textTurn("nav-tail", "长回复", "缓存里的半截回复", false);
+  const summary = { ...textTurn("nav-tail", "长回复", "后台完成后返回的新摘要"),
+    detailReasons: ["answer_truncated" as const] };
+  const complete = textTurn("nav-tail", "长回复", "后台完成后返回的新摘要。这里是完整的后半段。");
+  let finished = false;
+  let pending: PanelRelayEvent[] = [];
+  let reads = 0;
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    historyReply: () => ({ type: "history", sid, session_id: sid, revision: "layout-history",
+      generation: "layout-generation", detail: "summary", authoritative: true,
+      events: [], turns: [anchor, finished ? summary : running], has_more: true }),
+    navigationReply: command => {
+      if (command.archive !== true || command.archive_ack != null) return [];
+      reads++;
+      const base = { type: "turn_navigation" as const, session_id: sid, request_id: String(command.request_id),
+        revision: "layout-history", generation: "layout-generation" };
+      const events: PanelRelayEvent[] = [
+        { ...base, status: "archive", archive_turns: [older, anchor, finished ? complete : running] },
+        { ...base, status: "complete", archive_total: 3 },
+      ];
+      if (!finished) return events;
+      pending = events;
+      return [];
+    },
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "会话导航", exact: true });
+  await expect(nav.getByRole("button", { name: older.prompt, exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(async sid => {
+    const { HistoryPageCache, historyPageCacheScopeKey } = await import("/src/history-page-cache.ts");
+    const scope = { sid, machineId: "layout-machine", engine: "codex" as const,
+      space: "code" as const, revision: "layout-history" };
+    const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
+    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v2:${key}`);
+    return cached?.turns.at(-1)?.done;
+  }, sid)).toBe(false);
+
+  finished = true;
+  await page.reload();
+  const tail = page.locator('[data-turn-id="nav-tail"]');
+  await expect.poll(() => pending.length).toBe(2);
+  await expect(nav.getByRole("button", { name: older.prompt, exact: true })).toBeVisible();
+  await expect(tail).toContainText("后台完成后返回的新摘要");
+  await expect(tail).not.toContainText("缓存里的半截回复");
+  await expect(tail.getByRole("button", { name: "查看完整内容", exact: true })).toBeVisible();
+  pending.splice(0).forEach(relay.emit);
+  await expect(tail).toContainText("这里是完整的后半段");
+  await expect(tail.getByRole("button", { name: "查看完整内容", exact: true })).toHaveCount(0);
+  expect(reads).toBe(2);
+});
+
 test("complete turn navigation preserves a paused reading position when the archive arrives", async ({ page, isMobile }) => {
   test.skip(isMobile, "Wheel reading anchor");
   await page.setViewportSize({ width: 1100, height: 660 });
