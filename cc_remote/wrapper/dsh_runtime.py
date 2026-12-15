@@ -426,6 +426,29 @@ class DshRuntime:
         while len(self.fork_boundaries) > 8192:
             self.fork_boundaries.popitem(last=False)
 
+    async def _capture_history_changes(self, sid, projection, frames, *, read_native=True, ctx=None):
+        changes = {}
+        for owner, reference in projection.change_refs.items():
+            summary = await self.changes.capture(sid, owner, reference, read_native=read_native)
+            if summary is None and not read_native and ctx:
+                self.changes.schedule(ctx, owner, reference)
+            # Explicit empty projection withdraws a superseded announcement.
+            changes[owner] = summary or {"revision": f"dsh-missing-{reference[0]}", "files": []}
+            frames.append(TurnFileChanges(turn_id=owner, changes=changes[owner]))
+        return changes
+
+    async def _attach_history_changes(self, sid, row, owner, changes):
+        summary = changes.get(owner)
+        if summary is None:
+            return
+        row["fileChanges"] = summary
+        if owner != row["id"]:
+            saved = await self.changes.alias(sid, owner, row["id"], summary["revision"])
+            if not saved and summary["files"]:
+                row["fileChanges"] = {"revision": "unavailable:" + summary["revision"], "files": [
+                    {"path": file["path"], "state": "unavailable", "reason": "历史差异暂不可用"}
+                    for file in summary["files"]]}
+
     async def navigation_archive(self, sid):
         await self.connection()
         baseline = await self.client.history_baseline(sid)
@@ -457,12 +480,14 @@ class DshRuntime:
                                if row["event"]["type"] == "turn/start")
             snapshot = self.sidechats.filter_snapshot(sid, snapshot)
             projection, frames = await asyncio.to_thread(self._project, snapshot)
+            changes = await self._capture_history_changes(sid, projection, frames)
             events = history_events(frames)
             rows = await asyncio.to_thread(materialize_history_turns, events, complete_text=True)
             bindings = {frame.msg_id: frame.turn_id for frame in frames if isinstance(frame, TurnBinding)}
             page = []
             for row in rows:
                 owner = bindings.get(row["id"], row["id"])
+                await self._attach_history_changes(sid, row, owner, changes)
                 seq = autonomous.get(owner)
                 if seq is None:
                     seq = self._sequence(owner) if owner.startswith("dsh-seq-") else None
@@ -518,15 +543,9 @@ class DshRuntime:
         snapshot = self.sidechats.filter_snapshot(sid, snapshot)
         projection, frames = self._project(snapshot)
         changes = {}
-        for owner, reference in (() if index_only else projection.change_refs.items()):
-            capture = getattr(cmd, "capture_changes", True)
-            summary = await self.changes.capture(sid, owner, reference, read_native=capture)
-            if summary is None and not capture and ctx:
-                self.changes.schedule(ctx, owner, reference)
-            # Explicit empty projection withdraws a superseded announcement;
-            # it cannot silently display an older turn snapshot as current.
-            changes[owner] = summary or {"revision": f"dsh-missing-{reference[0]}", "files": []}
-            frames.append(TurnFileChanges(turn_id=owner, changes=changes[owner]))
+        if not index_only:
+            changes = await self._capture_history_changes(sid, projection, frames,
+                read_native=getattr(cmd, "capture_changes", True), ctx=ctx)
         events = history_events(frames)
         if not index_only:
             self._cache_history(sid, snapshot, projection, events)
@@ -534,14 +553,7 @@ class DshRuntime:
         owners = {frame.msg_id: frame.turn_id for frame in frames if isinstance(frame, TurnBinding)}
         for row in rows:
             owner = owners.get(row["id"], row["id"])
-            if owner in changes:
-                row["fileChanges"] = changes[owner]
-                if owner != row["id"]:
-                    saved = await self.changes.alias(sid, owner, row["id"], changes[owner]["revision"])
-                    if not saved and changes[owner]["files"]:
-                        row["fileChanges"] = {"revision": "unavailable:" + changes[owner]["revision"], "files": [
-                            {"path": file["path"], "state": "unavailable", "reason": "历史差异暂不可用"}
-                            for file in changes[owner]["files"]]}
+            await self._attach_history_changes(sid, row, owner, changes)
             if row.get("forkPointId") not in projection.fork_seqs:
                 row.pop("forkPointId", None)
             refs = projection.image_refs.get(row["id"])
