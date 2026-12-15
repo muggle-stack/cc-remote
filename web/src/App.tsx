@@ -1559,8 +1559,8 @@ export default function App() {
   const archive = navigationArchive.turns;
   const archiveTurns = useMemo(() => archive && !baseHistoryView.recovering
     ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
-      ? rt.turns : [...baseHistoryView.turns, ...rt.turns]) : null,
-  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.turns]);
+      ? rt.turns : [...baseHistoryView.turns, ...rt.turns], rt.historyHeadTurns) : null,
+  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.historyHeadTurns, rt.turns]);
   const completeTurns = navigationArchive.complete ? archiveTurns : null;
   const historyView = completeTurns ? {
     ...baseHistoryView, turns: completeTurns,
@@ -3550,13 +3550,13 @@ export default function App() {
                 return browse?.sid === msg.session_id
                   && browse.scopeKey === waiter.scopeKey
                   && browse.viewId === waiter.viewId
-                  && browse.windowEpoch === waiter.windowEpoch;
+                  && browse.windowEpoch === waiter.windowEpoch
+                  && browse.olderCursor === waiter.pendingBefore;
               })
                   && stateRef.current.focusedSid === msg.session_id) {
-                // The cursor came from an obsolete revision/generation. Exit
-                // that read-only browse lifetime and refresh the canonical head
-                // rather than leaving mobile paging in a permanent spinner.
-                dispatch({ type: "return_to_latest", sid: msg.session_id });
+                // A mismatched page can be delayed. Settle its request above
+                // and keep the reader's window until an authoritative head
+                // confirms whether the history source changed.
                 const currentRuntime =
                   stateRef.current.runtimes[msg.session_id];
                 const currentGeneration = ws.generationFor(msg.session_id)

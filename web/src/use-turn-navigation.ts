@@ -153,9 +153,14 @@ export function useNavigationArchive(
 
 /** Preserve native order and let live lifecycle/detail enrich archived rows. */
 export function mergeNavigationArchive(
-  archive: readonly Turn[], current: readonly Turn[],
+  archive: readonly Turn[], current: readonly Turn[], head: readonly Turn[],
 ): Turn[] {
   const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
+  // A canonical summary can already carry every image reference in the
+  // question, even though the text archive left its images deferred.
+  const completeImageRefs = new Map(head.flatMap(turn =>
+    turn.detailReasons && !turn.detailReasons.includes("image_deferred") && turn.imageRefs?.length
+      ? [[canonicalTurnId(turn), turn.imageRefs] as const] : []));
   const finished = new Set(current.filter(turn => turn.done).map(canonicalTurnId));
   const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
     ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
@@ -170,9 +175,12 @@ export function mergeNavigationArchive(
       && !original.detailReasons?.includes("answer_truncated")
       ? original.blocks.filter(block => block.kind === "text" && block.channel === "final") : [];
     const restoreAnswer = archivedAnswer.length > 0 && archivedAnswer.every(block => block.done);
-    if (!restorePrompt && !restoreAnswer) return [turn];
+    const imageRefs = turn.detailReasons.includes("image_deferred")
+      ? completeImageRefs.get(canonicalTurnId(turn)) : undefined;
+    if (!restorePrompt && !restoreAnswer && !imageRefs) return [turn];
     return [{
       ...turn,
+      ...(imageRefs ? { imageRefs, images: undefined } : {}),
       prompt: restorePrompt ? original.prompt : turn.prompt,
       blocks: restoreAnswer
         ? [...turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final"),
@@ -180,7 +188,8 @@ export function mergeNavigationArchive(
         : turn.blocks,
       detailReasons: turn.detailReasons.filter(reason =>
         !(restorePrompt && reason === "prompt_truncated")
-        && !(restoreAnswer && reason === "answer_truncated")),
+        && !(restoreAnswer && reason === "answer_truncated")
+        && !(imageRefs && reason === "image_deferred")),
     }];
   });
 }

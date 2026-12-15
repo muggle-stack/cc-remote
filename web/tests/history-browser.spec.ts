@@ -21005,3 +21005,147 @@ test("notification click resumes a cached session when returning from another de
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("cc_remote_notification_target"))).toBeNull();
   expect(relay.commands.some(command => ["query", "steer", "interrupt"].includes(String(command.type)))).toBe(false);
 });
+
+test("history prefetch preserves the reader after an obsolete page and can retry", async ({ page, isMobile }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const turns = Array.from({length: 1932}, (_, i) => ({
+    id: "wide-" + (i + 1), prompt: "History question " + (i + 1), done: true,
+    blocks: [{
+      kind: "text" as const, channel: "final" as const, done: true,
+      message_id: "wide-answer-" + (i + 1),
+      text: Array.from({length: 3 + i % 6}, (_, j) =>
+        "Paragraph " + (j + 1) + ". " + "保持正在阅读的段落和原来一样。".repeat(i % 4 + 2)).join("\n\n"),
+    }],
+  }));
+  const history = (before?: string) => {
+    const end = before ? turns.findIndex(turn => turn.id === before) : turns.length;
+    const start = Math.max(0, end - (before ? 12 : 4));
+    return {type: "history" as const, session_id: sid, sid, before,
+      revision: "layout-history", generation: "layout-generation", detail: "summary" as const,
+      authoritative: true, events: [], turns: turns.slice(start, end),
+      oldest_id: turns[start].id, has_more: start > 0};
+  };
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, historyReply: command => command.before ? null : history(),
+    devices: [{machine_id: "layout-machine", label: "Layout", online: true, history_archive: true}],
+    navigationReply: () => [],
+  });
+  await page.goto("/");
+  const thread = page.getByRole("region", {name: "对话记录", exact: true}).first();
+  await expect(thread.locator('[data-turn-id="wide-1932"]')).toBeInViewport();
+  const archiveRequests = () => relay.commands.filter(c => c.type === "get_turn_navigation" && c.archive);
+  const pageRequests = () => relay.commands.flatMap(c =>
+    c.type === "get_history" && typeof c.before === "string" ? [c.before] : []);
+  await expect.poll(archiveRequests).toHaveLength(1);
+  await expect.poll(pageRequests).toContain("wide-1929");
+  await waitForScrollIdle(page);
+
+  const reachOlder = async () => {
+    if (isMobile) {
+      await dispatchTouchPhase(page, "touchstart", 100);
+      await dispatchTouchPhase(page, "touchmove", 240);
+    } else {
+      await thread.dispatchEvent("wheel", {deltaY: -800});
+    }
+    await thread.evaluate(node => { node.scrollTop = 30; node.dispatchEvent(new Event("scroll")); });
+    if (isMobile) await dispatchTouchPhase(page, "touchend", 240);
+  };
+  const point = () => thread.evaluate(node => {
+    const root = node.getBoundingClientRect();
+    const candidates = Array.from(node.querySelectorAll<HTMLElement>("[data-turn-id]"))
+      .map(el => ({id: el.dataset.turnId!, rect: el.getBoundingClientRect()}))
+      .filter(el => el.rect.bottom > root.top && el.rect.top < root.bottom)
+      .sort((a, b) => Math.abs(a.rect.top - root.top) - Math.abs(b.rect.top - root.top));
+    return {id: candidates[0]?.id, offset: Math.round(candidates[0]?.rect.top - root.top),
+      scrollTop: Math.round(node.scrollTop),
+      gap: Math.round(node.scrollHeight - node.clientHeight - node.scrollTop)};
+  });
+
+  await reachOlder();
+  relay.emit(history("wide-1929"));
+  await expect(thread.locator('[data-turn-id="wide-1928"]')).toBeAttached();
+  await waitForScrollIdle(page);
+  await expect.poll(pageRequests).toContain("wide-1917");
+  await reachOlder();
+  await expect.poll(() => thread.locator('[data-turn-id="wide-1917"]').count()).toBe(1);
+  await waitForScrollIdle(page);
+  const before = await point();
+  expect(before.gap).toBeGreaterThan(500);
+
+  relay.emit({ ...history("wide-1917"), revision: "stale-history" });
+  const retry = thread.getByRole("button", { name: "重试加载更早的历史" });
+  await expect(retry).toBeVisible();
+  await waitForScrollIdle(page);
+  const after = await point();
+  expect(after.id).toBe(before.id);
+  expect(Math.abs(after.offset - before.offset)).toBeLessThan(3);
+
+  const beforeRetry = pageRequests().filter(cursor => cursor === "wide-1917").length;
+  await retry.click();
+  await expect.poll(() => pageRequests().filter(cursor => cursor === "wide-1917").length)
+    .toBeGreaterThan(beforeRetry);
+  relay.emit(history("wide-1917"));
+  await expect(thread.locator('[data-turn-id="wide-1916"]')).toBeAttached();
+});
+
+for (const imageInHead of [true, false]) {
+  test("turn navigation distinguishes deferred images from full answers (" + imageInHead + ")", async ({ page }) => {
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const sid = "layout-parent";
+    const finalized = {
+      id: "nav-image", prompt: "Question with a native screenshot", done: true,
+      processDetailState: "present" as const, detailEventCount: 2, detailLoaded: false,
+      blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+        message_id: "nav-image-answer", text: "This answer reached its complete last paragraph." }],
+    };
+    const archived = { ...finalized, detailReasons: ["process", "image_deferred"] };
+    const head = {
+      ...finalized,
+      detailReasons: imageInHead ? ["process"] : archived.detailReasons,
+      ...(imageInHead ? { imageRefs: [{
+        image_id: "native-screenshot", media_type: "image/png", width: 160, height: 90, byte_size: 64,
+      }] } : {}),
+    };
+    const older = { ...finalized, id: "nav-older", prompt: "Earlier question", blocks: [] };
+    const relay = await mockRightPanelRelay(page, {
+      retained: false,
+      devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+      historyReply: command => command.before ? null : {
+        type: "history", session_id: sid, sid, revision: "layout-history", generation: "layout-generation",
+        detail: "summary", authoritative: true, events: [], turns: [head], oldest_id: head.id, has_more: true,
+      },
+      navigationReply: command => {
+        if (!command.archive || command.archive_ack != null) return [];
+        const envelope = { type: "turn_navigation" as const, session_id: sid,
+          revision: "layout-history", generation: "layout-generation", request_id: String(command.request_id) };
+        return [{ ...envelope, status: "archive", archive_turns: [older, archived] },
+          { ...envelope, status: "complete", archive_total: 2 }];
+      },
+    });
+    await page.goto("/");
+    await expect(page.locator(".pane .thread-frame.has-turn-navigation")).toHaveCount(1);
+    const row = page.locator('[data-turn-id="nav-image"]');
+    await expect(row.getByText("This answer reached its complete last paragraph.")).toBeVisible();
+    await expect(row.getByRole("button", { name: "查看完整内容", exact: true })).toHaveCount(0);
+    const image = row.locator(".ubub-wrap").getByRole("button", { name: "加载图片", exact: true });
+    if (imageInHead) {
+      await expect(image).toHaveCount(0);
+      await expect(row.locator(".ubub-imgs")).toBeVisible();
+      await expect.poll(() => relay.commands.some(command =>
+        command.type === "get_history_image" && command.image_id === "native-screenshot",
+      )).toBe(true);
+      expect(relay.commands.filter(command => command.type === "get_turn_detail")).toHaveLength(0);
+    } else {
+      await expect(image).toBeVisible();
+      await image.click();
+      await expect.poll(() => relay.commands.some(command =>
+        command.type === "get_turn_detail" && command.turn_id === "nav-image",
+      )).toBe(true);
+    }
+  });
+}

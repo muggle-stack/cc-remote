@@ -3580,7 +3580,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               : t.processDetailState
                 ?? ((t.detailEventCount ?? 0) > 0 ? "unknown" : "none");
             const hasDeferredContent = t.detailReasons?.some(
-              (reason) => reason !== "process") ?? false;
+              reason => reason === "prompt_truncated" || reason === "answer_truncated") ?? false;
+            const showDeferredImages = t.done && !t.detailLoaded && !hasDeferredContent
+              && t.detailReasons?.includes("image_deferred");
             // A failed/interrupted enclosing terminal is authoritative. A
             // successful answer may still own genuine background agent work,
             // but a stale child flag must never animate beside "已打断".
@@ -3866,7 +3868,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               }}>
             {(t.continuation || taskContinuation) && !t.prompt
               && renderContinuationBoundary(returnedAgents(timelineBlocks), t.ts, true)}
-            {(t.prompt || (t.images && t.images.length) || (t.imageRefs && t.imageRefs.length) || (t.files && t.files.length)) && (
+            {(t.prompt || (t.images && t.images.length) || (t.imageRefs && t.imageRefs.length)
+                || (t.files && t.files.length) || showDeferredImages) && (
               <div className="ubub-wrap">
                 {t.prompt && <div className="ubub">
                   {t.sourceThreadId && <Suspense fallback={null}>
@@ -3922,6 +3925,18 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                     {t.files.map((f, i) => (
                       <ChatMediaAttachment key={f.media_id ?? i} file={f} machineId={machineId} />
                     ))}
+                  </div>
+                )}
+                {showDeferredImages && (
+                  <div className="ubub-files">
+                    <button type="button" className="turn-detail-entry-btn"
+                      disabled={!onLoadDetail || !!t.detailLoading}
+                      aria-busy={!!t.detailLoading}
+                      onClick={() => requestProcessDetail(t.id, undefined, "initial", false)}>
+                      {t.detailLoading ? "正在加载图片…" : "加载图片"}
+                    </button>
+                    {t.detailError && !showProcessTimeline &&
+                      <span className="turn-detail-entry-error">{t.detailError}</span>}
                   </div>
                 )}
                 <div className="ubub-meta">
@@ -4001,7 +4016,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               </>
             )}
               {(showStandaloneDetail
-                  || (!!t.detailError && !showProcessTimeline)) && (
+                  || (!!t.detailError && !showProcessTimeline && !showDeferredImages)) && (
                 <div className="turn-detail-entry">
                   <button type="button" className="turn-detail-entry-btn"
                     disabled={!onLoadDetail || !!t.detailLoading}
