@@ -15196,7 +15196,7 @@ test("Markdown breaks render table rows without adding a leading answer gap", as
   expect(breakBox!.height).toBeCloseTo(plainBox!.height, 0);
   const table = page.getByTestId("table-breaks");
   await expect(table.locator("td br")).toHaveCount(2);
-  const rows = await table.locator("td").last().evaluate(cell => {
+  const rows = await table.locator("td .markdown-table-cell").last().evaluate(cell => {
     const texts = Array.from(cell.childNodes).filter(node => node.nodeType === Node.TEXT_NODE);
     return texts.map(node => { const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect().top; });
   });
