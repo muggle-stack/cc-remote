@@ -59,6 +59,15 @@ _NEUTRAL_METADATA_TYPES = _BOOKKEEPING_TYPES | {
 }
 _TASK_NOTIFICATION_ID = re.compile(
     r"<task-id>\s*[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\s*</task-id>")
+_FORK_COPY_TASK_NOTICE = re.compile(
+    r"<task-notification>\s*" + _TASK_NOTIFICATION_ID.pattern
+    + r"\s*<note>\s*"
+    + re.escape(
+        "This conversation is a copy. This background work belongs to the "
+        "original conversation, and its result goes there. Don't wait for it here."
+    )
+    + r"\s*</note>\s*</task-notification>"
+)
 _MAX_DARWIN_CLAUDE_CANDIDATES = 256
 
 
@@ -128,6 +137,22 @@ def _resolve_continue_target(
     if profile_scoped:
         return resolver(cwd, config_root)
     return resolver(cwd)
+
+
+def _is_fork_copy_task_notice(row: dict) -> bool:
+    if row.get("type") != "user" or row.get("isMeta") is not True:
+        return False
+    origin = row.get("origin")
+    message = row.get("message")
+    if (not isinstance(origin, dict) or origin.get("kind") != "task-notification"
+            or not isinstance(message, dict) or message.get("role") != "user"):
+        return False
+    content = message.get("content")
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            content = block.get("text")
+    return isinstance(content, str) and _FORK_COPY_TASK_NOTICE.fullmatch(content.strip()) is not None
 
 
 def _is_metadata_only_row(row: dict) -> bool:
@@ -204,6 +229,12 @@ def classify_claude_growth(
                 and entrypoint not in _SDK_ENTRYPOINTS):
             external_evidence = True
             continue
+        # A native fork can repeatedly journal a placeholder for a task whose
+        # result goes to the original conversation. This row owns no message.
+        if (_is_fork_copy_task_notice(row)
+                and (entrypoint in (None, "") or entrypoint in _SDK_ENTRYPOINTS)
+                and (prompt_source in (None, "", "system") or prompt_source in _SDK_PROMPT_SOURCES)):
+            continue
         if (isinstance(prompt_source, str) and prompt_source
                 and prompt_source not in _SDK_PROMPT_SOURCES
                 and not (entrypoint in _SDK_ENTRYPOINTS and prompt_source == "system")):
@@ -245,7 +276,7 @@ def classify_claude_growth(
         return "sdk", tuple(dict.fromkeys(new_owned))
     # Claude may journal a task notification's enqueue/dequeue before writing
     # the attributed user row. Wait for that row to establish provenance.
-    if all(_is_metadata_only_row(row) for row in rows):
+    if all(_is_metadata_only_row(row) for row in unresolved_rows):
         return "metadata", ()
     return "unknown", ()
 

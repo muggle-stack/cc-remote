@@ -72,6 +72,24 @@ def task_notification_rows() -> tuple[bytes, ...]:
 
 
 @pytest.fixture
+def fork_copy_notice() -> dict:
+    return {
+        "type": "user",
+        "isMeta": True,
+        "origin": {"kind": "task-notification"},
+        "message": {
+            "role": "user",
+            "content": (
+                "<task-notification>\n<task-id>a1713754a4a554a7f</task-id>\n"
+                "<note>This conversation is a copy. This background work belongs "
+                "to the original conversation, and its result goes there. "
+                "Don't wait for it here.</note>\n</task-notification>"
+            ),
+        },
+    }
+
+
+@pytest.fixture
 def resume_bookkeeping() -> bytes:
     # Claude Code 2.1.347 can write these on resume or disconnect without a turn.
     return (
@@ -959,6 +977,73 @@ def test_task_notification_writes_allow_new_query_with_background_work(
     asyncio.run(go())
 
 
+@pytest.mark.parametrize(("prompt_source", "as_block"), [(None, False), ("system", True)])
+def test_repeated_fork_copy_notices_allow_queued_query(
+    tmp_path, fork_copy_notice, prompt_source, as_block,
+):
+    async def go():
+        machine, transport = _mk_machine()
+        path = tmp_path / "fork.jsonl"
+        path.touch()
+        ctx = _mk_ctx("fork", "fork")
+        ctx.cwd = str(tmp_path.resolve())
+        ctx.sdk = sdk = _ClaudeRunSdk()
+        machine.sessions[ctx.key] = ctx
+        watch = _watch(path)
+        machine._watch[ctx.key] = watch
+        machine._push_mirrored_history = AsyncMock()
+
+        content = fork_copy_notice["message"]["content"]
+        if prompt_source is not None:
+            fork_copy_notice["promptSource"] = prompt_source
+        if as_block:
+            fork_copy_notice["message"]["content"] = [{"type": "text", "text": content}]
+
+        next_notice_id = 0
+
+        def append_notice():
+            nonlocal next_notice_id
+            next_notice_id += 1
+            with path.open("a", encoding="utf-8") as stream:
+                for row in (
+                    {"type": "queue-operation", "operation": "enqueue", "content": content},
+                    {"type": "queue-operation", "operation": "dequeue"},
+                    {**fork_copy_notice, "uuid": f"notice-{next_notice_id}"},
+                ):
+                    stream.write(json.dumps(row) + "\n")
+
+        async def scan(_paths, _cwds):
+            # Claude keeps delivering the same placeholder during send preflight.
+            append_notice()
+            return HolderScan({ctx.key: set()}, True)
+
+        machine._probe_claude_holders = scan
+        for _ in range(160):
+            append_notice()
+            await machine._poll_claude_watch(
+                ctx.key, watch, set(), 1000.0, ownership_scan_complete=True)
+
+        queued = Query(
+            sid=ctx.key, msg_id="next", prompt="continue the fork",
+            delivery="queue", client_id="browser", cmd_id="enqueue-next",
+        )
+        try:
+            assert await machine._handle_query(queued) is None
+            await asyncio.wait_for(ctx.queued_query_drain_task, timeout=3)
+            assert next_notice_id > 160
+            assert sdk.reconnects == 0
+            assert sdk.queries == 1
+            assert not ctx.needs_reload
+            assert not ctx.queued_queries and not ctx.queued_query_errors
+            assert not ctx.claude_active_tasks and not ctx.claude_background_followups
+            assert [msg.msg_id for msg in transport.sent if isinstance(msg, UserMsg)] == ["next"]
+            machine._push_mirrored_history.assert_not_awaited()
+        finally:
+            await machine._discard_query_queue(ctx)
+
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("source", ["cli", "holder", "replacement"])
 def test_background_tasks_do_not_hide_external_transcript_changes(tmp_path, source):
     async def go():
@@ -1496,6 +1581,31 @@ def test_task_notification_bookkeeping_keeps_explicit_cli_provenance(task_notifi
     assert classify_claude_growth(enqueue + dequeue + cli) == ("external", ())
     explicit_dequeue = (json.dumps({**json.loads(dequeue), "entrypoint": "cli"}) + "\n").encode()
     assert classify_claude_growth(explicit_dequeue) == ("external", ())
+
+
+def test_fork_copy_notice_does_not_mask_other_writers(fork_copy_notice, task_notification_rows):
+    def encode(row):
+        return (json.dumps(row) + "\n").encode()
+
+    notice = encode({**fork_copy_notice, "entrypoint": "sdk-py", "uuid": "copy-notice"})
+    assert classify_claude_growth(notice) == ("metadata", ())
+    assert classify_claude_growth(notice + task_notification_rows[-1]) == (
+        "sdk", ("notification-user",),
+    )
+    assert classify_claude_growth(notice + b'{"type":"user"}\n') == ("unknown", ())
+    assert classify_claude_growth(encode({**fork_copy_notice, "entrypoint": "cli"})) == (
+        "external", (),
+    )
+    assert classify_claude_growth(encode({**fork_copy_notice, "promptSource": "cli"})) == (
+        "external", (),
+    )
+
+    # An ordinary task result or a human pasting the same string is distinct.
+    result = json.loads(task_notification_rows[-1])
+    result.pop("entrypoint")
+    result.pop("promptSource")
+    assert classify_claude_growth(encode({**result, "isMeta": True})) == ("unknown", ())
+    assert classify_claude_growth(encode({**fork_copy_notice, "isMeta": False})) == ("unknown", ())
 
 
 def test_fork_resume_records_preserve_live_writer_attribution(resume_bookkeeping):
