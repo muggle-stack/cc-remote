@@ -39985,7 +39985,7 @@ class WrapperMachine:
         if owner_forks >= max_owner_forks:
             raise _BtwSpawnFailure(
                 ERR_BUSY,
-                "侧边对话已满，请关闭一个后再新建。",
+                f"你的侧聊已达到设备设置的上限（{max_owner_forks} 个），请关闭一个后再新建。",
             )
         pending_private_forks = sum(
             1 for resident in self.sessions.values()
@@ -40086,7 +40086,8 @@ class WrapperMachine:
                 ) from exc
         # btw counts toward the cap; evict an idle, non-focused, non-btw victim.
         if not await self._ensure_session_capacity():
-            raise _BtwSpawnFailure(ERR_BUSY, "会话已满,先关闭一个再开 btw")
+            raise _BtwSpawnFailure(
+                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。")
         if engine == "codex":
             codex_handle_kwargs = {
                 "cwd": parent.cwd,

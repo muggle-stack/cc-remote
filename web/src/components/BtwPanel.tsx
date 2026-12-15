@@ -170,6 +170,25 @@ export function BtwPanel(props: Props) {
   const input = draft.input;
   const { images, files, pastes } = draft;
   const chats = p.chats;
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const selectedTabRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const strip = tabsRef.current;
+    const tab = selectedTabRef.current;
+    if (!visible || !strip || !tab) return;
+    const reveal = () => {
+      const viewport = strip.getBoundingClientRect();
+      const selected = tab.getBoundingClientRect();
+      if (selected.left < viewport.left) strip.scrollLeft += selected.left - viewport.left;
+      else if (selected.right > viewport.right) strip.scrollLeft += selected.right - viewport.right;
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    observer.observe(tab);
+    return () => observer.disconnect();
+  }, [visible, expanded, chats.length, p.sid]);
   const historyView = p.rt?.btwReplayView ?? p.rt;
   const turns = historyView?.turns ?? [];
   const runtimeState = p.rt?.state ?? "idle";
@@ -530,10 +549,10 @@ export function BtwPanel(props: Props) {
         </button>
       </div>
       {chats.length > 0 && (
-        <div className="btw-chat-tabs" role="tablist"
+        <div ref={tabsRef} className="btw-chat-tabs" role="tablist"
           aria-label="侧边对话列表">
           {chats.map((chat) => (
-            <div className={"btw-chat-tab-wrap"
+            <div ref={chat.sid === p.sid ? selectedTabRef : undefined} className={"btw-chat-tab-wrap"
               + (chat.sid === p.sid ? " active" : "")} key={chat.sid}>
               <button className="btw-chat-tab" role="tab"
                 aria-selected={chat.sid === p.sid}
