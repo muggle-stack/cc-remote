@@ -326,7 +326,8 @@ async def test_wrapper_merges_native_and_mcp_and_reseeds_after_parent_completion
     monkeypatch.setattr(machine, "_codex_profile_for_ctx", lambda _: SimpleNamespace(home=tmp_path))
     await machine._refresh_codex_background_processes()
     frames = [m for m in transport.sent if m.type == "background_process_sync"]
-    assert len(frames) == 1 and frames[0].sid == parent
+    assert len(frames) == 2
+    assert next(frame for frame in frames if frame.sid == other.key).items == []
     assert {item.item_id for item in frames[0].items} == {f"async-task:{key}", "codex-agent:child"}
     assert ctx.state == "idle" and other.codex_background_processes == {}
     transport.sent.clear()

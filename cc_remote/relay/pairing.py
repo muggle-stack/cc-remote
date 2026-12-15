@@ -580,8 +580,10 @@ class RelayHub:
                 # Both routing identities are relay authority. Never allow a
                 # browser frame to select another account's private forks.
                 msg.owner_id = conn.owner_id
-                msg.route_id = (conn.route_id
-                                if isinstance(msg, GetTurnNavigation) and msg.archive else None)
+                connection_bound = (
+                    msg.type == "hello" or isinstance(msg, GetTurnNavigation) and msg.archive
+                )
+                msg.route_id = conn.route_id if connection_bound else None
                 if not await self._forward_client_msg(
                         conn, client_id, msg, machine_id):
                     break

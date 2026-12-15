@@ -345,6 +345,7 @@ def test_client_hello_reseeds_binding_before_tail_after_cursor_passed_owner():
         ctx.engine = "codex"
         ctx.state = "running"
         ctx.active_msg_id = "item-51"
+        ctx.codex_background_processes = {}
         machine.sessions = {"s-replay": ctx}
 
         await machine._emit_locked(

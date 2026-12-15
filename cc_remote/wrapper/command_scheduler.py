@@ -87,8 +87,14 @@ class CommandScheduler:
             await self._changed.wait()
 
         dependencies = []
-        for pending in self._pending.values():
+        for (pending_client, _), pending in self._pending.items():
             if pending.task.done() or urgent:
+                continue
+            # A client's replay envelope must finish before its next Hello.
+            # Connection replays and session commands have independent order.
+            if command.type == "hello" or pending.kind == "hello":
+                if command.type == pending.kind and key[0] == pending_client:
+                    dependencies.append(pending.task)
                 continue
             same_target = (
                 target is not None and pending.target is not None
