@@ -1550,19 +1550,21 @@ export default function App() {
   const navigationArchive = useNavigationArchive(
     appearance.turnNavigation ? turnNavigationSource : null,
     rt.historyHeadKnown ? archiveAnchor?.historyTurnId ?? archiveAnchor?.id ?? null : null,
-    rt.turns, historyPageCacheRef.current, readNavigationArchive,
+    rt.turns, rt.historyHeadTurns, historyPageCacheRef.current, readNavigationArchive,
     archiveSupported && state.connState === "connected" && state.wrapperOnline && !baseHistoryView.recovering,
   );
   const archive = navigationArchive.turns;
-  const completeTurns = useMemo(() => archive && !baseHistoryView.recovering
+  const archiveTurns = useMemo(() => archive && !baseHistoryView.recovering
     ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
       ? rt.turns : [...baseHistoryView.turns, ...rt.turns]) : null,
   [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.turns]);
+  const completeTurns = navigationArchive.complete ? archiveTurns : null;
   const historyView = completeTurns ? {
     ...baseHistoryView, turns: completeTurns,
     hasMore: false, hasNewer: false, browsing: false,
     oldestId: completeTurns[0]?.id ?? null,
-  } : baseHistoryView;
+  } : archiveTurns && !baseHistoryView.browsing
+    ? { ...baseHistoryView, turns: archiveTurns } : baseHistoryView;
   const chatReadingMemory = useChatReadingMemory(
     activeScopeKey, focusedSid, rt, state.historyBrowse, dispatch,
     !state.newChat && !isHistoryRecoveryPending(state.historyRecovery, focusedSid), authed,

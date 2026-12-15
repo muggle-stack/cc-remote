@@ -1057,7 +1057,7 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
     const scope = { sid, machineId: "layout-machine", engine: "codex" as const,
       space: "code" as const, revision: "layout-history" };
     const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
-    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v2:${key}`);
+    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v3:${key}`);
     return cached?.turns.at(-1)?.done;
   }, sid)).toBe(false);
 
@@ -1073,6 +1073,74 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
   await expect(tail).toContainText("这里是完整的后半段");
   await expect(tail.getByRole("button", { name: "查看完整内容", exact: true })).toHaveCount(0);
   expect(reads).toBe(2);
+});
+
+test("complete turn navigation joins adjacent heads and fills a gap after a disjoint head", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop navigation rail fixture");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const turns = Array.from({ length: 20 }, (_, i) => ({
+    id: `native-${i + 1}`, prompt: `历史问题 ${i + 1}`, done: true, ts: 1_700_000_000_000 + i * 1000,
+    blocks: [{ kind: "text", channel: "final", message_id: `answer-${i + 1}`,
+      text: `历史答复 ${i + 1}`, done: true }],
+  }));
+  const head = (end: number): PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> => ({
+    type: "history", sid, session_id: sid, revision: "layout-history", generation: "layout-generation",
+    detail: "summary", authoritative: true, in_progress: false, events: [],
+    turns: turns.slice(end - 4, end), has_more: true,
+    oldest_id: turns[end - 4].id, newest_id: turns[end - 1].id,
+  });
+  let end = 10;
+  const requests: unknown[] = [];
+  let pending: PanelRelayEvent[] = [];
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    historyReply: command => command.before ? null : head(end),
+    navigationReply: command => {
+      if (command.archive !== true || command.archive_ack != null) return [];
+      requests.push(command.before);
+      const base = { type: "turn_navigation" as const, session_id: sid, request_id: String(command.request_id),
+        revision: "layout-history", generation: "layout-generation" };
+      const events: PanelRelayEvent[] = [
+        { ...base, status: "archive", archive_turns: turns.slice(0, end) },
+        { ...base, status: "complete", archive_total: end },
+      ];
+      if (end === 10) return events;
+      pending = events;
+      return [];
+    },
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "会话导航", exact: true });
+  const mark = (n: number) => nav.getByRole("button", { name: `历史问题 ${n}`, exact: true });
+  await expect(mark(10)).toBeVisible();
+  expect(requests).toEqual(["native-10"]);
+  for (const next of [11, 14]) {
+    end = next;
+    relay.emit(head(end));
+    await expect(mark(end)).toBeVisible();
+    expect(requests).toHaveLength(1);
+  }
+
+  await mark(1).click();
+  const oldest = page.locator('[data-turn-id="native-1"]');
+  await expect(oldest).toBeInViewport();
+  end = 20;
+  relay.emit(head(end));
+  await expect.poll(() => pending.length).toBe(2);
+  expect(requests).toEqual(["native-10", "native-20"]);
+  await expect(nav).toHaveCount(0);
+  await expect(oldest).toBeInViewport();
+  pending.splice(0).forEach(relay.emit);
+  await expect(mark(15)).toBeVisible();
+  await expect(mark(20)).toBeVisible();
+  await expect(oldest).toBeInViewport();
+  await mark(15).click();
+  const recovered = page.locator('[data-turn-id="native-15"]');
+  await expect(recovered).toBeInViewport();
+  await expect(recovered).toContainText("历史答复 15");
 });
 
 test("complete turn navigation preserves a paused reading position when the archive arrives", async ({ page, isMobile }) => {

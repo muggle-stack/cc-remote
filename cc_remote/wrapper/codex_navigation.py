@@ -99,7 +99,7 @@ def find_codex_archive_location(
 def read_codex_navigation(
     home: Path, native_id: str, rollout: str,
     project: Callable[[dict, ReadNavigationItem], list[_Row]],
-) -> list[_Row] | None:
+) -> tuple[list[_Row], HistorySourceFingerprint] | None:
     """Use a known native schema at an exact rollout cut, or let history fall back.
 
     Codex owns this database and advances its projection on append. Use a read
@@ -120,14 +120,19 @@ def read_codex_navigation(
             ).fetchone()
             if cursor != (source.size,):
                 return None
+            has_offsets = any(
+                column[1] == "rollout_byte_offset"
+                for column in conn.execute("PRAGMA table_info(thread_turns)")
+            )
+            offset_column = "t.rollout_byte_offset" if has_offsets else "NULL"
             turns = {}
-            for tid, status, started, completed, duration, is_process, first, last in conn.execute(
-                """
+            for tid, status, started, completed, duration, is_process, first, last, start in conn.execute(
+                f"""
                 SELECT t.turn_id, t.status, t.started_at, t.completed_at, t.duration_ms,
                     EXISTS (SELECT 1 FROM thread_items i
                         WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id
                         AND i.item_type NOT IN ('userMessage', 'agentMessage')),
-                    t.first_user_item_id, t.final_agent_item_id
+                    t.first_user_item_id, t.final_agent_item_id, {offset_column}
                 FROM thread_turns t WHERE t.thread_id=? ORDER BY t.rollout_ordinal
                 """, (native_id,),
             ):
@@ -136,6 +141,7 @@ def read_codex_navigation(
                 turns[tid] = {
                     "id": tid, "status": status, "startedAt": started, "completedAt": completed,
                     "durationMs": duration, "items": [],
+                    "source_start": start if type(start) is int and 0 <= start < source.size else None,
                     "has_process": bool(is_process),
                     "anchors": {value for value in (first, last) if value is not None},
                 }
@@ -205,6 +211,6 @@ def read_codex_navigation(
 
             rows = [row for turn in turns.values() for row in project(turn, read_item)]
         current = HistorySourceFingerprint.capture(rollout)
-        return rows if history_source_extends(source, current) else None
+        return (rows, source) if history_source_extends(source, current) else None
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None

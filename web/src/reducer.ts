@@ -343,6 +343,9 @@ export interface SessionRuntime {
   // query freezes this together with revision/build/live watermarks so a later
   // materialized page can prove acceptance even when its UserMsg id is native.
   historyNewestId: string | null;
+  // Keep the exact newest page separate from the merged runtime, which may
+  // contain retained rows on either side of a gap in the source history.
+  historyHeadTurns: readonly Turn[];
   // Whether the current revision/generation has supplied an authoritative
   // newest page. Together with `loading` this distinguishes unknown/loading/
   // ready without treating the default `hasMore=false` as proof that a cold
@@ -551,6 +554,7 @@ export function createRuntime(): SessionRuntime {
     hydratedCacheTurnIds: [],
     liveDetailTurnIds: [],
     historyNewestId: null,
+    historyHeadTurns: [],
     historyHeadKnown: false,
     pendingQuestion: null, contextReport: null, contextExactReport: null,
     contextRequestId: null, contextRefreshDeferred: false,
@@ -2464,6 +2468,7 @@ function switchControlGeneration(
       && generation !== runtime.historyGeneration) {
     runtime.liveDetailTurnIds = [];
     runtime.historyHeadKnown = false;
+    runtime.historyHeadTurns = [];
     // An empty projection from the previous wrapper is no longer proof that
     // this session is genuinely empty. Keep non-empty cached history painted,
     // but make an empty runtime wait for the new generation's History page.
@@ -3519,6 +3524,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           if (control) applySessionControl(rt, control);
           if (action.turns.length || action.historyAtStart === true) {
             rt.historyHeadKnown = action.historyAtStart === true;
+            rt.historyHeadTurns = [];
             rt.hasMore = false;
             rt.oldestId = null;
             rt.historyRevision = action.revision;
@@ -4011,6 +4017,7 @@ function reduceEvent(
               : mergeTarget.pendingHistoryCandidateBuildSeq,
             historyNewestId: source.historyRevision == null
               ? mergeTarget.historyNewestId : source.historyNewestId,
+            historyHeadTurns: mergedHistoryInvalidated ? [] : mergedHistoryRuntime.historyHeadTurns,
             historyHeadKnown: mergedHistoryInvalidated
               ? false : mergedHistoryRuntime.historyHeadKnown,
             lastLiveSeq: Math.max(
@@ -4389,6 +4396,7 @@ function reduceEvent(
         rt.historyContinuityRevision = null;
         rt.pendingHistoryRevision = e.revision;
         rt.historyNewestId = null;
+        rt.historyHeadTurns = [];
         rt.historyHeadKnown = false;
         // Keep the accepted generation until replacement arrives: a slow
         // pre-rollback build from that same generation must remain rejectable.
@@ -5202,6 +5210,12 @@ function reduceEvent(
                   ? (e.newest_id ?? null)
                   : base.historyNewestId)
               : base.historyNewestId,
+            historyHeadTurns: acceptsControlState
+              ? (e.detail === "summary" ? built.turns.filter(turn =>
+                  !turn.done || !!turn.prompt || turn.blocks.length > 0 || !!turn.detailEventCount
+                  || !!turn.imageRefs?.length || !!turn.images?.length || !!turn.files?.length
+                  || !!turn.detailReasons?.length) : [])
+              : base.historyHeadTurns,
             historyHeadKnown: acceptsControlState
               ? true : base.historyHeadKnown,
             hasLoadedOlderHistory: e.before
@@ -6277,6 +6291,7 @@ function reduceEvent(
           rt.hasMore = false;
           rt.oldestId = null;
           rt.historyHeadKnown = false;
+          rt.historyHeadTurns = [];
           rt.historyInvalidated = true;
           rt.pendingHistoryGeneration = e.generation ?? null;
           rt.pendingHistoryCandidateBuildSeq = null;

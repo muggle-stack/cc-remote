@@ -64,6 +64,76 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_native_archive_recovers_goal_objective_without_duplicating_resume(tmp_path, indexed):
+    rollout = tmp_path / "session.jsonl"
+    goal = {"threadId": "native", "objective": "核对回归结果", "status": "active",
+            "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1}
+
+    def encode(*rows):
+        return b"".join((json.dumps(row) + "\n").encode() for row in rows)
+
+    goal_start = encode(_record("thread_goal_updated", goal=goal))
+    first = encode(
+        _record("task_started", turn_id="task"),
+        _record("task_complete", turn_id="task"),
+        _record("thread_goal_updated", goal={**goal, "tokensUsed": 15, "updatedAt": 2}),
+    )
+    resumed = encode(
+        _record("task_started", turn_id="resumed"),
+        _record("task_complete", turn_id="resumed"),
+    )
+    padding = encode({"type": "compacted", "payload": {"message": "x" * 5000}})
+    rollout.write_bytes(goal_start + first + resumed + padding)
+    goal_reply = {"id": "answer-b", "type": "agentMessage",
+                  "phase": "final_answer", "text": "已完成核对"}
+    _write_native_history(rollout, [goal_reply])
+    next_reply = {"id": "resumed-answer", "type": "agentMessage",
+                  "phase": "final_answer", "text": "续行完成"}
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as conn, conn:
+        conn.execute("UPDATE thread_turns SET first_user_item_id=NULL")
+        conn.execute(
+            "INSERT INTO thread_turns VALUES "
+            "('native', 'resumed', 1, 'completed', 110, 120, 10000, NULL, 'resumed-answer')"
+        )
+        conn.execute("INSERT INTO thread_items VALUES ('native', 'resumed', ?, 1, 'agentMessage', ?)",
+                     (next_reply["id"], json.dumps(next_reply)))
+        if indexed:
+            conn.execute("ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset")
+            conn.executemany("UPDATE thread_turns SET rollout_byte_offset=? WHERE turn_id=?", [
+                (len(goal_start), "task"), (len(goal_start + first), "resumed"),
+            ])
+
+    calls = []
+
+    async def recover_users(sid, native_ids):
+        calls.append((sid, native_ids))
+        return codex_stream.codex_history_turn_users(
+            str(rollout), native_ids, max_scan_bytes=1024 if indexed else 10_000,
+        ).users
+
+    async def rpc(method, params, cwd=None):
+        assert method == "thread/items/list" and params["turnId"] == "task"
+        return {"data": [{"turnId": "task", "item": goal_reply}]}
+
+    reader = CodexOfficialHistory(1024, rpc=rpc, recover_users=recover_users)
+    archive = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+    assert calls == [("wire", ("task", "resumed"))]
+    assert [(row.id, row.prompt, row.blocks[-1]["text"]) for row in archive] == [
+        ("task", goal["objective"], "已完成核对"),
+        ("resumed", "", "续行完成"),
+    ]
+    assert reader.summary_events("wire", "task")[0]["prompt"] == goal["objective"]
+    detail = await reader.turn_events("wire", "task")
+    assert detail[0]["prompt"] == goal["objective"]
+    assert reader.rollout_fallback("wire", "task").segment_index == 0
+    assert reader.archive_location("wire", "task").user_count == 0
+    await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+    assert calls[-1] == ("wire", ("resumed",))
+    await reader.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted"])
 async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_path, monkeypatch, mode):
     rollout = tmp_path / "session.jsonl"

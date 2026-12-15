@@ -41,8 +41,11 @@ from cc_remote.wrapper.codex_stream import (
     HISTORY_FILE_CHANGE_READ_BYTES,
     MIN_PROCESS_DURATION_MS,
     codex_file_change_events,
+    codex_history_turn_users,
 )
-from cc_remote.wrapper.history_store import HistorySourceFingerprint, materialize_history_turns
+from cc_remote.wrapper.history_store import (
+    HistorySourceFingerprint, history_source_extends, materialize_history_turns,
+)
 from cc_remote.wrapper.history_metrics import history_timed
 
 
@@ -304,6 +307,17 @@ def _user_message(item: dict[str, Any], *, ts: float | None) -> UserMsg:
     except (TypeError, ValueError) as exc:
         raise CodexHistoryInvalidResponse(
             "Codex user message exceeds remote limits") from exc
+
+
+def _automatic_user_item(native_id: str, recovered: UserMsg) -> dict[str, Any]:
+    return {
+        "type": "userMessage",
+        "id": native_id,
+        "clientId": recovered.client_msg_id,
+        "content": [{"type": "text", "text": recovered.prompt}],
+        "_ccRemoteSourceThreadId": recovered.source_thread_id,
+        "_ccRemoteImages": [dict(image) for image in recovered.images or ()],
+    }
 
 
 def _segments(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -604,15 +618,21 @@ class CodexOfficialHistory:
         self, sid: str, native_id: str, home: Path, rollout: str,
         *, summarize_changes: Callable[[dict, list[dict], bool], dict | None] | None = None,
     ) -> list[NavigationTurn] | None:
+        automatic_offsets: dict[str, int | None] = {}
+        empty_native_turns: set[str] = set()
+
         def project(turn: dict, read_item: ReadNavigationItem):
-            if not turn["items"] and not turn["has_process"]:
-                return []
+            source_start = turn["source_start"]
             turn = _validated_turn(turn, expected_view="full")
             segments = _segments(turn["items"])
             users = {i["id"]: i for i in turn["items"] if i["type"] == "userMessage"}
             automatic_prefix = bool(users) and not any(
                 item["type"] == "userMessage" for item in segments[0])
             native_turn_id = _wire_id(turn["id"], "turn")
+            if not users:
+                automatic_offsets[native_turn_id] = source_start
+                if not turn["items"] and not turn["has_process"]:
+                    empty_native_turns.add(native_turn_id)
             rows = []
 
             def load_image(marker):
@@ -662,17 +682,57 @@ class CodexOfficialHistory:
                 )))
             return rows
 
-        rows = await asyncio.to_thread(read_codex_navigation, home, native_id, rollout, project)
-        if rows is None:
+        snapshot = await asyncio.to_thread(read_codex_navigation, home, native_id, rollout, project)
+        if snapshot is None:
             return None
+        rows, source = snapshot
+        recovered = await self._recover_automatic_users(sid, tuple(automatic_offsets))
+        offsets = {
+            turn_id: offset for turn_id, offset in automatic_offsets.items()
+            if offset is not None and turn_id not in recovered
+        }
+        if offsets:
+            # The ordinary callback is bounded to the recent rollout tail. The
+            # native index can locate older Goal starts without reading that log.
+            indexed = await asyncio.to_thread(
+                codex_history_turn_users, rollout, tuple(offsets),
+                max_scan_bytes=0, boundary_offsets=offsets,
+            )
+            recovered.update({
+                turn_id: self._automatic_users.get((sid, turn_id), user)
+                for turn_id, user in indexed.users.items()
+            })
+        if automatic_offsets:
+            try:
+                current = await asyncio.to_thread(HistorySourceFingerprint.capture, rollout)
+            except OSError:
+                return None
+            if not await asyncio.to_thread(history_source_extends, source, current):
+                return None
+        archive = []
         for row, segment, locator in rows:
+            automatic = recovered.get(locator.native_turn_id) if locator.archive and not locator.archive.user_count else None
+            if automatic is not None:
+                user = _user_message(_automatic_user_item(locator.native_turn_id, automatic), ts=None)
+                segment[0] = {
+                    **segment[0], "prompt": user.prompt,
+                    "client_msg_id": user.client_msg_id, "source_thread_id": user.source_thread_id,
+                }
+                row = row.model_copy(update={
+                    "prompt": user.prompt, "clientMsgId": user.client_msg_id,
+                    "sourceThreadId": user.source_thread_id,
+                })
+                self.remember_automatic_user(sid, locator.native_turn_id, automatic)
+            elif locator.native_turn_id in empty_native_turns:
+                continue
+            archive.append(row)
             key = (sid, row.id)
             # Exact item reads use the native turn id. Keep a previously read
             # page's richer cursor and file/duration evidence when available.
             if key not in self._locators:
                 self._remember(self._locators, key, locator)
                 self._remember(self._summary_events, key, tuple(segment))
-        return [row for row, _, _ in rows]
+        return archive
 
     @staticmethod
     def _cacheable_summary(response: Any, limit: int) -> bool:
@@ -731,6 +791,30 @@ class CodexOfficialHistory:
     ) -> bool:
         """Return whether a live or recovered Goal prompt is authoritative."""
         return (thread_id, native_turn_id) in self._automatic_users
+
+    async def _recover_automatic_users(
+        self, thread_id: str, native_ids: tuple[str, ...],
+    ) -> dict[str, UserMsg]:
+        recovered = {
+            native_id: user for native_id in native_ids
+            if (user := self._automatic_users.get((thread_id, native_id))) is not None
+        }
+        missing = tuple(native_id for native_id in native_ids if native_id not in recovered)
+        if not missing or self._recover_users is None:
+            return recovered
+        users = await self._recover_users(thread_id, missing)
+        if not isinstance(users, dict):
+            raise CodexHistoryInvalidResponse("invalid automatic Codex user recovery")
+        for native_id in missing:
+            # A direct Goal callback can populate the cache while recovery
+            # waits for disk. Keep the live identity and prompt in that case.
+            user = self._automatic_users.get((thread_id, native_id)) or users.get(native_id)
+            if user is not None and not isinstance(user, UserMsg):
+                raise CodexHistoryInvalidResponse("invalid automatic Codex user row")
+            if user is not None and user.prompt:
+                recovered[native_id] = user
+                self.remember_automatic_user(thread_id, native_id, user)
+        return recovered
 
     def _remember_client_message_identities(
         self,
@@ -974,36 +1058,12 @@ class CodexOfficialHistory:
             tuple[list[dict[str, Any]], _TurnLocator, bool]
         ] = []
         if self._recover_users is not None:
-            missing_automatic: list[str] = []
-            for native_index, summary_turn in enumerate(validated_rows):
-                turn = prefetched_full.get(native_index, summary_turn)
-                if any(
-                    item.get("type") == "userMessage"
-                    for item in turn["items"]
-                ):
-                    continue
-                native_id = _wire_id(turn["id"], "turn")
-                if (thread_id, native_id) not in self._automatic_users:
-                    missing_automatic.append(native_id)
-            if missing_automatic:
-                recovered_users = await self._recover_users(
-                    thread_id, tuple(missing_automatic))
-                if not isinstance(recovered_users, dict):
-                    raise CodexHistoryInvalidResponse(
-                        "invalid automatic Codex user recovery")
-                for native_id in missing_automatic:
-                    recovered = recovered_users.get(native_id)
-                    if recovered is not None and not isinstance(
-                        recovered, UserMsg
-                    ):
-                        raise CodexHistoryInvalidResponse(
-                            "invalid automatic Codex user row")
-                    if recovered is not None and recovered.prompt:
-                        self._remember(
-                            self._automatic_users,
-                            (thread_id, native_id),
-                            recovered,
-                        )
+            await self._recover_automatic_users(thread_id, tuple(
+                _wire_id(summary_turn["id"], "turn")
+                for native_index, summary_turn in enumerate(validated_rows)
+                if not any(item.get("type") == "userMessage"
+                           for item in prefetched_full.get(native_index, summary_turn)["items"])
+            ))
         for native_index, summary_turn in enumerate(validated_rows):
             turn = prefetched_full.get(native_index, summary_turn)
             native_id = _wire_id(turn["id"], "turn")
@@ -1163,19 +1223,7 @@ class CodexOfficialHistory:
                     else:
                         recovered = None
                     if recovered is not None and recovered.prompt:
-                        turn["items"] = [{
-                            "type": "userMessage",
-                            "id": native_id,
-                            "clientId": recovered.client_msg_id,
-                            "content": [{
-                                "type": "text",
-                                "text": recovered.prompt,
-                            }],
-                            "_ccRemoteSourceThreadId": recovered.source_thread_id,
-                            "_ccRemoteImages": [
-                                dict(image) for image in recovered.images or []
-                            ],
-                        }, *turn["items"]]
+                        turn["items"] = [_automatic_user_item(native_id, recovered), *turn["items"]]
             self._remember_client_message_identities(
                 thread_id,
                 native_id,
@@ -1651,6 +1699,14 @@ class CodexOfficialHistory:
                     "official Codex turn detail is unsupported") from exc
             raise
 
+        if locator.archive is not None and not any(
+            item["type"] == "userMessage" for item in turn["items"]
+        ):
+            automatic = self._automatic_users.get((thread_id, locator.native_turn_id))
+            if automatic is not None:
+                turn["items"] = [
+                    _automatic_user_item(locator.native_turn_id, automatic), *turn["items"],
+                ]
         segments = _translate_turn(
             thread_id, turn, tool_result_max=self.tool_result_max)
         selected = None

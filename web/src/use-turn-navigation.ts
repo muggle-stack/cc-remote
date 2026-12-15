@@ -27,26 +27,55 @@ function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean 
 }
 
 function archivePageKey(source: TurnNavigationSource): string {
-  // Older Codex archives omitted generated image cards.
-  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v2" : "complete-navigation";
+  // Older Codex archives omitted generated images and recovered Goal prompts.
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v3" : "complete-navigation";
   return `${prefix}:${source.key}`;
+}
+
+function contiguousArchiveTail(archive: readonly Turn[], head: readonly Turn[]): Turn[] | null {
+  const firstMissing = head.findIndex(turn => !containsArchiveAnchor(archive, canonicalTurnId(turn)));
+  if (firstMissing < 0) return [];
+  const tail = archive.at(-1);
+  // The runtime may have retained old rows before the new head. Only overlap
+  // with the *authoritative page* at the archive's tail proves adjacency.
+  if (!tail || firstMissing === 0 || !matchesNavigationTurn(tail, head[firstMissing - 1])) return null;
+  const extension = head.slice(firstMissing);
+  return extension.some(turn => containsArchiveAnchor(archive, canonicalTurnId(turn))
+    || turn.detailReasons?.includes("prompt_truncated")
+    || turn.detailReasons?.includes("answer_truncated")) ? null : extension;
 }
 
 export function useNavigationArchive(
   source: TurnNavigationSource | null,
   anchor: string | null,
   currentTurns: readonly Turn[],
+  head: readonly Turn[],
   cache: HistoryPageCache,
   request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | null>,
   connected: boolean,
 ) {
-  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[]; verifyOpenTurns: boolean } | null>(null);
-  const [failed, setFailed] = useState<{ key: string; anchor: string } | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
+  const [failed, setFailed] = useState<{ key: string; requestKey: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const archive = useMemo(() => {
-    if (!source || !anchor || loaded?.key !== source.key) return null;
-    return containsArchiveAnchor(loaded.turns, anchor) ? loaded.turns : null;
-  }, [source, anchor, loaded]);
+  const current = loaded?.key === source?.key ? loaded : null;
+  const archive = anchor ? current?.turns ?? null : null;
+  const extension = useMemo(() => {
+    if (!archive || !anchor) return null;
+    if (head.length) return contiguousArchiveTail(archive, head);
+    return containsArchiveAnchor(archive, anchor) ? [] : null;
+  }, [anchor, archive, head]);
+  const visible = useMemo(() => archive && extension?.length
+    ? [...archive, ...extension] : archive, [archive, extension]);
+
+  useEffect(() => {
+    const firstOpen = extension?.findIndex(turn => !turn.done) ?? -1;
+    const completed = firstOpen < 0 ? extension : extension?.slice(0, firstOpen);
+    if (!archive || !completed?.length) return;
+    // Advance the in-memory archive without rewriting its full IndexedDB
+    // record on every normal turn. Live/open text remains owned by the runtime.
+    setLoaded(previous => previous === current && previous
+      ? { ...previous, turns: [...archive, ...completed] } : previous);
+  }, [archive, current, extension]);
 
   const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
     setLoaded({ key: authority.key, turns, verifyOpenTurns: false });
@@ -61,37 +90,25 @@ export function useNavigationArchive(
       if (loaded) setLoaded(null);
       return;
     }
-    if (!anchor || archive) return;
+    if (!anchor || current) return;
     let cancelled = false;
     void (async () => {
       const cached = await cache.getPage(source.cacheScope, archivePageKey(source));
       if (cancelled) return;
-      if (cached && containsArchiveAnchor(cached.turns, anchor)) {
-        setLoaded({ key: source.key, turns: [...cached.turns], verifyOpenTurns: true });
-        return;
-      }
-      if (!connected) return;
-      setFailed(null);
-      const turns = await request(source, anchor).catch(() => null);
-      if (cancelled) return;
-      if (!turns || !containsArchiveAnchor(turns, anchor)) {
-        setFailed({ key: source.key, anchor });
-        return;
-      }
-      install(source, turns);
+      setLoaded({ key: source.key, turns: cached ? [...cached.turns] : null, verifyOpenTurns: !!cached });
     })();
     return () => { cancelled = true; };
-  }, [source, anchor, archive, cache, request, connected, loaded, attempt, install]);
+  }, [source, anchor, cache, current, loaded]);
 
   useEffect(() => {
     if (connected) return;
-    setLoaded(previous => previous?.turns.some(turn => !turn.done) && !previous.verifyOpenTurns
+    setLoaded(previous => previous?.turns?.some(turn => !turn.done) && !previous.verifyOpenTurns
       ? { ...previous, verifyOpenTurns: true } : previous);
   }, [connected]);
 
   const openArchiveIds = useMemo(() => archive?.filter(turn => !turn.done).map(canonicalTurnId),
     [archive]);
-  const refreshKey = useMemo(() => {
+  const openRefreshKey = useMemo(() => {
     if (!openArchiveIds?.length) return null;
     const current = new Map(currentTurns.map(turn => [canonicalTurnId(turn), turn.done]));
     const finished = openArchiveIds.filter(id => current.get(id) === true);
@@ -100,19 +117,33 @@ export function useNavigationArchive(
       ? "open-turn-outside-current-page" : null;
   }, [openArchiveIds, currentTurns, loaded?.verifyOpenTurns]);
 
+  const newest = head.at(-1);
+  const before = extension === null && newest ? canonicalTurnId(newest) : anchor;
+  const requiredHead = useMemo(() => JSON.stringify(head.map(canonicalTurnId)), [head]);
+  const requestKey = extension === null ? "head" : openRefreshKey;
+  const cacheReady = current !== null;
+
   useEffect(() => {
-    // Keep previously browsable turns visible while refreshing a stale tail.
-    if (!source || !anchor || !connected || refreshKey === null) return;
+    if (!source || !cacheReady || !before || !connected || requestKey === null) return;
+    const required: string[] = JSON.parse(requiredHead);
     let cancelled = false;
-    void request(source, anchor).then(turns => {
-      if (!cancelled && turns && containsArchiveAnchor(turns, anchor)) install(source, turns);
-    }).catch(() => { /* The existing archive remains available for browsing. */ });
+    setFailed(null);
+    void request(source, before).catch(() => null).then(turns => {
+      if (cancelled) return;
+      if (!turns || !containsArchiveAnchor(turns, before)
+          || required.some(id => !containsArchiveAnchor(turns, id))) {
+        setFailed({ key: source.key, requestKey });
+        return;
+      }
+      install(source, turns);
+    });
     return () => { cancelled = true; };
-  }, [source, anchor, connected, refreshKey, request, install]);
+  }, [source, cacheReady, before, connected, requestKey, requiredHead, request, install, attempt]);
 
   return {
-    turns: archive,
-    failed: !archive && connected && !!source && failed?.key === source.key && failed.anchor === anchor,
+    turns: visible,
+    complete: extension !== null,
+    failed: connected && !!source && failed?.key === source.key && failed.requestKey === requestKey,
     retry: () => {
       setFailed(null);
       setAttempt(current => current + 1);

@@ -15,7 +15,7 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from itertools import islice
+from itertools import chain, islice
 from typing import Any, Callable
 
 from pydantic import ValidationError
@@ -2214,13 +2214,13 @@ def codex_history_turn_users(
     turn_ids: tuple[str, ...],
     *,
     max_scan_bytes: int = _MAX_OFFICIAL_AUTOMATIC_USER_SCAN_BYTES,
+    boundary_offsets: dict[str, int] | None = None,
 ) -> CodexAutomaticUserRecovery:
-    """Recover a bounded set of assistant-only Goal prompts in one reverse pass.
+    """Recover assistant-only Goal prompts from indexed starts and a bounded tail.
 
     Official summary pages must never walk a multi-gigabyte rollout once per
     row.  The live projection fills misses authoritatively; this compatibility
-    lookup inspects only a bounded recent tail for sessions created before that
-    live overlay existed.
+    lookup uses any verified native offsets before scanning the recent tail.
     """
     targets = {
         turn_id for turn_id in turn_ids
@@ -2230,10 +2230,23 @@ def codex_history_turn_users(
         return CodexAutomaticUserRecovery()
     recovered: dict[str, UserMsg] = {}
     seen: set[str] = set()
+
+    def indexed_boundaries():
+        if not boundary_offsets:
+            return
+        with rollout_open(path, "rb") as source:
+            for turn_id, offset in boundary_offsets.items():
+                if turn_id not in targets:
+                    continue
+                source.seek(offset)
+                line = source.readline(_MAX_HISTORY_BOUNDARY_RECORD_BYTES + 1)
+                if _history_turn_cursor(line) == turn_id:
+                    yield offset, line
+
     try:
-        for offset, line in _reverse_jsonl_records(
+        for offset, line in chain(indexed_boundaries(), _reverse_jsonl_records(
             path, max_scan_bytes=max_scan_bytes,
-        ):
+        )):
             boundary = _history_turn_cursor(line)
             if boundary not in targets:
                 continue
