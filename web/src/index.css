@@ -624,7 +624,10 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 .prose table{ display:table; width:100%; border-collapse:collapse; margin:10px 0; font-size:13.5px; }
 .prose th,.prose td{ border:1px solid var(--border); padding:6px 10px; text-align:left; word-break:break-word; }
 .prose th{ background:var(--raised); font-weight:var(--font-weight-600); }
-@media (max-width:980px){ .prose pre{ white-space:pre-wrap; word-break:break-word; overflow-x:hidden; } .prose table{ touch-action:pan-y; } }
+.markdown-table-scroll{ max-width:100%; margin:10px 0; overflow-x:auto; overscroll-behavior-x:contain; touch-action:pan-x pan-y pinch-zoom; }
+.prose .markdown-table-scroll table{ width:max-content; min-width:100%; margin:0; table-layout:auto; }
+.markdown-table-cell{ max-width:min(26rem,70vw); overflow-wrap:anywhere; word-break:normal; }
+@media (max-width:980px){ .prose pre{ white-space:pre-wrap; word-break:break-word; overflow-x:hidden; } }
 .thinking{ display:inline-flex; align-items:center; gap:4px; margin-left:7px; vertical-align:middle; height:13px; }
 .thinking span{ width:4px; height:4px; border-radius:50%; background:var(--dim); animation:think 1.2s infinite ease-in-out; }
 .thinking span:nth-child(2){ animation-delay:.18s; }
@@ -1102,8 +1105,6 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .markdown-preview img:not(.message-site-icon){ display:block; max-height:min(66vh,720px); margin:14px auto; border-radius:9px; object-fit:contain; }
 .markdown-local-image{ display:flow-root; }
 .markdown-preview pre{ white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; overflow-x:hidden; }
-.markdown-preview table{ display:table; width:100%; max-width:100%; table-layout:fixed; }
-.markdown-preview th,.markdown-preview td{ overflow-wrap:anywhere; word-break:break-word; }
 .preview-image-loading,.preview-image-error{ display:inline-flex; align-items:center; gap:7px; margin:5px 0; border-radius:8px; padding:7px 9px; font-size:12px; }
 .preview-image-loading{ color:var(--dim); background:var(--raised); border:1px solid var(--border); }
 .preview-image-error{ color:var(--danger); background:var(--danger-weak); }

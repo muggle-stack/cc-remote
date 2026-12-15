@@ -30,6 +30,7 @@ import {
   useMarkdownMathPlugins,
 } from "../markdown-math";
 import { MermaidBlock } from "./MermaidBlock";
+import { markdownTableComponents } from "./MarkdownTable";
 import { PreviewAuthorizationPrompt } from "./PreviewAuthorizationPrompt";
 import { PanelResizer } from "./PanelResizer";
 import { PdfArtifactPreview } from "./PdfArtifactPreview";
@@ -561,6 +562,7 @@ function MarkdownPreviewLink({ href, children, title, id }: ComponentPropsWithou
 }
 
 const markdownComponents: Components = {
+  ...markdownTableComponents,
   pre: MarkdownPreviewPre,
   code: MarkdownPreviewCode,
   img: PreviewImage,

@@ -836,7 +836,7 @@ try {
     const markup = renderToStaticMarkup(createElement(MessageBlock, {
       text: `| 项 | 结果 |\n| --- | --- |\n| 唤醒后下指令 | 先向前${tag}再向右 |`, done: true,
     }));
-    assert.match(markup, /<td>先向前<br\/>再向右<\/td>/);
+    assert.match(markup, /<td><div class="markdown-table-cell">先向前<br\/>再向右<\/div><\/td>/);
     assert.doesNotMatch(markup, /&lt;br/i);
     const leading = renderToStaticMarkup(createElement(MessageBlock, {
       text: `${tag}好，这段正文不会多一行。`, done: true,

@@ -15134,6 +15134,58 @@ test("Markdown disclosures retain native keyboard controls and reduced-motion su
   await expect(disclosure).not.toHaveAttribute("open", "");
 });
 
+test("Markdown tables preserve numeric columns and scroll within the message", async ({ page, isMobile, browserName }) => {
+  await page.setViewportSize({ width: 393, height: 852 });
+  const table = [
+    "| 每路音频 | Batch | 总音频时长 | 平均处理时长 | RTF | 吞吐（音频秒/秒） | CPU 占用 |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| 4 秒 | 4 | 16 秒 | 8.622 秒 | 0.5389 | 1.856 | 2.60% |",
+    "",
+    "| 名称 | 结果 |",
+    "| --- | --- |",
+    "| 短表 | 正常 |",
+  ].join("\n");
+  await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "markdown-table", done: true, prompt: "给我看测量数据",
+    blocks: [{ kind: "text", message_id: "table-answer", done: true, channel: "final", text: table }],
+  }] });
+  await page.goto("/");
+  const wide = page.locator(".markdown-table-scroll").first();
+  await expect(wide.getByRole("columnheader", { name: "Batch" })).toBeVisible();
+  const geometry = await wide.evaluate(node => {
+    const cell = node.querySelectorAll("td")[4].firstElementChild!;
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    node.scrollLeft = node.scrollWidth;
+    return {
+      scroll: node.scrollLeft, lines: range.getClientRects().length,
+      threadOverflow: node.closest(".thread")!.scrollWidth - node.closest(".thread")!.clientWidth,
+    };
+  });
+  expect(geometry.scroll).toBeGreaterThan(50);
+  expect(geometry.lines).toBe(1);
+  expect(geometry.threadOverflow).toBeLessThan(2);
+  await expect.poll(() => page.locator(".markdown-table-scroll").last().evaluate(
+    node => node.scrollWidth - node.clientWidth)).toBeLessThan(2);
+  if (isMobile && browserName === "chromium") {
+    const shell = page.locator(".shell");
+    const before = await shell.getAttribute("class");
+    await wide.evaluate(node => { node.scrollLeft = 0; });
+    const cdp = await page.context().newCDPSession(page);
+    const { x, y, width } = (await wide.boundingBox())!;
+    const start = x + width - 20;
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart",
+      touchPoints: [{ x: start, y: y + 20 }] });
+    for (const offset of [25, 55, 95, 130]) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove",
+        touchPoints: [{ x: start - offset, y: y + 20 }] });
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect.poll(() => wide.evaluate(node => node.scrollLeft)).toBeGreaterThan(50);
+    await expect(shell).toHaveAttribute("class", before!);
+  }
+});
+
 test("Markdown breaks render table rows without adding a leading answer gap", async ({ page }, info) => {
   await page.goto("/tests/history-browser.html?markdown-breaks=1");
   const answer = page.getByTestId("break-answer");
