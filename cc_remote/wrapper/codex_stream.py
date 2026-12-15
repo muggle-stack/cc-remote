@@ -5887,7 +5887,15 @@ def _codex_history_record_window(
 def _codex_native_turn_window(
     path: str,
     native_turn_id: str,
+    *,
+    start_offset: int | None = None,
 ) -> tuple[int, int] | None:
+    if start_offset is not None:
+        with rollout_open(path, "rb") as source:
+            source.seek(start_offset)
+            line = source.readline(_MAX_HISTORY_BOUNDARY_RECORD_BYTES + 1)
+            if _history_turn_cursor(line) == native_turn_id:
+                return start_offset, rollout_fstat(source).st_size
     return _codex_history_record_window(
         path, native_turn_id,
         lambda line: _history_turn_cursor(line) == native_turn_id,
@@ -6014,6 +6022,7 @@ def codex_history_image_views(
     native_turn_id: str,
     *,
     segment_index: int = 0,
+    source_start: int | None = None,
     source_end: int | None = None,
 ) -> tuple[CodexHistoryImageView, ...]:
     """Recover image reads/generation from one exact native rollout segment.
@@ -6031,7 +6040,10 @@ def codex_history_image_views(
         or segment_index < 0
     ):
         return ()
-    window = _codex_native_turn_window(path, native_turn_id)
+    try:
+        window = _codex_native_turn_window(path, native_turn_id, start_offset=source_start)
+    except OSError:
+        return ()
     if window is None:
         return ()
     start_offset, end_offset = window

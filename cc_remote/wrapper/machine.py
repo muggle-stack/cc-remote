@@ -371,6 +371,7 @@ from cc_remote.wrapper.codex_history import (
 from cc_remote.wrapper.codex_detail_pages import (
     CodexDetailPages, CodexDetailCursorExpired, PREFIX as CODEX_DETAIL_CURSOR_PREFIX,
 )
+from cc_remote.wrapper.codex_navigation import CodexArchiveLocation, find_codex_archive_location
 from cc_remote.wrapper.btw_history import BtwHistory
 from cc_remote.wrapper.codex_sessions import (
     catalog_index_only, codex_catalog_read_mode,
@@ -1970,6 +1971,9 @@ class _CodexHistoryProfiles:
         profile, native = self._registry.resolve_wire_session_id(thread_id)
         return await self._reader(thread_id).navigation_archive(
             thread_id, native, profile.home, rollout, summarize_changes=summarize_changes)
+
+    def archive_location(self, thread_id: str, visible_turn_id: str) -> CodexArchiveLocation | None:
+        return self._reader(thread_id).archive_location(thread_id, visible_turn_id)
 
     def turn_detail_source(self, thread_id: str, visible_turn_id: str):
         return self._reader(thread_id).turn_detail_source(
@@ -18050,17 +18054,28 @@ class WrapperMachine:
         try:
             try:
                 locator = self._codex_history.rollout_fallback(sid, visible_turn_id)
-                native_turn_id, segment_index = locator.native_turn_id, locator.segment_index
+                native_segment = locator.native_turn_id, locator.segment_index
             except (AttributeError, CodexHistoryCursorError):
                 native_segment = self._codex_detail_pages.native_segment(
                     sid, visible_turn_id, self._history_revision(sid))
-                if native_segment is None:
+                if native_segment is None and required_image_id is None:
                     return list(rows)
-                native_turn_id, segment_index = native_segment
             path = await asyncio.to_thread(
                 self._codex_rollout_for_wire, sid)
             if not path:
                 return list(rows)
+            image_range = {}
+            if native_segment is None:
+                profile, native_id = self._codex_target(sid)
+                location = await asyncio.to_thread(
+                    find_codex_archive_location, profile.home, native_id, path, visible_turn_id, None,
+                )
+                if location is None:
+                    return list(rows)
+                native_segment = location.native_turn_id, location.user_index
+                if location.rollout_span is not None:
+                    image_range["source_start"] = location.rollout_span[0]
+            native_turn_id, segment_index = native_segment
             source = await asyncio.to_thread(
                 HistorySourceFingerprint.capture, path)
             cache_key = (
@@ -18092,6 +18107,7 @@ class WrapperMachine:
                     path,
                     native_turn_id,
                     segment_index=segment_index,
+                    **image_range,
                 )
                 parsed = True
 
@@ -18127,6 +18143,7 @@ class WrapperMachine:
                         path,
                         native_turn_id,
                         segment_index=segment_index,
+                        **image_range,
                     )
                     parsed = True
             merged = _merge_codex_history_image_views(rows, views)
@@ -18340,27 +18357,60 @@ class WrapperMachine:
             or watch.get("engine") == "codex"
         )
         raw_before = getattr(cmd, "before", None)
+        codex_rollout = None
+        archive = None
+        missing_locator = False
+        archive_reader = getattr(self._codex_history, "archive_location", None)
+        if is_codex and raw_before is None and callable(archive_reader):
+            try:
+                archive = archive_reader(sid, cmd.turn_id)
+            except CodexHistoryCursorError:
+                missing_locator = True
+
+        async def read_codex_detail(
+            path: str, location: CodexArchiveLocation | None = None,
+        ) -> TurnDetail | None:
+            source_page = await asyncio.to_thread(
+                self._codex_detail_pages.read,
+                path, sid, cmd.turn_id, revision,
+                before=raw_before, limit=getattr(cmd, "limit", 192),
+                window_bytes=self.cfg.codex_history_window_max_bytes,
+                max_bytes=min(8 * 1024 * 1024,
+                              max(512 * 1024, self.cfg.ws_max_size_bytes // 2)),
+                tool_result_max=self.cfg.tool_result_max,
+                paginate=_turn_detail_page,
+                supplement=_merge_codex_history_image_views,
+                archive=location,
+            )
+            if self._history_revision(sid) != revision:
+                raise CodexDetailCursorExpired("history revision changed")
+            if source_page is None:
+                return None
+            page, has_more, oldest, has_newer, newer = source_page
+            return await send(page, has_more=has_more, oldest_cursor=oldest,
+                              has_newer=has_newer, newer_cursor=newer)
+
+        async def read_archived_codex_detail(path: str) -> TurnDetail | None:
+            profile, native_id = self._codex_target(sid)
+            location = await asyncio.to_thread(
+                find_codex_archive_location, profile.home, native_id, path, cmd.turn_id, archive,
+            )
+            if location is None:
+                return None
+            return await read_codex_detail(path, location)
+
         if is_codex and (raw_before is None or raw_before.startswith(CODEX_DETAIL_CURSOR_PREFIX)):
             try:
-                path = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
-                if path:
-                    source_page = await asyncio.to_thread(
-                        self._codex_detail_pages.read,
-                        path, sid, cmd.turn_id, revision,
-                        before=raw_before, limit=getattr(cmd, "limit", 192),
-                        window_bytes=self.cfg.codex_history_window_max_bytes,
-                        max_bytes=min(8 * 1024 * 1024,
-                                      max(512 * 1024, self.cfg.ws_max_size_bytes // 2)),
-                        tool_result_max=self.cfg.tool_result_max,
-                        paginate=_turn_detail_page,
-                        supplement=_merge_codex_history_image_views,
-                    )
-                    if self._history_revision(sid) != revision:
-                        raise CodexDetailCursorExpired("history revision changed")
-                    if source_page is not None:
-                        page, has_more, oldest, has_newer, newer = source_page
-                        return await send(page, has_more=has_more, oldest_cursor=oldest,
-                                          has_newer=has_newer, newer_cursor=newer)
+                codex_rollout = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
+                if codex_rollout:
+                    if missing_locator:
+                        detail = await read_archived_codex_detail(codex_rollout)
+                        if detail is not None:
+                            return detail
+                    if archive is None:
+                        detail = await read_codex_detail(codex_rollout)
+                        if detail is not None:
+                            return detail
                 elif raw_before is not None:
                     raise CodexDetailCursorExpired("rollout is unavailable")
             except CodexDetailCursorExpired:
@@ -18496,27 +18546,22 @@ class WrapperMachine:
                 # and full turn views. Materialize only the rollout page that
                 # originally contained this turn, then reuse the source-bound
                 # compatibility detail index.
-                try:
-                    fallback = self._codex_history.rollout_fallback(
-                        sid, cmd.turn_id)
-                except Exception as exc:
-                    log.warning(
-                        "Codex rollout detail fallback failed",
-                        session_id=sid,
-                        turn_id=cmd.turn_id,
-                        error_type=type(exc).__name__,
-                    )
-                    return await send(
-                        error="详细过程暂时不可用，请稍后重试")
-                fallback_required = True
+                if archive is None:
+                    try:
+                        fallback = self._codex_history.rollout_fallback(
+                            sid, cmd.turn_id)
+                    except Exception as exc:
+                        log.warning(
+                            "Codex rollout detail fallback failed",
+                            session_id=sid,
+                            turn_id=cmd.turn_id,
+                            error_type=type(exc).__name__,
+                        )
+                        return await send(
+                            error="详细过程暂时不可用，请稍后重试")
+                    fallback_required = True
             except CodexHistoryCursorError:
-                # A compatibility rollout page (or a page cached before this
-                # official-reader generation) has no in-memory locator. Its
-                # source-bound SQLite detail remains valid and should still be
-                # served below. Without that index, fail closed as expired.
-                if self._history_index is None:
-                    return await send(
-                        error="详细过程已过期，请刷新会话后重试")
+                missing_locator = True
             except (
                 CodexHistoryInvalidResponse,
                 CodexRpcOutcomeUnknown,
@@ -18530,8 +18575,26 @@ class WrapperMachine:
                     turn_id=cmd.turn_id,
                     error_type=type(exc).__name__,
                 )
-                return await send(
-                    error="详细过程暂时不可用，请稍后重试")
+                if archive is None:
+                    return await send(
+                        error="详细过程暂时不可用，请稍后重试")
+
+            if rows is None and archive is not None:
+                if codex_rollout and raw_before is None:
+                    try:
+                        detail = await read_archived_codex_detail(codex_rollout)
+                        if detail is not None:
+                            return detail
+                    except CodexDetailCursorExpired:
+                        return await send(
+                            error="详细过程已更新，请重新加载该轮", reset_required=True)
+                    except (OSError, ValueError):
+                        pass
+                return await send(error="详细过程暂时不可用，请稍后重试")
+            if rows is None and missing_locator and self._history_index is None:
+                # A compatibility page can still have a source-bound detail
+                # in the wrapper index after its official locator is evicted.
+                return await send(error="详细过程已过期，请刷新会话后重试")
 
             if fallback is not None:
                 official_rows = rows

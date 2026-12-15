@@ -5,6 +5,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
@@ -15,6 +16,84 @@ from cc_remote.wrapper.history_store import (
 
 _Row = TypeVar("_Row")
 ReadNavigationItem = Callable[[str, dict, int], tuple[dict | None, int]]
+
+
+@dataclass(frozen=True)
+class CodexArchiveLocation:
+    native_turn_id: str
+    # An assistant-only prefix ahead of actual users is -1. An independent
+    # assistant-only turn has index and count zero.
+    user_index: int
+    user_count: int
+    rollout_span: tuple[int, int] | None = None
+
+
+def find_codex_archive_location(
+    home: Path, native_id: str, rollout: str, visible_id: str,
+    known: CodexArchiveLocation | None,
+) -> CodexArchiveLocation | None:
+    """Resolve only the requested turn in the native projection.
+
+    A cached browser archive can outlive the reader's in-memory locators.
+    Older native schemas omit byte offsets; the rollout pager can still locate
+    a source-proven segment using its native identity and steering order.
+    """
+    db = home / "thread_history_1.sqlite"
+    if not db.is_file():
+        return known
+    location = known
+    try:
+        source = HistorySourceFingerprint.capture(rollout)
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=1)) as conn:
+            conn.execute("BEGIN")
+            projection = conn.execute(
+                "SELECT next_rollout_byte_offset FROM thread_history_projection_state "
+                "WHERE thread_id=?", (native_id,),
+            ).fetchone()
+            # Older completed turns can still have usable offsets while the
+            # native database catches up with an append at the live tail.
+            if (projection is None or type(projection[0]) is not int
+                    or not 0 < projection[0] <= source.size):
+                return known
+            if location is None:
+                matches = conn.execute(
+                    """
+                    SELECT turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?
+                    UNION
+                    SELECT turn_id FROM thread_items
+                    WHERE thread_id=? AND item_type='userMessage' AND item_id=?
+                    LIMIT 2
+                    """, (native_id, visible_id, native_id, visible_id),
+                ).fetchall()
+                if len(matches) != 1:
+                    return None
+                turn_id = matches[0][0]
+                users = [row[0] for row in conn.execute(
+                    "SELECT item_id FROM thread_items WHERE thread_id=? AND turn_id=? "
+                    "AND item_type='userMessage' ORDER BY rollout_ordinal",
+                    (native_id, turn_id),
+                )]
+                if visible_id not in users and (users or turn_id != visible_id):
+                    return None
+                location = CodexArchiveLocation(
+                    turn_id, users.index(visible_id) if users else 0, len(users),
+                )
+            try:
+                span = conn.execute(
+                    "SELECT rollout_byte_offset, rollout_end_byte_offset FROM thread_turns "
+                    "WHERE thread_id=? AND turn_id=?", (native_id, location.native_turn_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                span = None
+        if not history_source_extends(source, HistorySourceFingerprint.capture(rollout)):
+            return known
+        if (span and all(type(offset) is int for offset in span)
+                and 0 <= span[0] < span[1] <= projection[0]):
+            location = replace(location, rollout_span=span)
+        return location
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return known
 
 
 def read_codex_navigation(

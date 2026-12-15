@@ -6,14 +6,18 @@ from contextlib import closing
 
 import pytest
 
-from cc_remote.protocol import GetDiff, GetHistoryImage, GetTurnNavigation, History, NavigationTurn, serialize
-from cc_remote.wrapper import codex_history, history_navigation
+from cc_remote.protocol import (
+    GetDiff, GetHistoryImage, GetTurnDetail, GetTurnNavigation, History, NavigationTurn, serialize,
+)
+from cc_remote.wrapper import codex_detail_pages, codex_history, codex_stream, history_navigation
 from cc_remote.wrapper.codex_history import CodexOfficialHistory
+from cc_remote.wrapper.codex_rpc import CodexRpcRejected
 from cc_remote.wrapper.history_navigation import (
     HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.turn_changes import project_turn_changes
 from tests.test_codex_generated_images import _image, _item, _rows
+from tests.test_history_turn_changes import _patch, _record
 from tests.test_multisession import _mk_machine
 
 
@@ -57,6 +61,122 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
     with rollout.open("ab") as stream:
         stream.write(b'{}\n')
     assert await reader.navigation_archive("wire", "native", tmp_path, str(rollout)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted"])
+async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_path, monkeypatch, mode):
+    rollout = tmp_path / "session.jsonl"
+
+    def user(item_id, prompt):
+        return {"id": item_id, "type": "userMessage",
+                "content": [{"type": "text", "text": prompt}]}
+
+    def answer(item_id, text):
+        return {"id": item_id, "type": "agentMessage", "phase": "final_answer", "text": text}
+
+    def encode(*rows):
+        return b"".join((json.dumps(row) + "\n").encode() for row in rows)
+
+    header = encode({"type": "session_meta", "payload": {"id": "native", "cwd": "/repo"}})
+    older = encode(
+        _record("task_started", turn_id="task"),
+        _record("user_message", message="first"),
+        _patch("first-edit", "A", "B"),
+        _record("user_message", message="steer"),
+        _patch("steer-edit", "B", "C"),
+        _record("task_complete", turn_id="task"),
+    )
+    latest = encode(
+        _record("task_started", turn_id="new-task"),
+        _record("user_message", message="latest"),
+        _patch("new-edit", "C", "D"),
+        _record("task_complete", turn_id="new-task"),
+    )
+    rollout.write_bytes(header + older + latest)
+    _write_native_history(rollout, [
+        user("user-a", "first"), answer("answer-a", "first answer"),
+        user("user-b", "steer"), answer("answer-b", "second answer"),
+    ])
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as conn, conn:
+        conn.execute(
+            "INSERT INTO thread_turns VALUES "
+            "('native', 'new-task', 1, 'completed', 110, 120, 10000, 'new-user', 'new-answer')"
+        )
+        conn.executemany(
+            "INSERT INTO thread_items VALUES ('native', 'new-task', ?, ?, ?, ?)",
+            [(item["id"], index, item["type"], json.dumps(item)) for index, item in enumerate(
+                [user("new-user", "latest"), answer("new-answer", "latest answer")], start=4)],
+        )
+        if mode != "unsupported":
+            conn.execute("ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset")
+            conn.execute("ALTER TABLE thread_turns ADD COLUMN rollout_end_byte_offset")
+            conn.execute(
+                "UPDATE thread_turns SET rollout_byte_offset=?, rollout_end_byte_offset=? WHERE turn_id='task'",
+                (len(header), len(header + older)),
+            )
+
+    calls = []
+
+    async def rpc(method, params, cwd=None):
+        calls.append(method)
+        assert method == "thread/items/list" and params["turnId"] == "task"
+        if mode == "unsupported":
+            raise CodexRpcRejected("method not found", code=-32601)
+        if mode == "empty":
+            return {"data": []}
+        return {"data": [{"turnId": "new-task", "item": user("new-user", "latest")}]}
+
+    reader = CodexOfficialHistory(1024, rpc=rpc)
+    archive = await reader.navigation_archive("native", "native", tmp_path, str(rollout))
+    assert [row.id for row in archive] == ["user-a", "user-b", "new-user"]
+    if mode == "evicted":
+        await reader.close()
+        reader = CodexOfficialHistory(1024, rpc=rpc)
+        # Simulate a much larger live tail which has not reached the native
+        # database. An old archived steer still has a direct source location.
+        with rollout.open("ab") as stream:
+            stream.write(encode({"type": "compacted", "payload": {"message": "x" * 50_000}}) * 30)
+
+    if mode != "unsupported":
+        boundaries = codex_detail_pages._history_boundary_records
+
+        def bounded(path, **kwargs):
+            assert kwargs["end_offset"] == len(header + older)
+            assert kwargs["max_scan_bytes"] == len(older) + 1
+            return boundaries(path, **kwargs)
+
+        monkeypatch.setattr(codex_detail_pages, "_history_boundary_records", bounded)
+        monkeypatch.setattr(
+            codex_stream, "_codex_history_record_window",
+            lambda *_args, **_kwargs: pytest.fail("scanned unrelated rollout bytes for images"),
+        )
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    machine, _ = _mk_machine()
+    machine.cfg.codex_history_window_max_bytes = 1024 * 1024
+    machine._codex_history = reader
+    machine._watch["native"] = {"engine": "codex", "cwd": "/repo"}
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: str(rollout))
+
+    async def already_watching(_sid):
+        pass
+
+    monkeypatch.setattr(machine, "_watch_session", already_watching)
+    for visible, prompt, expected in (
+        ("user-a", "first", "first-edit"), ("user-b", "steer", "steer-edit"),
+    ):
+        detail = await machine._handle(GetTurnDetail(
+            session_id="native", turn_id=visible, revision=machine._history_revision("native"),
+            client_id="browser",
+        ))
+        assert detail.authoritative and detail.error is None
+        assert [event["msg_id"] for event in detail.events if event["type"] == "user_msg"] == [visible]
+        assert [event["prompt"] for event in detail.events if event["type"] == "user_msg"] == [prompt]
+        assert {event["tool_use_id"] for event in detail.events if event["type"] == "tool_use"} == {expected}
+    assert calls == ([] if mode == "evicted" else ["thread/items/list"] * 2)
+    await reader.close()
 
 
 @pytest.mark.asyncio
@@ -109,6 +229,8 @@ async def test_native_archive_keeps_generated_images_on_their_visible_segment(tm
         assert "history_image" not in generated["input"]
         return
     ref = generated["input"]["history_image"]
+    # A browser can reopen the archive after this reader evicts its locators.
+    machine._codex_history.invalidate_thread(sid)
     for variant in ("thumbnail", "full"):
         receipt = await machine._handle(GetHistoryImage(
             session_id=sid, turn_id=first.id, image_id=ref["image_id"], variant=variant,

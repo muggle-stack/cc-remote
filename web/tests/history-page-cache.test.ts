@@ -257,6 +257,37 @@ assert.deepEqual(
   ["process", "text"],
   "a cache reload keeps compaction proof without resurrecting command rows",
 );
+
+const generatedRef = {
+  image_id: "img-generated", media_type: "image/png", width: 64, height: 32, byte_size: 120,
+};
+const generatedArchive: HistoryBrowsePage = {
+  pageKey: "complete-navigation:v2:generated",
+  hasOlder: false,
+  turns: [turn("old-generated", {
+    blocks: [{
+      kind: "process", item_id: "image-call", processKind: "server_tool",
+      phase: "end", status: "succeeded", title: "生成图片", tool: "image_generation", done: true,
+      input: {
+        history_image: { ...generatedRef, data: "IMAGE_PAYLOAD_SECRET" },
+        file_path: "/private/generated.png", preview_id: "live-preview",
+      },
+      output: "IMAGE_OUTPUT_SECRET",
+    }],
+  }), turn("latest")],
+};
+assert.equal((await cache.putPage(scope, generatedArchive, true)).ok, true);
+const reopened = new HistoryPageCache({ storage });
+const readArchive = await reopened.getPage(scope, generatedArchive.pageKey);
+const [generated] = readArchive?.turns[0].blocks ?? [];
+assert.ok(generated?.kind === "process" && generated.done && generated.tool === "image_generation");
+assert.deepEqual(generated.input, { history_image: generatedRef });
+const savedArchive = JSON.stringify(storage.records.get(cache.pageKey(scope, generatedArchive.pageKey)));
+assert.doesNotMatch(savedArchive, /IMAGE_PAYLOAD_SECRET|IMAGE_OUTPUT_SECRET|\/private\/generated\.png|live-preview/);
+(storage.records.get(cache.pageKey(scope, generatedArchive.pageKey)) as { version: number }).version = 12;
+assert.equal(await reopened.getPage(scope, generatedArchive.pageKey), null,
+  "already stripped archives need a fresh read from the source");
+
 const buildKey = cache.pageKey(scope, "page-heavy");
 (storage.records.get(buildKey) as HistoryPageCacheStoredRecord).buildId = "previous-build";
 assert.equal(await cache.getPage(scope, "page-heavy"), null,

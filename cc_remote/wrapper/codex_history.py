@@ -27,7 +27,9 @@ from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
-from cc_remote.wrapper.codex_navigation import ReadNavigationItem, read_codex_navigation
+from cc_remote.wrapper.codex_navigation import (
+    CodexArchiveLocation, ReadNavigationItem, read_codex_navigation,
+)
 from cc_remote.wrapper.codex_rpc import (
     CodexRpcRejected,
     CodexRpcResponseTooLarge,
@@ -128,7 +130,7 @@ class CodexHistoryPage:
 @dataclass(frozen=True)
 class CodexRolloutFallback:
     before: str | None
-    limit: int
+    limit: int | None
     native_turn_id: str
     segment_index: int
     segment_count: int
@@ -142,10 +144,11 @@ class _TurnLocator:
     segment_index: int
     segment_count: int
     request_before: str | None
-    request_limit: int
+    request_limit: int | None
     # Rollout ordinals count real users. A preceding automatic segment is -1;
     # the separate visual index still addresses official items/detail pages.
     source_segment_index: int | None = None
+    archive: CodexArchiveLocation | None = None
 
 
 def _wire_id(value: Any, kind: str) -> str:
@@ -607,6 +610,9 @@ class CodexOfficialHistory:
             turn = _validated_turn(turn, expected_view="full")
             segments = _segments(turn["items"])
             users = {i["id"]: i for i in turn["items"] if i["type"] == "userMessage"}
+            automatic_prefix = bool(users) and not any(
+                item["type"] == "userMessage" for item in segments[0])
+            native_turn_id = _wire_id(turn["id"], "turn")
             rows = []
 
             def load_image(marker):
@@ -648,9 +654,11 @@ class CodexOfficialHistory:
                     if summary is not None:
                         row["fileChanges"] = summary
                 rows.append((NavigationTurn.model_validate(row), segment, _TurnLocator(
-                    native_turn_id=turn["id"], page_cursor=None, native_index=0,
+                    native_turn_id=native_turn_id, page_cursor=None, native_index=0,
                     segment_index=index, segment_count=len(segments),
-                    request_before=None, request_limit=1,
+                    request_before=None, request_limit=None,
+                    archive=CodexArchiveLocation(
+                        native_turn_id, index - int(automatic_prefix), len(users)),
                 )))
             return rows
 
@@ -1374,6 +1382,9 @@ class CodexOfficialHistory:
                 "Codex turn detail belongs to another page or generation")
         return locator
 
+    def archive_location(self, thread_id: str, visible_turn_id: str) -> CodexArchiveLocation | None:
+        return self._locator(thread_id, visible_turn_id).archive
+
     def _drop_detail(self, key: tuple[str, str]) -> None:
         self._detail_events.pop(key, None)
         self._detail_sources.pop(key, None)
@@ -1512,6 +1523,10 @@ class CodexOfficialHistory:
         thread_id: str,
         locator: _TurnLocator,
     ) -> dict[str, Any]:
+        if locator.archive is not None:
+            # A native archive identifies the task without an app-server page
+            # cursor. The wrapper can resolve its exact local rollout segment.
+            raise CodexHistoryUnsupported("native archive requires exact rollout detail")
         cursor = locator.page_cursor
         remaining = locator.native_index
         skipped_ids: set[str] = set()
@@ -1589,7 +1604,7 @@ class CodexOfficialHistory:
                     CodexRpcResponseTooLarge,
                 ):
                     items = None
-                if items is None:
+                if items is None or (locator.archive is not None and not items):
                     turn = await self._full_turn(thread_id, locator)
                     detail_source = "full"
                 else:
@@ -1648,6 +1663,8 @@ class CodexOfficialHistory:
                 selected = segment
                 break
         if selected is None:
+            if locator.archive is not None:
+                raise CodexHistoryUnsupported("official items omit the archived segment")
             raise CodexHistoryInvalidResponse(
                 "Codex detail segment no longer exists")
         events = tuple(selected)
@@ -1706,7 +1723,7 @@ class CodexOfficialHistory:
             before=locator.request_before,
             limit=locator.request_limit,
             native_turn_id=locator.native_turn_id,
-            segment_index=locator.segment_index,
+            segment_index=locator.archive.user_index if locator.archive is not None else locator.segment_index,
             segment_count=locator.segment_count,
         )
 

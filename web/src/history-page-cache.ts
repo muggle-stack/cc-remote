@@ -1,6 +1,7 @@
 import { WEB_BUILD } from "./web-build.ts";
 import type { HistoryBrowsePage } from "./history-browse.ts";
 import type { Block, Turn } from "./domain/conversation.ts";
+import type { ConversationImageRef } from "./protocol.ts";
 import { mergeHistoryPageCopies } from "./history-merge.ts";
 import { compactReturnReceipt, isReturnReceipt } from "./agent-returns.ts";
 
@@ -26,7 +27,8 @@ const DEFAULT_HISTORY_PAGE_CACHE_BYTES = 64 * 1024 * 1024;
 // v10 removes internal Claude recovery prompts cached as human page boundaries.
 // v11 preserves native Codex cross-thread provenance and sender receipts.
 // v12 retains child-return links which older cache sanitization discarded.
-const RECORD_VERSION = 12;
+// v13 retains generated-image references in complete navigation archives.
+const RECORD_VERSION = 13;
 
 export interface HistoryPageCacheSessionScope {
   machineId: string;
@@ -126,6 +128,20 @@ function sanitizeTurn(turn: Turn): Turn {
     }
     if (block.kind === "process" && isReturnReceipt(block)) {
       return [compactReturnReceipt(block)];
+    }
+    if (block.kind === "process" && block.tool === "image_generation"
+        && block.phase === "end" && block.status === "succeeded" && block.done) {
+      const ref = block.input?.history_image as Partial<ConversationImageRef> | undefined;
+      const { image_id, media_type, width, height, byte_size } = ref ?? {};
+      const historyImage = typeof image_id === "string" && typeof media_type === "string"
+        && typeof width === "number" && typeof height === "number" && typeof byte_size === "number"
+        ? { image_id, media_type, width, height, byte_size } : undefined;
+      return [{
+        kind: "process", item_id: block.item_id, processKind: block.processKind,
+        phase: block.phase, status: block.status, turn_id: block.turn_id,
+        title: block.title, tool: block.tool, done: true,
+        input: historyImage ? { history_image: historyImage } : undefined,
+      }];
     }
     // Context compaction is lightweight narrative metadata, and its native
     // turn id is the proof used to repair the historical standalone-row bug.
