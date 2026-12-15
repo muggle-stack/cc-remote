@@ -11914,7 +11914,8 @@ class WrapperMachine:
 
                 command = None
                 result = None
-                launch_receipt: asyncio.Future[bool] | None = None
+                launch_receipt: asyncio.Future[bool | Error] | None = None
+                launch_task: asyncio.Task | None = None
                 launch_error: str | None = None
                 # Any meaningful queue/state mutation after this point requests
                 # another preflight.  If this attempt fails and nobody changes
@@ -11960,13 +11961,21 @@ class WrapperMachine:
                                 immediate,
                                 launch_receipt=launch_receipt,
                             )
+                            launch_task = ctx.turn_task
                     if (
                         command is not None
                         and not isinstance(result, Error)
                         and launch_receipt is not None
                     ):
-                        launched = await launch_receipt
-                        if not launched:
+                        outcome = await launch_receipt
+                        if isinstance(outcome, Error):
+                            result = outcome
+                            if launch_task is not None:
+                                await asyncio.wait({launch_task})
+                            # The rejected turn's idle/finalizer wakeup would
+                            # otherwise bypass backoff and re-enter preflight.
+                            ctx.queued_query_wakeup.clear()
+                        elif not outcome:
                             # A reconnect/launch guard proved this prompt was
                             # never written. Keep the complete Query owned here;
                             # the loop rechecks background work before retrying.
@@ -19652,7 +19661,7 @@ class WrapperMachine:
         ctx: SessionContext,
         cmd,
         *,
-        launch_receipt: asyncio.Future[bool] | None = None,
+        launch_receipt: asyncio.Future[bool | Error] | None = None,
     ):
         if ctx.engine == "dsh":
             return await self._dsh.query(ctx, cmd, launch_receipt=launch_receipt)
@@ -40775,7 +40784,7 @@ class WrapperMachine:
         images: Optional[list] = None,
         files: Optional[list] = None,
         *,
-        launch_receipt: asyncio.Future[bool] | None = None,
+        launch_receipt: asyncio.Future[bool | Error] | None = None,
     ) -> None:
         """Submit one atomic prompt to the broker-owned official Claude TUI.
 
@@ -41043,7 +41052,7 @@ class WrapperMachine:
         *,
         media_attachments=(),
         queued_media_query: Query | None = None,
-        launch_receipt: asyncio.Future[bool] | None = None,
+        launch_receipt: asyncio.Future[bool | Error] | None = None,
         _recover_service: bool = False,
         _adopt_steer: bool = False,
     ) -> None:
@@ -41102,9 +41111,22 @@ class WrapperMachine:
                       for item in (files or [])] + [meta for _, meta in media_attachments]) or None
         prelaunch_terminal_emitted = False
 
-        def settle_launch(accepted: bool) -> None:
+        def settle_launch(outcome: bool | Error) -> None:
             if launch_receipt is not None and not launch_receipt.done():
-                launch_receipt.set_result(accepted)
+                launch_receipt.set_result(outcome)
+
+        async def reject_claude_preflight(reason: str, retry: str) -> None:
+            detail = retry if launch_receipt is None else "消息仍在队列中。"
+            error = Error(
+                code=ERR_BUSY,
+                message=f"{reason}。本次未发送。{detail}",
+                msg_id=ctx.active_msg_id,
+            )
+            if launch_receipt is None:
+                await self._emit(ctx, error)
+            else:
+                settle_launch(error)
+            await self._set_idle_after_managed_turn(ctx)
 
         async def close_unsubmitted_turn() -> None:
             """Publish one exact visible lifecycle for an interrupted preflight."""
@@ -41782,13 +41804,10 @@ class WrapperMachine:
                             await close_unsubmitted_turn()
                             return
                         if external:
-                            await self._emit(ctx, Error(
-                                code=ERR_BUSY,
-                                message=("该 Claude 会话刚被本机终端打开，本次发送已取消；"
-                                         "请退出终端或点击『接管』后重试"),
-                                msg_id=ctx.active_msg_id,
-                            ))
-                            await self._set_idle_after_managed_turn(ctx)
+                            await reject_claude_preflight(
+                                "该 Claude 会话刚被本机终端打开",
+                                "请退出终端或点击『接管』后重试。",
+                            )
                             return
                         if ctx.needs_reload:
                             log.info(
@@ -41810,19 +41829,12 @@ class WrapperMachine:
                                 await close_unsubmitted_turn()
                                 return
                             if external or ctx.needs_reload:
-                                message = (
-                                    "该 Claude 会话在重载期间又被本机终端更新，"
-                                    "本次发送已取消；请退出终端后重试"
+                                await reject_claude_preflight(
+                                    "该 Claude 会话在重载期间又被本机终端更新"
                                     if external else
-                                    "该 Claude 会话在重载期间仍有未归属的内容更新，"
-                                    "本次发送已取消；请稍后重试"
+                                    "该 Claude 会话在重载期间仍有未归属的内容更新",
+                                    "请退出终端后重试。" if external else "请稍后重试。",
                                 )
-                                await self._emit(ctx, Error(
-                                    code=ERR_BUSY,
-                                    message=message,
-                                    msg_id=ctx.active_msg_id,
-                                ))
-                                await self._set_idle_after_managed_turn(ctx)
                                 return
                     if not is_codex:
                         # Freeze the exact transcript source/inode/byte boundary at
@@ -42808,10 +42820,9 @@ class WrapperMachine:
             await self._set_idle_after_managed_turn(
                 ctx, claude_terminal=claude_turn_completed)
         finally:
-            # All other runner exits retain the historical queue semantics: the
-            # attempt has entered a visible turn lifecycle and is removed rather
-            # than silently retried. Only the guards above can prove that
-            # Claude never received the queued prompt.
+            # An explicit preflight rejection already settled the receipt above.
+            # Keep existing behavior for other exits, including ambiguous writes
+            # that cannot safely be retried.
             settle_launch(True)
             if not is_codex:
                 release_background = getattr(

@@ -41,14 +41,22 @@ _BACKGROUND_ROLES = frozenset({
 
 _SDK_ENTRYPOINTS = frozenset({"sdk-py"})
 _SDK_PROMPT_SOURCES = frozenset({"sdk"})
-_NEUTRAL_METADATA_TYPES = frozenset({
+_BOOKKEEPING_TYPES = frozenset({
+    "api-request",
+    "api-request-blob",
+    "api-request-route",
+    "api-request-shape",
+    "cost-state",
+    "custom-title",
+    "tools-used",
+})
+_NEUTRAL_METADATA_TYPES = _BOOKKEEPING_TYPES | {
     "ai-title",
     "atis-latch",
-    "cost-state",
     "mode",
     "permission-mode",
     "queue-operation",
-})
+}
 _TASK_NOTIFICATION_ID = re.compile(
     r"<task-id>\s*[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\s*</task-id>")
 _MAX_DARWIN_CLAUDE_CANDIDATES = 256
@@ -124,8 +132,12 @@ def _resolve_continue_target(
 
 def _is_metadata_only_row(row: dict) -> bool:
     row_type = row.get("type")
+    if row_type == "last-prompt":
+        # Ordinary resume/shutdown snapshots can reference a leaf already in
+        # the watch baseline. Explicit rewinds can change the conversation head.
+        return not row.get("explicit") and not row.get("rewound")
     if row_type != "queue-operation":
-        return row_type == "cost-state"
+        return isinstance(row_type, str) and row_type in _BOOKKEEPING_TYPES
 
     operation = row.get("operation")
     content = row.get("content")
@@ -151,8 +163,9 @@ def classify_claude_growth(
     carry ``promptSource=sdk``), while native TUI rows carry ``entrypoint=cli``.
     A few metadata rows have no direct origin; ``last-prompt`` and file-history
     rows can still be attributed through the message UUID they reference.
-    Cost updates and native task-queue bookkeeping can be flushed separately
-    from SDK rows. They advance no conversation and prove no ownership.
+    Request journals, cost/title/tool summaries and native task-queue bookkeeping
+    can be flushed separately from SDK rows, including on a fork's resume.
+    They advance no conversation and prove no ownership.
 
     Unknown or partial data deliberately remains unknown so the machine can
     fail closed unless an SDK operation is actively writing. An explicit
@@ -209,9 +222,12 @@ def classify_claude_growth(
     # chunk: file snapshots can precede/follow their referenced user row.
     for row in unresolved_rows:
         row_type = str(row.get("type") or "")
-        if row_type == "last-prompt":
+        if row_type == "last-prompt" and _is_metadata_only_row(row):
             reference = row.get("leafUuid")
-        elif row_type == "file-history-snapshot":
+            if isinstance(reference, str) and reference in known_owned:
+                sdk_evidence = True
+            continue
+        if row_type == "file-history-snapshot":
             reference = row.get("messageId")
         elif row_type in _NEUTRAL_METADATA_TYPES:
             continue

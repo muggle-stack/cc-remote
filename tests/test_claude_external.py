@@ -13,7 +13,9 @@ from claude_agent_sdk.types import ResultMessage, SystemMessage
 
 from cc_remote.wrapper import claude_external as claude_external_module
 from cc_remote.wrapper import machine as machine_module
-from cc_remote.protocol import Query, Takeover, TurnBinding
+from cc_remote.protocol import (
+    Query, QueryQueueState, Takeover, TurnBinding, UpdateQueuedQuery, UserMsg,
+)
 from cc_remote.wrapper.claude_controls import ClaudeControls
 from cc_remote.wrapper.claude_external import (
     claude_session_holders,
@@ -67,6 +69,20 @@ def task_notification_rows() -> tuple[bytes, ...]:
          "promptSource": "system", "origin": {"kind": "task-notification"},
          "message": {"role": "user", "content": content}},
     ))
+
+
+@pytest.fixture
+def resume_bookkeeping() -> bytes:
+    # Claude Code 2.1.347 can write these on resume or disconnect without a turn.
+    return (
+        b'{"type":"last-prompt","lastPrompt":"Latest prompt","leafUuid":"cached-leaf"}\n'
+        b'{"type":"custom-title","customTitle":"Fork"}\n'
+        b'{"type":"tools-used","tools":["Agent"]}\n'
+        b'{"type":"api-request-route","provider":"firstParty"}\n'
+        b'{"type":"api-request-shape","shapeHash":"shape"}\n'
+        b'{"type":"api-request-blob","message":{"role":"user","content":"copied"}}\n'
+        b'{"type":"api-request","requestDigest":"digest"}\n'
+    )
 
 
 def _fake_process(
@@ -1482,7 +1498,26 @@ def test_task_notification_bookkeeping_keeps_explicit_cli_provenance(task_notifi
     assert classify_claude_growth(explicit_dequeue) == ("external", ())
 
 
-@pytest.mark.parametrize("growth_kind", ["cost-state", "task-notification"])
+def test_fork_resume_records_preserve_live_writer_attribution(resume_bookkeeping):
+    reminder = {
+        "type": "user", "uuid": "fork-reminder", "entrypoint": "sdk-py",
+        "isMeta": True, "origin": {"kind": "task-notification"},
+        "message": {"role": "user", "content": "This conversation is a copy."},
+    }
+    batch = resume_bookkeeping + (json.dumps(reminder) + "\n").encode()
+    assert classify_claude_growth(batch) == ("sdk", ("fork-reminder",))
+    assert classify_claude_growth(batch + b'{"type":"user"}\n') == ("unknown", ())
+    assert classify_claude_growth(
+        batch + b'{"type":"user","entrypoint":"cli"}\n',
+    ) == ("external", ())
+    assert classify_claude_growth(
+        batch + b'{"type":"api-request-route","entrypoint":"cli"}\n',
+    ) == ("external", ())
+    rewind = b'{"type":"last-prompt","leafUuid":"cached-leaf","explicit":true,"rewound":true}\n'
+    assert classify_claude_growth(batch + rewind, {"cached-leaf"}) == ("unknown", ())
+
+
+@pytest.mark.parametrize("growth_kind", ["cost-state", "task-notification", "resume"])
 @pytest.mark.parametrize("foreign_owner, scan_complete, pending_reload", [
     (False, True, False),
     (True, True, False),
@@ -1490,7 +1525,7 @@ def test_task_notification_bookkeeping_keeps_explicit_cli_provenance(task_notifi
     (False, True, True),
 ])
 def test_metadata_watch_preserves_ownership_protection(
-    tmp_path, cost_state_row, task_notification_rows, growth_kind,
+    tmp_path, cost_state_row, task_notification_rows, resume_bookkeeping, growth_kind,
     foreign_owner, scan_complete, pending_reload,
 ):
     async def go():
@@ -1511,8 +1546,12 @@ def test_metadata_watch_preserves_ownership_protection(
             mirrored.append(sid)
 
         machine._push_mirrored_history = mirror
-        batch = cost_state_row * 3 if growth_kind == "cost-state" else b"".join(task_notification_rows[:2])
-        path.write_bytes(batch)
+        batch = {
+            "cost-state": cost_state_row * 3,
+            "task-notification": b"".join(task_notification_rows[:2]),
+            "resume": resume_bookkeeping,
+        }
+        path.write_bytes(batch[growth_kind])
         holders = {ProcessIdentity(102, 1002)} if foreign_owner else set()
         await machine._poll_claude_watch(
             "sid", watch, holders, 1000.0,
@@ -2114,6 +2153,81 @@ def test_short_external_append_is_reloaded_before_claude_query(
         assert sdk.queries == 1
         assert ctx.state == "idle"
         assert ctx.needs_reload is False
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("external_holder", [True, False])
+def test_claude_final_preflight_failure_retains_queued_query(tmp_path, external_holder):
+    async def go():
+        machine, transport = _mk_machine()
+        path = tmp_path / "session.jsonl"
+        path.touch()
+        ctx = _mk_ctx("sid", "sid")
+        ctx.cwd = str(tmp_path)
+        sdk = _ClaudeRunSdk()
+        ctx.sdk = sdk
+        machine.sessions[ctx.key] = ctx
+        machine._watch[ctx.key] = _watch(path)
+        machine._push_mirrored_history = lambda _sid: asyncio.sleep(0)
+        reject = True
+
+        async def scan(_paths, _cwds):
+            if reject and ctx.turn_task is asyncio.current_task():
+                if external_holder:
+                    return HolderScan({ctx.key: {ProcessIdentity(102, 1002)}}, True)
+                # First seen just before launch, then again during reconnect.
+                with path.open("ab") as stream:
+                    stream.write(b'{"type":"assistant"}\n')
+            return HolderScan({ctx.key: set()}, True)
+
+        machine._probe_claude_holders = scan
+        error_visible = asyncio.Event()
+        send = transport.send
+
+        async def observe(message):
+            await send(message)
+            if isinstance(message, QueryQueueState) and any(item.error for item in message.items):
+                error_visible.set()
+
+        transport.send = observe
+        queued = Query(
+            sid=ctx.key, msg_id="queued", prompt="send after reconnect",
+            files=[{"filename": "notes.txt", "data": "Zml4dHVyZQ=="}],
+            delivery="queue", client_id="browser", cmd_id="enqueue",
+        )
+        try:
+            assert await machine._handle_query(queued) is None
+            await asyncio.wait_for(error_visible.wait(), timeout=3)
+
+            assert ctx.queued_queries == [queued]
+            assert ctx.queued_query_bytes == machine._queued_query_size(queued)
+            assert machine._queued_query_count == 1
+            assert ctx.queued_query_starting_msg_id is None
+            assert "消息仍在队列中" in ctx.queued_query_errors[queued.msg_id]
+            assert sdk.queries == 0
+            assert sdk.reconnects == (0 if external_holder else 1)
+            assert not ctx.queued_query_wakeup.is_set()
+            assert not any(isinstance(event, UserMsg) for event in transport.sent)
+
+            # The existing retry button updates the same queued command in place.
+            reject = False
+            assert (await machine._handle_update_queued_query(UpdateQueuedQuery(
+                sid=ctx.key, msg_id=queued.msg_id, prompt=queued.prompt,
+                client_id="browser", cmd_id="retry",
+            ))).updated
+            await asyncio.wait_for(ctx.queued_query_drain_task, timeout=3)
+
+            assert not ctx.queued_queries and not ctx.queued_query_errors
+            assert ctx.queued_query_bytes == machine._queued_query_bytes == 0
+            assert machine._queued_query_count == 0
+            assert sdk.queries == 1
+            echoes = [event for event in transport.sent if isinstance(event, UserMsg)]
+            assert [(event.msg_id, event.files) for event in echoes] == [
+                (queued.msg_id, [{"filename": "notes.txt"}]),
+            ]
+        finally:
+            await machine._discard_query_queue(ctx)
 
     asyncio.run(go())
 
