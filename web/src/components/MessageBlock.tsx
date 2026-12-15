@@ -25,6 +25,7 @@ import {
 } from "../markdown-math";
 import { useSanitizedSvgUrl } from "../use-sanitized-svg";
 import { MermaidBlock } from "./MermaidBlock";
+import { markdownTableComponents } from "./MarkdownTable";
 import { PreviewAuthorizationPrompt } from "./PreviewAuthorizationPrompt";
 import { useMarkdownExtras } from "../use-markdown-extras";
 import { rehypeMessageBreaks } from "../markdown-breaks";
@@ -559,6 +560,7 @@ function MarkdownCode({
 /** Module-stable renderer identities keep React from remounting decoded images
  * whenever a streaming block receives a new asset snapshot. */
 const MESSAGE_MARKDOWN_COMPONENTS: Components = Object.freeze({
+  ...markdownTableComponents,
   pre: MarkdownPre,
   code: MarkdownCode,
   img: MarkdownImage,
