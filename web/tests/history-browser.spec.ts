@@ -8357,6 +8357,39 @@ test("side chat scope follows its parent through navigation and refresh without 
     .toEqual([]);
 });
 
+test("side chat scope scrolls an eighth tab into view when opened", async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 820 });
+  const relay = await mockRightPanelRelay(page, { visible: true, retained: false });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel).toBeVisible();
+  relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2,
+    sessions: Array.from({ length: 7 }, (_, index) => ({
+      btw_sid: `btw-layout-${index + 1}`, parent_sid: "layout-parent",
+      engine: "codex", created_at: index + 1, state: "idle",
+    })) });
+  for (let index = 1; index <= 7; index++) {
+    relay.emit({ type: "user_msg", sid: `btw-layout-${index}`, msg_id: `prompt-${index}`,
+      prompt: `第 ${index} 个侧聊里要解决的一个完整问题`, seq: 1 });
+  }
+  const strip = panel.getByRole("tablist", { name: "侧边对话列表" });
+  await expect(strip.getByRole("tab")).toHaveCount(7);
+  await strip.evaluate(node => { node.scrollLeft = 0; });
+  await panel.getByRole("button", { name: "新建侧边对话", exact: true }).click();
+  const request = () => relay.commands.find(cmd => cmd.type === "open_btw");
+  await expect.poll(request).toBeTruthy();
+  relay.emit({ type: "btw_opened", sid: "btw-layout-eighth", btw_sid: "btw-layout-eighth",
+    parent_sid: "layout-parent", engine: "codex", created_at: 8, revision: 3,
+    request_id: String(request()!.request_id) });
+  await expect(strip.getByRole("tab")).toHaveCount(8);
+  await expect(strip.getByRole("tab", { name: "侧聊 8", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect.poll(() => strip.evaluate(node => {
+    const active = node.querySelector(".btw-chat-tab-wrap.active")!.getBoundingClientRect();
+    return active.right - node.getBoundingClientRect().right;
+  })).toBeLessThan(2);
+  expect(await strip.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
+});
+
 test("side chat scope keeps late fork creation and sibling visibility with the originating parent", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 881 });
   const relay = await mockRightPanelRelay(page, {

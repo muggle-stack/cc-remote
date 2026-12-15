@@ -82,8 +82,14 @@ class DshSidechats:
             raise DshError("sidechat_owner", "侧聊需要已认证的连接。")
         async with self.lock:
             rows = self.check()
-            if len(rows) >= 512 or sum(row["owner"] == owner for row in rows.values()) >= min(8, machine.cfg.max_concurrent_sessions - 1):
-                raise DshError("sidechat_limit", "侧边对话已满，请先将一个侧聊移到会话列表。")
+            owner_limit = max(0, min(8, machine.cfg.max_concurrent_sessions - 1))
+            if sum(row["owner"] == owner for row in rows.values()) >= owner_limit:
+                raise DshError(
+                    "sidechat_limit",
+                    f"你的侧聊已达到设备设置的上限（{owner_limit} 个），请先将一个侧聊移到会话列表。",
+                )
+            if len(rows) >= 512:
+                raise DshError("sidechat_limit", "设备的 DSH 侧聊已满，请先将一个侧聊移到会话列表。")
             parent = await runtime.ctx(cmd.sid)
             if parent.btw:
                 parent = await runtime.ctx(parent.parent_sid)
