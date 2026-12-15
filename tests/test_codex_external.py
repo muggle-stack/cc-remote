@@ -2129,6 +2129,29 @@ def test_cold_codex_history_registers_codex_watcher(tmp_path, monkeypatch):
     assert machine._watch["cold-codex"]["path"] == str(path)
 
 
+@pytest.mark.asyncio
+async def test_focused_codex_watch_rebases_history_on_catalog_continuation(tmp_path, monkeypatch):
+    sid = "resumed-codex"
+    first = tmp_path / "older.jsonl"
+    current = tmp_path / "continuation.jsonl"
+    first.write_bytes(b"")
+    current.write_bytes(b"")
+    machine, _ = _mk_machine()
+    machine.focused_sid = sid
+    watch = machine._watch[sid] = _watch(first)
+    before = machine._history_revision(sid)
+    # Both paths exist and the old one is unchanged. Only the catalog moved.
+    monkeypatch.setattr(machine, "_codex_catalog_rollout_for_wire", lambda _sid: str(current))
+    mirror = AsyncMock()
+    monkeypatch.setattr(machine, "_push_mirrored_history", mirror)
+    await machine._poll_codex_watch(sid, watch, set(), 100)
+    updated = machine._history_revision(sid)
+    assert updated != before and watch["path"] == str(current)
+    mirror.assert_awaited_once_with(sid)
+    await machine._poll_codex_watch(sid, watch, set(), 106)
+    assert machine._history_revision(sid) == updated
+
+
 def test_cold_codex_watcher_seeds_unfinished_external_turn(tmp_path, monkeypatch):
     path = tmp_path / "rollout.jsonl"
     path.write_bytes(

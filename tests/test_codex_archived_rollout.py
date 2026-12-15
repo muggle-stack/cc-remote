@@ -194,6 +194,8 @@ def test_cross_home_rollout_record_is_read_only_even_with_local_duplicate(
         session_id,
         codex_home=home,
     ) == (str(external_rollout), False)
+    assert codex_sessions.codex_catalog_rollout_path(session_id, codex_home=home) is None
+    assert codex_sessions.codex_rollout_path(session_id, codex_home=home) == str(local_rollout)
 
     with sqlite3.connect(db) as connection:
         assert connection.execute(
@@ -205,7 +207,7 @@ def test_cross_home_rollout_record_is_read_only_even_with_local_duplicate(
     assert not hasattr(codex_sessions, "repair_codex_active_rollout_path")
 
 
-def test_local_catalog_path_is_a_noop_even_with_duplicate_candidates(tmp_path):
+def test_current_catalog_path_wins_over_older_local_duplicate(tmp_path, monkeypatch):
     session_id = "019fdb22-local-authoritative"
     home = tmp_path / "codex-stack"
     first_dir = home / "sessions" / "2026" / "08" / "07"
@@ -229,18 +231,26 @@ def test_local_catalog_path_is_a_noop_even_with_duplicate_candidates(tmp_path):
         )
         connection.execute(
             "INSERT INTO threads VALUES (?, ?, 0)",
-            (session_id, str(first)),
+            (session_id, str(second)),
         )
 
     assert codex_sessions.codex_thread_rollout_record(
         session_id,
         codex_home=home,
-    ) == (str(first), False)
+    ) == (str(second), False)
+    real_glob = codex_sessions.glob.iglob
+    monkeypatch.setattr(codex_sessions.glob, "iglob", lambda *args, **kwargs:
+                        iter(sorted(real_glob(*args, **kwargs))))
+    assert codex_sessions.codex_rollout_path(session_id, codex_home=home) == str(second)
     with sqlite3.connect(db) as connection:
         assert connection.execute(
             "SELECT rollout_path FROM threads WHERE id=?",
             (session_id,),
-        ).fetchone() == (str(first),)
+        ).fetchone() == (str(second),)
+    second.write_text(json.dumps({
+        "type": "session_meta", "payload": {"id": "other-thread"},
+    }) + "\n", encoding="utf-8")
+    assert codex_sessions.codex_rollout_path(session_id, codex_home=home) == str(first)
 
 
 def test_cross_home_rollout_record_does_not_compare_or_rewrite_duplicates(
