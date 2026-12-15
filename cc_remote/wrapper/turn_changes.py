@@ -568,10 +568,12 @@ class TurnChangeArchive:
                              (sid, turn_id)).fetchone()
             return self._hydrate(db, sid, turn_id, self._validated_payload(sid, row))
 
-    def final_turn_ids(self, sid: str) -> set[str]:
+    def final_revisions(self, sid: str) -> dict[str, str]:
+        """Read the same latest revisions as history_summary, without any diffs."""
         with self._lock, self._connect() as db:
-            return {turn_id for (turn_id,) in db.execute(
-                "SELECT DISTINCT turn_id FROM turn_changes WHERE sid=? AND final=1", (sid,))}
+            return dict(db.execute(
+                "SELECT turn_id, revision FROM turn_changes WHERE sid=? AND final=1 ORDER BY rowid",
+                (sid,)))
 
     @staticmethod
     def _hydrate(db, sid: str, turn_id: str, payload: dict | None) -> dict | None:
@@ -640,6 +642,7 @@ class TurnChangeArchive:
     def history_summary(
         self, sid: str, turn: dict, events: list[dict], cwd: str | None,
         *, incomplete: bool = False,
+        saved_final: str | None = None,
     ) -> dict:
         """Attach source-only changes to every history projection family.
 
@@ -654,23 +657,23 @@ class TurnChangeArchive:
                  "reason": "历史改动记录不完整，未提供部分累计差异"}
                 for row in payload["files"]
             ], truncated=True)
-        for identity in dict.fromkeys((turn["id"], turn.get("clientMsgId"))):
-            if not identity:
-                continue
-            existing = self.latest_final(sid, identity)
-            if existing is None:
-                continue
-            proven = {row["path"] for row in existing["files"]
-                      if row["state"] == "available"}
-            if (not payload["files"] or (
-                any(row["state"] != "available" for row in payload["files"])
-                and set(payload.get("tool_ids", ())) <= set(existing.get("tool_ids", ()))
-                and all(row["path"] in proven for row in payload["files"])
-            )):
-                payload = existing
-                if not payload["files"]:
-                    break
-        if payload["files"] or payload.get("tool_ids"):
+        if not payload["files"] or any(row["state"] != "available" for row in payload["files"]):
+            for identity in dict.fromkeys((turn["id"], turn.get("clientMsgId"))):
+                if not identity:
+                    continue
+                existing = self.latest_final(sid, identity)
+                if existing is None:
+                    continue
+                proven = {row["path"] for row in existing["files"] if row["state"] == "available"}
+                if (not payload["files"] or (
+                    any(row["state"] != "available" for row in payload["files"])
+                    and set(payload.get("tool_ids", ())) <= set(existing.get("tool_ids", ()))
+                    and all(row["path"] in proven for row in payload["files"])
+                )):
+                    payload = existing
+                    if not payload["files"]:
+                        break
+        if (payload["files"] or payload.get("tool_ids")) and payload["revision"] != saved_final:
             self.put(sid, turn["id"], payload, final=bool(turn.get("done")))
         return change_summary(payload)
 

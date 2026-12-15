@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import History, SessionActivity
+from cc_remote.protocol import ConversationTurn, GetHistory, History, SessionActivity
 from cc_remote.wrapper import codex_sessions, rollout_io
 from cc_remote.wrapper.codex_agents import load_detail
 from cc_remote.wrapper.codex_stream import codex_translate_history, codex_history_window_info
@@ -268,6 +268,63 @@ def test_lookup_metadata_does_not_materialize_the_whole_rollout(tmp_path, monkey
     monkeypatch.setattr(rollout_io, "_MAX_DECODED_BYTES", 1)
     assert codex_sessions.codex_rollout_path("thread", codex_home=home) == str(compressed)
     assert not rollout_io._cache
+
+
+@pytest.mark.asyncio
+async def test_packed_head_reopens_after_wrapper_restart_without_decoding(tmp_path, monkeypatch):
+    machine, _transport = _machine(tmp_path)
+    home = tmp_path / "primary"
+    plain, packed = _rollout(home, "thread", archived=True)
+    _catalog(home, [("thread", str(plain))])
+    sid = "primary@thread"
+    original = ConversationTurn(id="user-last", prompt="Latest question", done=True)
+
+    async def read_head(*args, **kwargs):
+        return History(
+            session_id=sid, revision=machine._history_revision(sid), detail="summary",
+            turns=[original], oldest_id=original.id, newest_id=original.id, has_more=True,
+        )
+
+    monkeypatch.setattr(machine, "_read_requested_history", read_head)
+    request = GetHistory(session_id=sid, limit=4, detail="summary", client_id="test")
+    first = await machine._handle_get_history(request)
+    assert first.turns == [original]
+    with rollout_io._lock:
+        rollout_io._discard(str(packed))
+    restarted, _transport = _machine(tmp_path)
+    assert restarted.instance_id != machine.instance_id
+    with monkeypatch.context() as patch:
+        def no_decode(*args, **kwargs):
+            pytest.fail("A cached head or unchanged watcher must not decode compressed history")
+        patch.setattr(rollout_io, "_decoded_path", no_decode)
+        async def no_history(*args, **kwargs):
+            pytest.fail("Duplicate history read after an exact cache hit")
+        patch.setattr(restarted, "_read_requested_history", no_history)
+        cached = await restarted._handle_get_history(request)
+        assert cached.authoritative and cached.turns == [original]
+        assert cached.generation == restarted.instance_id and cached.revision != first.revision
+        assert cached.build_seq == 1 and cached.to == "test"
+        assert restarted._watch[sid]["saved_head_cursor"] == original.id
+        await restarted._poll_codex_watch(sid, restarted._watch[sid], set(), time.time())
+        assert not rollout_io._cache
+
+    async def seed(thread_id, **kwargs):
+        assert thread_id == sid and kwargs["before"] is None and kwargs["limit"] == 4
+        restarted._codex_history._reader(sid)._before_cursors[(sid, original.id)] = "current-generation-cursor"
+
+    async def older(thread_id, *, before, limit):
+        assert before == original.id and restarted._codex_history.has_summary_cursor(sid, before)
+        return History(
+            session_id=thread_id, revision=cached.revision, detail="summary", before=before,
+            build_seq=restarted._history_build_sequences[sid],
+            turns=[ConversationTurn(id="older", prompt="Previous question", done=True)],
+        )
+
+    monkeypatch.setattr(restarted._codex_history, "summary_page", seed)
+    monkeypatch.setattr(restarted, "_build_official_codex_history", older)
+    page = await restarted._handle_get_history(request.model_copy(update={"before": original.id}))
+    assert page.build_seq == cached.build_seq
+    assert [turn.id for turn in page.turns] == ["older"]
 
 
 @pytest.mark.asyncio

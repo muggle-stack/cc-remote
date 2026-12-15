@@ -9,16 +9,37 @@ import pytest
 from cc_remote.protocol import (
     GetDiff, GetHistoryImage, GetTurnDetail, GetTurnNavigation, History, NavigationTurn, serialize,
 )
-from cc_remote.wrapper import codex_detail_pages, codex_history, codex_stream, history_navigation
+from cc_remote.wrapper import codex_detail_pages, codex_history, codex_stream, history_navigation, rollout_io
 from cc_remote.wrapper.codex_history import CodexOfficialHistory
 from cc_remote.wrapper.codex_rpc import CodexRpcRejected
 from cc_remote.wrapper.history_navigation import (
-    HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
+    HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
+from cc_remote.wrapper.history_store import HistoryIndexStore
 from cc_remote.wrapper.turn_changes import project_turn_changes
 from tests.test_codex_generated_images import _image, _item, _rows
 from tests.test_history_turn_changes import _patch, _record
 from tests.test_multisession import _mk_machine
+
+
+@pytest.mark.asyncio
+async def test_idle_native_warm_only_runs_for_recently_opened_archives():
+    navigation = HistoryNavigation()
+    built = []
+
+    async def build():
+        built.append("archive")
+
+    navigation.warm_native("session", "rev", build)
+    await navigation.wait_native_warm("session", "rev")
+    assert built == []
+
+    navigation.note_native_archive("session")
+    navigation.warm_native("session", "rev", build)
+    navigation.warm_native("session", "rev", build)
+    await navigation.wait_native_warm("session", "rev")
+    assert built == ["archive"]
+    await navigation.close()
 
 
 def _write_native_history(rollout, items):
@@ -463,3 +484,92 @@ async def test_archive_does_not_advertise_truncated_summary():
 def test_archive_chunks_reject_duplicate_id():
     with pytest.raises(HistoryNavigationUnavailable):
         archive_chunks([NavigationTurn(id="duplicate"), NavigationTurn(id="duplicate")])
+
+
+@pytest.mark.asyncio
+async def test_native_archive_reopens_packed_source_without_decoding(tmp_path, monkeypatch):
+    plain = tmp_path / "session.jsonl"
+    plain.write_bytes(b"{}\n")
+    _write_native_history(plain, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "Question"}]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Exact answer"},
+    ])
+    packed = tmp_path / "session.jsonl.zst"
+    packed.write_bytes(rollout_io.zstd.compress(plain.read_bytes()))
+    state = tmp_path / "state"
+    reader = CodexOfficialHistory(tool_result_max=1024)
+    original = await reader.navigation_archive(
+        "wire", "native", tmp_path, str(packed), store=HistoryIndexStore(state),
+        cache_inputs=lambda: ((), {}),
+    )
+    await reader.close()
+    assert original and original[0].blocks[0]["text"] == "Exact answer"
+
+    with rollout_io._lock:
+        rollout_io._discard(str(packed))
+    def must_not_decode(*args, **kwargs):
+        pytest.fail("An unchanged compressed source must not be opened for archive reuse")
+    monkeypatch.setattr(rollout_io, "_decoded_path", must_not_decode)
+    reader = CodexOfficialHistory(tool_result_max=1024)
+    result = await reader.navigation_archive(
+        "wire", "native", tmp_path, str(packed), store=HistoryIndexStore(state),
+        cache_inputs=lambda: ((), {}),
+    )
+    assert result == original
+    assert reader.archive_location("wire", "user-a").native_turn_id == "task"
+    await reader.close()
+
+
+@pytest.mark.asyncio
+async def test_archive_append_reprojects_late_item_and_terminal_updates(tmp_path, monkeypatch):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n" * 136)
+    state = HistoryIndexStore(tmp_path / "state")
+    _write_native_history(rollout, [])
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as db, db:
+        db.execute("ALTER TABLE thread_items ADD COLUMN updated_at_ordinal INTEGER NOT NULL DEFAULT 0")
+        db.execute("DELETE FROM thread_turns")
+        for i in range(136):
+            db.execute("INSERT INTO thread_turns VALUES ('native', ?, ?, 'completed', 100, 108, 8000, ?, ?)",
+                       (f"turn-{i}", i, f"user-{i}", f"answer-{i}"))
+            items = [
+                {"id": f"user-{i}", "type": "userMessage", "content": [{"type": "text", "text": f"Question {i}"}]},
+                {"id": f"answer-{i}", "type": "agentMessage", "phase": "final_answer", "text": f"Answer {i}"},
+            ]
+            for n, item in enumerate(items):
+                db.execute("INSERT INTO thread_items VALUES ('native', ?, ?, ?, ?, ?, ?)",
+                           (f"turn-{i}", item["id"], i * 2 + n, item["type"], json.dumps(item), i * 2 + n))
+
+    async def read(store):
+        reader = CodexOfficialHistory(tool_result_max=1024)
+        try:
+            return await reader.navigation_archive(
+                "wire", "native", tmp_path, str(rollout), store=store, cache_inputs=lambda: ((), {}),
+            )
+        finally:
+            await reader.close()
+
+    original = await read(state)
+    assert original is not None and len(original) == 136
+    with rollout.open("ab") as stream:
+        stream.write(b"{}\n")
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as db, db:
+        db.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset=?", (rollout.stat().st_size,))
+        answer = {"id": "answer-5", "type": "agentMessage", "phase": "final_answer", "text": "Late answer"}
+        db.execute("UPDATE thread_items SET item_json=?, updated_at_ordinal=300 WHERE item_id='answer-5'",
+                   (json.dumps(answer),))
+        db.execute("UPDATE thread_turns SET duration_ms=9000, completed_at=109 WHERE turn_id='turn-9'")
+        db.execute("DELETE FROM thread_items WHERE turn_id='turn-12'")
+        db.execute("DELETE FROM thread_turns WHERE turn_id='turn-12'")
+    fresh = await read(None)
+    translated = []
+    translate = codex_history._translate_segment
+    def record(sid, turn, *args, **kwargs):
+        translated.append(turn["id"])
+        return translate(sid, turn, *args, **kwargs)
+    monkeypatch.setattr(codex_history, "_translate_segment", record)
+    incremental = await read(state)
+    assert translated == ["turn-5", "turn-9"]
+    assert incremental == fresh
+    assert next(turn for turn in incremental if turn.id == "user-5").blocks[0]["text"] == "Late answer"
+    assert "user-12" not in {turn.id for turn in incremental}

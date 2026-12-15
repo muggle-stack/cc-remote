@@ -141,6 +141,39 @@ class HistoryNavigation:
         self._archives: dict[tuple[str, str, str | None], asyncio.Task] = {}
         self._archive_acks: dict[tuple, tuple[int, asyncio.Future]] = {}
         self._archive_deliveries: dict[tuple, asyncio.Task] = {}
+        self._warm_native: tuple[str, str, asyncio.Task] | None = None
+        self._recent_native: OrderedDict[str, None] = OrderedDict()
+
+    def note_native_archive(self, sid: str) -> None:
+        self._recent_native[sid] = None
+        self._recent_native.move_to_end(sid)
+        if len(self._recent_native) > 128:
+            self._recent_native.popitem(last=False)
+
+    def warm_native(self, sid: str, revision: str, build) -> None:
+        if (sid not in self._recent_native or self._archives
+                or (self._warm_native is not None and not self._warm_native[2].done())):
+            return
+
+        async def warm():
+            try:
+                async with asyncio.timeout(NAVIGATION_TIMEOUT_SECONDS), codex_history_rpc_scope():
+                    await build()
+            except Exception:
+                # A speculative miss never changes the next explicit read.
+                pass
+
+        self._warm_native = (sid, revision, asyncio.create_task(warm()))
+
+    async def wait_native_warm(self, sid: str, revision: str) -> None:
+        pending = self._warm_native
+        if pending is None or pending[:2] != (sid, revision) or pending[2].done():
+            return
+        try:
+            await asyncio.shield(pending[2])
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
 
     @contextmanager
     def archive_delivery(self, route: tuple):
@@ -174,6 +207,9 @@ class HistoryNavigation:
             pending[1].set_result(None)
 
     def invalidate(self, sid: str) -> None:
+        if self._warm_native is not None and self._warm_native[0] == sid:
+            self._warm_native[2].cancel()
+            self._warm_native = None
         for key in list(self._indexes):
             if key[0] == sid:
                 self._indexes.pop(key)
@@ -186,11 +222,15 @@ class HistoryNavigation:
 
     async def close(self) -> None:
         tasks = {*self._pending.values(), *self._archives.values(), *self._archive_deliveries.values()}
+        if self._warm_native is not None:
+            tasks.add(self._warm_native[2])
+            self._warm_native = None
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._indexes.clear()
+        self._recent_native.clear()
 
     async def archive(self, sid: str, revision: str, owner_id: str | None, build):
         key = (sid, revision, owner_id)
