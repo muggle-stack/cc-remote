@@ -3,7 +3,8 @@ import { createPortal } from "react-dom";
 import type { Turn } from "../domain/conversation";
 import { EngineIcon, Icon } from "../icons";
 import { presentAsyncQuestionReplies, supplementalAnswerPrompt } from "../async-question-presentation";
-import { AsyncQuestionStore, type AsyncQuestionDraft, type AsyncQuestionEntry } from "../async-question-state";
+import { AsyncQuestionStore, asyncQuestionKey, type AsyncQuestionDraft, type AsyncQuestionEntry } from "../async-question-state";
+import { useAsyncQuestionDismissals, type AsyncQuestionSource } from "../use-async-question-dismissals";
 import { mergeHistoryPageCopies } from "../history-merge";
 import { ImeSubmitGuard } from "../ime-submit";
 import type { QueryAcceptanceResult } from "../outbox";
@@ -21,7 +22,7 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
   total: number;
   onDraftChange: (draft: AsyncQuestionDraft) => void;
   onReply?: (prompt: string) => Promise<QueryAcceptanceResult> | null;
-  onDismiss: () => void;
+  onDismiss: () => Promise<boolean>;
   onLater: () => void;
   onNavigate: (direction: -1 | 1) => void;
 }) {
@@ -32,8 +33,10 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const backdropPressRef = useRef(false);
   const sendingRef = useRef(false);
+  const dismissingRef = useRef(false);
   const imeRef = useRef(new ImeSubmitGuard());
   const [notice, setNotice] = useState("");
+  const [dismissing, setDismissing] = useState(false);
   const [draft, setDraft] = useState(initialDraft);
   const draftRef = useRef(draft);
   const initialScroll = useRef(initialDraft.scrollTop);
@@ -123,7 +126,7 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
     <form aria-label="Codex 的补充问题" onSubmit={event => {
       event.preventDefault();
       event.stopPropagation();
-      if (!onReply || sendingRef.current || !dialogRef.current?.open) return;
+    if (!onReply || sendingRef.current || dismissingRef.current || !dialogRef.current?.open) return;
       const data = new FormData(event.currentTarget);
       const answer = String(data.get("answer") ?? "").trim()
         || String(data.get("option") ?? "").trim();
@@ -142,10 +145,19 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
         {total > 1 && <span className="qa-progress" aria-live="polite"
           aria-label={`第 ${page + 1} 题，共 ${total} 题`}>{page + 1} / {total}</span>}
         <button className="async-question-close" type="button" aria-label="忽略当前问题"
-          title="忽略当前问题" onClick={onDismiss}><Icon name="close" size={20} /></button>
+          title="忽略当前问题" disabled={dismissing} onClick={async () => {
+            if (sendingRef.current || dismissingRef.current) return;
+            dismissingRef.current = true;
+            setDismissing(true);
+            setNotice("");
+            const saved = await onDismiss();
+            dismissingRef.current = false;
+            setDismissing(false);
+            if (!saved) setNotice("忽略状态保存失败，请重试。");
+          }}><Icon name="close" size={20} /></button>
       </header>
       <div className="async-question-body" ref={bodyRef} onScroll={saveDraft}>
-        <fieldset disabled={!onReply}>
+        <fieldset disabled={!onReply || dismissing}>
           <legend><QuestionMarkdown>{entry.question.title}</QuestionMarkdown></legend>
           <div className="qa-options">
             {entry.question.options?.map((option, index) => <label
@@ -175,15 +187,15 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
       </div>
       <footer className="async-question-footer">
         {total > 1 && <nav className="async-question-navigation" aria-label="切换待回答问题">
-          <button type="button" className="qa-previous" disabled={page === 0}
+          <button type="button" className="qa-previous" disabled={dismissing || page === 0}
             onClick={() => { saveDraft(); onNavigate(-1); }}><span aria-hidden="true">‹</span>上一题</button>
-          <button type="button" className="qa-previous" disabled={page === total - 1}
+          <button type="button" className="qa-previous" disabled={dismissing || page === total - 1}
             onClick={() => { saveDraft(); onNavigate(1); }}>下一题<span aria-hidden="true">›</span></button>
         </nav>}
         <div className="async-question-footer-actions">
           <button className="async-question-later" type="button"
             onClick={() => { saveDraft(); onLater(); }}>稍后回答</button>
-          <button className="async-question-send" type="submit" disabled={!onReply || !canSubmit}>
+          <button className="async-question-send" type="submit" disabled={!onReply || !canSubmit || dismissing}>
             提交回答
           </button>
         </div>
@@ -196,9 +208,10 @@ function AsyncQuestionDialog({ entry, initialDraft, page, total, onDraftChange,
 
 /** This host lives beside the composer, outside virtualized history. Its
  * device/session-scoped store also survives navigation and native receipts. */
-export default function AsyncQuestionHost({ scope, store, turns, historyTurns, pendingReplyId,
+export default function AsyncQuestionHost({ scope, source, store, turns, historyTurns, pendingReplyId,
   onReply, enabled = true }: {
   scope: string;
+  source?: AsyncQuestionSource;
   store: AsyncQuestionStore;
   turns: readonly Turn[];
   historyTurns?: readonly Turn[];
@@ -206,7 +219,8 @@ export default function AsyncQuestionHost({ scope, store, turns, historyTurns, p
   onReply?: (prompt: string) => Promise<QueryAcceptanceResult> | null;
   enabled?: boolean;
 }) {
-  const session = store.get(scope);
+  const questionScope = source?.account === undefined ? scope : JSON.stringify([source.account, scope]);
+  const session = store.get(questionScope);
   const [, refresh] = useReducer(value => value + 1, 0);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -224,28 +238,34 @@ export default function AsyncQuestionHost({ scope, store, turns, historyTurns, p
       if (block.kind !== "text" || block.delivery !== "async") continue;
       block.questions?.forEach((question, index) => {
         if (presentation.answeredQuestions.get(block.message_id)?.has(index)) return;
-        const key = JSON.stringify([block.message_id, index]);
-        if (!unique.has(key)) unique.set(key, { key, question });
+        const key = asyncQuestionKey(block.message_id, index);
+        if (!unique.has(key)) unique.set(key, { key, messageId: block.message_id, index, question });
       });
     }
     return [...unique.values()];
   }, [questionTurns, presentation]);
   // Submitted questions leave the UI immediately. Keep their drafts and
   // receipts until native acceptance so rejected answers can still be retried.
-  const pending = entries.filter(entry => !session.retired.has(entry.key)
+  const localPending = entries.filter(entry => !session.retired.has(entry.key)
     && !session.submissions.has(entry.key));
+  const dismissals = useAsyncQuestionDismissals(source, enabled, localPending);
+  const pending = localPending.filter(entry => !dismissals.keys?.has(entry.key));
   const current = pending.find(entry => entry.key === session.activeKey) ?? pending[0];
   const page = current ? pending.indexOf(current) : 0;
   useLayoutEffect(() => {
     if (!enabled) return;
+    for (const key of session.drafts.keys()) {
+      if (dismissals.keys?.has(key)) session.drafts.delete(key);
+    }
     // Accepted answers from another client also retire this client's saved
     // draft, even when its editor has already disappeared.
     for (const [messageId, indices] of presentation.answeredQuestions) {
       for (const index of indices) {
-        const key = JSON.stringify([messageId, index]);
-        if (session.drafts.has(key)) store.retire(scope, key);
+        const key = asyncQuestionKey(messageId, index);
+        if (session.drafts.has(key)) store.retire(questionScope, key);
       }
     }
+    if (!dismissals.ready) return;
     const fresh = pending.some(entry => !session.seen.has(entry.key));
     session.seen = new Set(pending.map(entry => entry.key));
     if (current && session.activeKey !== current.key) {
@@ -260,20 +280,26 @@ export default function AsyncQuestionHost({ scope, store, turns, historyTurns, p
       const frame = requestAnimationFrame(() => resumeRef.current?.focus({ preventScroll: true }));
       return () => cancelAnimationFrame(frame);
     }
-  }, [enabled, pending, current, session, presentation, scope, store]);
-  if (!enabled || !current) return null;
+  }, [enabled, pending, current, session, presentation, questionScope, store, dismissals.keys, dismissals.ready]);
+  if (!enabled || !dismissals.ready || !current) return null;
   if (session.collapsed) return <QuestionResume engine="codex" buttonRef={resumeRef}
     page={page + 1} total={pending.length}
     onResume={() => { session.collapsed = false; refresh(); }} />;
   return <AsyncQuestionDialog key={JSON.stringify([current.key, current.question])} entry={current}
-    initialDraft={store.draft(scope, current)} page={page} total={pending.length}
-    onDraftChange={draft => store.saveDraft(scope, current, draft)}
-    onDismiss={() => {
-      store.retire(scope, current.key);
-      session.activeKey = pending.find(entry => entry.key !== current.key)?.key ?? null;
-      session.collapsed = true;
-      focusResume.current = true;
-      refresh();
+    initialDraft={store.draft(questionScope, current)} page={page} total={pending.length}
+    onDraftChange={draft => store.saveDraft(questionScope, current, draft)}
+    onDismiss={async () => {
+      if (!await dismissals.dismiss(current)) return false;
+      if (store.isCurrent(questionScope, session)) {
+        store.retire(questionScope, current.key);
+        if (session.activeKey === current.key) {
+          session.activeKey = pending.find(entry => entry.key !== current.key)?.key ?? null;
+          session.collapsed = true;
+          focusResume.current = true;
+        }
+        if (mounted.current) refresh();
+      }
+      return true;
     }}
     onLater={() => { session.collapsed = true; focusResume.current = true; refresh(); }}
     onNavigate={direction => { session.activeKey = pending[page + direction].key; refresh(); }}
@@ -287,9 +313,9 @@ export default function AsyncQuestionHost({ scope, store, turns, historyTurns, p
       focusResume.current = true;
       refresh();
       void receipt.then(result => {
-        if (!store.isCurrent(scope, session)) return;
+        if (!store.isCurrent(questionScope, session)) return;
         session.submissions.delete(current.key);
-        if (result.accepted) store.retire(scope, current.key);
+        if (result.accepted) store.retire(questionScope, current.key);
         if (mounted.current) refresh();
       }, () => { /* An unknown outcome stays locked after collapse or navigation. */ });
       return receipt;

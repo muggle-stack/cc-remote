@@ -1,6 +1,7 @@
 import type { Engine } from "../protocol";
 import AsyncQuestionHost from "./AsyncQuestionDialog";
 import { AsyncQuestionStore } from "../async-question-state";
+import type { AsyncQuestionSource } from "../use-async-question-dismissals";
 import { PanelFrame, PanelExpandButton } from "./RightPanelPresentation";
 import { RightPanelPresentation } from "../right-panel-presentation";
 import {
@@ -103,6 +104,7 @@ interface Props {
   draftStore: ComposerDraftStore;
   questionDrafts?: Map<string, QuestionDraft>;
   asyncQuestions?: AsyncQuestionStore;
+  asyncQuestionSource?: AsyncQuestionSource;
   questionErrorRevision?: string | number;
   unconfirmedQueued: PendingQuery[];
   unconfirmedReplaceable: PendingQuery[];
@@ -648,7 +650,7 @@ export function BtwPanel(props: Props) {
         />
       )}
       {p.engine === "codex" && p.sid && <AsyncQuestionHost key={p.draftKey}
-        scope={p.draftKey} store={questionStore} turns={turns}
+        scope={p.draftKey} source={p.asyncQuestionSource} store={questionStore} turns={turns}
         pendingReplyId={p.rt?.acceptancePending}
         enabled={visible && !p.rt?.loading && !p.rt?.pendingQuestion && !awaitingFirstChat}
         onReply={acceptancePending
