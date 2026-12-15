@@ -1966,10 +1966,10 @@ class _CodexHistoryProfiles:
         return await self._reader(thread_id).turn_events(
             thread_id, visible_turn_id)
 
-    async def navigation_archive(self, thread_id: str, rollout: str):
+    async def navigation_archive(self, thread_id: str, rollout: str, *, summarize_changes):
         profile, native = self._registry.resolve_wire_session_id(thread_id)
         return await self._reader(thread_id).navigation_archive(
-            thread_id, native, profile.home, rollout)
+            thread_id, native, profile.home, rollout, summarize_changes=summarize_changes)
 
     def turn_detail_source(self, thread_id: str, visible_turn_id: str):
         return self._reader(thread_id).turn_detail_source(
@@ -17825,7 +17825,32 @@ class WrapperMachine:
                     ):
                         rollout = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
                         if rollout:
-                            turns = await self._codex_history.navigation_archive(sid, rollout)
+                            cwd = ctx.cwd if ctx else watch.get("cwd")
+                            change_archive = self._turn_change_archive
+                            saved_turns = set()
+                            if change_archive is not None:
+                                try:
+                                    saved_turns = await asyncio.to_thread(
+                                        change_archive.final_turn_ids, f"codex:{sid}")
+                                except (OSError, sqlite3.Error) as exc:
+                                    log.warning("history diff identities unavailable", error_type=type(exc).__name__)
+
+                            def summarize_changes(row, events, incomplete):
+                                turn_id = row["id"]
+                                # A captured turn/diff can exist without a
+                                # fileChange item in the native history.
+                                if (not events and not incomplete
+                                        and turn_id not in saved_turns and row.get("clientMsgId") not in saved_turns):
+                                    return None
+                                return self._history_file_changes(
+                                    sid, "codex", [row], {turn_id: events}, cwd=cwd,
+                                    incomplete={turn_id} if incomplete else frozenset(),
+                                ).get(turn_id)
+
+                            turns = await self._codex_history.navigation_archive(
+                                sid, rollout,
+                                summarize_changes=summarize_changes if change_archive is not None else None,
+                            )
                             if turns is not None and any(
                                 cmd.before in (turn.id, turn.clientMsgId) for turn in turns
                             ):

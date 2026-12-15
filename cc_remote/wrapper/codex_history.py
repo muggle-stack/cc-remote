@@ -26,7 +26,7 @@ from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
-from cc_remote.wrapper.codex_navigation import read_codex_navigation
+from cc_remote.wrapper.codex_navigation import ReadFileChanges, read_codex_navigation
 from cc_remote.wrapper.codex_rpc import (
     CodexRpcRejected,
     CodexRpcResponseTooLarge,
@@ -587,39 +587,46 @@ class CodexOfficialHistory:
 
     async def navigation_archive(
         self, sid: str, native_id: str, home: Path, rollout: str,
+        *, summarize_changes: Callable[[dict, list[dict], bool], dict | None] | None = None,
     ) -> list[NavigationTurn] | None:
-        def project():
-            native = read_codex_navigation(home, native_id, rollout)
-            if native is None:
-                return None
+        def project(turn: dict, read_changes: ReadFileChanges):
+            if not turn["items"] and not turn["has_process"]:
+                return []
+            turn = _validated_turn(turn, expected_view="full")
+            segments = _segments(turn["items"])
+            users = {i["id"]: i for i in turn["items"] if i["type"] == "userMessage"}
             rows = []
-            for turn in native:
-                if not turn["items"] and not turn["has_process"]:
-                    continue
-                turn = _validated_turn(turn, expected_view="full")
-                segments = _translate_turn(sid, turn, tool_result_max=self.tool_result_max)
-                users = {i["id"]: i for i in turn["items"] if i["type"] == "userMessage"}
-                for index, segment in enumerate(segments):
-                    projected = materialize_history_turns(segment, complete_text=True)
-                    if len(projected) != 1:
-                        raise CodexHistoryInvalidResponse("invalid archived Codex segment")
-                    row = projected[0]
-                    if turn["has_process"] and row["processDetailState"] == "none":
-                        row["processDetailState"] = "present"
-                        row["detailReasons"] = [*row["detailReasons"], "process"]
-                        row["detailEventCount"] = max(row["detailEventCount"], 1)
-                    user = users.get(row["id"], {})
-                    if user.get("_archive_images"):
-                        row["detailReasons"] = [*row["detailReasons"], "image_deferred"]
-                        row["detailEventCount"] += 1
-                    rows.append((NavigationTurn.model_validate(row), segment, _TurnLocator(
-                        native_turn_id=turn["id"], page_cursor=None, native_index=0,
-                        segment_index=index, segment_count=len(segments),
-                        request_before=None, request_limit=1,
-                    )))
+            for index, items in enumerate(segments):
+                segment = _translate_segment(
+                    sid, turn, [item for item in items if item["type"] != "fileChange"],
+                    segment_index=index, segment_count=len(segments), tool_result_max=self.tool_result_max,
+                )
+                projected = materialize_history_turns(segment, complete_text=True)
+                if len(projected) != 1:
+                    raise CodexHistoryInvalidResponse("invalid archived Codex segment")
+                row = projected[0]
+                if turn["has_process"] and row["processDetailState"] == "none":
+                    row["processDetailState"] = "present"
+                    row["detailReasons"] = [*row["detailReasons"], "process"]
+                    row["detailEventCount"] = max(row["detailEventCount"], 1)
+                user = users.get(row["id"], {})
+                if user.get("_archive_images"):
+                    row["detailReasons"] = [*row["detailReasons"], "image_deferred"]
+                    row["detailEventCount"] += 1
+                if summarize_changes:
+                    change_ids = [item["id"] for item in items if item["type"] == "fileChange"]
+                    changes, incomplete = read_changes(turn["id"], change_ids) if change_ids else ([], False)
+                    summary = summarize_changes(row, changes, incomplete)
+                    if summary is not None:
+                        row["fileChanges"] = summary
+                rows.append((NavigationTurn.model_validate(row), segment, _TurnLocator(
+                    native_turn_id=turn["id"], page_cursor=None, native_index=0,
+                    segment_index=index, segment_count=len(segments),
+                    request_before=None, request_limit=1,
+                )))
             return rows
 
-        rows = await asyncio.to_thread(project)
+        rows = await asyncio.to_thread(read_codex_navigation, home, native_id, rollout, project)
         if rows is None:
             return None
         for row, segment, locator in rows:

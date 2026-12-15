@@ -1,16 +1,34 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
-from cc_remote.protocol import GetTurnNavigation, History, NavigationTurn, serialize
-from cc_remote.wrapper import history_navigation
+from cc_remote.protocol import GetDiff, GetTurnNavigation, History, NavigationTurn, serialize
+from cc_remote.wrapper import codex_navigation, history_navigation
 from cc_remote.wrapper.codex_history import CodexOfficialHistory
 from cc_remote.wrapper.history_navigation import (
     HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
+from cc_remote.wrapper.turn_changes import project_turn_changes
 from tests.test_multisession import _mk_machine
+
+
+def _write_native_history(rollout, items):
+    with closing(sqlite3.connect(rollout.parent / "thread_history_1.sqlite")) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE thread_history_projection_state(thread_id, next_rollout_byte_offset);
+            CREATE TABLE thread_turns(thread_id, turn_id, rollout_ordinal, status,
+                started_at, completed_at, duration_ms, first_user_item_id, final_agent_item_id);
+            CREATE TABLE thread_items(thread_id, turn_id, item_id, rollout_ordinal, item_type, item_json);
+            INSERT INTO thread_turns VALUES ('native', 'task', 0, 'completed', 100, 108, 8000, 'user-a', 'answer-b');
+        """)
+        conn.execute("INSERT INTO thread_history_projection_state VALUES ('native', ?)", (rollout.stat().st_size,))
+        conn.executemany(
+            "INSERT INTO thread_items VALUES ('native', 'task', ?, ?, ?, ?)",
+            [(item["id"], i, item["type"], json.dumps(item)) for i, item in enumerate(items)],
+        )
 
 
 @pytest.mark.asyncio
@@ -26,21 +44,7 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
          "content": [{"type": "text", "text": "第二问"}]},
         {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "第二答"},
     ]
-    conn = sqlite3.connect(tmp_path / "thread_history_1.sqlite")
-    with conn:
-        conn.executescript("""
-            CREATE TABLE thread_history_projection_state(thread_id, next_rollout_byte_offset);
-            CREATE TABLE thread_turns(thread_id, turn_id, rollout_ordinal, status,
-                started_at, completed_at, duration_ms, first_user_item_id, final_agent_item_id);
-            CREATE TABLE thread_items(thread_id, turn_id, item_id, rollout_ordinal, item_type, item_json);
-            INSERT INTO thread_turns VALUES ('native', 'task', 0, 'completed', 100, 108, 8000, 'user-a', 'answer-b');
-            INSERT INTO thread_history_projection_state VALUES ('native', 3);
-        """)
-        conn.executemany(
-            "INSERT INTO thread_items VALUES ('native', 'task', ?, ?, ?, ?)",
-            [(item["id"], i, item["type"], json.dumps(item)) for i, item in enumerate(items)],
-        )
-    conn.close()
+    _write_native_history(rollout, items)
     reader = CodexOfficialHistory(tool_result_max=1024)
     rows = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
     assert [turn.id for turn in rows] == ["user-a", "user-b"]
@@ -51,6 +55,73 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
     with rollout.open("ab") as stream:
         stream.write(b'{}\n')
     assert await reader.navigation_archive("wire", "native", tmp_path, str(rollout)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_source", ["native", "oversized", "saved"])
+async def test_native_archive_keeps_exact_diffs_for_each_steer_segment(tmp_path, monkeypatch, second_source):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    relative_path = "src/code.py"
+
+    def change(item_id, before, after):
+        return {"id": item_id, "type": "fileChange", "status": "completed", "changes": [
+            {"path": relative_path, "kind": "update",
+             "diff": f"--- {relative_path}\n+++ {relative_path}\n@@ -1 +1 @@\n-{before}\n+{after}\n"},
+        ]}
+
+    items = [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "first"}]},
+        change("edit-a", "A", "B"),
+        {"id": "answer-a", "type": "agentMessage", "phase": "final_answer", "text": "first answer"},
+        {"id": "user-b", "type": "userMessage", "clientId": "browser-steer",
+         "content": [{"type": "text", "text": "second"}]},
+    ]
+    if second_source == "oversized":
+        monkeypatch.setattr(codex_navigation, "HISTORY_FILE_CHANGE_ITEM_BYTES", 512)
+        items.append(change("large-edit", "B", "C" * 512))
+    second_edit = change("edit-b", "B", "C")
+    if second_source != "saved":
+        items.append(second_edit)
+    items.append({"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "second answer"})
+    _write_native_history(rollout, items)
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    machine, transport = _mk_machine()
+    sid = "native"
+    machine._watch[sid] = {"engine": "codex", "cwd": "/repo"}
+    if second_source == "saved":
+        payload = project_turn_changes([{"type": "turn_diff", "diff": second_edit["changes"][0]["diff"]}], "/repo")
+        machine._turn_change_archive.put(f"codex:{sid}", "browser-steer", payload, final=True)
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: str(rollout))
+
+    async def unexpected_history(*_args, **_kwargs):
+        pytest.fail("the native archive fell back to paged history")
+
+    monkeypatch.setattr(machine, "_build_requested_history", unexpected_history)
+    await machine._handle(GetTurnNavigation(
+        session_id=sid, before="user-b", revision=machine._history_revision(sid),
+        client_id="browser", request_id="changes", archive=True,
+    ))
+    chunk, done = transport.sent
+    assert chunk.status == "archive" and done.status == "complete"
+    first, second = chunk.archive_turns
+    assert (first.id, second.id) == ("user-a", "user-b")
+    path = "/repo/src/code.py"
+    for turn, before, after in [(first, "A", "B"), (second, "B", "C")]:
+        summary = turn.fileChanges
+        file, = summary.files
+        assert file.path == path
+        result = await machine._handle(GetDiff(
+            sid=sid, turn_id=turn.id, engine="codex", revision=summary.revision, file=path,
+        ))
+        if second_source == "oversized" and turn == second:
+            assert summary.truncated and file.state == "unavailable"
+            assert result.type == "error"
+        else:
+            assert file.state == "available"
+            assert result.type == "diff_report" and f"-{before}\n+{after}\n" in result.diff
 
 
 @pytest.mark.asyncio

@@ -1753,6 +1753,18 @@ def codex_history_process_append(
                    process_by_visible_id=visible)
 
 
+HISTORY_FILE_CHANGE_ITEM_BYTES = 8 * 1024 * 1024
+HISTORY_FILE_CHANGE_READ_BYTES = 16 * 1024 * 1024
+
+
+def codex_file_change_events(item: dict) -> list[dict]:
+    translator = CodexStreamTranslator(64 * 1024)
+    events = [turn_change_event_data(translator._tool_update(item))]
+    if item.get("status") in {"completed", "failed", "declined", "cancelled", "interrupted"}:
+        events.append(turn_change_event_data(translator._tool_result(item)))
+    return events
+
+
 def codex_history_file_changes(
     path: str, offsets_by_turn: dict[str, tuple[int, ...]], *, end_offset: int,
 ) -> tuple[dict[str, list[dict]], set[str]]:
@@ -1764,7 +1776,7 @@ def codex_history_file_changes(
     """
     sources: dict[str, list[dict]] = {}
     incomplete: set[str] = set()
-    remaining = 16 * 1024 * 1024
+    remaining = HISTORY_FILE_CHANGE_READ_BYTES
     with rollout_open(path, "rb") as source:
         for turn_id, offsets in offsets_by_turn.items():
             events = sources[turn_id] = []
@@ -1773,7 +1785,7 @@ def codex_history_file_changes(
                     incomplete.add(turn_id)
                     continue
                 source.seek(offset)
-                limit = min(8 * 1024 * 1024, remaining, end_offset - offset)
+                limit = min(HISTORY_FILE_CHANGE_ITEM_BYTES, remaining, end_offset - offset)
                 raw = source.readline(limit)
                 remaining -= len(raw)
                 if not raw.endswith(b"\n"):
@@ -1806,14 +1818,7 @@ def codex_history_file_changes(
                 # Rollouts use PascalCase / path->change maps; app-server v2
                 # notifications use camelCase / change arrays. Both describe
                 # the same native edit and share the existing safe translator.
-                item = {**item, "type": "fileChange"}
-                translator = CodexStreamTranslator(64 * 1024)
-                use = turn_change_event_data(translator._tool_update(item))
-                if item.get("status") not in {"completed", "failed", "declined", "cancelled", "interrupted"}:
-                    events.append(use)
-                    continue
-                result = turn_change_event_data(translator._tool_result(item))
-                events.extend((use, result))
+                events.extend(codex_file_change_events({**item, "type": "fileChange"}))
     return sources, incomplete
 
 
