@@ -13,7 +13,7 @@ interface Dismissals {
   binding: string;
   keys: Set<string>;
   localOnly: boolean;
-  verified: boolean;
+  verifiedActivation: symbol | null;
 }
 
 const ENDPOINT = "/api/async-question-dismissals";
@@ -45,12 +45,15 @@ export function useAsyncQuestionDismissals(
   const account = source?.account === undefined ? null
     : encodeURIComponent(JSON.stringify(source.account));
   const binding = url && account !== null ? JSON.stringify([account, url]) : null;
+  // A retained side chat keeps its known dismissals when hidden, but must
+  // verify the current activation before displaying questions again.
+  const activation = useMemo(() => enabled && binding ? Symbol() : null, [binding, enabled]);
   const current = dismissals?.binding === binding ? dismissals : null;
-  const shouldRead = enabled && !current?.localOnly
+  const shouldRead = activation !== null && !current?.localOnly
     && entries.some(entry => !current?.keys.has(entry.key));
 
   useEffect(() => {
-    if (!shouldRead || !binding || !url || account === null) return;
+    if (!shouldRead || activation === null || !binding || !url || account === null) return;
     let inFlight: AbortController | null = null;
     const reload = () => {
       if (document.hidden || inFlight) return;
@@ -68,12 +71,13 @@ export function useAsyncQuestionDismissals(
             : response.ok ? dismissalKeys(await response.json()) : null;
           if (!keys || signal.aborted) return;
           setDismissals(previous => {
-            if (previous?.binding !== binding) return { binding, keys, localOnly, verified: true };
+            if (previous?.binding !== binding) return { binding, keys, localOnly, verifiedActivation: activation };
             // A stale read or temporary route loss cannot undo an ignore.
             if (localOnly) return previous;
             const added = [...keys].filter(key => !previous.keys.has(key));
-            if (previous.verified && !previous.localOnly && !added.length) return previous;
-            return { binding, keys: new Set([...previous.keys, ...added]), localOnly: false, verified: true };
+            if (previous.verifiedActivation === activation && !previous.localOnly && !added.length) return previous;
+            return { binding, keys: new Set([...previous.keys, ...added]), localOnly: false,
+              verifiedActivation: activation };
           });
         } catch { /* Visibility, reconnect or the next check will retry. */ }
         finally { if (inFlight === request) inFlight = null; }
@@ -88,8 +92,8 @@ export function useAsyncQuestionDismissals(
       inFlight = null;
       // A backgrounded PWA may miss a dismissal for hours. Revalidate before
       // showing its old dialog when it comes back to the foreground.
-      setDismissals(previous => previous?.binding === binding && previous.verified
-        ? { ...previous, verified: false } : previous);
+      setDismissals(previous => previous?.verifiedActivation === activation
+        ? { ...previous, verifiedActivation: null } : previous);
     };
     visibilityChanged();
     // Reconcile another device's dismissal while a question is still pending.
@@ -104,7 +108,7 @@ export function useAsyncQuestionDismissals(
       window.removeEventListener("focus", reload);
       window.removeEventListener("online", reload);
     };
-  }, [account, binding, shouldRead, url]);
+  }, [account, activation, binding, shouldRead, url]);
 
   async function dismiss(entry: AsyncQuestionEntry): Promise<boolean> {
     if (!source || current?.localOnly) return true;
@@ -120,5 +124,7 @@ export function useAsyncQuestionDismissals(
     } catch { return false; }
   }
 
-  return { ready: !source || !!current?.verified, keys: current?.keys, dismiss };
+  const ready = !source || (activation !== null
+    && (current?.localOnly === true || current?.verifiedActivation === activation));
+  return { ready, keys: current?.keys, dismiss };
 }

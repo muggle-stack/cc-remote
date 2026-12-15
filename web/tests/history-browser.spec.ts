@@ -6919,6 +6919,55 @@ test("async question from a hidden side chat never steals the main view", async 
   expect(relay.commands.find((c) => c.type === "steer")?.sid).toBe(sid);
 });
 
+test("async question rechecks a retained side chat before showing old questions", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 881 });
+  const relay = await mockRightPanelRelay(page, { visible: true, secondParent: true });
+  const sid = "btw-layout-child";
+  const endpoint = "/api/async-question-dismissals?";
+  const dismissed: [string, number][] = [];
+  let offline = false;
+  await page.route("**" + endpoint + "*", route => {
+    expect(new URL(route.request().url()).searchParams.get("session_id")).toBe(sid);
+    if (offline) return route.fulfill({ status: 503, body: "temporarily unavailable" });
+    return route.fulfill({ json: { dismissed } });
+  });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel).toBeVisible();
+  await expect.poll(() => relay.commands.some(command => command.type === "sync_btw")).toBe(true);
+  relay.emit({ type: "user_msg", sid, msg_id: "async-user", prompt: "side questions" });
+  relay.emit({ type: "assistant_msg_start", sid, message_id: "async-item", channel: "final" });
+  relay.emit({ type: "delta", sid, message_id: "async-item", channel: "final", text: "需要确认两件事" });
+  relay.emit({ type: "assistant_msg_end", sid, message_id: "async-item", channel: "final",
+    delivery: "async", questions: ASYNC_QUESTIONS });
+
+  const dialog = await openAsyncQuestion(page);
+  await expect(dialog.locator("legend")).toHaveText(ASYNC_QUESTIONS[0].title);
+  await dialog.getByRole("button", { name: "稍后回答", exact: true }).click();
+  await expect(page.locator(".question-resume")).toBeVisible();
+  const retained = (await panel.elementHandle())!;
+  await page.keyboard.press("Control+b");
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect(panel).toHaveCount(0);
+  expect(await retained.evaluate(node => node.isConnected)).toBe(true);
+  dismissed.push(["async-item", 0]);
+  offline = true;
+
+  const failedRead = page.waitForResponse(response => response.url().includes(endpoint) && response.status() === 503);
+  await page.getByText("Layout parent", { exact: true }).click();
+  await failedRead;
+  await expect(panel).toBeVisible();
+  await expect(page.locator(".async-question-dialog, .question-resume")).toHaveCount(0, { timeout: 800 });
+
+  offline = false;
+  const verified = page.waitForResponse(response => response.url().includes(endpoint) && response.ok());
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await verified;
+  await openAsyncQuestion(page);
+  await expect(dialog.locator("legend")).toHaveText(ASYNC_QUESTIONS[1].title);
+  await expect(dialog.locator(".qa-progress")).toHaveCount(0);
+});
+
 for (const sideChat of [false, true]) {
   test(`async question double submissions preserve the first answer in ${sideChat ? "side chat" : "main chat"}`, async ({ page }) => {
     const twoCards = {
