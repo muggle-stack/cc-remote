@@ -1175,6 +1175,7 @@ def create_app(
                 "online": record.machine_id in connected,
                 "managed": True,
                 **({"file_preview": True} if record.machine_id in preview_devices else {}),
+                **({"history_archive": True} if hub.supports_history_archive(record.machine_id) else {}),
                 **hub.device_version(record.machine_id),
             }
             for record in records
@@ -1197,6 +1198,7 @@ def create_app(
                 "online": machine_id in connected,
                 "managed": False,
                 **({"file_preview": True} if machine_id in preview_devices else {}),
+                **({"history_archive": True} if hub.supports_history_archive(machine_id) else {}),
                 **hub.device_version(machine_id),
             })
         pairing_expires_at = await devices.pairing_expires_at(subject)

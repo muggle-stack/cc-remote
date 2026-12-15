@@ -576,6 +576,7 @@ def materialize_history_turns(
     include_live_detail: bool = False,
     preserve_steered_tools: bool = False,
     preserve_block_order: bool = False,
+    complete_text: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     """Build the lightweight UI projection persisted beside full detail.
 
@@ -787,7 +788,7 @@ def materialize_history_turns(
                     client_msg_id = event["client_msg_id"]
                 if isinstance(event.get("prompt"), str):
                     prompt = event["prompt"]
-                    if len(prompt) > _SUMMARY_PROMPT_MAX_CHARS:
+                    if not complete_text and len(prompt) > _SUMMARY_PROMPT_MAX_CHARS:
                         suffix = "\n\n…（完整问题请展开本轮过程）"
                         keep = _SUMMARY_PROMPT_MAX_CHARS - len(suffix)
                         prompt = prompt[:keep] + suffix
@@ -1144,8 +1145,9 @@ def materialize_history_turns(
         final_ids = [message_id for message_id in final_ids
                      if any(texts.get(message_id, ()))]
         answer_limit = _SUMMARY_BLOCK_MAX - len(task_receipts)
-        summary_truncated = return_links_truncated or len(final_ids) > answer_limit
-        final_ids = final_ids[-answer_limit:]
+        summary_truncated = return_links_truncated or (not complete_text and len(final_ids) > answer_limit)
+        if not complete_text:
+            final_ids = final_ids[-answer_limit:]
         final_block_count = len(final_ids)
         notice_limit = max(0, _SUMMARY_BLOCK_MAX - final_block_count - len(task_receipts))
         notices = list(model_notices.values())[-notice_limit:] if notice_limit else []
@@ -1232,14 +1234,14 @@ def materialize_history_turns(
                           if block.get("item_id") not in task_receipts)
         blocks.extend(notices)
         blocks.extend(image_summaries)
-        remaining_summary_chars = _SUMMARY_TEXT_MAX_CHARS
+        remaining_summary_chars = None if complete_text else _SUMMARY_TEXT_MAX_CHARS
         for message_id in final_ids:
             text = "".join(texts.get(message_id, ()))
             if text:
-                if remaining_summary_chars <= 0:
+                if remaining_summary_chars is not None and remaining_summary_chars <= 0:
                     summary_truncated = True
                     continue
-                if len(text) > remaining_summary_chars:
+                if remaining_summary_chars is not None and len(text) > remaining_summary_chars:
                     suffix = "\n\n…（完整内容请展开本轮过程）"
                     if remaining_summary_chars <= len(suffix):
                         text = suffix[:remaining_summary_chars]
@@ -1247,7 +1249,8 @@ def materialize_history_turns(
                         keep = remaining_summary_chars - len(suffix)
                         text = text[:keep] + suffix
                     summary_truncated = True
-                remaining_summary_chars -= len(text)
+                if remaining_summary_chars is not None:
+                    remaining_summary_chars -= len(text)
                 text_block = {
                     "kind": "text",
                     "message_id": message_id,
@@ -1259,9 +1262,10 @@ def materialize_history_turns(
                 if metadata:
                     text_block["delivery"] = "async"
                     metadata_chars = len(json.dumps(metadata, ensure_ascii=False))
-                    if metadata_chars <= remaining_summary_chars:
+                    if remaining_summary_chars is None or metadata_chars <= remaining_summary_chars:
                         text_block["questions"] = metadata["questions"]
-                        remaining_summary_chars -= metadata_chars
+                        if remaining_summary_chars is not None:
+                            remaining_summary_chars -= metadata_chars
                     else:
                         # Detail retains the complete native card. Summary
                         # budgets must also count its structured text/options.

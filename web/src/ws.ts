@@ -1216,12 +1216,14 @@ export class RelayWs {
 
   sendGetTurnNavigation(
     sessionId: string, revision: string, before: string, requestId: string,
-    cwd?: string, limit?: number,
+    cwd?: string, limit?: number, archive?: boolean, archiveAck?: number,
   ): boolean {
     const frame: GetTurnNavigation = {
       v: PROTOCOL_VERSION, type: "get_turn_navigation", session_id: sessionId,
       client_id: this.clientId, revision, before, request_id: requestId, ts: nowTs(),
       ...(cwd ? { cwd } : {}), ...(limit ? { limit } : {}),
+      ...(archive ? { archive: true } : {}),
+      ...(archiveAck == null ? {} : { archive_ack: archiveAck }),
     };
     return this.send({ ...frame });
   }

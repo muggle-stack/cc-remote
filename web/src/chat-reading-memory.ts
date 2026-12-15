@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type Dispatch } from "react";
+import type { Turn } from "./domain/conversation";
 import type { Action, SessionRuntime } from "./reducer";
-import { createHistoryBrowse, type HistoryBrowseProjection } from "./history-browse";
+import { canonicalTurnId, createHistoryBrowse, openHistoryBrowsePage, type HistoryBrowseProjection } from "./history-browse";
 import { uuid } from "./util";
 
 /** Navigation bookmarks contain geometry, never detached DOM nodes. */
@@ -21,6 +22,35 @@ interface SavedView {
   generation: string | null;
   /** Explicit history, or a fallback if a live bookmark leaves the runtime. */
   browse: HistoryBrowseProjection | null;
+}
+
+function readingWindow(
+  position: ChatReadingState, sid: string, runtime: SessionRuntime,
+  browse: HistoryBrowseProjection | null, scopeKey: string,
+  archive: readonly Turn[] | null,
+): HistoryBrowseProjection | null {
+  const revision = runtime.historyRevision;
+  if (!revision) return null;
+  if (position.browsing && browse?.sid === sid) return browse;
+  const identity = { scopeKey, sid, revision, generation: runtime.historyGeneration, viewId: uuid() };
+  const pageKey = `reading:${identity.viewId}`;
+  const archiveIndex = archive?.findIndex(turn => turn.id === position.turnId) ?? -1;
+  if (archive && archiveIndex !== -1) {
+    // Preserve just the visible neighborhood while the full archive reloads.
+    const start = Math.max(0, archiveIndex - 8);
+    const end = Math.min(archive.length, archiveIndex + 13);
+    const turns = archive.slice(start, end);
+    return openHistoryBrowsePage(identity, {
+      pageKey, turns, hasOlder: start > 0,
+      olderCursor: start > 0 ? canonicalTurnId(turns[0]) : null,
+      hasNewer: end < archive.length, isLatest: end === archive.length,
+    });
+  }
+  if (!runtime.turns.some(turn => turn.id === position.turnId)) return null;
+  return createHistoryBrowse({ ...identity,
+    baseTurns: runtime.turns, basePageKey: pageKey,
+    hasOlder: !!runtime.hasMore, olderCursor: runtime.oldestId ?? null,
+  }).projection;
 }
 
 /** App-owned, tab-lifetime memory. Thirty-two lightweight bookmarks and at
@@ -67,7 +97,7 @@ export function useChatReadingMemory(
   scope: string, sid: string | null, runtime: SessionRuntime,
   browse: HistoryBrowseProjection | null, dispatch: Dispatch<Action>,
   enabled = true, authenticated = true,
-  pageScopeKey = scope,
+  pageScopeKey = scope, archive: readonly Turn[] | null = null,
 ) {
   const memory = useRef(new ChatReadingMemory());
   useEffect(() => { if (!authenticated) memory.current.clear(); }, [authenticated]);
@@ -102,17 +132,10 @@ export function useChatReadingMemory(
       if (!available || !sid || runtime.historyInvalidated) return;
       // Keep a bounded fallback if the newest page drops the bookmarked row
       // while away. Its existence does not change a live bookmark into browse.
-      const window = position && runtime.historyRevision
-        ? position.browsing && browse?.sid === sid ? browse : createHistoryBrowse({
-          scopeKey: pageScopeKey, sid, revision: runtime.historyRevision,
-          generation: runtime.historyGeneration, viewId: uuid(),
-          baseTurns: runtime.turns, basePageKey: `reading:${uuid()}`,
-          hasOlder: !!runtime.hasMore, olderCursor: runtime.oldestId ?? null,
-        }).projection : null;
       memory.current.save(key, position ? {
         position,
         revision: runtime.historyRevision, generation: runtime.historyGeneration,
-        browse: window,
+        browse: readingWindow(position, sid, runtime, browse, pageScopeKey, archive),
       } : null);
     },
   };

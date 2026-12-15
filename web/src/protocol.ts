@@ -573,6 +573,8 @@ export interface GetTurnNavigation extends Base {
   client_id?: string | null;
   cwd?: string | null;
   limit?: number | null;
+  archive?: boolean;
+  archive_ack?: number;
 }
 export interface TurnNavigationPage {
   before: string;
@@ -585,9 +587,12 @@ export interface TurnNavigation extends Base {
   request_id: string;
   revision: string;
   generation?: string | null;
-  status: "page" | "complete" | "history" | "unsupported" | "error";
+  status: "page" | "archive" | "complete" | "history" | "unsupported" | "error";
   page?: TurnNavigationPage | null;
   history?: History | null;
+  archive_turns?: ConversationTurn[];
+  archive_wait?: boolean;
+  archive_total?: number;
 }
 export interface GetTurnDetail extends Base { type: "get_turn_detail"; session_id: string; turn_id: string; client_id?: string | null; revision?: string | null; before?: string | null; limit?: number | null }
 export interface TurnDetail extends Base { type: "turn_detail"; session_id: string; turn_id: string; revision: string; authoritative?: boolean; error?: string | null; reset_required?: boolean; events: ServerEvent[]; has_more?: boolean; oldest_cursor?: string | null; has_newer?: boolean; newer_cursor?: string | null; before?: string | null }

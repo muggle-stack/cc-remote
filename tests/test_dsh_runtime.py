@@ -41,7 +41,15 @@ class Client:
 
     async def metadata(self, sid, **kwargs):
         from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
-        return {"version": TESTED_DSH_VERSION, "deliverables": [], "commands": []}
+        self.calls.append(("metadata", sid))
+        return {"version": TESTED_DSH_VERSION, "deliverables": [], "commands": [
+            {"name": "goal", "description": "Native goal"},
+            {"name": "plan", "description": "Native plan"},
+        ]}
+
+    async def history_baseline(self, sid):
+        self.calls.append(("projections", sid))
+        return {"kind": "sequenced", "asOfSeq": -1, "values": {}}
 
     async def list_subagents(self, sid):
         return {"parentAvailable": True, "entries": []}
@@ -116,10 +124,13 @@ async def test_cold_history_and_switch_do_not_follow_or_activate_agent():
     await machine._handle(GetHistory(session_id="dsh@cold", detail="summary", client_id="viewer"))
     assert machine.sessions == {}
     assert transport.sent[-1].type == "history"
+    client.calls.clear()
     await machine._handle(SwitchSession(session_id="dsh@cold", engine="dsh", client_id="viewer"))
     assert machine.focused_sid == "dsh@cold"
     assert machine.sessions["dsh@cold"].sdk.watch is None
-    assert all(call[0] in {"snapshot", "list"} for call in client.calls)
+    assert [call[0] for call in client.calls] == [
+        "snapshot", "list", "projections", "metadata", "list",
+    ]
     assert [c.name for c in machine.sessions["dsh@cold"].sdk.state.commands] == ["goal", "plan"]
     assert any(frame.type == "dsh_state" and {c.name for c in frame.commands} == {"goal", "plan"}
                for frame in transport.sent)
@@ -154,7 +165,8 @@ async def test_skills_read_targets_cold_dsh_session_without_changing_other_clien
     assert machine.focused_sid == other.key
     assert machine.sessions["dsh@cold"].sdk.watch is None
     assert client.calls == [("snapshot", "dsh@cold", {"max_messages": 8}), ("list",),
-                            ("skills/list", {"request": {"sessionId": "cold"}})]
+                            ("skills/list", {"request": {"sessionId": "cold"}}),
+                            ("metadata", "dsh@cold")]
     assert transport.sent[-1] == result
     assert all(frame.sid == "dsh@cold" for frame in transport.sent)
     await runtime.close()
@@ -251,6 +263,10 @@ async def test_cold_context_uses_native_projection_and_compaction_without_starti
         client.calls.append(("snapshot",))
         return snapshot
     client.history_snapshot = read
+    async def projections(sid):
+        client.calls.append(("projections", sid))
+        return snapshot["projections"]
+    client.history_baseline = projections
     report = await machine._handle(GetContext(sid="dsh@session", client_id="viewer", cmd_id="context-1"))
     assert report.available and report.total_tokens == 593 and report.max_tokens == 1000000
     assert report.source == "native_estimate" and report.percentage == .06
@@ -264,7 +280,10 @@ async def test_cold_context_uses_native_projection_and_compaction_without_starti
     await runtime.projections(ctx, {"contextPressure": None}, seq=42)
     cleared = await machine._handle(GetContext(sid=ctx.key))
     assert not cleared.available and cleared.max_tokens == 0
-    assert ctx.sdk.watch is None and all(call[0] in {"snapshot", "list"} for call in client.calls)
+    assert ctx.sdk.watch is None
+    assert [call[0] for call in client.calls] == [
+        "snapshot", "snapshot", "list", "projections", "projections", "projections",
+    ]
 
 
 @pytest.mark.asyncio

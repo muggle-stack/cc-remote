@@ -1,5 +1,5 @@
 import type { Turn } from "./domain/conversation";
-import type { History } from "./protocol";
+import type { ConversationTurn, History } from "./protocol";
 
 // Paint a small newest page first so one tool-heavy conversation cannot
 // monopolize the socket and main thread before the current answer is usable.
@@ -17,7 +17,11 @@ export function summaryHistoryTurns(history: History): Turn[] | null {
   if (history.detail !== "summary" || !Array.isArray(history.turns)) {
     return null;
   }
-  return history.turns.map((turn) => ({
+  return conversationTurns(history.turns);
+}
+
+export function conversationTurns(turns: readonly ConversationTurn[]): Turn[] {
+  return turns.map((turn) => ({
     ...turn,
     fileChangesTurnId: turn.fileChanges ? turn.id : undefined,
     blocks: turn.blocks as Turn["blocks"],

@@ -6,6 +6,7 @@ import type { DeviceSurfacePreference } from "../surface-preferences";
 import { PanelCloseButton, PanelRowMenu, RefreshButton } from "./PanelActions";
 
 export interface RemoteDevice {
+  history_archive?: boolean;
   machine_id: string;
   label: string;
   platform: string;

@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
 import type { HistoryPageCache, HistoryPageCacheScope } from "./history-page-cache";
+import { mergeHistoryPageCopies } from "./history-merge";
 import { summaryHistoryTurns } from "./history-summary";
 import type { History, TurnNavigationPage } from "./protocol";
 import {
-  mergeTurnNavigationMarks, matchesNavigationTurn, turnNavigationMark,
+  matchesNavigationTurn,
   turnNavigationPageCursor, turnNavigationPageKey, TurnNavigationIndex,
   type TurnIdentity, type TurnNavigationMark,
 } from "./turn-navigation";
@@ -21,9 +22,171 @@ export type TurnNavigationResult =
   | { status: "ready"; pages: readonly TurnNavigationPage[] }
   | { status: "unsupported" | "error" };
 
+function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean {
+  return turns.some(turn => turn.id === anchor || turn.historyTurnId === anchor || turn.clientMsgId === anchor);
+}
+
+function archivePageKey(source: TurnNavigationSource): string {
+  // Older Codex archives omitted generated images and recovered Goal prompts.
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v3" : "complete-navigation";
+  return `${prefix}:${source.key}`;
+}
+
+function contiguousArchiveTail(archive: readonly Turn[], head: readonly Turn[]): Turn[] | null {
+  const firstMissing = head.findIndex(turn => !containsArchiveAnchor(archive, canonicalTurnId(turn)));
+  if (firstMissing < 0) return [];
+  const tail = archive.at(-1);
+  // The runtime may have retained old rows before the new head. Only overlap
+  // with the *authoritative page* at the archive's tail proves adjacency.
+  if (!tail || firstMissing === 0 || !matchesNavigationTurn(tail, head[firstMissing - 1])) return null;
+  const extension = head.slice(firstMissing);
+  return extension.some(turn => containsArchiveAnchor(archive, canonicalTurnId(turn))
+    || turn.detailReasons?.includes("prompt_truncated")
+    || turn.detailReasons?.includes("answer_truncated")) ? null : extension;
+}
+
+export function useNavigationArchive(
+  source: TurnNavigationSource | null,
+  anchor: string | null,
+  currentTurns: readonly Turn[],
+  head: readonly Turn[],
+  cache: HistoryPageCache,
+  request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | null>,
+  connected: boolean,
+) {
+  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
+  const [failed, setFailed] = useState<{ key: string; requestKey: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const current = loaded?.key === source?.key ? loaded : null;
+  const archive = anchor ? current?.turns ?? null : null;
+  const extension = useMemo(() => {
+    if (!archive || !anchor) return null;
+    if (head.length) return contiguousArchiveTail(archive, head);
+    return containsArchiveAnchor(archive, anchor) ? [] : null;
+  }, [anchor, archive, head]);
+  const visible = useMemo(() => archive && extension?.length
+    ? [...archive, ...extension] : archive, [archive, extension]);
+
+  useEffect(() => {
+    const firstOpen = extension?.findIndex(turn => !turn.done) ?? -1;
+    const completed = firstOpen < 0 ? extension : extension?.slice(0, firstOpen);
+    if (!archive || !completed?.length) return;
+    // Advance the in-memory archive without rewriting its full IndexedDB
+    // record on every normal turn. Live/open text remains owned by the runtime.
+    setLoaded(previous => previous === current && previous
+      ? { ...previous, turns: [...archive, ...completed] } : previous);
+  }, [archive, current, extension]);
+
+  const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
+    setLoaded({ key: authority.key, turns, verifyOpenTurns: false });
+    void cache.putPage(authority.cacheScope, {
+      pageKey: archivePageKey(authority), turns, hasOlder: false, hasNewer: false,
+      olderCursor: null, newerPageKey: null, isLatest: false,
+    }, true);
+  }, [cache]);
+
+  useEffect(() => {
+    if (!source) {
+      if (loaded) setLoaded(null);
+      return;
+    }
+    if (!anchor || current) return;
+    let cancelled = false;
+    void (async () => {
+      const cached = await cache.getPage(source.cacheScope, archivePageKey(source));
+      if (cancelled) return;
+      setLoaded({ key: source.key, turns: cached ? [...cached.turns] : null, verifyOpenTurns: !!cached });
+    })();
+    return () => { cancelled = true; };
+  }, [source, anchor, cache, current, loaded]);
+
+  useEffect(() => {
+    if (connected) return;
+    setLoaded(previous => previous?.turns?.some(turn => !turn.done) && !previous.verifyOpenTurns
+      ? { ...previous, verifyOpenTurns: true } : previous);
+  }, [connected]);
+
+  const openArchiveIds = useMemo(() => archive?.filter(turn => !turn.done).map(canonicalTurnId),
+    [archive]);
+  const openRefreshKey = useMemo(() => {
+    if (!openArchiveIds?.length) return null;
+    const current = new Map(currentTurns.map(turn => [canonicalTurnId(turn), turn.done]));
+    const finished = openArchiveIds.filter(id => current.get(id) === true);
+    if (finished.length) return JSON.stringify(finished);
+    return loaded?.verifyOpenTurns && openArchiveIds.some(id => !current.has(id))
+      ? "open-turn-outside-current-page" : null;
+  }, [openArchiveIds, currentTurns, loaded?.verifyOpenTurns]);
+
+  const newest = head.at(-1);
+  const before = extension === null && newest ? canonicalTurnId(newest) : anchor;
+  const requiredHead = useMemo(() => JSON.stringify(head.map(canonicalTurnId)), [head]);
+  const requestKey = extension === null ? "head" : openRefreshKey;
+  const cacheReady = current !== null;
+
+  useEffect(() => {
+    if (!source || !cacheReady || !before || !connected || requestKey === null) return;
+    const required: string[] = JSON.parse(requiredHead);
+    let cancelled = false;
+    setFailed(null);
+    void request(source, before).catch(() => null).then(turns => {
+      if (cancelled) return;
+      if (!turns || !containsArchiveAnchor(turns, before)
+          || required.some(id => !containsArchiveAnchor(turns, id))) {
+        setFailed({ key: source.key, requestKey });
+        return;
+      }
+      install(source, turns);
+    });
+    return () => { cancelled = true; };
+  }, [source, cacheReady, before, connected, requestKey, requiredHead, request, install, attempt]);
+
+  return {
+    turns: visible,
+    complete: extension !== null,
+    failed: connected && !!source && failed?.key === source.key && failed.requestKey === requestKey,
+    retry: () => {
+      setFailed(null);
+      setAttempt(current => current + 1);
+    },
+  };
+}
+
+/** Preserve native order and let live lifecycle/detail enrich archived rows. */
+export function mergeNavigationArchive(
+  archive: readonly Turn[], current: readonly Turn[],
+): Turn[] {
+  const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
+  const finished = new Set(current.filter(turn => turn.done).map(canonicalTurnId));
+  const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
+    ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
+    : turn);
+  return mergeHistoryPageCopies([...readable, ...current], "first").flatMap(turn => {
+    if (!turn) return [];
+    const original = exact.get(canonicalTurnId(turn));
+    if (!original || !turn.done || turn.detailLoaded || !turn.detailReasons) return [turn];
+    const restorePrompt = !!original.prompt && turn.detailReasons.includes("prompt_truncated")
+      && !original.detailReasons?.includes("prompt_truncated");
+    const archivedAnswer = turn.detailReasons.includes("answer_truncated") && original.done
+      && !original.detailReasons?.includes("answer_truncated")
+      ? original.blocks.filter(block => block.kind === "text" && block.channel === "final") : [];
+    const restoreAnswer = archivedAnswer.length > 0 && archivedAnswer.every(block => block.done);
+    if (!restorePrompt && !restoreAnswer) return [turn];
+    return [{
+      ...turn,
+      prompt: restorePrompt ? original.prompt : turn.prompt,
+      blocks: restoreAnswer
+        ? [...turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final"),
+          ...archivedAnswer]
+        : turn.blocks,
+      detailReasons: turn.detailReasons.filter(reason =>
+        !(restorePrompt && reason === "prompt_truncated")
+        && !(restoreAnswer && reason === "answer_truncated")),
+    }];
+  });
+}
+
 export function useTurnNavigation(
   source: TurnNavigationSource | null,
-  head: readonly Turn[],
   before: string | null,
   cache: HistoryPageCache,
   request: (source: TurnNavigationSource, before: string, limit?: number) => Promise<History | null>,
@@ -31,23 +194,17 @@ export function useTurnNavigation(
   readyToRequest: boolean,
 ) {
   const [index] = useState(() => new TurnNavigationIndex());
-  const [, bump] = useReducer((value: number) => value + 1, 0);
-  const [errorKey, setErrorKey] = useState<string | null>(null);
   const [indexState, setIndexState] = useState<{
     key: string; before: string; status: "loading" | "error" | "unsupported";
   } | null>(null);
   const pendingIndex = useRef<{ key: string } | null>(null);
   const wasReady = useRef(readyToRequest);
-  const loading = useRef(new Map<string, Promise<HistoryBrowsePage | null>>());
   const reads = useRef(new Map<string, Promise<HistoryBrowsePage | null>>());
   const cacheEpoch = useRef(0);
   const current = useRef(source);
   current.current = source;
   const sourceKey = source?.key;
 
-  const older = index.older(sourceKey ?? "", before);
-  const newest = useMemo(() => head.flatMap(turn => turnNavigationMark(turn, null) ?? []), [head]);
-  const marks = useMemo(() => mergeTurnNavigationMarks(older.marks, newest), [older, newest]);
   const indexStatus = indexState?.key === sourceKey
       && (indexState?.status !== "error" || indexState.before === before)
     ? indexState?.status : undefined;
@@ -113,26 +270,6 @@ export function useTurnNavigation(
     return task;
   }, [cache, index, request]);
 
-  const loadOlder = useCallback(() => {
-    if (indexStatus !== "unsupported") {
-      if (indexStatus !== "loading") startIndex();
-      return;
-    }
-    const cursor = older.before;
-    if (!source || !cursor || loading.current.has(source.key)) return;
-    const task = readPage(source, cursor, older.newerPageKey);
-    loading.current.set(source.key, task);
-    setErrorKey(null);
-    bump();
-    void task.then(page => {
-      if (loading.current.get(source.key) !== task) return;
-      loading.current.delete(source.key);
-      if (current.current?.key !== source.key) return;
-      if (!page) setErrorKey(source.key);
-      bump();
-    });
-  }, [indexStatus, older, readPage, source, startIndex]);
-
   const readIndexedPage = useCallback((pageKey: string) => {
     const authority = current.current;
     const cursor = turnNavigationPageCursor(pageKey);
@@ -154,22 +291,13 @@ export function useTurnNavigation(
   const clear = useCallback(() => {
     cacheEpoch.current += 1;
     index.clear();
-    loading.current.clear();
     reads.current.clear();
     pendingIndex.current = null;
     setIndexState(null);
-    setErrorKey(null);
-    bump();
   }, [index]);
 
   return {
-    marks,
-    hasOlder: !!source && !!older.before,
-    loading: !!sourceKey && ((indexStatus === "loading" && !index.isComplete(sourceKey))
-      || loading.current.has(sourceKey)),
-    error: indexStatus === "error" || errorKey === sourceKey,
-    paged: indexStatus === "unsupported",
-    loadOlder,
+    loading: !!sourceKey && indexStatus === "loading" && !index.isComplete(sourceKey),
     resolve,
     readIndexedPage,
     find: (predicate: (turn: TurnIdentity) => boolean) => sourceKey ? index.find(sourceKey, predicate) : undefined,

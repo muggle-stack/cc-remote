@@ -72,11 +72,6 @@
 .turn-navigation-pin:hover, .turn-navigation-pin[aria-pressed="true"] {
   color: var(--accent-ink); background: var(--accent-weak);
 }
-.turn-navigation-status {
-  position: absolute; top: -21px; inset-inline-start: 1px;
-  display: grid; place-items: center; width: 24px; height: 20px;
-  color: var(--muted); pointer-events: auto;
-}
 @media (hover: hover) and (pointer: fine) {
   /* Keep the transcript centered when its existing margin already fits the rail. */
   .has-turn-navigation > .thread > .thread-in {
@@ -124,10 +119,6 @@
   .turn-navigation-tick span { width: 7px; }
   .turn-navigation-tick[data-major="true"] span { width: 10px; }
   .turn-navigation-tick:is([aria-current="true"],[aria-expanded="true"]) span { width: 15px; }
-  .turn-navigation-status {
-    top: 0; inset-inline-start: calc(100% + 4px);
-    background: var(--raised); border-radius: 8px;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   .turn-navigation[data-touch-phase] .turn-navigation-strip { transition: none; }

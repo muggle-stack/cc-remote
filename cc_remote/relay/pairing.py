@@ -28,7 +28,7 @@ from cc_remote.config import RelayConfig
 from cc_remote.log import logger
 from cc_remote.protocol import (
     CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
-    GetTurnNavigation, TurnNavigation, TURN_NAVIGATION_HEADER,
+    GetTurnNavigation, HISTORY_ARCHIVE_HEADER, TurnNavigation, TURN_NAVIGATION_HEADER,
     PROTOCOL_VERSION, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
 )
@@ -455,6 +455,10 @@ class RelayHub:
 
     # ---- client side ----
 
+    def supports_history_archive(self, machine_id: str) -> bool:
+        wrapper = self._wrapper_for(machine_id)
+        return getattr(wrapper, "headers", {}).get(HISTORY_ARCHIVE_HEADER.lower()) == "1"
+
     async def serve_client(self, ws: WebSocket,
                            machine_id: str = "default",
                            owner_id: str | None = None) -> None:
@@ -576,8 +580,8 @@ class RelayHub:
                 # Both routing identities are relay authority. Never allow a
                 # browser frame to select another account's private forks.
                 msg.owner_id = conn.owner_id
-                # route_id is reserved for the first Hello catch-up response.
-                msg.route_id = None
+                msg.route_id = (conn.route_id
+                                if isinstance(msg, GetTurnNavigation) and msg.archive else None)
                 if not await self._forward_client_msg(
                         conn, client_id, msg, machine_id):
                     break
@@ -623,6 +627,7 @@ class RelayHub:
                 return True
             if isinstance(msg, GetTurnNavigation) and (
                 getattr(wrapper, "headers", {}).get(TURN_NAVIGATION_HEADER.lower()) != "1"
+                or (msg.archive and not self.supports_history_archive(machine_id))
             ):
                 try:
                     await conn.send(TurnNavigation(

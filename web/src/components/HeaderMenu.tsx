@@ -28,6 +28,8 @@ interface Props {
   onOpenBtw?: () => void;
   onOpenPins?: () => void;
   onOpenTurnNavigation?: () => void;
+  turnNavigationStatus?: string;
+  onRetryTurnNavigation?: () => void;
   pinnedTurnCount?: number;
   onOpenViewer?: () => void;
   onOpenDshTools?: () => void;
@@ -66,6 +68,8 @@ export function HeaderMenu({
   onOpenBtw,
   onOpenPins,
   onOpenTurnNavigation,
+  turnNavigationStatus,
+  onRetryTurnNavigation,
   pinnedTurnCount = 0,
   onOpenViewer,
   onOpenFiles,
@@ -205,14 +209,21 @@ export function HeaderMenu({
                   {pinnedTurnCount > 0 && <span className="header-menu-count" aria-hidden="true">{pinnedTurnCount}</span>}
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {onOpenTurnNavigation && <button type="button" className="header-menu-item header-menu-turn-navigation"
+                {(onOpenTurnNavigation || turnNavigationStatus) && <button type="button"
+                  className={"header-menu-item" + (turnNavigationStatus ? "" : " header-menu-turn-navigation")}
+                  disabled={appearance.turnNavigation && !onOpenTurnNavigation && !onRetryTurnNavigation}
                   onClick={() => {
-                    close();
-                    onOpenTurnNavigation();
+                    if (onRetryTurnNavigation) onRetryTurnNavigation();
+                    else {
+                      close();
+                      if (onOpenTurnNavigation) onOpenTurnNavigation();
+                      else setThemeOpen(true);
+                    }
                   }}>
                   <Icon name="history" size={18} />
-                  <b>会话导航</b>
-                  <Icon name="chevron-right" size={16} />
+                  <span><b>会话导航</b>{turnNavigationStatus && <small>{turnNavigationStatus}</small>}</span>
+                  {(!appearance.turnNavigation || onOpenTurnNavigation || onRetryTurnNavigation) &&
+                    <Icon name="chevron-right" size={16} />}
                 </button>}
                 {onOpenViewer && <button ref={onOpenBtw || onOpenPins ? undefined : firstRef} type="button" className="header-menu-item" onClick={() => {
                   close();

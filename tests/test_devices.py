@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
+    HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, TurnNavigation,
     deserialize, serialize,
 )
@@ -295,6 +295,45 @@ def test_turn_navigation_capability_routes_only_to_supporting_wrapper(tmp_path, 
                 assert isinstance(result, TurnNavigation)
                 assert result.status == ("complete" if supported else "unsupported")
                 assert result.request_id == "nav-id"
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_history_archive_negotiation_and_connection_bound_ack(tmp_path, monkeypatch, supported):
+    monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
+    cfg = _cfg(tmp_path)
+    headers = {"authorization": f"Bearer {cfg.wrapper_token}", TURN_NAVIGATION_HEADER: "1"}
+    if supported:
+        headers[HISTORY_ARCHIVE_HEADER] = "1"
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        with client.websocket_connect("/ws", headers=headers) as wrapper:
+            wrapper.send_text(serialize(Hello(role="wrapper", wrapper_generation="nav-gen")))
+            _wait_for_device_online(client, "default", ready=lambda device:
+                                    bool(device.get("history_archive")) == supported)
+            with client.websocket_connect("wss://remote.example/ws", headers={"origin": cfg.public_origin}) as browser:
+                browser.send_text(serialize(Hello(role="client", client_id="reader")))
+                hello = deserialize(wrapper.receive_text())
+                command = GetTurnNavigation(
+                    session_id="session", request_id="all", revision="rev", before="head",
+                    client_id="spoofed-reader", route_id="spoofed-route", archive=True,
+                )
+                browser.send_text(serialize(command))
+                if not supported:
+                    assert deserialize(browser.receive_text()).status == "unsupported"
+                    return
+                received = deserialize(wrapper.receive_text())
+                assert (received.client_id, received.route_id, received.owner_id) == (
+                    "reader", hello.route_id, hello.owner_id,
+                )
+                wrapper.send_text(serialize(TurnNavigation(
+                    session_id="session", request_id="all", revision="rev", to="reader",
+                    status="archive", archive_turns=[{"id": "first"}], archive_wait=True,
+                    route_id=hello.route_id, owner_id=hello.owner_id,
+                )))
+                assert deserialize(browser.receive_text()).archive_wait
+                browser.send_text(serialize(command.model_copy(update={"archive_ack": 1})))
+                ack = deserialize(wrapper.receive_text())
+                assert ack.route_id == received.route_id and ack.archive_ack == 1
 
 
 def test_browser_pairs_lists_renames_and_revokes_dynamic_wrapper(tmp_path):

@@ -15,7 +15,7 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from itertools import islice
+from itertools import chain, islice
 from typing import Any, Callable
 
 from pydantic import ValidationError
@@ -1753,6 +1753,18 @@ def codex_history_process_append(
                    process_by_visible_id=visible)
 
 
+HISTORY_FILE_CHANGE_ITEM_BYTES = 8 * 1024 * 1024
+HISTORY_FILE_CHANGE_READ_BYTES = 16 * 1024 * 1024
+
+
+def codex_file_change_events(item: dict) -> list[dict]:
+    translator = CodexStreamTranslator(64 * 1024)
+    events = [turn_change_event_data(translator._tool_update(item))]
+    if item.get("status") in {"completed", "failed", "declined", "cancelled", "interrupted"}:
+        events.append(turn_change_event_data(translator._tool_result(item)))
+    return events
+
+
 def codex_history_file_changes(
     path: str, offsets_by_turn: dict[str, tuple[int, ...]], *, end_offset: int,
 ) -> tuple[dict[str, list[dict]], set[str]]:
@@ -1764,7 +1776,7 @@ def codex_history_file_changes(
     """
     sources: dict[str, list[dict]] = {}
     incomplete: set[str] = set()
-    remaining = 16 * 1024 * 1024
+    remaining = HISTORY_FILE_CHANGE_READ_BYTES
     with rollout_open(path, "rb") as source:
         for turn_id, offsets in offsets_by_turn.items():
             events = sources[turn_id] = []
@@ -1773,7 +1785,7 @@ def codex_history_file_changes(
                     incomplete.add(turn_id)
                     continue
                 source.seek(offset)
-                limit = min(8 * 1024 * 1024, remaining, end_offset - offset)
+                limit = min(HISTORY_FILE_CHANGE_ITEM_BYTES, remaining, end_offset - offset)
                 raw = source.readline(limit)
                 remaining -= len(raw)
                 if not raw.endswith(b"\n"):
@@ -1806,14 +1818,7 @@ def codex_history_file_changes(
                 # Rollouts use PascalCase / path->change maps; app-server v2
                 # notifications use camelCase / change arrays. Both describe
                 # the same native edit and share the existing safe translator.
-                item = {**item, "type": "fileChange"}
-                translator = CodexStreamTranslator(64 * 1024)
-                use = turn_change_event_data(translator._tool_update(item))
-                if item.get("status") not in {"completed", "failed", "declined", "cancelled", "interrupted"}:
-                    events.append(use)
-                    continue
-                result = turn_change_event_data(translator._tool_result(item))
-                events.extend((use, result))
+                events.extend(codex_file_change_events({**item, "type": "fileChange"}))
     return sources, incomplete
 
 
@@ -2209,13 +2214,13 @@ def codex_history_turn_users(
     turn_ids: tuple[str, ...],
     *,
     max_scan_bytes: int = _MAX_OFFICIAL_AUTOMATIC_USER_SCAN_BYTES,
+    boundary_offsets: dict[str, int] | None = None,
 ) -> CodexAutomaticUserRecovery:
-    """Recover a bounded set of assistant-only Goal prompts in one reverse pass.
+    """Recover assistant-only Goal prompts from indexed starts and a bounded tail.
 
     Official summary pages must never walk a multi-gigabyte rollout once per
     row.  The live projection fills misses authoritatively; this compatibility
-    lookup inspects only a bounded recent tail for sessions created before that
-    live overlay existed.
+    lookup uses any verified native offsets before scanning the recent tail.
     """
     targets = {
         turn_id for turn_id in turn_ids
@@ -2225,10 +2230,23 @@ def codex_history_turn_users(
         return CodexAutomaticUserRecovery()
     recovered: dict[str, UserMsg] = {}
     seen: set[str] = set()
+
+    def indexed_boundaries():
+        if not boundary_offsets:
+            return
+        with rollout_open(path, "rb") as source:
+            for turn_id, offset in boundary_offsets.items():
+                if turn_id not in targets:
+                    continue
+                source.seek(offset)
+                line = source.readline(_MAX_HISTORY_BOUNDARY_RECORD_BYTES + 1)
+                if _history_turn_cursor(line) == turn_id:
+                    yield offset, line
+
     try:
-        for offset, line in _reverse_jsonl_records(
+        for offset, line in chain(indexed_boundaries(), _reverse_jsonl_records(
             path, max_scan_bytes=max_scan_bytes,
-        ):
+        )):
             boundary = _history_turn_cursor(line)
             if boundary not in targets:
                 continue
@@ -5882,7 +5900,15 @@ def _codex_history_record_window(
 def _codex_native_turn_window(
     path: str,
     native_turn_id: str,
+    *,
+    start_offset: int | None = None,
 ) -> tuple[int, int] | None:
+    if start_offset is not None:
+        with rollout_open(path, "rb") as source:
+            source.seek(start_offset)
+            line = source.readline(_MAX_HISTORY_BOUNDARY_RECORD_BYTES + 1)
+            if _history_turn_cursor(line) == native_turn_id:
+                return start_offset, rollout_fstat(source).st_size
     return _codex_history_record_window(
         path, native_turn_id,
         lambda line: _history_turn_cursor(line) == native_turn_id,
@@ -6009,6 +6035,7 @@ def codex_history_image_views(
     native_turn_id: str,
     *,
     segment_index: int = 0,
+    source_start: int | None = None,
     source_end: int | None = None,
 ) -> tuple[CodexHistoryImageView, ...]:
     """Recover image reads/generation from one exact native rollout segment.
@@ -6026,7 +6053,10 @@ def codex_history_image_views(
         or segment_index < 0
     ):
         return ()
-    window = _codex_native_turn_window(path, native_turn_id)
+    try:
+        window = _codex_native_turn_window(path, native_turn_id, start_offset=source_start)
+    except OSError:
+        return ()
     if window is None:
         return ()
     start_offset, end_offset = window

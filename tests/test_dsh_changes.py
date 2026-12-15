@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cc_remote.protocol import GetDiff, GetHistory, GetTurnFileChanges
+from cc_remote.protocol import GetDiff, GetHistory, GetTurnDetail, GetTurnFileChanges, GetTurnNavigation
 from cc_remote.wrapper.dsh_changes import DshChanges, unified_diff, validate_summary
 from cc_remote.wrapper.dsh_stream import DshProjection
 from cc_remote.wrapper.turn_changes import TurnChangeArchive
@@ -121,19 +121,41 @@ def test_native_turn_ownership_survives_steering_and_late_previous_turn_record()
 
 
 @pytest.mark.asyncio
-async def test_history_binds_native_snapshot_to_exact_visible_alias_without_starting_session():
-    machine, _, runtime, client = setup_runtime()
+@pytest.mark.parametrize("archive", [False, True])
+async def test_history_binds_native_snapshot_to_exact_visible_alias_without_starting_session(archive):
+    machine, transport, runtime, client = setup_runtime()
+    sid = "dsh@s"
+
     async def snapshot(sid, **options):
         return {"cursor": 5, "records": [{"type": "event", "event": row} for row in records()[:6]], "hasMore": False}
     client.history_snapshot = snapshot
     async def read(sid, seq, index=None):
         return summary() if index is None else diff(after=str(seq))
     client.workspace_changes = read
-    history = await machine._handle(GetHistory(session_id="dsh@s", detail="summary", client_id="viewer"))
-    assert [row.id for row in history.turns] == ["first", "steer"]
-    for row, seq in zip(history.turns, (2, 4)):
+
+    if archive:
+        async def baseline(sid):
+            return {"asOfSeq": 5, "values": {"turnOutline": [{"seq": 0, "turn": 1}]}}
+        client.history_baseline = baseline
+        await machine._handle(GetTurnNavigation(session_id=sid, revision=machine.instance_id,
+            request_id="navigation", before="steer", archive=True, client_id="viewer"))
+        chunk, done = transport.sent
+        assert chunk.status == "archive" and done.status == "complete"
+        turns = chunk.archive_turns
+    else:
+        history = await machine._handle(GetHistory(session_id=sid, detail="summary", client_id="viewer"))
+        turns = history.turns
+
+    assert [row.id for row in turns] == ["first", "steer"]
+    for row in turns:
         assert row.fileChanges and row.fileChanges.files[0].state == "available"
-        answer = await machine._handle(GetDiff(sid="dsh@s", engine="dsh", turn_id=row.id,
+        detail = await machine._handle(GetTurnDetail(session_id=sid, turn_id=row.id, client_id="viewer"))
+        changes, = [event["changes"] for event in detail.events if event["type"] == "turn_file_changes"]
+        assert changes["revision"] == row.fileChanges.revision
+
+    runtime.history_pages.clear()
+    for row, seq in zip(turns, (2, 4)):
+        answer = await machine._handle(GetDiff(sid=sid, engine="dsh", turn_id=row.id,
             revision=row.fileChanges.revision, file="src/0.txt"))
         assert "+" + str(seq) in answer.diff
     assert not machine.sessions

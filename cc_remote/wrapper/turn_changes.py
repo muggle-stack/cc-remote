@@ -568,6 +568,11 @@ class TurnChangeArchive:
                              (sid, turn_id)).fetchone()
             return self._hydrate(db, sid, turn_id, self._validated_payload(sid, row))
 
+    def final_turn_ids(self, sid: str) -> set[str]:
+        with self._lock, self._connect() as db:
+            return {turn_id for (turn_id,) in db.execute(
+                "SELECT DISTINCT turn_id FROM turn_changes WHERE sid=? AND final=1", (sid,))}
+
     @staticmethod
     def _hydrate(db, sid: str, turn_id: str, payload: dict | None) -> dict | None:
         if payload is None or "_file_index" not in payload:
