@@ -382,7 +382,7 @@ from cc_remote.wrapper.codex_sessions import (
     codex_missing_sidebar_sessions,
     codex_current_provider,
     codex_thread_archive_states, codex_thread_catalog_row,
-    codex_thread_parent_maps, codex_thread_rollout_record,
+    codex_catalog_rollout_path, codex_thread_parent_maps, codex_thread_rollout_record,
 )
 from cc_remote.wrapper.rollout_io import (
     is_compressed_rollout, rollout_fstat, rollout_open, rollout_stat,
@@ -3592,6 +3592,29 @@ class WrapperMachine:
         if home is None:
             return codex_rollout_path(native_sid)
         return codex_rollout_path(native_sid, codex_home=home)
+
+    def _codex_catalog_rollout_for_wire(self, wire_sid: str) -> str | None:
+        try:
+            profile, native_sid = self._codex_target(wire_sid)
+        except ValueError:
+            return None
+        return codex_catalog_rollout_path(native_sid, codex_home=self._codex_home(profile))
+
+    def _note_codex_rollout_path(self, sid: str, watch: dict, path: str) -> None:
+        if path != watch.get("history_path", watch.get("path")):
+            watch["history_path"] = path
+            self._bump_history_revision(sid)
+            self._invalidate_codex_history(sid)
+
+    async def _refresh_codex_history_path(self, sid: str) -> None:
+        watch = self._watch.get(sid)
+        if not watch or watch.get("engine") != "codex" or not watch.get("path"):
+            return
+        previous = watch.get("history_path", watch["path"])
+        path = await asyncio.to_thread(self._codex_catalog_rollout_for_wire, sid)
+        if (path and self._watch.get(sid) is watch
+                and watch.get("history_path", watch["path"]) == previous):
+            self._note_codex_rollout_path(sid, watch, path)
 
     def _codex_cwd_for_wire(self, wire_sid: str) -> Optional[str]:
         profile, native_sid = self._codex_target(wire_sid)
@@ -14402,9 +14425,14 @@ class WrapperMachine:
         try:
             # Native resume can replace a compressed cold source with live
             # JSONL. Follow the native representation, never the decoded cache.
-            path = w["path"]
+            path = w.get("history_path", w["path"])
             if is_compressed_rollout(path) or not os.path.exists(path):
                 current_path = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
+                if current_path:
+                    path = current_path
+            elif sid == self.focused_sid and now >= w.get("next_catalog_path_check", 0):
+                w["next_catalog_path_check"] = now + 5
+                current_path = await asyncio.to_thread(self._codex_catalog_rollout_for_wire, sid)
                 if current_path:
                     path = current_path
             st = await asyncio.to_thread(rollout_stat, path)
@@ -14420,6 +14448,8 @@ class WrapperMachine:
                     self._read_codex_watch_snapshot, path)
         except OSError:
             return
+        if path != w["path"]:
+            self._note_codex_rollout_path(sid, w, path)
         w["path"] = path
 
         ctx = self._ctx_by_sid(sid)
@@ -17376,6 +17406,8 @@ class WrapperMachine:
             ctx = self._ctx_by_sid(sid)
             watch = self._watch.get(sid) or {}
             codex = bool((ctx is not None and ctx.engine == "codex") or watch.get("engine") == "codex")
+            if codex and before is None:
+                await self._refresh_codex_history_path(sid)
             if ctx is not None and ctx.engine == "claude":
                 await self._advance_claude_client_alias_probe(ctx)
             revision = self._history_revision(sid)
@@ -17795,6 +17827,12 @@ class WrapperMachine:
                     page_cmd, publish=False, index_only=indexing)
             return await self._antigravity.handle_get_history(
                 page_cmd, publish=False, revision=cmd.revision)
+
+        if not (dsh or gemini):
+            await self._refresh_codex_history_path(sid)
+            if self._history_revision(sid) != cmd.revision:
+                await self.transport.send(TurnNavigation(**envelope, status="error"))
+                return
 
         try:
             if cmd.limit is not None:

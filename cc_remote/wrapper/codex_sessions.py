@@ -1315,6 +1315,37 @@ def _config_value(
 
 
 # ---- internals ----
+def codex_catalog_rollout_path(
+    session_id: str,
+    *,
+    codex_home: str | os.PathLike[str] | None = None,
+) -> Optional[str]:
+    """Return the catalog's current transcript only after proving its identity."""
+    record = codex_thread_rollout_record(session_id, codex_home=codex_home)
+    if record is None:
+        return None
+    path, _archived = record
+    if not os.path.isabs(path) or not path.endswith((".jsonl", ".jsonl.zst")):
+        return None
+    roots = tuple(os.path.realpath(root) for root in _session_roots(codex_home))
+    candidates = (path, path + ".zst") if path.endswith(".jsonl") else (path,)
+    for candidate in candidates:
+        try:
+            resolved = os.path.realpath(candidate)
+            if not any(os.path.commonpath((root, resolved)) == root for root in roots):
+                continue
+            fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    continue
+                meta = _read_meta(candidate, source=source)
+            if meta and meta.get("id") == session_id:
+                return candidate
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _rollout_path(
     session_id: str,
     *,
@@ -1323,6 +1354,9 @@ def _rollout_path(
     try:
         if not _SAFE_SESSION_ID.fullmatch(session_id):
             return None
+        current = codex_catalog_rollout_path(session_id, codex_home=codex_home)
+        if current is not None:
+            return current
         safe_id = glob.escape(session_id)
         scanned = 0
         # thread/archive moves the rollout out of ``sessions``. Archived rows
@@ -1342,7 +1376,7 @@ def _rollout_path(
                         return None
                     scanned += 1
                     resolved = os.path.realpath(match)
-                    if os.path.commonpath((root, resolved)) == root:
+                    if os.path.commonpath((root, resolved)) == root and os.path.isfile(match):
                         # Match the embedded exact id, never a filename alone.
                         meta = _read_meta(match)
                         if meta and meta.get("id") == session_id:
@@ -1352,9 +1386,9 @@ def _rollout_path(
         return None
 
 
-def _read_meta(path: str) -> Optional[dict]:
+def _read_meta(path: str, *, source=None) -> Optional[dict]:
     try:
-        line = rollout_first_line(path, MAX_META_RECORD_BYTES + 1)
+        line = rollout_first_line(path, MAX_META_RECORD_BYTES + 1, source=source)
         if len(line) > MAX_META_RECORD_BYTES:
             return None
         d = json.loads(line)
