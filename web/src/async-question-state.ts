@@ -9,7 +9,13 @@ export interface AsyncQuestionDraft {
 
 export interface AsyncQuestionEntry {
   key: string;
+  messageId: string;
+  index: number;
   question: AsyncQuestionSpec;
+}
+
+export function asyncQuestionKey(messageId: string, index: number): string {
+  return JSON.stringify([messageId, index]);
 }
 
 interface QuestionSession {

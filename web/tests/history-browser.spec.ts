@@ -5884,6 +5884,121 @@ test("async question dismiss removes its waiting entry across refresh without an
   expect(relay.commands.filter(c => ["query", "steer", "answer_question", "interrupt"].includes(String(c.type)))).toHaveLength(0);
 });
 
+test("async question dismiss is shared with a fresh phone and survives expired login", async ({ page, browser }) => {
+  const seedTurns = [{ ...ASYNC_HISTORY_TURN,
+    blocks: [{ ...ASYNC_HISTORY_TURN.blocks[0], questions: ASYNC_QUESTIONS }],
+  }];
+  const dismissed: [string, number][] = [];
+  const endpoint = "**/api/async-question-dismissals?*";
+  let authenticated = true;
+  let saveAvailable = false;
+  let attempts = 0;
+  const relay = await mockRightPanelRelay(page, { seedTurns });
+  await page.route("**/api/session", route => authenticated
+    ? route.fulfill({ json: { username: null } }) : route.fulfill({ status: 401 }));
+  await page.route("**/api/login", route => {
+    authenticated = true;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route(endpoint, route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: { dismissed } });
+    expect(request.method()).toBe("PUT");
+    expect(request.headers()["x-cc-remote-question-account"]).toBe("null");
+    expect(Object.fromEntries(new URL(request.url()).searchParams)).toEqual({
+      machine_id: "layout-machine", session_id: "layout-parent", space: "code",
+    });
+    expect(request.postDataJSON()).toEqual({ message_id: "async-item", index: 0 });
+    attempts += 1;
+    if (!saveAvailable) return route.fulfill({ status: 503 });
+    dismissed.push(["async-item", 0]);
+    return route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/");
+  const dialog = await openAsyncQuestion(page);
+  await dialog.getByRole("button", { name: "稍后回答", exact: true }).click();
+  await expect(page.locator(".question-resume")).toBeVisible();
+  expect(attempts).toBe(0);
+  await openAsyncQuestion(page);
+  const close = dialog.getByRole("button", { name: "忽略当前问题", exact: true });
+  await close.click();
+  await expect(dialog.getByRole("status")).toHaveText("忽略状态保存失败，请重试。");
+  await expect(dialog.locator("legend")).toHaveText(ASYNC_QUESTIONS[0].title);
+  saveAvailable = true;
+  await close.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".question-resume")).toBeVisible();
+  expect(attempts).toBe(2);
+
+  const phone = await browser.newContext({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  });
+  try {
+    const other = await phone.newPage();
+    await mockRightPanelRelay(other, { seedTurns });
+    let releaseRead!: () => void;
+    const pendingRead = new Promise<void>(resolve => { releaseRead = resolve; });
+    let requested = false;
+    await other.route(endpoint, async route => {
+      requested = true;
+      await pendingRead;
+      await route.fulfill({ json: { dismissed } });
+    });
+    await other.goto(page.url());
+    try {
+      await expect.poll(() => requested).toBe(true);
+      await expect(other.locator(".async-question-dialog, .question-resume")).toHaveCount(0);
+    } finally {
+      releaseRead();
+    }
+    const phoneDialog = await openAsyncQuestion(other);
+    await expect(phoneDialog.locator("legend")).toHaveText(ASYNC_QUESTIONS[1].title);
+    await expect(phoneDialog.locator(".qa-progress")).toHaveCount(0);
+  } finally {
+    await phone.close();
+  }
+
+  authenticated = false;
+  relay.disconnect(1008);
+  const password = page.getByPlaceholder("访问密码");
+  await expect(password).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("cc_remote_async_question_retired"))).toBeNull();
+  await password.fill("test-password");
+  await password.press("Enter");
+  const restored = await openAsyncQuestion(page);
+  await expect(restored.locator("legend")).toHaveText(ASYNC_QUESTIONS[1].title);
+  expect(relay.commands.filter(c => ["query", "steer", "answer_question", "interrupt"].includes(String(c.type)))).toHaveLength(0);
+});
+
+test("async question dismiss while this device is backgrounded stays hidden on resume", async ({ page }) => {
+  await mockRightPanelRelay(page, { seedTurns: [ASYNC_HISTORY_TURN] });
+  const next = { build_id: "f".repeat(64), version: "6.0.11", protocol: PROTOCOL_VERSION };
+  await page.route("**/cc-remote-build.json?*", route => route.fulfill({ json: next }));
+  await page.route("**/healthz?*", route => route.fulfill({ json: next }));
+  let dismissed: [string, number][] = [];
+  await page.route("**/api/async-question-dismissals?*", route => route.fulfill({ json: { dismissed } }));
+  await page.goto("/");
+  const dialog = await openAsyncQuestion(page);
+  await dialog.getByRole("textbox").fill("本端尚未发送的回答");
+  const setHidden = (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await setHidden(true);
+  await expect(dialog).toHaveCount(0);
+  dismissed = [["async-item", 0]];
+  const read = page.waitForResponse(response => response.url().includes("/api/async-question-dismissals?"));
+  await setHidden(false);
+  await read;
+  await expect(page.locator(".async-question-dialog, .question-resume")).toHaveCount(0);
+  await page.getByRole("button", { name: "状态详情：有更新", exact: true }).click();
+  await page.getByRole("button", { name: "查看更新", exact: true }).click();
+  const navigation = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
+  await page.getByRole("button", { name: "刷新页面", exact: true }).click();
+  await navigation;
+});
+
 test("async question can answer the next page first and retire only that accepted question", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { seedTurns: [{ ...ASYNC_HISTORY_TURN,
     blocks: [{ ...ASYNC_HISTORY_TURN.blocks[0], questions: ASYNC_QUESTIONS }],
@@ -6776,9 +6891,15 @@ test("async question does not mistake a queued submission for a confirmed answer
 
 test("async question from a hidden side chat never steals the main view", async ({ page }) => {
   const relay = await mockRightPanelRelay(page);
+  const sid = "btw-layout-child";
+  let scopedReads = 0;
+  await page.route("**/api/async-question-dismissals?*", route => {
+    expect(new URL(route.request().url()).searchParams.get("session_id")).toBe(sid);
+    scopedReads += 1;
+    return route.fulfill({ json: { dismissed: [] } });
+  });
   await page.goto("/");
   await expect(page.getByText("session layout-p", { exact: true })).toHaveCount(1);
-  const sid = "btw-layout-child";
   relay.emit({ type: "user_msg", sid, msg_id: "async-user", prompt: "side question" });
   relay.emit({ type: "assistant_msg_start", sid, message_id: "async-item", channel: "final" });
   relay.emit({ type: "delta", sid, message_id: "async-item", channel: "final", text: "在哪个设备发生？" });
@@ -6786,10 +6907,12 @@ test("async question from a hidden side chat never steals the main view", async 
     delivery: "async", questions: [ASYNC_QUESTIONS[1]] });
   await expect(page.locator(".question-resume")).toHaveCount(0);
   await expect(page.locator(".btw-panel:visible")).toHaveCount(0);
+  expect(scopedReads).toBe(0);
   await page.keyboard.press("Control+Shift+k");
   await expect(page.getByRole("dialog", { name: "Codex 想确认一下", exact: true })).toBeVisible();
   const card = await openAsyncQuestion(page);
   await expect(card).toBeVisible();
+  expect(scopedReads).toBeGreaterThan(0);
   await card.getByRole("textbox").fill("手机");
   await card.getByRole("button", { name: "提交回答" }).click();
   await expect.poll(() => relay.commands.filter((c) => c.type === "steer").length).toBe(1);

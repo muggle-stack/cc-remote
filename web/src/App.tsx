@@ -7474,6 +7474,7 @@ export default function App() {
                 scope={focusedComposerDraftKey} store={asyncQuestions} turns={rt.turns}
                 historyTurns={historyView.turns}
                 pendingReplyId={rt.acceptancePending}
+                source={{ account: pinAccount, machineId, space, sessionId: focusedSid }}
                 enabled={!archivedBrowse && !rt.loading && !historyView.recovering
                   && !rt.pendingQuestion && !activeBtwQuestionVisible}
                 onReply={historyView.recovering || !state.wrapperOnline
@@ -7838,6 +7839,8 @@ export default function App() {
             draftKey={activeBtwDraftKey} draftStore={btwDraftsRef.current}
             questionDrafts={questionDraftsRef.current}
             asyncQuestions={asyncQuestions}
+            asyncQuestionSource={activeBtwSid
+              ? { account: pinAccount, machineId, space, sessionId: activeBtwSid } : undefined}
             unconfirmedQueued={unconfirmedQueued}
             unconfirmedReplaceable={btwUnconfirmedReplaceable}
             queueCapacity={queueCapacity}
