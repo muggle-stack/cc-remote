@@ -721,6 +721,7 @@ def last_completed_assistant_controls(
     max_bytes: int,
     index_store=None,
     config_dir: str | os.PathLike[str] | None = None,
+    include_effort: bool = True,
 ) -> ClaudeControls:
     """Read controls from the latest completed native assistant turn.
 
@@ -786,6 +787,8 @@ def last_completed_assistant_controls(
             break
     if selected is None:
         return ClaudeControls()
+    if not include_effort:
+        return ClaudeControls(model=selected_model)
 
     assistant_ids = {
         getattr(item, "uuid", None) for item in selected

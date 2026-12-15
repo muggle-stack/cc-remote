@@ -67,6 +67,7 @@ import {
 import { PendingImageAttachments } from "./PendingImageAttachments";
 import { ChatMediaUploadProgress, DraftFileAttachments } from "./ChatMediaAttachment";
 import { useChatMediaUpload } from "../use-chat-media-upload";
+import type { ComposerReadout } from "../composer-readout-cache";
 import { QueuedQueryChip } from "./QueuedQueryChip";
 import { UsageMeter } from "./UsageMeter";
 import { VoiceInputButton, VoiceInputStatus } from "./VoiceInputButton";
@@ -117,6 +118,7 @@ interface Props {
   replaceQueueCapacity: QueueCapacity;
   model: string;
   effort: string;
+  cachedReadout?: ComposerReadout;
   autoCompact?: AutoCompact | null;
   perm: string;
   permissionProfile: string | null;
@@ -829,6 +831,14 @@ export function Composer(p: Props) {
     ? (p.dsh?.permissions ?? []).map(option => ({ id: option.value, name: dshPermissionLabel(option.value, option.name), short: dshPermissionLabel(option.value, option.name), ds: option.description, ic: "shield", danger: option.value === "danger-full-access" }))
     : p.engine === "antigravity" ? antigravityPermissions(p.antigravity?.options) : permsFor(p.engine);
   const workSurface = p.surface === "work";
+  const cachedReadout = deferredClaudeControls ? undefined : p.cachedReadout;
+  const cachedModel = !p.model ? cachedReadout?.model : undefined;
+  const shownModel = p.model || cachedModel;
+  const cachedEffort = !p.effort && shownModel === cachedReadout?.model
+    && (p.engine !== "antigravity" || !p.antigravity) ? cachedReadout?.effort : undefined;
+  const cachedPerm = !p.perm ? cachedReadout?.perm : undefined;
+  const shownPerm = p.perm || cachedPerm;
+  const canPickPermission = (p.engine !== "dsh" && p.engine !== "antigravity") || PERMS_E.length > 0;
   const currentContextReport = p.contextReport?.available !== false ? p.contextReport : null;
   const retainedContextReport = p.contextExactReport?.available !== false ? p.contextExactReport : null;
   // A background read may temporarily return billing usage or no estimate.
@@ -838,11 +848,13 @@ export function Composer(p: Props) {
     && (p.engine !== "codex" || currentContextReport.source !== "recent_turn")
     && (currentContextReport.max_tokens > 0 || (retainedContextReport?.max_tokens ?? 0) <= 0)
     ? currentContextReport : retainedContextReport ?? currentContextReport;
+  const cachedContext = !exactContextReport && shownModel === cachedReadout?.model
+    ? cachedReadout?.context : undefined;
+  const displayedContext = exactContextReport ?? cachedContext;
   const codexEstimate = p.engine !== "codex"
-    || exactContextReport?.source === "native_estimate";
-  const contextHasCapacity = codexEstimate && (exactContextReport?.max_tokens ?? 0) > 0;
-  const contextRingHasCapacity = contextHasCapacity;
-  const workContext = workSurface ? exactContextReport : null;
+    || exactContextReport?.source === "native_estimate" || !!cachedContext;
+  const contextHasCapacity = codexEstimate && (displayedContext?.max_tokens ?? 0) > 0;
+  const workContext = workSurface ? displayedContext : null;
   const autoCompactSelection = normalizeAutoCompactSelection(
     p.autoCompact?.mode ?? "inherit",
     p.autoCompact?.threshold_tokens ?? null,
@@ -865,25 +877,23 @@ export function Composer(p: Props) {
         }} />
     </Suspense>
   );
-  // Do not substitute catalog defaults for an existing session.  Until the
-  // wrapper reports its authoritative settings, the controls explicitly show
-  // that they are still being read.  Unknown/hidden ids remain visible verbatim.
-  const model = p.model
-    ? (MODELS_E.find((m) => m.id === p.model)
-      || { id: p.model, name: p.model, ds: "", ic: "cpu" })
+  const model = shownModel
+    ? (MODELS_E.find((m) => m.id === shownModel)
+      || { id: shownModel, name: shownModel, ds: "", ic: "cpu" })
     : null;
   const nativeEfforts = antigravityEfforts(p.antigravity?.options);
-  const effortName = nativeEfforts.find(choice => choice.id === p.effort)?.name ?? effortNameForDisplay(p.effort);
+  const shownEffort = p.effort || cachedEffort;
+  const effortName = nativeEfforts.find(choice => choice.id === shownEffort)?.name ?? effortNameForDisplay(shownEffort);
   const settingsLocked = locked || (p.engine === "antigravity" && (p.state !== "idle" || !p.antigravity?.connected));
-  const perm = p.perm
-    ? (PERMS_E.find((x) => x.id === p.perm)
-      || { id: p.perm, name: p.perm, short: p.perm, ds: "", ic: "shield" })
+  const perm = shownPerm
+    ? (PERMS_E.find((x) => x.id === shownPerm)
+      || { id: shownPerm, name: shownPerm, short: shownPerm, ds: "", ic: "shield" })
     : null;
   const permissionProfileName = permissionProfileLabel(
-    p.permissionProfile, p.permissionProfiles);
+    p.permissionProfile ?? (cachedPerm ? cachedReadout?.permissionProfile : null), p.permissionProfiles);
   const modeLabel = p.engine === "codex"
     ? (permissionProfileName ?? perm?.short ?? "环境读取中")
-    : (perm?.short ?? "Mode loading");
+    : (perm?.short ?? "权限读取中");
   const stateZh: Record<State, string> = { idle: "空闲", running: "运行中", interrupting: "打断中", draining: "收尾中" };
   const modeCls = perm?.id === "plan" ? " plan"
     : (perm?.danger || p.permissionProfile === ":danger-full-access")
@@ -1100,16 +1110,16 @@ export function Composer(p: Props) {
                 <summary><Icon name="plan" size={15} /><span>工作设置</span></summary>
                 <div className="work-settings-pop" ref={ctxWrapRef}>
                   <button type="button" onClick={() => { p.onRequestModels?.(); setSheetKind("models"); }}
-                    disabled={locked}>
+                    disabled={settingsLocked || !!cachedModel}>
                     <span>模型</span><b>{model?.name ?? "读取中"}</b>
                   </button>
                   <button type="button" onClick={openPermissions}
-                    disabled={locked} aria-busy={p.permissionProfilePending || undefined}>
+                    disabled={settingsLocked || !!cachedPerm} aria-busy={p.permissionProfilePending || undefined}>
                     <span>{p.engine === "codex" ? "权限与执行环境" : "权限模式"}</span>
                     <b>{p.permissionProfilePending ? "切换中…" : modeLabel}</b>
                   </button>
                   <button type="button" onClick={() => setSheetKind("efforts")}
-                    disabled={locked}>
+                    disabled={settingsLocked || !!cachedEffort}>
                     <span>思考强度</span><b>{effortName ?? "读取中"}</b>
                   </button>
                   {p.engine === "codex" && (
@@ -1134,7 +1144,7 @@ export function Composer(p: Props) {
                   </button>
                   {ctxOpen && (
                     <Suspense fallback={null}>
-                      <ContextPopover report={exactContextReport}
+                      <ContextPopover report={exactContextReport} retained={cachedContext}
                         work codex={p.engine === "codex"} />
                     </Suspense>
                   )}
@@ -1163,14 +1173,15 @@ export function Composer(p: Props) {
             {sendControl}
           </div>
           <div className="hint">
-          {((p.engine !== "dsh" && p.engine !== "antigravity") || !!PERMS_E.length) && <button
+          {(canPickPermission || shownPerm) && <button
             type="button"
             className={"hint-mode" + modeCls}
             aria-busy={p.permissionProfilePending || undefined}
             onClick={openPermissions}
-            disabled={settingsLocked}
+            disabled={settingsLocked || !!cachedPerm || !canPickPermission}
             title={deferredClaudeControls
               ? `${externalClaudeOwner} 当前权限模式未公开`
+              : cachedPerm ? "上次同步的权限模式"
               : (p.engine === "codex"
                 ? `执行环境：${permissionProfileName ?? "默认"}；审批：${perm?.name ?? "读取中"}`
                 : "点击切换权限模式")}
@@ -1193,10 +1204,10 @@ export function Composer(p: Props) {
               </span>
             ) : <>
               <button className="hint-ctl" onClick={() => { p.onRequestModels?.(); setSheetKind("models"); }}
-                disabled={settingsLocked} title="选择模型">{model?.name ?? "模型读取中"}</button>
-              {(p.engine !== "antigravity" || nativeEfforts.length > 0) && (
+                disabled={settingsLocked || !!cachedModel} title={cachedModel ? "上次同步的模型" : "选择模型"}>{model?.name ?? "模型读取中"}</button>
+              {(p.engine !== "antigravity" || nativeEfforts.length > 0 || cachedEffort) && (
                 <button className="hint-ctl" onClick={() => setSheetKind("efforts")}
-                  disabled={settingsLocked} title="思考强度">{effortName ?? "强度读取中"}</button>
+                  disabled={settingsLocked || !!cachedEffort} title={cachedEffort ? "上次同步的思考强度" : "思考强度"}>{effortName ?? "强度读取中"}</button>
               )}
             </>}
             {p.engine === "codex" && p.collaborationMode === "plan" && (
@@ -1243,10 +1254,10 @@ export function Composer(p: Props) {
             )}
             <button
               className={"hint-ring"
-                + (contextRingHasCapacity ? "" : " unavailable")}
+                + (contextHasCapacity ? "" : " unavailable")}
               aria-expanded={ctxOpen}
               aria-label="上下文占用"
-              title="上下文占用"
+              title={cachedContext ? "上次同步的上下文占用" : "上下文占用"}
               disabled={locked}
               onClick={() => {
                 if (locked) return;
@@ -1258,18 +1269,18 @@ export function Composer(p: Props) {
             >
               <svg viewBox="0 0 36 36" width="20" height="20" aria-hidden="true">
                 <circle className="hr-track" cx="18" cy="18" r="15" />
-                {contextRingHasCapacity ? <circle
+                {contextHasCapacity ? <circle
                   className="hr-fill"
                   cx="18" cy="18" r="15"
                   strokeDasharray="94.25"
-                  strokeDashoffset={94.25 * (1 - Math.min(exactContextReport?.percentage ?? 0, 100) / 100)}
+                  strokeDashoffset={94.25 * (1 - Math.min(displayedContext?.percentage ?? 0, 100) / 100)}
                   transform="rotate(-90 18 18)"
                 /> : null}
               </svg>
             </button>
             {ctxOpen && (
               <Suspense fallback={null}>
-                <ContextPopover report={exactContextReport}
+                <ContextPopover report={exactContextReport} retained={cachedContext}
                   codex={p.engine === "codex"}
                   dsh={p.engine === "dsh"}
                   codexContext={p.engine === "codex" ? p.codexContext : null}

@@ -735,8 +735,9 @@ async function mockRightPanelRelay(
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
-    engine?: "codex" | "claude" | "dsh";
-    devices?: { machine_id: string; label: string; online: boolean; file_preview?: boolean }[];
+    engine?: "codex" | "claude" | "dsh" | "antigravity";
+    devices?: { machine_id: string; label: string; online: boolean;
+      file_preview?: boolean; history_archive?: boolean }[];
     parentSid?: string;
     sessionIdForMachine?: (machineId: string) => string;
     seedTurns?: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]>;
@@ -809,6 +810,7 @@ async function mockRightPanelRelay(
       const command = JSON.parse(String(raw)) as Record<string, unknown>;
       commands.push(command);
       if (command.type === "hello") {
+        if (engine === "antigravity") emit({ type: "antigravity_availability", enabled: true });
         emit({ type: "btw_sync", generation: "layout-generation", revision: 1,
           sessions: retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
             engine, created_at: 1, state: "running" }] : [] });
@@ -818,7 +820,8 @@ async function mockRightPanelRelay(
         if (response === null) return; // Allow a test to release restoration explicitly.
         if (response) { emit(response); return; }
         emit({ type: "session_list",
-          engine: command.engine === "codex" ? "codex" : command.engine === "dsh" ? "dsh" : "claude",
+          engine: command.engine === "codex" || command.engine === "dsh" || command.engine === "antigravity"
+            ? command.engine : "claude",
           space: command.space === "work" ? "work" : "code",
           request_id: String(command.cmd_id),
           sessions: command.space === "work" ? [] : [{ session_id: machineParentSid,
@@ -4117,6 +4120,45 @@ for (const batch of [false, true]) {
     expect(relay.commands.some(command => command.type === "answer_question")).toBe(false);
     relay.emit({ type: "ask_user_closed", sid, seq: 2, ask_id: "dsh-question", reason: "cancelled" });
     await expect(page.locator(".question-resume")).toHaveCount(0);
+  });
+}
+
+for (const engine of ["claude", "codex", "dsh", "antigravity"] as const) {
+  test(`old ${engine} composer paints saved readouts before a live refresh`, async ({ page }) => {
+    await page.setViewportSize({ width: 1120, height: 800 });
+    const sid = engine === "antigravity" ? "agy@layout-parent" : "layout-parent";
+    const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true, engine, parentSid: sid });
+    const model = "readout-last-session-model";
+    const updated = "readout-native-model";
+    const permission = engine === "claude" ? "bypassPermissions"
+      : engine === "dsh" ? "read-only" : engine === "antigravity" ? "default" : "never";
+    await page.goto("/");
+    await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
+    await expect.poll(() => relay.commands.some(cmd => cmd.type === "switch_session" && cmd.session_id === sid)).toBe(true);
+    relay.emit({ type: "model", sid, model });
+    relay.emit({ type: "effort", sid, effort: "high" });
+    relay.emit({ type: "perm", sid, mode: permission });
+    relay.emit({ type: "context_report", sid, model, max_tokens: 100000,
+      total_tokens: 30000, percentage: 30, source: "native_estimate", categories: [] });
+    await expect(page.locator('.hint-ctl[title="选择模型"]')).toHaveText(model);
+    await expect(page.locator(".hint-ring .hr-fill")).toHaveCount(1);
+    await page.reload();
+    const savedModel = page.locator('.hint-ctl[title="上次同步的模型"]');
+    await expect(savedModel).toHaveText(model);
+    await expect(savedModel).toBeDisabled();
+    await expect(page.locator('.hint-ctl[title="上次同步的思考强度"]')).toHaveText("high");
+    await expect(page.locator('.hint-mode[title="上次同步的权限模式"]')).toBeDisabled();
+    await expect(page.locator('.hint-ring[title="上次同步的上下文占用"] .hr-fill')).toHaveCount(1);
+    await page.keyboard.press("Control+b");
+    await page.getByText("Second parent", { exact: true }).click();
+    await expect(savedModel).toHaveCount(0);
+    await page.getByText("Layout parent", { exact: true }).click();
+    await expect(savedModel).toHaveText(model);
+    relay.emit({ type: "model", sid, model: updated });
+    relay.emit({ type: "effort", sid, effort: "low" });
+    relay.emit({ type: "perm", sid, mode: permission });
+    await expect(page.locator('.hint-ctl[title="选择模型"]')).toHaveText(updated);
+    await expect(page.locator('.hint-ring .hr-fill')).toHaveCount(0);
   });
 }
 

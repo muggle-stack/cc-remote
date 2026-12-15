@@ -1,4 +1,5 @@
 import type { AutoCompact, CodexContext, ContextReport } from "../protocol";
+import type { ContextReadout } from "../composer-readout-cache";
 import { workContextMetrics } from "../work-context";
 import { codexContextPresentation } from "../codex-context";
 interface Props {
@@ -8,6 +9,7 @@ interface Props {
   autoCompact?: AutoCompact | null;
   codex?: boolean;
   dsh?: boolean;
+  retained?: ContextReadout;
 }
 
 
@@ -21,6 +23,7 @@ export default function ContextPopover(p: Props) {
   const usage = (tokens: number, percentage: number) => hasCapacity
     ? `${tokens.toLocaleString()} / ${p.report!.max_tokens.toLocaleString()} (${p.dsh && percentage > 0 && percentage < 1 ? "<1" : percentage.toFixed(0)}%)`
     : `${tokens.toLocaleString()} tokens`;
+  const retained = !p.report ? p.retained : undefined;
 
   return (
     <div className={"ctx-pop" + (workMode ? " work-ctx-pop" : "")}
@@ -91,7 +94,14 @@ export default function ContextPopover(p: Props) {
           </div>}
           {p.report.model && <div className="ctx-pop-foot">{p.report.model}</div>}
         </>
-      ) : <div className="ctx-pop-row"><span>上下文窗口</span><span className="ctx-pop-nums">—</span></div>}
+      ) : <div className="ctx-pop-row">
+        <span>{retained ? "上次同步" : "上下文窗口"}</span>
+        <span className="ctx-pop-nums">{retained
+          ? workMode && retained.session_tokens != null
+            ? `${retained.session_tokens.toLocaleString()} tokens`
+            : `${retained.total_tokens.toLocaleString()} tokens`
+          : "—"}</span>
+      </div>}
       {p.autoCompact && <>
         <div className="ctx-pop-row"><span>生效压缩阈值</span>
           <span className="ctx-pop-nums">{p.autoCompact.applied_mode === "custom"

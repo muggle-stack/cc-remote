@@ -586,8 +586,9 @@ class AntigravityRuntime:
             handle.set_options(result)
             # agy sends its first command update just after the new/load
             # response. Keep accepting notifications for this unbound session.
-            with suppress(TimeoutError):
-                await asyncio.wait_for(handle.commands_ready.wait(), 0.75)
+            if sid is None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(handle.commands_ready.wait(), 0.75)
             if saved:
                 await self.restore_controls(handle, saved)
             return handle

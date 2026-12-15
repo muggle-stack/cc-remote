@@ -35,6 +35,9 @@ import {
 import { RelayWs, sessionScopeKey, type EventOwnership } from "./ws";
 import { useAntigravityQuota } from "./antigravity-quota";
 import { DeviceViewCache } from "./device-view-cache";
+import {
+  composerContextReadout, readComposerReadout, saveComposerReadout,
+} from "./composer-readout-cache";
 import type { QueryAcceptanceResult } from "./outbox";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
@@ -119,7 +122,7 @@ import {
   type GoalUiPreferences,
 } from "./scoped-goal-ui";
 import { shouldOpenCodexStatus } from "./status-capabilities";
-import { permsFor, type Catalog } from "./data";
+import { matchModelId, permsFor, type Catalog } from "./data";
 import type { AutoCompactSelection } from "./auto-compact";
 import {
   normalizeSessionList,
@@ -1600,6 +1603,26 @@ export default function App() {
     : null;
   const focusedAccountProfileId = focusedEngine === "codex"
     ? focusedCodexProfileId : focusedClaudeProfileId;
+  const composerReadoutKey = authed && pinAccount !== undefined && ownsDeviceState
+    && devicePreferenceSid && !state.newChat
+    ? JSON.stringify([pinAccount, machineId, focusedEngine, space,
+      focusedAccountProfileId, devicePreferenceSid]) : null;
+  const cachedComposerReadout = useMemo(() => composerReadoutKey
+    ? readComposerReadout(localStorage, composerReadoutKey) : undefined, [composerReadoutKey]);
+  const liveComposerContext = rt.contextExactReport ?? rt.contextReport;
+  const liveComposerSettings = (rt.perm !== "" || !!rt.dsh || !!rt.antigravity)
+    && rt.syncReady && !rt.awaitingFocusState && !rt.external && activeDeviceOnline;
+  useEffect(() => {
+    if (!composerReadoutKey || !liveComposerSettings || archivedBrowse) return;
+    saveComposerReadout(localStorage, composerReadoutKey, {
+      model: rt.model, effort: rt.effort, perm: rt.perm,
+      permissionProfile: rt.permissionProfile ?? undefined,
+      context: rt.model && (!liveComposerContext?.model
+        || matchModelId(liveComposerContext.model) === rt.model)
+        ? composerContextReadout(focusedEngine, liveComposerContext) : undefined,
+    });
+  }, [composerReadoutKey, liveComposerSettings, archivedBrowse, focusedEngine,
+    liveComposerContext, rt.model, rt.effort, rt.perm, rt.permissionProfile]);
   const focusedNativeSessionId = focusedSession?.native_session_id
     ?? (rt.ccSessionId
       ? nativeProfileSessionId(rt.ccSessionId)
@@ -7531,6 +7554,7 @@ export default function App() {
           replaceQueueCapacity={replaceQueueCapacity}
           model={rt.model}
           effort={rt.effort}
+          cachedReadout={cachedComposerReadout}
           autoCompact={rt.autoCompact}
           perm={rt.perm}
           permissionProfile={rt.permissionProfile}

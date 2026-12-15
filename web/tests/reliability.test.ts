@@ -18867,10 +18867,10 @@ assert.doesNotMatch(contextPopoverSource, /正在读取真实上下文/,
 assert.match(composerSource, /ref=\{workSettingsRef\}/);
 assert.match(composerSource, /document\.addEventListener\("pointerdown", onPointerDown\)/);
 assert.match(composerSource, /const settingsLocked = locked \|\|/);
-assert.match(composerSource, /disabled=\{settingsLocked\} title="选择模型"/,
-  "read-only sessions must disable model changes");
-assert.match(composerSource, /disabled=\{settingsLocked\} title="思考强度"/,
-  "read-only sessions must disable effort changes");
+assert.match(composerSource, /disabled=\{settingsLocked \|\| !!cachedModel\}/,
+  "model changes require writable controls and a live model if the label is cached");
+assert.match(composerSource, /disabled=\{settingsLocked \|\| !!cachedEffort\}/,
+  "effort changes require writable controls and a live effort if the label is cached");
 assert.match(composerSource, /const deferredClaudeControls = externalClaudeOwner !== null/,
   "unmanaged native Claude controls must not expose saved values as current");
 assert.match(composerSource, /deferredClaudeControls \? \([\s\S]*?CLI 配置未同步[\s\S]*?\) : <>/,
