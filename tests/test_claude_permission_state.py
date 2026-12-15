@@ -20,6 +20,7 @@ from cc_remote.protocol import (
     NewSession,
     OpenBtw,
     SetModel,
+    SwitchSession,
 )
 from cc_remote.wrapper import machine as machine_module
 from cc_remote.wrapper import sdk as sdk_module
@@ -1393,7 +1394,7 @@ def test_claude_code_resume_without_override_never_reads_fresh_default(
     asyncio.run(go())
 
 
-def test_claude_code_resume_recovers_native_curated_model_before_history(
+def test_claude_code_switch_publishes_native_model_without_preloading_history(
     monkeypatch,
     tmp_path,
 ):
@@ -1423,17 +1424,21 @@ def test_claude_code_resume_recovers_native_curated_model_before_history(
             "last_completed_assistant_controls",
             native_controls,
         )
-        machine, _ = _mk_machine()
+        machine, transport = _mk_machine()
         machine._watch_session = AsyncMock(side_effect=lambda _sid: None)
         machine._prime_claude_ownership = lambda _sid: asyncio.sleep(0)
-        machine._load_history = lambda *_args: asyncio.sleep(0)
+        machine._load_history = AsyncMock()
 
-        ctx = await machine._spawn(
-            resume_id=session_id, engine="claude", space="code")
+        await machine._handle_switch_session(
+            SwitchSession(session_id=session_id, engine="claude", space="code"))
+        ctx = machine.sessions[session_id]
 
-        assert ctx is not None
+        machine._load_history.assert_not_awaited()
+        assert any(event.type == "model" and event.sid == session_id
+                   for event in transport.sent)
         assert recovered[0][0] == session_id
         assert recovered[0][1]["directory"] == str(tmp_path)
+        assert not recovered[0][1]["include_effort"]
         assert _FakeClaudeClient.created[-1].model_calls == [
             "claude-fable-5-1[1m]",
         ]

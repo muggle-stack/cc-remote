@@ -14,6 +14,7 @@ import type {
   Block, ProcessBlock, TextBlock, ToolBlock, Turn,
 } from "./domain/conversation.ts";
 import { mergeDetailWithLiveTail } from "./history-merge.ts";
+import { clearComposerReadouts } from "./composer-readout-cache.ts";
 
 const DB_NAME = "cc_remote_cache";
 const STORE = "sessions";
@@ -823,6 +824,7 @@ export async function allowSessionCache(sessionId: string, machineId = "default"
 
 /** Explicit logout removes locally cached prompts and base64 images. */
 export async function clearCache(): Promise<void> {
+  if (typeof localStorage !== "undefined") clearComposerReadouts(localStorage);
   cacheEpoch += 1;
   pending.clear();
   invalidatedSessions.clear();

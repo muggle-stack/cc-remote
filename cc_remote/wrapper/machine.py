@@ -23200,6 +23200,14 @@ class WrapperMachine:
                     and not prefer_cached_claude
                     and not getattr(ctx.sdk, "context_probe_suppressed", False)
                 )
+                if refresh and exact is None and recent is not None and ctx.space == "code":
+                    # A cold transcript's latest observed token count is
+                    # useful before native capacity is ready. Keep the
+                    # request open for the separately confirmed window.
+                    await self._emit(ctx, ContextReport(
+                        total_tokens=recent["totalTokens"], max_tokens=0, percentage=0,
+                        source="recent_turn", model=self._claude_context_model(ctx, recent),
+                    ))
                 refresh_readiness: Literal[
                     "ready", "busy", "external", "stale", "changed"
                 ] = "ready"
@@ -30336,6 +30344,10 @@ class WrapperMachine:
                 self._codex_spawn_profile_kwargs(codex_profile))
             if engine == "codex":
                 spawn_kwargs["raise_on_failure"] = True
+            elif engine == "claude":
+                # Interactive clients get completed turns via GetHistory. Keep
+                # their switch responsive while that independent page builds.
+                spawn_kwargs["preload_history"] = False
             try:
                 ctx = await self._spawn(**spawn_kwargs)
             except _SpawnFailure as exc:
@@ -30375,7 +30387,6 @@ class WrapperMachine:
                 return error
         self._released_claude_sessions.pop(sid, None)
         if ctx.engine == "codex":
-            await self._resolve_codex_session_effort(ctx)
             if not newly_spawned and ctx.state == "idle":
                 async with ctx.query_lock:
                     await self._recover_codex_owned_turn(ctx, sid)
@@ -30483,7 +30494,7 @@ class WrapperMachine:
                 model_event = Model(model=ctx.sdk.model)
                 await self._emit(ctx, model_event)
                 cached_responses.append(model_event)
-            effort = _session_effort(ctx)
+            effort = await self._resolve_codex_session_effort(ctx)
             if effort:
                 ctx.announced_effort = effort
                 effort_event = Effort(effort=effort)
@@ -36315,6 +36326,7 @@ class WrapperMachine:
                     max_bytes=self.cfg.history_source_max_bytes,
                     index_store=self._history_index,
                     config_dir=self._claude_config_root(profile),
+                    include_effort=False,
                 )
                 model = native.model
                 # A cold fork follows native resume: the account/model effort
@@ -38710,6 +38722,7 @@ class WrapperMachine:
                      space: str = "code",
                      work_id: Optional[str] = None,
                      raise_on_failure: bool = False,
+                     preload_history: bool = True,
                      _service_recovering: bool = False,
                      _service_worker_id: str | None = None,
                      _service_socket: str | None = None) -> Optional[SessionContext]:
@@ -39093,6 +39106,7 @@ class WrapperMachine:
                             max_bytes=self.cfg.history_source_max_bytes,
                             index_store=self._history_index,
                             config_dir=self._claude_config_root(claude_profile),
+                            include_effort=False,
                         )
                         model = native.model
                     except Exception as exc:
@@ -39922,7 +39936,8 @@ class WrapperMachine:
                     and self._claude_profiles_explicit else {}
                 ),
             )
-        await self._load_history(ctx, resume_id)
+        if preload_history or service_attached or broker_handle is not None:
+            await self._load_history(ctx, resume_id)
         if bootstrap:
             ctx.announced_perm = _session_permission_mode(ctx)
             await self._emit(ctx, Perm(mode=ctx.announced_perm))
