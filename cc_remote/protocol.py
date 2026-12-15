@@ -316,9 +316,8 @@ class _Base(BaseModel):
     # `to` routes a frame to a single client (by client_id) instead of
     # broadcasting. Used for per-client replay frames; null = broadcast.
     to: Optional[WireId] = None
-    # Relay-generated WebSocket generation. Only Hello replay/catch-up frames
-    # echo this value; the relay drops them if `client_id` has since reconnected
-    # onto another socket. Clients must not treat it as a durable identity.
+    # Relay-generated WebSocket generation for connection-bound reads. The
+    # relay drops echoes after the client has reconnected onto another socket.
     route_id: Optional[WireId] = None
     # Relay-authenticated browser-account identity. Unlike ``client_id`` this
     # survives page reloads and is shared by independent tabs signed in as the
@@ -2987,10 +2986,11 @@ class GetHistory(_Command):
 
 
 TURN_NAVIGATION_HEADER = "X-CC-Remote-Turn-Navigation"
+HISTORY_ARCHIVE_HEADER = "X-CC-Remote-History-Archive"
 
 
 class GetTurnNavigation(_Command):
-    """Requester-scoped position index for the history older than ``before``."""
+    """Requester-scoped navigation read. Archive mode uses ``before`` as an overlap proof."""
     type: Literal["get_turn_navigation"] = "get_turn_navigation"
     session_id: WireId
     request_id: WireId
@@ -2998,6 +2998,9 @@ class GetTurnNavigation(_Command):
     before: WireId
     cwd: Optional[str] = Field(default=None, max_length=4096)
     limit: Optional[int] = Field(default=None, ge=1, le=200)  # seek one indexed page
+    archive: bool = Field(default=False, exclude_if=lambda value: not value)
+    archive_ack: Optional[int] = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None)
 
 
 class TurnNavigationEntry(BaseModel):
@@ -3016,7 +3019,7 @@ class TurnNavigationPage(BaseModel):
 
 
 class TurnNavigation(_Base):
-    """A bounded piece of an index, sent newest-first, outside replay."""
+    """A bounded index page or chronological archive chunk, outside replay."""
     type: Literal["turn_navigation"] = "turn_navigation"
     session_id: WireId
     request_id: WireId
@@ -3024,7 +3027,12 @@ class TurnNavigation(_Base):
     generation: Optional[WireId] = None
     page: Optional[TurnNavigationPage] = None
     history: Optional[History] = None
-    status: Literal["page", "complete", "history", "unsupported", "error"]
+    archive_turns: Optional[list[NavigationTurn]] = Field(
+        default=None, max_length=512, exclude_if=lambda value: value is None)
+    archive_wait: bool = Field(default=False, exclude_if=lambda value: not value)
+    archive_total: Optional[int] = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None)
+    status: Literal["page", "archive", "complete", "history", "unsupported", "error"]
 
 
 class SessionMessageReceipt(BaseModel):
@@ -3086,6 +3094,12 @@ class ConversationTurn(BaseModel):
     detailLoaded: bool = False
     responseProcesses: Optional[list[ResponseProcessSummary]] = Field(default=None, max_length=33)
     fileChanges: Optional[TurnChangeSummary] = None
+
+
+class NavigationTurn(ConversationTurn):
+    """An original visible question and its final text, independent of detail."""
+    prompt: str = Field(default="", max_length=2 * 1024 * 1024)
+    blocks: list[dict[str, Any]] = Field(default_factory=list, max_length=256)
 
 
 class CodexTerminalFence(BaseModel):

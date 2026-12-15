@@ -780,6 +780,7 @@ export class HistoryPageCache {
   async putPage(
     scope: HistoryPageCacheScope,
     page: HistoryBrowsePage,
+    replace = false,
   ): Promise<HistoryPageCacheResult> {
     if (!this.storage) return { ok: false, reason: "unavailable" };
     if (!validScope(scope) || !scope.revision || !validPage(page)) {
@@ -815,7 +816,7 @@ export class HistoryPageCache {
         ? sanitizeHistoryPageForCache(previousValue.page)
         : null;
       const sanitized = sanitizeHistoryPageForCache(page);
-      const record = this.record(scope, mergePages(previous, sanitized));
+      const record = this.record(scope, replace ? sanitized : mergePages(previous, sanitized));
       if (record.byteSize > this.maxBytes) {
         return { ok: false, reason: "quota" };
       }

@@ -48,7 +48,8 @@ function excerpt(value: string, length: number): string {
 
 export function turnNavigationMark(turn: Turn, before: string | null): TurnNavigationMark | null {
   const question = turn.prompt ? excerpt(turn.prompt, 180) : "";
-  const attachment = turn.files?.length || turn.imageRefs?.length || turn.images?.length;
+  const attachment = turn.files?.length || turn.imageRefs?.length || turn.images?.length
+    || turn.detailReasons?.includes("image_deferred");
   if (!question && !attachment) return null;
   const answer = finalTextBlocks(turn.blocks).filter(block =>
     !block.background && block.delivery !== "async" && block.text.trim()).at(-1);

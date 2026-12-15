@@ -735,8 +735,9 @@ async function mockRightPanelRelay(
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
-    engine?: "codex" | "claude" | "dsh";
-    devices?: { machine_id: string; label: string; online: boolean; file_preview?: boolean }[];
+    engine?: "codex" | "claude" | "dsh" | "antigravity";
+    devices?: { machine_id: string; label: string; online: boolean;
+      file_preview?: boolean; history_archive?: boolean }[];
     parentSid?: string;
     sessionIdForMachine?: (machineId: string) => string;
     seedTurns?: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]>;
@@ -809,6 +810,7 @@ async function mockRightPanelRelay(
       const command = JSON.parse(String(raw)) as Record<string, unknown>;
       commands.push(command);
       if (command.type === "hello") {
+        if (engine === "antigravity") emit({ type: "antigravity_availability", enabled: true });
         emit({ type: "btw_sync", generation: "layout-generation", revision: 1,
           sessions: retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
             engine, created_at: 1, state: "running" }] : [] });
@@ -818,7 +820,8 @@ async function mockRightPanelRelay(
         if (response === null) return; // Allow a test to release restoration explicitly.
         if (response) { emit(response); return; }
         emit({ type: "session_list",
-          engine: command.engine === "codex" ? "codex" : command.engine === "dsh" ? "dsh" : "claude",
+          engine: command.engine === "codex" || command.engine === "dsh" || command.engine === "antigravity"
+            ? command.engine : "claude",
           space: command.space === "work" ? "work" : "code",
           request_id: String(command.cmd_id),
           sessions: command.space === "work" ? [] : [{ session_id: machineParentSid,
@@ -909,13 +912,18 @@ async function mockRightPanelRelay(
     disconnect: (code: number) => closeSocket(code) };
 }
 
-async function mockTurnNavigationRelay(page: import("@playwright/test").Page) {
+async function mockTurnNavigationRelay(page: import("@playwright/test").Page, archive = true) {
   const sid = "layout-parent";
   const turns = Array.from({ length: 84 }, (_, index) => ({
     id: `nav-${index + 1}`, prompt: `定位问题 ${index + 1}`, done: true,
     blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
       message_id: `nav-answer-${index + 1}`,
-      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(11)}` }],
+      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(11)}` },
+    ...(index === 0 ? [{
+      kind: "text" as const, channel: "final" as const, done: true, delivery: "async" as const,
+      message_id: "nav-old-question", text: "历史上的未答问题",
+      questions: [{ title: "历史上的未答问题" }],
+    }] : [])],
   }));
   function reply(before: string | undefined, limit = before ? 12 : 4) {
     const end = before ? turns.findIndex(turn => turn.id === before) : turns.length;
@@ -924,40 +932,30 @@ async function mockTurnNavigationRelay(page: import("@playwright/test").Page) {
       generation: "layout-generation", detail: "summary" as const, authoritative: true,
       events: [], before, turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0 };
   }
-  let heldBefore: string | undefined;
-  let heldSeek: PanelRelayEvent | undefined;
+  let pendingArchive: PanelRelayEvent[] = [];
   const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: archive }],
     historyReply: command => reply(command.before as string | undefined),
     navigationReply: command => {
       const envelope = { type: "turn_navigation" as const, session_id: sid,
         request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
-      const before = String(command.before);
-      if (typeof command.limit === "number") {
-        const result = { ...envelope, status: "history" as const,
-          history: { ...reply(before, command.limit), ts: 0, v: PROTOCOL_VERSION } };
-        if (heldBefore !== before) return [result];
-        heldSeek = result;
-        return [];
+      if (command.archive_ack != null) return [];
+      if (command.archive === true) {
+        pendingArchive = [
+          { ...envelope, status: "archive", archive_turns: turns.slice(40) },
+          { ...envelope, status: "complete", archive_total: turns.length },
+        ];
+        return [{ ...envelope, status: "archive", archive_turns: turns.slice(0, 40), archive_wait: true }];
       }
-      const pages: PanelRelayEvent[] = [];
-      for (let cursor: string | undefined = before; cursor;) {
-        const group = reply(cursor, 48);
-        pages.push({ ...envelope, status: "page", page: { before: cursor, limit: 48,
-          entries: group.turns.map(turn => ({ id: turn.id, question: turn.prompt,
-            answer: turn.blocks[0].text.slice(0, 110) })) } });
-        cursor = group.has_more ? group.oldest_id : undefined;
-      }
-      return [...pages, { ...envelope, status: "complete" }];
+      return [{ ...envelope, status: "unsupported" }];
     },
   });
   return {
-    hold: (before: string) => { heldBefore = before; },
-    deliver: () => {
-      if (heldSeek) relay.emit(heldSeek);
-      heldBefore = undefined;
-      heldSeek = undefined;
-    },
-    indexRequests: () => relay.commands.filter(command => command.type === "get_turn_navigation" && !command.limit),
+    indexRequests: () => relay.commands.filter(command => command.type === "get_turn_navigation"
+      && !command.limit && command.archive_ack == null),
+    archiveAcks: () => relay.commands.flatMap(command =>
+      typeof command.archive_ack === "number" ? [command.archive_ack] : []),
+    completeArchive: () => { pendingArchive.splice(0).forEach(relay.emit); },
     seeks: () => relay.commands.flatMap(command =>
       command.type === "get_turn_navigation" && command.limit ? [command.before] : []),
     appendLive: () => {
@@ -969,15 +967,305 @@ async function mockTurnNavigationRelay(page: import("@playwright/test").Page) {
   };
 }
 
-test("turn navigation desktop leaves text clear and jumps with one specific history request", async ({ page, isMobile }, testInfo) => {
+test("complete turn navigation waits for the archive and jumps without a history request", async ({ page, isMobile }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  const rail = page.getByRole("navigation", { name: "会话导航", exact: true });
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const latest = thread.locator('[data-turn-id="nav-84"]');
+  await expect(latest).toBeInViewport();
+  await expect.poll(() => relay.indexRequests().map(request => request.archive)).toEqual([true]);
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await expect(rail).toHaveCount(0);
+  await expect(thread.locator('[data-turn-id="nav-1"]')).toHaveCount(0);
+
+  relay.completeArchive();
+  if (isMobile) {
+    await page.getByRole("button", { name: "更多设置", exact: true }).tap();
+    await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+  }
+  await expect(rail).toBeVisible();
+  await expect(latest).toBeInViewport();
+  await expect(page.locator(".async-question-dialog")).toHaveCount(0);
+  await expect(rail.getByRole("status")).toHaveCount(0);
+  const older = relay.olderRequests();
+  await rail.locator(".turn-navigation-track").evaluate(el => { el.scrollTop = 0; });
+  const first = rail.getByRole("button", { name: "定位问题 1", exact: true });
+  if (isMobile) {
+    await first.tap();
+    await rail.locator(".turn-navigation-copy").tap();
+  } else {
+    await first.hover();
+    await expect(rail.locator(".turn-navigation-card")).toContainText("答复 1。");
+    await first.click();
+  }
+  const target = thread.locator('[data-turn-id="nav-1"]');
+  await expect(target).toBeInViewport();
+  await expect(target).toContainText("答复 1。");
+  expect(relay.seeks()).toEqual([]);
+  expect(relay.olderRequests()).toEqual(older);
+  expect(relay.indexRequests()).toHaveLength(1);
+});
+
+test("complete turn navigation preserves a paused reading position when the archive arrives", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Wheel reading anchor");
+  await page.setViewportSize({ width: 1100, height: 660 });
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect.poll(() => relay.indexRequests().length).toBe(1);
+  await thread.hover();
+  await page.mouse.wheel(0, -210);
+  await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
+    .toBeGreaterThan(120);
+  await waitForScrollIdle(page);
+  const before = await navigationReadingAnchor(page);
+  relay.completeArchive();
+  await expect(page.getByRole("navigation", { name: "会话导航", exact: true })).toBeVisible();
+  await expect.poll(async () => (await navigationReadingAnchor(page)).text).toBe(before.text);
+  expect((await navigationReadingAnchor(page)).offset).toBeCloseTo(before.offset, 0);
+});
+
+test("complete turn navigation keeps the followed tail visible when switching harnesses", async ({ page }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    Object.defineProperty(window, "indexedDB", { get: () => undefined });
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const turnsFor = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => ({
+    id: `${prefix}-${i + 1}`, prompt: `Question ${prefix} ${i + 1}`, done: true,
+    blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+      message_id: `${prefix}-answer-${i + 1}`,
+      text: Array.from({ length: i % 5 === 1 ? 3 : i % 7 === 2 ? 1 : 8 }, (_, j) =>
+        `Answer ${prefix} ${i + 1} paragraph ${j}. ${"The line is rendered in the actual conversation view. ".repeat(i % 7 === 2 ? 1 : 2)}`).join("\n\n") }],
+  }));
+  const archive = turnsFor("main", 99);
+  const other = turnsFor("other", 40);
+  let returning = false;
+  let delayed: PanelRelayEvent[] = [];
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    listReply: command => {
+      if (command.space !== "code") return;
+      const engine = command.engine === "claude" ? "claude" : "codex";
+      return { type: "session_list", engine, space: "code", request_id: String(command.cmd_id),
+        sessions: [{ session_id: engine === "codex" ? sid : "other-harness", engine, space: "code",
+          cwd: "/tmp/layout", state: "idle", summary: "Conversation" }] };
+    },
+    historyReply: command => {
+      if (command.before || (returning && command.session_id === sid)) return null;
+      const id = String(command.session_id);
+      const turns = (id === sid ? archive : other).slice(-4);
+      return { type: "history", session_id: id, sid: id, events: [], turns, has_more: true,
+        oldest_id: turns[0].id, revision: "layout-history", generation: "layout-generation",
+        detail: "summary", authoritative: true };
+    },
+    navigationReply: command => {
+      if (!command.archive || command.archive_ack != null) return [];
+      const id = String(command.session_id);
+      const turns = id === sid ? archive : other;
+      const envelope = { type: "turn_navigation" as const, session_id: id,
+        request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
+      const frames: PanelRelayEvent[] = [{ ...envelope, status: "archive", archive_turns: turns },
+        { ...envelope, status: "complete", archive_total: turns.length }];
+      if (id !== sid) return frames;
+      delayed = frames;
+      return [];
+    },
+  });
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const latest = '[data-turn-id="main-99"]';
+  const height = () => thread.evaluate(node => node.scrollHeight);
+  const bottomGap = () => thread.evaluate(node => Math.abs(node.scrollHeight - node.scrollTop - node.clientHeight));
+  const selectHarness = async (name: string) => {
+    await page.getByRole("button", { name: "切换新会话引擎" }).click();
+    await page.getByRole("menuitemradio", { name, exact: true }).click();
+  };
+  await expect(thread.locator(latest)).toBeInViewport();
+  await expect.poll(() => delayed.length).toBe(2);
+  delayed.splice(0).forEach(relay.emit);
+  await expect.poll(height).toBeGreaterThan(18_000);
+  await expect(thread.locator(latest)).toBeInViewport();
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await waitForScrollIdle(page);
+  await selectHarness("Claude");
+  await expect(thread.locator('[data-turn-id="other-40"]')).toBeInViewport();
+  await expect.poll(height).toBeGreaterThan(6_000);
+  returning = true;
+  await selectHarness("Codex");
+  await expect.poll(() => delayed.length).toBe(2);
+  await expect(thread.locator(latest)).toBeInViewport();
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await waitForScrollIdle(page);
+
+  await thread.evaluate((node, selector) => {
+    const frames: Array<{ tail: boolean; gap: number; height: number }> = [];
+    const sample = () => {
+      const view = node.getBoundingClientRect();
+      const tail = node.querySelector(selector)?.getBoundingClientRect();
+      frames.push({ tail: !!tail && tail.bottom > view.top && tail.top < view.bottom,
+        gap: node.scrollHeight - node.scrollTop - node.clientHeight, height: node.scrollHeight });
+      if (frames.length === 30) node.dataset.archiveFrames = JSON.stringify(frames);
+      else requestAnimationFrame(() => setTimeout(sample, 0));
+    };
+    requestAnimationFrame(() => setTimeout(sample, 0));
+  }, latest);
+  delayed.splice(0).forEach(relay.emit);
+  await expect(thread).toHaveAttribute("data-archive-frames", /./);
+  const frames = JSON.parse((await thread.getAttribute("data-archive-frames"))!) as Array<{
+    tail: boolean; gap: number; height: number;
+  }>;
+  expect(Math.max(...frames.map(frame => frame.height))).toBeGreaterThan(18_000);
+  expect(frames.filter(frame => !frame.tail || Math.abs(frame.gap) > 3)).toEqual([]);
+});
+
+for (const engine of ["codex", "claude", "dsh", "antigravity"] as const) {
+  test(`navigation reading restores a running ${engine} bookmark while the archive reloads`, async ({ page }) => {
+    const sid = "layout-parent";
+    const otherEngine = engine === "claude" ? "codex" : "claude";
+    const labels = { codex: "Codex", claude: "Claude", dsh: "DSH", antigravity: "Gemini" };
+    const archive = Array.from({ length: 84 }, (_, index) => ({
+      id: `reading-archive-${index + 1}`, done: true, prompt: `Question ${index + 1}`,
+      blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+        message_id: `answer-${index + 1}`, text: Array.from({ length: 7 }, (_, p) =>
+          `Answer ${index + 1}, paragraph ${p}.`).join("\n\n") }],
+    }));
+    const otherArchive = [{ ...archive[0], id: "away-turn", prompt: "Other harness" }, ...archive.slice(1, 48)];
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+      Object.defineProperty(window, "indexedDB", { get: () => undefined });
+    }, APPEARANCE_STORAGE_KEY);
+    let defer = false;
+    let delayed: PanelRelayEvent[] = [];
+    const relay = await mockRightPanelRelay(page, { engine, retained: false, parentState: "running",
+      devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+      listReply: command => {
+        if (command.space !== "code") return;
+        const active = command.engine === engine;
+        const listedEngine = active ? engine : otherEngine;
+        return { type: "session_list", engine: listedEngine, space: "code",
+          request_id: String(command.cmd_id), sessions: [{
+            session_id: active ? sid : "away-session", engine: listedEngine, space: "code",
+            summary: active ? "Running thread" : "Other harness", cwd: "/tmp/layout",
+            state: active ? "running" : "idle",
+          }] };
+      },
+      historyReply: command => {
+        const requested = String(command.session_id);
+        if (command.before) return null;
+        const turns = requested === sid ? archive.slice(-4) : otherArchive.slice(0, 1);
+        return { type: "history", sid: requested, session_id: requested,
+          revision: "layout-history", generation: "layout-generation", detail: "summary",
+          authoritative: true, turns, events: [], oldest_id: turns[0].id, has_more: true };
+      },
+      navigationReply: command => {
+        if (command.archive_ack != null) return [];
+        const session = String(command.session_id);
+        const turns = session === sid ? archive : otherArchive;
+        const request = { type: "turn_navigation" as const, session_id: session,
+          request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
+        const response: PanelRelayEvent[] = [{ ...request, status: "archive", archive_turns: turns },
+          { ...request, status: "complete", archive_total: turns.length }];
+        if (!defer || session !== sid) return response;
+        delayed = response;
+        return [];
+      },
+    });
+    await mockPinnedTurnsApi(page);
+    await page.goto("/");
+    const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight)).toBeGreaterThan(17_000);
+    relay.emit({ type: "user_msg", sid, msg_id: "archive-live", prompt: "Live output" });
+    relay.emit({ type: "delta", sid, message_id: "live-answer", text: "Still working." });
+    await expect(thread.locator('[data-turn-id="archive-live"]')).toBeInViewport();
+    await waitForScrollIdle(page);
+    await thread.evaluate(el => {
+      const target = el.querySelector('[data-turn-id="reading-archive-79"] .prose p')!;
+      const distance = target.getBoundingClientRect().top - el.getBoundingClientRect().top - 20;
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: distance }));
+      el.scrollTop += distance;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await waitForScrollIdle(page);
+    const original = await navigationReadingAnchor(page);
+    expect(original.text).toContain("Answer 79");
+    const select = async (label: string) => {
+      await page.getByRole("button", { name: "切换新会话引擎" }).click();
+      await page.getByRole("menuitemradio", { name: label, exact: true }).click();
+    };
+    await select(labels[otherEngine]);
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight)).toBeGreaterThan(8_000);
+    relay.emit({ type: "delta", sid, message_id: "live-answer", text: " More output while away." });
+    defer = true;
+    await select(labels[engine]);
+    await expect.poll(() => delayed.length).toBe(2);
+    await expect(thread.getByText(original.text, { exact: true })).toBeInViewport();
+    expect(Math.abs((await navigationReadingAnchor(page)).offset - original.offset)).toBeLessThan(2);
+    expect(await thread.evaluate(el => el.scrollHeight)).toBeLessThan(10_000);
+
+    delayed.splice(0).forEach(relay.emit);
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight)).toBeGreaterThan(17_000);
+    await expect(thread.getByText(original.text, { exact: true })).toBeInViewport();
+    expect(Math.abs((await navigationReadingAnchor(page)).offset - original.offset)).toBeLessThan(2);
+    expect(await thread.locator("[data-turn-id]").count()).toBeLessThan(30);
+    await page.getByRole("button", { name: "滚动到底部", exact: true }).click();
+    await expect(thread.getByText(/More output while away/)).toBeInViewport();
+  });
+}
+
+test("turn navigation stays hidden on a wrapper without the complete archive capability", async ({ page }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, false);
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
+  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  await expect(page.locator(".turn-navigation")).toHaveCount(0);
+  expect(relay.indexRequests()).toHaveLength(0);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await expect(page.getByRole("button", { name: /会话导航.*请更新此设备/ })).toBeDisabled();
+});
+
+test("turn navigation desktop exposes the off switch and index state", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop menu and persistent rail");
+  const relay = await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
+  const menu = page.getByRole("button", { name: "更多设置", exact: true });
+  await menu.click();
+  await page.getByRole("button", { name: /会话导航.*在外观中开启/ }).click();
+  const toggle = page.getByRole("switch", { name: "会话导航", exact: true });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+  await page.keyboard.press("Escape");
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await menu.click();
+  await expect(page.getByRole("button", { name: /会话导航.*正在读取完整历史索引/ })).toBeDisabled();
+  relay.completeArchive();
+  await expect(page.getByRole("navigation", { name: "会话导航", exact: true })).toBeVisible();
+});
+
+test("turn navigation desktop leaves text clear and jumps from a complete archive without IndexedDB", async ({ page, isMobile }, testInfo) => {
   test.skip(isMobile, "Desktop hover and mouse wheel");
   await page.setViewportSize({ width: 1568, height: 940 });
   await page.emulateMedia({ colorScheme: "dark" });
   await page.addInitScript((key) => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  // Simulate the browser losing its cached pages. The evicted summary must be
-  // fetched by its cursor even though this turn is already indexed.
+  // A failed IndexedDB open must still allow in-memory navigation.
   await page.addInitScript(() => {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (name, version) {
@@ -995,9 +1283,10 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   const contentLeft = () => thread.locator(".thread-in").evaluate(el =>
     el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
   const scrollTop = () => thread.evaluate(el => el.scrollTop);
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
   await expect(latestTick).toBeInViewport();
-  await expect.poll(() => relay.indexRequests().length).toBe(1);
-  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  const olderRequests = relay.olderRequests();
   if (!await shell.evaluate(el => el.classList.contains("sidebar-open"))) {
     await page.locator(".surface-head-title").click();
   }
@@ -1033,23 +1322,18 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
   const targetTick = rail.getByRole("button", { name: "定位问题 1", exact: true });
   await expect(targetTick).toBeInViewport();
-  expect(relay.olderRequests()).toEqual(["nav-81"]);
+  expect(relay.olderRequests()).toEqual(olderRequests);
   expect(relay.indexRequests()).toHaveLength(1);
-  relay.hold("nav-33");
   await targetTick.click();
-  await expect.poll(relay.seeks).toEqual(["nav-33"]);
-  expect(await scrollTop()).toBeCloseTo(beforeScroll, 0);
-  await expect(thread.locator('[data-turn-id="nav-1"]')).toHaveCount(0);
-  relay.deliver();
   const target = thread.locator('[data-turn-id="nav-1"]');
   await expect(target).toHaveClass(/pinned-turn-highlight/);
   await expect(target).toBeInViewport();
-  expect(relay.seeks()).toEqual(["nav-33"]);
+  expect(relay.seeks()).toEqual([]);
   const selectedScroll = await scrollTop();
   relay.appendLive();
   await expect(thread.getByText("定位到旧消息后收到的新输出。")).toHaveCount(0);
   expect(await scrollTop()).toBeCloseTo(selectedScroll, 0);
-  await page.getByRole("button", { name: "回到最新", exact: true }).click();
+  await page.getByRole("button", { name: "滚动到底部", exact: true }).click();
   await expect(thread.getByText("定位到旧消息后收到的新输出。")).toBeInViewport();
   await targetTick.click();
   await expect(target).toHaveClass(/pinned-turn-highlight/);
@@ -1058,7 +1342,8 @@ test("turn navigation desktop leaves text clear and jumps with one specific hist
   await rail.getByRole("button", { name: "定位问题 83", exact: true }).click();
   await expect(thread.locator('[data-turn-id="nav-83"]')).toHaveClass(/pinned-turn-highlight/);
   await expect(thread.locator('[data-turn-id="nav-83"]')).toBeInViewport();
-  expect(relay.seeks()).toEqual(["nav-33"]);
+  expect(relay.seeks()).toEqual([]);
+  expect(relay.olderRequests()).toEqual(olderRequests);
 });
 
 test("turn navigation mobile keeps the transcript full width and separates preview, pin and jump", async ({ page, isMobile, browserName }, testInfo) => {
@@ -1074,7 +1359,10 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
   await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
   await expect(rail).toBeHidden();
-  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
+  await expect(page.locator(".turn-navigation")).toHaveAttribute("data-touch-phase", "hidden");
+  const olderRequests = relay.olderRequests();
   const readingGeometry = () => thread.evaluate(el => {
     const inner = el.querySelector(".thread-in")!;
     const rect = inner.getBoundingClientRect();
@@ -1102,7 +1390,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     await touch("touchEnd", 315);
     await cdp.detach();
     await expect(rail.locator('.turn-navigation-strip[data-newer="true"]')).toBeVisible();
-    expect(relay.olderRequests()).toEqual(["nav-81"]);
+    expect(relay.olderRequests()).toEqual(olderRequests);
     expect(await readingGeometry()).toEqual(original);
     // The native fling may reach different older rows depending on frame
     // delivery. Return to the newest end before tapping a fixed fixture row.
@@ -1135,7 +1423,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   const pinned = page.getByRole("region", { name: "置顶问答", exact: true });
   await expect(pinned.getByRole("button", { name: "定位问题 52", exact: true })).toBeVisible();
   await pinned.getByRole("button", { name: "收起置顶问答", exact: true }).tap();
-  await page.getByRole("button", { name: "回到最新", exact: true }).tap();
+  await page.getByRole("button", { name: "滚动到底部", exact: true }).tap();
   await settings.tap();
   await page.getByRole("button", { name: "置顶问答，1 条" }).tap();
   await pinned.getByRole("button", { name: "跳到原文", exact: true }).tap();
@@ -1165,7 +1453,10 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await toggle.tap();
   await done();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
   await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  const olderRequests = relay.olderRequests();
   await expect(nav).toHaveAttribute("inert", "");
   const layout = () => thread.locator(".thread-in").evaluate(el => {
     const box = el.getBoundingClientRect(), style = getComputedStyle(el);
@@ -1200,12 +1491,12 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
     }
   };
   await positionForSwipe();
-  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  expect(relay.olderRequests()).toEqual(olderRequests);
   await swipe();
   await expect(nav).toHaveAttribute("data-touch-phase", "hint");
   await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0.52");
   expect(await layout()).toEqual(originalLayout);
-  await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+  expect(relay.olderRequests()).toEqual(olderRequests);
   await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
   await expect(nav.locator(".turn-navigation-strip")).toHaveCSS("opacity", "0");
   await positionForSwipe();
@@ -1226,6 +1517,7 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
 
   await page.reload();
   await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  expect(relay.indexRequests()).toHaveLength(1);
   await openAppearance();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await toggle.tap();
@@ -2652,6 +2944,156 @@ for (const engine of ["claude", "codex"] as const) {
     });
   }
 }
+
+test("history prefetch preserves a swipe that continues without touchmove after returning to latest", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "Mobile scroll delivery");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page);
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  const olderTurn = thread.locator('[data-turn-id="nav-80"]');
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect.poll(gap).toBeLessThan(3);
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+
+  await dispatchTouchPhase(page, "touchstart", 140);
+  await dispatchTouchPhase(page, "touchmove", 210);
+  await thread.evaluate(el => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await dispatchTouchPhase(page, "touchend", 210);
+  await expect(olderTurn).toBeAttached();
+  await page.getByRole("button", { name: "回到最新", exact: true }).tap();
+  await expect.poll(gap).toBeLessThan(3);
+  await expect(olderTurn).toHaveCount(0);
+
+  const touchTarget = await thread.evaluateHandle(el => {
+    const target = document.createElement("span");
+    target.hidden = true;
+    el.append(target);
+    for (const [phase, clientY] of [["touchstart", 140], ["touchmove", 190]] as const) {
+      const event = new TouchEvent(phase, { bubbles: true });
+      Object.defineProperty(event, "touches", {
+        value: [{ identifier: 1, target, clientX: 120, clientY }],
+      });
+      target.dispatchEvent(event);
+    }
+    return target;
+  });
+  await thread.evaluate(el => {
+    el.scrollTop -= 12;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(olderTurn).toBeAttached();
+  await touchTarget.evaluate(target => target.remove());
+
+  // Chromium can continue the native pan after the initial target has moved
+  // out of the DOM, without delivering another touchmove to the thread.
+  const gaps = await thread.evaluate(async el => {
+    const bottomGap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+    const samples = [bottomGap()];
+    for (let step = 0; step < 6; step++) {
+      el.scrollTop -= 24;
+      el.dispatchEvent(new Event("scroll"));
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      samples.push(bottomGap());
+    }
+    return samples;
+  });
+  relay.completeArchive();
+  await touchTarget.evaluate(target => {
+    const event = new TouchEvent("touchend", { bubbles: true });
+    Object.defineProperty(event, "changedTouches", {
+      value: [{ identifier: 1, target, clientX: 120, clientY: 190 }],
+    });
+    target.dispatchEvent(event);
+  });
+  await touchTarget.dispose();
+  expect(gaps.at(-1)! - gaps[0]).toBeGreaterThan(130);
+  expect(gaps.slice(1).every((distance, i) => distance > gaps[i])).toBe(true);
+  // The detached touchend must let the completed archive replace the paged
+  // transcript once native scrolling settles.
+  await expect(page.locator(".pane .thread-frame.has-turn-navigation")).toHaveCount(1);
+});
+
+test("history prefetch preserves a second native Android swipe while the index loads", async ({ page, isMobile, browserName }) => {
+  test.skip(browserName !== "chromium" || !isMobile, "Native touch scrolling requires mobile Chromium CDP");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const turns = Array.from({ length: 342 }, (_, index) => ({
+    id: `bounce-${index + 1}`, prompt: `历史问题 ${index + 1}`, done: true,
+    blocks: [{
+      kind: "text" as const, channel: "final" as const, done: true,
+      message_id: `bounce-answer-${index + 1}`,
+      text: Array.from({ length: 3 + index % 6 }, (_, paragraph) =>
+        `第 ${paragraph + 1} 段：${"会话历史很长，继续浏览时文字应当保持平稳。".repeat(2 + index % 3)}`).join("\n\n"),
+    }],
+  }));
+  const sid = "layout-parent";
+  const history = (before?: string) => {
+    const end = before ? turns.findIndex(turn => turn.id === before) : turns.length;
+    const start = Math.max(0, end - (before ? 12 : 4));
+    return {
+      type: "history" as const, session_id: sid, sid, revision: "layout-history",
+      generation: "layout-generation", detail: "summary" as const, authoritative: true,
+      before, events: [], turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0,
+    };
+  };
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, historyReply: command => command.before ? null : history(),
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    navigationReply: () => [],
+  });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread");
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect(thread.locator(`[data-turn-id="${turns.at(-1)!.id}"]`)).toBeInViewport();
+  await expect.poll(gap).toBeLessThan(3);
+  await expect.poll(() => relay.commands.some(command =>
+    command.type === "get_turn_navigation" && command.archive === true)).toBe(true);
+  const olderBefore = () => relay.commands.find(command => command.type === "get_history" && command.before)?.before;
+  await expect.poll(olderBefore).toBeTruthy();
+  await waitForScrollIdle(page);
+
+  const viewport = (await thread.boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const swipeTowardHistory = async (during?: () => void) => {
+    const x = Math.round(viewport.x + viewport.width * 0.57);
+    const y = Math.round(viewport.y + viewport.height * 0.20);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (let step = 1; step <= 10; step++) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove", touchPoints: [{ x, y: y + step * 36 }],
+      });
+      if (step === 5) during?.();
+    }
+    // Keep this swipe free of fling so each later displacement measures the
+    // reader's next touch while the prior page anchor is still retained.
+    await page.waitForTimeout(65);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+
+  await swipeTowardHistory();
+  await swipeTowardHistory(() => relay.emit(history(String(olderBefore()))));
+  const recentOlder = turns.at(-5)!.id;
+  expect(await thread.locator(`[data-turn-id="${recentOlder}"]`).count()).toBe(1);
+  const beforeNextSwipe = await gap();
+  await swipeTowardHistory();
+  expect(await gap() - beforeNextSwipe).toBeGreaterThan(220);
+
+  const bottom = page.locator(".pane .scroll-bottom-btn");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await bottom.tap();
+    expect(await gap()).toBeLessThan(3);
+    await swipeTowardHistory();
+    expect(await gap()).toBeGreaterThan(220);
+  }
+});
 
 test("side chat scope restores long Claude history atomically at the bottom with a completion spark", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude" });

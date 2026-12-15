@@ -21,11 +21,6 @@ export interface TurnNavigatorHandle {
 export interface TurnNavigatorProps {
   scopeKey: string;
   marks: readonly TurnNavigationMark[];
-  hasOlder: boolean;
-  paged: boolean;
-  loading: boolean;
-  error: boolean;
-  onLoadOlder: () => void;
   onJump: (mark: TurnNavigationMark) => void;
   onPin?: (mark: TurnNavigationMark) => Promise<void>;
   isPinned: (mark: TurnNavigationMark) => boolean;
@@ -33,7 +28,7 @@ export interface TurnNavigatorProps {
   onClose: () => void;
 }
 
-export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOlder, onJump, onPin,
+export function TurnNavigator({ marks, onJump, onPin,
   isPinned, activeId, mobileOpen, onClose, ref }: TurnNavigatorProps & {
     activeId?: string;
     ref?: Ref<TurnNavigatorHandle>;
@@ -52,7 +47,6 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
     && window.matchMedia(TOUCH_RAIL).matches);
   const [touchPhase, setTouchPhase] = useState<TouchPhase>("hidden");
   const [position, setPosition] = useState({ top: 0, height: 0 });
-  const [engaged, setEngaged] = useState(false);
   const [peekId, setPeekId] = useState<string | null>(null);
   const [pinning, setPinning] = useState<string | null>(null);
   const peekIndex = peekId === null ? -1 : marks.findIndex(mark => canonicalTurnId(mark) === peekId);
@@ -61,7 +55,7 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
   const touchHidden = touchVisibility === "hidden";
   const from = Math.max(0, Math.floor(position.top / ROW_HEIGHT));
   const count = position.height ? Math.ceil(position.height / ROW_HEIGHT) + 1 : 0;
-  const older = hasOlder || position.top > 1;
+  const older = position.top > 1;
   const newer = marks.length * ROW_HEIGHT - position.height - position.top > 1;
 
   const changeTouchPhase = useCallback((phase: TouchPhase) => {
@@ -156,12 +150,6 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
   }, [peek, peekIndex, position, touchVisibility]);
 
   useEffect(() => {
-    const browsing = touchInput ? touchVisibility !== "hidden" : engaged;
-    if (paged && browsing && trackRef.current?.clientHeight
-        && marks.length < MAX_VISIBLE && hasOlder && !loading && !error) onLoadOlder();
-  }, [paged, engaged, touchInput, touchVisibility, marks.length, hasOlder, loading, error, onLoadOlder, position.height]);
-
-  useEffect(() => {
     if (!peek && !mobileOpen && touchVisibility !== "active") return;
     const dismiss = (event: PointerEvent) => {
       if (!(event.target instanceof Node) || navRef.current?.contains(event.target)) return;
@@ -205,13 +193,9 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
     hideTouch();
     onClose();
   };
-  const loadOlder = () => { if (paged && hasOlder && !loading && !error) onLoadOlder(); };
   const scroll = (event: UIEvent<HTMLDivElement>) => {
-    const track = event.currentTarget;
-    const towardOlder = track.scrollTop < (previous.current?.top ?? 0);
-    if (towardOlder && track.scrollTop < ROW_HEIGHT * 4) loadOlder();
     if (touchInput && touchLease.current.phase === "active") showTouch("active", TRACK_IDLE_MS);
-    measure(track);
+    measure(event.currentTarget);
   };
   const activate = (event: MouseEvent<HTMLButtonElement>, mark: TurnNavigationMark) => {
     const pointer = gesture.current;
@@ -225,8 +209,7 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
   return <nav ref={navRef} className="turn-navigation" aria-label="会话导航"
     data-touch-phase={touchVisibility} data-mobile-open={mobileOpen}
     aria-hidden={touchHidden || undefined} inert={touchHidden} data-lock-horizontal-swipe
-    onPointerEnter={event => {
-      if (!touchInput && event.pointerType === "mouse") setEngaged(true);
+    onPointerEnter={() => {
       if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
     }}
     onPointerLeave={event => {
@@ -244,11 +227,9 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
     <div className="turn-navigation-strip" data-older={older} data-newer={newer}
       style={{ height: Math.min(MAX_VISIBLE, marks.length) * ROW_HEIGHT - 1 }}>
       <div className="turn-navigation-track" ref={trackRef} onScroll={scroll}
-        onWheel={event => { if (event.deltaY < 0 && event.currentTarget.scrollTop < ROW_HEIGHT * 4) loadOlder(); }}
         onPointerDown={event => {
           gesture.current = { y: event.clientY, touch: event.pointerType === "touch", moved: false };
           if (touchInput) showTouch("active", TRACK_IDLE_MS);
-          else setEngaged(true);
         }}
         onPointerCancel={() => {
           if (gesture.current) gesture.current.moved = true;
@@ -262,7 +243,6 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
             gesture.current.moved = true;
             setPeekId(null);
             if (touchInput) showTouch("active", TRACK_IDLE_MS);
-            if (delta > 0 && event.currentTarget.scrollTop < ROW_HEIGHT * 4) loadOlder();
           }
         }}>
         <div className="turn-navigation-ticks" style={{ height: marks.length * ROW_HEIGHT }}>
@@ -273,21 +253,12 @@ export function TurnNavigator({ marks, hasOlder, paged, loading, error, onLoadOl
                 aria-label={mark.question} aria-current={key === activeId}
                 aria-expanded={key === peekId} data-major={(marks.length - from - index) % 5 === 0}
                 onPointerEnter={event => { if (!touchInput && event.pointerType === "mouse") show(mark); }}
-                onFocus={event => {
-                  if (event.currentTarget.matches(":focus-visible")) {
-                    setEngaged(true);
-                    show(mark);
-                  }
-                }}
+                onFocus={event => { if (event.currentTarget.matches(":focus-visible")) show(mark); }}
                 onClick={event => activate(event, mark)}><span /></button>;
             })}
           </div>
         </div>
       </div>
-      {loading && (!paged || position.top <= ROW_HEIGHT) && <span className="turn-navigation-status" role="status"
-        aria-label="正在准备会话导航"><span className="process-spin" aria-hidden="true" /></span>}
-      {error && (!paged || position.top <= ROW_HEIGHT) && <button type="button" className="turn-navigation-status"
-        aria-label="重试会话导航" title="重试会话导航" onClick={onLoadOlder}><Icon name="refresh" size={14} /></button>}
     </div>
     {peek && <div className="turn-navigation-card" ref={cardRef}>
       <button type="button" className="turn-navigation-copy" onClick={() => jump(peek)}

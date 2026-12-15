@@ -18,7 +18,9 @@ from websockets.asyncio.client import connect
 
 from cc_remote import __version__
 from cc_remote.log import logger
-from cc_remote.protocol import ProtocolError, TURN_NAVIGATION_HEADER, deserialize, serialize
+from cc_remote.protocol import (
+    HISTORY_ARCHIVE_HEADER, ProtocolError, TURN_NAVIGATION_HEADER, deserialize, serialize,
+)
 
 log = logger("cc_remote.wrapper.transport")
 
@@ -142,6 +144,7 @@ class WrapperTransport:
                     "Authorization": f"Bearer {self.token}",
                     "X-CC-Remote-Version": __version__,
                     TURN_NAVIGATION_HEADER: "1",
+                    HISTORY_ARCHIVE_HEADER: "1",
                 }
                 kw: dict = {
                     "additional_headers": headers,

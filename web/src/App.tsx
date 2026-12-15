@@ -56,8 +56,9 @@ import {
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
 import { matchesPinnedTurn, pinnedTurnsShortcut, samePinSource, usePinnedTurns, type PinnedTurn, type PinSource } from "./turn-pins";
-import { matchesNavigationTurn, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
-import { useTurnNavigation, type TurnNavigationResult, type TurnNavigationSource } from "./use-turn-navigation";
+import { matchesNavigationTurn, turnNavigationMark, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
+import { mergeNavigationArchive, useNavigationArchive, useTurnNavigation,
+  type TurnNavigationResult, type TurnNavigationSource } from "./use-turn-navigation";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
 import { Icon } from "./icons";
@@ -251,6 +252,7 @@ import {
   HISTORY_LATEST_PAGE_KEY,
   HISTORY_MORE_PAGE,
   HISTORY_PROVISIONAL_WATCHDOG_MS,
+  conversationTurns,
   historyPageKey,
   summaryHistoryTurns,
 } from "./history-summary";
@@ -382,7 +384,6 @@ const MAX_TERMINAL_HISTORY_REPAIR_ATTEMPTS = 2;
 // persistent column on desktop. So auto-close it after picking a session
 // ONLY on mobile; on desktop keep it open.
 const isMobile = () => window.matchMedia("(max-width: 979px)").matches;
-const NO_NAVIGATION_TURNS: readonly Turn[] = [];
 
 /** Present one account's catalog under the historical engine key used by
  * model pickers. The underlying cache remains profile-keyed, so a missing
@@ -1015,8 +1016,8 @@ export default function App() {
     ), settleCancelledHistoryBrowse, requestOptions);
   }, [settleCancelledHistoryBrowse]);
   const requestTurnNavigation = useCallback((
-    source: TurnNavigationSource, before: string, limit?: number,
-  ): Promise<{ index: TurnNavigationResult; history: History | null }> => {
+    source: TurnNavigationSource, before: string, limit?: number, archive?: boolean,
+  ): Promise<{ index: TurnNavigationResult; history: History | null; archive?: Turn[] }> => {
     const { sid, revision } = source.cacheScope;
     const current = stateRef.current;
     const runtime = current.runtimes[sid];
@@ -1028,12 +1029,13 @@ export default function App() {
     return new Promise(resolve => {
       const id = uuid();
       const pages: TurnNavigationPage[] = [];
-      const finish = (result: { index: TurnNavigationResult; history: History | null }) => {
+      const turns: Turn[] = [];
+      const finish = (result: { index: TurnNavigationResult; history: History | null; archive?: Turn[] }) => {
         window.clearTimeout(timer);
         turnNavigationFrames.current.delete(id);
         resolve(result);
       };
-      const timer = window.setTimeout(() => finish(failure),
+      let timer = window.setTimeout(() => finish(failure),
         limit ? HISTORY_REQUEST_TIMEOUT_MS : 65_000);
       turnNavigationFrames.current.set(id, frame => {
         if (!frame || frame.session_id !== sid || frame.revision !== revision) {
@@ -1048,6 +1050,27 @@ export default function App() {
           finish(failure);
           return;
         }
+        if (archive) {
+          if (frame.status === "archive" && Array.isArray(frame.archive_turns)) {
+            if (stateRef.current.focusedSid !== sid) {
+              finish(failure);
+              return;
+            }
+            turns.push(...conversationTurns(frame.archive_turns));
+            if (frame.archive_wait && !wsRef.current?.sendGetTurnNavigation(
+              sid, revision, before, id, undefined, undefined, true, turns.length,
+            )) {
+              finish(failure);
+              return;
+            }
+            window.clearTimeout(timer);
+            timer = window.setTimeout(() => finish(failure), 23_000);
+          } else if (frame.status === "complete" && frame.archive_total === turns.length
+              && new Set(turns.map(turn => turn.id)).size === turns.length) {
+            finish({ ...failure, archive: turns });
+          } else finish(failure);
+          return;
+        }
         if (frame.status === "page" && frame.page && !limit) pages.push(frame.page);
         else if (frame.status === "complete" && !limit) {
           finish({ index: { status: "ready", pages }, history: null });
@@ -1059,11 +1082,13 @@ export default function App() {
         }
       });
       if (!wsRef.current?.sendGetTurnNavigation(sid, revision, before, id,
-        resolveHistoryCwdHint(historySessionListsRef.current, sid), limit)) finish(failure);
+        resolveHistoryCwdHint(historySessionListsRef.current, sid), limit, archive)) finish(failure);
     });
   }, []);
   const readTurnNavigationIndex = useCallback(async (source: TurnNavigationSource, before: string) =>
     (await requestTurnNavigation(source, before)).index, [requestTurnNavigation]);
+  const readNavigationArchive = useCallback(async (source: TurnNavigationSource, before: string) =>
+    (await requestTurnNavigation(source, before, undefined, true)).archive ?? null, [requestTurnNavigation]);
   const readTurnNavigationPage = useCallback((
     source: TurnNavigationSource, before: string, limit?: number,
   ): Promise<History | null> => {
@@ -1474,19 +1499,13 @@ export default function App() {
     newChatCatalogScopeKey,
   );
   const rt = state.runtimes[focusedSid ?? ""] ?? createRuntime();
-  const chatReadingMemory = useChatReadingMemory(
-    activeScopeKey, focusedSid, rt, state.historyBrowse, dispatch,
-    !state.newChat && !isHistoryRecoveryPending(state.historyRecovery, focusedSid), authed,
-    historyPageCacheScopeKey({ machineId, engine, space, sid: focusedSid ?? "", revision: rt.historyRevision ?? "" }));
-  const historyView = displayHistoryProjection(
+  const baseHistoryView = displayHistoryProjection(
     state.historyRecovery,
     focusedSid,
     rt,
     state.historyBrowse,
     state.retainedHistoryBrowse,
   );
-  const pinSources = useMemo(() => historyView.turns === rt.turns ? rt.turns
-    : [...rt.turns, ...historyView.turns], [historyView.turns, rt.turns]);
   const focusedSession = state.sessions.find(
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
@@ -1513,7 +1532,6 @@ export default function App() {
   const pinSource = useMemo<PinSource | null>(() => visibleParentSid && !visibleParentSid.startsWith("tmp-")
     ? { machine_id: machineId, space, engine: focusedEngine, session_id: visibleParentSid, title: pinSourceTitle }
     : null, [visibleParentSid, machineId, space, focusedEngine, pinSourceTitle]);
-  const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
   const turnNavigationSource = useMemo<TurnNavigationSource | null>(() => {
     if (!authed || pinAccount === undefined || !visibleParentSid || visibleParentSid.startsWith("tmp-")
         || !rt.historyRevision || rt.historyInvalidated) return null;
@@ -1523,18 +1541,65 @@ export default function App() {
       scopeKey, cacheScope, generation: rt.historyGeneration };
   }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
     rt.historyInvalidated, machineId, space, focusedEngine]);
+  const navigationDevice = remoteDevices.find(device => device.machine_id === machineId);
+  const archiveSupported = navigationDevice?.history_archive === true;
+  // A DSH page cursor can denote turn/start, while the rendered row owns the
+  // later user/message id. Prove overlap by a displayed canonical identity.
+  const archiveAnchor = rt.turns.find(turn => turn.prompt || turn.imageRefs?.length
+    || turn.files?.length || turn.detailReasons?.includes("image_deferred")) ?? rt.turns[0];
+  const navigationArchive = useNavigationArchive(
+    appearance.turnNavigation ? turnNavigationSource : null,
+    rt.historyHeadKnown ? archiveAnchor?.historyTurnId ?? archiveAnchor?.id ?? null : null,
+    historyPageCacheRef.current, readNavigationArchive,
+    archiveSupported && state.connState === "connected" && state.wrapperOnline && !baseHistoryView.recovering,
+  );
+  const archive = navigationArchive.turns;
+  const completeTurns = useMemo(() => archive && !baseHistoryView.recovering
+    ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
+      ? rt.turns : [...baseHistoryView.turns, ...rt.turns]) : null,
+  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.turns]);
+  const historyView = completeTurns ? {
+    ...baseHistoryView, turns: completeTurns,
+    hasMore: false, hasNewer: false, browsing: false,
+    oldestId: completeTurns[0]?.id ?? null,
+  } : baseHistoryView;
+  const chatReadingMemory = useChatReadingMemory(
+    activeScopeKey, focusedSid, rt, state.historyBrowse, dispatch,
+    !state.newChat && !isHistoryRecoveryPending(state.historyRecovery, focusedSid), authed,
+    historyPageCacheScopeKey({ machineId, engine, space, sid: focusedSid ?? "", revision: rt.historyRevision ?? "" }),
+    completeTurns,
+  );
+  const pinSources = useMemo(() => completeTurns ?? (historyView.turns === rt.turns ? rt.turns
+    : [...rt.turns, ...historyView.turns]), [completeTurns, historyView.turns, rt.turns]);
+  const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
+  const memoizedMarks = useRef(new WeakMap<Turn, TurnNavigationMark | null>());
+  const archiveMarks = useMemo(() => completeTurns?.flatMap(turn => {
+    let mark = memoizedMarks.current.get(turn);
+    if (mark === undefined) {
+      mark = turnNavigationMark(turn, null);
+      memoizedMarks.current.set(turn, mark);
+    }
+    return mark ?? [];
+  }), [completeTurns]);
   const turnNavigation = useTurnNavigation(turnNavigationSource,
-    appearance.turnNavigation ? rt.turns : NO_NAVIGATION_TURNS,
     rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current,
     readTurnNavigationPage, readTurnNavigationIndex,
-    (appearance.turnNavigation || (!!pinJump && !pinJump.navigating && samePinSource(pinSource, pinJump.pin.source)))
+    !completeTurns && !!pinJump && !pinJump.navigating && samePinSource(pinSource, pinJump.pin.source)
       && state.connState === "connected" && state.wrapperOnline && !historyView.recovering);
   const clearTurnNavigation = turnNavigation.clear;
   const turnNavigationKey = turnNavigationSource?.key;
   const turnNavigationKeyRef = useRef(turnNavigationKey);
   turnNavigationKeyRef.current = turnNavigationKey;
   const canNavigateTurns = appearance.turnNavigation && !!turnNavigationKey
-    && (turnNavigation.marks.length > 1 || (turnNavigation.marks.length === 1 && turnNavigation.hasOlder));
+    && !!archiveMarks && archiveMarks.length > 1;
+  const turnNavigationStatus = visibleParentSid && !visibleParentSid.startsWith("tmp-") && !canNavigateTurns
+    ? !appearance.turnNavigation ? "在外观中开启"
+      : navigationDevice && !archiveSupported ? "请更新此设备的 Wrapper"
+      : archiveMarks || (rt.historyHeadKnown && !rt.turns.length) ? "此会话的可导航问答不足两轮"
+      : !navigationDevice || state.connState !== "connected" || !state.wrapperOnline ? "等待设备连接"
+      : navigationArchive.failed ? "历史索引读取失败，点击重试"
+      : "正在读取完整历史索引"
+    : undefined;
   const [mobileNavigationKey, setMobileNavigationKey] = useState<string | null>(null);
   const closeMobileNavigation = useCallback(() => setMobileNavigationKey(null), []);
   const turnNavigationJump = useRef<object | null>(null);
@@ -5336,7 +5401,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [state.artifact]);
 
-  const revealNavigationMark = async (mark: TurnNavigationMark) => {
+  const revealIndexedTurn = async (mark: TurnNavigationMark) => {
     if (!turnNavigationSource) return;
     const { key, cacheScope, scopeKey, generation } = turnNavigationSource;
     const { sid, revision } = cacheScope;
@@ -5375,10 +5440,8 @@ export default function App() {
     }
   }, [turnNavigationKey, historyView.viewId, historyView.turns]);
   const toggleNavigationPin = async (mark: TurnNavigationMark) => {
-    const key = turnNavigationKey;
-    const turn = pinSources.find(candidate => matchesNavigationTurn(mark, candidate))
-      ?? (await turnNavigation.resolve(mark))?.turn;
-    if (turnNavigationKeyRef.current !== key) return;
+    if (turnNavigationKeyRef.current !== turnNavigationKey) return;
+    const turn = completeTurns?.find(candidate => candidate.id === mark.id);
     if (!turn || !await turnPins.toggle(turn)) {
       dispatch({ type: "command_error", detail: "无法保存置顶问答，请重试。" });
     }
@@ -5389,7 +5452,7 @@ export default function App() {
     if (!mark) return false;
     hidePinnedTurns(true);
     setPinJump(null);
-    void revealNavigationMark(mark);
+    void revealIndexedTurn(mark);
     return true;
   });
   const loadPageForPin = useEffectEvent(() => loadOlderHistoryPage());
@@ -7106,6 +7169,9 @@ export default function App() {
               if (pinsShowing) hidePinnedTurns();
               setMobileNavigationKey(turnNavigationKey);
             } : undefined}
+            turnNavigationStatus={turnNavigationStatus}
+            onRetryTurnNavigation={appearance.turnNavigation && navigationArchive.failed
+              ? navigationArchive.retry : undefined}
             pinnedTurnCount={turnPins.pins.length}
             onOpenViewer={visibleParentSid ? () => openViewer() : undefined}
             onOpenArtifacts={visibleParentSid && state.wrapperOnline ? () => openSessionArtifacts() : undefined}
@@ -7235,15 +7301,15 @@ export default function App() {
               ref={pinnedChatRef}
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={historyView.turns}
-              turnNavigator={canNavigateTurns && turnNavigationKey ? {
+              completeArchive={!!completeTurns}
+              turnNavigator={canNavigateTurns && turnNavigationKey && archiveMarks ? {
                 scopeKey: turnNavigationKey,
-                marks: turnNavigation.marks,
-                hasOlder: turnNavigation.hasOlder,
-                paged: turnNavigation.paged,
-                loading: turnNavigation.loading,
-                error: turnNavigation.error,
-                onLoadOlder: turnNavigation.loadOlder,
-                onJump: mark => void revealNavigationMark(mark),
+                marks: archiveMarks,
+                onJump: mark => {
+                  if (turnNavigationKeyRef.current === turnNavigationKey) {
+                    pinnedChatRef.current?.revealTurn(mark.id);
+                  }
+                },
                 onPin: pinSource && turnPins.ready ? toggleNavigationPin : undefined,
                 isPinned: turnPins.isPinned,
                 mobileOpen: mobileNavigationKey === turnNavigationKey,
@@ -7469,10 +7535,11 @@ export default function App() {
               </Suspense>
             )}
 
+            {/* The navigation archive must not turn old questions into active prompts. */}
             {focusedEngine === "codex" && focusedSid && <Suspense fallback={null}>
               <AsyncQuestionHost key={focusedComposerDraftKey}
                 scope={focusedComposerDraftKey} store={asyncQuestions} turns={rt.turns}
-                historyTurns={historyView.turns}
+                historyTurns={baseHistoryView.turns}
                 pendingReplyId={rt.acceptancePending}
                 enabled={!archivedBrowse && !rt.loading && !historyView.recovering
                   && !rt.pendingQuestion && !activeBtwQuestionVisible}

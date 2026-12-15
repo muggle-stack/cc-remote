@@ -383,10 +383,10 @@ class DshClient:
                 "available": local})
         return {"parentAvailable": bool(rows.get(native, {}).get("agentAvailable")), "entries": entries}
 
-    async def history_snapshot(self, sid: str, *, before_seq=None, through_seq=None, max_messages=12,
-                               query=None, commands=False, deliverables=False) -> dict:
-        native = native_session_id(sid)
-        baseline = await self.rpc("session/projections", {"request": {"sessionId": native}})
+    async def history_baseline(self, sid: str) -> dict:
+        baseline = await self.rpc("session/projections", {"request": {
+            "sessionId": native_session_id(sid),
+        }})
         if baseline is None:
             raise DshError("not_found", "DSH 会话不存在。")
         if isinstance(baseline, dict) and baseline.get("kind") == "migration-required":
@@ -395,6 +395,14 @@ class DshClient:
                 or type(baseline.get("asOfSeq")) is not int or baseline["asOfSeq"] < -1
                 or not isinstance(baseline.get("values"), dict)):
             raise DshError("invalid_history", "DSH 未提供可靠的历史读取边界。")
+        return baseline
+
+    async def history_snapshot(self, sid: str, *, before_seq=None, through_seq=None, max_messages=12,
+                               query=None, commands=False, deliverables=False,
+                               baseline=None, first_turn_seq=None) -> dict:
+        native = native_session_id(sid)
+        if baseline is None:
+            baseline = await self.history_baseline(sid)
         cursor = baseline["asOfSeq"] if through_seq is None else through_seq
         if type(cursor) is not int or not -1 <= cursor <= baseline["asOfSeq"]:
             raise DshError("invalid_history", "DSH 历史读取位置无效。")
@@ -455,6 +463,9 @@ class DshClient:
         # that there is an older turn before offering conversation pagination.
         # One native message is enough in the ordinary case (including the
         # previous turn's terminal); do not load the previous turn's detail.
+        if first_turn_seq is not None and page["records"]:
+            page["hasMore"] = page["hasMore"] and page["records"][0]["event"]["seq"] > first_turn_seq
+            return {**page, "cursor": cursor, "projections": baseline}
         if page["hasMore"]:
             if not page["records"]:
                 raise DshError("invalid_history", "DSH 历史分页未前进。")

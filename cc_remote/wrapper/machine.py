@@ -106,7 +106,7 @@ from cc_remote.codex_profiles import (
 )
 from cc_remote.wrapper import claude_catalog
 from cc_remote.wrapper.history_navigation import (
-    HistoryNavigation, HistoryNavigationUnavailable,
+    HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_metrics import (
@@ -1965,6 +1965,11 @@ class _CodexHistoryProfiles:
     async def turn_events(self, thread_id: str, visible_turn_id: str):
         return await self._reader(thread_id).turn_events(
             thread_id, visible_turn_id)
+
+    async def navigation_archive(self, thread_id: str, rollout: str):
+        profile, native = self._registry.resolve_wire_session_id(thread_id)
+        return await self._reader(thread_id).navigation_archive(
+            thread_id, native, profile.home, rollout)
 
     def turn_detail_source(self, thread_id: str, visible_turn_id: str):
         return self._reader(thread_id).turn_detail_source(
@@ -17758,16 +17763,23 @@ class WrapperMachine:
         if not cmd.client_id:
             return
         sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
+        archive_key = (cmd.route_id, cmd.owner_id, cmd.client_id, cmd.request_id, sid, cmd.revision)
+        if cmd.archive_ack is not None:
+            if cmd.archive:
+                self._history_navigation.acknowledge_archive(archive_key, cmd.archive_ack)
+            return
         envelope = dict(
             sid=sid, session_id=sid, request_id=cmd.request_id,
             revision=cmd.revision, generation=self.instance_id, to=cmd.client_id,
             owner_id=cmd.owner_id,
         )
+        if cmd.archive:
+            envelope["route_id"] = cmd.route_id
         dsh = self._dsh.targets(cmd)
         gemini = self._antigravity.targets(cmd)
-        indexing = cmd.limit is None
+        indexing = cmd.limit is None and not cmd.archive
 
-        async def read_page(before: str, limit: int) -> History:
+        async def read_page(before: str | None, limit: int, detail="summary") -> History:
             if not (dsh or gemini):
                 read = self._read_requested_history if indexing else self._build_requested_history
                 options = {"_index_only": True} if indexing else {}
@@ -17775,7 +17787,7 @@ class WrapperMachine:
                     if self._history_revision(sid) != cmd.revision:
                         raise HistoryNavigationUnavailable
                     history = await read(
-                        sid, before=before, limit=limit, cwd=cmd.cwd, detail="summary",
+                        sid, before=before, limit=limit, cwd=cmd.cwd, detail=detail,
                         _background=True, **options,
                     )
                     # Resuming Claude can append a native record during this
@@ -17786,7 +17798,7 @@ class WrapperMachine:
                         return history
                 return history
             page_cmd = GetHistory(
-                session_id=sid, before=before, limit=limit, detail="summary",
+                session_id=sid, before=before, limit=limit, detail=detail,
                 client_id=cmd.client_id, owner_id=cmd.owner_id,
             )
             if dsh:
@@ -17797,6 +17809,59 @@ class WrapperMachine:
                 page_cmd, publish=False, revision=cmd.revision)
 
         try:
+            if cmd.archive:
+                async def read_full(before, limit):
+                    return await read_page(before, limit, "full")
+
+                async def build():
+                    if dsh:
+                        turns = await self._dsh.navigation_archive(sid)
+                        if turns is not None:
+                            return await asyncio.to_thread(archive_chunks, turns)
+                    ctx = self._ctx_by_sid(sid)
+                    watch = self._watch.get(sid) or {}
+                    if not (dsh or gemini) and (
+                        (ctx is not None and ctx.engine == "codex") or watch.get("engine") == "codex"
+                    ):
+                        rollout = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
+                        if rollout:
+                            turns = await self._codex_history.navigation_archive(sid, rollout)
+                            if turns is not None and any(
+                                cmd.before in (turn.id, turn.clientMsgId) for turn in turns
+                            ):
+                                await self._decorate_chat_media_records(sid, turns, ())
+                                return await asyncio.to_thread(archive_chunks, turns)
+                    turns = await read_navigation_archive(sid, cmd.revision, read_page, read_full)
+                    await self._decorate_chat_media_records(sid, turns, ())
+                    return await asyncio.to_thread(archive_chunks, turns)
+
+                with self._history_navigation.archive_delivery(archive_key[:3]):
+                    chunks = await self._history_navigation.archive(sid, cmd.revision, cmd.owner_id, build)
+                    sent = 0
+                    async with asyncio.timeout(90):
+                        for index, chunk in enumerate(chunks):
+                            if not (dsh or gemini) and self._history_revision(sid) != cmd.revision:
+                                raise HistoryNavigationUnavailable
+                            sent += len(chunk)
+                            more = index + 1 < len(chunks)
+                            frame = TurnNavigation(
+                                **envelope, status="archive", archive_turns=chunk, archive_wait=more,
+                            )
+                            if more:
+                                # A slow mobile receiver can drain the relay
+                                # at its pace while live traffic continues.
+                                with self._history_navigation.expect_archive_ack(archive_key, sent) as ack:
+                                    await self.transport.send(frame)
+                                    async with asyncio.timeout(20):
+                                        await ack
+                            else:
+                                await self.transport.send(frame)
+                    if not (dsh or gemini) and self._history_revision(sid) != cmd.revision:
+                        raise HistoryNavigationUnavailable
+                    await self.transport.send(TurnNavigation(
+                        **envelope, status="complete", archive_total=sent,
+                    ))
+                return
             if cmd.limit is not None:
                 history = await read_page(cmd.before, cmd.limit)
                 if history.revision != cmd.revision or not history.authoritative or history.error:
@@ -40694,12 +40759,15 @@ class WrapperMachine:
         return {"prompt": prompt, "files": files}
 
     async def _decorate_chat_media_history(self, sid, history):
+        await self._decorate_chat_media_records(sid, history.turns, history.events)
+
+    async def _decorate_chat_media_records(self, sid, turns, events):
         def projections():
-            for turn in history.turns:
+            for turn in turns:
                 original, identifiers, _ = split_chat_media_prompt(turn.prompt or "")
                 if identifiers:
                     yield turn, original, identifiers
-            for event in history.events:
+            for event in events:
                 if event.get("type") == "user_msg":
                     original, identifiers, _ = split_chat_media_prompt(event.get("prompt") or "")
                     if identifiers:
