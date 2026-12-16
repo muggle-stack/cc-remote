@@ -4893,6 +4893,81 @@ for (const relative of [false, true]) {
   });
 }
 
+test("iOS video download can cancel, retry, and share the same file twice", async ({ page }) => {
+  const path = "/tmp/下载示例.mp4";
+  const mediaId = "d".repeat(32);
+  const bytes = readFileSync(new URL("../../tests/fixtures/video-preview.mp4", import.meta.url));
+  const relay = await mockRightPanelRelay(page, {
+    retained: false,
+    seedTurns: [{ id: "video", prompt: "查看视频", done: true,
+      blocks: [{ kind: "text", message_id: "video-answer", channel: "final", done: true,
+        text: `[视频](<${path}>)` }] }],
+  });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "iPhone" });
+    Object.defineProperty(navigator, "canShare", { value: () => true });
+    Object.defineProperty(navigator, "share", { value: async ({ files }: ShareData) => {
+      const file = files![0];
+      const body = new Uint8Array(await file.arrayBuffer());
+      const shares = JSON.parse(document.body.dataset.shares ?? "[]");
+      shares.push([file.name, file.type, file.size, body.slice(0, 12).join(",")]);
+      document.body.dataset.shares = JSON.stringify(shares);
+      throw new DOMException("dismissed", shares.length === 1 ? "AbortError" : "NotAllowedError");
+    } });
+  });
+  let requests = 0;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/media/**", async route => {
+    if (route.request().url().endsWith("?download=1")) {
+      requests++;
+      if (requests === 1) await pending;
+      if (requests === 2) return route.fulfill({ status: 503 });
+      if (requests === 3) return route.fulfill({ contentType: "video/mp4", body: bytes.subarray(0, 20) });
+    }
+    return route.fulfill({ contentType: "video/mp4", body: bytes });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
+  await expect.poll(() => relay.commands.some(c => c.type === "get_file_preview")).toBe(true);
+  const open = relay.commands.find(c => c.type === "get_file_preview")!;
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(open.request_id),
+    path, format: "video", media_id: mediaId, size: bytes.length, mtime_ns: "1" });
+  const video = page.locator(".artifact-video-stage video");
+  const footer = page.locator(".artifact-video-footer");
+  await expect.poll(() => video.evaluate(v => (v as HTMLVideoElement).videoWidth)).toBeGreaterThan(0);
+  const start = footer.getByRole("link", { name: "下载视频" });
+  // Sample the player after the sheet's entry transform has settled.
+  await page.locator(".artifact-panel:visible").evaluate(panel =>
+    Promise.all(panel.getAnimations().map(animation => animation.finished)).then(() => undefined));
+  const position = await video.boundingBox();
+  await start.evaluate(el => { (el as HTMLElement).click(); (el as HTMLElement).click(); });
+  await expect(footer).toContainText("正在连接");
+  expect(await video.boundingBox()).toEqual(position);
+  await expect.poll(() => requests).toBe(1);
+  await footer.getByRole("button", { name: "取消" }).click();
+  await expect(start).toBeVisible();
+  release();
+  await start.click();
+  const retry = footer.getByRole("button", { name: "重试" });
+  await expect(footer.getByRole("alert")).toBeVisible();
+  await retry.click();
+  await expect.poll(() => requests).toBe(3);
+  await expect(footer.getByRole("alert")).toBeVisible();
+  await retry.click();
+  const share = footer.getByRole("button", { name: "保存或分享" });
+  await expect(share).toBeVisible();
+  await share.click();
+  await expect(share).toBeEnabled();
+  await share.click();
+  const save = footer.getByRole("link", { name: "保存视频" });
+  await expect(save).toHaveAttribute("href", /^blob:/);
+  const record = ["下载示例.mp4", "video/mp4", bytes.length, bytes.subarray(0, 12).join(",")];
+  expect(await page.evaluate(() => JSON.parse(document.body.dataset.shares!))).toEqual([record, record]);
+  expect(requests).toBe(4);
+  expect(await video.boundingBox()).toEqual(position);
+});
+
 test("cross-device video preview plays and downloads from the selected device", async ({ page }) => {
   const path = "/Users/example/Deliverables/clip.mp4";
   const mediaId = "b".repeat(32);

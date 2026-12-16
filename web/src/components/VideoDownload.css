@@ -1,0 +1,24 @@
+/* Reserve one stable footer in every state, including compact landscape. */
+.artifact-video-stage:has(.video-download) video { max-height:calc(100% - 100px); }
+.artifact-video-footer.video-download { height:84px; align-items:flex-start; font-variant-numeric:tabular-nums; }
+.video-download > :is(a,span) { min-height:42px; display:inline-flex; align-items:center; }
+.video-transfer,.video-download-row { width:100%; }
+.video-download-row,.video-transfer-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.video-download-row { min-height:44px; font-size:14px; font-weight:600; color:var(--text); }
+.video-download-row > span,.video-download-row button,.video-download-row .video-save {
+  display:inline-flex; align-items:center; gap:7px;
+}
+.video-download-row > span > svg,.video-download-row b { color:var(--accent-ink); }
+.video-download-row [role=alert],.video-download-row [role=alert] > svg { color:var(--danger); }
+.video-download-row small,.video-transfer-meta { font-size:12px; line-height:18px; font-weight:450; color:color-mix(in srgb,var(--dim) 76%,var(--text)); }
+.video-download-row small { display:block; }
+.video-download-row button,.video-download-row .video-save {
+  padding:6px 14px; border-radius:16px; border:1px solid var(--border-strong);
+  min-height:38px; font-size:13px; font-weight:550; white-space:nowrap;
+}
+.video-download-row button:disabled { opacity:.65; }
+.video-download-row .video-save { background:var(--accent-ink); color:var(--bg); border-radius:12px; text-decoration:none; }
+.video-transfer progress { display:block; appearance:none; height:5px; width:100%; border:none; border-radius:4px; background:var(--border-strong); margin:6px 0; overflow:hidden; }
+.video-transfer progress::-webkit-progress-bar { background:var(--border-strong); }
+.video-transfer progress::-webkit-progress-value { background:var(--accent-ink); border-radius:4px; }
+.video-transfer progress:indeterminate { opacity:.7; }
