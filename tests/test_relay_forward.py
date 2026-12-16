@@ -220,11 +220,26 @@ def test_relay_overwrites_untrusted_client_hello_route_id():
             ws, owner_id="authenticated-owner"))
         await asyncio.wait_for(wrapper.received.wait(), 1)
 
-        assert wrapper.message["route_id"] != "attacker-chosen"
-        assert wrapper.message["route_id"] == hub._clients["same"].route_id
-        assert wrapper.message["owner_id"] == "authenticated-owner"
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        try:
+            route_id = hub._clients["same"].route_id
+            assert route_id != "attacker-chosen"
+            assert wrapper.message["route_id"] == route_id
+            assert wrapper.message["owner_id"] == "authenticated-owner"
+            # After a Wrapper reconnect, a still-open browser socket sends
+            # Hello again. Its replay must stay pinned to that same socket.
+            wrapper.received.clear()
+            await ws.incoming.put(serialize(Hello(
+                role="client", client_id="spoofed-client", route_id="spoofed-route",
+                owner_id="spoofed-owner", cursors={"s1": 3},
+            )))
+            await asyncio.wait_for(wrapper.received.wait(), 1)
+            assert wrapper.message["client_id"] == "same"
+            assert wrapper.message["route_id"] == route_id
+            assert wrapper.message["owner_id"] == "authenticated-owner"
+            assert wrapper.message["cursors"] == {"s1": 3}
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
 

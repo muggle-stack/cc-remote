@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from cc_remote.protocol import (
-    AnswerQuestion, GetContext, Interrupt, NewSession, OpenBtw, Ping, Query, SetEffort,
+    AnswerQuestion, Delta, GetContext, Hello, Interrupt, NewSession, OpenBtw, Ping, Query, SetEffort,
     SwitchSession, serialize,
 )
 from cc_remote.wrapper.command_scheduler import CommandScheduler
@@ -19,6 +19,67 @@ from tests.test_multisession import _mk_ctx, _mk_machine
 def _query(sid="b", cmd_id="send"):
     return Query(sid=sid, prompt="private prompt", msg_id=f"msg-{cmd_id}",
                  client_id="browser", cmd_id=cmd_id)
+
+
+def test_blocked_hello_allows_other_client_to_switch_and_keeps_replay_order(monkeypatch):
+    async def run():
+        machine, transport = _mk_machine()
+        fresh = _mk_ctx("fresh", "fresh")
+        replayed = _mk_ctx("replayed", "replayed")
+        target = _mk_ctx("target", "target")
+        machine.sessions = {ctx.key: ctx for ctx in (fresh, replayed, target)}
+        machine.focused_sid = replayed.key
+        replayed.buffer.append(Delta(
+            message_id="answer", text="missed tail", sid=replayed.key,
+            seq=replayed.next_seq(),
+        ))
+        replay_started, release_replay, switch_acked = (asyncio.Event() for _ in range(3))
+        write = transport.send
+
+        async def send(frame):
+            await write(frame)
+            if frame.type == "replay_start" and frame.route_id == "resuming-socket":
+                replay_started.set()
+                await release_replay.wait()
+            if frame.type == "command_ack" and frame.cmd_id == "switch-other":
+                switch_acked.set()
+
+        monkeypatch.setattr(transport, "send", send)
+        hello = Hello(
+            role="client", client_id="resuming-client", route_id="resuming-socket",
+            cursors={replayed.key: 0}, generations={replayed.key: machine.instance_id},
+        )
+        try:
+            # A slow account scan can hold this lock while both clients work.
+            async with machine._codex_task_sync_lock:
+                await machine._dispatch_incoming_command(hello)
+                await asyncio.wait_for(replay_started.wait(), 2)
+                await machine._dispatch_incoming_command(hello.model_copy())
+                await machine._dispatch_incoming_command(SwitchSession(
+                    session_id=target.key, client_id="other-client", cmd_id="switch-other",
+                ))
+                await asyncio.wait_for(switch_acked.wait(), 2)
+                assert machine.focused_sid == target.key
+                assert not any(frame.type == "replay_end" for frame in transport.sent)
+                # The repeated Hello on the same connection has not started.
+                assert sum(frame.type == "snapshot" and frame.sid == fresh.key
+                           for frame in transport.sent) == 1
+            release_replay.set()
+            await asyncio.wait_for(machine._command_scheduler.drain(), 2)
+        finally:
+            release_replay.set()
+            await machine._command_scheduler.close()
+
+        routed = [frame for frame in transport.sent if frame.to == "resuming-client"
+                  and frame.sid in {fresh.key, replayed.key}
+                  and frame.type in {"snapshot", "replay_start", "delta", "replay_end"}]
+        assert [frame.type for frame in routed] == [
+            "snapshot", "replay_start", "delta", "replay_end",
+            "snapshot", "replay_start", "delta", "replay_end",
+        ]
+        assert all(frame.route_id == "resuming-socket" for frame in routed)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("slow_command", [

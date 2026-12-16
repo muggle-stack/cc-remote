@@ -239,9 +239,10 @@ async def test_wrapper_sync_routes_activity_and_never_reopens_idle(tmp_path, mon
     monkeypatch.setattr(machine, "_codex_profile_for_ctx", lambda _: SimpleNamespace(home=tmp_path))
     await machine._refresh_codex_background_processes()
     frames = [frame for frame in transport.sent if frame.type == "background_process_sync"]
-    assert len(frames) == 1
+    assert len(frames) == 2
     assert next(frame for frame in frames if frame.sid == sid).items[0].title == "Background verification"
-    assert other.codex_background_processes == {}, "a first empty read needs no live broadcast"
+    assert next(frame for frame in frames if frame.sid == other_sid).items == []
+    assert other.codex_background_processes == {}
     assert all(frame.type == "background_process_sync" for frame in transport.sent)
     assert current.state == other.state == "idle"
     transport.sent.clear()
@@ -273,7 +274,8 @@ async def test_side_chat_seeds_background_tasks_and_recovers_its_accepted_callba
     item_id = f"async-task:{key}"
 
     await machine._refresh_codex_background_processes()
-    snapshot, = (frame for frame in transport.sent if frame.type == "background_process_sync")
+    snapshot, = (frame for frame in transport.sent
+                 if frame.type == "background_process_sync" and frame.sid == side.key)
     assert snapshot.sid == side.key and snapshot.owner_id == side.owner_client_id
     assert [(item.item_id, item.status) for item in snapshot.items] == [(item_id, "running")]
 
@@ -436,7 +438,7 @@ async def test_activity_read_cannot_apply_to_replaced_session(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_hello_reseeds_current_activity_even_after_replay_tail(tmp_path, monkeypatch):
+async def test_hello_reseeds_activity_then_refreshes_it_off_the_replay_path(tmp_path, monkeypatch):
     from cc_remote.protocol import Hello
     sid = str(uuid4())
     store, key = task(tmp_path, sid)
@@ -446,19 +448,35 @@ async def test_hello_reseeds_current_activity_even_after_replay_tail(tmp_path, m
     machine.sessions[sid] = ctx
     monkeypatch.setattr(machine, "_codex_profile_for_ctx", lambda _: SimpleNamespace(home=tmp_path))
     await machine._refresh_codex_background_processes()
-    for delivered in (False, True):
-        if delivered:
-            store.update(key, state="completed", delivery="delivered")
-        transport.sent.clear()
-        await machine._handle_client_hello(Hello(
-            role="client", client_id="fresh-browser", route_id="fresh-route",
-            cursors={sid: ctx.buffer.tail_seq}, generations={sid: machine.instance_id}))
-        seeds = [frame for frame in transport.sent if frame.type == "background_process_sync"
-                 and frame.to == "fresh-browser"]
-        assert len(seeds) == 1
-        assert len(seeds[0].items) == (0 if delivered else 1)
-        assert seeds[0].seq is None and seeds[0].route_id == "fresh-route"
+    store.update(key, state="completed", delivery="delivered")
+    transport.sent.clear()
+    cleared = asyncio.Event()
+    write = transport.send
+
+    async def send(frame):
+        await write(frame)
+        if frame.type == "background_process_sync" and frame.sid == sid and not frame.items:
+            cleared.set()
+
+    monkeypatch.setattr(transport, "send", send)
+    watcher = asyncio.create_task(machine._watch_codex_background_processes())
+    try:
+        async with machine._codex_task_sync_lock:
+            await asyncio.wait_for(machine._handle_client_hello(Hello(
+                role="client", client_id="fresh-browser", route_id="fresh-route",
+                cursors={sid: ctx.buffer.tail_seq}, generations={sid: machine.instance_id},
+            )), 2)
+            seed, = (frame for frame in transport.sent if frame.type == "background_process_sync"
+                     and frame.to == "fresh-browser")
+            assert [item.item_id for item in seed.items] == [f"async-task:{key}"]
+            assert seed.seq is None and seed.route_id == "fresh-route"
+            assert not cleared.is_set()
+        await asyncio.wait_for(cleared.wait(), 2)
+        assert ctx.codex_background_processes == {}
         assert ctx.state == "idle"
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 @pytest.mark.parametrize("live_detail", [False, True])

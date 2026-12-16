@@ -2467,6 +2467,7 @@ class WrapperMachine:
         self._work_schedule_runs: set[asyncio.Task] = set()
         self._codex_watch_lock = asyncio.Lock()
         self._codex_task_sync_lock = asyncio.Lock()
+        self._codex_task_refresh_requested = asyncio.Event()
         self._codex_task_read_errors: set[Path] = set()
         self._codex_agent_read_errors: set[Path] = set()
         self._codex_agent_activity: dict[Path, object] = {}
@@ -7261,15 +7262,26 @@ class WrapperMachine:
                         ctx.codex_background_scope = scope
                         if replacement != previous:
                             ctx.codex_background_processes = replacement
-                            # A first empty read needs no live transition. Hello
-                            # and focus still seed the authoritative level.
-                            if previous is not None or replacement:
-                                await self._emit_locked(ctx, self._background_process_sync(ctx))
+                            # A reconnect may have already painted retained
+                            # tasks. The first verified empty level clears them.
+                            await self._emit_locked(ctx, self._background_process_sync(ctx))
                     if tasks:
                         # A callback can start while the Wrapper is offline or
                         # before the fresh proxy subscribes. Activity alone does
                         # not reopen a turn: recovery proves its exact native ID.
                         await self._recover_unleased_codex_callback(ctx, ctx.key)
+
+    async def _watch_codex_background_processes(self) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(self._codex_task_refresh_requested.wait(), timeout=1.5)
+            except TimeoutError:
+                pass
+            self._codex_task_refresh_requested.clear()
+            try:
+                await self._refresh_codex_background_processes()
+            except Exception:
+                log.exception("Codex background process refresh failed")
 
     async def _publish_claude_background_processes(
         self, ctx: SessionContext,
@@ -9685,6 +9697,7 @@ class WrapperMachine:
         # incompatible SDK must not prevent the wrapper from accepting a subsequent
         # `new_session(engine="codex")` command.
         await self.transport.start()
+        codex_background_watch = None
         try:
             configured_bootstrap_sid = self.cfg.resume_session_id or None
             persisted_bootstrap_state = (
@@ -9784,6 +9797,7 @@ class WrapperMachine:
                 await self._on_transport_connected()
 
             self._watch_task = asyncio.create_task(self._watch_loop())
+            codex_background_watch = asyncio.create_task(self._watch_codex_background_processes())
             if self._session_messages is not None:
                 await self._session_messages.start()
             await self._local_control.start()
@@ -9794,6 +9808,9 @@ class WrapperMachine:
                 await self._dispatch_incoming_command(cmd)
             await self._command_scheduler.drain()
         finally:
+            if codex_background_watch is not None:
+                codex_background_watch.cancel()
+                await asyncio.gather(codex_background_watch, return_exceptions=True)
             await self._ui_updates.close()
             if self._session_messages is not None:
                 await self._session_messages.close()
@@ -12410,6 +12427,7 @@ class WrapperMachine:
         target = (getattr(cmd, "session_id", None)
                   or getattr(cmd, "sid", None))
         urgent = cmd.type in {"ping", "answer_question"}
+        replay = cmd.type == "hello"
         # Mutations/focus changes retain their single ordered lane. Explicitly
         # addressed query/context/stop commands only wait for that session's
         # earlier handlers, including a cold SwitchSession. A legacy command
@@ -12419,11 +12437,11 @@ class WrapperMachine:
         if creation:
             target = None
         directory_action = cmd.type in {"prepare_directory_action", "run_directory_action"}
-        serial = not urgent and not directory_action and not (
+        serial = not (urgent or replay or directory_action) and not (
             target and cmd.type in {"query", "steer", "get_context", "interrupt"})
         await self._command_scheduler.submit(
             cmd, target=target, serial=serial,
-            barrier=not target and not creation and not urgent and not directory_action,
+            barrier=not target and not (creation or urgent or replay or directory_action),
             urgent=urgent,
         )
 
@@ -12983,24 +13001,22 @@ class WrapperMachine:
         # sids it already knows and receives only seq > cursor from those rings.
         # This restores live tail loss without reviving the old all-session replay
         # flood. A concurrent turn may re-key sessions across the awaits below.
-        await self._refresh_codex_background_processes()
+        self._codex_task_refresh_requested.set()
         supplied_cursors = getattr(cmd, "cursors", None)
         cursors = dict(supplied_cursors) if isinstance(supplied_cursors, dict) else {}
         supplied_generations = getattr(cmd, "generations", None)
         generations = (dict(supplied_generations)
                        if isinstance(supplied_generations, dict) else {})
-        # Side-chat existence is durable for this wrapper generation but is not
-        # narrative history. Publish its complete owner-scoped catalog even for
-        # a cursor-less page reload, before any fork Snapshot can be considered.
-        await self._send_btw_sync(cmd)
         # Compatibility for the TUI/live scripts that predate per-session cursor
-        # maps. It is necessarily scoped to the wrapper's focused session.
+        # maps: capture the focus before yielding to concurrent switches.
         legacy_cursor = getattr(cmd, "last_seq", None)
         focused = self._focused_ctx()
         if not cursors and isinstance(legacy_cursor, int) and focused is not None:
             focused_id = self._ctx_wire_sid(focused) or focused.key
             if focused_id:
                 cursors[focused_id] = legacy_cursor
+        # Publish the owner-scoped side-chat catalog before session snapshots.
+        await self._send_btw_sync(cmd)
         for old_key in list(cursors):
             alias = self._session_aliases.get(old_key)
             if alias is None:
@@ -13026,8 +13042,10 @@ class WrapperMachine:
             # enqueueing every private ring can exceed the relay client queue.
             if ctx.btw:
                 continue
-            sid = self._ctx_wire_sid(ctx) or key
             async with ctx.emit_lock:
+                if not self._is_resident_context(ctx):
+                    continue
+                sid = self._ctx_wire_sid(ctx) or key
                 # A sleeping timeout task must not let Hello revive an already
                 # expired prompt. The original monotonic deadline decides the
                 # race under the same lock used by answers and close events.
@@ -15228,7 +15246,6 @@ class WrapperMachine:
                 await self._poll_watches_once()
                 await self._poll_codex_sidebar_archive_states()
                 await self._refresh_timed_tasks()
-                await self._refresh_codex_background_processes()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -22704,7 +22721,8 @@ class WrapperMachine:
         # spawn/resume a model session just to determine whether it is writable.
         await self._refresh_btw_availability(ctx)
 
-        await self._refresh_codex_background_processes([ctx])
+        if ctx.engine == "codex":
+            self._codex_task_refresh_requested.set()
 
         async def send(message) -> None:
             await self.transport.send(message.model_copy(
@@ -30839,7 +30857,8 @@ class WrapperMachine:
             session_id=ctx.key or self.focused_sid or sid, cwd=ctx.cwd)
         await self._emit(ctx, focus)
         cached_responses = [snap, focus] if snap is not None else [focus]
-        await self._refresh_codex_background_processes([ctx])
+        if ctx.engine == "codex":
+            self._codex_task_refresh_requested.set()
         async with ctx.emit_lock:
             if ctx.engine == "claude" or ctx.codex_background_processes is not None:
                 # Seed the current level on focus. An empty snapshot clears
