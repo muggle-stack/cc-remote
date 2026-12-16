@@ -64,6 +64,43 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_native_archive_keeps_task_receipts_between_complete_answers(tmp_path):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+
+    def receipt(item_id, state, *, namespace="cc_remote_tasks"):
+        return {
+            "type": "functionCallOutput", "id": item_id,
+            "namespace": namespace, "name": "task_result",
+            "output": json.dumps({
+                "task_id": "01a278b6-dccb-7850-85bc-b71422c5af79",
+                "state": state, "title": "Verify archive", "output": "PRIVATE_TASK_OUTPUT",
+            }),
+        }
+
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "Inspect"}]},
+        {"id": "answer-a", "type": "agentMessage", "phase": "final_answer", "text": "Before"},
+        receipt("running", "running"),
+        receipt("completed", "completed"),
+        receipt("foreign", "completed", namespace="other"),
+        receipt("failed", "failed"),
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "After"},
+    ])
+    reader = CodexOfficialHistory(tool_result_max=1024)
+    try:
+        turn, = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+        assert [block.get("message_id") or block.get("item_id") for block in turn.blocks] == [
+            "answer-a", "completed", "failed", "answer-b",
+        ]
+        assert [block["status"] for block in turn.blocks[1:3]] == ["succeeded", "failed"]
+        assert "PRIVATE_TASK_OUTPUT" not in turn.model_dump_json()
+        assert "PRIVATE_TASK_OUTPUT" not in json.dumps(reader.summary_events("wire", turn.id))
+    finally:
+        await reader.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("indexed", [False, True])
 async def test_native_archive_recovers_goal_objective_without_duplicating_resume(tmp_path, indexed):
     rollout = tmp_path / "session.jsonl"
@@ -134,7 +171,7 @@ async def test_native_archive_recovers_goal_objective_without_duplicating_resume
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted"])
+@pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted", "envelope-only"])
 async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_path, monkeypatch, mode):
     rollout = tmp_path / "session.jsonl"
 
@@ -195,6 +232,11 @@ async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_pa
             raise CodexRpcRejected("method not found", code=-32601)
         if mode == "empty":
             return {"data": []}
+        if mode == "envelope-only":
+            return {"data": [
+                {"turnId": "task", "item": user("user-a", "first")},
+                {"turnId": "task", "item": user("user-b", "steer")},
+            ]}
         return {"data": [{"turnId": "new-task", "item": user("new-user", "latest")}]}
 
     reader = CodexOfficialHistory(1024, rpc=rpc)

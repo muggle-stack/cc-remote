@@ -9,9 +9,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
+from cc_remote.task_store import TASK_SERVER, parse_task_receipt
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends,
 )
+from cc_remote.wrapper.sanitize import bounded_text
 
 
 _Row = TypeVar("_Row")
@@ -152,9 +154,11 @@ def read_codex_navigation(
                 FROM thread_items
                 WHERE thread_id=? AND (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
                     OR CASE WHEN item_type='functionCallOutput' THEN
-                        json_extract(item_json, '$.namespace')='codex_app'
-                        AND json_extract(item_json, '$.name') IN
-                            ('create_thread', 'send_message_to_thread', 'handoff_thread')
+                        (json_extract(item_json, '$.namespace')='codex_app'
+                         AND json_extract(item_json, '$.name') IN
+                             ('create_thread', 'send_message_to_thread', 'handoff_thread'))
+                        OR (json_extract(item_json, '$.namespace')='cc_remote_tasks'
+                            AND json_extract(item_json, '$.name')='task_result')
                     ELSE 0 END)
                 ORDER BY rollout_ordinal
                 """, (native_id,),
@@ -177,6 +181,16 @@ def read_codex_navigation(
                             "_archive_images": any(p.get("type") in {"image", "localImage"} for p in content)}
                 elif item_type == "agentMessage" and not isinstance(item.get("text"), str):
                     return None
+                elif item_type == "functionCallOutput" and item.get("namespace") == TASK_SERVER:
+                    receipt = parse_task_receipt(item)
+                    if receipt is None:
+                        continue
+                    title, _ = bounded_text(receipt.get("title"), 120)
+                    # Keep the native boundary and its label without retaining
+                    # a session's worth of command output in the archive reader.
+                    item["output"] = json.dumps({
+                        "task_id": receipt["task_id"], "state": receipt["state"], "title": title,
+                    })
                 native["items"].append(item)
             if (any(turn["anchors"] for turn in turns.values())
                     or not history_source_extends(source, HistorySourceFingerprint.capture(rollout))):

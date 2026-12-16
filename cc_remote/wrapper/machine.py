@@ -18626,17 +18626,26 @@ class WrapperMachine:
                     return await send(
                         error="详细过程暂时不可用，请稍后重试")
 
+            # During a steer the official item projection can already contain
+            # the user boundary while still omitting the segment's work. Like
+            # missing official items, this envelope alone is not a complete
+            # detail projection when an exact, local segment can be read.
+            envelope_only = rows is not None and all(
+                event.get("type") in {"user_msg", "turn_binding", "turn_end", "error"}
+                for event in rows
+            )
+            if (codex_rollout and raw_before is None
+                    and (envelope_only or (rows is None and archive is not None))):
+                try:
+                    detail = await read_archived_codex_detail(codex_rollout)
+                    if detail is not None:
+                        return detail
+                except CodexDetailCursorExpired:
+                    return await send(
+                        error="详细过程已更新，请重新加载该轮", reset_required=True)
+                except (OSError, ValueError):
+                    pass
             if rows is None and archive is not None:
-                if codex_rollout and raw_before is None:
-                    try:
-                        detail = await read_archived_codex_detail(codex_rollout)
-                        if detail is not None:
-                            return detail
-                    except CodexDetailCursorExpired:
-                        return await send(
-                            error="详细过程已更新，请重新加载该轮", reset_required=True)
-                    except (OSError, ValueError):
-                        pass
                 return await send(error="详细过程暂时不可用，请稍后重试")
             if rows is None and missing_locator and self._history_index is None:
                 # A compatibility page can still have a source-bound detail

@@ -2,6 +2,11 @@ import type { Engine } from "./protocol";
 import type { Block, ProcessBlock, TextBlock, Turn } from "./domain/conversation";
 import { isSyntheticReturnReceipt } from "./agent-returns.ts";
 
+export function isCodexTaskReceipt(block: Block): block is ProcessBlock {
+  return block.kind === "process" && block.processKind === "task"
+    && block.server === "cc_remote_tasks" && block.tool === "task_result" && block.phase === "end";
+}
+
 export function generatedImageIdentity(block: ProcessBlock): string {
   const ref = block.input?.history_image as { image_id?: unknown } | undefined;
   return typeof ref?.image_id === "string" ? ref.image_id : block.item_id;

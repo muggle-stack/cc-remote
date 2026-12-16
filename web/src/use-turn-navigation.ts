@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Turn } from "./domain/conversation";
+import type { TextBlock, Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
 import type { HistoryPageCache, HistoryPageCacheScope } from "./history-page-cache";
 import { mergeHistoryPageCopies } from "./history-merge";
@@ -28,7 +28,7 @@ function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean 
 
 function archivePageKey(source: TurnNavigationSource): string {
   // Older Codex archives omitted generated images and recovered Goal prompts.
-  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v3" : "complete-navigation";
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v4" : "complete-navigation";
   return `${prefix}:${source.key}`;
 }
 
@@ -151,6 +151,14 @@ export function useNavigationArchive(
   };
 }
 
+function completeFinalAnswers(original: Turn, merged: Turn): TextBlock[] {
+  const answers = original.blocks.filter((block): block is TextBlock =>
+    block.kind === "text" && block.channel === "final");
+  const ids = new Set(answers.map(block => block.message_id));
+  return merged.blocks.every(block =>
+    block.kind !== "text" || block.channel !== "final" || ids.has(block.message_id)) ? answers : [];
+}
+
 /** Preserve native order and let live lifecycle/detail enrich archived rows. */
 export function mergeNavigationArchive(
   archive: readonly Turn[], current: readonly Turn[],
@@ -160,7 +168,9 @@ export function mergeNavigationArchive(
   const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
     ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
     : turn);
-  return mergeHistoryPageCopies([...readable, ...current], "first").flatMap(turn => {
+  return mergeHistoryPageCopies([...readable, ...current], "first", {
+    preserveCodexReceiptOrder: true,
+  }).flatMap(turn => {
     if (!turn) return [];
     const original = exact.get(canonicalTurnId(turn));
     if (!original || !turn.done || turn.detailLoaded || !turn.detailReasons) return [turn];
@@ -168,16 +178,18 @@ export function mergeNavigationArchive(
       && !original.detailReasons?.includes("prompt_truncated");
     const archivedAnswer = turn.detailReasons.includes("answer_truncated") && original.done
       && !original.detailReasons?.includes("answer_truncated")
-      ? original.blocks.filter(block => block.kind === "text" && block.channel === "final") : [];
+      ? completeFinalAnswers(original, turn) : [];
+    const answersById = new Map(archivedAnswer.map(block => [block.message_id, block.text]));
     const restoreAnswer = archivedAnswer.length > 0 && archivedAnswer.every(block => block.done);
     if (!restorePrompt && !restoreAnswer) return [turn];
     return [{
       ...turn,
       prompt: restorePrompt ? original.prompt : turn.prompt,
       blocks: restoreAnswer
-        ? [...turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final"),
-          ...archivedAnswer]
-        : turn.blocks,
+        ? turn.blocks.map(block => {
+          const text = block.kind === "text" ? answersById.get(block.message_id) : undefined;
+          return block.kind === "text" && text != null ? { ...block, text } : block;
+        }) : turn.blocks,
       detailReasons: turn.detailReasons.filter(reason =>
         !(restorePrompt && reason === "prompt_truncated")
         && !(restoreAnswer && reason === "answer_truncated")),

@@ -98,7 +98,8 @@ from cc_remote.wrapper.history_responses import response_process_summaries
 # v60 removes human aliases from synthetic Codex callback anchors.
 # v61 rebuilds Codex summary pages that mislabeled omitted task results.
 # v62 reconnects Claude manual compactions and parallel tool results in history.
-_SCHEMA_VERSION = 62
+# v63 invalidates persisted Codex navigation after adding native task receipts.
+_SCHEMA_VERSION = 63
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
