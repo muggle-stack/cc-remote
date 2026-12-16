@@ -103,6 +103,8 @@ _SCHEMA_VERSION = 63
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+_CODEX_READOUT_MAX_BYTES = 64 * 1024 * 1024
+_CODEX_READOUT_MAX_ROWS = 128
 _SUMMARY_PROMPT_MAX_CHARS = 128 * 1024
 _SUMMARY_TEXT_MAX_CHARS = 256 * 1024
 _SUMMARY_LIVE_TEXT_MAX_CHARS = 64 * 1024
@@ -1686,6 +1688,17 @@ class HistoryIndexStore:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS codex_history_readouts (
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    stamp TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    PRIMARY KEY (session_id, kind)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS history_turn_details (
                     session_id TEXT NOT NULL,
                     engine TEXT NOT NULL,
@@ -1840,6 +1853,7 @@ class HistoryIndexStore:
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
             if current != _SCHEMA_VERSION:
+                connection.execute("DELETE FROM codex_history_readouts")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:
             os.chmod(self.path, 0o600)
@@ -3026,11 +3040,56 @@ class HistoryIndexStore:
             entries -= 1
             total_bytes -= int(victim["payload_bytes"])
 
+    def get_codex_readout(
+        self, session_id: str, kind: str, stamp: str | None = None,
+    ) -> tuple[str, bytes] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT stamp, payload FROM codex_history_readouts "
+                "WHERE session_id=? AND kind=? AND (? IS NULL OR stamp=?) "
+                "AND typeof(payload)='blob' AND length(payload)<=?",
+                (session_id, kind, stamp, stamp, _CODEX_READOUT_MAX_BYTES),
+            ).fetchone()
+        return (row["stamp"], row["payload"]) if row is not None else None
+
+    def has_codex_readout(self, session_id: str, kind: str) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM codex_history_readouts WHERE session_id=? AND kind=?",
+                (session_id, kind),
+            ).fetchone() is not None
+
+    def put_codex_readout(
+        self, session_id: str, kind: str, stamp: str, payload: bytes,
+    ) -> None:
+        if len(payload) > _CODEX_READOUT_MAX_BYTES:
+            return
+        with self._connect(write=True) as connection:
+            connection.execute(
+                "DELETE FROM codex_history_readouts WHERE session_id=? AND kind=?",
+                (session_id, kind),
+            )
+            connection.execute(
+                "INSERT INTO codex_history_readouts(session_id, kind, stamp, payload) VALUES(?, ?, ?, ?)",
+                (session_id, kind, stamp, payload),
+            )
+            entries = connection.execute(
+                "SELECT rowid, length(payload) FROM codex_history_readouts ORDER BY rowid DESC",
+            ).fetchall()
+            used = 0
+            for index, (rowid, size) in enumerate(entries):
+                used += size
+                if used > _CODEX_READOUT_MAX_BYTES or index >= _CODEX_READOUT_MAX_ROWS:
+                    connection.execute("DELETE FROM codex_history_readouts WHERE rowid<=?", (rowid,))
+                    break
+
     def invalidate_session(self, session_id: str) -> None:
         with self._compact_memory_lock:
             self._compact_memory.clear()
             self._compact_memory_bytes = 0
         with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM codex_history_readouts WHERE session_id=?", (session_id,))
             connection.execute(
                 "DELETE FROM history_pages WHERE session_id=?", (session_id,))
             connection.execute(

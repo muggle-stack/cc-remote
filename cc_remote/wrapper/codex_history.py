@@ -13,18 +13,22 @@ import binascii
 import hashlib
 import json
 import re
+import sqlite3
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+
+from pydantic import TypeAdapter
 
 from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
 
 from cc_remote.attachments import MAX_SINGLE_ATTACHMENT_BYTES
-from cc_remote.media_upload import original_chat_images
-from cc_remote.protocol import NavigationTurn, TurnEnd, TurnResult, UserMsg
+from cc_remote.media_upload import original_chat_images, split_chat_media_prompt
+from cc_remote.protocol import History, NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
 from cc_remote.wrapper.codex_navigation import (
@@ -44,9 +48,10 @@ from cc_remote.wrapper.codex_stream import (
     codex_history_turn_users,
 )
 from cc_remote.wrapper.history_store import (
-    HistorySourceFingerprint, history_source_extends, materialize_history_turns,
+    HistoryIndexStore, HistorySourceFingerprint, history_source_extends, materialize_history_turns,
 )
 from cc_remote.wrapper.history_metrics import history_timed
+from cc_remote.wrapper.rollout_io import RolloutDiskStamp, is_compressed_rollout, rollout_disk_stamp
 
 
 _Rpc = Callable[
@@ -84,6 +89,8 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v2"
+_MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
 
 class CodexHistoryError(RuntimeError):
@@ -152,6 +159,39 @@ class _TurnLocator:
     # the separate visual index still addresses official items/detail pages.
     source_segment_index: int | None = None
     archive: CodexArchiveLocation | None = None
+
+
+_ArchiveRow = tuple[NavigationTurn, list[dict], _TurnLocator]
+
+
+@dataclass(frozen=True)
+class _ArchivedNativeTurn:
+    rows: list[_ArchiveRow]
+    automatic: bool
+    user: UserMsg | None = None
+
+
+@dataclass(frozen=True)
+class _NavigationReadout:
+    disk: RolloutDiskStamp
+    context: str
+    changes: dict[str, str]
+    source: HistorySourceFingerprint
+    versions: dict[str, str]
+    groups: dict[str, _ArchivedNativeTurn]
+
+
+_navigation_readout = TypeAdapter(_NavigationReadout)
+
+
+@dataclass(frozen=True)
+class CodexHistoryHead:
+    disk: RolloutDiskStamp
+    decoded_size: int
+    page: History
+
+
+codex_history_head = TypeAdapter(CodexHistoryHead)
 
 
 def _wire_id(value: Any, kind: str) -> str:
@@ -617,7 +657,62 @@ class CodexOfficialHistory:
     async def navigation_archive(
         self, sid: str, native_id: str, home: Path, rollout: str,
         *, summarize_changes: Callable[[dict, list[dict], bool], dict | None] | None = None,
+        store: HistoryIndexStore | None = None,
+        cache_inputs: Callable[[], tuple[tuple, dict[str, str]]] | None = None,
     ) -> list[NavigationTurn] | None:
+        def witness():
+            disk = rollout_disk_stamp(rollout)
+            native_db = (home / "thread_history_1.sqlite").stat()
+            inputs, changes = cache_inputs()
+            context = json.dumps([str(home.resolve()), native_id, native_db.st_dev,
+                                  native_db.st_ino, inputs], separators=(",", ":"))
+            stamp = hashlib.sha256(json.dumps(
+                [disk, context, changes], sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+            return disk, context, changes, stamp
+
+        def lookup():
+            try:
+                state = witness()
+                entry = store.get_codex_readout(sid, CODEX_NAVIGATION_CACHE_KIND,
+                                               state[3] if is_compressed_rollout(rollout) else None)
+                previous = None
+                if entry is not None:
+                    decoder = zlib.decompressobj()
+                    decoded = decoder.decompress(entry[1], _MAX_NAVIGATION_CACHE_JSON + 1)
+                    if decoder.eof and not decoder.unused_data and len(decoded) <= _MAX_NAVIGATION_CACHE_JSON:
+                        previous = _navigation_readout.validate_json(decoded)
+                return state, previous
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, zlib.error):
+                return None, None
+
+        state = previous = None
+        versions_to_reuse = None
+        if store is not None and cache_inputs is not None:
+            state, previous = await asyncio.to_thread(lookup)
+        if state is not None and previous is not None and state[1] == previous.context:
+            disk, _context, changes, _stamp = state
+            automatic_is_current = all(
+                (user := self._automatic_users.get((sid, _wire_id(tid, "turn")))) is None
+                or user == group.user
+                for tid, group in previous.groups.items() if group.automatic
+            )
+            if disk == previous.disk and changes == previous.changes and automatic_is_current:
+                try:
+                    if await asyncio.to_thread(witness) == state:
+                        return self._restore_navigation(sid, previous.groups)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    pass
+                state = None
+            elif disk[:3] == previous.disk[:3] and disk[3] > previous.disk[3]:
+                versions_to_reuse = {
+                    tid: version for tid, version in previous.versions.items()
+                    if tid in previous.groups and not previous.groups[tid].automatic and all(
+                        previous.changes.get(key) == changes.get(key)
+                        for row, _events, _locator in previous.groups[tid].rows
+                        for key in (row.id, row.clientMsgId) if key is not None
+                    )
+                }
         automatic_offsets: dict[str, int | None] = {}
         empty_native_turns: set[str] = set()
 
@@ -682,10 +777,14 @@ class CodexOfficialHistory:
                 )))
             return rows
 
-        snapshot = await asyncio.to_thread(read_codex_navigation, home, native_id, rollout, project)
+        snapshot = await asyncio.to_thread(
+            read_codex_navigation, home, native_id, rollout, project,
+            previous_source=previous.source if versions_to_reuse else None,
+            previous_versions=versions_to_reuse,
+        )
         if snapshot is None:
             return None
-        rows, source = snapshot
+        versions, projected, source = snapshot
         recovered = await self._recover_automatic_users(sid, tuple(automatic_offsets))
         offsets = {
             turn_id: offset for turn_id, offset in automatic_offsets.items()
@@ -709,29 +808,92 @@ class CodexOfficialHistory:
                 return None
             if not await asyncio.to_thread(history_source_extends, source, current):
                 return None
-        archive = []
-        for row, segment, locator in rows:
-            automatic = recovered.get(locator.native_turn_id) if locator.archive and not locator.archive.user_count else None
-            if automatic is not None:
-                user = _user_message(_automatic_user_item(locator.native_turn_id, automatic), ts=None)
-                segment[0] = {
-                    **segment[0], "prompt": user.prompt,
-                    "client_msg_id": user.client_msg_id, "source_thread_id": user.source_thread_id,
-                }
-                row = row.model_copy(update={
-                    "prompt": user.prompt, "clientMsgId": user.client_msg_id,
-                    "sourceThreadId": user.source_thread_id,
-                })
-                self.remember_automatic_user(sid, locator.native_turn_id, automatic)
-            elif locator.native_turn_id in empty_native_turns:
+        groups = {}
+        for tid in versions or projected:
+            if tid not in projected:
+                groups[tid] = previous.groups[tid]
                 continue
-            archive.append(row)
-            key = (sid, row.id)
-            # Exact item reads use the native turn id. Keep a previously read
-            # page's richer cursor and file/duration evidence when available.
-            if key not in self._locators:
-                self._remember(self._locators, key, locator)
-                self._remember(self._summary_events, key, tuple(segment))
+            accepted = []
+            automatic = None
+            for row, segment, locator in projected[tid]:
+                automatic = (recovered.get(locator.native_turn_id)
+                             if locator.archive and not locator.archive.user_count else None)
+                if automatic is not None:
+                    user = _user_message(_automatic_user_item(locator.native_turn_id, automatic), ts=None)
+                    segment[0] = {
+                        **segment[0], "prompt": user.prompt,
+                        "client_msg_id": user.client_msg_id, "source_thread_id": user.source_thread_id,
+                    }
+                    row = row.model_copy(update={
+                        "prompt": user.prompt, "clientMsgId": user.client_msg_id,
+                        "sourceThreadId": user.source_thread_id,
+                    })
+                elif locator.native_turn_id in empty_native_turns:
+                    continue
+                accepted.append((row, segment, locator))
+            groups[tid] = _ArchivedNativeTurn(accepted, _wire_id(tid, "turn") in automatic_offsets, automatic)
+
+        if state is not None:
+            reused = len(groups) > len(projected)
+
+            def remember() -> bool:
+                try:
+                    disk, context, changes, stamp = witness()
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    return not reused
+                if context != state[1]:
+                    return not reused
+                if disk != state[0]:
+                    return True  # Usable append prefix, unsuitable for exact reuse.
+                # Some summaries archive the exact diff as they project
+                # it. Admit those writes, but not a concurrent late edit.
+                before_changes = state[2]
+                new_revisions = {
+                    row.id: row.fileChanges.revision for group in projected
+                    for row, _events, _locator in groups[group].rows if row.fileChanges
+                }
+                if any(
+                    changes.get(key) != before_changes.get(key)
+                    and (key not in new_revisions or changes.get(key) != new_revisions[key])
+                    for key in changes.keys() | before_changes.keys()
+                ):
+                    return not reused
+                try:
+                    readout = _NavigationReadout(disk, context, changes, source, versions, groups)
+                    payload = _navigation_readout.dump_json(readout)
+                    if len(payload) <= _MAX_NAVIGATION_CACHE_JSON:
+                        store.put_codex_readout(sid, CODEX_NAVIGATION_CACHE_KIND, stamp, zlib.compress(payload, level=1))
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    pass
+                return True
+
+            if not await asyncio.to_thread(remember):
+                return await self.navigation_archive(
+                    sid, native_id, home, rollout, summarize_changes=summarize_changes)
+        return self._restore_navigation(sid, groups)
+
+    def _restore_navigation(
+        self, sid: str, groups: dict[str, _ArchivedNativeTurn],
+    ) -> list[NavigationTurn]:
+        archive = []
+        for group in groups.values():
+            for row, segment, locator in group.rows:
+                if group.user is not None:
+                    self.remember_automatic_user(sid, locator.native_turn_id, group.user)
+                # The native presence bit also covers model-only video samples.
+                # Filter on restore so existing navigation-v2 snapshots benefit
+                # without forcing a full transcript rebuild.
+                if ("image_deferred" in row.detailReasons
+                        and split_chat_media_prompt(row.prompt)[2] == 0):
+                    row.detailReasons = [reason for reason in row.detailReasons if reason != "image_deferred"]
+                    row.detailEventCount = max(0, row.detailEventCount - 1)
+                archive.append(row)
+                key = (sid, row.id)
+                # Keep an already read page's richer cursor evidence.
+                existing = self._locators.get(key)
+                if existing is None or existing.archive is not None:
+                    self._remember(self._locators, key, locator)
+                    self._remember(self._summary_events, key, tuple(segment))
         return archive
 
     @staticmethod
@@ -752,6 +914,9 @@ class CodexOfficialHistory:
                         and (thread_id, turn_id) in self._summary_events
                         for turn_id in turn_ids)
                 and (thread_id, turn_ids[0]) in self._before_cursors)
+
+    def has_summary_cursor(self, thread_id: str, before: str) -> bool:
+        return self._before_cursors.get((thread_id, before)) is not None
 
     def page_native_ids(self, thread_id, turn_ids):
         """Native ownership comes from locators, never visible/fork user ids."""

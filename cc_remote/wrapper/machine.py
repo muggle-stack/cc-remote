@@ -364,12 +364,15 @@ from cc_remote.wrapper.codex_stream import (
     codex_translate_history,
 )
 from cc_remote.wrapper.codex_history import (
+    CODEX_NAVIGATION_CACHE_KIND,
     CodexHistoryCursorError,
     CodexHistoryInvalidResponse,
     CodexHistoryPage,
     CodexHistoryProjectionTooLarge,
     CodexHistoryUnsupported,
     CodexOfficialHistory,
+    CodexHistoryHead,
+    codex_history_head,
 )
 from cc_remote.wrapper.codex_detail_pages import (
     CodexDetailPages, CodexDetailCursorExpired, PREFIX as CODEX_DETAIL_CURSOR_PREFIX,
@@ -389,7 +392,8 @@ from cc_remote.wrapper.codex_sessions import (
     codex_catalog_rollout_path, codex_thread_parent_maps, codex_thread_rollout_record,
 )
 from cc_remote.wrapper.rollout_io import (
-    is_compressed_rollout, rollout_fstat, rollout_open, rollout_stat,
+    is_compressed_rollout, rollout_disk_stamp, rollout_fstat, rollout_open, rollout_stat,
+    verified_rollout_stat,
 )
 from cc_remote.wrapper.directory_actions import DirectoryActions, defer_session_lists
 from cc_remote.wrapper.codex_models import (
@@ -1897,8 +1901,10 @@ class _CodexHistoryProfiles:
         tool_result_max: int,
         recover_user,
         recover_users,
+        archive_store: HistoryIndexStore | None = None,
     ) -> None:
         self._registry = registry
+        self._archive_store = archive_store
         self._readers: dict[str, CodexOfficialHistory] = {}
         for profile in registry:
             codex_home = (
@@ -1953,6 +1959,9 @@ class _CodexHistoryProfiles:
     def can_restore_page(self, thread_id, before, turn_ids):
         return self._reader(thread_id).can_restore_page(thread_id, before, turn_ids)
 
+    def has_summary_cursor(self, thread_id, before):
+        return self._reader(thread_id).has_summary_cursor(thread_id, before)
+
     def page_native_ids(self, thread_id, turn_ids):
         return self._reader(thread_id).page_native_ids(thread_id, turn_ids)
 
@@ -1970,10 +1979,11 @@ class _CodexHistoryProfiles:
         return await self._reader(thread_id).turn_events(
             thread_id, visible_turn_id)
 
-    async def navigation_archive(self, thread_id: str, rollout: str, *, summarize_changes):
+    async def navigation_archive(self, thread_id: str, rollout: str, *, summarize_changes, cache_inputs=None):
         profile, native = self._registry.resolve_wire_session_id(thread_id)
         return await self._reader(thread_id).navigation_archive(
-            thread_id, native, profile.home, rollout, summarize_changes=summarize_changes)
+            thread_id, native, profile.home, rollout, summarize_changes=summarize_changes,
+            store=self._archive_store, cache_inputs=cache_inputs)
 
     def archive_location(self, thread_id: str, visible_turn_id: str) -> CodexArchiveLocation | None:
         return self._reader(thread_id).archive_location(thread_id, visible_turn_id)
@@ -2560,6 +2570,7 @@ class WrapperMachine:
             tool_result_max=cfg.tool_result_max,
             recover_user=self._recover_official_codex_user,
             recover_users=self._recover_official_codex_users,
+            archive_store=self._history_index,
         )
         self._codex_detail_pages = CodexDetailPages()
         # In-memory at-most-once window for client retries. The outer and inner
@@ -11215,6 +11226,9 @@ class WrapperMachine:
             else msg
         )
         await self.transport.send(live)
+        if (isinstance(msg, StateEvent) and msg.state == "idle"
+                and ctx.engine == "codex" and not ctx.btw and msg.sid):
+            self._warm_codex_navigation(msg.sid)
         if plan_update is not None:
             await self._emit_locked(ctx, plan_update)
         if background_membership_changed:
@@ -13450,7 +13464,9 @@ class WrapperMachine:
             # rewind). It may have advanced beyond the incremental cursor.
             w.pop("claude_activity_initialized", None)
 
-    async def _watch_session(self, sid: str, *, sidebar: bool = False) -> None:
+    async def _watch_session(
+        self, sid: str, *, sidebar: bool = False, packed_head: CodexHistoryHead | None = None,
+    ) -> None:
         """Start mirroring a session transcript when a client opens it.
 
         Claude combines stable CLI process identity with unattributed file growth.
@@ -13515,21 +13531,24 @@ class WrapperMachine:
         if sidebar and engine == "codex" and is_compressed_rollout(path):
             return
         tail_snapshot = None
+        packed_disk = None
         try:
             if engine == "codex" and is_compressed_rollout(path):
-                # A cold read may decode gigabytes or wait for another decoder's
-                # cache lock. Prepare both the stat and tail in the worker, so
-                # cache eviction cannot trigger a second decode on this loop.
-                st, tail_snapshot = await asyncio.to_thread(
-                    self._read_codex_watch_snapshot, path)
+                st = (verified_rollout_stat(path, packed_head.disk, packed_head.decoded_size)
+                      if packed_head is not None and ctx is None else None)
+                if st is not None:
+                    # This head was saved only after inspecting a complete,
+                    # inactive tail of these same compressed bytes.
+                    tail_snapshot = (set(), b"", None, None)
+                else:
+                    st, tail_snapshot = await asyncio.to_thread(self._read_codex_watch_snapshot, path)
                 if self._ctx_by_sid(sid) is not ctx or sid in self._watch:
                     # A concurrent request may have registered or attached this
                     # session while the worker read. Never replace its live state.
                     await self._watch_session(sid, sidebar=sidebar)
                     return
-                current = os.stat(path)
-                if (current.st_dev, current.st_ino, current.st_mtime_ns,
-                        current.st_ctime_ns) != (
+                packed_disk = rollout_disk_stamp(path)
+                if (*packed_disk[1:3], *packed_disk[4:]) != (
                         st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns):
                     return
             else:
@@ -13606,6 +13625,8 @@ class WrapperMachine:
             })
             if active_turns:
                 watch["external_ts"] = time.time()
+            if packed_disk is not None:
+                watch["packed_disk"] = packed_disk
         else:
             try:
                 profile, native_sid = self._claude_target(sid)
@@ -14456,22 +14477,34 @@ class WrapperMachine:
                 current_path = await asyncio.to_thread(self._codex_catalog_rollout_for_wire, sid)
                 if current_path:
                     path = current_path
-            st = await asyncio.to_thread(rollout_stat, path)
+            packed_disk = rollout_disk_stamp(path) if is_compressed_rollout(path) else None
+            previous_packed = w.get("packed_disk")
+            st = (verified_rollout_stat(path, previous_packed, w["size"])
+                  if packed_disk is not None and packed_disk == previous_packed else None)
+            if st is None:
+                st = await asyncio.to_thread(rollout_stat, path)
             replaced = (
                 path != w["path"]
                 or (st.st_dev, st.st_ino) != w.get("file_id")
                 or st.st_size < w["size"]
+                or packed_disk != previous_packed
             )
             if replaced:
                 # Read size and lifecycle from the same open source. Only the
                 # bounded tail is needed; never replay the replacement as growth.
                 st, replacement_tail = await asyncio.to_thread(
                     self._read_codex_watch_snapshot, path)
+                if packed_disk is not None and verified_rollout_stat(path, packed_disk, st.st_size) is None:
+                    return
         except OSError:
             return
         if path != w["path"]:
             self._note_codex_rollout_path(sid, w, path)
         w["path"] = path
+        if packed_disk is None:
+            w.pop("packed_disk", None)
+        else:
+            w["packed_disk"] = packed_disk
 
         ctx = self._ctx_by_sid(sid)
         shared_affinity = bool(
@@ -15206,6 +15239,7 @@ class WrapperMachine:
         self, sid: str, engine: str, turns: list[dict] | tuple[dict, ...],
         sources: dict[str, list[dict]], *, cwd: str | None,
         incomplete: set[str] | frozenset[str] = frozenset(),
+        saved_revisions: dict[str, str] | None = None,
     ) -> dict[str, dict]:
         """Shared by official, rollout, Claude and full-page cache builders."""
         archive = getattr(self, "_turn_change_archive", None)
@@ -15218,6 +15252,7 @@ class WrapperMachine:
                 summaries[turn["id"]] = archive.history_summary(
                     f"{engine}:{sid}", turn, rows, cwd,
                     incomplete=turn["id"] in incomplete,
+                    **({"saved_final": saved_revisions.get(turn["id"])} if saved_revisions is not None else {}),
                 )
             except Exception as exc:
                 # Storage failure must not erase the file list or advertise
@@ -17415,6 +17450,81 @@ class WrapperMachine:
                     stamp.append((candidate, None))
         return tuple(stamp)
 
+    def _codex_head_inputs(self, sid, path):
+        profile, native_id = self._codex_target(sid)
+        disk = rollout_disk_stamp(path)
+        aliases = self._codex_history_client_message_ids(path)
+        clocks = self._codex_process_clocks_for_source(path)
+        controls = self._codex_controls.get(sid) if self._codex_controls else None
+        archives = self._turn_change_archive
+        data = [
+            disk, str(profile.home), native_id, aliases.native_messages,
+            sorted((*key, value) for key, value in aliases.segments.items()),
+            {key: (clock.started_ms, clock.native_turn_ids)
+             for key, clock in clocks.by_client_message_id.items()},
+            controls.manual_compactions if controls else (),
+        ]
+        return (disk, hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest(),
+                archives.final_revisions(f"codex:{sid}") if archives else {})
+
+    @staticmethod
+    def _codex_head_revisions(history, revisions):
+        return {
+            identity: revisions[identity] for turn in history.turns
+            for identity in (turn.id, turn.clientMsgId) if identity in revisions
+        }
+
+    def _codex_head_key(self, history, stamp, revisions):
+        present = self._codex_head_revisions(history, revisions)
+        return hashlib.sha256(json.dumps([stamp, present], sort_keys=True).encode()).hexdigest()
+
+    def _load_stable_codex_head(self, sid):
+        if self._history_index is None:
+            return None
+        try:
+            saved = self._history_index.get_codex_readout(sid, "history-head-v1")
+            if saved is None:
+                return None
+            path = self._codex_rollout_for_wire(sid)
+            if not path:
+                return None
+            head = codex_history_head.validate_json(saved[1])
+            disk, stamp, changes = self._codex_head_inputs(sid, path)
+            if (head.disk == disk and head.decoded_size > 0 and head.page.session_id == sid
+                    and head.page.authoritative and head.page.error is None
+                    and head.page.detail == "summary" and head.page.before is None
+                    and head.page.turns and all(turn.done for turn in head.page.turns)
+                    and self._codex_head_key(head.page, stamp, changes) == saved[0]):
+                return head, saved[0]
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            pass
+        return None
+
+    def _save_stable_codex_head(self, sid, path, stamp, decoded_size, history):
+        if self._history_index is None:
+            return
+        try:
+            disk, current, changes = self._codex_head_inputs(sid, path)
+            if (disk, current) != stamp[:2]:
+                return
+            prior = self._codex_head_revisions(history, stamp[2])
+            exact = self._codex_head_revisions(history, changes)
+            projected = {turn.id: turn.fileChanges.revision for turn in history.turns if turn.fileChanges}
+            if any(prior.get(key) != exact.get(key)
+                   and (key not in projected or exact.get(key) != projected[key])
+                   for key in prior.keys() | exact.keys()):
+                return
+            page = history.model_copy(deep=True)
+            for turn in page.turns:
+                turn.timedTask = None
+            head = CodexHistoryHead(disk, decoded_size, page)
+            self._history_index.put_codex_readout(
+                sid, "history-head-v1", self._codex_head_key(page, current, changes),
+                codex_history_head.dump_json(head),
+            )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            pass
+
     async def _build_requested_history(
         self, sid, *, before, limit, cwd, detail, _background=False, _prefetch=False,
     ) -> History:
@@ -17423,7 +17533,20 @@ class WrapperMachine:
         started = time.perf_counter()
         cache_hit = False
         try:
-            await self._watch_session(sid)
+            watch = self._watch.get(sid) or {}
+            stable_codex_candidate = bool(
+                before is None and detail == "summary" and (limit is None or limit == 4)
+                and not _background and self._ctx_by_sid(sid) is None
+                and (not watch or (watch.get("engine") == "codex"
+                                   and (watch.get("packed_disk") or watch.get("size", 0) >= 32 * 1024 * 1024)))
+            )
+            revision = self._history_revision(sid)
+            saved_head = (await asyncio.to_thread(self._load_stable_codex_head, sid)
+                          if stable_codex_candidate else None)
+            if saved_head is not None and is_compressed_rollout(saved_head[0].disk[0]):
+                await self._watch_session(sid, packed_head=saved_head[0])
+            else:
+                await self._watch_session(sid)
             ctx = self._ctx_by_sid(sid)
             watch = self._watch.get(sid) or {}
             codex = bool((ctx is not None and ctx.engine == "codex") or watch.get("engine") == "codex")
@@ -17431,7 +17554,43 @@ class WrapperMachine:
                 await self._refresh_codex_history_path(sid)
             if ctx is not None and ctx.engine == "claude":
                 await self._advance_claude_client_alias_probe(ctx)
+            head_path = watch.get("history_path", watch.get("path"))
+            if saved_head is not None and ctx is None and codex and head_path:
+                head, stamp = saved_head
+                try:
+                    disk, base, changes = await asyncio.to_thread(self._codex_head_inputs, sid, head_path)
+                    current = self._codex_head_key(head.page, base, changes) if disk == head.disk else None
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    current = None
+                if (current == stamp and revision == self._history_revision(sid)
+                        and self._ctx_by_sid(sid) is None and not watch.get("external")
+                        and not self._history_refresh_in_progress(sid)
+                        and not self._codex_rollout_history_active(sid)):
+                    cached = await self._annotate_timed_history(sid, head.page)
+                    if revision == self._history_revision(sid) and self._ctx_by_sid(sid) is None:
+                        seq = self._history_build_sequences.get(sid, 0) + 1
+                        self._history_build_sequences[sid] = seq
+                        if cached.has_more:
+                            watch["saved_head_cursor"] = cached.oldest_id
+                        cache_hit = True
+                        return cached.model_copy(update={
+                            "revision": revision, "generation": self.instance_id, "build_seq": seq,
+                            "continuity_revision": self._history_continuity_revisions.get(sid, revision),
+                            "external": self._is_external(sid),
+                        })
             revision = self._history_revision(sid)
+            head_stamp = None
+            head_size = None
+            if (stable_codex_candidate and head_path and codex and not watch.get("external")
+                    and (is_compressed_rollout(head_path) or watch.get("size", 0) >= 32 * 1024 * 1024)):
+                try:
+                    head_stamp = await asyncio.to_thread(self._codex_head_inputs, sid, head_path)
+                    if watch.get("packed_disk") == head_stamp[0]:
+                        head_size = watch["size"]
+                    elif not is_compressed_rollout(head_path):
+                        head_size = head_stamp[0][3]
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    pass
             key = (sid, before, limit, revision, None if codex else cwd)
             source = None
             metadata = None
@@ -17476,6 +17635,14 @@ class WrapperMachine:
             history = await self._read_requested_history(
                 sid, before=before, limit=limit, cwd=cwd, detail=detail,
                 _background=_background)
+            if (head_size and ctx is None and self._ctx_by_sid(sid) is None
+                    and history.authoritative and history.error is None and not history.in_progress
+                    and not watch.get("external") and not history.takeover_pending
+                    and not watch.get("partial") and not watch.get("active_external_turns")
+                    and self._history_revision(sid) == revision == history.revision
+                    and not self._codex_rollout_history_active(sid)
+                    and history.turns and all(turn.done for turn in history.turns)):
+                await asyncio.to_thread(self._save_stable_codex_head, sid, head_path, head_stamp, head_size, history)
             if (source is not None and profile.cache_allowed
                     and revision == self._history_revision(sid)
                     and source == await self._history_page_source(sid, codex)
@@ -17577,6 +17744,20 @@ class WrapperMachine:
                 )
                 return await with_terminal_snapshot(history)
             try:
+                if before is not None and before == watch.get("saved_head_cursor"):
+                    if not self._codex_history.has_summary_cursor(sid, before):
+                        # Cursors remain generation-local. Only explicit older
+                        # paging needs to seed the official cursor after a
+                        # cached head. Complete navigation already has its cut.
+                        path = watch.get("history_path", watch["path"])
+                        aliases = await asyncio.to_thread(self._codex_history_client_message_ids, path)
+                        async with codex_history_rpc_scope():
+                            await self._codex_history.summary_page(
+                                sid, before=None, limit=4, hydrate_recent=2,
+                                client_message_ids=aliases.native_messages,
+                                segment_client_message_ids=aliases.segments,
+                            )
+                    watch.pop("saved_head_cursor", None)
                 history = await self._build_official_codex_history(
                     sid, before=before, limit=limit,
                     **({"_index_only": True} if _index_only else {}))
@@ -17807,6 +17988,69 @@ class WrapperMachine:
         else:
             await dismiss()
 
+    def _warm_codex_navigation(self, sid: str) -> None:
+        store = self._history_index
+        if store is None:
+            return
+        revision = self._history_revision(sid)
+
+        async def prepare():
+            # Only refresh an archive somebody has already opened. Native
+            # projection may not have caught up yet. Leave an ordinary miss
+            # in that case and avoid a speculative walk of older pages.
+            if (await asyncio.to_thread(store.has_codex_readout, sid, CODEX_NAVIGATION_CACHE_KIND)
+                    and self._history_revision(sid) == revision
+                    and not self._history_refresh_in_progress(sid)):
+                await self._codex_complete_navigation(sid)
+
+        self._history_navigation.warm_native(sid, revision, prepare)
+
+    async def _codex_complete_navigation(self, sid: str):
+        rollout = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
+        if not rollout:
+            return None
+        ctx = self._ctx_by_sid(sid)
+        # Codex watches normally have no cwd. Use the same account and saved
+        # move as resume so eviction alone cannot invalidate all diff summaries.
+        cwd = ctx.cwd if ctx else None
+        if not cwd:
+            controls = self._codex_controls.get(sid) if self._codex_controls else None
+            cwd = ((controls and controls.cwd_override)
+                   or (self._watch.get(sid) or {}).get("cwd")
+                   or await asyncio.to_thread(self._codex_resume_cwd_for_wire, sid))
+        change_archive = self._turn_change_archive
+        scope = f"codex:{sid}"
+        saved_revisions = None
+
+        def cache_inputs():
+            nonlocal saved_revisions
+            controls = self._codex_controls.get(sid) if self._codex_controls is not None else None
+            changes = change_archive.final_revisions(scope) if change_archive is not None else {}
+            saved_revisions = changes
+            return (cwd, controls.manual_compactions if controls else (), change_archive is not None), changes
+
+        def summarize_changes(row, events, incomplete):
+            nonlocal saved_revisions
+            if saved_revisions is None:
+                try:
+                    saved_revisions = change_archive.final_revisions(scope)
+                except (OSError, sqlite3.Error):
+                    saved_revisions = {}
+                    log.warning("history diff identities unavailable")
+            turn_id = row["id"]
+            if not events and not incomplete and turn_id not in saved_revisions and row.get("clientMsgId") not in saved_revisions:
+                return None
+            return self._history_file_changes(
+                sid, "codex", [row], {turn_id: events}, cwd=cwd,
+                incomplete={turn_id} if incomplete else frozenset(),
+                saved_revisions=saved_revisions,
+            ).get(turn_id)
+
+        return await self._codex_history.navigation_archive(
+            sid, rollout, cache_inputs=cache_inputs,
+            summarize_changes=summarize_changes if change_archive is not None else None,
+        )
+
     async def _handle_get_turn_navigation(self, cmd) -> None:
         if not cmd.client_id:
             return
@@ -17877,39 +18121,17 @@ class WrapperMachine:
                     if not (dsh or gemini) and (
                         (ctx is not None and ctx.engine == "codex") or watch.get("engine") == "codex"
                     ):
-                        rollout = await asyncio.to_thread(self._codex_rollout_for_wire, sid)
-                        if rollout:
-                            cwd = ctx.cwd if ctx else watch.get("cwd")
-                            change_archive = self._turn_change_archive
-                            saved_turns = set()
-                            if change_archive is not None:
-                                try:
-                                    saved_turns = await asyncio.to_thread(
-                                        change_archive.final_turn_ids, f"codex:{sid}")
-                                except (OSError, sqlite3.Error) as exc:
-                                    log.warning("history diff identities unavailable", error_type=type(exc).__name__)
-
-                            def summarize_changes(row, events, incomplete):
-                                turn_id = row["id"]
-                                # A captured turn/diff can exist without a
-                                # fileChange item in the native history.
-                                if (not events and not incomplete
-                                        and turn_id not in saved_turns and row.get("clientMsgId") not in saved_turns):
-                                    return None
-                                return self._history_file_changes(
-                                    sid, "codex", [row], {turn_id: events}, cwd=cwd,
-                                    incomplete={turn_id} if incomplete else frozenset(),
-                                ).get(turn_id)
-
-                            turns = await self._codex_history.navigation_archive(
-                                sid, rollout,
-                                summarize_changes=summarize_changes if change_archive is not None else None,
-                            )
-                            if turns is not None and any(
-                                cmd.before in (turn.id, turn.clientMsgId) for turn in turns
-                            ):
-                                await self._decorate_chat_media_records(sid, turns, ())
-                                return await asyncio.to_thread(archive_chunks, turns)
+                        await self._history_navigation.wait_native_warm(sid, cmd.revision)
+                        if self._history_revision(sid) != cmd.revision:
+                            raise HistoryNavigationUnavailable
+                        turns = await self._codex_complete_navigation(sid)
+                        if turns is not None and any(
+                            cmd.before in (turn.id, turn.clientMsgId) for turn in turns
+                        ):
+                            await self._decorate_chat_media_records(sid, turns, ())
+                            chunks = await asyncio.to_thread(archive_chunks, turns)
+                            self._history_navigation.note_native_archive(sid)
+                            return chunks
                     turns = await read_navigation_archive(sid, cmd.revision, read_page, read_full)
                     await self._decorate_chat_media_records(sid, turns, ())
                     return await asyncio.to_thread(archive_chunks, turns)
@@ -18079,11 +18301,14 @@ class WrapperMachine:
         if (codex_history and hist.detail == "summary" and hist.authoritative is not False
                 and hist.error is None and hist.has_more and hist.oldest_id
                 and not hist.in_progress
+                and not (self._watch.get(sid) or {}).get("saved_head_cursor")
                 and not self._codex_rollout_history_active(sid)):
             # Speculation never paints a page, learns aliases, opens an engine,
             # or changes the cursor family. Only explicit browser reads schedule
             # it; moving turns and watcher/terminal refreshes must not create
             # repeated speculative scans competing with the live model stream.
+            # Let a cold read's prefetch populate diffs that the native archive
+            # can reuse. A saved head has no native cursor to prefetch with.
             if callable(getattr(self._codex_history, "can_restore_page", None)):
                 self._prefetch_finished_history_page(sid, hist)
             else:

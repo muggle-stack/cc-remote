@@ -7,7 +7,7 @@ reported explicitly instead of inventing a before-image from today's file.
 from __future__ import annotations
 
 import difflib
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
@@ -177,6 +177,7 @@ class _File:
         self.old, self.new = old, new
         self.before: list[str | int] = []
         self.after: list[str | int] = []
+        self._untouched_prefix = MAX_LINES
         self.created = old == "/dev/null"
         self.deleted = False
 
@@ -197,10 +198,12 @@ class _File:
             needed = position + old_count
             if self.created and needed > len(self.after):
                 raise ValueError("patch exceeds known created file")
-            while len(self.after) < needed:
-                token = len(self.before)
-                self.before.append(token)
-                self.after.append(token)
+            self._untouched_prefix = min(self._untouched_prefix, position)
+            missing = needed - len(self.after)
+            if missing > 0:
+                tokens = list(range(len(self.before), len(self.before) + missing))
+                self.before.extend(tokens)
+                self.after.extend(tokens)
             if position > len(self.after):
                 raise ValueError("invalid insertion")
             for line_index, expected in enumerate(old_lines):
@@ -219,22 +222,43 @@ class _File:
         if self.deleted and self.after:
             raise ValueError("incomplete deletion")
 
+    def _matching_offset(self) -> int:
+        # The untouched prefix is made of unique line numbers. When it fills
+        # at least half of b, no later match can beat it (ties prefer the first
+        # match). SequenceMatcher therefore takes the entire common prefix first.
+        start = self._untouched_prefix
+        size = len(self.after)
+        if size < 200 or start * 2 < size:
+            return 0
+        # Trimming changes difflib's popularity threshold. Only compare the
+        # suffix alone if the original matcher would have excluded no lines.
+        limit = size // 100 + 1
+        if size - start > limit and max(Counter(self.after[start:]).values()) > limit:
+            return 0
+        end = min(len(self.before), size)
+        while start < end and self.before[start] == self.after[start]:
+            start += 1
+        return start
+
     def render(self) -> tuple[str, int, int]:
-        groups = difflib.SequenceMatcher(None, self.before, self.after).get_grouped_opcodes(0)
+        offset = self._matching_offset()
+        before = self.before[offset:] if offset else self.before
+        after = self.after[offset:] if offset else self.after
+        groups = difflib.SequenceMatcher(None, before, after, autojunk=not offset).get_grouped_opcodes(0)
         lines = []
         additions = deletions = 0
         for group in groups:
             a0, a1 = group[0][1], group[-1][2]
             b0, b1 = group[0][3], group[-1][4]
-            lines.append(f"@@ -{a0 + bool(a1-a0)},{a1-a0} +{b0 + bool(b1-b0)},{b1-b0} @@")
+            lines.append(f"@@ -{offset + a0 + bool(a1-a0)},{a1-a0} +{offset + b0 + bool(b1-b0)},{b1-b0} @@")
             for tag, i, j, k, end in group:
                 if tag in {"replace", "delete"}:
-                    if any(not isinstance(row, str) for row in self.before[i:j]):
+                    if any(not isinstance(row, str) for row in before[i:j]):
                         raise ValueError("unknown removed content")
-                    lines.extend("-" + str(row) for row in self.before[i:j])
+                    lines.extend("-" + str(row) for row in before[i:j])
                     deletions += j-i
                 if tag in {"replace", "insert"}:
-                    lines.extend("+" + str(row) for row in self.after[k:end])
+                    lines.extend("+" + str(row) for row in after[k:end])
                     additions += end-k
         if not lines:
             return "", 0, 0
@@ -568,10 +592,12 @@ class TurnChangeArchive:
                              (sid, turn_id)).fetchone()
             return self._hydrate(db, sid, turn_id, self._validated_payload(sid, row))
 
-    def final_turn_ids(self, sid: str) -> set[str]:
+    def final_revisions(self, sid: str) -> dict[str, str]:
+        """Read the same latest revisions as history_summary, without any diffs."""
         with self._lock, self._connect() as db:
-            return {turn_id for (turn_id,) in db.execute(
-                "SELECT DISTINCT turn_id FROM turn_changes WHERE sid=? AND final=1", (sid,))}
+            return dict(db.execute(
+                "SELECT turn_id, revision FROM turn_changes WHERE sid=? AND final=1 ORDER BY rowid",
+                (sid,)))
 
     @staticmethod
     def _hydrate(db, sid: str, turn_id: str, payload: dict | None) -> dict | None:
@@ -640,6 +666,7 @@ class TurnChangeArchive:
     def history_summary(
         self, sid: str, turn: dict, events: list[dict], cwd: str | None,
         *, incomplete: bool = False,
+        saved_final: str | None = None,
     ) -> dict:
         """Attach source-only changes to every history projection family.
 
@@ -654,23 +681,23 @@ class TurnChangeArchive:
                  "reason": "历史改动记录不完整，未提供部分累计差异"}
                 for row in payload["files"]
             ], truncated=True)
-        for identity in dict.fromkeys((turn["id"], turn.get("clientMsgId"))):
-            if not identity:
-                continue
-            existing = self.latest_final(sid, identity)
-            if existing is None:
-                continue
-            proven = {row["path"] for row in existing["files"]
-                      if row["state"] == "available"}
-            if (not payload["files"] or (
-                any(row["state"] != "available" for row in payload["files"])
-                and set(payload.get("tool_ids", ())) <= set(existing.get("tool_ids", ()))
-                and all(row["path"] in proven for row in payload["files"])
-            )):
-                payload = existing
-                if not payload["files"]:
-                    break
-        if payload["files"] or payload.get("tool_ids"):
+        if not payload["files"] or any(row["state"] != "available" for row in payload["files"]):
+            for identity in dict.fromkeys((turn["id"], turn.get("clientMsgId"))):
+                if not identity:
+                    continue
+                existing = self.latest_final(sid, identity)
+                if existing is None:
+                    continue
+                proven = {row["path"] for row in existing["files"] if row["state"] == "available"}
+                if (not payload["files"] or (
+                    any(row["state"] != "available" for row in payload["files"])
+                    and set(payload.get("tool_ids", ())) <= set(existing.get("tool_ids", ()))
+                    and all(row["path"] in proven for row in payload["files"])
+                )):
+                    payload = existing
+                    if not payload["files"]:
+                        break
+        if (payload["files"] or payload.get("tool_ids")) and payload["revision"] != saved_final:
             self.put(sid, turn["id"], payload, final=bool(turn.get("done")))
         return change_summary(payload)
 

@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
 from typing import TypeVar
 
@@ -18,6 +19,7 @@ from cc_remote.wrapper.sanitize import bounded_text
 
 _Row = TypeVar("_Row")
 ReadNavigationItem = Callable[[str, dict, int], tuple[dict | None, int]]
+_DELTA_MIN_TURNS = 128
 
 
 @dataclass(frozen=True)
@@ -100,8 +102,11 @@ def find_codex_archive_location(
 
 def read_codex_navigation(
     home: Path, native_id: str, rollout: str,
-    project: Callable[[dict, ReadNavigationItem], list[_Row]],
-) -> tuple[list[_Row], HistorySourceFingerprint] | None:
+    project: Callable[[dict, ReadNavigationItem], _Row],
+    *,
+    previous_source: HistorySourceFingerprint | None = None,
+    previous_versions: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, _Row], HistorySourceFingerprint] | None:
     """Use a known native schema at an exact rollout cut, or let history fall back.
 
     Codex owns this database and advances its projection on append. Use a read
@@ -122,6 +127,10 @@ def read_codex_navigation(
             ).fetchone()
             if cursor != (source.size,):
                 return None
+            if (previous_source is not None
+                    and (source.size <= previous_source.size
+                         or not history_source_extends(previous_source, source))):
+                previous_versions = None
             has_offsets = any(
                 column[1] == "rollout_byte_offset"
                 for column in conn.execute("PRAGMA table_info(thread_turns)")
@@ -147,12 +156,33 @@ def read_codex_navigation(
                     "has_process": bool(is_process),
                     "anchors": {value for value in (first, last) if value is not None},
                 }
-            for tid, iid, item_type, data in conn.execute(
-                """
+            versions = {}
+            if len(turns) >= _DELTA_MIN_TURNS and any(
+                column[1] == "updated_at_ordinal"
+                for column in conn.execute("PRAGMA table_info(thread_items)")
+            ):
+                # Counts detect removed items. The native mutation ordinal
+                # detects late writes to an earlier turn even at equal counts.
+                for tid, turn in turns.items():
+                    count, latest = conn.execute(
+                        "SELECT (SELECT count(*) FROM thread_items WHERE thread_id=? AND turn_id=?), "
+                        "(SELECT max(updated_at_ordinal) FROM thread_items WHERE thread_id=? AND turn_id=?)",
+                        (native_id, tid, native_id, tid),
+                    ).fetchone()
+                    versions[tid] = json.dumps([
+                        turn["status"], turn["startedAt"], turn["completedAt"], turn["durationMs"],
+                        turn["source_start"], turn["has_process"], sorted(turn["anchors"]),
+                        count, latest,
+                    ], separators=(",", ":"))
+            changed = [tid for tid in turns if not previous_versions or not versions
+                       or previous_versions.get(tid) != versions[tid]]
+            incremental = bool(previous_versions and versions and len(changed) <= len(turns) // 4)
+            query = """
                 SELECT turn_id, item_id, item_type,
                     CASE WHEN item_type NOT IN ('fileChange', 'imageGeneration') THEN item_json END
                 FROM thread_items
-                WHERE thread_id=? AND (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
+                WHERE thread_id=? {scope} AND
+                    (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
                     OR CASE WHEN item_type='functionCallOutput' THEN
                         (json_extract(item_json, '$.namespace')='codex_app'
                          AND json_extract(item_json, '$.name') IN
@@ -161,8 +191,16 @@ def read_codex_navigation(
                             AND json_extract(item_json, '$.name')='task_result')
                     ELSE 0 END)
                 ORDER BY rollout_ordinal
-                """, (native_id,),
-            ):
+                """
+            if incremental:
+                turns = {tid: turns[tid] for tid in changed}
+                items = chain.from_iterable(
+                    conn.execute(query.format(scope="AND turn_id=?"), (native_id, tid))
+                    for tid in changed
+                )
+            else:
+                items = conn.execute(query.format(scope=""), (native_id,))
+            for tid, iid, item_type, data in items:
                 # Retain item order for steering and read large bodies only
                 # while projecting their own segment.
                 deferred = item_type in {"fileChange", "imageGeneration"}
@@ -223,8 +261,8 @@ def read_codex_navigation(
                     return None, len(raw)
                 return item, len(raw)
 
-            rows = [row for turn in turns.values() for row in project(turn, read_item)]
+            rows = {tid: project(turn, read_item) for tid, turn in turns.items()}
         current = HistorySourceFingerprint.capture(rollout)
-        return (rows, source) if history_source_extends(source, current) else None
+        return (versions, rows, source) if history_source_extends(source, current) else None
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None

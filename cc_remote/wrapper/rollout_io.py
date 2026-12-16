@@ -50,6 +50,27 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+RolloutDiskStamp = tuple[str, int, int, int, int, int]
+
+
+def rollout_disk_stamp(path) -> RolloutDiskStamp:
+    """Identify unchanged native bytes without opening a decoded view."""
+    path = os.path.realpath(path)
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Codex rollout is not a regular file")
+    return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verified_rollout_stat(path, stamp: RolloutDiskStamp, decoded_size: int) -> _ReadStat | None:
+    """Reuse a previously measured decoded length for the identical file."""
+    path = os.path.realpath(path)
+    info = os.stat(path)
+    if (path, *_identity(info)) == stamp and stat.S_ISREG(info.st_mode):
+        return _ReadStat(info, decoded_size)
+    return None
+
+
 def _discard(path: str) -> None:
     entry = _cache.pop(path, None)
     if entry is not None:
