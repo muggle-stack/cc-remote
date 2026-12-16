@@ -50,6 +50,7 @@ interface Props {
   // Live state per resident session (from the client's runtimes), overriding the
   // list_sessions snapshot so a background session's dot updates in real time.
   liveStates?: Record<string, State>;
+  backgroundCounts?: Record<string, number>;
   completionBadges?: Record<string, CompletionBadgeKind>;
   activeSessionId: string | null;
   onSelect: (id: string) => void | boolean;
@@ -157,7 +158,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
 export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, onDshSearch,
   profileScopeKey, machineId, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
-  onSpaceChange, sessions, liveStates,
+  onSpaceChange, sessions, liveStates, backgroundCounts,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose, onOpenChange,
   onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate, onDirectoryAction }: Props) {
   const sidebarRef = useMobileSidebar(open, onOpenChange);
@@ -409,7 +410,8 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     const unreadScope = machineId ? { machineId, engine: s.engine ?? engine, space: s.space ?? space } : null;
     const completion = unreadScope && manualUnread.marks[manualUnreadKey(unreadScope, s.session_id)]
       ? "unread" : completionBadges?.[s.session_id];
-    const sessionBusy = st === "running" || st === "interrupting";
+    const background = !st || st === "idle" ? backgroundCounts?.[s.session_id] ?? 0 : 0;
+    const sessionBusy = st === "running" || st === "interrupting" || background > 0;
     // Parent activity hides its own completion, not an unread side-chat result.
     const visibleCompletion = sessionBusy && completion !== "unread"
       ? completion === "btw" || completion === "both" ? "btw" : undefined
@@ -450,7 +452,11 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
             ? <SessionPathTitle key={`${profileScopeKey}:${s.cwd}`} path={s.cwd}>{title}</SessionPathTitle>
             : <span className="scard-title" title={s.summary || s.first_prompt || s.session_id}>{title}</span>}
           {!isArchived && !!s.timed_tasks?.length && <Suspense fallback={null}><TimedTaskIndicator tasks={s.timed_tasks} hidden={isMenu} /></Suspense>}
-          {sessionBusy && (
+          {background > 0 ? (
+            <span className="pill running background" aria-label={`后台运行，${background} 项`}>
+              <span className="sd" />后台 · {background}
+            </span>
+          ) : sessionBusy && (
             <span className={"pill " + st}><span className="sd" />{st === "running" ? "运行" : "中断"}</span>
           )}
           {completionLabel && (

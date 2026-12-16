@@ -3362,7 +3362,12 @@ export default function App() {
                 && visibleBtwSidRef.current === msg.sid;
               const alreadySeen = isBtw
                 ? isBtwPanelVisible : sameVisibleParent;
-              if (!alreadySeen) {
+              // A Claude parent terminal may precede its child's start on
+              // another stream. Only an announced success can create the
+              // local fallback. Replays recover the shared receipt separately.
+              const announced = isBtw || (ownership?.engine ?? engineRef.current) !== "claude"
+                || !!msg.notification_context;
+              if (!alreadySeen && announced) {
                 setCompletionReceipts((receipts) => markCompletionUnread(
                   receipts,
                   parentSid,
@@ -7018,8 +7023,14 @@ export default function App() {
     ? activeTurnCandidates[0] : null;
   const ambiguousActiveTurnIds = activeTurnCandidates.length > 1
     ? activeTurnCandidates : [];
+  // Background activity changes presentation only. The foreground state
+  // still owns input, interrupt, archive and migration permissions.
+  const claudeBackgroundCounts: Record<string, number> = Object.create(null);
   const liveSessionStates = Object.fromEntries(state.sessions.map((session) => {
     const runtime = state.runtimes[session.session_id];
+    if ((session.engine ?? engine) === "claude" && runtime?.backgroundProcesses.length) {
+      claudeBackgroundCounts[session.session_id] = runtime.backgroundProcesses.length;
+    }
     return [session.session_id, mergeSessionActivityState(
       session.state,
       runtime?.state,
@@ -7052,6 +7063,7 @@ export default function App() {
         onSpaceChange={switchSpace}
         sessions={state.sessions}
         liveStates={liveSessionStates}
+        backgroundCounts={claudeBackgroundCounts}
         completionBadges={completionBadges}
         activeSessionId={focusedSid}
         machineId={machineId}
@@ -7191,6 +7203,7 @@ export default function App() {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
           <SessionStatus state={dshConnectionError ? "reconnecting" : effectiveState}
+            backgroundCount={focusedEngine === "claude" ? rt.backgroundProcesses.length : 0}
             waitingForSubagents={waitingForSubagents}
             awaitingConfirmation={!!rt.pendingQuestion?.model_fallback} />
           {space === "code" && !isCodeOnlyEngine(focusedEngine) && (
@@ -7743,11 +7756,8 @@ export default function App() {
           onReview={(target, value) => {
             if (focusedSid) wsRef.current?.sendStartReview(focusedSid, target, value);
           }}
-          onCompact={() => {
-            if (focusedSid) {
-              wsRef.current?.sendCompactSession(focusedSid, focusedEngine);
-            }
-          }}
+          onCompact={() => !!focusedSid
+            && !!wsRef.current?.sendCompactSession(focusedSid, focusedEngine)}
           onOpenExtensions={openExtensions}
           skills={skillCatalogs[focusedSkillCatalogKey]?.items}
           onRequestSkills={() => {

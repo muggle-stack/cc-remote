@@ -634,6 +634,19 @@ def public_agent_run_id(tool_id: str) -> str:
     return _agent_process_id(_wire_id(tool_id, "tool"))
 
 
+def claude_task_is_active(message: object) -> bool:
+    """Whether one task edge starts or maintains detached Claude work."""
+    task_id = getattr(message, "task_id", None)
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    if isinstance(message, TaskStartedMessage):
+        # An in-process teammate belongs to the current model response.
+        return (message.task_type or "").lower() != "in_process_teammate"
+    if isinstance(message, TaskUpdatedMessage):
+        return message.status in {"pending", "running", "paused"}
+    return isinstance(message, TaskProgressMessage)
+
+
 def claude_background_tasks(
     message: object,
 ) -> tuple[dict[str, str], ...] | None:

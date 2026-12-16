@@ -18,7 +18,7 @@ export function QueuedQueryChip({
     : query.queueState === "submitting"
       ? "提交中"
       : waiting
-        ? "等待后台任务"
+        ? query.prompt === "/compact" ? "已排队 · 等待后台任务" : "等待后台任务"
         : query.queueKind === "replace" ? "替换" : "排队";
   return (
     <span className={`qchip${query.queueError ? " error" : ""}`}>
