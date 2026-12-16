@@ -4071,7 +4071,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           </div>
         )}
       </div>
-      {visible && activeTextSelection && !activeTextSelection.dragging && onQuote && (
+      {visible && activeTextSelection && !activeTextSelection.dragging && (onQuote || onQuoteBtw) && (
         <SelectionActions thread={scrollRef} onQuote={onQuote} onQuoteBtw={onQuoteBtw} />
       )}
       {visible && zoom && <ChatImageLightbox key={sid ?? ""} selection={zoom}

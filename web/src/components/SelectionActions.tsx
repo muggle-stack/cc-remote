@@ -6,7 +6,7 @@ import "./SelectionActions.css";
 
 interface Props {
   thread: RefObject<HTMLDivElement | null>;
-  onQuote: (text: string) => void;
+  onQuote?: (text: string) => void;
   onQuoteBtw?: (text: string) => void;
 }
 
@@ -106,9 +106,9 @@ export function SelectionActions({ thread, onQuote, onQuoteBtw }: Props) {
   return <div ref={menu} className="selection-actions" role="group" aria-label="选中文字操作"
     hidden={!text} onPointerDown={event => event.preventDefault()}>
     <small>已选 {chars} 字</small>
-    <button type="button" {...trigger(onQuote)}>
+    {onQuote && <button type="button" {...trigger(onQuote)}>
       <Icon name="message" size={17} />提问
-    </button>
+    </button>}
     {onQuoteBtw && <button type="button" {...trigger(onQuoteBtw)}>
       <SideChatIcon size={18} />侧聊
     </button>}

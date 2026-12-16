@@ -16184,6 +16184,59 @@ test("selection quote keeps native copy and reuses a Claude side draft", async (
   expect(relay.commands.filter(c => ["query", "steer", "open_btw"].includes(String(c.type)))).toEqual([]);
 });
 
+for (const retained of [true, false]) {
+  test(`selection quote from a read-only Claude session opens a ${retained ? "retained" : "new"} side chat`, async ({ page, isMobile }) => {
+    const prompt = "只引用到侧聊";
+    const relay = await mockRightPanelRelay(page, {
+      engine: "claude", retained,
+      seedTurns: [{ id: "question", prompt, done: true, blocks: [] }],
+    });
+    await page.goto("/");
+    const main = page.locator("textarea[data-chat-composer]").first();
+    await expect(main).toBeEnabled();
+    relay.emit({ type: "session_control", sid: "layout-parent", control_mode: "external_cli",
+      write_state: "read_only", terminal_attached: true, generation: "layout-generation", revision: 2 });
+    await expect(main).toBeDisabled();
+    await page.locator(".pane .thread .ubub").filter({ hasText: prompt }).first().selectText();
+    const buttons = page.getByRole("group", { name: "选中文字操作" }).getByRole("button");
+    await expect(buttons).toHaveText(["侧聊"]);
+    if (isMobile) await buttons.tap();
+    else await buttons.click();
+    const opens = () => relay.commands.filter(c => c.type === "open_btw");
+    if (!retained) {
+      await expect.poll(opens).toHaveLength(1);
+      relay.emit({ type: "btw_opened", sid: "btw-layout-child", btw_sid: "btw-layout-child",
+        parent_sid: "layout-parent", engine: "claude", created_at: 1, revision: 2,
+        request_id: String(opens()[0].request_id) });
+    }
+    await expect(page.locator(".btw-panel:visible .quote-card span")).toHaveText(prompt);
+    await expect(page.locator(".composer .quote-card")).toHaveCount(0);
+    await expect(main).toBeDisabled();
+    expect(opens()).toHaveLength(retained ? 0 : 1);
+    expect(relay.commands.filter(c => c.type === "query" || c.type === "steer")).toHaveLength(0);
+  });
+}
+
+test("selection quote hides a read-only side chat and disappears when both destinations lock", async ({ page }) => {
+  const prompt = "保留选区";
+  const relay = await mockRightPanelRelay(page, {
+    visible: true, btwReadOnly: true,
+    seedTurns: [{ id: "question", prompt, done: true, blocks: [] }],
+  });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel.getByRole("textbox")).toBeDisabled();
+  await panel.getByRole("button", { name: "收起侧边对话", exact: true }).click();
+  await page.locator(".pane .thread .ubub").filter({ hasText: prompt }).first().selectText();
+  const actions = page.getByRole("group", { name: "选中文字操作" });
+  await expect(actions.getByRole("button")).toHaveText(["提问"]);
+  relay.emit({ type: "session_control", sid: "layout-parent", control_mode: "desktop",
+    write_state: "read_only", terminal_attached: false, generation: "layout-generation", revision: 2 });
+  await expect(page.locator("textarea[data-chat-composer]").first()).toBeDisabled();
+  await expect(actions).toHaveCount(0);
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(prompt);
+});
+
 test("desktop native selection auto-scroll does not snap back at the lower edge", async ({
   page,
 }, testInfo) => {
