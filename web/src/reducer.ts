@@ -76,6 +76,7 @@ import {
   markBrowseDetailLoading,
   markBrowseLatestDirty,
   markBrowseNewerUnavailable,
+  openHistoryBrowsePage,
   prependOlderPage,
   rebaseHistoryBrowseRevision,
   settleBrowsePageRequest,
@@ -488,6 +489,9 @@ export interface AppState {
   // Live turns, control, queue draining and query acceptance remain owned by
   // the per-session runtime even while this older window is visible.
   historyBrowse: HistoryBrowseProjection | null;
+  // Only rows opened from the full navigation archive. They share the browse
+  // detail lifecycle without changing the visible page or live tail.
+  archiveDetails?: HistoryBrowseProjection;
   // A disconnected/rebuilding browse window remains paintable but owns no
   // request authority. Only a matching authoritative head may reactivate it.
   retainedHistoryBrowse: HistoryBrowseProjection | null;
@@ -623,7 +627,7 @@ export type Action =
   | { type: "history_browse_newer_settled"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number; pageKey: string }
   | { type: "history_browse_newer_unavailable"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number }
   | { type: "history_browse_page_failed"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number; before: string }
-  | { type: "history_browse_detail_requested"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; before?: string | null }
+  | { type: "history_browse_detail_requested"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; before?: string | null; archiveTurn?: Turn }
   | { type: "history_browse_detail"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; events: ServerEvent[]; error?: string | null; resetRequired?: boolean; before?: string | null; hasMore?: boolean; oldestCursor?: string | null; hasNewer?: boolean; newerCursor?: string | null }
   | { type: "history_detail_reset_requested"; context: HistoryDetailRequestContext }
   | { type: "history_detail_cancelled"; context: HistoryDetailRequestContext }
@@ -2606,7 +2610,19 @@ function mergeRateLimitUpdate(
 }
 
 export function reduce(state: AppState, action: Action): AppState {
-  return reduceWithRetainedArtifacts(state, action, reduceCurrent);
+  const next = reduceWithRetainedArtifacts(state, action, reduceCurrent);
+  const archive = next.archiveDetails;
+  if (!archive) return next;
+  const runtime = next.runtimes[archive.sid];
+  if (next.focusedSid !== archive.sid || runtime?.historyRevision !== archive.revision
+      || runtime.historyGeneration !== archive.generation || runtime.historyInvalidated) {
+    return { ...next, archiveDetails: undefined };
+  }
+  return next;
+}
+
+export function detailViewKey(state: AppState, viewId: string) {
+  return state.archiveDetails?.viewId === viewId ? "archiveDetails" : "historyBrowse";
 }
 
 function commandBanner(state: AppState, banner: string) {
@@ -3137,7 +3153,8 @@ function reduceCurrent(state: AppState, action: Action): AppState {
     case "history_detail_reset_requested": {
       const context = action.context;
       if (context.target === "browse") {
-        const browse = state.historyBrowse;
+        const key = detailViewKey(state, context.viewId);
+        const browse = state[key];
         if (!browse || state.focusedSid !== context.sid
             || browse.sid !== context.sid
             || browse.scopeKey !== context.scopeKey
@@ -3151,7 +3168,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             before: null,
             direction: "initial",
           }, true);
-        return historyBrowse === browse ? state : { ...state, historyBrowse };
+        return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
       }
       const runtime = state.runtimes[context.sid];
       if (!runtime || runtime.historyRevision !== context.revision) return state;
@@ -3344,7 +3361,24 @@ function reduceCurrent(state: AppState, action: Action): AppState {
       return { ...state, historyBrowse };
     }
     case "history_browse_detail_requested": {
-      const browse = state.historyBrowse;
+      const key = action.archiveTurn ? "archiveDetails" : detailViewKey(state, action.viewId);
+      let browse = state[key];
+      if (action.archiveTurn) {
+        const runtime = state.runtimes[action.sid];
+        if (state.focusedSid !== action.sid || runtime?.historyRevision !== action.revision
+            || runtime.historyInvalidated || canonicalTurnId(action.archiveTurn) !== action.turnId) return state;
+        // Keep a bounded, sparse projection. Pagination and retries reuse the
+        // enriched row instead of resetting it to the original summary.
+        const page = { pageKey: action.turnId, turns: [action.archiveTurn] };
+        if (browse?.viewId !== action.viewId) {
+          browse = openHistoryBrowsePage({
+            scopeKey: action.scopeKey, sid: action.sid, revision: action.revision,
+            viewId: action.viewId, generation: runtime.historyGeneration,
+          }, page);
+        } else if (!browse.loadedPageKeys.includes(action.turnId)) {
+          browse = appendNewerPage(browse, page, { protectedTurnIds: [action.turnId] }).projection;
+        }
+      }
       if (!browse || state.focusedSid !== action.sid
           || browse.sid !== action.sid
           || browse.scopeKey !== action.scopeKey
@@ -3368,10 +3402,11 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             : action.before === target?.detailNewerCursor
               ? "newer" : "older",
         });
-      return historyBrowse === browse ? state : { ...state, historyBrowse };
+      return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
     }
     case "history_browse_detail": {
-      const browse = state.historyBrowse;
+      const key = detailViewKey(state, action.viewId);
+      const browse = state[key];
       if (!browse || state.focusedSid !== action.sid
           || browse.sid !== action.sid
           || browse.scopeKey !== action.scopeKey
@@ -3405,7 +3440,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           }, action.resetRequired
             ? true
             : resetSucceeded ? false : target?.detailResetPending ?? false);
-        return historyBrowse === browse ? state : { ...state, historyBrowse };
+        return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
       }
       const installed = installTurnDetailProjectionPage(
         target.detailResetPending && action.before == null
@@ -3435,7 +3470,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
                 : action.before === target.detailNewerCursor
                   ? "newer" : "older"),
           }, target.detailResetPending ?? false);
-        return historyBrowse === browse ? state : { ...state, historyBrowse };
+        return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
       }
       const historyBrowse = markBrowseDetail(
         browse, action.turnId, detailed, {
@@ -3447,12 +3482,13 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           expectedScopeKey: action.scopeKey,
           expectedViewId: action.viewId,
         }, installed.projection);
-      return historyBrowse === browse ? state : { ...state, historyBrowse };
+      return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
     }
     case "history_detail_cancelled": {
       const context = action.context;
       if (context.target === "browse") {
-        const browse = state.historyBrowse;
+        const key = detailViewKey(state, context.viewId);
+        const browse = state[key];
         if (!browse || state.focusedSid !== context.sid
             || browse.sid !== context.sid
             || browse.scopeKey !== context.scopeKey
@@ -3463,7 +3499,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             expectedScopeKey: context.scopeKey,
             expectedViewId: context.viewId,
           }, false, undefined, null, false);
-        return historyBrowse === browse ? state : { ...state, historyBrowse };
+        return historyBrowse === state[key] ? state : { ...state, [key]: historyBrowse };
       }
       const runtime = state.runtimes[context.sid];
       if (!runtime || runtime.historyRevision !== context.revision) return state;

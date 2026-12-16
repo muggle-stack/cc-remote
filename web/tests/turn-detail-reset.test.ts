@@ -313,6 +313,53 @@ try {
     basePageKey: "detail-reset-head",
   });
   assert.ok(state.historyBrowse);
+
+  // A visible archive row can be absent from both the latest messages and
+  // the current browse page. Its display id can also differ from the wire id.
+  const archiveRequest = {
+    sid, scopeKey: state.historyBrowse!.scopeKey,
+    revision, viewId: "navigation-archive",
+    windowEpoch: 0, turnId: "archived-native",
+  };
+  const archiveLoading = reduce(state, {
+    ...archiveRequest, type: "history_browse_detail_requested",
+    archiveTurn: { id: "archived-display", historyTurnId: archiveRequest.turnId,
+      prompt: "older", done: true, blocks: [], detailLoaded: false },
+  });
+  assert.equal(archiveLoading.archiveDetails?.turns[0].detailLoading, true);
+  assert.equal(archiveLoading.historyBrowse, state.historyBrowse);
+  assert.equal(archiveLoading.runtimes, state.runtimes);
+  const archiveCancelled = reduce(archiveLoading, {
+    type: "history_detail_cancelled", context: { ...archiveRequest, target: "browse" },
+  });
+  assert.equal(archiveCancelled.archiveDetails?.turns[0].detailLoading, false);
+  const archiveReset = reduce(archiveCancelled, {
+    type: "history_detail_reset_requested", context: { ...archiveRequest, target: "browse" },
+  });
+  assert.equal(archiveReset.archiveDetails?.turns[0].detailResetPending, true);
+  const archiveReply = {
+    ...archiveRequest, type: "history_browse_detail" as const, events: [
+      event({ type: "user_msg", sid, msg_id: archiveRequest.turnId, prompt: "older" }),
+      event({ type: "turn_end", sid,
+        result: { subtype: "success", duration_ms: 1, is_error: false } }),
+    ],
+  };
+  const archiveHydrated = reduce(archiveReset, archiveReply);
+  assert.equal(archiveHydrated.archiveDetails?.turns[0].detailLoaded, true);
+  assert.equal(archiveHydrated.archiveDetails?.turns[0].id, "archived-display");
+  assert.equal(archiveHydrated.historyBrowse, state.historyBrowse);
+  assert.equal(archiveHydrated.runtimes, state.runtimes);
+  const switchedArchive = reduce(archiveLoading, { type: "focus_session", sid: "another-session" });
+  assert.equal(switchedArchive.archiveDetails, undefined);
+  assert.equal(reduce(switchedArchive, archiveReply), switchedArchive);
+  const refreshedArchive = reduce(archiveLoading, { type: "event", event: event({
+    type: "history", sid, session_id: sid,
+    revision: "next-archive-revision", generation: "wrapper-two", build_seq: 5,
+    authoritative: true, has_more: false, events: [],
+  }) });
+  assert.equal(refreshedArchive.archiveDetails, undefined);
+  assert.equal(reduce(refreshedArchive, archiveReply), refreshedArchive);
+
   state = reduce(state, {
     type: "history_browse_detail",
     sid,

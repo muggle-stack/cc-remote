@@ -48,6 +48,7 @@ import { readViewerSelections, writeViewerSelections, viewerScopeKey, setViewerS
 import {
   createRuntime,
   deferredQueueCapacity,
+  detailViewKey,
   initialState,
   modelCatalogScopeKey,
   nativeProfileSessionId,
@@ -1556,7 +1557,18 @@ export default function App() {
     rt.turns, rt.historyHeadTurns, historyPageCacheRef.current, readNavigationArchive,
     archiveSupported && state.connState === "connected" && state.wrapperOnline && !baseHistoryView.recovering,
   );
-  const archive = navigationArchive.turns;
+  // The rail can display rows that have never been in the paged history.
+  // Overlay only explicitly requested details, leaving the cached archive intact.
+  const archiveDetails = turnNavigationSource && navigationArchive.turns
+    && state.archiveDetails?.viewId === turnNavigationSource.key ? state.archiveDetails : null;
+  const archive = useMemo(() => {
+    const rows = navigationArchive.turns;
+    if (!rows || !archiveDetails) return rows;
+    const details = new Map(archiveDetails.turns.map(turn => [canonicalTurnId(turn), turn]));
+    return rows.map(turn => details.get(canonicalTurnId(turn)) ?? turn);
+  }, [navigationArchive.turns, archiveDetails]);
+  const archiveRef = useRef({ source: turnNavigationSource, rows: archive });
+  archiveRef.current = { source: turnNavigationSource, rows: archive };
   const archiveTurns = useMemo(() => archive && !baseHistoryView.recovering
     ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
       ? rt.turns : [...baseHistoryView.turns, ...rt.turns]) : null,
@@ -3615,7 +3627,7 @@ export default function App() {
               const current = stateRef.current;
               return targets.filter((detailTarget) => {
                 if (detailTarget.target === "browse") {
-                  const browse = current.historyBrowse;
+                  const browse = current[detailViewKey(current, detailTarget.viewId)];
                   return !!browse
                     && current.focusedSid === detailTarget.sid
                     && browse.sid === detailTarget.sid
@@ -5121,23 +5133,32 @@ export default function App() {
         || !sid || !runtime?.historyRevision || runtime.historyInvalidated) return false;
     const browse = includeBrowseProjection && current.historyBrowse?.sid === sid
       ? current.historyBrowse : null;
-    const displayed = (browse?.turns ?? runtime.turns).find(
-      (turn) => turn.id === displayTurnId
-        || canonicalTurnId(turn) === displayTurnId);
+    const matches = (turn: Turn) => turn.id === displayTurnId
+      || canonicalTurnId(turn) === displayTurnId;
+    const pageTurn = (browse?.turns ?? runtime.turns).find(matches);
+    const { source, rows } = archiveRef.current;
+    const archiveTurn = !pageTurn && includeBrowseProjection && source?.cacheScope.sid === sid
+      && source.cacheScope.revision === runtime.historyRevision && source.generation === runtime.historyGeneration
+      ? rows?.find(matches) : undefined;
+    const displayed = pageTurn ?? archiveTurn;
     if (!displayed) return false;
     const turnId = canonicalTurnId(displayed);
     const scope = historyPageScopeFor(
       sid, runtime.historyRevision, focusedEngine, space);
-    const context: HistoryDetailRequestContext = browse
+    const projection = archiveTurn && source ? {
+      scopeKey: source.scopeKey, viewId: source.key, revision: runtime.historyRevision,
+      windowEpoch: current.archiveDetails?.windowEpoch ?? 0,
+    } : browse;
+    const context: HistoryDetailRequestContext = projection
       ? {
           target: "browse",
-          scopeKey: browse.scopeKey,
+          scopeKey: projection.scopeKey,
           sid,
-          revision: browse.revision,
+          revision: projection.revision,
           turnId,
           before,
-          viewId: browse.viewId,
-          windowEpoch: browse.windowEpoch,
+          viewId: projection.viewId,
+          windowEpoch: projection.windowEpoch,
         }
       : {
           target: "runtime",
@@ -5165,6 +5186,7 @@ export default function App() {
         windowEpoch: context.windowEpoch,
         turnId,
         before,
+        archiveTurn,
       });
     } else {
       dispatch({
@@ -5236,10 +5258,11 @@ export default function App() {
     if (!sid || !runtime) return;
     const turns = current.historyBrowse?.sid === sid
       ? current.historyBrowse.turns : runtime.turns;
-    const next = nextAutoLoadDetailTurn(turns);
+    const next = nextAutoLoadDetailTurn(turns)
+      ?? (archiveDetails && nextAutoLoadDetailTurn(archiveDetails.turns));
     if (!next) return;
     loadHistoryTurnDetail(next.turnId, next.before);
-  }, [activeDeviceOnline, loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
+  }, [activeDeviceOnline, archiveDetails, loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
     state.focusedSid]);
 
   // Prime the ring as soon as the focused session is usable. Previously the

@@ -1085,6 +1085,80 @@ for (const truncated of [false, true]) {
   });
 }
 
+test("Codex turn navigation loads and retries process details outside the latest page", async ({ page }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const revision = "layout-history";
+  const generation = "layout-generation";
+  const receipts = Array.from({ length: 6 }, (_, i) => ({
+    item_id: `receipt-${i}`, phase: "end", status: "succeeded", title: `回执 ${i}`,
+    server: "cc_remote_tasks", tool: "task_result",
+  }));
+  const older = (id: string): ConversationTurn => ({
+    id, prompt: `检查 ${id}`, done: true, detailLoaded: false, detailReasons: ["process"],
+    processDetailState: "present", detailEventCount: 10,
+    blocks: [...receipts.map(item => ({ ...item, kind: "process", processKind: "task", done: true })),
+      { kind: "text", channel: "final", message_id: id + "-answer", text: `结论 ${id}`, done: true }],
+  });
+  const latest = { id: "latest", prompt: "最新问题", done: true, blocks: [] };
+  const archive = [older("first"), older("second"), latest];
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    historyReply: command => command.before ? null : {
+      type: "history", sid, session_id: sid, revision, generation, detail: "summary",
+      authoritative: true, events: [], turns: [latest], has_more: true,
+      oldest_id: latest.id, newest_id: latest.id,
+    },
+    navigationReply: command => {
+      if (!command.archive || command.archive_ack != null) return [];
+      const base = { type: "turn_navigation" as const, session_id: sid,
+        request_id: String(command.request_id), revision, generation };
+      return [{ ...base, status: "archive", archive_turns: archive },
+        { ...base, status: "complete", archive_total: archive.length }];
+    },
+  });
+  const row = (id: string) => page.locator(`[data-turn-id="${id}"]`);
+  const head = (id: string) => row(id).locator(".background-followup .turn-process-head");
+  const requests = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.turn_id);
+  const respond = (id: string) => relay.emit({
+    type: "turn_detail", sid, session_id: sid, revision, turn_id: id,
+    authoritative: true, has_more: false, has_newer: false,
+    events: [
+      { type: "user_msg", msg_id: id, prompt: `检查 ${id}` },
+      ...receipts.map(item => ({ ...item, type: "process", kind: "task" })),
+      { type: "process", kind: "command", item_id: id + "-cmd",
+        phase: "end", title: `详情 ${id}`, status: "succeeded" },
+      { type: "turn_end", result: { subtype: "success", duration_ms: 1, is_error: false } },
+    ].map((event, i) => ({ v: PROTOCOL_VERSION, sid, ts: 100 + i, turn_id: id, ...event })),
+  });
+  await page.goto("/");
+  await expect(head("first")).toContainText("6 项");
+  expect(requests()).toEqual([]);
+  await head("first").click();
+  await expect.poll(requests).toEqual(["first"]);
+  await head("second").click();
+  await expect.poll(requests).toEqual(["first", "second"]);
+  relay.emit({ type: "turn_detail", sid, session_id: sid, revision, turn_id: "second",
+    authoritative: false, has_more: false, events: [], error: "无法读取这轮的过程详情" });
+  await expect(row("second")).toContainText("无法读取这轮的过程详情");
+  respond("first");
+  await expect(row("first")).toContainText("详情 first");
+  await row("second").getByRole("button", { name: "重试" }).click();
+  await expect.poll(requests).toEqual(["first", "second", "second"]);
+  respond("second");
+  await expect(row("second")).toContainText("详情 second");
+  await expect(row("second")).not.toContainText("无法读取这轮的过程详情");
+  await head("first").click();
+  await head("first").click();
+  await expect(row("first")).toContainText("详情 first");
+  await expect(row("first")).toContainText("结论 first");
+  await expect(row("latest")).not.toContainText("详情");
+  await expect(page.getByText("详情请求失败", { exact: true })).toHaveCount(0);
+  expect(requests()).toEqual(["first", "second", "second"]);
+});
+
 test("complete turn navigation refreshes an unfinished cached answer before restoring full text", async ({ page, isMobile }) => {
   test.skip(isMobile, "Desktop navigation rail fixture");
   await page.addInitScript(key => {
