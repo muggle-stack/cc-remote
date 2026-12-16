@@ -10,6 +10,7 @@ export interface DeviceView {
   sid: string;
   turns: Turn[];
   revision: string | null;
+  continuityRevision: string | null;
   generation: string | null;
   historyAtStart: boolean;
   metadata: Pick<AppState,
@@ -44,6 +45,7 @@ export class DeviceViewCache {
     this.views.set(key, { machineId, engine, space, view: {
       sessions: [...state.sessions], sid: session.session_id, turns,
       revision: runtime.historyRevision,
+      continuityRevision: runtime.historyContinuityRevision ?? null,
       generation: runtime.historyGeneration,
       historyAtStart: runtime.historyHeadKnown && !runtime.hasMore
         && turns.length === runtime.turns.length,

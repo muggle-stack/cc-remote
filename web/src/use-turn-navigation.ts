@@ -1,3 +1,4 @@
+import { startTransition } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TextBlock, Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
@@ -78,7 +79,9 @@ export function useNavigationArchive(
   }, [archive, current, extension]);
 
   const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
-    setLoaded({ key: authority.key, turns, verifyOpenTurns: false });
+    // Inserting a complete archive can rebase thousands of rows and marks.
+    // Leave scrolling and the explicit latest control at input priority.
+    startTransition(() => setLoaded({ key: authority.key, turns, verifyOpenTurns: false }));
     void cache.putPage(authority.cacheScope, {
       pageKey: archivePageKey(authority), turns, hasOlder: false, hasNewer: false,
       olderCursor: null, newerPageKey: null, isLatest: false,
@@ -161,9 +164,23 @@ function completeFinalAnswers(original: Turn, merged: Turn): TextBlock[] {
 
 /** Preserve native order and let live lifecycle/detail enrich archived rows. */
 export function mergeNavigationArchive(
-  archive: readonly Turn[], current: readonly Turn[],
+  archive: readonly Turn[], current: readonly Turn[], head: readonly Turn[],
 ): Turn[] {
   const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
+  // Older pages can supply all image references before the text archive arrives.
+  // A partial page can also show a thumbnail. Keep an explicit deferral and
+  // give the authoritative head the last word when the pages overlap.
+  const completeImageRefs = new Map<string, NonNullable<Turn["imageRefs"]>>();
+  for (const page of [current, head]) {
+    for (const turn of page) {
+      if (!turn.detailReasons) continue;
+      if (turn.detailReasons.includes("image_deferred")) {
+        completeImageRefs.delete(canonicalTurnId(turn));
+      } else if (turn.imageRefs?.length) {
+        completeImageRefs.set(canonicalTurnId(turn), turn.imageRefs);
+      }
+    }
+  }
   const finished = new Set(current.filter(turn => turn.done).map(canonicalTurnId));
   const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
     ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
@@ -181,9 +198,12 @@ export function mergeNavigationArchive(
       ? completeFinalAnswers(original, turn) : [];
     const answersById = new Map(archivedAnswer.map(block => [block.message_id, block.text]));
     const restoreAnswer = archivedAnswer.length > 0 && archivedAnswer.every(block => block.done);
-    if (!restorePrompt && !restoreAnswer) return [turn];
+    const imageRefs = turn.detailReasons.includes("image_deferred")
+      ? completeImageRefs.get(canonicalTurnId(turn)) : undefined;
+    if (!restorePrompt && !restoreAnswer && !imageRefs) return [turn];
     return [{
       ...turn,
+      ...(imageRefs ? { imageRefs, images: undefined } : {}),
       prompt: restorePrompt ? original.prompt : turn.prompt,
       blocks: restoreAnswer
         ? turn.blocks.map(block => {
@@ -192,7 +212,8 @@ export function mergeNavigationArchive(
         }) : turn.blocks,
       detailReasons: turn.detailReasons.filter(reason =>
         !(restorePrompt && reason === "prompt_truncated")
-        && !(restoreAnswer && reason === "answer_truncated")),
+        && !(restoreAnswer && reason === "answer_truncated")
+        && !(imageRefs && reason === "image_deferred")),
     }];
   });
 }

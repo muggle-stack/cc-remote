@@ -44,7 +44,10 @@ function resolveAnswerAnchor(viewport: HTMLElement, anchor?: AnswerReadingAnchor
   if (!anchor) return;
   const turn = [...viewport.querySelectorAll<HTMLElement>("[data-turn-id]")]
     .find(node => node.dataset.turnId === anchor.turnId);
-  if (!turn) return;
+  return turn && findAnswerBlock(turn, anchor);
+}
+
+function findAnswerBlock(turn: HTMLElement, anchor: AnswerReadingAnchor): HTMLElement | undefined {
   const answers = [...turn.querySelectorAll<HTMLElement>(".assistant-answer-segment")]
     .filter(node => messageIds(node).some(id => anchor.messageIds.includes(id)));
   if (answers.length !== 1) return;
@@ -121,13 +124,16 @@ export function readingPositionDelta(
 
 /** A semantic bookmark survives unmount; raw scrollTop alone does not survive
  * virtual-row estimates, a resized sidebar, or new output above the reader. */
-export function captureReadingBookmark(viewport: HTMLElement) {
+export function captureReadingBookmark(viewport: HTMLElement, includeAnswer = false) {
   const reading = captureReadingPosition(viewport, "");
   const turn = reading?.node.closest<HTMLElement>("[data-turn-id]");
   if (!reading || !turn?.dataset.turnId) return null;
   const top = viewport.getBoundingClientRect().top;
   return {
     turnId: turn.dataset.turnId,
+    // Only an in-place History handoff needs the text match. Navigation
+    // memory stores geometry alone.
+    ...(includeAnswer && reading.answer ? { answer: reading.answer } : {}),
     blockIndex: [...turn.querySelectorAll(READING_BLOCKS)].indexOf(reading.node),
     offset: reading.node.getBoundingClientRect().top - top,
     turnOffset: turn.getBoundingClientRect().top - top,
@@ -135,6 +141,12 @@ export function captureReadingBookmark(viewport: HTMLElement) {
   };
 }
 
-export function bookmarkedReadingNode(turn: HTMLElement, blockIndex: number): HTMLElement {
+export function bookmarkedReadingNode(
+  turn: HTMLElement, blockIndex: number, answer?: AnswerReadingAnchor,
+): HTMLElement {
+  // A newly materialized process header changes the ordinal of every
+  // subsequent block. Prefer a unique match in the same answer.
+  const block = answer && findAnswerBlock(turn, answer);
+  if (block) return block;
   return turn.querySelectorAll<HTMLElement>(READING_BLOCKS)[blockIndex] ?? turn;
 }

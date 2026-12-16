@@ -10,8 +10,8 @@ import { WEB_BUILD } from "./web-build.ts";
 import {
   isSessionControl, sessionControlTargetsSid, type SessionControl,
 } from "./protocol.ts";
-import type {
-  Block, ProcessBlock, TextBlock, ToolBlock, Turn,
+import {
+  cachedUserFile, type Block, type ProcessBlock, type TextBlock, type ToolBlock, type Turn,
 } from "./domain/conversation.ts";
 import { mergeDetailWithLiveTail } from "./history-merge.ts";
 import { clearComposerReadouts } from "./composer-readout-cache.ts";
@@ -269,10 +269,8 @@ function projectTurnForCache(turn: Turn): Turn {
     // History image references instead of evicting the whole turn.
     images,
     imageRefs: turn.imageRefs?.slice(0, 64).map((image) => ({ ...image })),
-    files: turn.files?.slice(0, 64).map((file) => ({
-      filename: clipCacheString(file.filename, 16 * 1024) ?? "",
-      data: "",
-    })),
+    files: turn.files?.slice(0, 64).map(file =>
+      cachedUserFile(file, clipCacheString(file.filename, 16 * 1024) ?? "")),
     detailEventCount: Math.max(turn.detailEventCount ?? 0, deferredBlocks),
     detailLoaded: false,
     detailLoading: false,
@@ -368,10 +366,8 @@ function projectTurnSkeletonForCache(turn: Turn): Turn {
     blocks,
     images: undefined,
     imageRefs: turn.imageRefs?.slice(0, 32).map((image) => ({ ...image })),
-    files: turn.files?.slice(0, 32).map((file) => ({
-      filename: clipCacheString(file.filename, 1024) ?? "",
-      data: "",
-    })),
+    files: turn.files?.slice(0, 32).map(file =>
+      cachedUserFile(file, clipCacheString(file.filename, 1024) ?? "")),
     liveSpillBlocks: undefined,
     liveSpillRefreshCount: undefined,
   };
@@ -394,7 +390,7 @@ function cacheTurn(value: unknown): unknown {
         && typeof (file as Record<string, unknown>).filename === "string"
         ? (file as Record<string, unknown>).filename as string
         : "";
-      return { filename, data: "" };
+      return cachedUserFile(file ?? {}, filename);
     }),
   };
 }
@@ -540,6 +536,8 @@ export interface CachedSession {
   turns: unknown[];
   lastSeq: number;
   revision: string;
+  /** Alias-only updates can advance revision without replacing the reading view. */
+  continuityRevision?: string;
   generation?: string;
   control?: SessionControl | null;
   /** Paint-only proof that the saved projection reached the first turn.
@@ -608,6 +606,8 @@ export async function loadSession(sessionId: string, machineId = "default"): Pro
         }
         resolve({
           ...r,
+          continuityRevision: typeof r.continuityRevision === "string" && r.continuityRevision
+            ? r.continuityRevision : undefined,
           control: controlForCachedSession(sessionId, r.control),
         });
       };
@@ -690,12 +690,8 @@ export async function loadAllReplayState(machineId = "default"): Promise<{
   }
 }
 
-const pending = new Map<string, {
+const pending = new Map<string, Omit<CachedSession, "savedAt"> & {
   key: string; machineId: string; sid: string;
-  turns: unknown[]; lastSeq: number; revision: string;
-  generation?: string;
-  control?: SessionControl | null;
-  historyAtStart?: boolean;
   epoch: number;
 }>();
 // A destructive history mutation must invalidate both the committed IDB row
@@ -720,6 +716,7 @@ export function saveSession(
   generation?: string, control?: SessionControl | null,
   historyAtStart?: boolean,
   machineId = "default",
+  continuityRevision?: string,
 ): void {
   if (typeof indexedDB === "undefined" || !sessionId || !revision) return;
   const key = sessionCacheKey(machineId, sessionId);
@@ -735,6 +732,7 @@ export function saveSession(
     turns,
     lastSeq,
     revision,
+    continuityRevision,
     generation,
     control: controlForCachedSession(sessionId, control),
     historyAtStart: historyAtStart === true,
@@ -767,6 +765,7 @@ async function flush(): Promise<void> {
           { v: CACHE_VER, buildId: WEB_BUILD.build_id, machineId: job.machineId,
             sid: job.sid, turns, lastSeq: job.lastSeq,
             revision: job.revision, generation: job.generation,
+            continuityRevision: job.continuityRevision,
             control: job.control,
             // If cache bounding dropped an older row, this projection no
             // longer proves the conversation start even when the live runtime

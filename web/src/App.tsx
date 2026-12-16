@@ -1571,8 +1571,8 @@ export default function App() {
   archiveRef.current = { source: turnNavigationSource, rows: archive };
   const archiveTurns = useMemo(() => archive && !baseHistoryView.recovering
     ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
-      ? rt.turns : [...baseHistoryView.turns, ...rt.turns]) : null,
-  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.turns]);
+      ? rt.turns : [...baseHistoryView.turns, ...rt.turns], rt.historyHeadTurns) : null,
+  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.historyHeadTurns, rt.turns]);
   const completeTurns = navigationArchive.complete ? archiveTurns : null;
   const historyView = completeTurns ? {
     ...baseHistoryView, turns: completeTurns,
@@ -3562,13 +3562,13 @@ export default function App() {
                 return browse?.sid === msg.session_id
                   && browse.scopeKey === waiter.scopeKey
                   && browse.viewId === waiter.viewId
-                  && browse.windowEpoch === waiter.windowEpoch;
+                  && browse.windowEpoch === waiter.windowEpoch
+                  && browse.olderCursor === waiter.pendingBefore;
               })
                   && stateRef.current.focusedSid === msg.session_id) {
-                // The cursor came from an obsolete revision/generation. Exit
-                // that read-only browse lifetime and refresh the canonical head
-                // rather than leaving mobile paging in a permanent spinner.
-                dispatch({ type: "return_to_latest", sid: msg.session_id });
+                // A mismatched page can be delayed. Settle its request above
+                // and keep the reader's window until an authoritative head
+                // confirms whether the history source changed.
                 const currentRuntime =
                   stateRef.current.runtimes[msg.session_id];
                 const currentGeneration = ws.generationFor(msg.session_id)
@@ -4963,12 +4963,13 @@ export default function App() {
         rt.control,
         rt.historyHeadKnown && !rt.hasMore && !rt.historyInvalidated,
         machineId,
+        rt.historyContinuityRevision ?? undefined,
       );
     });
     return () => { cancelled = true; };
   }, [
     authed, machineId, ownsDeviceState,
-    focusedSid, rt.turns, rt.ccSessionId, rt.historyRevision, rt.control,
+    focusedSid, rt.turns, rt.ccSessionId, rt.historyRevision, rt.historyContinuityRevision, rt.control,
     rt.historyHeadKnown, rt.hasMore, rt.historyInvalidated,
     state.historyRecovery,
   ]);
@@ -5006,6 +5007,7 @@ export default function App() {
             ...turn, detailLoading: false,
           })),
           revision: cached.revision,
+          continuityRevision: cached.continuityRevision,
           generation: cached.generation ?? cached.control?.generation,
           control: cached.control,
           historyAtStart: cached.historyAtStart === true,
@@ -6062,8 +6064,10 @@ export default function App() {
     return true;
   };
   const returnToLatestHistory = () => {
-    const sid = stateRef.current.historyBrowse?.sid;
-    if (sid) dispatch({ type: "return_to_latest", sid });
+    const { focusedSid, historyBrowse, retainedHistoryBrowse } = stateRef.current;
+    if (focusedSid && (historyBrowse?.sid === focusedSid || retainedHistoryBrowse?.sid === focusedSid)) {
+      dispatch({ type: "return_to_latest", sid: focusedSid });
+    }
   };
   // One command creates the session and starts its first query atomically. The
   // wrapper targets the new temp-keyed ctx directly; no later focus event is used

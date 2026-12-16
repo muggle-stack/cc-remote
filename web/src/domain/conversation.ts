@@ -24,6 +24,19 @@ import type {
 export const UNKNOWN_TERMINAL_ERROR =
   "会话已结束，但未收到完整的终止状态。";
 
+/** A replay may reference an accepted media upload, never the draft or its bytes. */
+export function cachedUserFile(file: QueryFile, filename = file.filename): QueryFile {
+  const { media_id, media_type, size } = file;
+  if (typeof media_id !== "string" || !/^[0-9a-f]{32}$/.test(media_id)
+      || typeof media_type !== "string" || !/^(audio|video)\/[a-z0-9.+-]{1,32}$/.test(media_type)) {
+    return { filename, data: "" };
+  }
+  return {
+    filename, data: "", media_id, media_type,
+    ...(typeof size === "number" && Number.isSafeInteger(size) && size > 0 ? { size } : {}),
+  };
+}
+
 export interface TextBlock {
   kind: "text";
   message_id: string;

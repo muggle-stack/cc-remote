@@ -421,6 +421,35 @@ async def test_native_archive_keeps_exact_diffs_for_each_steer_segment(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_native_archive_restores_file_only_messages_on_cache_hits(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b'{}\n')
+    prompt = "[用户附件,请用工具读取以下文件]:\n/tmp/cc-remote-turn-staged/00-notes.txt"
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": prompt}]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Answer"},
+    ])
+    machine, transport = _mk_machine()
+    sid = "native"
+    machine._watch[sid] = {"engine": "codex", "cwd": str(tmp_path)}
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(rollout))
+    for request in ("initial", "cached"):
+        await machine._handle(GetTurnNavigation(
+            session_id=sid, before="user-a", revision=machine._history_revision(sid),
+            client_id="browser", request_id=request, archive=True,
+        ))
+        chunk, done = transport.sent[-2:]
+        assert chunk.status == "archive" and done.status == "complete"
+        row, = chunk.archive_turns
+        assert row.prompt == "" and row.files == [{"filename": "notes.txt"}]
+        assert "cc-remote-turn-" not in serialize(chunk)
+    await machine._codex_history.close()
+    await machine._history_navigation.close()
+
+
+@pytest.mark.asyncio
 async def test_archive_sends_chronological_rows_with_one_complete_receipt(monkeypatch):
     machine, transport = _mk_machine()
     sid = "archive-session"

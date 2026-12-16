@@ -1,10 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { ClipboardPasteGuard } from "./clipboard-paste-guard";
-
-function isIOS(): boolean {
-  return typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent)
-    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
-}
+import { isIOS } from "./use-mobile-viewport";
 
 export function useClipboardPasteGuard(
   input: RefObject<HTMLTextAreaElement | null>, scope: string,

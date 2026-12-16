@@ -567,7 +567,7 @@ const MESSAGE_MARKDOWN_COMPONENTS: Components = Object.freeze({
   a: MarkdownLink,
 });
 // Streams markdown with a ~50ms throttle: re-parsing react-markdown on every
-// token delta is wasteful, so we hold a "shown" buffer that catches up on a
+// token delta is wasteful, so we hold a buffer that catches up on a
 // timer while streaming, and snaps to the full text when the block is done.
 export function MessageBlock({ text, done, onOpenFile, imageAssets,
   onLoadImage, onAuthorizeImage, onPreviewImage, formatReplySections = false }: {
@@ -583,7 +583,9 @@ export function MessageBlock({ text, done, onOpenFile, imageAssets,
   ) => boolean;
   onPreviewImage?: (src: string, alt: string) => void;
 }) {
-  const [shown, setShown] = useState(text);
+  const [buffered, setBuffered] = useState(text);
+  // ChatView measures a completed history reply in this same commit.
+  const shown = done ? text : buffered;
   const latest = useRef(text);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -591,12 +593,12 @@ export function MessageBlock({ text, done, onOpenFile, imageAssets,
     latest.current = text;
     if (done) {
       if (timer.current) { clearTimeout(timer.current); timer.current = null; }
-      setShown(text);
+      setBuffered(text);
       return;
     }
     if (timer.current) return; // a catch-up is already scheduled
     timer.current = setTimeout(() => {
-      setShown(latest.current);
+      setBuffered(latest.current);
       timer.current = null;
     }, 50);
   }, [text, done]);

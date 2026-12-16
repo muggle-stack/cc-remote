@@ -1,6 +1,6 @@
 import { WEB_BUILD } from "./web-build.ts";
 import type { HistoryBrowsePage } from "./history-browse.ts";
-import type { Block, Turn } from "./domain/conversation.ts";
+import { cachedUserFile, type Block, type Turn } from "./domain/conversation.ts";
 import type { ConversationImageRef } from "./protocol.ts";
 import { mergeHistoryPageCopies } from "./history-merge.ts";
 import { compactReturnReceipt, isReturnReceipt } from "./agent-returns.ts";
@@ -179,10 +179,7 @@ function sanitizeTurn(turn: Turn): Turn {
     // Summary pages keep canonical metadata only. Attachment bytes are fetched
     // lazily through GetHistoryImage when this row re-enters the viewport.
     images: undefined,
-    files: turn.files?.map((file) => ({
-      filename: file.filename,
-      data: "",
-    })),
+    files: turn.files?.map(file => cachedUserFile(file)),
     // Heavy detail is independently rebuildable and is never page-cached.
     detailEventCount: Math.max(
       turn.detailEventCount ?? 0, deferredBlocks),
