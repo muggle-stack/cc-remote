@@ -6,6 +6,7 @@ from contextlib import closing
 
 import pytest
 
+from cc_remote.media_upload import MEDIA_PROMPT_MARKER
 from cc_remote.protocol import (
     GetDiff, GetHistoryImage, GetTurnDetail, GetTurnNavigation, History, NavigationTurn, serialize,
 )
@@ -19,7 +20,7 @@ from cc_remote.wrapper.history_store import HistoryIndexStore
 from cc_remote.wrapper.turn_changes import project_turn_changes
 from tests.test_codex_generated_images import _image, _item, _rows
 from tests.test_history_turn_changes import _patch, _record
-from tests.test_multisession import _mk_machine
+from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 @pytest.mark.asyncio
@@ -56,6 +57,83 @@ def _write_native_history(rollout, items):
             "INSERT INTO thread_items VALUES ('native', 'task', ?, ?, ?, ?)",
             [(item["id"], i, item["type"], json.dumps(item)) for i, item in enumerate(items)],
         )
+
+
+@pytest.mark.asyncio
+async def test_navigation_cache_survives_eviction_but_not_a_cwd_move(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b'{}\n')
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "Question"}]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Answer"},
+    ])
+    machine, _ = _mk_machine()
+    sid = "native"
+    ctx = _mk_ctx(sid, sid)
+    ctx.engine = "codex"
+    ctx.cwd = "/original"
+    machine.sessions[sid] = ctx
+    machine._watch[sid] = {"engine": "codex"}
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(rollout))
+    monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _: "/original")
+    reads = []
+    read = codex_history.read_codex_navigation
+
+    def count_read(*args, **kwargs):
+        reads.append(args[1])
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(codex_history, "read_codex_navigation", count_read)
+    original = await machine._codex_complete_navigation(sid)
+    assert original and reads == [sid]
+    del machine.sessions[sid]
+    assert await machine._codex_complete_navigation(sid) == original
+    assert reads == [sid]
+
+    # A persisted move can precede the next catalog update. Use the same
+    # directory as resume, even when an older watch still has a cwd.
+    machine._watch[sid]["cwd"] = "/original"
+    machine._codex_controls.set_cwd_override(sid, "/moved")
+    assert await machine._codex_complete_navigation(sid) == original
+    assert reads == [sid, sid]
+    ctx.cwd = "/moved"
+    machine.sessions[sid] = ctx
+    assert await machine._codex_complete_navigation(sid) == original
+    assert reads == [sid, sid]
+    await machine._codex_history.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_count", [0, 1])
+async def test_archive_video_samples_are_not_user_images(tmp_path, monkeypatch, image_count):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CC_REMOTE_CODEX_PROFILES_JSON", "")
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b'{}\n')
+    identifier = "e" * 32
+    prompt = f"Video{MEDIA_PROMPT_MARKER}{identifier}\noriginal-images:{image_count}\nPrivate instructions"
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [
+            {"type": "text", "text": prompt}, {"type": "image", "url": "video-sample"},
+            {"type": "localImage", "path": "second-sample"},
+        ]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Answer"},
+    ])
+    machine, _ = _mk_machine()
+    sid = "native"
+    machine._watch[sid] = {"engine": "codex", "cwd": "/repo"}
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(rollout))
+    file = {"filename": "recording.mp4", "media_id": identifier, "media_type": "video/mp4"}
+    monkeypatch.setattr(machine._artifacts.media, "history_files", lambda *_: [file])
+    for _ in range(2):
+        row, = await machine._codex_complete_navigation(sid)
+        await machine._decorate_chat_media_records(sid, [row], ())
+        assert row.prompt == "Video" and row.files == [file]
+        assert ("image_deferred" in row.detailReasons) == bool(image_count)
+        assert row.detailEventCount == image_count
+    await machine._codex_history.close()
 
 
 @pytest.mark.asyncio

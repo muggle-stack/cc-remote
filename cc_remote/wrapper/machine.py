@@ -18007,7 +18007,14 @@ class WrapperMachine:
         if not rollout:
             return None
         ctx = self._ctx_by_sid(sid)
-        cwd = ctx.cwd if ctx else (self._watch.get(sid) or {}).get("cwd")
+        # Codex watches normally have no cwd. Use the same account and saved
+        # move as resume so eviction alone cannot invalidate all diff summaries.
+        cwd = ctx.cwd if ctx else None
+        if not cwd:
+            controls = self._codex_controls.get(sid) if self._codex_controls else None
+            cwd = ((controls and controls.cwd_override)
+                   or (self._watch.get(sid) or {}).get("cwd")
+                   or await asyncio.to_thread(self._codex_resume_cwd_for_wire, sid))
         change_archive = self._turn_change_archive
         scope = f"codex:{sid}"
         saved_revisions = None

@@ -6,7 +6,7 @@ import random
 import pytest
 
 from cc_remote.wrapper.turn_changes import (
-    TurnChangeArchive, TurnChangeTracker, change_summary, native_claude_diff,
+    TurnChangeArchive, TurnChangeTracker, _File, change_summary, native_claude_diff,
     parse_patches, project_turn_changes,
 )
 
@@ -55,6 +55,35 @@ def test_reverted_change_has_no_net_diff():
     assert file["state"] == "available"
     assert file["diff"] == ""
     assert file["additions"] == file["deletions"] == 0
+
+
+def test_large_line_numbers_preserve_exact_diff_after_later_edits(monkeypatch):
+    model = _File("file", "file")
+    patches = [
+        "@@ -21000,3 +21000,4 @@\n context\n-A\n+B\n+C\n tail",
+        "@@ -21002,1 +21001,0 @@\n-C",
+        "@@ -18000,0 +18001,1 @@\n+earlier",
+        "@@ -18001,1 +18000,0 @@\n-earlier",
+        "@@ -21001,1 +21001,1 @@\n-B\n+A",
+    ]
+    for body in patches:
+        patch_info, = parse_patches(f"--- file\n+++ file\n{body}\n")
+        model.apply(patch_info)
+        assert model._matching_offset() >= 18_000
+        result = model.render()
+        with monkeypatch.context() as full:
+            full.setattr(model, "_matching_offset", lambda: 0)
+            assert result == model.render()
+    assert result == ("", 0, 0)
+
+
+def test_repeated_lines_keep_the_full_matcher_popularity_threshold():
+    model = _File("file", "file")
+    body = "@@ -250,1 +250,12 @@\n-original\n" + "+repeat\n" * 12
+    patch_info, = parse_patches(f"--- file\n+++ file\n{body}")
+    model.apply(patch_info)
+    assert model._matching_offset() == 0
+    assert model.render()[1:] == (12, 1)
 
 
 def test_native_turn_diff_is_latest_cumulative_snapshot_not_concatenated():

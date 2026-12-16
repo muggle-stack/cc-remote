@@ -27,7 +27,7 @@ from cc_remote.wrapper.codex_delegation import (
 )
 
 from cc_remote.attachments import MAX_SINGLE_ATTACHMENT_BYTES
-from cc_remote.media_upload import original_chat_images
+from cc_remote.media_upload import original_chat_images, split_chat_media_prompt
 from cc_remote.protocol import History, NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
@@ -880,6 +880,13 @@ class CodexOfficialHistory:
             for row, segment, locator in group.rows:
                 if group.user is not None:
                     self.remember_automatic_user(sid, locator.native_turn_id, group.user)
+                # The native presence bit also covers model-only video samples.
+                # Filter on restore so existing navigation-v2 snapshots benefit
+                # without forcing a full transcript rebuild.
+                if ("image_deferred" in row.detailReasons
+                        and split_chat_media_prompt(row.prompt)[2] == 0):
+                    row.detailReasons = [reason for reason in row.detailReasons if reason != "image_deferred"]
+                    row.detailEventCount = max(0, row.detailEventCount - 1)
                 archive.append(row)
                 key = (sid, row.id)
                 # Keep an already read page's richer cursor evidence.
