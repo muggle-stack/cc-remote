@@ -2,7 +2,16 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.13
+
+- When Claude finishes a reply while child tasks are still running, the header shows background activity and the session list shows the task count. You can keep typing. Completion notifications and unread badges wait for a final reply after the tasks finish.
+- Send `/compact` while the main conversation is idle and Claude still has background work. The composer shows a single queued request that you can inspect or cancel. Compression starts automatically after the tasks and any follow-up response finish. If the request cannot be queued, the app explains why.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.13 and wire protocol v103. See the [full release notes](docs/releases/v6.0.13.md).
+
 ## v6.0.12
+
+The v6.0.12 tag did not produce a public release. The changes below ship in v6.0.13.
 
 - Select message text to quote it in the current conversation or a side chat. Expand long quotes to read them in full. Existing drafts and attachments stay in place, and the quote is sent only when you submit the message.
 - Track video downloads on iPhone and iPad with byte counts, average speed and progress when the file size is known. Cancel a transfer or retry after a failure. While the player stays open, you can reopen the share sheet without downloading the file again.
