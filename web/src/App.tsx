@@ -4951,12 +4951,13 @@ export default function App() {
         rt.control,
         rt.historyHeadKnown && !rt.hasMore && !rt.historyInvalidated,
         machineId,
+        rt.historyContinuityRevision ?? undefined,
       );
     });
     return () => { cancelled = true; };
   }, [
     authed, machineId, ownsDeviceState,
-    focusedSid, rt.turns, rt.ccSessionId, rt.historyRevision, rt.control,
+    focusedSid, rt.turns, rt.ccSessionId, rt.historyRevision, rt.historyContinuityRevision, rt.control,
     rt.historyHeadKnown, rt.hasMore, rt.historyInvalidated,
     state.historyRecovery,
   ]);
@@ -4994,6 +4995,7 @@ export default function App() {
             ...turn, detailLoading: false,
           })),
           revision: cached.revision,
+          continuityRevision: cached.continuityRevision,
           generation: cached.generation ?? cached.control?.generation,
           control: cached.control,
           historyAtStart: cached.historyAtStart === true,
@@ -6039,8 +6041,10 @@ export default function App() {
     return true;
   };
   const returnToLatestHistory = () => {
-    const sid = stateRef.current.historyBrowse?.sid;
-    if (sid) dispatch({ type: "return_to_latest", sid });
+    const { focusedSid, historyBrowse, retainedHistoryBrowse } = stateRef.current;
+    if (focusedSid && (historyBrowse?.sid === focusedSid || retainedHistoryBrowse?.sid === focusedSid)) {
+      dispatch({ type: "return_to_latest", sid: focusedSid });
+    }
   };
   // One command creates the session and starts its first query atomically. The
   // wrapper targets the new temp-keyed ctx directly; no later focus event is used

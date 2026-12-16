@@ -14,6 +14,7 @@ import {
   OlderHistoryLoadGate,
   measureBottom,
   NEAR_BOTTOM_PX,
+  reconcileScrollWrite,
   shouldAutoLoadOlderHistory,
   shouldPrefetchOlderHistory,
   shouldAutoLoadNewerHistory,
@@ -21,6 +22,22 @@ import {
 } from "../src/scroll-follow.ts";
 import { ScrollCoordinator } from "../src/scroll-coordinator.ts";
 import { updateTurnKeySnapshot } from "../src/virtual-turn-keys.ts";
+
+{
+  const pending = { target: 30_000, priorTop: null };
+  const before = reconcileScrollWrite(pending, 4_000, 3_980, true);
+  assert.deepEqual(before, { baseline: 4_000, pending });
+  const landed = reconcileScrollWrite(before.pending!, 3_980, 29_990, true);
+  assert.equal(landed.baseline, 30_000, "keep the 10 px of motion coalesced with the end write");
+  const duplicate = reconcileScrollWrite(landed.pending!, 29_990, 30_000, true);
+  assert.equal(duplicate.baseline, 30_000, "a repeated write cannot undo the finger delta");
+  assert.deepEqual(reconcileScrollWrite(duplicate.pending!, 30_000, 3_960, true),
+    { baseline: 3_970, pending }, "the pan resumed in the original range");
+  assert.deepEqual(reconcileScrollWrite(landed.pending!, 29_990, 29_980, true),
+    { baseline: 29_990, pending: null }, "the pan continued in the new range");
+  assert.deepEqual(reconcileScrollWrite(pending, 3_980, 30_000, false),
+    { baseline: 30_000, pending: null }, "an idle transfer leaves no gesture behind");
+}
 
 {
   const long = { scrollHeight: 10_600, clientHeight: 600, scrollTop: 1_800 };

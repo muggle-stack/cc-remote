@@ -204,7 +204,8 @@ try {
       sessions: [{ session_id: sid, engine: "codex", space: "code", summary: machine }],
       focusedSid: sid,
       runtimes: { [sid]: { ...createRuntime(), syncReady: true,
-        historyRevision: "revision", historyGeneration: "generation", historyHeadKnown: true,
+        historyRevision: "revision", historyContinuityRevision: "original",
+        historyGeneration: "generation", historyHeadKnown: true,
         pendingQuestion: { ask_id: "old-question" },
         queue: [{ msg_id: "old-query", prompt: "private queued payload" }],
         turns: [{ id: "turn", prompt: "Question", done: true, ts: 1,
@@ -218,6 +219,8 @@ try {
     assert.equal(JSON.stringify(view).includes("private queued payload"), false);
     const restored = reduce(stateFor("VPS answer"), { type: "restore_device_view", view });
     assert.equal(restored.runtimes[sid].turns[0].blocks[0].text, "Mac answer");
+    assert.equal(restored.runtimes[sid].historyRevision, "revision");
+    assert.equal(restored.runtimes[sid].historyContinuityRevision, "original");
     assert.equal(restored.runtimes[sid].syncReady, false);
     assert.equal(restored.wrapperOnline, false);
     assert.equal(restored.runtimes[sid].pendingQuestion, null);

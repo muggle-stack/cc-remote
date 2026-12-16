@@ -628,7 +628,7 @@ export type Action =
   | { type: "history_detail_reset_requested"; context: HistoryDetailRequestContext }
   | { type: "history_detail_cancelled"; context: HistoryDetailRequestContext }
   | { type: "return_to_latest"; sid: string }
-  | { type: "hydrate_cache"; sid: string; turns: Turn[]; revision: string | null; generation?: string | null; control?: SessionControl | null; historyAtStart?: boolean }
+  | { type: "hydrate_cache"; sid: string; turns: Turn[]; revision: string | null; continuityRevision?: string | null; generation?: string | null; control?: SessionControl | null; historyAtStart?: boolean }
   | { type: "prune_runtimes"; protectedSids: string[] }
   | { type: "answer_question"; sid: string; ask_id: string }
   | { type: "dismiss_notice"; sid: string; noticeId: string }
@@ -2626,7 +2626,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
       };
       return reduceCurrent(restored, {
         type: "hydrate_cache", sid: view.sid, turns: view.turns,
-        revision: view.revision, generation: view.generation,
+        revision: view.revision, continuityRevision: view.continuityRevision, generation: view.generation,
         historyAtStart: view.historyAtStart,
       });
     }
@@ -3528,6 +3528,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             rt.hasMore = false;
             rt.oldestId = null;
             rt.historyRevision = action.revision;
+            rt.historyContinuityRevision = action.continuityRevision ?? action.revision;
             rt.historyGeneration = cacheGeneration;
           }
           if (action.turns.length) {

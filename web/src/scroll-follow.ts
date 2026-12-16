@@ -38,6 +38,35 @@ export function measureBottom(metrics: ScrollMetrics): BottomMeasurement {
   };
 }
 
+/** A WebKit pan can report a position in either scroll range while a
+ * prepend is being applied. priorTop is the equivalent old position after
+ * observing the write, or null while the write is still pending. */
+export interface PendingScrollWrite {
+  target: number;
+  priorTop: number | null;
+}
+
+/** Use the closer of the two known origins to separate native movement
+ * (top - baseline) from the programmatic shift (baseline - previous).
+ * Retire the old origin as soon as the pan continues in the new range. */
+export function reconcileScrollWrite(
+  write: PendingScrollWrite, previous: number, top: number, panning: boolean,
+): { baseline: number; pending: PendingScrollWrite | null } {
+  const { target, priorTop } = write;
+  const movement = Math.abs(top - previous);
+  if (priorTop == null) {
+    if (Math.abs(top - target) >= movement) return { baseline: previous, pending: write };
+    // The native write and a finger delta may arrive together.
+    return { baseline: target, pending: panning ? { target, priorTop: previous + top - target } : null };
+  }
+  if (Math.abs(top - priorTop) < movement) {
+    return { baseline: priorTop, pending: { target, priorTop: null } };
+  }
+  // Multiple requests for the same end can finish in successive frames.
+  if (Math.abs(top - target) <= 1) return { baseline: top, pending: write };
+  return { baseline: previous, pending: movement ? null : write };
+}
+
 export interface HistoryAnchorPoint {
   anchorTurnId: string;
   oldestTurnId: string | null;

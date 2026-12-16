@@ -1,3 +1,4 @@
+import { startTransition } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
@@ -78,7 +79,9 @@ export function useNavigationArchive(
   }, [archive, current, extension]);
 
   const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
-    setLoaded({ key: authority.key, turns, verifyOpenTurns: false });
+    // Inserting a complete archive can rebase thousands of rows and marks.
+    // Leave scrolling and the explicit latest control at input priority.
+    startTransition(() => setLoaded({ key: authority.key, turns, verifyOpenTurns: false }));
     void cache.putPage(authority.cacheScope, {
       pageKey: archivePageKey(authority), turns, hasOlder: false, hasNewer: false,
       olderCursor: null, newerPageKey: null, isLatest: false,
@@ -156,11 +159,20 @@ export function mergeNavigationArchive(
   archive: readonly Turn[], current: readonly Turn[], head: readonly Turn[],
 ): Turn[] {
   const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
-  // A canonical summary can already carry every image reference in the
-  // question, even though the text archive left its images deferred.
-  const completeImageRefs = new Map(head.flatMap(turn =>
-    turn.detailReasons && !turn.detailReasons.includes("image_deferred") && turn.imageRefs?.length
-      ? [[canonicalTurnId(turn), turn.imageRefs] as const] : []));
+  // Older pages can supply all image references before the text archive arrives.
+  // A partial page can also show a thumbnail. Keep an explicit deferral and
+  // give the authoritative head the last word when the pages overlap.
+  const completeImageRefs = new Map<string, NonNullable<Turn["imageRefs"]>>();
+  for (const page of [current, head]) {
+    for (const turn of page) {
+      if (!turn.detailReasons) continue;
+      if (turn.detailReasons.includes("image_deferred")) {
+        completeImageRefs.delete(canonicalTurnId(turn));
+      } else if (turn.imageRefs?.length) {
+        completeImageRefs.set(canonicalTurnId(turn), turn.imageRefs);
+      }
+    }
+  }
   const finished = new Set(current.filter(turn => turn.done).map(canonicalTurnId));
   const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
     ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }

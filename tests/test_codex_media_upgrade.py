@@ -12,7 +12,7 @@ import wave
 import pytest
 
 from cc_remote.media_upload import MEDIA_PROMPT_MARKER, BeginMediaUpload, MediaUploadChunk, original_chat_images
-from cc_remote.protocol import CancelQueuedQuery, History, NewSession, Query, SetEffort
+from cc_remote.protocol import CancelQueuedQuery, GetTurnDetail, History, NewSession, Query, SetEffort
 from cc_remote.wrapper.codex_handle import CodexAppServerError, CodexHandle
 from cc_remote.wrapper.codex_sessions import codex_thread_catalog_row
 from cc_remote.wrapper.machine import WrapperMachine
@@ -35,6 +35,108 @@ def test_media_instructions_stay_out_of_native_previews_and_notification_titles(
         row = codex_thread_catalog_row({"id": "test-thread", "preview": preview})
         assert row["first_prompt"] == (prompt or None)
         assert WrapperMachine._clean_notification_title(preview) == (prompt or None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caption", ["看一下文件", ""])
+@pytest.mark.parametrize("with_video", [False, True])
+async def test_codex_recovers_staged_files_in_live_and_history_messages(
+    tmp_path, monkeypatch, caption, with_video,
+):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("native", "native")
+    ctx.engine = "codex"
+    directory = tmp_path / "cc-remote-turn-abcd"
+    directory.mkdir()
+    names = ["notes.txt", "data.csv"]
+    raw = machine._stash_files(caption, [
+        {"filename": name, "data": "YWJj"} for name in names
+    ], str(directory), "codex")
+    shutil.rmtree(directory)  # History must not need the original files on disk.
+    expected = [{"filename": name} for name in names]
+    identifier = "a" * 32
+    video = {"filename": "recording.mp4", "media_type": "video/mp4", "media_id": identifier}
+    if with_video:
+        raw += MEDIA_PROMPT_MARKER + identifier + "\noriginal-images:0\nOpening sample"
+        expected.append(video)
+
+    def history_files(scope, identifiers):
+        assert with_video and identifiers == [identifier]
+        assert scope == machine._artifacts.scope("codex", "code", "native")
+        return [video]
+
+    monkeypatch.setattr(machine._artifacts.media, "history_files", history_files)
+    history = History(session_id="native", revision="r", turns=[
+        {"id": "input", "prompt": raw, "done": True, "files": [video] if with_video else None},
+    ], events=[{"type": "user_msg", "msg_id": "input", "prompt": raw}])
+    for _ in range(2):
+        await machine._decorate_chat_media_history("native", history)
+        assert history.turns[0].prompt == caption and history.turns[0].files == expected
+        assert history.events[0]["prompt"] == caption and history.events[0]["files"] == expected
+    assert await machine._live_codex_user_fields(ctx, raw) == {"prompt": caption, "files": expected}
+    clipped = raw[:raw.index("cc-remote-turn-abcd") + len("cc-remote-turn-")]
+    for preview in (raw, " ".join(raw.split()), clipped):
+        assert codex_thread_catalog_row({"id": "native", "preview": preview})["first_prompt"] == (caption or None)
+        assert WrapperMachine._clean_notification_title(preview) == (caption or None)
+
+
+@pytest.mark.asyncio
+async def test_codex_keeps_user_text_and_existing_attachment_metadata():
+    machine, _ = _mk_machine()
+    raw = "Inspect\n\n[用户附件,请用工具读取以下文件]:\n/tmp/cc-remote-turn-test/00-sanitized.txt"
+    original = [{"filename": "原文件.txt"}]
+    example = raw + "\nKeep this example in the prompt."
+    history = History(session_id="native", revision="r", turns=[
+        {"id": "existing", "prompt": raw, "files": original, "done": True},
+        {"id": "example", "prompt": example, "done": True},
+    ])
+    await machine._decorate_chat_media_history("native", history)
+    assert history.turns[0].prompt == "Inspect" and history.turns[0].files == original
+    assert history.turns[1].prompt == example and not history.turns[1].files
+
+
+@pytest.mark.asyncio
+async def test_turn_detail_projects_the_original_video_prompt(monkeypatch):
+    machine, transport = _mk_machine()
+    sid = "video-session"
+    ctx = _mk_ctx(sid, sid)
+    ctx.engine = "codex"
+    machine.sessions[sid] = ctx
+    identifier = "e" * 32
+    file = {"filename": "recording.mp4", "media_id": identifier, "media_type": "video/mp4"}
+    raw = "看一下录屏" + MEDIA_PROMPT_MARKER + identifier + "\noriginal-images:0\nOpening sample"
+    native = [
+        {"type": "user_msg", "sid": sid, "msg_id": "video-input", "prompt": raw},
+        {"type": "assistant_msg_start", "sid": sid, "message_id": "answer", "channel": "final"},
+    ]
+
+    async def turn_events(thread_id, turn_id):
+        assert (thread_id, turn_id) == (sid, "video-input")
+        return native
+
+    async def watch_session(_sid):
+        pass
+
+    async def supplement(_sid, _turn_id, events):
+        return events
+
+    def history_files(scope, identifiers):
+        assert scope == machine._artifacts.scope("codex", "code", sid)
+        assert identifiers == [identifier]
+        return [file]
+
+    monkeypatch.setattr(machine, "_watch_session", watch_session)
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: None)
+    monkeypatch.setattr(machine, "_supplement_codex_history_image_views", supplement)
+    monkeypatch.setattr(machine._artifacts.media, "history_files", history_files)
+    machine._codex_history = SimpleNamespace(turn_events=turn_events)
+    result = await machine._handle_get_turn_detail(GetTurnDetail(
+        session_id=sid, turn_id="video-input", client_id="browser",
+    ))
+    assert result.authoritative and transport.sent[-1] is result
+    user, = [event for event in result.events if event["type"] == "user_msg"]
+    assert user["prompt"] == "看一下录屏" and user["files"] == [file]
+    assert native[0]["prompt"] == raw
 
 
 def _rollback_handle(version, request):

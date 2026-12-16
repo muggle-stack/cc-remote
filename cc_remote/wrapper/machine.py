@@ -40,7 +40,9 @@ from __future__ import annotations
 from cc_remote.wrapper import claude_service
 from cc_remote.claude_permissions import native_permission_mode
 from cc_remote.device_preview import DEVICE_FILE_PREVIEW_SCOPE, DevicePreviewRequest
-from cc_remote.media_upload import chat_media_title, split_chat_media_prompt
+from cc_remote.media_upload import (
+    CODEX_FILE_MARKER, chat_media_title, split_chat_media_prompt, split_codex_file_prompt,
+)
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 
@@ -84,6 +86,7 @@ from claude_agent_sdk.types import (
 )
 
 from cc_remote.attachments import (
+    MAX_ATTACHMENT_COUNT,
     MAX_IMAGE_PIXELS,
     MAX_TOTAL_ATTACHMENT_BYTES,
     decode_attachment,
@@ -18372,6 +18375,8 @@ class WrapperMachine:
                 sid=sid,
                 to=client_id,
             )
+            if detail.events:
+                await self._decorate_chat_media_records(sid, (), detail.events)
             await self.transport.send(detail)
             frame_bytes = len(detail.model_dump_json().encode("utf-8"))
             log.info(
@@ -40698,7 +40703,7 @@ class WrapperMachine:
             paths.append(path)
             log.info("attachment stashed", index=i, bytes=len(data))
         if engine == "codex":
-            block = "[用户附件,请用工具读取以下文件]:\n" + "\n".join(paths)
+            block = CODEX_FILE_MARKER + "\n".join(paths)
         else:
             block = " ".join(f"@{p}" for p in paths)
         return (prompt + "\n\n" if prompt else "") + block
@@ -40859,17 +40864,8 @@ class WrapperMachine:
             # The scoped history projection resolves these references first and
             # then strips any preceding legacy attachment paths.
             return prompt, []
-        path_re = re.compile(
-            r"(?:/\S*cc-remote-turn-[A-Za-z0-9_-]+|"
-            r"/\S*/cc-remote/work/chats/work-[0-9a-f]+/"
-            r"(?:workspace/)?uploads/[A-Za-z0-9._:@-]+)"
-            r"/\d{2}-([^\s]+)")
-        marker = "\n\n[用户附件,请用工具读取以下文件]:\n"
-        if marker in prompt:
-            original, block = prompt.rsplit(marker, 1)
-            names = [match.group(1) for match in path_re.finditer(block)]
-            if names:
-                return original, [{"filename": name} for name in names]
+        if CODEX_FILE_MARKER in prompt:
+            return split_codex_file_prompt(prompt)
 
         matches = list(re.finditer(
             r"@(?P<path>(?:/\S*cc-remote-turn-[A-Za-z0-9_-]+|"
@@ -40888,9 +40884,21 @@ class WrapperMachine:
                 )
         return prompt, []
 
+    @staticmethod
+    def _chat_attachment_parts(prompt: str) -> tuple[str, list[str]] | None:
+        original, identifiers, _ = split_chat_media_prompt(prompt)
+        if identifiers or CODEX_FILE_MARKER in original:
+            return original, identifiers
+        return None
+
     def _present_chat_media(self, sid, original, identifiers, existing=None):
         original, ordinary = self._strip_attachment_paths(original)
-        base = existing or ordinary
+        # Prefer original filenames over the path-safe names in the staged block.
+        base = existing or []
+        if ordinary and all(item.get("media_id") for item in base):
+            base = [*ordinary, *base]
+        if not identifiers:
+            return original, base[:MAX_ATTACHMENT_COUNT] or None
         try:
             scope = self._artifacts.scope("codex", "code", sid)
             restored = self._artifacts.media.history_files(scope, identifiers)
@@ -40899,14 +40907,14 @@ class WrapperMachine:
             restored = []
         known = {item.get("media_id") for item in base}
         files = [*base, *(item for item in restored if item["media_id"] not in known)]
-        return original, files[:8] or None
+        return original, files[:MAX_ATTACHMENT_COUNT] or None
 
     async def _live_codex_user_fields(self, ctx, prompt):
-        original, identifiers, _ = split_chat_media_prompt(prompt)
-        if not identifiers:
+        parts = self._chat_attachment_parts(prompt)
+        if not parts:
             return {"prompt": prompt}
         prompt, files = await asyncio.to_thread(
-            self._present_chat_media, self._ctx_wire_sid(ctx), original, identifiers)
+            self._present_chat_media, self._ctx_wire_sid(ctx), *parts)
         return {"prompt": prompt, "files": files}
 
     async def _decorate_chat_media_history(self, sid, history):
@@ -40915,27 +40923,25 @@ class WrapperMachine:
     async def _decorate_chat_media_records(self, sid, turns, events):
         def projections():
             for turn in turns:
-                original, identifiers, _ = split_chat_media_prompt(turn.prompt or "")
-                if identifiers:
-                    yield turn, original, identifiers
+                if parts := self._chat_attachment_parts(turn.prompt or ""):
+                    yield turn, parts
             for event in events:
                 if event.get("type") == "user_msg":
-                    original, identifiers, _ = split_chat_media_prompt(event.get("prompt") or "")
-                    if identifiers:
-                        yield event, original, identifiers
+                    if parts := self._chat_attachment_parts(event.get("prompt") or ""):
+                        yield event, parts
 
         items = list(projections())
         if not items:
             return
 
         def decorate_page():
-            for item, original, identifiers in items:
+            for item, parts in items:
                 if isinstance(item, dict):
                     item["prompt"], item["files"] = self._present_chat_media(
-                        sid, original, identifiers, item.get("files"))
+                        sid, *parts, existing=item.get("files"))
                 else:
                     item.prompt, item.files = self._present_chat_media(
-                        sid, original, identifiers, item.files)
+                        sid, *parts, existing=item.files)
         await asyncio.to_thread(decorate_page)
 
     def _stash_images(

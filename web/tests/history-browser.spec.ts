@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pngChunk, staticPng } from "./fixtures/png";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
-import { PROTOCOL_VERSION, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
+import { PROTOCOL_VERSION, type ConversationTurn, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
 import { APPEARANCE_STORAGE_KEY } from "../src/appearance";
 
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
@@ -912,13 +912,16 @@ async function mockRightPanelRelay(
     disconnect: (code: number) => closeSocket(code) };
 }
 
-async function mockTurnNavigationRelay(page: import("@playwright/test").Page, archive = true) {
+async function mockTurnNavigationRelay(
+  page: import("@playwright/test").Page,
+  { archive = true, count = 84, tallHead = false, holdOlder = false } = {},
+) {
   const sid = "layout-parent";
-  const turns = Array.from({ length: 84 }, (_, index) => ({
+  const turns = Array.from({ length: count }, (_, index) => ({
     id: `nav-${index + 1}`, prompt: `定位问题 ${index + 1}`, done: true,
     blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
       message_id: `nav-answer-${index + 1}`,
-      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(11)}` },
+      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(tallHead && index >= count - 4 ? 130 : 11)}` },
     ...(index === 0 ? [{
       kind: "text" as const, channel: "final" as const, done: true, delivery: "async" as const,
       message_id: "nav-old-question", text: "历史上的未答问题",
@@ -935,7 +938,7 @@ async function mockTurnNavigationRelay(page: import("@playwright/test").Page, ar
   let pendingArchive: PanelRelayEvent[] = [];
   const relay = await mockRightPanelRelay(page, { retained: false,
     devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: archive }],
-    historyReply: command => reply(command.before as string | undefined),
+    historyReply: command => holdOlder && command.before ? null : reply(command.before as string | undefined),
     navigationReply: command => {
       const envelope = { type: "turn_navigation" as const, session_id: sid,
         request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
@@ -964,8 +967,687 @@ async function mockTurnNavigationRelay(page: import("@playwright/test").Page, ar
     },
     olderRequests: () => relay.commands.flatMap(command =>
       command.type === "get_history" && typeof command.before === "string" ? [command.before] : []),
+    deliverOlder: () => {
+      const request = relay.commands.find(command => command.type === "get_history" && command.before);
+      if (typeof request?.before !== "string") throw new Error("Missing older page request");
+      relay.emit(reply(request.before));
+    },
   };
 }
+
+test("returning to latest keeps an idle archive pinned through late tail measurements", async ({ page, isMobile }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { count: 1932 });
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const latest = thread.locator('[data-turn-id="nav-1932"]');
+  const bottom = page.locator(".pane .scroll-bottom-btn");
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect(latest).toBeInViewport();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+  await waitForScrollIdle(page);
+  await thread.evaluate(el => {
+    const count = () => {
+      el.dataset.maxRows = String(Math.max(Number(el.dataset.maxRows ?? 0),
+        el.querySelectorAll("[data-turn-id]").length));
+    };
+    new MutationObserver(count).observe(el, { childList: true, subtree: true });
+    count();
+  });
+
+  if (isMobile) {
+    await dispatchTouchPhase(page, "touchstart", 110);
+    await dispatchTouchPhase(page, "touchmove", 280);
+  } else {
+    await thread.dispatchEvent("wheel", { deltaY: -1000 });
+  }
+  await thread.evaluate(el => {
+    el.scrollTop = el.scrollHeight * 0.45;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  if (isMobile) await dispatchTouchPhase(page, "touchend", 280);
+  await waitForScrollIdle(page);
+  await expect.poll(gap).toBeGreaterThan(10_000);
+  expect(Number(await thread.getAttribute("data-max-rows"))).toBeLessThan(60);
+  if (isMobile) await bottom.tap();
+  else await bottom.click();
+  await expect(latest).toBeInViewport();
+  await expect.poll(gap).toBeLessThan(3);
+  // The idle final turn can still change height when its images or markdown
+  // finish laying out. A settled virtual scroll command must not lose it.
+  await latest.evaluate(el => { el.style.paddingBottom = "420px"; });
+  await expect.poll(gap).toBeLessThan(3);
+  await expect(bottom).toHaveCount(0);
+});
+
+async function simulateTailRebounds(el: HTMLElement | SVGElement, frames: number) {
+  let count = 0;
+  for (let frame = 0; frame < frames; frame++) {
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    if (el.scrollHeight - el.clientHeight - el.scrollTop <= 2) {
+      el.scrollTop -= 18;
+      count++;
+    }
+  }
+  return count;
+}
+
+test("turn navigation returning to latest supersedes touch momentum while the archive is pending", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "Mobile gesture ownership");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { tallHead: true });
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  const bottom = page.locator(".pane .scroll-bottom-btn");
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await expect.poll(gap).toBeLessThan(3);
+
+  await dispatchTouchPhase(page, "touchstart", 100);
+  await dispatchTouchPhase(page, "touchmove", 220);
+  await thread.evaluate(el => {
+    el.scrollTop -= 160;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await dispatchTouchPhase(page, "touchend", 220);
+  await expect(bottom).toHaveAttribute("aria-label", "滚动到底部");
+  // Keep the momentum lease active through the genuine click. More than
+  // one native offset can arrive, even after scrolling has been restored.
+  await bottom.tap();
+  await thread.evaluate(async el => {
+    for (const distance of [125, 18, 18]) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      el.scrollTop -= distance;
+      el.dispatchEvent(new Event("scroll"));
+    }
+  });
+  await expect.poll(gap).toBeLessThan(3);
+  // WebKit's test driver cannot fling. Simulate an out-of-date compositor
+  // returning the same offset after each correction, with no height change.
+  // A scroll handler or a rerender-driven mutation observer must not keep
+  // feeding it fresh commands. The real archive resize below must still win.
+  const rebounds = await thread.evaluate(simulateTailRebounds, 18);
+  expect(rebounds).toBeLessThanOrEqual(4);
+  relay.completeArchive();
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+  await expect.poll(gap).toBeLessThan(3);
+  await expect(bottom).toHaveCount(0);
+
+  await dispatchTouchPhase(page, "touchstart", 100);
+  await dispatchTouchPhase(page, "touchmove", 220);
+  await thread.evaluate(el => {
+    el.scrollTop -= 160;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await dispatchTouchPhase(page, "touchend", 220);
+  await expect.poll(gap).toBeGreaterThan(100);
+});
+
+for (const holdOlder of [true, false]) {
+  test(`history prefetch respects a manual swipe back to bottom with deferred scroll events (older page ${holdOlder ? "pending" : "ready"})`, async ({ page, isMobile }) => {
+    test.skip(!isMobile, "Mobile touch scrolling");
+    await page.setViewportSize({ width: 440, height: 956 });
+    const relay = await mockTurnNavigationRelay(page, { holdOlder });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+    await expect.poll(() => relay.olderRequests().length).toBeGreaterThan(0);
+    await waitForScrollIdle(page);
+    await dispatchTouchPhase(page, "touchstart", 100);
+    await dispatchTouchPhase(page, "touchmove", 360);
+    await thread.evaluate(el => {
+      el.scrollTop -= 260;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
+    if (!holdOlder) await expect(thread.locator('[data-turn-id="nav-80"]')).toBeAttached();
+    await dispatchTouchPhase(page, "touchend", 360);
+    await dispatchTouchPhase(page, "touchstart", 480);
+    await dispatchTouchPhase(page, "touchmove", 120);
+    // WebKit can reach the edge before notifying JS. Leave touchend, the
+    // settle timer and all DOM writes intact, delaying just the notification.
+    await thread.evaluate(el => {
+      const hold = (event: Event) => {
+        if (event.target === el) event.stopImmediatePropagation();
+      };
+      document.addEventListener("scroll", hold, true);
+      el.scrollTop = el.scrollHeight;
+      const sample = () => {
+        const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+        el.dataset.peakGap = String(Math.max(gap, Number(el.dataset.peakGap ?? 0)));
+        frame = requestAnimationFrame(sample);
+      };
+      let frame = requestAnimationFrame(sample);
+      el.addEventListener("deliver-scroll", () => {
+        cancelAnimationFrame(frame);
+        document.removeEventListener("scroll", hold, true);
+        el.dispatchEvent(new Event("scroll"));
+      }, { once: true });
+    });
+    await dispatchTouchPhase(page, "touchend", 120);
+    await page.waitForTimeout(450);
+    await thread.dispatchEvent("deliver-scroll");
+    await expect(thread).toHaveAttribute("data-peak-gap", /.+/);
+    expect(Number(await thread.getAttribute("data-peak-gap"))).toBeLessThan(3);
+    await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3);
+  });
+}
+
+for (const engine of ["codex", "claude"] as const) {
+  test(`history prefetch retains expanded ${engine} processes on manual return to latest`, async ({ page }) => {
+    const sid = "layout-parent";
+    const turns = Array.from({ length: 12 }, (_, index) => ({
+      id: `step-${index}`, prompt: `检查步骤 ${index}`, done: true, detailLoaded: true,
+      blocks: [
+        { kind: "process" as const, item_id: `cmd-${index}`, processKind: "command" as const,
+          phase: "end" as const, status: "succeeded" as const, done: true, title: `检查记录 ${index}` },
+        { kind: "text" as const, channel: "final" as const, message_id: `answer-${index}`,
+          text: "这是用来检查滚动时展开状态的回答。".repeat(8), done: true },
+      ],
+    }));
+    const relay = await mockRightPanelRelay(page, { engine, retained: false,
+      historyReply: cmd => ({
+        type: "history", session_id: sid, sid, revision: "layout-history", generation: "layout-generation",
+        detail: "summary", authoritative: true, events: [], before: cmd.before as string | undefined,
+        turns: cmd.before ? turns.slice(0, 8) : turns.slice(8),
+        has_more: !cmd.before, oldest_id: cmd.before ? turns[0].id : turns[8].id,
+      }),
+    });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    const header = (i: number) => thread.locator(`[data-turn-id="step-${i}"] .turn-process-head`);
+    await expect(header(11)).toBeAttached();
+    await waitForScrollIdle(page);
+    const swipe = async (towardLatest: boolean) => {
+      const end = towardLatest ? 60 : 680;
+      await dispatchTouchPhase(page, "touchstart", 360);
+      await dispatchTouchPhase(page, "touchmove", end);
+      await thread.evaluate((el, latest) => {
+        el.scrollTop = latest ? el.scrollHeight : Math.max(0, el.scrollTop - 320);
+        el.dispatchEvent(new Event("scroll"));
+      }, towardLatest);
+      await dispatchTouchPhase(page, "touchend", end);
+      await waitForScrollIdle(page);
+    };
+    await swipe(false);
+    const latest = page.getByRole("button", { name: "回到最新", exact: true });
+    await expect(latest).toBeVisible();
+    for (const i of [9, 10]) {
+      await header(i).click();
+      await expect(header(i)).toHaveAttribute("aria-expanded", "true");
+    }
+    await swipe(true);
+    await expect(latest).toHaveCount(0);
+    for (const i of [9, 10]) await expect(header(i)).toHaveAttribute("aria-expanded", "true");
+    await expect(header(11)).toHaveAttribute("aria-expanded", "false");
+    await swipe(false);
+    await expect(latest).toBeVisible();
+    await header(10).click();
+    await latest.click();
+    await expect(latest).toHaveCount(0);
+    await expect(header(9)).toHaveAttribute("aria-expanded", "true");
+    await expect(header(10)).toHaveAttribute("aria-expanded", "false");
+    expect(relay.commands.some(c => c.type === "get_turn_detail")).toBe(false);
+  });
+}
+
+for (const paging of [false, true]) {
+  test(`turn navigation never exposes old messages on a deferred archive scroll after manual return (older page ${paging ? "pending" : "not needed"})`, async ({ page, isMobile }) => {
+    test.skip(!isMobile, "Mobile archive handoff");
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    await page.setViewportSize({ width: 440, height: 956 });
+    const relay = await mockTurnNavigationRelay(page, { tallHead: !paging, holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    const latest = thread.locator('[data-turn-id="nav-84"]');
+    await expect(latest).toBeInViewport();
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    await waitForScrollIdle(page);
+    for (const distance of [240, -240]) {
+      await dispatchTouchPhase(page, "touchstart", 300);
+      await dispatchTouchPhase(page, "touchmove", 300 + distance);
+      await thread.evaluate((el, amount) => {
+        el.scrollTop -= amount;
+        el.dispatchEvent(new Event("scroll"));
+      }, distance);
+      if (distance > 0 && paging) {
+        await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
+      }
+      await dispatchTouchPhase(page, "touchend", 300 + distance);
+    }
+    // Hold the native offset across several paints, including a slower handoff.
+    // Check real message geometry, since scrollTop must change on a prepend.
+    await thread.evaluate((el, frames) => {
+      const original = el.scrollTo.bind(el);
+      const bottom = () => el.querySelector('[data-turn-id="nav-84"]')?.getBoundingClientRect().bottom;
+      const reference = bottom();
+      if (reference == null) throw new Error("Expected last answer at the bottom");
+      el.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+        if (typeof options === "number") return original(options, y!);
+        if (!options?.top || options.top <= el.scrollTop + 1000) return original(options);
+        let remaining = frames;
+        const sample = () => {
+          el.dataset.tailShift = String(Math.max(Number(el.dataset.tailShift ?? 0),
+            Math.abs((bottom() ?? Infinity) - reference)));
+          if (remaining === frames && frames > 1) {
+            // Deliver a final native momentum delta between two paints.
+            setTimeout(() => {
+              el.scrollTop += 32;
+              el.dispatchEvent(new Event("scroll"));
+            }, 0);
+          }
+          if (--remaining > 0) requestAnimationFrame(sample);
+          else requestAnimationFrame(() => original(options));
+        };
+        requestAnimationFrame(sample);
+      };
+    }, paging ? 6 : 1);
+    relay.completeArchive();
+    await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+    await expect(thread).toHaveAttribute("data-tail-shift", /.+/);
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3);
+    await expect(latest).toBeInViewport();
+    expect(Number(await thread.getAttribute("data-tail-shift"))).toBeLessThan(3);
+    await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
+  });
+}
+
+for (const scenario of ["late page", "next swipe", "reverse swipe", "measured archive"]) {
+  test(`history prefetch keeps the reading row through iOS momentum (${scenario})`, async ({ page }, testInfo) => {
+    test.skip(!isMobileWebKitProject(testInfo.project.name), "iOS WebKit momentum");
+    const archive = scenario === "measured archive";
+    await page.addInitScript(({ key, archive }) => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: archive }));
+    }, { key: APPEARANCE_STORAGE_KEY, archive });
+    const relay = await mockTurnNavigationRelay(page, { holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    const anchor = thread.locator('[data-turn-id="nav-84"]');
+    await expect(anchor).toBeInViewport();
+    if (archive) {
+      await expect.poll(relay.archiveAcks).toEqual([40]);
+      relay.completeArchive();
+      await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+    } else {
+      await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
+    }
+    await waitForScrollIdle(page);
+    await dispatchTouchPhase(page, "touchstart", 120);
+    await dispatchTouchPhase(page, "touchmove", 220);
+    await thread.evaluate(el => {
+      el.scrollTop -= 100;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await dispatchTouchPhase(page, "touchend", 220);
+    const start = await anchor.evaluate(row => ({
+      y: row.closest(".thread")!.scrollTop, bottom: row.getBoundingClientRect().bottom,
+    }));
+    if (archive) {
+      // A newly measured row above the reader was taller than its estimate.
+      await thread.locator('[data-turn-id="nav-81"]').evaluate(row => { row.style.paddingTop = "640px"; });
+    } else {
+      relay.deliverOlder();
+    }
+    // Native inertia keeps sending positions in the original scroll space.
+    // Record each intermediate paint, not just where the gesture ends.
+    const result = await thread.evaluate(async (el, start) => {
+      let drift = 0;
+      let distance = 0;
+      for (const step of [0, 36, 30, 25, 20, 15, 10, 6, 4, 2]) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        const row = el.querySelector('[data-turn-id="nav-84"]');
+        const bottom = row?.getBoundingClientRect().bottom ?? Infinity;
+        drift = Math.max(drift, Math.abs(bottom - start.bottom - distance),
+          Math.abs(el.scrollTop - start.y + distance));
+        distance += step;
+        el.scrollTop = start.y - distance;
+      }
+      return { drift, distance };
+    }, start);
+    expect(result.drift).toBeLessThan(3);
+    if (scenario === "next swipe" || scenario === "reverse swipe") {
+      // A second touch interrupts the first coast without waiting for idle.
+      await dispatchTouchPhase(page, "touchstart", 120);
+      const resumed = await thread.evaluate(async el => {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        return el.querySelector('[data-turn-id="nav-80"]') != null;
+      });
+      expect(resumed).toBe(true);
+      const reverse = scenario === "reverse swipe";
+      await dispatchTouchPhase(page, "touchmove", reverse ? 40 : 200);
+      // The new gesture can still report offsets relative to the window
+      // before the interrupted page mounted.
+      const oldTop = reverse ? start.y - result.distance + 80 : null;
+      const during = await thread.evaluate(async (el, oldTop) => {
+        el.scrollTop = oldTop ?? el.scrollTop - 80;
+        el.dispatchEvent(new Event("scroll"));
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        return el.querySelector('[data-turn-id="nav-84"]')?.getBoundingClientRect().bottom ?? Infinity;
+      }, oldTop);
+      result.distance += reverse ? -80 : 80;
+      expect(Math.abs(during - start.bottom - result.distance)).toBeLessThan(3);
+      await dispatchTouchPhase(page, "touchend", reverse ? 40 : 200);
+    }
+    // Wait for the retained offset to transfer back to the native scroller.
+    await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(start.y);
+    await waitForScrollIdle(page);
+    await expect(thread.locator('[data-turn-id="nav-80"]')).toBeAttached();
+    const bottom = await anchor.evaluate(row => row.getBoundingClientRect().bottom);
+    expect(Math.abs(bottom - start.bottom - result.distance)).toBeLessThan(3);
+  });
+}
+
+test("turn navigation reversing an iOS pan never scrolls beyond the last message", async ({ page }, info) => {
+  test.skip(!isMobileWebKitProject(info.project.name), "iOS momentum");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { holdOlder: true });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toBeVisible();
+  await waitForScrollIdle(page);
+  const bottom = () => thread.locator('[data-turn-id="nav-84"]').evaluate(row =>
+    row.getBoundingClientRect().bottom);
+  const initial = await bottom();
+  await dispatchTouchPhase(page, "touchstart", 150);
+  await dispatchTouchPhase(page, "touchmove", 350);
+  const start = await thread.evaluate(el => {
+    el.scrollTop -= 200;
+    el.dispatchEvent(new Event("scroll"));
+    return el.scrollTop;
+  });
+  // Measuring a tall row during the drag shifts the scroll origin by more
+  // than a viewport. Reverse before lifting the same finger.
+  await thread.locator('[data-turn-id="nav-81"]').evaluate(row => { row.style.paddingTop = "1600px"; });
+  await expect.poll(bottom).toBeCloseTo(initial + 200, 0);
+  await dispatchTouchPhase(page, "touchmove", 230);
+  await thread.evaluate((el, y) => { el.scrollTop = y + 120; }, start);
+  await dispatchTouchPhase(page, "touchend", 230);
+  const drift = await thread.evaluate(async (el, { start, initial }) => {
+    let peak = 0;
+    for (let step = 0; step < 24; step++) {
+      // WebKit can continue in the original coordinate system past the
+      // visible tail and all the way to the new physical limit.
+      el.scrollTop = start + 200 + step * 90;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const row = el.querySelector('[data-turn-id="nav-84"]');
+      peak = Math.max(peak, Math.abs((row?.getBoundingClientRect().bottom ?? Infinity) - initial));
+    }
+    return peak;
+  }, { start, initial });
+  expect(drift).toBeLessThan(3);
+  await waitForScrollIdle(page);
+  await expect.poll(bottom).toBeCloseTo(initial, 0);
+  await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
+});
+
+test("turn navigation keeps the reading row when touch interrupts a deferred archive scroll", async ({ page }, info) => {
+  test.skip(!isMobileWebKitProject(info.project.name), "iOS archive handoff");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await waitForScrollIdle(page);
+  const start = await thread.evaluate(el => {
+    const native = el.scrollTo.bind(el);
+    const top = el.scrollTop;
+    let pending: ScrollToOptions | undefined;
+    el.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+      if (typeof options === "number") return native(options, y!);
+      if (options?.top && options.top > top + 1000) pending = options;
+      else native(options);
+    };
+    el.addEventListener("deliver-end", () => {
+      el.scrollTo = native;
+      if (pending) {
+        native(pending);
+        el.dataset.endDelivered = "true";
+      }
+    }, { once: true });
+    return { top, bottom: el.querySelector('[data-turn-id="nav-84"]')!.getBoundingClientRect().bottom };
+  });
+  relay.completeArchive();
+  await page.waitForFunction(() => document.querySelector<HTMLElement>(".thread-in")?.style.translate);
+  await thread.dispatchEvent("pointerdown", { pointerType: "touch", isPrimary: true });
+  await dispatchTouchPhase(page, "touchstart", 140);
+  await dispatchTouchPhase(page, "touchmove", 164);
+  const drift = await thread.evaluate(async (el, start) => {
+    let peak = 0;
+    for (const distance of [0, 12, 24, null, 36, 48, 60]) {
+      // A late end write can land between two positions in the old space.
+      if (distance == null) el.dispatchEvent(new Event("deliver-end"));
+      else el.scrollTop = start.top - distance;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const row = el.querySelector('[data-turn-id="nav-84"]');
+      const expected = start.bottom + (distance ?? 24);
+      peak = Math.max(peak, Math.abs((row?.getBoundingClientRect().bottom ?? Infinity) - expected));
+    }
+    // The final handoff after the fling can itself take several paints.
+    const native = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    Object.defineProperty(el, "scrollTop", {
+      configurable: true, get: native.get,
+      set(value: number) {
+        let frames = 4;
+        const sample = () => {
+          const row = el.querySelector('[data-turn-id="nav-84"]');
+          peak = Math.max(peak, Math.abs((row?.getBoundingClientRect().bottom ?? Infinity) - start.bottom - 60));
+          if (--frames) requestAnimationFrame(sample);
+          else {
+            Reflect.deleteProperty(el, "scrollTop");
+            native.set!.call(el, value);
+            el.dataset.transferDrift = String(peak);
+          }
+        };
+        requestAnimationFrame(sample);
+      },
+    });
+    return peak;
+  }, start);
+  await dispatchTouchPhase(page, "touchend", 164);
+  await expect(thread).toHaveAttribute("data-end-delivered", "true");
+  expect(drift).toBeLessThan(3);
+  await expect(thread).toHaveAttribute("data-transfer-drift", /.+/);
+  expect(Number(await thread.getAttribute("data-transfer-drift"))).toBeLessThan(3);
+  await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
+    .toBeCloseTo(60, 0);
+});
+
+for (const arrival of ["during swipe", "before first sample", "between swipes", "after retry"] as const) {
+  test(`turn navigation preserves a short iOS swipe when the archive lands ${arrival}`, async ({ page }, info) => {
+    test.skip(!isMobileWebKitProject(info.project.name), "iOS archive coordinates");
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    await waitForScrollIdle(page);
+    const start = await thread.evaluate((el, arrival) => {
+      const top = el.scrollTop;
+      const bottom = () => el.querySelector('[data-turn-id="nav-84"]')?.getBoundingClientRect().bottom;
+      const initial = bottom()!;
+      if (arrival !== "before first sample") {
+        // Hold the bookmark write across paints while the virtualizer measures
+        // the new range. A later correction must not hide a one-frame jump.
+        const native = el.scrollTo.bind(el);
+        el.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+          if (typeof options === "number") return native(options, y!);
+          if (!options?.top || options.top < top + 1000) return native(options);
+          let frames = 4;
+          let peak = 0;
+          const paint = () => {
+            peak = Math.max(peak, Math.abs((bottom() ?? Infinity) - initial - 168));
+            if (--frames) requestAnimationFrame(paint);
+            else {
+              el.scrollTo = native;
+              if (arrival === "between swipes") {
+                el.addEventListener("deliver-bookmark", () => native(options), { once: true });
+              } else if (arrival !== "after retry") native(options);
+              el.dataset.bookmarkDrift = String(peak);
+            }
+          };
+          requestAnimationFrame(paint);
+        };
+      }
+      return { top, initial };
+    }, arrival);
+    if (arrival === "before first sample") {
+      relay.completeArchive();
+      await page.waitForFunction(() => document.querySelector(".turn-navigation"));
+    }
+    await dispatchTouchPhase(page, "touchstart", 150);
+    await dispatchTouchPhase(page, "touchmove", 318);
+    // The first pan sample may still be relative to the pre-archive range.
+    await thread.evaluate((el, top) => {
+      el.scrollTop = top - 168;
+      el.dispatchEvent(new Event("scroll"));
+    }, start.top);
+    if (arrival !== "before first sample") relay.completeArchive();
+    await dispatchTouchPhase(page, "touchend", 318);
+    if (arrival !== "before first sample") {
+      await page.waitForFunction(() => document.querySelector(".thread[data-bookmark-drift]"));
+      expect(Number(await thread.getAttribute("data-bookmark-drift"))).toBeLessThan(3);
+    }
+    const secondSwipe = arrival === "between swipes" || arrival === "after retry";
+    const distance = secondSwipe ? 252 : 168;
+    if (secondSwipe) {
+      if (arrival === "after retry") {
+        await page.waitForFunction(top => document.querySelector(".thread")!.scrollTop > top + 1000, start.top);
+      } else {
+        expect(await thread.evaluate(el => el.scrollTop)).toBeCloseTo(start.top - 168, 0);
+      }
+      await dispatchTouchPhase(page, "touchstart", 150);
+      await dispatchTouchPhase(page, "touchmove", 234);
+      await thread.evaluate((el, y) => {
+        el.scrollTop = y;
+        el.dispatchEvent(new Event("scroll"));
+        el.dispatchEvent(new Event("deliver-bookmark"));
+        el.dispatchEvent(new Event("scroll"));
+      }, start.top - distance);
+      await dispatchTouchPhase(page, "touchend", 234);
+    }
+    await page.waitForTimeout(350);
+    await waitForScrollIdle(page);
+    // The in-flow row has fractional coordinates, scrollTop is rounded.
+    const gap = await thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    expect(Math.abs(gap - distance)).toBeLessThan(2);
+    const row = thread.locator('[data-turn-id="nav-84"]');
+    await expect(row).toBeInViewport();
+    const bottom = await row.evaluate(el => el.getBoundingClientRect().bottom);
+    expect(Math.abs(bottom - start.initial - distance)).toBeLessThan(2);
+  });
+}
+
+test("turn navigation stops an active native fling when jumping to latest", async ({ page, browserName, isMobile }) => {
+  test.skip(!isMobile || browserName !== "chromium", "Native touch fling requires mobile Chromium CDP");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { tallHead: true });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await waitForScrollIdle(page);
+  const box = (await thread.boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const fling = async () => {
+    const x = Math.round(box.x + box.width * 0.4);
+    const y = Math.round(box.y + box.height * 0.2);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (let step = 1; step <= 6; step++) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove",
+        touchPoints: [{ x, y: y + Math.round(step * box.height * 0.09) }] });
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  await fling();
+  // A second touchscreen tap can cancel the fling in Chromium before the
+  // click reaches the app. Deliver the click with the compositor still moving.
+  const landing = await thread.evaluate(async el => {
+    const gap = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+    const button = el.closest(".thread-frame")!.querySelector<HTMLButtonElement>(".scroll-bottom-btn")!;
+    const departures: number[] = [];
+    // Capture before React can correct the offset in the very same frame.
+    const record = () => { if (gap() > 2) departures.push(gap()); };
+    el.addEventListener("scroll", record, true);
+    button.click();
+    const frames: number[] = [];
+    for (let frame = 0; frame < 20; frame++) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      frames.push(gap());
+    }
+    el.removeEventListener("scroll", record, true);
+    return { departures, frames, overflow: getComputedStyle(el).overflowY };
+  });
+  expect(landing.departures.length, JSON.stringify(landing.departures)).toBeLessThanOrEqual(3);
+  expect(Math.max(...landing.frames.slice(3))).toBeLessThan(3);
+  expect(landing.overflow).toBe("auto");
+  await fling();
+  await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
+    .toBeGreaterThan(150);
+  await cdp.detach();
+});
+
+test("turn navigation mobile preserves a swipe when an older mounted row grows", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "Mobile archive gesture");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page);
+  await page.goto("/");
+  const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  relay.completeArchive();
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+  await waitForScrollIdle(page);
+  await dispatchTouchPhase(page, "touchstart", 100);
+  await dispatchTouchPhase(page, "touchmove", 180);
+  await thread.evaluate(el => {
+    el.scrollTop -= 700;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  const reader = await navigationReadingAnchor(page);
+  await dispatchTouchPhase(page, "touchmove", 230);
+  const moved = await thread.evaluate(async el => {
+    const top = el.getBoundingClientRect().top;
+    const rows = Array.from(el.querySelectorAll<HTMLElement>("[data-turn-id]"));
+    const above = rows.find(row => row.getBoundingClientRect().bottom < top - 200);
+    const paragraph = Array.from(el.querySelectorAll<HTMLElement>(".prose p"))
+      .find(node => node.getBoundingClientRect().top >= top
+        && node.getBoundingClientRect().top < top + el.clientHeight);
+    if (!above || !paragraph) throw new Error("Expected an offscreen row and an active reading paragraph");
+    const oldOffset = paragraph.getBoundingClientRect().top - top;
+    el.scrollTop -= 40;
+    above.style.paddingBottom = "180px";
+    el.dispatchEvent(new Event("scroll"));
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    return { oldOffset, offset: paragraph.getBoundingClientRect().top - top };
+  });
+  expect(moved.oldOffset).toBeCloseTo(reader.offset, 0);
+  expect(Math.abs(moved.offset - moved.oldOffset - 40)).toBeLessThan(3);
+  await dispatchTouchPhase(page, "touchend", 230);
+});
 
 test("complete turn navigation waits for the archive and jumps without a history request", async ({ page, isMobile }) => {
   await page.addInitScript(key => {
@@ -1141,6 +1823,103 @@ test("complete turn navigation joins adjacent heads and fills a gap after a disj
   const recovered = page.locator('[data-turn-id="native-15"]');
   await expect(recovered).toBeInViewport();
   await expect(recovered).toContainText("历史答复 15");
+});
+
+for (const holdOlder of [false, true]) {
+  test(`turn navigation keeps the swiped row when the archive beats scroll idle (older page ${holdOlder ? "pending" : "ready"})`, async ({ page, isMobile }) => {
+    test.skip(!isMobile, "Mobile gesture");
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const relay = await mockTurnNavigationRelay(page, { count: 1932, holdOlder });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    await expect(thread.locator('[data-turn-id="nav-1932"]')).toBeInViewport();
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    await waitForScrollIdle(page);
+    await dispatchTouchPhase(page, "touchstart", 100);
+    await dispatchTouchPhase(page, "touchmove", 240);
+    if (holdOlder) {
+      // The first scroll starts paging. More native motion can be delivered
+      // before touchend without a second touchmove reaching the viewport.
+      await thread.evaluate(el => {
+        el.scrollTop -= 30;
+        el.dispatchEvent(new Event("scroll"));
+      });
+    }
+    const before = await thread.evaluate(el => {
+      el.scrollTop = el.scrollHeight * 0.42;
+      el.dispatchEvent(new Event("scroll"));
+      const top = el.getBoundingClientRect().top;
+      const row = [...el.querySelectorAll<HTMLElement>("[data-turn-id]")]
+        .find(node => node.getBoundingClientRect().bottom > top)!;
+      return { id: row.dataset.turnId!, offset: row.getBoundingClientRect().top - top };
+    });
+    await dispatchTouchPhase(page, "touchend", 240);
+    relay.completeArchive();
+    await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(1);
+    await waitForScrollIdle(page);
+    expect(relay.olderRequests().length).toBeGreaterThan(0);
+    const row = thread.locator(`[data-turn-id="${before.id}"]`);
+    await expect(row).toBeInViewport({ timeout: 1200 });
+    const offset = await row.evaluate(node =>
+      node.getBoundingClientRect().top - node.closest(".thread")!.getBoundingClientRect().top);
+    expect(Math.abs(offset - before.offset)).toBeLessThan(2);
+    await page.locator(".pane .scroll-bottom-btn").tap();
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3);
+  });
+}
+
+test("turn navigation keeps the reading row when archive measurements beat scroll events", async ({ page }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  await page.goto("/");
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  const thread = page.locator(".pane .thread").first();
+  const latest = thread.locator('[data-turn-id="nav-84"]');
+  await expect(latest).toBeInViewport();
+  await waitForScrollIdle(page);
+  await thread.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -352 }));
+    el.scrollTop -= 352;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await waitForScrollIdle(page);
+  const before = await latest.evaluate(node => node.getBoundingClientRect().bottom);
+  await thread.evaluate(el => {
+    // Let the scroll-idle timer see the old offset, then hold the new
+    // scroll notification while the archive and its tall rows are measured.
+    el.dispatchEvent(new Event("scroll"));
+    const hold = (event: Event) => {
+      if (event.target === el) event.stopImmediatePropagation();
+    };
+    document.addEventListener("scroll", hold, true);
+    const style = document.createElement("style");
+    document.head.append(style);
+    const rows = '[data-turn-id^="nav-7"], [data-turn-id="nav-80"]';
+    style.textContent = rows + " { min-height: 2000px }";
+    const observer = new MutationObserver(() => {
+      if (!el.querySelector('[data-turn-id="nav-80"]')) return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        style.textContent = rows + " { min-height: 2600px }";
+        setTimeout(() => {
+          document.removeEventListener("scroll", hold, true);
+          el.dispatchEvent(new Event("scroll"));
+          el.dataset.scrollDelivered = "true";
+        }, 240);
+      });
+    });
+    observer.observe(el, { childList: true, subtree: true });
+  });
+  relay.completeArchive();
+  await expect(thread).toHaveAttribute("data-scroll-delivered", "true");
+  await waitForScrollIdle(page);
+  await expect(latest).toBeInViewport();
+  const after = await latest.evaluate(node => node.getBoundingClientRect().bottom);
+  expect(Math.abs(after - before)).toBeLessThan(3);
 });
 
 test("complete turn navigation preserves a paused reading position when the archive arrives", async ({ page, isMobile }) => {
@@ -1360,7 +2139,7 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, false);
+  const relay = await mockTurnNavigationRelay(page, { archive: false });
   await page.goto("/");
   await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
   await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
@@ -2370,6 +3149,95 @@ test("device return restores the remembered harness, workspace and cached sessio
   await expect(root).toHaveAttribute("data-space", "code");
   await expect(vpsReply).toBeVisible();
 });
+
+for (const scenario of ["reading a Codex cache", "reading a Claude live reply", "following a Codex cache"]) {
+  test(`history prefetch respects the first scroll intent when ${scenario}`, async ({ page, isMobile }) => {
+    const cached = scenario !== "reading a Claude live reply";
+    const sid = "layout-parent";
+    const text = Array.from({ length: 44 }, (_, i) => `Reading paragraph ${i}`).join("\n\n");
+    const answer = { kind: "text", channel: "final" as const, message_id: "reply", text, done: true };
+    const turn = { id: "latest", prompt: "Review", done: true, detailLoaded: true,
+      detailEventCount: 0, blocks: [answer] };
+    const history = {
+      type: "history" as const, sid, session_id: sid, generation: "layout-generation",
+      revision: "current", continuity_revision: cached ? "original" : "current",
+      events: [], detail: "summary" as const, turns: [turn], has_more: false,
+      authoritative: true, in_progress: false, oldest_id: turn.id, newest_id: turn.id,
+    };
+    let hold = !cached;
+    const relay = await mockRightPanelRelay(page, {
+      retained: false, engine: cached ? "codex" : "claude",
+      historyReply: () => hold ? null : { ...history, build_seq: 1, live_seq: 0 },
+    });
+    await page.goto("/");
+    if (cached) {
+      await expect.poll(() => page.evaluate(async sid => {
+        const cache = await import("/src/cache.ts");
+        return (await cache.loadSession(sid, "layout-machine"))?.turns.length;
+      }, sid)).toBe(1);
+      hold = true;
+      await page.reload();
+    } else {
+      await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+      const message = { sid, message_id: answer.message_id, channel: answer.channel };
+      relay.emit({ type: "user_msg", sid, seq: 1, msg_id: turn.id, prompt: turn.prompt });
+      relay.emit({ type: "assistant_msg_start", seq: 2, ...message });
+      relay.emit({ type: "delta", seq: 3, ...message, text });
+      relay.emit({ type: "assistant_msg_end", seq: 4, ...message });
+      relay.emit({ type: "turn_end", sid, seq: 5, turn_id: turn.id,
+        result: { subtype: "success", duration_ms: 8900, is_error: false } });
+      relay.emit({ type: "state", sid, seq: 6, state: "idle" });
+    }
+    await expect(page.getByText("Reading paragraph 43", { exact: true })).toBeVisible();
+    await waitForScrollIdle(page);
+    const thread = page.locator(".thread");
+    const distance = () => thread.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop);
+    expect(await distance()).toBeLessThan(3);
+    if (scenario === "following a Codex cache") {
+      const newer = { ...turn, id: "new", prompt: "New question", blocks: [
+        { ...answer, message_id: "updated", text: "Fresh reply" },
+      ] };
+      relay.emit({ ...history, build_seq: 2, live_seq: 6, newest_id: newer.id, turns: [turn, newer] });
+      await expect(thread.getByText("Fresh reply")).toBeInViewport();
+      await expect.poll(distance).toBeLessThan(3);
+      const completed = { ...newer, blocks: [{ ...newer.blocks[0],
+        text: "Fresh reply\n\n" + "Additional paragraph\n\n".repeat(12) + "Complete reply" }] };
+      relay.emit({ ...history, build_seq: 3, live_seq: 6, newest_id: newer.id, turns: [turn, completed] });
+      await expect(thread.getByText("Complete reply")).toBeInViewport();
+      await expect.poll(distance).toBeLessThan(3);
+      return;
+    }
+    if (isMobile) {
+      await dispatchTouchPhase(page, "touchstart", 120);
+      await dispatchTouchPhase(page, "touchmove", 472);
+    } else {
+      await thread.dispatchEvent("wheel", { deltaY: -352 });
+    }
+    await thread.evaluate(node => {
+      node.scrollTop -= 352;
+      node.dispatchEvent(new Event("scroll"));
+    });
+    if (isMobile) await dispatchTouchPhase(page, "touchend", 472);
+    const bottom = page.locator(".scroll-bottom-btn");
+    await expect(bottom).toBeVisible();
+    if (!isMobile || cached) await waitForScrollIdle(page);
+    const before = await navigationReadingAnchor(page);
+    const older = { ...turn, id: "earlier", prompt: "Earlier question", blocks: [] };
+    // A completed summary can also insert a process header above the live answer.
+    const latest = cached ? turn : { ...turn, blocks: [
+      { kind: "tool", message_id: "tool", tool_use_id: "read", tool: "Read",
+        input: {}, result: { content: "ok", is_error: false }, done: true }, answer,
+    ] };
+    relay.emit({ ...history, build_seq: 2, live_seq: 6, oldest_id: older.id, turns: [older, latest] });
+    await expect(thread.locator('[data-turn-id="earlier"]')).toHaveCount(1);
+    await waitForScrollIdle(page);
+    const after = await navigationReadingAnchor(page);
+    expect(after.text).toBe(before.text);
+    expect(Math.abs(after.offset - before.offset)).toBeLessThan(2);
+    await bottom.click();
+    await expect.poll(distance).toBeLessThan(3);
+  });
+}
 
 test.describe("device return after history refresh", () => {
   test.use({ viewport: { width: 1310, height: 835 }, isMobile: false, hasTouch: false });
@@ -3686,7 +4554,7 @@ for (const browsing of [false, true]) {
       id: `old-${i}`, prompt: `old question ${i}`, done: true, durationMs: 71_000,
       ts: 1000 + i * 2000, doneTs: 2000 + i * 2000,
       blocks: [{ kind: "text", message_id: `answer-${i}`, done: true, channel: "final",
-        text: `Retained answer ${i}\n\n${"Content already shown must not disappear. ".repeat(18)}` }],
+        text: `Retained answer ${i}\n\n${"Content already shown must not disappear. ".repeat(browsing ? 18 : 100)}` }],
     }));
     let head: PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> = {
       type: "history", sid, session_id: sid, revision: "layout-history",
@@ -3715,14 +4583,16 @@ for (const browsing of [false, true]) {
       if (olderReads < 2) await scrollThreadToEdge(page, "start", testInfo.project.name);
       await expect.poll(() => olderReads).toBe(2);
     }
-    // Read mid-history, safely away from the top-trigger and the live edge.
+    // Keep the live case outside the three-viewport prefetch zone. Starting
+    // 500px from the top would put both variants in the paginated view.
     if (isMobileWebKitProject(testInfo.project.name)) await dispatchTouchGesture(page, browsing ? -60 : 60);
     else await thread.dispatchEvent("wheel", { deltaY: browsing ? 100 : -100 });
-    await thread.evaluate((node) => {
-      node.scrollTop = 500;
+    await thread.evaluate((node, browsing) => {
+      node.scrollTop = browsing ? 500 : node.scrollHeight - node.clientHeight - 500;
       node.dispatchEvent(new Event("scroll"));
-    });
+    }, browsing);
     await waitForScrollIdle(page);
+    if (!browsing) await expect(page.getByRole("button", { name: "滚动到底部", exact: true })).toBeVisible();
     const anchorId = browsing ? "older-page" : "old-0";
     const anchor = page.locator(`[data-turn-id="${anchorId}"]`);
     await expect(anchor).toBeAttached();
@@ -16547,6 +17417,46 @@ test("iOS pointercancel releases process interactions and output following", asy
   )).toBeLessThan(2);
 });
 
+test("live append follows a manual iOS return without repeatedly correcting the same Claude tail", async ({ page }, info) => {
+  test.skip(!isMobileWebKitProject(info.project.name), "iOS momentum");
+  await page.goto("/tests/history-browser.html?interactive-timeline=1&engine=claude");
+  const thread = page.locator(".thread");
+  await expect(thread.locator('[data-turn-id="streaming"] .turn-working')).toBeVisible();
+  const grow = () => page.getByTestId("grow-stream").evaluate(node => node.click());
+  for (let i = 0; i < 8; i++) await grow();
+  await waitForScrollIdle(page);
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  for (const amount of [160, -160]) {
+    await dispatchTouchPhase(page, "touchstart", 300);
+    await dispatchTouchPhase(page, "touchmove", 300 + amount);
+    await thread.evaluate((el, amount) => {
+      el.scrollTop -= amount;
+      el.dispatchEvent(new Event("scroll"));
+    }, amount);
+    await dispatchTouchPhase(page, "touchend", 300 + amount);
+    expect(await gap()).toBeCloseTo(Math.max(0, amount), 0);
+  }
+  await page.waitForTimeout(350);
+  // A late compositor position returns only if the app pulls it back.
+  const last = thread.locator('[data-turn-id="streaming"]');
+  const bottom = () => last.evaluate(el => el.getBoundingClientRect().bottom);
+  const initial = await bottom();
+  const rebounds = await thread.evaluate(simulateTailRebounds, 30);
+  expect(rebounds).toBeGreaterThan(0);
+  expect(rebounds).toBeLessThanOrEqual(4);
+  await waitForScrollIdle(page);
+  expect(Math.abs(await bottom() - initial)).toBeLessThan(3);
+  await grow();
+  await expect.poll(gap).toBeLessThan(3);
+  await expect(page.locator(".scroll-bottom-btn")).toHaveCount(0);
+  await dispatchTouchPhase(page, "touchstart", 140);
+  await dispatchTouchPhase(page, "touchmove", 260);
+  await thread.evaluate(el => { el.scrollTop -= 120; });
+  await dispatchTouchPhase(page, "touchend", 260);
+  await waitForScrollIdle(page);
+  expect(await gap()).toBeCloseTo(120, 0);
+});
+
 // WebKit desktop cannot summon the iOS keyboard or drive native momentum.
 // Exercise the same viewport events and touch ownership, and record every DOM
 // scroll write: a later anchor repair can hide the fault from endpoint checks.
@@ -21091,8 +22001,8 @@ test("history prefetch preserves the reader after an obsolete page and can retry
   await expect(thread.locator('[data-turn-id="wide-1916"]')).toBeAttached();
 });
 
-for (const imageInHead of [true, false]) {
-  test("turn navigation distinguishes deferred images from full answers (" + imageInHead + ")", async ({ page }) => {
+for (const source of ["head", "archive only", "older page", "partial older page"]) {
+  test(`turn navigation distinguishes deferred images from full answers (${source})`, async ({ page }) => {
     await page.addInitScript(key => {
       localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
     }, APPEARANCE_STORAGE_KEY);
@@ -21103,42 +22013,66 @@ for (const imageInHead of [true, false]) {
       blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
         message_id: "nav-image-answer", text: "This answer reached its complete last paragraph." }],
     };
-    const archived = { ...finalized, detailReasons: ["process", "image_deferred"] };
-    const head = {
+    const archived: ConversationTurn = { ...finalized, detailReasons: ["process", "image_deferred"] };
+    const paged = source === "older page" || source === "partial older page";
+    const complete = source === "head" || source === "older page";
+    const summary: ConversationTurn = {
       ...finalized,
-      detailReasons: imageInHead ? ["process"] : archived.detailReasons,
-      ...(imageInHead ? { imageRefs: [{
+      detailReasons: complete ? ["process"] : archived.detailReasons,
+      ...(source !== "archive only" ? { imageRefs: [{
         image_id: "native-screenshot", media_type: "image/png", width: 160, height: 90, byte_size: 64,
       }] } : {}),
     };
     const older = { ...finalized, id: "nav-older", prompt: "Earlier question", blocks: [] };
+    const newer = { ...finalized, id: "nav-newer", prompt: "Later question", blocks: [] };
+    const head = paged ? newer : summary;
+    const archive = paged ? [older, archived, newer] : [older, archived];
+    let pendingArchive: PanelRelayEvent[] = [];
     const relay = await mockRightPanelRelay(page, {
-      retained: false,
+      retained: false, imageAssets: true,
       devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
-      historyReply: command => command.before ? null : {
-        type: "history", session_id: sid, sid, revision: "layout-history", generation: "layout-generation",
-        detail: "summary", authoritative: true, events: [], turns: [head], oldest_id: head.id, has_more: true,
+      historyReply: command => {
+        if (command.before && (!paged || command.before !== newer.id)) return null;
+        const turn = command.before ? summary : head;
+        return {
+          type: "history", session_id: sid, sid, revision: "layout-history", generation: "layout-generation",
+          detail: "summary", authoritative: true, events: [], turns: [turn], oldest_id: turn.id,
+          before: command.before as string | undefined, has_more: true,
+        };
       },
       navigationReply: command => {
         if (!command.archive || command.archive_ack != null) return [];
         const envelope = { type: "turn_navigation" as const, session_id: sid,
           revision: "layout-history", generation: "layout-generation", request_id: String(command.request_id) };
-        return [{ ...envelope, status: "archive", archive_turns: [older, archived] },
-          { ...envelope, status: "complete", archive_total: 2 }];
+        pendingArchive = [{ ...envelope, status: "archive", archive_turns: archive },
+          { ...envelope, status: "complete", archive_total: archive.length }];
+        return paged ? [] : pendingArchive;
       },
     });
     await page.goto("/");
-    await expect(page.locator(".pane .thread-frame.has-turn-navigation")).toHaveCount(1);
     const row = page.locator('[data-turn-id="nav-image"]');
+    if (paged) {
+      // Older pages can supply the thumbnail before the text archive arrives.
+      await page.getByTestId("load-older-history").click();
+      await expect(row.locator(".ubub-img")).toBeVisible();
+      await expect.poll(() => pendingArchive.length).toBe(2);
+      pendingArchive.forEach(relay.emit);
+    }
+    await expect(page.locator(".pane .thread-frame.has-turn-navigation")).toHaveCount(1);
+    await expect(page.locator('[data-turn-id="nav-older"]')).toBeAttached();
     await expect(row.getByText("This answer reached its complete last paragraph.")).toBeVisible();
     await expect(row.getByRole("button", { name: "查看完整内容", exact: true })).toHaveCount(0);
     const image = row.locator(".ubub-wrap").getByRole("button", { name: "加载图片", exact: true });
-    if (imageInHead) {
+    if (source !== "archive only") await expect(row.locator(".ubub-img")).toBeVisible();
+    if (complete) {
       await expect(image).toHaveCount(0);
-      await expect(row.locator(".ubub-imgs")).toBeVisible();
-      await expect.poll(() => relay.commands.some(command =>
-        command.type === "get_history_image" && command.image_id === "native-screenshot",
-      )).toBe(true);
+      const reads = () => relay.commands.filter(command => command.type === "get_history_image"
+        && command.turn_id === "nav-image" && command.image_id === "native-screenshot")
+        .map(command => command.variant);
+      await expect.poll(reads).toContain("thumbnail");
+      await row.locator(".ubub-img").click();
+      await expect(page.locator(".image-lightbox-image")).toBeVisible();
+      await expect.poll(reads).toContain("full");
       expect(relay.commands.filter(command => command.type === "get_turn_detail")).toHaveLength(0);
     } else {
       await expect(image).toBeVisible();

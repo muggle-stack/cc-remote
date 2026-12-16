@@ -12,6 +12,7 @@ import {
 } from "../src/history-page-cache.ts";
 import type { HistoryBrowsePage } from "../src/history-browse.ts";
 import type { Turn } from "../src/reducer.ts";
+import { boundCachedTurns } from "../src/cache.ts";
 
 function turn(id: string, options: Partial<Turn> = {}): Turn {
   return {
@@ -257,6 +258,20 @@ assert.deepEqual(
   ["process", "text"],
   "a cache reload keeps compaction proof without resurrecting command rows",
 );
+
+const video = {
+  filename: "swipe.mp4", media_id: "a".repeat(32), media_type: "video/mp4" as const, size: 321,
+};
+const mediaTurn = turn("video", {
+  files: [{ ...video, data: "PRIVATE_VIDEO_BYTES", upload_id: "b".repeat(32) }],
+});
+const videoArchive = { pageKey: "complete-navigation:v2:media", hasOlder: false, turns: [mediaTurn] };
+assert.equal((await cache.putPage(scope, videoArchive, true)).ok, true);
+const mediaReload = await new HistoryPageCache({ storage }).getPage(scope, videoArchive.pageKey);
+assert.deepEqual(mediaReload?.turns[0].files, [{ ...video, data: "" }]);
+assert.deepEqual((boundCachedTurns([mediaTurn])[0] as Turn).files, [{ ...video, data: "" }]);
+assert.doesNotMatch(JSON.stringify(storage.records.get(cache.pageKey(scope, videoArchive.pageKey))),
+  /PRIVATE_VIDEO_BYTES|upload_id/);
 
 const generatedRef = {
   image_id: "img-generated", media_type: "image/png", width: 64, height: 32, byte_size: 120,
