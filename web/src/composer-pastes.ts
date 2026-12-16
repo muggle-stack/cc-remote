@@ -50,8 +50,12 @@ export function composePastePrompt(
   pastes: readonly PasteText[],
   input: string,
   inputFirst = false,
+  quote?: string,
 ): ComposedPastePrompt {
   const texts = pastes.map(paste => paste.text);
+  // Quoted text is context, never a leading slash command. The card's
+  // two-line preview does not participate in serialization.
+  if (quote) texts.unshift("> " + quote.replaceAll("\n", "\n> "));
   const parts = (inputFirst ? [input, ...texts] : [...texts, input]).filter(part => part.length > 0);
   const chars = parts.reduce((total, part) => total + part.length, 0)
     + Math.max(0, parts.length - 1) * 2;

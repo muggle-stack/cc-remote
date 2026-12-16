@@ -17084,6 +17084,185 @@ test("Markdown disclosures render safely and stay open across streaming updates"
   expect(unexpectedRequests).toEqual([]);
 });
 
+for (const target of ["main", "side"] as const) {
+  test(`selection quote routes the full text to ${target} without sending on tap`, async ({ page, isMobile }, testInfo) => {
+    const text = "选中第一段文字。🍵\n\n" + "保留这里引用的完整内容。".repeat(80) + "最后一行。";
+    const relay = await mockRightPanelRelay(page, {
+      retained: false,
+      seedTurns: [{ id: "quote-turn", prompt: "自己的问题", done: true,
+        blocks: [{ kind: "text", message_id: "answer", channel: "final", done: true, text }] }],
+    });
+    await page.goto("/");
+    const main = page.locator("[data-chat-composer]").first();
+    await expect(main).toBeEnabled();
+    await main.fill("保留主会话输入");
+    await main.blur();
+    const actions = page.getByRole("group", { name: "选中文字操作" });
+    const select = async () => {
+      const original = await page.locator(".pane .thread .prose").last().evaluate(root => {
+        const paragraphs = root.querySelectorAll("p");
+        const range = document.createRange();
+        range.setStart(paragraphs[0].firstChild!, 0);
+        const end = paragraphs[paragraphs.length - 1].lastChild!;
+        range.setEnd(end, end.textContent!.length);
+        const s = window.getSelection()!;
+        s.removeAllRanges();
+        s.addRange(range);
+        return s.toString();
+      });
+      expect(original).toBe(text);
+      await expect(actions).toBeVisible();
+      await expect(actions.getByRole("button")).toHaveCount(2);
+      await expect(actions).toBeInViewport();
+    };
+    const choose = async () => {
+      const button = actions.getByRole("button", { name: target === "side" ? "侧聊" : "提问" });
+      if (isMobile) await button.tap();
+      else await button.click();
+    };
+    await select();
+    const chars = Array.from(text.replaceAll("\n", "")).length;
+    if (isMobile) await expect(actions.locator("small")).toHaveText(`已选 ${chars} 字`);
+    await page.screenshot({ path: testInfo.outputPath("selection.png") });
+    await choose();
+    if (target === "side") {
+      await expect.poll(() => relay.commands.some(c => c.type === "open_btw")).toBe(true);
+      const open = relay.commands.find(c => c.type === "open_btw")!;
+      await expect(page.locator(".composer .quote-card")).toHaveCount(0);
+      relay.emit({ type: "btw_opened", sid: "btw-layout-child",
+        btw_sid: "btw-layout-child", parent_sid: "layout-parent", engine: "codex",
+        created_at: 1, revision: 2, request_id: String(open.request_id) });
+      relay.emit({ type: "state", sid: "btw-layout-child", state: "idle" });
+    }
+    const composer = page.locator(target === "main" ? ".composer" : ".btw-composer");
+    const input = target === "main" ? main : page.locator("[data-btw-composer]").first();
+    const card = composer.locator(".quote-card");
+    await expect(card).toBeVisible();
+    await expect(actions).toHaveCount(0);
+    await expect(main).toHaveValue("保留主会话输入");
+    if (target === "side") await input.fill("只在侧聊问");
+    const question = await input.inputValue();
+    await expect(card.locator("small")).toHaveText(`${chars} 字`);
+    expect((await card.boundingBox())!.height).toBeLessThanOrEqual(58);
+    await page.screenshot({ path: testInfo.outputPath("quote.png") });
+    await card.getByRole("button", { name: /查看引用原文/ }).click();
+    const dialog = page.getByRole("dialog", { name: "引用原文" });
+    await expect(dialog).toBeVisible();
+    expect(await dialog.locator("div").textContent()).toBe(text);
+    await dialog.getByRole("button", { name: "收起原文" }).click();
+    if (target === "main") {
+      await card.getByRole("button", { name: "移除引用" }).click();
+      await expect(card).toHaveCount(0);
+      await expect(input).toHaveValue(question);
+      await select();
+      await choose();
+    }
+    const sent = () => relay.commands.filter(c => c.type === "query" || c.type === "steer");
+    expect(sent()).toHaveLength(0);
+    await composer.getByRole("button", { name: "发送", exact: true }).click();
+    await expect.poll(sent).toHaveLength(1);
+    expect(sent()[0].sid).toBe(target === "main" ? "layout-parent" : "btw-layout-child");
+    expect(sent()[0].prompt).toBe("> " + text.replaceAll("\n", "\n> ") + "\n\n" + question);
+    await expect(card).toHaveCount(0);
+    if (target === "side") await expect(main).toHaveValue("保留主会话输入");
+  });
+}
+
+test("selection quote keeps native copy and reuses a Claude side draft", async ({ page, isMobile }) => {
+  const prompt = "保留自己选中的这部分文字";
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", visible: true,
+    seedTurns: [{ id: "own-question", prompt, done: true, blocks: [] }],
+  });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  const field = panel.locator("[data-btw-composer]");
+  await expect(field).toBeEnabled();
+  await field.fill("已有侧聊草稿");
+  await panel.getByRole("button", { name: "收起侧边对话", exact: true }).click();
+  await expect(panel).toHaveCount(0);
+  const bubble = page.locator(".pane .thread .ubub").filter({ hasText: prompt }).first();
+  const select = () => bubble.evaluate(el => {
+    const node = el.firstChild!;
+    const range = document.createRange();
+    range.setStart(node, 2);
+    range.setEnd(node, 8);
+    const s = window.getSelection()!;
+    s.removeAllRanges();
+    s.addRange(range);
+    return s.toString();
+  });
+  const actions = page.getByRole("group", { name: "选中文字操作" });
+  expect(await select()).toBe(prompt.slice(2, 8));
+  await expect(actions).toBeVisible();
+  expect(await bubble.evaluate(el => el.dispatchEvent(new Event("copy", { bubbles: true, cancelable: true })))).toBe(true);
+  await expect(actions).toHaveCount(0);
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
+  await select();
+  const side = actions.getByRole("button", { name: "侧聊" });
+  if (isMobile) await side.tap();
+  else await side.click();
+  await expect(field).toHaveValue("已有侧聊草稿");
+  await expect(panel.locator(".quote-card span").first()).toHaveText(prompt.slice(2, 8));
+  await panel.getByRole("button", { name: "移除引用" }).click();
+  await expect(panel.locator(".quote-card")).toHaveCount(0);
+  await expect(field).toHaveValue("已有侧聊草稿");
+  expect(relay.commands.filter(c => ["query", "steer", "open_btw"].includes(String(c.type)))).toEqual([]);
+});
+
+for (const retained of [true, false]) {
+  test(`selection quote from a read-only Claude session opens a ${retained ? "retained" : "new"} side chat`, async ({ page, isMobile }) => {
+    const prompt = "只引用到侧聊";
+    const relay = await mockRightPanelRelay(page, {
+      engine: "claude", retained,
+      seedTurns: [{ id: "question", prompt, done: true, blocks: [] }],
+    });
+    await page.goto("/");
+    const main = page.locator("textarea[data-chat-composer]").first();
+    await expect(main).toBeEnabled();
+    relay.emit({ type: "session_control", sid: "layout-parent", control_mode: "external_cli",
+      write_state: "read_only", terminal_attached: true, generation: "layout-generation", revision: 2 });
+    await expect(main).toBeDisabled();
+    await page.locator(".pane .thread .ubub").filter({ hasText: prompt }).first().selectText();
+    const buttons = page.getByRole("group", { name: "选中文字操作" }).getByRole("button");
+    await expect(buttons).toHaveText(["侧聊"]);
+    if (isMobile) await buttons.tap();
+    else await buttons.click();
+    const opens = () => relay.commands.filter(c => c.type === "open_btw");
+    if (!retained) {
+      await expect.poll(opens).toHaveLength(1);
+      relay.emit({ type: "btw_opened", sid: "btw-layout-child", btw_sid: "btw-layout-child",
+        parent_sid: "layout-parent", engine: "claude", created_at: 1, revision: 2,
+        request_id: String(opens()[0].request_id) });
+    }
+    await expect(page.locator(".btw-panel:visible .quote-card span")).toHaveText(prompt);
+    await expect(page.locator(".composer .quote-card")).toHaveCount(0);
+    await expect(main).toBeDisabled();
+    expect(opens()).toHaveLength(retained ? 0 : 1);
+    expect(relay.commands.filter(c => c.type === "query" || c.type === "steer")).toHaveLength(0);
+  });
+}
+
+test("selection quote hides a read-only side chat and disappears when both destinations lock", async ({ page }) => {
+  const prompt = "保留选区";
+  const relay = await mockRightPanelRelay(page, {
+    visible: true, btwReadOnly: true,
+    seedTurns: [{ id: "question", prompt, done: true, blocks: [] }],
+  });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel.getByRole("textbox")).toBeDisabled();
+  await panel.getByRole("button", { name: "收起侧边对话", exact: true }).click();
+  await page.locator(".pane .thread .ubub").filter({ hasText: prompt }).first().selectText();
+  const actions = page.getByRole("group", { name: "选中文字操作" });
+  await expect(actions.getByRole("button")).toHaveText(["提问"]);
+  relay.emit({ type: "session_control", sid: "layout-parent", control_mode: "desktop",
+    write_state: "read_only", terminal_attached: false, generation: "layout-generation", revision: 2 });
+  await expect(page.locator("textarea[data-chat-composer]").first()).toBeDisabled();
+  await expect(actions).toHaveCount(0);
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(prompt);
+});
+
 test("desktop native selection auto-scroll does not snap back at the lower edge", async ({
   page,
 }, testInfo) => {

@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
+import { ComposerDraftStore } from "../src/composer-drafts.ts";
 import type { History, ServerEvent } from "../src/protocol.ts";
 import {
   mergeInitialHistory,
@@ -55,6 +56,23 @@ assert.deepEqual(finalTextBlocks([asyncNotice, asyncQuestionBlock, finalAnswerBl
 assert.deepEqual(finalTextBlocks([{ ...asyncNotice, questions: [] }]), [],
   "an empty question list remains an ordinary progress notice");
 
+const drafts = new ComposerDraftStore();
+drafts.set("parent", { input: "unsent", images: [], files: [], pastes: [] });
+drafts.setQuote("fork", "quoted while the session was starting");
+drafts.rekey("fork", "resolved");
+assert.equal(drafts.get("resolved").quote, "quoted while the session was starting");
+assert.equal(drafts.get("fork").quote, undefined);
+assert.equal(drafts.get("parent").quote, undefined);
+drafts.setQuote("parent", "other text");
+assert.equal(drafts.get("parent").input, "unsent");
+
+assert.deepEqual(
+  composePastePrompt([{ text: "notes" }], "explain", false, "/compact\n\nline two"),
+  { ok: true, prompt: "> /compact\n> \n> line two\n\nnotes\n\nexplain" },
+  "selected content is quoted, including commands and blank lines",
+);
+assert.equal(composePastePrompt([], "ask", false, "a".repeat(MAX_PROMPT_CHARS)).ok, false,
+  "oversized quotes cannot silently truncate or bypass the prompt limit");
 const pasteOne = makeComposerPaste("first pasted block", "paste-1");
 const pasteTwo = makeComposerPaste("second pasted block", "paste-2");
 assert.deepEqual(

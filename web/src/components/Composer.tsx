@@ -58,6 +58,8 @@ import {
   isSettlingStopDisabled,
   type SendMode,
 } from "../composer-submit";
+import { QuoteCard } from "./QuoteCard";
+import { useDraftQuote } from "../use-draft-quote";
 import type { ComposerDraft, ComposerDraftStore } from "../composer-drafts";
 import {
   composePastePrompt,
@@ -240,6 +242,7 @@ export function Composer(p: Props) {
   const mediaUpload = useChatMediaUpload(p.draftKey);
   const { importing } = mediaUpload;
   const taRef = useRef<HTMLTextAreaElement>(null);
+  useDraftQuote(p, setDraft, taRef);
   const pasteGuard = useClipboardPasteGuard(taRef, p.draftKey);
   const [referenceCaret, setReferenceCaret] = useState(0);
   const refs = useDshReferences(p.readDsh, p.dshSid, input, referenceCaret, p.engine === "dsh" && !p.archived);
@@ -363,7 +366,7 @@ export function Composer(p: Props) {
   // edit: refill the input box with a past prompt (user-bubble edit button)
   useEffect(() => {
     if (editPrompt != null) {
-      updateDraft((current) => ({ ...current, input: editPrompt, pastes: [] }));
+      updateDraft((current) => ({ ...current, input: editPrompt, quote: undefined, pastes: [] }));
       onEditConsumed();
       setTimeout(() => taRef.current?.focus(), 0);
     }
@@ -530,7 +533,7 @@ export function Composer(p: Props) {
     if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return false; }
     if (mediaUpload.isImporting()) { flash("请等待附件导入完成"); return false; }
     if (locked) return false;
-    const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt));
+    const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt), draft.quote);
     if (!composed.ok) {
       flash(`消息内容超过上限（最多 ${composed.maxChars.toLocaleString()} 个字符）`);
       return false;
@@ -899,6 +902,8 @@ export function Composer(p: Props) {
     : (perm?.danger || p.permissionProfile === ":danger-full-access")
       ? " danger" : "";
 
+  const quoteCard = draft.quote && <QuoteCard key={"quote:" + p.draftKey} text={draft.quote}
+    onRemove={() => updateDraft(current => ({ ...current, quote: undefined }))} />;
   const inputControl = (placeholder: string) => (
     <textarea
       data-chat-composer
@@ -1082,6 +1087,7 @@ export function Composer(p: Props) {
               <span><b>继续这项工作</b><small>围绕当前资料生成、整理或修改 Artifacts</small></span>
               <span className="work-private"><Icon name="lock" size={12} />私有工作区</span>
             </div>
+            {quoteCard}
             <div className="work-inrow">
               {inputControl("描述接下来要完成的工作…")}
               {sendControl}
@@ -1166,6 +1172,7 @@ export function Composer(p: Props) {
           {refs.open && <Suspense fallback={null}><DshReferences value={refs} onPick={pickReference} /></Suspense>}
           <div className={p.snowEffect ? "inrow snow-composer" : "inrow"}>
             {p.snowEffect && <Suspense fallback={null}><ComposerSnow /></Suspense>}
+            {quoteCard}
             <AttachmentPicker key={p.draftKey} onPick={onPickFiles} disabled={locked || importing} />
             {inputControl(p.engine === "codex" || p.engine === "dsh"
               ? "输入 / 命令，$ Skill"
