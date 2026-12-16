@@ -7064,7 +7064,15 @@ test(`turn regressions compaction steer clears phantom detail failure across his
     events: [], turns: seedTurns, has_more: false, in_progress: true, live_seq: 0,
     newest_id: "native-flash", build_seq: buildSeq,
   });
-  const relay = await mockRightPanelRelay(page, { historyReply });
+  // Deliver the stale snapshot once. Merging duplicate startup replies can
+  // invalidate its empty detailLoaded flag and start an unrelated detail read
+  // before the test opens the broken disclosure. Allow all repaired reads.
+  let sentSeed = false;
+  const relay = await mockRightPanelRelay(page, { historyReply: () => {
+    if (buildSeq === 1 && sentSeed) return null;
+    sentSeed = true;
+    return historyReply();
+  } });
   await page.goto("/");
   const latest = page.locator('[data-turn-id="native-latest"]');
   await expect(latest.locator(".turn-process-head")).toBeVisible();

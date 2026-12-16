@@ -171,7 +171,7 @@ async def test_native_archive_recovers_goal_objective_without_duplicating_resume
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted"])
+@pytest.mark.parametrize("mode", ["unsupported", "incompatible", "empty", "evicted", "envelope-only"])
 async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_path, monkeypatch, mode):
     rollout = tmp_path / "session.jsonl"
 
@@ -232,6 +232,11 @@ async def test_native_archive_expands_exact_old_steers_without_item_pages(tmp_pa
             raise CodexRpcRejected("method not found", code=-32601)
         if mode == "empty":
             return {"data": []}
+        if mode == "envelope-only":
+            return {"data": [
+                {"turnId": "task", "item": user("user-a", "first")},
+                {"turnId": "task", "item": user("user-b", "steer")},
+            ]}
         return {"data": [{"turnId": "new-task", "item": user("new-user", "latest")}]}
 
     reader = CodexOfficialHistory(1024, rpc=rpc)
