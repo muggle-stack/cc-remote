@@ -276,6 +276,7 @@ def test_terminal_agent_result_retires_provisional_background_task(
         ))
         assert registry.snapshot(public_agent_run_id("launcher")).status == run_status
         assert set(ctx.claude_background_processes) == {"native-command"}
+        assert ctx.claude_active_tasks == {"native-command"}
         latest = next(event for event in reversed(transport.sent)
                       if isinstance(event, BackgroundProcessSync))
         assert [item.item_id for item in latest.items] == ["native-command"]

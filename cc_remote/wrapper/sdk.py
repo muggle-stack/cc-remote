@@ -71,6 +71,7 @@ from cc_remote.wrapper.claude_controls import (
     validate_claude_auto_compact_window,
     valid_claude_model,
 )
+from cc_remote.wrapper.stream import claude_background_tasks, claude_task_is_active
 from cc_remote.wrapper.work_prompt import WORK_SYSTEM_PROMPT
 from cc_remote.wrapper.work_context import claude_recent_context_usage
 from cc_remote.wrapper import claude_catalog
@@ -397,6 +398,7 @@ class SdkHandle:
         self._service_ack_lock = asyncio.Lock()
         self._message_route_lock = asyncio.Lock()
         self._background_callbacks_pending = 0
+        self._pending_task_starts: set[int] = set()
         self._background_callbacks_drained = asyncio.Event()
         self._background_callbacks_drained.set()
 
@@ -1948,6 +1950,7 @@ class SdkHandle:
         self._service_ack_lock = asyncio.Lock()
         self._message_route_lock = asyncio.Lock()
         self._background_callbacks_pending = 0
+        self._pending_task_starts.clear()
         self._background_callbacks_drained = asyncio.Event()
         self._background_callbacks_drained.set()
         initial_release = asyncio.Event()
@@ -2285,16 +2288,26 @@ class SdkHandle:
                 error_type=type(exc).__name__,
             )
 
+    @property
+    def background_task_start_pending(self) -> bool:
+        return bool(self._pending_task_starts)
+
     async def _queue_background_message(self, message, release, turn_id) -> None:
+        # The managed Result may reach the machine before an earlier task
+        # start on the independent background worker. Cover only that gap,
+        # without waiting on a callback blocked behind the Result itself.
+        if claude_task_is_active(message) or claude_background_tasks(message):
+            self._pending_task_starts.add(id(message))
         self._background_callbacks_pending += 1
         self._background_callbacks_drained.clear()
         try:
             await self._background_messages.put((message, release, turn_id))
         except BaseException:
-            self._background_callback_completed()
+            self._background_callback_completed(message)
             raise
 
-    def _background_callback_completed(self) -> None:
+    def _background_callback_completed(self, message) -> None:
+        self._pending_task_starts.discard(id(message))
         if self._background_callbacks_pending > 0:
             self._background_callbacks_pending -= 1
         if self._background_callbacks_pending == 0:
@@ -2329,7 +2342,7 @@ class SdkHandle:
                     # controller reconstructs state from the retained journal.
                     await self._fail_service_delivery(exc)
             finally:
-                self._background_callback_completed()
+                self._background_callback_completed(message)
 
     async def _receive_response_pumped(self):
         queue = self._turn_messages
@@ -2473,6 +2486,7 @@ class SdkHandle:
         self._pending_turn_origin_id = None
         self._turn_origin_id = None
         self._background_callbacks_pending = 0
+        self._pending_task_starts.clear()
         self._background_callbacks_drained.set()
 
     async def disconnect(self) -> None:

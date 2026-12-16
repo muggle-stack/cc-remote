@@ -212,6 +212,11 @@ async def test_batched_task_inputs_settle_and_background_job_does_not_block_next
             await until(lambda: ctx.state == "idle")
             assert ctx.claude_active_tasks == {"still-running"}
 
+            # A real human terminal still frees input and ends the narrative,
+            # but neither push nor cross-device unread may advertise success.
+            assert all(e.notification_context is None for e in transport.sent if e.type == "turn_end")
+            assert not any(e.type == "completion_state" for e in transport.sent)
+
             # When the child returns, native continuation can own the main
             # activity again and then settle without a synthetic human turn.
             await native.queue.put({
@@ -231,7 +236,7 @@ async def test_batched_task_inputs_settle_and_background_job_does_not_block_next
             assert terminals[-1].turn_id == FOLLOWUP_ANSWER
             assert terminals[-1].checkpoint_id is None
             assert terminals[-1].notification_context.engine == "claude"
-            receipt = [e for e in transport.sent if e.type == "completion_state"][-1]
+            [receipt] = [e for e in transport.sent if e.type == "completion_state"]
             assert receipt.completion_id == FOLLOWUP_ANSWER and receipt.unread
             binding = [e for e in transport.sent if e.type == "turn_binding"][-1]
             assert binding.msg_id == "next-human" and binding.turn_id == FOLLOWUP_ANSWER

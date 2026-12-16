@@ -7959,7 +7959,14 @@ test(`manual compact stays inline, keeps the existing spark and accepts the next
   const turn = page.locator(`[data-turn-id="${turnId}"]`);
   await expect(turn).toContainText("/compact");
   await expect(turn.locator(".turn-working")).toBeVisible();
-  await expect(turn.locator(".turn-working svg")).toHaveAttribute("width", "24");
+  if (engine === "claude") {
+    const mark = turn.locator(".turn-working .claude-working-mark");
+    await expect(mark).toHaveCSS("width", "24px");
+    await expect(mark).toHaveCSS("height", "24px");
+    await mark.locator("img").evaluate((image: HTMLImageElement) => image.decode());
+  } else {
+    await expect(turn.locator(".turn-working svg")).toHaveAttribute("width", "24");
+  }
   await expect(turn.locator(".process-compaction-running")).toBeVisible();
   await expect(page.locator(".notice-stack")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath(`${engine}-compact-inline-running.png`) });
@@ -19136,6 +19143,96 @@ for (const width of [320, 390]) {
     }
   });
 }
+
+test("Claude background children keep an idle parent visible and compact queued", async ({ page }, testInfo) => {
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, secondParent: true });
+  const desktop = testInfo.project.name === "chromium";
+  if (desktop) await page.setViewportSize({ width: 1400, height: 910 });
+  await page.goto("/");
+  const input = page.locator(".composer textarea");
+  await expect(input).toBeEditable();
+  await expect(page.locator(".hstat.idle")).toBeVisible();
+  const parent = page.locator(".scard").filter({ hasText: "Layout parent" }).first();
+  const children = (ids: string[]) => relay.emit({
+    type: "background_process_sync", sid, generation: "layout-generation",
+    items: ids.map(item_id => ({ kind: "agent", item_id, status: "running", title: "后台检查" })),
+  });
+  relay.emit({ type: "state", sid, seq: 1, state: "running", phase: "thinking", msg_id: "busy-parent" });
+  children(["child-1", "child-2"]);
+  await expect(page.locator(".hstat.running")).toHaveText("运行");
+  if (desktop) {
+    const sidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+    if (await sidebar.getAttribute("aria-expanded") === "false") await sidebar.click();
+    await expect(parent.locator(".pill.running")).toHaveText("运行");
+  }
+  relay.emit({ type: "turn_end", sid, seq: 2, turn_id: "busy-parent",
+    result: { subtype: "success", is_error: false, duration_ms: 100 } });
+  relay.emit({ type: "state", sid, seq: 3, state: "idle" });
+  const status = page.locator(".hstat.background");
+  await expect(status).toHaveAccessibleName("会话状态：后台运行，2 项");
+  if (desktop) {
+    await expect(parent.locator(".pill.background")).toHaveText("后台 · 2");
+    await expect(parent.locator(".pill.completed")).toHaveCount(0);
+  }
+  children(["child-2"]);
+  await expect(status).toHaveAccessibleName("会话状态：后台运行，1 项");
+  await input.fill("/compact");
+  await page.locator(".composer").getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => relay.commands.filter(c => c.type === "compact_session").length).toBe(1);
+  const compact = relay.commands.find(c => c.type === "compact_session")!;
+  expect(compact).toMatchObject({ engine: "claude", session_id: sid, cmd_id: expect.any(String) });
+  relay.emit({ type: "query_queue", sid, total_count: 1, total_bytes: 64,
+    wait_reason: "claude_background_tasks", items: [{
+      msg_id: "compact-waiting", kind: "queue", prompt_preview: "/compact",
+      image_count: 0, file_count: 0, retained_bytes: 64,
+    }] });
+  const chip = page.getByRole("button", { name: "查看排队消息" });
+  await expect(chip).toContainText("已排队");
+  await expect(chip).toContainText("/compact");
+  await expect(chip).toHaveAccessibleDescription("等待 Claude 后台任务结束");
+  await page.screenshot({ path: testInfo.outputPath("compact-queued.png"), animations: "disabled" });
+  await chip.click();
+  await expect.poll(() => relay.commands.some(c => c.type === "get_queued_query")).toBe(true);
+  const detail = relay.commands.find(c => c.type === "get_queued_query")!;
+  relay.emit({ type: "queued_query_detail", sid, msg_id: "compact-waiting",
+    request_id: String(detail.cmd_id), prompt: "/compact", kind: "queue", image_count: 0, file_count: 0 });
+  const dialog = page.getByRole("dialog", { name: "排队消息详情" });
+  await expect(dialog).toContainText("压缩已排队，Claude 后台任务结束后自动执行");
+  await page.screenshot({ path: testInfo.outputPath("compact-detail.png"), animations: "disabled" });
+  await dialog.getByRole("button", { name: "关闭排队消息详情" }).click();
+  await page.getByRole("button", { name: "移出队列" }).click();
+  await expect.poll(() => relay.commands.some(c => c.type === "cancel_queued_query")).toBe(true);
+  relay.emit({ type: "query_queue", sid, total_count: 0, total_bytes: 0, items: [] });
+  await expect(chip).toHaveCount(0);
+  relay.emit({ type: "error", sid, code: "busy", message: "压缩未排队，请在 Claude 后台任务结束后重试。" });
+  const feedback = page.locator(".header-feedback.tone-warning").first();
+  await expect(feedback).toContainText("未排队");
+  await feedback.click();
+  await expect(page.locator(".header-feedback-popover")).toContainText("后台任务结束后重试");
+  children([]);
+  await expect(page.locator(".hstat.idle")).toBeVisible();
+  if (desktop) {
+    await expect(parent.locator(".pill.background")).toHaveCount(0);
+    // The parent terminal can beat the independent child stream. An
+    // unfocused session must not acquire a stale local completion badge.
+    const other = page.locator(".scard").filter({ hasText: "Second parent" }).first();
+    const otherSid = "layout-other";
+    relay.emit({ type: "turn_end", sid: otherSid, seq: 1, turn_id: "other-parent",
+      result: { subtype: "success", is_error: false, duration_ms: 50 } });
+    relay.emit({ type: "background_process_sync", sid: otherSid, generation: "layout-generation",
+      items: [{ kind: "agent", item_id: "other-child", status: "running", title: "后台检查" }] });
+    await expect(other.locator(".pill.background")).toHaveText("后台 · 1");
+    await expect(page.locator(".hstat.idle")).toBeVisible();
+    relay.emit({ type: "background_process_sync", sid: otherSid, generation: "layout-generation", items: [] });
+    await expect(other.locator(".pill.background")).toHaveCount(0);
+    await expect(other.locator(".pill.completed")).toHaveCount(0);
+    relay.emit({ type: "turn_end", sid: otherSid, seq: 2, turn_id: "other-final",
+      notification_context: { engine: "claude", space: "code" },
+      result: { subtype: "success", is_error: false, duration_ms: 10 } });
+    await expect(other.locator(".pill.completed")).toHaveText("已完成");
+  }
+});
 
 test("queued messages explain and clear a Claude background reconnect wait", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false });

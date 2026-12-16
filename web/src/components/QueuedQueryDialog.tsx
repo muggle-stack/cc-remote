@@ -89,7 +89,9 @@ export function QueuedQueryDialog({
                 : editor.state === "submitting"
                   ? "正在等待服务端确认"
                   : waitReason === "claude_background_tasks"
-                    ? "正在等待 Claude 后台任务结束，重连后继续发送"
+                    ? (prompt ?? editor.preview) === "/compact"
+                      ? "压缩已排队，Claude 后台任务结束后自动执行"
+                      : "正在等待 Claude 后台任务结束，重连后继续发送"
                     : editor.kind === "replace" ? "下一条替换消息" : "按顺序等待发送"}
             </div>
           </div>

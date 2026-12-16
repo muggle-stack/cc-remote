@@ -191,6 +191,13 @@ export function presentCommandProblem(
   if ((error.code === "cc_crash" || error.code === "not_steerable")
       && error.message === CODEX_PROVIDER_MISMATCH) return CODEX_PROVIDER_MISMATCH;
   if (error.code === "busy" && CODEX_METADATA_PROBLEMS.has(error.message)) return error.message;
+  if (error.code === "busy" && [
+    "压缩未排队，请在 Claude 后台任务结束后重试。",
+    "会话运行中，无法压缩上下文",
+    "会话正由本机终端使用，无法压缩上下文",
+    "Claude 会话正在使用中，暂时无法压缩上下文",
+  ].includes(error.message)) return error.message;
+  if (error.code === "queue_full") return "服务端排队已满，请等待已有任务开始后重试。";
   if (error.code === "internal"
       && error.message === "会话删除结果暂时无法确认，请刷新后重试") {
     return DELETE_OUTCOME_UNKNOWN;
@@ -265,6 +272,9 @@ export function commandProblemLabel(problem: string): string {
   if (problem === DELETE_FORKS_FIRST) return "先删子会话";
   if (problem === DELETE_DAEMON_UNAVAILABLE) return "服务未连接";
   if (problem === DELETE_OUTCOME_UNKNOWN) return "删除待确认";
+  if (problem.startsWith("压缩未排队")) return "未排队";
+  if (problem.endsWith("压缩上下文")) return "未压缩";
+  if (problem.startsWith("服务端排队已满")) return "队列满";
   return "操作未完成";
 }
 

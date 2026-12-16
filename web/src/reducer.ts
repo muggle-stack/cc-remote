@@ -7044,7 +7044,11 @@ function reduceEvent(
         }
         rt.turns = turns;
       });
-    case "background_process_sync":
+    case "background_process_sync": {
+      // A session started on another client can be listed before its first
+      // local snapshot. Keep its live level without focusing or hydrating it.
+      const listedChild = !!e.sid && !state.runtimes[e.sid] && e.items.length > 0
+        && state.sessions.some(s => s.session_id === e.sid && s.engine === "claude");
       return patch(state, e.sid, (rt) => {
         const runtimeGeneration = runtimeOrderingGeneration(rt);
         if (e.generation && runtimeGeneration
@@ -7056,7 +7060,8 @@ function reduceEvent(
         rt.backgroundLevelEmpty = e.items.length === 0;
         rt.backgroundLevelTs = eventTimestampMs(e.ts);
         reconcileAuthoritativeBackgroundProcessLevel(rt);
-      });
+      }, listedChild);
+    }
     case "process":
       return patch(state, e.sid, (rt) => {
         applyBackgroundProcessEdge(rt, e);

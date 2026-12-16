@@ -80,7 +80,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import (
     ResultMessage, SystemMessage, TaskNotificationMessage,
-    TaskProgressMessage, TaskStartedMessage, TaskUpdatedMessage,
+    TaskUpdatedMessage,
     RateLimitEvent, TERMINAL_TASK_STATUSES, UserMessage,
     ToolResultBlock, ServerToolResultBlock,
 )
@@ -155,7 +155,7 @@ from cc_remote.protocol import (
     HistoryInvalidated, ArtifactInvalidated, AskQuestion, AskUser, AskUserSync,
     AskUserClosed, AssistantMsgEnd,
     BackgroundProcessItem, BackgroundProcessSync,
-    GoalState, CompletionState, ReplayStart, ReplayEnd, Snapshot, StateEvent,
+    GoalState, CompletionState, CompactSession, ReplayStart, ReplayEnd, Snapshot, StateEvent,
     State, TakeoverState, SessionControl,
     UserMsg, TurnSteered, Delta,
     ToolUse, ToolResult, ProcessEvent, TurnPlan, TurnBinding, TurnEnd,
@@ -295,7 +295,7 @@ from cc_remote.wrapper.claude_agents import (
 from cc_remote.wrapper.stream import (
     ClaudeHistoryImageAsset,
     StreamTranslator, extract_session_id, extract_model,
-    claude_background_tasks, replayed_user_message_id,
+    claude_background_tasks, claude_task_is_active, replayed_user_message_id,
     extract_claude_history_image_assets,
     read_claude_history_image_asset,
     translate_history, last_assistant_model, transcript_compact_snapshot,
@@ -7047,6 +7047,14 @@ class WrapperMachine:
                 for task in background_level
                 if isinstance((task_id := task.get("task_id")), str)
             }
+            removed = ctx.claude_active_tasks - task_ids
+            if removed and ctx.claude_agents is not None:
+                # The native level is a full replacement. A missing terminal
+                # edge must not leave the matching Agent permanently running.
+                # Its outcome is unknown until Claude supplies a real result.
+                for run in ctx.claude_agents.runs.values():
+                    if run.agent_id in removed and run.status == "running":
+                        run.status = "unknown"
             if len(task_ids) > self.CLAUDE_ACTIVE_TASK_CAP:
                 ctx.claude_active_tasks = set(
                     sorted(task_ids)[:self.CLAUDE_ACTIVE_TASK_CAP])
@@ -7054,6 +7062,8 @@ class WrapperMachine:
             else:
                 ctx.claude_active_tasks = task_ids
                 ctx.claude_task_tracking_overflow = False
+            if removed:
+                ctx.queued_query_wakeup.set()
             return
 
         boundary = getattr(message, "_cc_background_start", None)
@@ -7090,6 +7100,9 @@ class WrapperMachine:
 
         if terminal:
             ctx.claude_active_tasks.discard(task_id)
+            # A stopped job may have no continuation Result to wake a
+            # deferred /compact. The SDK guard rechecks any concurrent start.
+            ctx.queued_query_wakeup.set()
             stopped = message.status in {
                 "killed", "stopped", "cancelled", "interrupted",
             }
@@ -7104,16 +7117,7 @@ class WrapperMachine:
                     ctx.claude_background_followups.pop(key, None)
             return
 
-        track = isinstance(message, (TaskStartedMessage, TaskProgressMessage))
-        if isinstance(message, TaskUpdatedMessage):
-            track = message.status in {"pending", "running", "paused"}
-        if not track:
-            return
-        if (isinstance(message, TaskStartedMessage)
-                and (message.task_type or "").lower()
-                == "in_process_teammate"):
-            # Match Claude's own runner: this is part of the current model turn,
-            # not a detached task whose lifetime extends beyond Result.
+        if not claude_task_is_active(message):
             return
         if task_id in ctx.claude_active_tasks:
             return
@@ -7396,11 +7400,11 @@ class WrapperMachine:
         return membership_changed or previous is None
 
     @staticmethod
-    def _claude_has_background_work(ctx: SessionContext) -> bool:
-        if (ctx.claude_active_tasks
-                or ctx.claude_task_tracking_overflow
-                or ctx.claude_background_followups
-                or ctx.claude_background_followup_overflow):
+    def _claude_children_running(ctx: SessionContext) -> bool:
+        # A native continuation still owns its ledger entry while publishing
+        # its final answer. It is a response, not another detached child.
+        if (ctx.claude_active_tasks or ctx.claude_task_tracking_overflow
+                or getattr(ctx.sdk, "background_task_start_pending", False) is True):
             return True
         registry = ctx.claude_agents
         runs = getattr(registry, "runs", None)
@@ -7408,6 +7412,12 @@ class WrapperMachine:
             getattr(run, "status", None) == "running"
             for run in runs.values()
         ))
+
+    @classmethod
+    def _claude_has_background_work(cls, ctx: SessionContext) -> bool:
+        return bool(ctx.claude_background_followups
+                    or ctx.claude_background_followup_overflow
+                    or cls._claude_children_running(ctx))
 
     @staticmethod
     def _claude_autonomous_followup_pending(ctx: SessionContext) -> bool:
@@ -7560,6 +7570,11 @@ class WrapperMachine:
     @staticmethod
     def _guard_claude_query_launch(ctx: SessionContext) -> None:
         """Reject the real SDK write if an autonomous response won the race."""
+        if (getattr(ctx.translator, "manual_compact", False)
+                and WrapperMachine._claude_children_running(ctx)):
+            # A task can start between the queue preflight and the SDK write.
+            # The launch receipt keeps a deferred command in the FIFO.
+            raise _ClaudeBackgroundReconnectBlocked("manual compact")
         if WrapperMachine._claude_autonomous_followup_pending(ctx):
             raise ClaudeAutonomousFollowupPending(
                 "Claude autonomous follow-up owns the response stream"
@@ -11041,7 +11056,8 @@ class WrapperMachine:
             return []
         return list(snapshot)
 
-    async def _emit_locked(self, ctx: SessionContext, msg) -> None:
+    async def _emit_locked(self, ctx: SessionContext, msg) -> bool:
+        """Publish one frame and report whether it announced a live terminal."""
         if isinstance(msg, (UserMsg, TurnSteered)):
             from cc_remote.session_messages import parse_message
             message = parse_message(msg.prompt)
@@ -11069,7 +11085,7 @@ class WrapperMachine:
             if not ctx.owner_client_id:
                 log.error("dropping frame for ownerless btw", sid=ctx.key,
                           type=getattr(msg, "type", None))
-                return
+                return False
             msg.owner_id = ctx.owner_client_id
         background_membership_changed = (
             self._observe_claude_background_process_event(ctx, msg)
@@ -11234,12 +11250,20 @@ class WrapperMachine:
             if isinstance(msg, QueryQueueState):
                 ctx.announced_queue_wait_reason = msg.wait_reason
         self._observe_active_turn_binding(ctx, msg)
+        # Keep the real parent terminal in history and free the composer. Only
+        # the final response after the children finish can announce success.
+        # Decide once before transport I/O for both push and shared receipts.
+        announce_terminal = (
+            isinstance(msg, TurnEnd)
+            and not (ctx.engine == "dsh" and msg.result.subtype == "steered")
+            and not (ctx.engine == "claude" and not ctx.btw
+                     and not msg.result.is_error and self._claude_children_running(ctx))
+        )
         live = (
             msg.model_copy(update={
                 "notification_context": self._notification_context(ctx),
             })
-            if isinstance(msg, AskUser) or async_question or (isinstance(msg, TurnEnd)
-                and not (ctx.engine == "dsh" and msg.result.subtype == "steered"))
+            if isinstance(msg, AskUser) or async_question or announce_terminal
             else msg
         )
         await self.transport.send(live)
@@ -11254,6 +11278,7 @@ class WrapperMachine:
             # exact same bounded replacement without consulting the replay ring.
             await self._emit_locked(
                 ctx, self._background_process_sync(ctx))
+        return announce_terminal
 
     def _archive_turn_change_event(self, ctx: SessionContext, msg, source=None):
         """Called under emit_lock, in a worker thread, after the source frame."""
@@ -11322,13 +11347,13 @@ class WrapperMachine:
         if isinstance(msg, (ToolUse, ToolResult)):
             msg._turn_change_source = None
         async with ctx.emit_lock:
-            await self._emit_locked(ctx, msg)
+            announced_terminal = await self._emit_locked(ctx, msg)
             if isinstance(msg, (ToolUse, ToolResult, TurnDiff, TurnEnd, TurnSteered)):
                 update = await asyncio.to_thread(self._archive_turn_change_event, ctx, msg, source)
                 if update is not None:
                     await self._emit_locked(ctx, update)
             if (
-                isinstance(msg, TurnEnd)
+                announced_terminal
                 and not msg.result.is_error
                 and msg.result.subtype != "steered"
                 and not ctx.btw
@@ -11438,6 +11463,21 @@ class WrapperMachine:
             error=ctx.queued_query_errors.get(cmd.msg_id),
         )
 
+    @staticmethod
+    def _is_claude_compact_query(ctx: SessionContext, cmd: Query) -> bool:
+        return (ctx.engine == "claude" and ctx.space == "code"
+                and cmd.prompt.strip() == "/compact" and not cmd.images and not cmd.files)
+
+    def _claude_queue_waits_for_background(self, ctx: SessionContext) -> bool:
+        # Ordinary prompts can coexist with background work. A compaction
+        # takes over the response stream and needs the same idle boundary as
+        # manual compaction, even when no effort change requires a reconnect.
+        return self._claude_queued_reconnect_blocked(ctx) or bool(
+            ctx.queued_queries
+            and self._is_claude_compact_query(ctx, ctx.queued_queries[0])
+            and self._claude_has_background_work(ctx)
+        )
+
     def _query_queue_wait_reason(
         self, ctx: SessionContext,
     ) -> Optional[QueuedQueryWaitReason]:
@@ -11446,7 +11486,7 @@ class WrapperMachine:
             and ctx.state == "idle"
             and ctx.queued_query_starting_msg_id is None
             and ctx.queued_queries[0].msg_id not in ctx.queued_query_blocked
-            and self._claude_queued_reconnect_blocked(ctx)
+            and self._claude_queue_waits_for_background(ctx)
             and not self._claude_autonomous_followup_pending(ctx)
         ):
             return "claude_background_tasks"
@@ -11500,7 +11540,7 @@ class WrapperMachine:
         return error
 
     async def _enqueue_deferred_query(
-        self, ctx: SessionContext, cmd: Query,
+        self, ctx: SessionContext, cmd: Query, *, compact_control: bool = False,
     ) -> Error | None:
         """Transfer one append/replace query to the wrapper-owned bounded FIFO."""
         if not cmd.prompt and not cmd.images and not cmd.files:
@@ -11521,6 +11561,7 @@ class WrapperMachine:
             )
 
         size = self._queued_query_size(cmd)
+        rejection_id = None if compact_control else cmd.msg_id
         accepted = False
         async with ctx.emit_lock:
             async with ctx.queued_query_lock:
@@ -11528,7 +11569,7 @@ class WrapperMachine:
                     error = Error(
                         code=ERR_NOT_RUNNING,
                         message="该会话已被删除，本次排队未提交。",
-                        msg_id=cmd.msg_id,
+                        msg_id=rejection_id,
                         request_id=getattr(cmd, "cmd_id", None),
                         to=getattr(cmd, "client_id", None),
                         sid=self._ctx_wire_sid(ctx),
@@ -11538,6 +11579,7 @@ class WrapperMachine:
                 duplicate = next((
                     queued for queued in ctx.queued_queries
                     if queued.msg_id == cmd.msg_id
+                    or (compact_control and self._is_claude_compact_query(ctx, queued))
                 ), None)
                 if duplicate is not None:
                     # An ACK-lost replay is idempotent. Re-publish the current
@@ -11563,7 +11605,7 @@ class WrapperMachine:
                                 "上一条替换消息正在启动，本次排队未提交；"
                                 "请稍后重试。"
                             ),
-                            msg_id=cmd.msg_id,
+                            msg_id=rejection_id,
                             request_id=getattr(cmd, "cmd_id", None),
                             to=getattr(cmd, "client_id", None),
                             sid=self._ctx_wire_sid(ctx),
@@ -11608,7 +11650,7 @@ class WrapperMachine:
                                 "服务端排队已满（最多 32 条 / 64 MiB），"
                                 "请等待已有任务开始后重试。"
                             ),
-                            msg_id=cmd.msg_id,
+                            msg_id=rejection_id,
                             request_id=getattr(cmd, "cmd_id", None),
                             to=getattr(cmd, "client_id", None),
                             sid=self._ctx_wire_sid(ctx),
@@ -11639,7 +11681,7 @@ class WrapperMachine:
                     except (OSError, ValueError):
                         error = Error(code=ERR_BAD_PROMPT,
                             message="附件上传未完成或不属于该会话，请重新选择文件。",
-                            msg_id=cmd.msg_id, sid=self._ctx_wire_sid(ctx), to=cmd.client_id)
+                            msg_id=rejection_id, sid=self._ctx_wire_sid(ctx), to=cmd.client_id)
                         await self.transport.send(error)
                         return error
                     if replace_index is not None:
@@ -11941,11 +11983,11 @@ class WrapperMachine:
                 autonomous_claude_followup = (
                     self._claude_autonomous_followup_pending(ctx)
                 )
-                background_reconnect = self._claude_queued_reconnect_blocked(ctx)
+                waiting_on_background = self._claude_queue_waits_for_background(ctx)
                 if (
                     turn_busy(active is not None)
                     or autonomous_claude_followup
-                    or background_reconnect
+                    or waiting_on_background
                 ):
                     ctx.queued_query_wakeup.clear()
                     if active is not None:
@@ -11955,7 +11997,7 @@ class WrapperMachine:
                     # completion that happened immediately before the callback.
                     if (
                         not self._claude_autonomous_followup_pending(ctx)
-                        and not self._claude_queued_reconnect_blocked(ctx)
+                        and not self._claude_queue_waits_for_background(ctx)
                         and not turn_busy(any(
                             task is not None and not task.done()
                             for task in (
@@ -11963,7 +12005,7 @@ class WrapperMachine:
                         ))
                     ):
                         ctx.queued_query_wakeup.set()
-                    if background_reconnect:
+                    if waiting_on_background:
                         # Native completion normally wakes us. A failed reader
                         # or changed option can also release this guard without
                         # a Result: recheck with bounded backoff, without starting
@@ -12008,7 +12050,7 @@ class WrapperMachine:
                         if (
                             turn_busy(active_now)
                             or self._claude_autonomous_followup_pending(ctx)
-                            or self._claude_queued_reconnect_blocked(ctx)
+                            or self._claude_queue_waits_for_background(ctx)
                         ):
                             continue
                         async with ctx.queued_query_lock:
@@ -20145,6 +20187,10 @@ class WrapperMachine:
                 )
                 return await self._reject_query(ctx, cmd, error)
         is_claude_broker = bool(getattr(ctx.sdk, "is_claude_broker", False))
+        if is_claude_broker and self._is_claude_compact_query(ctx, cmd):
+            return await self._reject_query(ctx, cmd, Error(
+                code=ERR_BUSY, message="本机终端已接管此会话，请在终端中压缩上下文。",
+                msg_id=cmd.msg_id))
         if (is_claude_broker and self._session_messages is not None
                 and self._session_messages.owns(cmd.msg_id)):
             # The native CLI may acquire ownership after message dispatch's
@@ -24630,7 +24676,7 @@ class WrapperMachine:
     async def _publish_claude_agent_route(
         self, ctx: SessionContext, route: AgentRoute,
     ) -> None:
-        """Send unbuffered Agent detail hints only to interested browsers."""
+        """Reconcile terminal Agent identities and publish subscriber-only hints."""
         if not route.events and not route.touched_run_ids:
             return
         registry = ctx.claude_agents
@@ -24643,7 +24689,15 @@ class WrapperMachine:
         )))
         for run_id in touched:
             run = registry.snapshot(run_id)
-            if run is None or not run.subscribers:
+            if run is None:
+                continue
+            # A terminal Agent tool result can be the only close for a task
+            # previously announced by native id, without a task_notification.
+            if (run.status in {"succeeded", "failed", "cancelled", "interrupted", "declined"}
+                    and run.agent_id in ctx.claude_active_tasks):
+                ctx.claude_active_tasks.discard(run.agent_id)
+                ctx.queued_query_wakeup.set()
+            if not run.subscribers:
                 continue
             events = list(route.events) if route.run_id == run_id else []
             for client_id in tuple(run.subscribers):
@@ -35230,7 +35284,10 @@ class WrapperMachine:
             )
             await self.transport.send(error)
             return error
-        if ctx.needs_reload and reload_native:
+        defer_compact_reload = (
+            isinstance(cmd, CompactSession) and self._claude_has_background_work(ctx)
+        )
+        if ctx.needs_reload and reload_native and not defer_compact_reload:
             # The terminal may have appended and exited before this control
             # request arrived.  Rewind must never run against the resident
             # Claude child's stale in-memory conversation/checkpoint map.
@@ -36171,6 +36228,26 @@ class WrapperMachine:
             ),
         )
 
+    async def _queue_claude_compact(
+        self, ctx: SessionContext, cmd: CompactSession,
+    ) -> Error | None:
+        """Keep a single cancellable request in the normal session FIFO."""
+        sid = self._ctx_wire_sid(ctx)
+        if sid and cmd.client_id and cmd.cmd_id and ctx.write_state == "writable":
+            key = hashlib.sha256(f"{cmd.client_id}\0{cmd.cmd_id}".encode()).hexdigest()
+            # A control has no optimistic browser query row. Its rejection
+            # must reach the command banner rather than an unknown message id.
+            return await self._enqueue_deferred_query(ctx, Query(
+                sid=sid, client_id=cmd.client_id, cmd_id=cmd.cmd_id,
+                msg_id=f"compact-{key}", delivery="queue", prompt="/compact",
+            ), compact_control=True)
+        error = Error(
+            code=ERR_BUSY, message="压缩未排队，请在 Claude 后台任务结束后重试。",
+            sid=sid, to=cmd.client_id, request_id=cmd.cmd_id,
+        )
+        await self.transport.send(error)
+        return error
+
     async def _handle_compact_session(self, cmd):
         if cmd.engine == "claude":
             ctx = await self._claude_code_context(cmd, "压缩上下文")
@@ -36199,17 +36276,18 @@ class WrapperMachine:
                     ctx.claude_compaction_revision != compact_revision
                 )
                 if not compacted_while_waiting:
-                    if (ctx.state != "idle"
-                            or getattr(ctx.sdk, "is_claude_broker", False)
-                            or self._claude_has_background_work(ctx)):
+                    if ctx.state != "idle" or getattr(ctx.sdk, "is_claude_broker", False):
                         error = Error(
                             code=ERR_BUSY,
                             message="Claude 会话正在使用中，暂时无法压缩上下文",
+                            request_id=cmd.cmd_id,
                             sid=self._ctx_wire_sid(ctx),
                             to=getattr(cmd, "client_id", None),
                         )
                         await self.transport.send(error)
                         return error
+                    if self._claude_has_background_work(ctx) or ctx.queued_queries:
+                        return await self._queue_claude_compact(ctx, cmd)
                     # A human command has the same ownership, interrupt/drain,
                     # service commit and reconnect contract as an ordinary turn.
                     # Background maintenance keeps the internal helper above.
@@ -42774,6 +42852,8 @@ class WrapperMachine:
                 await self._emit(ctx, Error(
                     code=ERR_BUSY,
                     message=(
+                        "压缩未排队，请在 Claude 后台任务结束后重试。"
+                        if manual_compact else
                         "会话需要重载，但后台任务仍在运行。本次消息未发送，"
                         "后台任务已保留；请等待任务完成后重试。"
                     ),

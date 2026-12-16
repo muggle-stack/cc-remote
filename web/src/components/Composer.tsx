@@ -175,7 +175,7 @@ interface Props {
     target: "uncommittedChanges" | "baseBranch" | "commit" | "custom",
     value?: string,
   ) => void;
-  onCompact?: () => void;
+  onCompact?: () => boolean;
   onOpenExtensions?: (kind: EngineCapabilityKind | "all") => void;
   skills?: EngineCapabilityItem[];
   onRequestSkills?: () => void;
@@ -688,7 +688,10 @@ export function Composer(p: Props) {
       }
       case "compact":
         if (args.trim()) { flash("/compact 不接受参数"); return; }
-        p.onCompact?.();
+        if (!p.onCompact?.()) {
+          flash("压缩命令未发送，请确认会话已连接后重试。");
+          return;
+        }
         break;
       case "rollback": flash("Codex Rollback 暂未开放"); break;
       // /btw: open an ephemeral side-fork panel (both engines).
