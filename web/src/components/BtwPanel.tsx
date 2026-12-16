@@ -30,6 +30,8 @@ import type {
   PreviewAuthorizationState,
   SessionRuntime,
 } from "../reducer";
+import { QuoteCard } from "./QuoteCard";
+import { useDraftQuote } from "../use-draft-quote";
 import type { ComposerDraft, ComposerDraftStore } from "../composer-drafts";
 import { ImeSubmitGuard } from "../ime-submit";
 import {
@@ -166,6 +168,7 @@ export function BtwPanel(props: Props) {
   const noticeTimerRef = useRef<number | null>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const composerWasFocused = useRef(false);
+  useDraftQuote(p, setDraft);
   const pasteGuard = useClipboardPasteGuard(taRef, p.draftKey);
   const imeSubmitRef = useRef(new ImeSubmitGuard());
   const buttonSendTimerRef = useRef<number | null>(null);
@@ -272,7 +275,7 @@ export function BtwPanel(props: Props) {
     }));
   }, [updateDraft]);
   const editPrompt = useCallback((prompt: string) => {
-    updateDraft((current) => ({ ...current, input: prompt, pastes: [] }));
+    updateDraft((current) => ({ ...current, input: prompt, quote: undefined, pastes: [] }));
     taRef.current?.focus({ preventScroll: true });
   }, [updateDraft]);
   const clearDraft = useCallback(() => {
@@ -444,7 +447,8 @@ export function BtwPanel(props: Props) {
       resetTaHeight();
       return;
     }
-    const composed = composePastePrompt(draft.pastes, value.trim());
+    if (!value.trim() && !draft.pastes.length && !hasAttachments) return;
+    const composed = composePastePrompt(draft.pastes, value.trim(), false, draft.quote);
     if (!composed.ok) {
       flash(`消息内容超过上限（最多 ${composed.maxChars.toLocaleString()} 个字符）`);
       return;
@@ -705,6 +709,8 @@ export function BtwPanel(props: Props) {
           </div>
         )}
         <div className="btw-input-card">
+          {draft.quote && <QuoteCard key={"quote:" + p.draftKey} text={draft.quote}
+            onRemove={() => updateDraft(current => ({ ...current, quote: undefined }))} />}
           <div className="btw-input">
             <AttachmentPicker key={p.draftKey} onPick={onPickFiles}
               disabled={composerDisabled || importing} />

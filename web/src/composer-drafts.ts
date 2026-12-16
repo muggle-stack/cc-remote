@@ -5,6 +5,7 @@ export type { ComposerPaste } from "./composer-pastes";
 
 export interface ComposerDraft {
   input: string;
+  quote?: string;
   images: QueryImg[];
   files: QueryFile[];
   pastes: ComposerPaste[];
@@ -20,6 +21,7 @@ function emptyDraft(): ComposerDraft {
 function cloneDraft(draft: ComposerDraft): ComposerDraft {
   return {
     input: draft.input,
+    ...(draft.quote ? { quote: draft.quote } : {}),
     images: draft.images.map((image) => ({ ...image })),
     files: draft.files.map((file) => ({ ...file })),
     pastes: draft.pastes.map((paste) => ({ ...paste })),
@@ -27,7 +29,7 @@ function cloneDraft(draft: ComposerDraft): ComposerDraft {
 }
 
 function draftBytes(draft: ComposerDraft): number {
-  return draft.input.length * 2
+  return (draft.input.length + (draft.quote?.length ?? 0)) * 2
     + draft.images.reduce((total, image) => total + image.data.length, 0)
     + draft.files.reduce(
       (total, file) => total + file.filename.length * 2 + (file.data?.length ?? 0) + (file.upload_id?.length ?? 0),
@@ -37,7 +39,7 @@ function draftBytes(draft: ComposerDraft): number {
 }
 
 function isEmptyDraft(draft: ComposerDraft): boolean {
-  return !draft.input && draft.images.length === 0 && draft.files.length === 0
+  return !draft.input && !draft.quote && draft.images.length === 0 && draft.files.length === 0
     && draft.pastes.length === 0;
 }
 
@@ -56,6 +58,19 @@ export class ComposerDraftStore {
   private drafts = new Map<string, { draft: ComposerDraft; bytes: number }>();
   private retainedBytes = 0;
   private imports = 0;
+  private quoteListeners = new Set<(key: string, text: string) => void>();
+
+  // The target may be a mounted composer, a retained panel or a new fork
+  // that hasn't rendered yet. Never replace its input or attachments.
+  setQuote(key: string, text: string): void {
+    this.set(key, { ...this.get(key), quote: text });
+    for (const listener of this.quoteListeners) listener(key, text);
+  }
+
+  onQuote(listener: (key: string, text: string) => void): () => void {
+    this.quoteListeners.add(listener);
+    return () => { this.quoteListeners.delete(listener); };
+  }
 
   get(key: string): ComposerDraft {
     const entry = this.drafts.get(key);

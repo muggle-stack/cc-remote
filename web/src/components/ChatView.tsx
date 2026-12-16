@@ -1,4 +1,5 @@
 import type { Engine } from "../protocol";
+import { SelectionActions } from "./SelectionActions";
 import { ChatMediaAttachment } from "./ChatMediaAttachment";
 import {
   Fragment,
@@ -405,7 +406,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   historyCursor: incomingHistoryCursor = null,
   browseMode: incomingBrowseMode = false, hasNewer: incomingHasNewer = false,
   onLoadMore, onLoadNewer, onReturnLatest, onPrefetchOlder,
-  onLoadDetail, onEdit, onRewind, onToggleTurnPin, isTurnPinned, pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile: openFile,
+  onLoadDetail, onEdit, onQuote, onQuoteBtw, onRewind, onToggleTurnPin, isTurnPinned,
+  pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile: openFile,
   onOpenArtifacts, onFork, forkingPointId, imageAssets, onLoadImage,
   onAuthorizeImage,
   historyImageAssets, onLoadHistoryImage,
@@ -459,6 +461,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     autoLoad?: boolean,
   ) => boolean;
   onEdit?: (prompt: string) => void;
+  onQuote?: (text: string) => void;
+  onQuoteBtw?: (text: string) => void;
   onRewind?: (turn: Turn) => void;
   onToggleTurnPin?: (turn: Turn) => void;
   isTurnPinned?: (turn: Turn) => boolean;
@@ -1685,6 +1689,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       const active = textSelectionRef.current;
       if (!active || active.dragging || event.button !== 0) return;
       const target = event.target;
+      if (target instanceof Element && target.closest(".selection-actions")) return;
       if (target instanceof Node && !scrollRef.current?.contains(target)) {
         clearTextSelection();
       }
@@ -4066,6 +4071,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           </div>
         )}
       </div>
+      {visible && activeTextSelection && !activeTextSelection.dragging && onQuote && (
+        <SelectionActions thread={scrollRef} onQuote={onQuote} onQuoteBtw={onQuoteBtw} />
+      )}
       {visible && zoom && <ChatImageLightbox key={sid ?? ""} selection={zoom}
         imageAssets={imageAssets} historyImageAssets={historyImageAssets}
         onLoadImage={onLoadImage} onLoadHistoryImage={onLoadHistoryImage}

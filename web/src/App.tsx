@@ -848,7 +848,9 @@ export default function App() {
     scopeKey: string;
     cwdSource: "default" | "inherited" | "explicit";
   }>>(new Map());
-  const pendingBtwByParentRef = useRef<Map<string, string>>(new Map());
+  const pendingBtwByParentRef = useRef(new Map<string, {
+    requestId: string; space: Space; quote?: string;
+  }>());
   const pendingSessionForkRef = useRef<PendingSessionFork | null>(null);
   const forkFocusLeaseRef = useRef<ForkFocusLease | null>(null);
   const forkFocusLeaseTimerRef = useRef<number | null>(null);
@@ -3852,9 +3854,18 @@ export default function App() {
               group.chats.some((chat) => chat.sid === msg.btw_sid));
             const requestedParent = btwRequestParentsRef.current.get(
               msg.request_id) ?? null;
-            const pendingRequestId = requestedParent
-              ? pendingBtwByParentRef.current.get(requestedParent) ?? null
-              : null;
+            const pending = requestedParent
+              ? pendingBtwByParentRef.current.get(requestedParent) : undefined;
+            const pendingRequestId = pending?.requestId ?? null;
+            // Only the exact fork requested by this window may receive the
+            // selection, even if another tab or session is active by now.
+            if (pending?.quote && pending.requestId === msg.request_id
+                && requestedParent === msg.parent_sid
+                && (knownChat || msg.revision >= stateRef.current.btwRevision)) {
+              btwDraftsRef.current.setQuote(composerDraftKey(
+                machineId, pending.space, msg.engine, `btw:${msg.btw_sid}`,
+              ), pending.quote);
+            }
             if (msg.revision < stateRef.current.btwRevision) {
               // A newer authoritative sync/close already decided this fork's
               // existence. Settle this exact pending command as well: after a
@@ -3919,7 +3930,7 @@ export default function App() {
               && btwRequestParentsRef.current.has(msg.request_id)) {
             const parentSid = btwRequestParentsRef.current.get(msg.request_id)!;
             const matches = matchesBtwRequest(
-              pendingBtwByParentRef.current.get(parentSid) ?? null,
+              pendingBtwByParentRef.current.get(parentSid)?.requestId ?? null,
               msg.request_id);
             if (!matches) return; // obsolete /btw failure; keep any newer spinner
             pendingBtwByParentRef.current.delete(parentSid);
@@ -4116,7 +4127,7 @@ export default function App() {
                 pendingBtwByParentRef.current.set(
                   msg.session_id, pendingBtwRequest);
                 btwRequestParentsRef.current.set(
-                  pendingBtwRequest, msg.session_id);
+                  pendingBtwRequest.requestId, msg.session_id);
               }
               setBtwOpeningByParentSid((current) => {
                 if (!current[msg.old_key]) return current;
@@ -6656,7 +6667,7 @@ export default function App() {
       setBtwOpeningFor(parentSid, false);
       return;
     }
-    pendingBtwByParentRef.current.set(parentSid, requestId);
+    pendingBtwByParentRef.current.set(parentSid, { requestId, space });
     const requestParents = btwRequestParentsRef.current;
     requestParents.set(requestId, parentSid);
     while (requestParents.size > 64) {
@@ -6695,6 +6706,16 @@ export default function App() {
     setBtwFocusScope(btwScope);
     setBtwPanelScopes(current => setBtwPanelScope(current, btwPanelKey, true));
     if (!activeBtwGroup && !btwOpening) createBtw();
+    return true;
+  };
+  const quoteBtw = (quote: string) => {
+    if (!visibleParentSid || !openBtw()) return;
+    if (activeBtwSid) {
+      btwDraftsRef.current.setQuote(activeBtwDraftKey, quote);
+      return;
+    }
+    const pending = pendingBtwByParentRef.current.get(visibleParentSid);
+    if (pending) pending.quote = quote;
   };
   const collapseBtw = () => {
     if (btwExpanded) { dismissCenteredBtw(); return; }
@@ -7395,6 +7416,13 @@ export default function App() {
               onLoadNewer={loadNewerHistoryPage}
               onReturnLatest={returnToLatestHistory}
               onLoadDetail={canLoadTurnDetail ? loadHistoryTurnDetail : undefined}
+              onQuote={focusedSid && !archivedBrowse && !historyView.recovering
+                && !isCodeOnlyEngine(focusedEngine) && !runtimeIsReadOnly(focusedSid)
+                ? text => composerDraftsRef.current.setQuote(focusedComposerDraftKey, text)
+                : undefined}
+              onQuoteBtw={btwPanelKey && !archivedBrowse && !historyView.recovering
+                && (!activeBtwSid || !runtimeIsReadOnly(activeBtwSid))
+                ? quoteBtw : undefined}
               onEdit={historyView.recovering
                 ? undefined : (prompt) => setEditPrompt(prompt)}
               onRewind={focusedEngine === "claude" && space === "code" ? turn => {

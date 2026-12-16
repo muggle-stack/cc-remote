@@ -1,0 +1,28 @@
+.inrow:has(> .quote-card) { flex-wrap:wrap; row-gap:5px; }
+.quote-card {
+  display:flex; align-items:center; gap:5px; flex:0 0 100%; min-width:0;
+  padding:5px 3px 5px 11px; color:var(--text);
+  background:color-mix(in srgb,var(--accent) 9%,var(--bg)); border-radius:14px 14px 8px 8px;
+}
+.btw-input-card .quote-card,.work-compose-card .quote-card { margin-bottom:5px; }
+.quote-card::before { content:""; align-self:stretch; width:3px; flex:none; margin:3px 6px 3px 0; background:var(--accent); border-radius:4px; }
+.quote-open { display:flex; flex:1; min-width:0; gap:8px; align-items:center; min-height:40px; text-align:left; }
+.quote-open span {
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; flex:1; min-width:0;
+  overflow:hidden; overflow-wrap:anywhere; white-space:normal; font-size:13px; line-height:1.5;
+}
+.quote-open small { display:flex; align-items:center; gap:2px; white-space:nowrap; color:var(--accent-ink); font-size:12px; }
+.quote-remove,.quote-review header button { flex:none; width:40px; height:40px; display:grid; place-items:center; color:var(--dim); border-radius:12px; }
+.quote-remove:hover,.quote-review header button:hover { background:var(--accent-weak); }
+.quote-review {
+  width:min(610px,100% - 20px); padding:0; margin:auto; max-height:min(70dvh,640px);
+  background:var(--raised); color:var(--text); border:1px solid var(--border-strong);
+  border-radius:20px; box-shadow:var(--shadow-lg); overflow:hidden;
+}
+.quote-review[open] { display:flex; flex-direction:column; }
+.quote-review::backdrop { background:#05060c99; }
+.quote-review header { display:flex; align-items:center; gap:10px; padding:7px 9px 7px 17px; border-bottom:1px solid var(--border); }
+.quote-review header small { color:var(--dim); }
+.quote-review header button { margin-left:auto; }
+.quote-review > div { padding:14px 17px 27px; overflow:auto; overscroll-behavior:contain; white-space:pre-wrap; overflow-wrap:anywhere; font-size:15px; line-height:1.75; }
+@media(max-width:760px) { .quote-review { margin:auto auto max(10px,env(safe-area-inset-bottom)); } }
