@@ -261,7 +261,9 @@ def claude_service_call(value: dict, action: str, old: dict) -> None:
     result = subprocess.run(
         [str(release / ".venv/bin/python"), "-I", "-B", str(release / "deploy/claude_service_upgrade.py"), action],
         input=json.dumps({"previous": old, "release": str(release), "sdk": sdk}),
-        capture_output=True, text=True, cwd=release, timeout=100,
+        # Leave the owner process time to verify the stop, reload the unit,
+        # start the service and complete the SDK handshake before rollback.
+        capture_output=True, text=True, cwd=release, timeout=240 if action in {"switch", "restore"} else 100,
         env={"HOME": account.pw_dir, "PATH": os.defpath},
         pass_fds=(int(os.environ[LOCK_FD_ENV]),), **credentials,
     )

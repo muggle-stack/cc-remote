@@ -401,6 +401,27 @@ def _install_file(path, body, mode):
         scratch.unlink(missing_ok=True)
 
 
+def _launcher_command():
+    prefix = "#!/bin/sh\n"
+    if __package__ != "plugins.cc_remote_browser":
+        return prefix, [sys.executable, "-I", "-m", __package__]
+    source = PACKAGE.parent.parent
+    executable = sys.executable
+    root = source.parent.parent
+    current = root / "current"
+    if (source.parent.name == "releases" and current.is_symlink()
+            and (root / "installation.json").is_file()
+            and (source / "release-manifest.json").is_file()
+            and current.resolve(strict=True) == source
+            and Path(sys.prefix).resolve() == source / ".venv"):
+        # Resolve current just once. A concurrent activation must never pair the
+        # interpreter from one generation with the package from another.
+        source = current
+        executable = "./.venv/bin/python"
+    prefix += "cd " + shlex.quote(str(source)) + " || exit 1\n"
+    return prefix, [executable, "-Es", "-m", __package__]
+
+
 def install(state, chrome_data=None, *, store_id=None):
     if sys.platform not in _HOST_PLATFORMS:
         raise ValueError("Chrome Native Messaging registration supports macOS and Linux")
@@ -421,13 +442,8 @@ def install(state, chrome_data=None, *, store_id=None):
     if manifest.exists() and json.loads(manifest.read_text()) not in (development, payload):
         raise ValueError("A different cc-remote Chrome host is already registered")
     mcp_launcher = directory / "mcp"
-    prefix = "#!/bin/sh\n"
-    if __package__ == "plugins.cc_remote_browser":
-        prefix += "cd " + shlex.quote(str(PACKAGE.parent.parent)) + " || exit 1\n"
-        isolation = "-Es"
-    else:
-        isolation = "-I"
-    command = [sys.executable, isolation, "-m", __package__, "--state-dir", str(directory)]
+    prefix, command = _launcher_command()
+    command += ["--state-dir", str(directory)]
     native_options = ["--store-id", store_id] if store_id else []
     for path, args in ((launcher, ["native-host", *native_options]), (mcp_launcher, ["mcp"])):
         _install_file(path, prefix + "exec " + shlex.join([*command, *args]) + ' "$@"\n', 0o700)

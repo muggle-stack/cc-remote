@@ -35,7 +35,10 @@ def manager(*args: str) -> subprocess.CompletedProcess:
         from cc_remote.wrapper.codex_service import user_manager_environment
         command = ("/usr/bin/systemctl", "--user", *args)
         env = user_manager_environment()
-    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+    # A synchronous systemd stop can take the full manager stop timeout
+    # (normally 90s). Timing out the client does not cancel that job.
+    timeout = 120 if sys.platform == "linux" and args[0] == "stop" else 20
+    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 class Service:
@@ -119,7 +122,13 @@ class Service:
         args = ("bootout", self.label) if self.mac else ("stop", UNIT)
         if manager(*args).returncode:
             raise MigrationError("Claude service stop could not be verified")
+        # launchd can acknowledge bootout while the old job is still visible.
+        # A PID of zero still occupies the label and blocks bootstrap.
+        deadline = time.monotonic() + 30
         remaining = self.pid()
+        while self.mac and remaining is not None and time.monotonic() < deadline:
+            time.sleep(0.25)
+            remaining = self.pid()
         if remaining or (self.mac and remaining is not None):
             raise MigrationError("Claude service stop could not be verified")
 
