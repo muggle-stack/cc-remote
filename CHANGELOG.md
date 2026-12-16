@@ -2,6 +2,18 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.12
+
+- Select message text to quote it in the current conversation or a side chat. Expand long quotes to read them in full. Existing drafts and attachments stay in place, and the quote is sent only when you submit the message.
+- Track video downloads on iPhone and iPad with byte counts, average speed and progress when the file size is known. Cancel a transfer or retry after a failure. While the player stays open, you can reopen the share sheet without downloading the file again.
+- Keep your reading position when older messages and the navigation rail arrive after you start scrolling. Reduce jumps during iOS momentum scrolling and when returning to the bottom. Expanded process sections stay open when you return to the latest message.
+- Open process details for older messages that appear only in the navigation archive. Keep Codex task receipts and answers in order and preserve the full reply when expanding details. Fix a false missing-detail warning after steering during context compaction.
+- Remove redundant image load prompts, retain audio and video playback metadata in history, recover file-only Codex messages and hide video frames extracted for the model.
+- Reuse validated history and navigation snapshots when reopening Codex sessions. Keep reconnect replay off the session command queue, and prevent copied task notices from repeatedly triggering recovery in Claude forks.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.12 and wire
+protocol v103. See the bilingual [release notes](docs/releases/v6.0.12.md).
+
 ## v6.0.11
 
 - Enable Conversation Navigator in Appearance to jump from the left rail to earlier questions and answers. Older history prefetches while you scroll. The view keeps its reading position while loading missing turns, and archived Codex and DSH turns retain their available image and file links. Codex Goal objectives also appear in the navigator.
