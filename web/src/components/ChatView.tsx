@@ -451,7 +451,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   machineId?: string;
   turns: Turn[];
   completeArchive?: boolean;
-  turnNavigator?: TurnNavigatorProps;
+  turnNavigator?: TurnNavigatorProps & { retained?: boolean };
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
@@ -2827,9 +2827,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   // hint timer remembers a recent swipe without rendering a placeholder.
   // Only touch overlays may appear before the new rows: desktop reserves
   // horizontal space, which would reflow the thread during a gesture.
+  const navigationRowsReady = scopedPresentedHistory.completeArchive || turnNavigator?.retained;
   const presentedNavigator = turnNavigator
     && (stageFirstHistory || scopedPresentedHistory.authorityScope === incomingHistoryPresentation.authorityScope)
-    && (scopedPresentedHistory.completeArchive
+    && (navigationRowsReady
       || (typeof window !== "undefined" && window.matchMedia(TOUCH_RAIL).matches)) ? turnNavigator : undefined;
 
   useLayoutEffect(() => {
@@ -2837,12 +2838,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     if (!pending) return;
     if (pending.key !== presentedNavigator?.scopeKey) {
       pendingRailJumpRef.current = null;
-    } else if (scopedPresentedHistory.completeArchive) {
-      pendingRailJumpRef.current = null;
+    } else if (navigationRowsReady) {
       const mark = presentedNavigator.marks.find(mark => mark.id === pending.id);
+      if (mark && !turnIndexes.has(mark.id) && presentedNavigator.retained) return;
+      pendingRailJumpRef.current = null;
       if (mark && turnIndexes.has(mark.id)) presentedNavigator.onJump(mark);
     }
-  }, [presentedNavigator, scopedPresentedHistory.completeArchive, turnIndexes]);
+  }, [presentedNavigator, navigationRowsReady, turnIndexes]);
 
   const [pinnedTurnHighlight, setPinnedTurnHighlight] = useState<{ scope: string; id: string } | null>(null);
   useEffect(() => {
@@ -4534,7 +4536,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         </div>
         {presentedNavigator && <TurnNavigator key={presentedNavigator.scopeKey} ref={turnNavigatorRef} {...presentedNavigator}
           onJump={mark => {
-            if (scopedPresentedHistory.completeArchive && turnIndexes.has(mark.id)) {
+            if (navigationRowsReady && turnIndexes.has(mark.id)) {
               return presentedNavigator.onJump(mark);
             }
             // An explicit jump supersedes the gesture. Reveal only after

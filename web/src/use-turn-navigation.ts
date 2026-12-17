@@ -52,12 +52,13 @@ export function useNavigationArchive(
   currentTurns: readonly Turn[],
   head: readonly Turn[],
   cache: HistoryPageCache,
-  request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | null>,
+  request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | "unsupported" | null>,
   connected: boolean,
 ) {
   const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
   const [failed, setFailed] = useState<{ key: string; requestKey: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [verifiedKey, setVerifiedKey] = useState<string | null>(null);
   // Restore synchronously so the very first touch after switching sessions
   // can use the rail. Cached rows still have to match the authoritative head.
   const restored = useMemo(() => {
@@ -87,7 +88,11 @@ export function useNavigationArchive(
   }, [archive, current, extension, loaded]);
 
   useEffect(() => {
-    if (!source || !archive || !complete) return;
+    if (!source || !archive || !complete) {
+      setVerifiedKey(key => archive && key === source?.key ? key : null);
+      return;
+    }
+    setVerifiedKey(source.key);
     cache.rememberNavigationArchive(source.cacheScope, archivePageKey(source), archive);
   }, [source, archive, cache, complete]);
 
@@ -148,22 +153,32 @@ export function useNavigationArchive(
     if (!source || !cacheReady || !before || !connected || requestKey === null) return;
     const required: string[] = JSON.parse(requiredHead);
     let cancelled = false;
-    setFailed(null);
-    void request(source, before).catch(() => null).then(turns => {
+    let timer: number | undefined;
+    const delays = [1000, 3000];
+    const read = async (retry: number) => {
+      setFailed(null);
+      const turns = await request(source, before).catch(() => null);
       if (cancelled) return;
-      if (!turns || !containsArchiveAnchor(turns, before)
+      if (!turns || turns === "unsupported" || !containsArchiveAnchor(turns, before)
           || required.some(id => !containsArchiveAnchor(turns, id))) {
         setFailed({ key: source.key, requestKey });
+        if (turns !== "unsupported" && retry < delays.length) {
+          timer = window.setTimeout(() => void read(retry + 1), delays[retry]);
+        }
         return;
       }
       install(source, turns);
-    });
-    return () => { cancelled = true; };
+    };
+    void read(0);
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [source, cacheReady, before, connected, requestKey, requiredHead, request, install, attempt]);
 
   return {
     turns: visible,
     complete,
+    // A gap invalidates completeness, not the rows already verified and
+    // displayed in this exact account, session, revision and generation.
+    retained: !complete && !!archive && verifiedKey === source?.key,
     restoring: !!current && current !== loaded,
     failed: connected && !!source && failed?.key === source.key && failed.requestKey === requestKey,
     retry: () => {

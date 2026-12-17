@@ -2014,7 +2014,7 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
   expect(reads).toBe(2);
 });
 
-test("complete turn navigation joins adjacent heads and fills a gap after a disjoint head", async ({ page, isMobile }) => {
+test("complete turn navigation keeps known marks and retries a gap after a disjoint head", async ({ page, isMobile }) => {
   test.skip(isMobile, "Desktop navigation rail fixture");
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
@@ -2070,8 +2070,19 @@ test("complete turn navigation joins adjacent heads and fills a gap after a disj
   relay.emit(head(end));
   await expect.poll(() => pending.length).toBe(2);
   expect(requests).toEqual(["native-10", "native-20"]);
-  await expect(nav).toHaveCount(0);
+  await expect(mark(1)).toBeVisible();
+  await expect(mark(15)).toHaveCount(0);
   await expect(oldest).toBeInViewport();
+  const failed = pending.splice(0)[0];
+  if (failed.type !== "turn_navigation") throw new Error("missing refresh");
+  relay.emit({ ...failed, status: "error", archive_turns: undefined });
+  await mark(14).click();
+  await expect(page.locator('[data-turn-id="native-14"]')).toBeInViewport();
+  await mark(1).click();
+  await expect(oldest).toBeInViewport();
+  await expect.poll(() => requests).toEqual(["native-10", "native-20", "native-20"]);
+  await expect(mark(14)).toBeVisible();
+  await expect(mark(15)).toHaveCount(0);
   pending.splice(0).forEach(relay.emit);
   await expect(mark(15)).toBeVisible();
   await expect(mark(20)).toBeVisible();
@@ -2600,8 +2611,10 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     await expect(rail.locator('.turn-navigation-strip[data-newer="true"]')).toBeVisible();
     expect(relay.olderRequests()).toEqual(olderRequests);
     expect(await readingGeometry()).toEqual(original);
-    // The native fling may reach different older rows depending on frame
-    // delivery. Return to the newest end before tapping a fixed fixture row.
+    // Wait for the rail's native fling to finish before resetting the test
+    // position. Otherwise its next compositor frame can undo the scrollTop
+    // assignment before we tap the fixed fixture row.
+    await waitForScrollIdle(page, track);
     await track.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect(rail.locator('.turn-navigation-strip[data-newer="false"]')).toBeVisible();
   }
@@ -13580,11 +13593,12 @@ async function turnIntersectsViewport(
 
 async function waitForScrollIdle(
   page: import("@playwright/test").Page,
+  scroller = page.locator(".thread"),
 ): Promise<void> {
   let previous: number | null = null;
   let stableSamples = 0;
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const current = await page.locator(".thread").evaluate(
+    const current = await scroller.evaluate(
       (node) => node.scrollTop,
     );
     stableSamples = previous != null && Math.abs(current - previous) < 0.5
@@ -13593,7 +13607,7 @@ async function waitForScrollIdle(
     previous = current;
     await page.waitForTimeout(50);
   }
-  throw new Error("thread scroll position did not settle");
+  throw new Error(`scroll position did not settle for ${scroller}`);
 }
 
 async function pauseOutputAndScrollToHistoryStart(
