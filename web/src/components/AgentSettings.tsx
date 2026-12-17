@@ -9,6 +9,7 @@ import { PanelVisible } from "../right-panel-presentation";
 
 type Listener = (reply: AgentSettings) => void;
 const MAX_FINAL_READS = 3; // Final observation plus two retries for a late transcript.
+const MAX_SCAN_PAGES = 128; // Bound continuations even if the source keeps changing.
 
 // One batch for mounted cards, shared by the timeline, task list and detail.
 // Labels never open detail pages, claim a turn or populate conversation caches.
@@ -17,7 +18,7 @@ function createStore(sid: string, ws: RelayWs) {
   const listeners = new Map<string, Map<() => void, boolean>>();
   const queue = new Set<string>();
   const requests = new Map<string, string>();
-  const finalReads = new Map<string, number>();
+  const finalReads = new Map<string, { attempts: number; pages: number }>();
   let interval: ReturnType<typeof setInterval> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -41,7 +42,11 @@ function createStore(sid: string, ws: RelayWs) {
     for (const id of ids) {
       queue.delete(id);
       requests.set(id, requestId);
-      if (!hasRunningCard(id)) finalReads.set(id, (finalReads.get(id) ?? 0) + 1);
+      if (!hasRunningCard(id)) {
+        const reads = finalReads.get(id) ?? { attempts: 0, pages: 0 };
+        reads.attempts++;
+        finalReads.set(id, reads);
+      }
     }
     ws.sendGetAgentSettings(sid, ids, requestId);
     if (queue.size) timer = setTimeout(flush, 100);
@@ -52,7 +57,7 @@ function createStore(sid: string, ws: RelayWs) {
       // Reopening the tab must not supersede a pending read. The periodic
       // refresh still recovers requests lost when the connection dropped.
       if (event && requests.has(id)) continue;
-      if (hasRunningCard(id) || (incomplete(id) && (finalReads.get(id) ?? 0) < MAX_FINAL_READS)) {
+      if (hasRunningCard(id) || (incomplete(id) && (finalReads.get(id)?.attempts ?? 0) < MAX_FINAL_READS)) {
         enqueue(id);
       }
     }
@@ -62,8 +67,8 @@ function createStore(sid: string, ws: RelayWs) {
   function retryAfterFlush() {
     retryTimer = undefined;
     if (document.hidden) return;
-    for (const [id, count] of finalReads) {
-      if (count === 1 && !requests.has(id) && incomplete(id)) enqueue(id);
+    for (const [id, reads] of finalReads) {
+      if (reads.attempts <= 1 && !requests.has(id) && incomplete(id)) enqueue(id);
     }
   }
   return {
@@ -101,9 +106,16 @@ function createStore(sid: string, ws: RelayWs) {
         const value = Object.hasOwn(reply.items, id) ? reply.items[id] : {};
         const prior = values.get(id);
         values.set(id, value);
-        if (finalReads.has(id)) {
+        const reads = finalReads.get(id);
+        if (reads) {
+          // A budget-limited page has no final observation yet. Only the
+          // matching reply can extend this card's normal retry window.
+          if (reply.scanning?.includes(id) && reads.pages < MAX_SCAN_PAGES) {
+            reads.pages++;
+            reads.attempts = 0;
+          }
           if (!incomplete(id)) queue.delete(id);
-          else if (finalReads.get(id) === 1) retryTimer ??= setTimeout(retryAfterFlush, 1000);
+          else if (reads.attempts <= 1) retryTimer ??= setTimeout(retryAfterFlush, 1000);
         }
         if (prior?.model !== value.model || prior?.effort !== value.effort) {
           listeners.get(id)?.forEach((_, notify) => notify());

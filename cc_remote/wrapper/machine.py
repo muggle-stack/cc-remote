@@ -19240,7 +19240,7 @@ class WrapperMachine:
                 if not work and engine == "codex":
                     reader = self._codex_agent_activity.setdefault(profile.home, CodexAgentActivity())
                     response.items = await asyncio.to_thread(
-                        reader.settings, profile.home, native, cmd.run_ids)
+                        reader.settings, profile.home, native, cmd.run_ids, scanning=response.scanning)
                 elif not work:
                     registry = ctx.claude_agents if ctx else None
                     live = {key: (run.observed_model, run.observed_uuid, run.agent_id)

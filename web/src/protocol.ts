@@ -598,7 +598,10 @@ export interface GetTurnDetail extends Base { type: "get_turn_detail"; session_i
 export interface TurnDetail extends Base { type: "turn_detail"; session_id: string; turn_id: string; revision: string; authoritative?: boolean; error?: string | null; reset_required?: boolean; events: ServerEvent[]; has_more?: boolean; oldest_cursor?: string | null; has_newer?: boolean; newer_cursor?: string | null; before?: string | null }
 export interface AgentRuntimeSettings { model?: string | null; effort?: string | null }
 export interface GetAgentSettings extends Base { type: "get_agent_settings"; session_id: string; request_id: string; run_ids: string[] }
-export interface AgentSettings extends Base { type: "agent_settings"; session_id: string; request_id: string; items: Record<string, AgentRuntimeSettings> }
+export interface AgentSettings extends Base {
+  type: "agent_settings"; session_id: string; request_id: string;
+  items: Record<string, AgentRuntimeSettings>; scanning?: string[];
+}
 export interface GetAgentDetail extends Base { type: "get_agent_detail"; session_id: string; run_id: string; request_id: string; client_id?: string | null; revision?: string | null; detail_revision?: string | null; before?: string | null; limit?: number | null }
 export interface AgentDetail extends Base { type: "agent_detail"; session_id: string; run_id: string; request_id?: string | null; revision: string; detail_revision: string; authoritative?: boolean; live?: boolean; title: string; parent_run_id?: string | null; status: ProcessStatus; error?: string | null; events: ServerEvent[]; through_seq: number; has_more?: boolean; oldest_cursor?: string | null; has_newer?: boolean; newer_cursor?: string | null; before?: string | null }
 export interface GetHistoryImage extends Base { type: "get_history_image"; session_id: string; turn_id: string; image_id: string; variant: "thumbnail" | "full"; request_id: string; client_id?: string | null; revision?: string | null }

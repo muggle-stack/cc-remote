@@ -6862,6 +6862,41 @@ for (const engine of ["claude", "codex"] as const) {
   });
 }
 
+test("Codex agent settings finish paged scans beyond the missing-field retry limit", async ({ page }) => {
+  await page.clock.install();
+  const relay = await mockRightPanelRelay(page, { engine: "codex" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", big = "codex-agent:big", small = "codex-agent:small";
+  const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "检查子代理" });
+  for (const id of [big, small]) {
+    for (const done of [false, true]) {
+      relay.emit({ type: "process", sid, turn_id: "parent", item_id: "activity-" + id,
+        kind: "agent", title: id, input: { agent_run_id: id },
+        phase: done ? "end" : "start", status: done ? "succeeded" : "running" });
+    }
+  }
+  const labels = page.locator(".thread .agent-settings");
+  await expect(labels).toHaveCount(2);
+  await expect.poll(() => reads().length).toBe(1);
+  for (let i = 0; i < 4; i++) {
+    relay.emit({ type: "agent_settings", session_id: sid, request_id: String(reads()[i].request_id),
+      items: i ? {} : { [small]: { model: "normal", effort: "low" } }, scanning: [big] });
+    await expect(labels.last()).toContainText("normal");
+    await expect(labels.first()).toContainText("模型未知");
+    await page.clock.fastForward(2000);
+    await expect.poll(() => reads().length).toBe(i + 2);
+    expect(reads()[i + 1].run_ids).toEqual([big]);
+  }
+  relay.emit({ type: "agent_settings", session_id: sid, request_id: String(reads()[4].request_id),
+    items: { [big]: { model: "actual", effort: "high" } } });
+  await expect(labels.first()).toContainText("actual");
+  await expect(labels.first()).toContainText("high");
+  await page.clock.fastForward(60_000);
+  expect(reads()).toHaveLength(5);
+});
+
 test("Claude agent settings retry incomplete final reads and stop after two retries", async ({ page }) => {
   await page.clock.install();
   const relay = await mockRightPanelRelay(page, { engine: "claude" });

@@ -3246,6 +3246,8 @@ class AgentSettings(_Base):
     session_id: WireId
     request_id: WireId
     items: dict[WireId, AgentRuntimeSettings] = Field(default_factory=dict, max_length=32)
+    # Only budget-limited scans need another page. Missing observations do not.
+    scanning: list[WireId] = Field(default_factory=list, max_length=32, exclude_if=lambda ids: not ids)
 
 
 class GetAgentDetail(_Command):

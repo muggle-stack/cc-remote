@@ -1,11 +1,13 @@
 """Read-only settings projection for live and historical child cards."""
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 from claude_agent_sdk.types import AssistantMessage, TextBlock
 
 from cc_remote.protocol import GetAgentSettings, deserialize, serialize
+from cc_remote.wrapper import codex_agent_activity
 from cc_remote.wrapper.agent_settings import claude_settings
 from cc_remote.wrapper.claude_agents import ClaudeAgentRegistry
 from cc_remote.wrapper.codex_agent_activity import CodexAgentActivity
@@ -92,6 +94,113 @@ def test_codex_settings_exclude_copied_and_old_context(tmp_path, compressed):
         compress_catalog(tmp_path, "child", path)
     assert reader.settings(tmp_path, "root", [key])[key].model_dump() == {"model": "switched", "effort": None}
     assert not reader.settings(tmp_path, "wrong", [key])
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_cold_settings_resume_without_starving_later_cards(tmp_path, monkeypatch, compressed):
+    monkeypatch.setattr(codex_agent_activity, "_READ_BUDGET", 2048)
+    big, small = "codex-agent:big", "codex-agent:small"
+    path = catalog(tmp_path, "big", "root", rows=[
+        boundary("big"), task("early"), context("early", "stale", "low"),
+        *[("response_item", {"output": "x" * 400})] * 5,
+        task("last"), context("last", "actual", "high")])
+    if compressed:
+        compress_catalog(tmp_path, "big", path)
+    catalog(tmp_path, "small", "root", rows=[
+        boundary("small"), task("two"), context("two", "normal", "medium")])
+    reader = CodexAgentActivity()
+    first = reader.settings(tmp_path, "root", [big, small])
+    assert list(first) == [small] and first[small].model == "normal"
+    assert not reader._cursors
+    # An unrelated resident refresh must neither expose nor evict a cold scan.
+    assert reader.read(tmp_path, {"other"}) == {"other": []}
+    assert not reader.settings(tmp_path, "wrong", [big])
+    assert reader.settings(tmp_path, "root", [big])[big].model_dump() == {"model": "actual", "effort": "high"}
+    assert not reader._cursors
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_cold_legacy_settings_wait_for_the_whole_parent(tmp_path, monkeypatch, copied):
+    monkeypatch.setattr(codex_agent_activity, "_READ_BUDGET", 1024)
+    catalog(tmp_path, "root", rows=[*[task(f"p{i}") for i in range(22)], task("own" if copied else "other")])
+    catalog(tmp_path, "child", "root", rows=[
+        task("own"), context("own", "actual", "low"),
+        *[("response_item", {"text": "x" * 300})] * 3])
+    key = "codex-agent:child"
+    reader = CodexAgentActivity()
+    for _ in range(3):
+        scanning = []
+        assert not reader.settings(tmp_path, "root", [key], scanning=scanning)
+        assert scanning == [key]
+    scanning = []
+    final = reader.settings(tmp_path, "root", [key], scanning=scanning)
+    assert not scanning
+    if copied:
+        assert not final
+    else:
+        assert final[key].model == "actual"
+    assert not reader._cursors
+
+
+def test_cold_settings_bound_cursors_and_invalidate_rewrites(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_agent_activity, "_READ_BUDGET", 512)
+    monkeypatch.setattr(codex_agent_activity, "_MAX_COLD_CURSORS", 2)
+    reader = CodexAgentActivity()
+    for sid in ("a", "b", "c"):
+        catalog(tmp_path, sid, "root", rows=[
+            boundary(sid), task("old"), context("old", "stale", "low"),
+            *[("response_item", {"text": "x" * 500})] * 3])
+    for sid in ("a", "b", "a", "c"):
+        assert not reader.settings(tmp_path, "root", [f"codex-agent:{sid}"])
+    assert list(reader._cold) == ["a", "c"] and not reader._cursors
+    catalog(tmp_path, "a", "root", rows=[boundary("a"), task("new"), context("new", "fresh", "high")])
+    assert reader.settings(tmp_path, "root", ["codex-agent:a"])["codex-agent:a"].model == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_cold_settings_report_only_budget_limited_scans(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_agent_activity, "_READ_BUDGET", 2048)
+    machine, _ = _mk_machine()
+    machine._watch["root"] = {"engine": "codex"}
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path, id="primary"), sid))
+    monkeypatch.setattr(machine, "_work", SimpleNamespace(
+        for_engine=lambda _: SimpleNamespace(get_by_session=lambda *a, **kw: None)))
+    catalog(tmp_path, "big", "root", rows=[
+        boundary("big"), task("first"), context("first", "stale", "low"),
+        *[("response_item", {"output": "x" * 500})] * 3, task("last"), context("last", "actual", "high")])
+    path = catalog(tmp_path, "partial", "root", rows=[boundary("partial"), task("open")])
+    with path.open("ab") as stream:
+        stream.write(b'{"type":"turn_context"')
+    big, partial = "codex-agent:big", "codex-agent:partial"
+    cmd = GetAgentSettings(session_id="root", client_id="browser", request_id="batch",
+                           run_ids=[big, big, partial, "codex-agent:absent"])
+    reply = deserialize(serialize(await machine._handle_get_agent_settings(cmd)))
+    assert reply.scanning == [big] and not reply.items
+    assert reply.to == "browser" and reply.request_id == "batch"
+    final = await machine._handle_get_agent_settings(cmd.model_copy(update={"run_ids": [big]}))
+    assert not final.scanning and final.items[big].model == "actual"
+    assert "scanning" not in json.loads(serialize(final))
+    assert not machine.sessions
+
+
+def test_cold_settings_invalidate_same_size_rewrite_and_resume_append(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_agent_activity, "_READ_BUDGET", 768)
+    path = catalog(tmp_path, "child", "root", rows=[
+        boundary("child"), task("t"), context("t", "stale", "low"),
+        ("response_item", {"text": "x" * 600}), ("response_item", {"text": "end"})])
+    reader, key = CodexAgentActivity(), "codex-agent:child"
+    assert not reader.settings(tmp_path, "root", [key])
+    # The unchanged tail at the cursor offset alone cannot detect this rewrite.
+    before = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"stale", b"fresh"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    if path.stat().st_ctime_ns == before.st_ctime_ns:
+        # A coarse filesystem clock may put both writes in the same tick.
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    assert not reader.settings(tmp_path, "root", [key])
+    assert reader.settings(tmp_path, "root", [key])[key].model == "fresh"
+    append(path, task("later"), context("later", "new", "high"))
+    assert reader.settings(tmp_path, "root", [key])[key].model == "new"
 
 
 def test_codex_item_identity_proves_child_turn_without_scanning_parent(tmp_path):
