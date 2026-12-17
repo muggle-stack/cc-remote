@@ -2531,14 +2531,17 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         pendingReadingRestoreRef.current = undefined;
         return;
       }
-      // App may first paint the latest window before restoring the saved one.
-      if (saved.browsing && !browseMode && !scopedPresentedHistory.completeArchive) return;
+      // The fallback mounts the last four turns without their leading spacer.
+      // Even a matching node has the wrong offset until the virtual range mounts.
+      if (readingRestoreIndex >= 0 && !measuredVirtualItems.length) return;
+      // A cached archive can already be staged for the next render. Keep the
+      // original bookmark through that handoff, but don't wait for a fetch.
+      if (!scopedPresentedHistory.completeArchive
+          && (completeArchive || (saved.browsing && !browseMode))) return;
     }
     const { position } = saved;
     const turn = turnNodeRefs.current.get(position.turnId);
     if (!turn) {
-      // The initial fallback mounts only four rows. Keep an available bookmark
-      // pending until the virtualizer's retained range mounts its actual row.
       if (loading || readingRestoreIndex >= 0) return;
       pendingReadingRestoreRef.current = undefined;
       if (!browseMode) {
@@ -2586,7 +2589,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
     syncScrollState(controllerRef.current!.pause(readScrollMetrics(el)));
   }, [
-    applyScrollCommand, browseMode, historyRevision, initialReadingState, loading,
+    applyScrollCommand, browseMode, completeArchive, historyRevision, initialReadingState, loading,
     measuredVirtualItems, readingRestore, readingRestoreIndex, rememberArchiveScroll, resolvedHistoryViewId,
     scopedPresentedHistory.completeArchive, scrollScope, setMomentumOffset, settleMomentumOffset,
     sid, syncScrollState, turns, virtualizer, visible,

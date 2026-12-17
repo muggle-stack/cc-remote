@@ -2245,6 +2245,96 @@ async function simulateNavigationArchiveMiss(page: import("@playwright/test").Pa
   });
 }
 
+for (const delayed of [false, true]) {
+  const archiveMode = delayed ? "delayed" : "cached";
+  test(`desktop text selection keeps the reading paragraph across sessions (${archiveMode} archive)`, async ({ page, isMobile }) => {
+    test.skip(isMobile, "Desktop mouse double-click");
+    await page.setViewportSize({ width: 1500, height: 930 });
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+      Object.defineProperty(window, "indexedDB", { get: () => undefined });
+    }, APPEARANCE_STORAGE_KEY);
+    const sid = "layout-parent";
+    const archive = Array.from({ length: 48 }, (_, index) => ({
+      id: "read-" + index, prompt: "Question " + index, done: true,
+      blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+        message_id: "answer-" + index, text: Array.from({ length: 10 }, (_, p) =>
+          "Paragraph " + index + "." + p).join("\n\n") }],
+    }));
+    const other = [{ ...archive[0], id: "away", prompt: "Other question" }];
+    let hold = false;
+    const pending: PanelRelayEvent[] = [];
+    const relay = await mockRightPanelRelay(page, { retained: false, secondParent: true,
+      devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+      historyReply: command => {
+        if (command.before) return null;
+        const session = String(command.session_id);
+        // One more row than the four-row fallback on the first render.
+        const turns = session === sid ? archive.slice(-5) : other;
+        return { type: "history", sid: session, session_id: session, revision: "layout-history",
+          generation: "layout-generation", authoritative: true, detail: "summary", events: [],
+          turns, oldest_id: turns[0].id, has_more: session === sid };
+      },
+      navigationReply: command => {
+        if (command.archive_ack != null || command.session_id !== sid) return [];
+        const request = { type: "turn_navigation" as const, session_id: sid,
+          request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
+        const events: PanelRelayEvent[] = [
+          { ...request, status: "archive", archive_turns: archive },
+          { ...request, status: "complete", archive_total: archive.length },
+        ];
+        if (!hold) return events;
+        pending.push(...events);
+        return [];
+      },
+    });
+    await mockPinnedTurnsApi(page);
+    await page.goto("/");
+    const thread = page.locator(".thread");
+    const height = () => thread.evaluate(el => el.scrollHeight);
+    const expectPosition = async (anchor: Awaited<ReturnType<typeof navigationReadingAnchor>>) => {
+      await waitForScrollIdle(page);
+      const offset = await thread.getByText(anchor.text, { exact: true }).evaluate(p =>
+        p.getBoundingClientRect().top - p.closest(".thread")!.getBoundingClientRect().top);
+      expect(Math.abs(offset - anchor.offset)).toBeLessThan(2);
+    };
+    const scrollUp = async () => {
+      await thread.hover();
+      await page.mouse.wheel(0, -360);
+      await waitForScrollIdle(page);
+    };
+    await expect.poll(height).toBeGreaterThan(10_000);
+    const showSidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await expect(page.getByText("Second parent", { exact: true })).toBeInViewport();
+    await waitForScrollIdle(page);
+    if (delayed) await scrollUp();
+    const before = await navigationReadingAnchor(page);
+    const point = await textSelectionPoint(thread.getByText(before.text, { exact: true }));
+    await page.mouse.dblclick(point.x, point.y);
+    await expect(page.getByRole("group", { name: "选中文字操作" })).toBeVisible();
+    await page.getByText("Second parent", { exact: true }).click();
+    await expect(thread.locator('[data-turn-id="away"]')).toBeInViewport();
+    if (delayed) {
+      await simulateNavigationArchiveMiss(page);
+      hold = true;
+    }
+    await page.getByText("Layout parent", { exact: true }).click();
+    if (delayed) await expect.poll(() => pending.length).toBe(2);
+    else await expect.poll(height).toBeGreaterThan(10_000);
+    await expectPosition(before);
+    if (delayed) {
+      // New input while the archive is in flight supersedes the departure bookmark.
+      await scrollUp();
+      const moved = await navigationReadingAnchor(page);
+      expect(moved.text).not.toBe(before.text);
+      pending.splice(0).forEach(relay.emit);
+      await expect.poll(height).toBeGreaterThan(10_000);
+      await expectPosition(moved);
+    }
+  });
+}
+
 test("complete turn navigation keeps the followed tail visible when switching harnesses", async ({ page }) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
