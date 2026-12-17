@@ -106,6 +106,8 @@ interface Props {
   protectBackgroundSubagents?: boolean;
   surface?: "code" | "work";
   state: State | null;
+  sessionOpenError?: string | null;
+  onRetryOpen?: () => void;
   /** Last state available for rendering while the Wrapper confirms focus. */
   retainedState?: State | null;
   connState: ConnState;
@@ -322,7 +324,7 @@ export function Composer(p: Props) {
     }
   }, []);
 
-  const stateSyncing = p.state === null;
+  const stateSyncing = p.state === null && !p.sessionOpenError;
   const displayedState = p.state ?? p.retainedState ?? null;
   const state = displayedState ?? "idle";
   const inputState = p.waitingForSubagents && state === "running" ? "idle" : state;
@@ -340,7 +342,8 @@ export function Composer(p: Props) {
       ) : null;
   const controlUi = p.control ? presentSessionControl(p.control) : legacyControl;
   // The connection and authoritative write state independently gate input.
-  const locked = connectionBlocked || !!controlUi?.locked || p.archived === true || p.maintenance === true;
+  const locked = connectionBlocked || !!controlUi?.locked || p.archived === true
+    || p.maintenance === true || !!p.sessionOpenError;
   const externalClaudeOwner = p.engine === "claude"
     ? (p.control?.control_mode === "external_cli" ? "外部 CLI"
       : p.control?.control_mode === "agent_view" ? "Agent View"
@@ -530,7 +533,7 @@ export function Composer(p: Props) {
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
-    if (p.state === null) { flash("正在同步会话状态，草稿已保留"); return false; }
+    if (stateSyncing) { flash("正在同步会话状态，草稿已保留"); return false; }
     if (mediaUpload.isImporting()) { flash("请等待附件导入完成"); return false; }
     if (locked) return false;
     const composed = composePastePrompt(pastes, prompt, isGeminiGoalCommand(p.engine, prompt), draft.quote);
@@ -918,7 +921,7 @@ export function Composer(p: Props) {
         : connectionBlocked ? connectionPlaceholder
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
-        : (controlUi?.placeholder
+        : (p.sessionOpenError ? "会话恢复失败，草稿已保留…" : controlUi?.placeholder
           ?? (displayedState === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
             : placeholder))}
@@ -1003,7 +1006,7 @@ export function Composer(p: Props) {
       disabled={disabled}
       aria-busy={stateSyncing || undefined}
       aria-label={stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送"}
-      title={stateSyncing ? "正在同步会话状态"
+      title={p.sessionOpenError ? "会话恢复失败" : stateSyncing ? "正在同步会话状态"
         : stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
           : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
       <Icon name={sendIcon} size={19} />
@@ -1080,6 +1083,15 @@ export function Composer(p: Props) {
         {p.backgroundTasks && (
           <div className="runbar show">
             {p.backgroundTasks}
+          </div>
+        )}
+
+        {p.sessionOpenError && (
+          <div className="runbar show composer-open-error">
+            <span role="alert">{p.sessionOpenError}</span>
+            {p.onRetryOpen && <button type="button" className="hint-ctl"
+              disabled={p.maintenance || connectionBlocked}
+              onClick={p.onRetryOpen}>重试连接</button>}
           </div>
         )}
 
@@ -1166,7 +1178,7 @@ export function Composer(p: Props) {
                 </div>
               </details>
               <span className={`work-run-state ${displayedState ?? ""}`}><i />{
-                displayedState === null ? "正在同步" : displayedState === "idle" ? "可以继续"
+                p.sessionOpenError ? "恢复失败" : displayedState === null ? "正在同步" : displayedState === "idle" ? "可以继续"
                   : displayedState === "running" ? "正在工作" : stateZh[displayedState]
               }</span>
             </div>
@@ -1182,7 +1194,7 @@ export function Composer(p: Props) {
               : "输入 / 命令")}
             {sendControl}
           </div>
-          <div className="hint">
+          {!p.sessionOpenError && <div className="hint">
           {(canPickPermission || shownPerm) && <button
             type="button"
             className={"hint-mode" + modeCls}
@@ -1312,7 +1324,7 @@ export function Composer(p: Props) {
               </div>
             )}
           </div>
-          </div>
+          </div>}
         </>)}
       </div>
 

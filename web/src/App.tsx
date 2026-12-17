@@ -1762,6 +1762,7 @@ export default function App() {
   const focusedComposerDraftKey = composerDraftKey(
     machineId, space, focusedEngine, focusedSid ?? "",
   );
+  const sessionOpenError = activeDeviceOnline && !archivedBrowse ? rt.sessionOpenError : null;
   const rewindDisabledReason = state.connState !== "connected" || !state.wrapperOnline
     ? "请等待连接恢复后回退"
     : historyView.recovering || rt.loading || !rt.syncReady
@@ -4701,6 +4702,10 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "command_error", detail });
         },
+        onSessionOpen: (sid, requestId) => {
+          if (!acceptsLifecycle()) return;
+          dispatch({ type: "begin_session_open", sid, requestId });
+        },
         onOutboxChanged: (protectedSids) => {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "prune_runtimes", protectedSids });
@@ -7216,7 +7221,8 @@ export default function App() {
             onDismissNotice={(noticeId) => {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
-          <SessionStatus state={dshConnectionError ? "reconnecting" : effectiveState}
+          <SessionStatus state={sessionOpenError ? "resume-failed"
+            : dshConnectionError ? "reconnecting" : effectiveState}
             backgroundCount={focusedEngine === "claude" ? rt.backgroundProcesses.length : 0}
             waitingForSubagents={waitingForSubagents}
             awaitingConfirmation={!!rt.pendingQuestion?.model_fallback} />
@@ -7225,7 +7231,9 @@ export default function App() {
               <TerminalControl control={rt.control} engine={focusedEngine}
                 availability={!activeDeviceOnline
                   ? (connectionSyncing ? "syncing" : "offline")
-                  : rt.replaying || !rt.syncReady ? "syncing" : "online"}
+                  : sessionOpenError ? "failed"
+                    : rt.replaying || !rt.syncReady ? "syncing" : "online"}
+                resumeError={sessionOpenError}
                 legacyExternal={!rt.control && !!rt.external}
                 legacyTakeoverPending={rt.takeoverPending}
                 legacyMessage={rt.takeoverMessage}
@@ -7687,6 +7695,9 @@ export default function App() {
               </Suspense> : null}
           surface={space}
           state={focusedEngine === "codex" ? codexComposerState(rt) : rt.state}
+          sessionOpenError={sessionOpenError}
+          onRetryOpen={sessionOpenError && focusedSession
+            ? () => focusListedSession(focusedSession) : undefined}
           retainedState={focusedEngine === "codex" && rt.awaitingFocusState
             ? retainedCodexComposerState(rt) : undefined}
           waitingForSubagents={waitingForSubagents}

@@ -23,7 +23,7 @@ class Socket {
 const harness = await createServer({ root: process.cwd(), appType: "custom", logLevel: "silent",
   server: { middlewareMode: true, watch: null } });
 try {
-const { initialState, reduce } = await harness.ssrLoadModule("/src/reducer.ts") as typeof import("../src/reducer.ts");
+const { createRuntime, initialState, reduce } = await harness.ssrLoadModule("/src/reducer.ts") as typeof import("../src/reducer.ts");
 Object.assign(globalThis, {
   window: Object.assign(new EventTarget(), { location: { protocol: "http:", host: "relay.test" } }),
   document: Object.assign(new EventTarget(), { hidden: false }),
@@ -148,5 +148,65 @@ for (const trigger of ["maintenance", "reconnect"]) {
     }
   }
 }
+{
+  const sid = "primary@long-resume-session";
+  const history = [{ id: "retained", prompt: "retained history", blocks: [], done: true }];
+  let state = reduce({
+    ...initialState,
+    runtimes: { [sid]: { ...createRuntime(), turns: history } },
+  }, { type: "focus_session", sid });
+  const relay = new RelayWs({
+    onEvent: (message) => { state = reduce(state, { type: "event", event: message }); },
+    onConnState: () => {},
+    onSessionOpen: (sid, requestId) => {
+      state = reduce(state, { type: "begin_session_open", sid, requestId });
+    },
+  }, "resume-failure-machine");
+  relay.start();
+  const socket = Socket.instances.at(-1);
+  assert.ok(socket);
+  socket.onopen?.();
+  relay.setSurface("codex", "code");
+  relay.setFocusedSid(sid, "codex", "code");
+  relay.sendSwitchSession(sid, "codex", "code");
+  const first = JSON.parse(socket.sent.at(-1)!);
+  const reject = (requestId: string) => socket.receive({
+    type: "error", sid, request_id: requestId,
+    code: "cc_crash", message: "会话连接未完成，请稍后重试。",
+  });
+  const ack = (frame: { cmd_id: string; client_id: string }) => socket.receive({
+    type: "command_ack", cmd_id: frame.cmd_id, client_id: frame.client_id,
+  });
+  reject("unrelated-command");
+  assert.equal(state.runtimes[sid].sessionOpenError, null);
+  reject(first.cmd_id);
+  ack(first);
+  assert.ok(state.runtimes[sid].sessionOpenError);
+  assert.equal(state.runtimes[sid].awaitingFocusState, false);
+  assert.equal(state.runtimes[sid].confirmedState, null);
+  assert.equal(state.runtimes[sid].syncReady, false);
+  assert.deepEqual(state.runtimes[sid].turns, history);
+
+  relay.sendSwitchSession(sid, "codex", "code");
+  const retry = JSON.parse(socket.sent.at(-1)!);
+  reject(first.cmd_id);
+  assert.equal(state.runtimes[sid].sessionOpenError, null);
+  assert.equal(state.runtimes[sid].sessionOpenRequestId, retry.cmd_id);
+  socket.receive({ type: "snapshot", sid, cc_session_id: sid, state: "idle" });
+  ack(retry);
+  assert.equal(state.runtimes[sid].sessionOpenRequestId, null);
+  assert.equal(state.runtimes[sid].syncReady, true);
+  assert.equal(state.runtimes[sid].confirmedState, "idle");
+
+  socket.receive({ type: "wrapper_reconnected", state: "idle", generation: "new-wrapper" });
+  const recovery = JSON.parse(socket.sent.at(-1)!);
+  assert.equal(recovery.type, "switch_session");
+  assert.equal(state.runtimes[sid].sessionOpenRequestId, recovery.cmd_id);
+  reject(recovery.cmd_id);
+  assert.ok(state.runtimes[sid].sessionOpenError);
+  assert.deepEqual(state.runtimes[sid].turns, history);
+  relay.stop();
+}
+
 } finally { await harness.close(); }
 console.log("maintenance: reconnect, history reads, current-session recovery and ordinary errors passed");

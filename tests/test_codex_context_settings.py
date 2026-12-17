@@ -583,7 +583,7 @@ async def test_context_connect_needs_more_than_shared_reload_notifications(
 
     monkeypatch.setattr(module, "_resolve_codex_bin", lambda: "/unused/codex")
     monkeypatch.setattr(module, "_newer_private_core_for_oversized_resume", lambda *_a: None)
-    monkeypatch.setattr(module, "_oversized_desktop_openai_resume_requires_http", lambda *_a: False)
+    monkeypatch.setattr(module, "_is_oversized_desktop_openai_rollout", lambda *_a: False)
     monkeypatch.setattr(module, "_profile_codex_env", lambda *_a: {})
     handle._open_process, handle._send = open_process, send
     handle._update_thread_settings = AsyncMock()

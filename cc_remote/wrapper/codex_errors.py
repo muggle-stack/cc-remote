@@ -7,5 +7,15 @@ PROVIDER_MISMATCH_MESSAGE = (
 )
 
 
-def model_provider_mismatch(code: Any, data: Any) -> bool:
-    return code == -32600 and isinstance(data, dict) and data.get("type") == "modelProviderMismatch"
+def model_provider_mismatch(code: Any, data: Any, message: Any = None) -> bool:
+    if code != -32600:
+        return False
+    if isinstance(data, dict) and data.get("type") == "modelProviderMismatch":
+        return True
+    # Older native resume errors can have only the configuration error text.
+    return (
+        isinstance(message, str)
+        and message.removeprefix("failed to load configuration: ").startswith(
+            "Cannot change this thread's model provider from `")
+        and message.endswith("` on resume.")
+    )

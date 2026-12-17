@@ -236,6 +236,8 @@ export interface SessionRuntime {
    * display projection above. */
   confirmedState: State | null;
   awaitingFocusState: boolean;
+  sessionOpenRequestId: string | null;
+  sessionOpenError: string | null;
   // Display-only activity observed from a native/external client. It must not
   // grant Stop/Interrupt semantics to a turn this wrapper does not own.
   mirroredRunning: boolean;
@@ -532,6 +534,7 @@ export function createRuntime(): SessionRuntime {
     // has not heard them yet, so keep them unknown instead of briefly claiming a
     // model, effort, or permission policy that may not match the native CLI.
     turns: [], state: "idle", confirmedState: null, awaitingFocusState: false,
+    sessionOpenRequestId: null, sessionOpenError: null,
     mirroredRunning: false,
     geminiWaitingForSubagents: false,
     backgroundProcesses: [],
@@ -620,6 +623,7 @@ export type Action =
   | { type: "drop_fork_placeholder"; sid: string; parentSid: string }
   | { type: "set_session_pinned"; sid: string; pinned: boolean }
   | { type: "focus_session"; sid: string }
+  | { type: "begin_session_open"; sid: string; requestId: string }
   | { type: "turn_detail_requested"; sid: string; revision: string; turnId: string; before?: string | null; autoLoad?: boolean }
   | { type: "begin_history_browse"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; basePageKey: string }
   | { type: "restore_history_browse"; projection: HistoryBrowseProjection }
@@ -3129,6 +3133,12 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           ? state.retainedHistoryBrowse : null,
       };
     }
+    case "begin_session_open":
+      return patch(state, action.sid, (rt) => {
+        rt.sessionOpenRequestId = action.requestId;
+        rt.sessionOpenError = null;
+        rt.awaitingFocusState = true;
+      }, true);
     case "turn_detail_requested": {
       const runtime = state.runtimes[action.sid];
       if (runtime?.historyRevision !== action.revision
@@ -3848,6 +3858,8 @@ function reduceEvent(
         rt.geminiWaitingForSubagents = false;
         rt.confirmedState = e.state;
         rt.awaitingFocusState = false;
+        rt.sessionOpenRequestId = null;
+        rt.sessionOpenError = null;
         rt.syncReady = true;
         rt.ccSessionId = e.cc_session_id ?? rt.ccSessionId;
         if (e.control && sessionControlTargetsSid(e.control, key)) {
@@ -5782,6 +5794,8 @@ function reduceEvent(
         if (boundCompletedTurns && e.sid) {
           rt.confirmedState = e.state;
           rt.awaitingFocusState = false;
+          rt.sessionOpenRequestId = null;
+          rt.sessionOpenError = null;
         }
         const wasWaitingForSubagents = rt.geminiWaitingForSubagents;
         rt.geminiWaitingForSubagents = !!e.sid?.startsWith("agy@")
@@ -6440,6 +6454,16 @@ function reduceEvent(
           } };
         }
         const runtime = state.runtimes[e.sid];
+        if (runtime?.sessionOpenRequestId === e.request_id && !e.msg_id) {
+          return patch(state, e.sid, (rt) => {
+            rt.sessionOpenRequestId = null;
+            rt.sessionOpenError = presentCommandProblem(e);
+            rt.awaitingFocusState = false;
+            rt.confirmedState = null;
+            rt.syncReady = false;
+            rt.loading = false;
+          });
+        }
         if (runtime?.contextRequestId === e.request_id) {
           return patch(state, e.sid, (rt) => {
             rt.contextRequestId = null;

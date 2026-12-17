@@ -77,6 +77,7 @@ export interface WsCallbacks {
   onReloadRequired?: () => void;
   onCommandError?: (detail: string) => void;
   onCommandCompleted?: (commandId: string) => void;
+  onSessionOpen?: (sid: string, requestId: string) => void;
   onWrapperGenerationChanged?: () => void;
   onOutboxChanged?: (protectedSessionIds: string[]) => void;
 }
@@ -1629,8 +1630,12 @@ export class RelayWs {
     const obj: Record<string, unknown> = { v: PROTOCOL_VERSION, type: "switch_session", session_id: sessionId, ts: nowTs() };
     if (engine && engine !== "claude") obj.engine = engine;
     if (space !== "code") obj.space = space;
-    if (this.send(obj)) {
+    const requestId = this.sendTracked(obj);
+    if (requestId) {
       this.queueOwnership(this.pendingSwitchOwnership, sessionId, ownership);
+      if (targetEngine === "codex" && this.focusedSid === sessionId) {
+        this.cb.onSessionOpen?.(sessionId, requestId);
+      }
     }
   }
 
@@ -1944,6 +1949,11 @@ export class RelayWs {
     const frame: Record<string, unknown> = {
       v: PROTOCOL_VERSION, type: "switch_session", session_id: sid, engine, space, ts: nowTs(),
     };
+    if (engine === "codex" && this.focusedSid === sid) {
+      const requestId = uuid();
+      frame.cmd_id = requestId;
+      this.cb.onSessionOpen?.(sid, requestId);
+    }
     this.sendUntracked(frame);
   }
 

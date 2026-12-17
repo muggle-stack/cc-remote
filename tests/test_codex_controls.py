@@ -738,7 +738,7 @@ def test_codex_control_only_connect_skips_thread_binding(monkeypatch):
         )
         monkeypatch.setattr(
             codex_handle_module,
-            "_oversized_desktop_openai_resume_requires_http",
+            "_is_oversized_desktop_openai_rollout",
             lambda _sid: False,
         )
         handle = CodexHandle(
@@ -2820,7 +2820,7 @@ def test_shared_resume_prebinding_drops_foreign_turn_before_rpc_response(
         )
         monkeypatch.setattr(
             codex_handle_module,
-            "_oversized_desktop_openai_resume_requires_http",
+            "_is_oversized_desktop_openai_rollout",
             lambda _sid: False,
         )
         lifecycle = []
@@ -3775,7 +3775,7 @@ def test_oversized_resume_prefers_only_a_newer_official_desktop_core(
     assert choose(str(managed), "explicit-bin-thread") is None
 
 
-def test_http_resume_fallback_is_bounded_to_oversized_desktop_openai_rollout(
+def test_http_fork_fallback_is_bounded_to_oversized_desktop_openai_rollout(
         monkeypatch, tmp_path):
     rollout = tmp_path / "rollout.jsonl"
 
@@ -3797,7 +3797,7 @@ def test_http_resume_fallback_is_bounded_to_oversized_desktop_openai_rollout(
     monkeypatch.setattr(
         codex_handle_module, "codex_rollout_path", lambda _sid: str(rollout))
     requires_http = (
-        codex_handle_module._oversized_desktop_openai_resume_requires_http)
+        codex_handle_module._is_oversized_desktop_openai_rollout)
 
     write_meta()
     assert requires_http("huge-thread") is True
@@ -4413,17 +4413,15 @@ def test_codex_work_turn_uses_named_profile_without_legacy_sandbox_policy():
 
 
 @pytest.mark.parametrize(
-    "work_mode,http_only,web_override,preserve_controls,preserve_profile", [
-    (False, False, None, False, True),
-    (False, True, None, False, True),
-    (False, True, "live", False, True),
-    (False, False, "live", False, True),
-    (False, False, "live", True, True),
-    (False, False, None, True, False),
-    (True, False, None, False, True),
+    "work_mode,web_override,preserve_controls,preserve_profile", [
+    (False, None, False, True),
+    (False, "live", False, True),
+    (False, "live", True, True),
+    (False, None, True, False),
+    (True, None, False, True),
 ])
 def test_codex_resume_adopts_native_settings_unless_controls_are_preserved(
-        monkeypatch, work_mode, http_only, web_override, preserve_controls,
+        monkeypatch, work_mode, web_override, preserve_controls,
         preserve_profile):
     class FakeProcess:
         pid = 424243
@@ -4442,36 +4440,11 @@ def test_codex_resume_adopts_native_settings_unless_controls_are_preserved(
 
     async def run():
         process = FakeProcess()
-        repair_calls = []
-
-        def repair_provider_records(**kwargs):
-            repair_calls.append(kwargs)
-            return SimpleNamespace(
-                changed_db_thread_ids=(),
-                changed_rollout_thread_ids=(),
-                deferred_thread_ids=(),
-            )
-
         monkeypatch.setattr(
             codex_handle_module, "_resolve_codex_bin", lambda: "/usr/bin/codex")
         monkeypatch.setattr(
-            codex_handle_module,
-            "_oversized_desktop_openai_resume_requires_http",
-            lambda _sid: http_only,
-        )
-        monkeypatch.setattr(
             codex_handle_module.asyncio, "create_subprocess_exec",
             lambda *_args, **_kwargs: asyncio.sleep(0, result=process))
-        monkeypatch.setattr(
-            codex_handle_module,
-            "repair_http_provider_records",
-            repair_provider_records,
-        )
-        monkeypatch.setattr(
-            codex_handle_module,
-            "canonical_thread_provider_is_restored",
-            lambda _sid: True,
-        )
         monkeypatch.setattr(codex_handle_module.os, "killpg", lambda *_args: None)
         handle = CodexHandle(_Cfg(), work_mode=work_mode)
         if preserve_controls:
@@ -4523,9 +4496,6 @@ def test_codex_resume_adopts_native_settings_unless_controls_are_preserved(
             "threadId": "resume-thread", "cwd": "/tmp",
             "excludeTurns": True,
         }
-        if http_only:
-            expected_resume["modelProvider"] = (
-                codex_handle_module._OPENAI_HTTP_RESUME_PROVIDER_ID)
         if preserve_controls:
             expected_resume["approvalPolicy"] = "never"
             if preserve_profile:
@@ -4540,18 +4510,14 @@ def test_codex_resume_adopts_native_settings_unless_controls_are_preserved(
                 "approvalPolicy": "never",
             })
         else:
-            code_config = codex_handle_module._code_thread_config(
-                http_only_resume=http_only,
-                web_search=web_override,
-            )
-            if code_config is not None:
-                expected_resume["config"] = code_config
+            if web_override is not None:
+                expected_resume["config"] = {"web_search": web_override}
         resume_call = next(call for call in calls if call[0] == "thread/resume")
         assert resume_call == ("thread/resume", expected_resume)
         assert not ({
             "sandbox", "sandboxPolicy", "approvalsReviewer",
         } & resume_call[1].keys())
-        if not work_mode and not web_override and not http_only:
+        if not work_mode and not web_override:
             assert not ({"config", "personality"} & resume_call[1].keys())
         assert (handle.model, handle.effort, handle.approval,
                 handle.permission_profile, handle.service_tier) == (
@@ -4566,7 +4532,6 @@ def test_codex_resume_adopts_native_settings_unless_controls_are_preserved(
             "fast",
         )
         await handle.disconnect()
-        assert bool(repair_calls) is http_only
 
     asyncio.run(run())
 

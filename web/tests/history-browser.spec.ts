@@ -2894,6 +2894,41 @@ test("running Codex shows progress before its current turn binding is restored",
   await expect(working).toHaveCount(0);
 });
 
+test("turn regressions report failed Codex resume and retry the same session", async ({ page }) => {
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, deferParentState: true,
+    seedTurns: [{ id: "previous-turn", prompt: "Existing history", done: true, blocks: [] }],
+  });
+  const switches = () => relay.commands.filter(frame => frame.type === "switch_session" && frame.session_id === sid);
+  const composer = page.locator(".composer");
+  const input = composer.locator("textarea");
+  const send = composer.getByRole("button", { name: "发送", exact: true });
+  await page.goto("/");
+  await expect.poll(() => switches().length).toBeGreaterThan(0);
+  await expect(page.getByText("Existing history", { exact: true })).toBeVisible();
+  await input.fill("Keep this draft");
+  const failed = switches().at(-1)!;
+  relay.emit({ type: "error", sid, request_id: String(failed.cmd_id),
+    code: "cc_crash", message: "会话连接未完成，请稍后重试。" });
+
+  await expect(page.getByRole("status", { name: "会话状态：恢复失败" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "终端状态：会话恢复失败" })).toBeVisible();
+  await expect(composer.getByRole("alert")).toBeVisible();
+  await expect(input).toHaveValue("Keep this draft");
+  await expect(send).toBeDisabled();
+  await expect(composer.getByText("模型读取中", { exact: true })).toHaveCount(0);
+
+  const count = switches().length;
+  await composer.getByRole("button", { name: "重试连接" }).click();
+  await expect.poll(() => switches().length).toBeGreaterThan(count);
+  expect(switches().at(-1)?.cmd_id).not.toBe(failed.cmd_id);
+  relay.emit({ type: "state", sid, seq: 2, state: "idle" });
+  await expect(composer.getByRole("alert")).toHaveCount(0);
+  await expect(input).toHaveValue("Keep this draft");
+  await expect(send).toBeEnabled();
+});
+
 test("turn regressions wait for the focused Codex state before sending a draft", async ({ page }) => {
   await page.setViewportSize({ width: 1300, height: 900 });
   const sid = "layout-parent";

@@ -30971,7 +30971,10 @@ class WrapperMachine:
                     await self.transport.send(snapshot)
                     await self.transport.send(focus)
                     return snapshot, focus
-                error = Error(code=exc.code, message=exc.message, sid=sid, to=client)
+                error = Error(
+                    code=exc.code, message=exc.message, sid=sid, to=client,
+                    request_id=getattr(cmd, "cmd_id", None),
+                )
                 await self.transport.send(error)
                 return error
             if ctx is None:
