@@ -3,10 +3,16 @@ import { AppUpdateClient, appUpdateFeedback, cleanupNotice, currentUpdateJob, ne
   UpdateIntentStore, updateReason, releaseHighlights, parseUpdateReceipt, preferServerUpdate } from "../src/app-updates.ts";
 
 assert(newerVersion("5.10.0", "5.9.99"));
+const legacy = { managed: false, enabled: false, reason: "update_failed", current: null, online: true, job: null };
+assert.equal(parseAppUpdate(legacy).reason, "unsupported");
+assert.equal(parseAppUpdate({ ...legacy, reason: "permission_required" }).reason, "permission_required");
+assert.equal(parseAppUpdate({ ...legacy, managed: true }).reason, "update_failed");
+assert.equal(parseAppUpdate({ ...legacy, current: "6.0.2" }).reason, "update_failed");
 for (const target of ["5.3.14", "5.3.13", "05.3.15", "5.3.15-beta", "$(id)"]) {
   assert.equal(newerVersion(target, "5.3.14"), false);
 }
 const job = { id: "a".repeat(32), version: "5.3.15", previous: "5.3.14", phase: "waiting", secret: "redacted" };
+assert.equal(parseAppUpdate({ ...legacy, job }).reason, "update_failed");
 assert.match(cleanupNotice("dependencies"), /仍在使用/);
 assert.match(cleanupNotice("macos_scan_authorization"), /管理员授权/);
 assert.match(cleanupNotice("permission_required"), /读取权限/);

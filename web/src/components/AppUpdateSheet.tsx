@@ -50,6 +50,8 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
   const job = currentUpdateJob(data);
   const active = !!job && !UPDATE_TERMINAL.has(job.phase);
   const recovering = updates.maintenance && !active;
+  const deviceUnavailable = !serverMode && deviceUnsupported && !active && !recovering && !pending;
+  const manualDevice = deviceUnavailable && !job && (data?.reason === "unsupported" || error === "unsupported");
   const uncertain = active && job.phase === "unknown";
   const waitingForRelay = active && !serverMode && job.coordinated
     && (job.phase === "updating_relay" || (uncertain && job.server_phase === "unknown"));
@@ -65,7 +67,7 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
   const requiresDeviceAuthorization = !serverMode && data?.managed === true
     && (blocked === "setup_required" || blocked === "permission_required");
   const catalogUnavailable = blocked === "network" || blocked === "rate_limited" || blocked === "update_failed";
-  const canInstall = (!!data?.enabled || requiresAuthorization || requiresDeviceAuthorization) && available
+  const canInstall = !deviceUnavailable && (!!data?.enabled || requiresAuthorization || requiresDeviceAuthorization) && available
     && (!blocked || catalogUnavailable || requiresDeviceAuthorization) && !active && !recovering && !checking && !changing && !authorizing;
   const canCancel = waitingForRelay || (active
     && ["submitting", "preparing", "downloading", "waiting_network", "waiting_device", "validating", "waiting"].includes(job.phase));
@@ -80,6 +82,7 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
     : error || (active ? job.reason : blocked || job?.reason));
   const title = recovering ? "正在确认更新进度" : active ? job.phase === "installing" ? `正在安装 ${targetName} 更新` : UPDATE_LABELS[job.phase]
     : pending ? pendingStatus === "missing" ? "更新尚未启动" : "更新请求待确认" : readyPage ? "刷新页面即可使用新版"
+    : manualDevice ? "当前设备需手动更新"
     : available ? `cc-remote v${target}` : catalogUnavailable ? "暂时无法检查更新" : succeeded ? "更新已完成"
     : checking ? "正在检查更新" : data?.latest && data.current ? "已是最新版本" : "检查应用更新";
   const eyebrow = recovering ? "正在更新" : active ? uncertain ? "需要确认" : "正在更新" : pending ? checking ? "正在核实" : retryPending ? "可以重试" : "需要确认"
@@ -87,7 +90,9 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
     : available ? "发现新版本" : catalogUnavailable ? "检查未完成" : succeeded ? "更新完成" : "版本状态";
   const rows = [
     { label: "服务器", current: relayVersion, icon: "globe" as const },
-    ...(!serverMode ? [{ label: deviceName, current: deviceUpdates.data?.current, icon: "devices" as const }] : []),
+    ...(!serverMode ? [{ label: deviceName, current: deviceUpdates.data?.current, icon: "devices" as const,
+      fallback: deviceUpdates.data?.online === false ? "离线" : manualDevice ? "手动更新"
+        : deviceUpdates.data?.online === true ? "未上报版本" : "待连接" }] : []),
     { label: "当前页面", current: WEB_BUILD.version, icon: "code" as const },
   ];
   const includeRelay = !serverMode && (coordinateUpdate || !!data?.allow_relay_update || !!job?.coordinated);
@@ -98,7 +103,7 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
   const serverTransaction = !!serverUpdates?.pending
     || !!(serverUpdates?.data?.job && !UPDATE_TERMINAL.has(serverUpdates.data.job.phase));
   const showServerAction = !serverMode && !!serverUpdates
-    && (serverTransaction || ((data?.online === false || deviceUnsupported) && serverAvailable && !active && !pending));
+    && (serverTransaction || ((data?.online === false || deviceUnsupported) && coordinateUpdate && serverAvailable && !active && !pending));
   const authorize = async () => {
     setAuthorizing(true); setAuthorizationError("");
     try {
@@ -145,6 +150,8 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
           : pending ? pendingStatus === "missing" ? `${targetName}暂未查到这次更新请求。可以重试，不会重复安装。`
             : "尚未确认上次提交的结果，将保留原请求继续核实。"
           : readyPage ? "新版页面已就绪，可刷新后继续。"
+          : manualDevice ? "此设备未接入应用内更新，请按原安装方式升级。"
+          : deviceUnavailable ? "当前无法通过网页更新这台设备，请先检查安装状态和授权。"
           : available ? serverMode ? deviceUnsupported ? "更新服务器和网页，当前设备请按原安装方式更新。"
             : "更新服务器和网页，设备上线后可继续更新。"
             : includeRelay ? `先更新服务器，再更新 ${deviceName}，最后刷新页面。` : "查看本次更新内容，选择合适的时间安装。"
@@ -175,15 +182,20 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
         </ul>}
         {job.cancel_requested && <p className="app-update-help">正在等待安全取消。</p>}
       </section> : <section aria-label="更新范围" className="app-update-versions">
-        {rows.map(({ label, current, icon }) => <div key={label}>
+        {rows.map(({ label, current, icon, fallback }) => <div key={label}>
           <span><Icon name={icon} size={18} />{label}</span>
-          <span>{current || "待连接"}{newerVersion(target, current) && <><i>→</i><b>{target}</b></>}</span>
+          <span>{current || fallback || "待连接"}{newerVersion(target, current) && <><i>→</i><b>{target}</b></>}</span>
         </div>)}
       </section>}
       {available && !active && !recovering && !pending && highlights.length > 0 && <section className="app-update-highlights">
         <h4>更新亮点</h4><ul>{highlights.map((line, index) => <li key={index}>{line}</li>)}</ul>
       </section>}
-      {reason && !requiresAuthorization && !requiresDeviceAuthorization && <p className="app-update-warning" role="status">{reason}</p>}
+      {manualDevice && <p className="app-update-help">
+        源码部署请更新源码。已有服务可先查看
+        <a href="https://github.com/muggle-stack/cc-remote/blob/master/docs/installation.md#managed-migration"
+          target="_blank" rel="noopener noreferrer">安装与迁移指南</a>，无需重新配对。
+      </p>}
+      {reason && (!manualDevice || (error && error !== "unsupported")) && !requiresAuthorization && !requiresDeviceAuthorization && <p className="app-update-warning" role="status">{reason}</p>}
       {requiresDeviceAuthorization && <p className="app-update-help">首次更新时，设备会请求一次系统管理员认证。</p>}
       {!authorization && authorizationError && <p role="alert" className="app-update-warning">{authorizationError}</p>}
       {authorization && <form className="app-update-authorization" onSubmit={event => { event.preventDefault(); void authorize(); }}>
@@ -193,7 +205,7 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
         {authorizationError && <p role="alert">{authorizationError}</p>}
         <button type="submit" disabled={authorizing}>{authorizing ? "验证中…" : "验证并继续"}</button>
       </form>}
-      {!active && data?.online === false && <p className="app-update-help">设备当前离线，确认后会保存更新请求，等待设备上线执行。</p>}
+      {!active && !deviceUnavailable && data?.online === false && <p className="app-update-help">设备当前离线，确认后会保存更新请求，等待设备上线执行。</p>}
       {succeeded && job.cleanup_pending && <p className={job.cleanup_reason === "dependencies" ? "app-update-help" : "app-update-warning"} role="status">
         {cleanupNotice(job.cleanup_reason)}
       </p>}
@@ -224,7 +236,7 @@ export default function AppUpdateSheet({ updates: deviceUpdates, serverUpdates, 
             ? setAuthorization(true) : void updates.recover()}>{changing ? "核对中…" : "重新核对并恢复"}</button>}
         <button type="button" className="app-update-later" onClick={onClose}>{active || recovering ? "收起，后台继续" : available || readyPage || pending ? "稍后" : "完成"}</button>
         {readyPage ? <button type="button" className="app-update-primary" disabled={webUpdate.updating} onClick={() => void webUpdate.reload()}>{webUpdate.updating ? "检查中…" : "刷新页面"}</button>
-          : !active && !recovering && (available || pending) && <button type="button" className="app-update-primary" disabled={pending ? changing || checking : !canInstall}
+          : !active && !recovering && !deviceUnavailable && (available || pending) && <button type="button" className="app-update-primary" disabled={pending ? changing || checking : !canInstall}
             onClick={() => void install()}>{authorizing ? "等待设备认证…" : changing ? "提交中…" : pending ? checking ? "核实中…" : retryPending ? "重试更新" : "重新确认" : serverMode ? `更新服务器至 v${target}` : `更新到 v${target}`}</button>}
       </div>
     </footer>

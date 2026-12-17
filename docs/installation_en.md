@@ -124,6 +124,14 @@ App attachment are separate; this installation does not automatically attach the
 
 ### Subsequent updates
 
+<a id="managed-migration"></a>
+
+Standard Release installs on macOS LaunchAgent and Linux systemd automatically register
+in-app updates. Explicit disable policies are preserved. Older installations may prompt
+for system authorization. For a manual installation, update from source or rebuild your image
+as before. [Review migration options](#migrate-an-older-linux-installation) before changing an existing service.
+A server-only update leaves devices untouched.
+
 Installers containing the management command register `cc-remote` at
 `~/.local/bin/cc-remote` on macOS and `/usr/local/bin/cc-remote` on Linux.
 Add `~/.local/bin` to your macOS `PATH`. After the initial installation, use an
