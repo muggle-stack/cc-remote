@@ -1,6 +1,20 @@
 import { expect, test, type Page } from "@playwright/test";
 
 const url = "/tests/history-browser.html?background-tasks=1";
+
+test("busy Codex task result stays in one running process with its original clock", async ({ page }) => {
+  await page.goto(url + "&engine=codex&busy-codex=1");
+  await page.getByRole("button", { name: "开始检查" }).click();
+  const process = page.locator(".turn-process-head");
+  await expect(process).toHaveText(/正在处理 2m/);
+  await page.getByRole("button", { name: "收到结果" }).click();
+  await expect(page.getByText("检查已返回", { exact: true })).toBeVisible();
+  await expect(process).toHaveCount(1);
+  await expect(process).toHaveText(/正在处理 2m/);
+  await expect(page.locator(".background-followup")).toHaveCount(0);
+  await page.getByText("检查已返回", { exact: true }).click();
+  await expect(page.getByText("Checks passed", { exact: true })).toBeVisible();
+});
 const trigger = (page: Page) => page.getByRole("button", { name: /后台任务，\d+ 项进行中/ });
 const dialog = (page: Page) => page.getByRole("dialog", { name: "后台任务", exact: true });
 

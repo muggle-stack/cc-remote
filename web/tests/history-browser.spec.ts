@@ -1877,6 +1877,7 @@ for (const truncated of [false, true]) {
 }
 
 test("Codex turn navigation loads and retries process details outside the latest page", async ({ page }) => {
+  await page.clock.install();
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
@@ -1893,7 +1894,8 @@ test("Codex turn navigation loads and retries process details outside the latest
     blocks: [...receipts.map(item => ({ ...item, kind: "process", processKind: "task", done: true })),
       { kind: "text", channel: "final", message_id: id + "-answer", text: `结论 ${id}`, done: true }],
   });
-  const latest = { id: "latest", prompt: "最新问题", done: true, blocks: [] };
+  const latest: ConversationTurn = { id: "latest", prompt: "最新问题", done: true,
+    blocks: [], detailLoaded: true, detailEventCount: 0 };
   const archive = [older("first"), older("second"), latest];
   const relay = await mockRightPanelRelay(page, { retained: false,
     devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
@@ -1911,7 +1913,9 @@ test("Codex turn navigation loads and retries process details outside the latest
     },
   });
   const row = (id: string) => page.locator(`[data-turn-id="${id}"]`);
-  const head = (id: string) => row(id).locator(".background-followup .turn-process-head");
+  // The old archive has no receipt turn ids. Learning them in the detail
+  // response must not change a foreground disclosure into a separate one.
+  const head = (id: string) => row(id).locator(".turn-process-head");
   const requests = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.turn_id);
   const respond = (id: string) => relay.emit({
     type: "turn_detail", sid, session_id: sid, revision, turn_id: id,
@@ -1925,21 +1929,31 @@ test("Codex turn navigation loads and retries process details outside the latest
     ].map((event, i) => ({ v: PROTOCOL_VERSION, sid, ts: 100 + i, turn_id: id, ...event })),
   });
   await page.goto("/");
-  await expect(head("first")).toContainText("6 项");
+  // Before opening, the foreground header uses the whole summary count,
+  // including deferred tools beyond the six embedded receipts.
+  await expect(head("first")).toContainText(`${archive[0].detailEventCount} 项`);
+  await expect(row("first").locator(".background-followup")).toHaveCount(0);
   expect(requests()).toEqual([]);
   await head("first").click();
   await expect.poll(requests).toEqual(["first"]);
   await head("second").click();
   await expect.poll(requests).toEqual(["first", "second"]);
+  // Exercise explicit retry before the 250 ms automatic retry can consume
+  // the error. Rendering the other turn's details can take longer under load.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   relay.emit({ type: "turn_detail", sid, session_id: sid, revision, turn_id: "second",
     authoritative: false, has_more: false, events: [], error: "无法读取这轮的过程详情" });
   await expect(row("second")).toContainText("无法读取这轮的过程详情");
   respond("first");
   await expect(row("first")).toContainText("详情 first");
+  await expect(head("first")).toContainText("7 项");
+  await expect(head("first")).toHaveAttribute("aria-expanded", "true");
   await row("second").getByRole("button", { name: "重试" }).click();
   await expect.poll(requests).toEqual(["first", "second", "second"]);
   respond("second");
   await expect(row("second")).toContainText("详情 second");
+  await page.clock.runFor(500);
+  await page.clock.resume();
   await expect(row("second")).not.toContainText("无法读取这轮的过程详情");
   await head("first").click();
   await head("first").click();

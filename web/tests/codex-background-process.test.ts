@@ -101,6 +101,27 @@ try {
   assert.equal(codexTaskContinuations([...batch, { ...receipt("separate"), turn_id: "two" }], [])
     .continuations.length, 2, "do not combine different native turns");
 
+  const working = { id: "user-id", prompt: "Run check", blocks: batch, done: false };
+  for (const turn of [working, { ...working, forkPointId: "one", done: true },
+    { ...working, prompt: "", detailReasons: ["image_deferred" as const], liveTaskId: "one" }]) {
+    for (const timeline of [batch, [batch[0]], [receipt("legacy")]]) {
+      const items = [...timeline, after];
+      const flow = assistantContinuations(items, [after], "codex", turn);
+      assert.deepEqual(flow.original, items, "a busy turn retains all result details, including failures");
+      assert.deepEqual(flow.answers, [after], "the final answer remains available to pins");
+      assert.equal(flow.continuations.length, 0, "a receipt cannot split a user turn before its answer");
+    }
+  }
+  const separately = { ...receipt("separate"), turn_id: "two" };
+  const different = assistantContinuations([...batch, separately], [], "codex", working);
+  assert.deepEqual(different.continuations.map(segment => segment.blocks), [[separately]]);
+  assert.equal(assistantContinuations([separately], [], "codex",
+    { ...working, liveTaskId: "one" }).continuations.length, 1);
+  assert.equal(assistantContinuations([batch[0]], [], "codex",
+    { ...working, prompt: "", forkPointId: "one" }).continuations.length, 1);
+  assert.doesNotMatch(renderChat([thinking, ...batch, after]), /background-followup/);
+  assert.equal(renderChat([thinking, ...batch, after]).split("turn-process-head").length - 1, 1);
+
   const restored = renderChat([before, receipt("callback-1"), after]);
   assert.match(restored, /Before callback\.[\s\S]*Codex 收到后台消息，继续处理[\s\S]*After callback\./,
     "compact history shows the source label before process details load");

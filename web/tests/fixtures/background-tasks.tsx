@@ -29,6 +29,7 @@ function initial(engine: "claude" | "codex"): AppState {
       { type: "assistant_msg_end", message_id: "answer", turn_id: "parent", channel: "final" },
     ]) {
       if (engine === "codex" && payload.type === "process") continue;
+      if (location.search.includes("busy-codex") && payload.channel === "final") continue;
       state = reduce(state, { type: "event", event: event(sid, payload) });
     }
     if (engine === "codex") state = reduce(state, { type: "event", event: event(sid, {
@@ -71,6 +72,14 @@ export function BackgroundTasksFixture() {
       }}>回复结束</button>
       <button onClick={() => complete("build", "task")}>构建完成</button>
       <button onClick={() => complete("agent", "agent")}>代理完成</button>
+      {location.search.includes("busy-codex") && <>
+        <button onClick={() => emit({ type: "process", item_id: "work", kind: "command",
+          phase: "start", status: "running", turn_id: "parent", title: "运行检查",
+          ts: Date.now() / 1000 - 120 })}>开始检查</button>
+        <button onClick={() => emit({ type: "process", item_id: "busy-result", kind: "task",
+          phase: "end", status: "succeeded", turn_id: "parent", title: "检查已返回",
+          server: "cc_remote_tasks", tool: "task_result", detail: "Checks passed" })}>收到结果</button>
+      </>}
       {agentReturns && <>
         <button onClick={() => emit({ type: "process", item_id: "return-child", kind: "agent",
           phase: "end", status: "succeeded", turn_id: "parent", title: "核对构建产物",

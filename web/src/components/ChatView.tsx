@@ -4016,7 +4016,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             // later background status must not move its already-painted row.
             const narrative = geminiRows
               ? { original: timelineBlocks, answers: finalBlocks, continuations: [] }
-              : assistantContinuations(timelineBlocks, finalBlocks, engine, t.responseProcesses);
+              : assistantContinuations(timelineBlocks, finalBlocks, engine, t);
             const taskContinuation = engine === "dsh" && timelineBlocks.some(block =>
               isReturnReceipt(block) && block.kind === "process" && block.processKind === "task");
             continuationRenderKeysRef.current.apply(t.id, narrative.continuations);

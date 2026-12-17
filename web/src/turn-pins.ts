@@ -70,7 +70,7 @@ function pinSnapshot(turn: Turn, engine: Engine, prior?: PinSnapshot): PinSnapsh
   const promptTruncated = !!turn.detailReasons?.includes("prompt_truncated");
   const answers = finalTextBlocks(turn.blocks)
     .filter(block => !block.background && block.delivery !== "async");
-  const reply = assistantContinuations(turn.blocks, answers, engine).answers
+  const reply = assistantContinuations(turn.blocks, answers, engine, turn).answers
     .map(block => block.text).join("\n\n");
   const keepPrompt = prior && (!turn.prompt || (promptTruncated && !prior.promptTruncated));
   const keepReply = prior?.reply && (!reply || (prior.done && (!turn.done

@@ -120,10 +120,11 @@ Expanding a Codex task reads its command and arguments, working directory and
 timeout from the current thread's task record. Common credentials are masked
 in the command preview. These parameters are returned only to the requester.
 
-When a native result arrives, its follow-up is labeled **Codex 收到后台消息，继续处理**.
-Receipts within one native turn share that label until the next visible
-answer, even with tool calls and progress updates between them. The label
-survives compact history restore. Expand the process to inspect each result.
+When a result arrives during a user turn, it stays in the current process
+with the same timer. Expand the process to inspect each result. When a
+receipt starts a separate response, **Codex 收到后台消息，继续处理** marks
+that continuation. Receipts in the same continuation share the label
+until the next visible answer, including after compact history restore.
 Once Codex accepts a result, its command leaves the panel. The worker still
 tracks the callback for recovery. Failed, rejected or unconfirmed callbacks
 show a retained-result warning. Their command output remains available
