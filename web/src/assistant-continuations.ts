@@ -96,10 +96,17 @@ export function continuationTerminalOwner(
 /** Native receipt order for Codex, background main-agent output for Claude.
  * Source order and native message IDs keep live, replay and detail identical. */
 export function assistantContinuations(blocks: Block[], answers: TextBlock[], engine: Engine = "claude",
-  responseProcesses?: ResponseProcessSummary[] | null) {
+  turn?: Turn) {
   const original: Block[] = [];
   const continuations: AssistantContinuation[] = [];
   const codex = engine === "codex";
+  const responseProcesses = turn?.responseProcesses;
+  // A standalone toolOutput can start an autonomous turn, or be consumed by
+  // the current user turn. In-flight history may lack its final forkPointId.
+  const userTurn = codex && turn && (turn.prompt || turn.imageRefs?.length || turn.images?.length
+    || turn.files?.length || turn.detailReasons?.includes("image_deferred")
+    || turn.detailReasons?.includes("prompt_truncated"));
+  let foregroundId = turn?.liveTaskId ?? turn?.forkPointId ?? turn?.codexTurnId;
   const visibleAnswers = new Map(answers.map((block) => [block.message_id, block]));
   let current: AssistantContinuation | undefined;
   let answered = false;
@@ -109,6 +116,17 @@ export function assistantContinuations(blocks: Block[], answers: TextBlock[], en
     let begins: boolean;
     if (codex) {
       const receipt = isCodexTaskReceipt(block);
+      if (!current && userTurn && !answered) {
+        if (block.kind === "text" && visibleAnswers.has(block.message_id)
+            && block.delivery !== "async") answered = true;
+        // A legacy summary may learn its native turn id only after expansion.
+        // Keep the same disclosure unless there is an actual id conflict.
+        if (receipt && (!block.turn_id || !foregroundId || block.turn_id === foregroundId)) {
+          foregroundId ??= block.turn_id ?? undefined;
+          original.push(block);
+          continue;
+        }
+      }
       // Tools and progress between receipts are still part of the same
       // response. A visible answer or a new native turn is a real boundary.
       begins = receipt && (!current || current.answers.length > 0
