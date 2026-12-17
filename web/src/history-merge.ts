@@ -747,6 +747,27 @@ function sharesCompactionTurnAlias(history: Turn, live: Turn): boolean {
   );
 }
 
+/** A bounded Claude page can start inside a completed response after compact.
+ * The first tool UUID then doubles as the apparent row id. Only reuse an
+ * unambiguous user checkpoint ending at that exact native terminal. */
+export function restoreClaudeHeadOwner(page: Turn[], known: readonly Turn[]): Turn[] {
+  const first = page[0];
+  if (!first?.done || first.doneTs == null || first.id !== first.forkPointId
+      || first.clientMsgId || first.checkpointId || first.historyTurnId || first.prompt || first.continuation
+      || first.images?.length || first.imageRefs?.length || first.files?.length
+      || first.detailReasons?.includes("image_deferred")
+      || first.detailReasons?.includes("prompt_truncated")) return page;
+  const candidates = known.filter(turn => turn.forkPointId === first.id);
+  const owner = candidates[0];
+  if (candidates.length !== 1 || !owner.done || owner.doneTs !== first.doneTs
+      || !owner.checkpointId || owner.checkpointId === first.id
+      || owner.checkpointId !== (owner.historyTurnId ?? owner.id)
+      || page.some(turn => sharesExactTurnAlias(turn, owner))) return page;
+  // Keep the complete summary, including its original image/detail lookup,
+  // before alias matching and ordering or the rail will see a new question.
+  return [owner, ...page.slice(1)];
+}
+
 function sameTurnIdentity(history: Turn, live: Turn): boolean {
   if (sharesExactTurnAlias(history, live)) return true;
   // Claude may not echo the manual command's native user UUID live. A proven
@@ -1140,8 +1161,12 @@ function mergeTurn(
   // visible row adopts an optimistic browser id. Detail and image reads both
   // target that history id; tying it only to imageRefs makes an attachment-free
   // alias lose GetTurnDetail authority after the merge.
+  // Older clients could cache a Claude tool UUID as the lookup id of a
+  // photo. A fresh native user checkpoint repairs that exact stale alias.
+  const staleFork = history.checkpointId === history.id && history.forkPointId
+    && history.forkPointId !== history.id && live.historyTurnId === history.forkPointId;
   const historyTurnId = history.historyTurnId
-    ?? (history.id !== live.id ? history.id : live.historyTurnId);
+    ?? (history.id !== live.id ? history.id : staleFork ? undefined : live.historyTurnId);
   const detailProjection = live.detailProjection ?? history.detailProjection;
   const terminalSource = live.terminalSource ?? history.terminalSource;
   // A repaired source page (or an exact live Result retained across an older

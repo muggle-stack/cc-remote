@@ -22889,6 +22889,52 @@ test("history prefetch preserves the reader after an obsolete page and can retry
   await expect(thread.locator('[data-turn-id="wide-1916"]')).toBeAttached();
 });
 
+test("Claude turn navigation keeps one photo on its user row after compact during a steer", async ({ page }) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const fragment: ConversationTurn = { id: "tool", forkPointId: "tool", prompt: "", blocks: [],
+    done: true, ts: 8000, doneTs: 9000, detailEventCount: 2, detailLoaded: false, detailReasons: ["process"] };
+  const photo: ConversationTurn = { ...fragment, id: "photo", checkpointId: "photo", clientMsgId: "upload",
+    ts: 1000, detailEventCount: 3, imageRefs: [{
+      image_id: "native-photo", media_type: "image/png", width: 160, height: 90, byte_size: 64,
+    }] };
+  const steer: ConversationTurn = { id: "steer", prompt: "Continue", done: false, ts: 2000,
+    blocks: [], detailLoaded: false, detailEventCount: 0 };
+  const turns = [{ ...steer, id: "old", done: true, prompt: "Earlier", ts: 100 }, photo, steer];
+  const scope = { session_id: sid, revision: "layout-history", generation: "layout-generation" };
+  const head = (rows: ConversationTurn[], build_seq: number): PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> => ({
+    ...scope, type: "history", sid, detail: "summary", authoritative: true, in_progress: true,
+    events: [], turns: rows, build_seq, oldest_id: rows[0].id, newest_id: "steer", has_more: true,
+  });
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", parentState: "running", retained: false, imageAssets: true,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    historyReply: command => command.before ? null : head(turns, 1),
+    navigationReply: command => {
+      const base = { ...scope, type: "turn_navigation" as const, request_id: String(command.request_id) };
+      return [{ ...base, status: "archive", archive_turns: turns },
+        { ...base, status: "complete", archive_total: turns.length }];
+    },
+  });
+  await page.goto("/");
+  const image = page.locator('[data-turn-id="photo"] .ubub-img');
+  await expect(image).toBeVisible();
+  await expect(page.locator(".pane .thread-frame.has-turn-navigation")).toHaveCount(1);
+  relay.emit(head([fragment, { ...steer, blocks: [{ kind: "text", message_id: "progress",
+    channel: "final", text: "After compact", done: false }] }], 2));
+  await expect(page.getByText("After compact", { exact: true })).toBeVisible();
+  await expect(image).toHaveCount(1);
+  await expect(page.locator('[data-turn-id="tool"]')).toHaveCount(0);
+  await image.click();
+  await expect(page.locator(".image-lightbox-image")).toBeVisible();
+  const reads = relay.commands.filter(command => command.type === "get_history_image");
+  expect(reads.map(command => command.variant)).toEqual(expect.arrayContaining(["thumbnail", "full"]));
+  expect(reads.every(command => command.turn_id === "photo")).toBe(true);
+  expect(relay.commands.filter(command => command.type === "get_turn_navigation")).toHaveLength(1);
+});
+
 for (const source of ["head", "archive only", "older page", "partial older page"]) {
   test(`turn navigation distinguishes deferred images from full answers (${source})`, async ({ page }) => {
     await page.addInitScript(key => {
