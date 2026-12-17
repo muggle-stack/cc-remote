@@ -210,4 +210,6 @@
 }
 .appearance-reading-section { margin-top:18px; border-top:1px solid var(--border); padding-top:16px; }
 .appearance-reading-section h3 { display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:13px; margin:0 0 8px; }
+.appearance-navigation-status { display:flex; align-items:center; gap:8px; padding:0 10px; font-size:12px; color:var(--dim); }
+.appearance-navigation-status button { color:var(--accent-ink); font-weight:600; min-height:40px; min-width:44px; }
 .appearance-reading-section h3 small { font-size:11px; color:var(--dim); font-weight:var(--font-weight-400); }

@@ -959,6 +959,11 @@ async function mockTurnNavigationRelay(
     archiveAcks: () => relay.commands.flatMap(command =>
       typeof command.archive_ack === "number" ? [command.archive_ack] : []),
     completeArchive: () => { pendingArchive.splice(0).forEach(relay.emit); },
+    failArchive: () => {
+      const pending = pendingArchive.splice(0)[0];
+      if (pending?.type !== "turn_navigation") throw new Error("Missing archive request");
+      relay.emit({ ...pending, status: "error", archive_turns: undefined });
+    },
     seeks: () => relay.commands.flatMap(command =>
       command.type === "get_turn_navigation" && command.limit ? [command.before] : []),
     appendLive: () => {
@@ -1649,6 +1654,110 @@ test("turn navigation mobile preserves a swipe when an older mounted row grows",
   await dispatchTouchPhase(page, "touchend", 230);
 });
 
+async function swipeForTurnNavigation(page: import("@playwright/test").Page) {
+  await dispatchTouchPhase(page, "touchstart", 220);
+  await dispatchTouchPhase(page, "touchmove", 278);
+  await page.locator(".thread").evaluate(el => {
+    el.scrollTop -= 40;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await dispatchTouchPhase(page, "touchend", 278);
+  await expect(page.locator(".turn-navigation")).toHaveAttribute("data-touch-phase", "hint");
+}
+
+test("turn navigation mobile restores the first swipe after switching through four sessions", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "Touch rail");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    Object.defineProperty(window, "indexedDB", { configurable: true, value: undefined });
+  }, APPEARANCE_STORAGE_KEY);
+  const ids = ["layout-parent", "layout-other", "third", "fourth"];
+  const version = { revision: "layout-history", generation: "layout-generation" };
+  const archives = new Map(ids.map(sid => [sid, Array.from({ length: 60 }, (_, i) => ({
+    id: sid + "-" + i, prompt: sid + " 问题 " + i, done: true,
+    blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
+      message_id: sid + "-answer-" + i, text: "滑动查看详细回复和相关测试。".repeat(48) }],
+  }))]));
+  const requests: string[] = [];
+  await mockRightPanelRelay(page, { retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    listReply: command => command.space !== "code" || command.engine !== "codex" ? undefined : {
+      type: "session_list", engine: "codex", space: "code", request_id: String(command.cmd_id),
+      sessions: ids.map((sid, i) => ({ session_id: sid, engine: "codex" as const, space: "code" as const,
+        state: "idle" as const, cwd: "/tmp/" + sid, summary: "Chat " + i, last_modified: String(100 - i) })),
+    },
+    historyReply: command => {
+      const sid = String(command.session_id);
+      const turns = archives.get(sid)?.slice(-4);
+      if (!turns || command.before) return null;
+      return { type: "history", session_id: sid, sid, ...version, turns, has_more: true,
+        oldest_id: turns[0].id, detail: "summary", authoritative: true, events: [] };
+    },
+    navigationReply: command => {
+      const sid = String(command.session_id);
+      const turns = archives.get(sid);
+      if (!turns || !command.archive || command.archive_ack != null) return [];
+      requests.push(sid);
+      // Hold any second request indefinitely. Even with IndexedDB unavailable
+      // the first swipe on return should use only this session's verified rows.
+      if (requests.length > ids.length) return [];
+      const base = { type: "turn_navigation" as const, session_id: sid,
+        request_id: String(command.request_id), ...version };
+      return [{ ...base, status: "archive", archive_turns: turns },
+        { ...base, status: "complete", archive_total: turns.length }];
+    },
+  });
+  await page.goto("/");
+  const nav = page.locator(".turn-navigation");
+  const lastTick = (i: number) => nav.locator('[aria-label="' + ids[i] + ' 问题 59"]');
+  await expect(lastTick(0)).toBeAttached();
+  await swipeForTurnNavigation(page);
+  for (const i of [1, 2, 3, 0]) {
+    await page.getByLabel("显示会话侧栏", { exact: true }).first().tap();
+    await page.locator(".scard").filter({ hasText: "Chat " + i }).first().tap();
+    await expect(page.locator('.thread [data-turn-id^="' + ids[i] + '-"]').first()).toBeAttached();
+    if (i) await expect(lastTick(i)).toBeAttached();
+  }
+  await swipeForTurnNavigation(page);
+  await expect(lastTick(0)).toBeVisible();
+  expect(requests).toEqual(ids);
+});
+
+test("turn navigation mobile shows late marks mid-swipe without moving the thread and honors an early jump", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "Touch rail");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  await page.goto("/");
+  const thread = page.locator(".thread");
+  const nav = page.locator(".turn-navigation");
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await waitForScrollIdle(page);
+  await dispatchTouchPhase(page, "touchstart", 220);
+  await dispatchTouchPhase(page, "touchmove", 360);
+  const before = await thread.evaluate(el => {
+    el.scrollTop -= 140;
+    el.dispatchEvent(new Event("scroll"));
+    return [el.scrollTop, el.scrollHeight];
+  });
+  await expect(nav).toHaveCount(0);
+  relay.completeArchive();
+  // No further scroll event. The rail can appear, the body must stay put.
+  await expect(nav).toHaveAttribute("data-touch-phase", "hint");
+  expect(await thread.evaluate(el => [el.scrollTop, el.scrollHeight])).toEqual(before);
+  const target = thread.locator('[data-turn-id="nav-52"]');
+  await nav.getByRole("button", { name: "定位问题 52", exact: true }).tap();
+  await expect(target).toHaveCount(0);
+  await dispatchTouchPhase(page, "touchend", 360);
+  await nav.getByRole("button", { name: "跳到 定位问题 52", exact: true }).tap();
+  await expect(target).toBeInViewport();
+  await waitForScrollIdle(page);
+  await expect(target).toBeInViewport();
+  expect(relay.seeks()).toEqual([]);
+});
+
 test("complete turn navigation waits for the archive and jumps without a history request", async ({ page, isMobile }) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
@@ -1667,8 +1776,8 @@ test("complete turn navigation waits for the archive and jumps without a history
 
   relay.completeArchive();
   if (isMobile) {
-    await page.getByRole("button", { name: "更多设置", exact: true }).tap();
-    await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+    await expect(page.locator(".turn-navigation")).toHaveAttribute("data-touch-phase", "hidden");
+    await swipeForTurnNavigation(page);
   }
   await expect(rail).toBeVisible();
   await expect(latest).toBeInViewport();
@@ -2094,6 +2203,15 @@ test("complete turn navigation preserves a paused reading position when the arch
   expect((await navigationReadingAnchor(page)).offset).toBeCloseTo(before.offset, 0);
 });
 
+// These tests also cover a full reload after both cache tiers miss. The
+// browser context is per test and IndexedDB is disabled in these fixtures.
+async function simulateNavigationArchiveMiss(page: import("@playwright/test").Page) {
+  await page.evaluate(async () => {
+    const { HistoryPageCache } = await import("/src/history-page-cache.ts");
+    HistoryPageCache.prototype.peekNavigationArchive = () => undefined;
+  });
+}
+
 test("complete turn navigation keeps the followed tail visible when switching harnesses", async ({ page }) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
@@ -2162,6 +2280,15 @@ test("complete turn navigation keeps the followed tail visible when switching ha
   await expect(thread.locator('[data-turn-id="other-40"]')).toBeInViewport();
   await expect.poll(height).toBeGreaterThan(6_000);
   returning = true;
+  await selectHarness("Codex");
+  await expect(thread.locator(latest)).toBeInViewport();
+  await expect.poll(height).toBeGreaterThan(18_000);
+  await expect.poll(bottomGap).toBeLessThan(3);
+  expect(delayed).toHaveLength(0);
+
+  await selectHarness("Claude");
+  await expect(thread.locator('[data-turn-id="other-40"]')).toBeInViewport();
+  await simulateNavigationArchiveMiss(page);
   await selectHarness("Codex");
   await expect.poll(() => delayed.length).toBe(2);
   await expect(thread.locator(latest)).toBeInViewport();
@@ -2268,6 +2395,16 @@ for (const engine of ["codex", "claude", "dsh", "antigravity"] as const) {
     relay.emit({ type: "delta", sid, message_id: "live-answer", text: " More output while away." });
     defer = true;
     await select(labels[engine]);
+    await expect(thread.getByText(original.text, { exact: true })).toBeInViewport();
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight)).toBeGreaterThan(17_000);
+    await waitForScrollIdle(page);
+    expect(Math.abs((await navigationReadingAnchor(page)).offset - original.offset)).toBeLessThan(2);
+    expect(delayed).toHaveLength(0);
+
+    await select(labels[otherEngine]);
+    await expect(thread.locator('[data-turn-id="reading-archive-48"]')).toBeInViewport();
+    await simulateNavigationArchiveMiss(page);
+    await select(labels[engine]);
     await expect.poll(() => delayed.length).toBe(2);
     await expect(thread.getByText(original.text, { exact: true })).toBeInViewport();
     expect(Math.abs((await navigationReadingAnchor(page)).offset - original.offset)).toBeLessThan(2);
@@ -2294,27 +2431,39 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   await expect(page.locator(".turn-navigation")).toHaveCount(0);
   expect(relay.indexRequests()).toHaveLength(0);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await expect(page.getByRole("button", { name: /会话导航.*请更新此设备/ })).toBeDisabled();
+  await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await expect(page.locator(".appearance-navigation-status")).toHaveText("请更新此设备的 Wrapper");
 });
 
-test("turn navigation desktop exposes the off switch and index state", async ({ page, isMobile }) => {
-  test.skip(isMobile, "Desktop menu and persistent rail");
+test("turn navigation keeps the switch, index status and retry in appearance only", async ({ page, isMobile }) => {
   const relay = await mockTurnNavigationRelay(page);
   await mockPinnedTurnsApi(page);
   await page.goto("/");
   await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
   const menu = page.getByRole("button", { name: "更多设置", exact: true });
   await menu.click();
-  await page.getByRole("button", { name: /会话导航.*在外观中开启/ }).click();
+  await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "外观", exact: true }).click();
   const toggle = page.getByRole("switch", { name: "会话导航", exact: true });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await toggle.click();
-  await page.keyboard.press("Escape");
+  const status = page.locator(".appearance-navigation-status").getByRole("status");
   await expect.poll(relay.archiveAcks).toEqual([40]);
-  await menu.click();
-  await expect(page.getByRole("button", { name: /会话导航.*正在读取完整历史索引/ })).toBeDisabled();
+  await expect(status).toHaveText("正在读取完整历史索引");
+  relay.failArchive();
+  await expect(status).toHaveText("历史索引读取失败");
+  await page.getByRole("button", { name: "重试会话导航", exact: true }).click();
+  await expect.poll(relay.archiveAcks).toEqual([40, 40]);
+  await expect(status).toHaveText("正在读取完整历史索引");
   relay.completeArchive();
-  await expect(page.getByRole("navigation", { name: "会话导航", exact: true })).toBeVisible();
+  await expect(status).toHaveCount(0);
+  await page.getByRole("dialog", { name: "外观" }).getByRole("button", { name: "完成" }).click();
+  const nav = page.locator(".turn-navigation");
+  if (isMobile) await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
+  else await expect(nav).toBeVisible();
+  await menu.click();
+  await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
 });
 
 test("turn navigation desktop leaves text clear and jumps from a complete archive without IndexedDB", async ({ page, isMobile }, testInfo) => {
@@ -2427,14 +2576,14 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     const rect = inner.getBoundingClientRect();
     return { left: rect.left, width: rect.width, padding: getComputedStyle(inner).paddingLeft, top: el.scrollTop };
   });
-  const original = await readingGeometry();
+  const closed = await readingGeometry();
   await page.screenshot({ path: testInfo.outputPath("turn-navigation-mobile-closed.png"), animations: "disabled" });
   const settings = page.getByRole("button", { name: "更多设置", exact: true });
-  await settings.tap();
-  await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+  await swipeForTurnNavigation(page);
   await expect(rail).toBeVisible();
   await expect.poll(() => relay.indexRequests().length).toBe(1);
-  expect(await readingGeometry()).toEqual(original);
+  const original = await readingGeometry();
+  expect(original).toEqual({ ...closed, top: original.top });
   if (browserName === "chromium") {
     const track = rail.locator(".turn-navigation-track");
     const box = (await track.boundingBox())!;
@@ -2453,10 +2602,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     expect(await readingGeometry()).toEqual(original);
     // The native fling may reach different older rows depending on frame
     // delivery. Return to the newest end before tapping a fixed fixture row.
-    await rail.getByRole("button", { name: "收起会话导航", exact: true }).tap();
-    await expect(rail).toBeHidden();
-    await settings.tap();
-    await page.getByRole("button", { name: "会话导航", exact: true }).tap();
+    await track.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect(rail.locator('.turn-navigation-strip[data-newer="false"]')).toBeVisible();
   }
   const tick = rail.getByRole("button", { name: "定位问题 52", exact: true });
@@ -2487,6 +2633,8 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   await page.getByRole("button", { name: "置顶问答，1 条" }).tap();
   await pinned.getByRole("button", { name: "跳到原文", exact: true }).tap();
   await expect(pinned).toBeHidden();
+  await expect(target).toBeInViewport();
+  await waitForScrollIdle(page);
   await expect(target).toHaveClass(/pinned-turn-highlight/);
   expect(relay.olderRequests()).toHaveLength(requestCount);
 });

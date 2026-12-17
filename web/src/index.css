@@ -262,9 +262,6 @@ body{
 .header-menu-card.compact .header-menu-items{ padding-top:0; }
 .header-menu-item{ width:100%; min-height:54px; display:flex; align-items:center;
   gap:11px; padding:8px 10px; border-radius:10px; text-align:left; color:var(--dim); }
-@media (hover:hover) and (pointer:fine){
-  .header-menu-item.header-menu-turn-navigation{ display:none; }
-}
 .header-menu-items > .header-menu-item{ position:relative; min-height:44px; gap:10px; padding:7px 8px; border-radius:7px; }
 .header-menu-items > .header-menu-item + .header-menu-item::before{ content:""; position:absolute; top:0; left:8px; right:8px; border-top:1px solid var(--divider); pointer-events:none; }
 .header-menu-items > .header-menu-item > b{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

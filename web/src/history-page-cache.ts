@@ -15,6 +15,8 @@ const HISTORY_PAGE_CACHE_SCOPE_INDEX = "scope";
 const HISTORY_PAGE_CACHE_SESSION_INDEX = "session";
 const HISTORY_PAGE_CACHE_LRU_INDEX = "lru";
 const DEFAULT_HISTORY_PAGE_CACHE_BYTES = 64 * 1024 * 1024;
+const RECENT_ARCHIVES = 6;
+const RECENT_ARCHIVE_BYTES = 8 * 1024 * 1024;
 // v4 preserves a payload-free context-compaction identity shell. Older page
 // records can otherwise turn a repaired compact orphan into an unprovable
 // empty row after a hard refresh, so they must be rebuilt from History.
@@ -597,6 +599,11 @@ interface EpochSnapshot {
 }
 
 export class HistoryPageCache {
+  // Only summary rows are shared across visits. The page key also contains
+  // the authenticated account, archive format and wrapper generation.
+  private readonly recentArchives = new Map<string, {
+    sessionKey: string; scopeKey: string; turns: Turn[]; bytes: number;
+  }>();
   private readonly storage: HistoryPageCacheStorage | null;
   private readonly maxBytes: number;
   private readonly now: () => number;
@@ -630,6 +637,36 @@ export class HistoryPageCache {
 
   pageKey(scope: HistoryPageCacheScope, pageKey: string): string {
     return historyPageCachePageKey(scope, pageKey);
+  }
+
+  peekNavigationArchive(scope: HistoryPageCacheScope, pageKey: string): Turn[] | undefined {
+    return this.recentArchives.get(this.pageKey(scope, pageKey))?.turns;
+  }
+
+  rememberNavigationArchive(scope: HistoryPageCacheScope, pageKey: string, turns: Turn[]): void {
+    const key = this.pageKey(scope, pageKey);
+    const previous = this.recentArchives.get(key);
+    this.recentArchives.delete(key);
+    if (previous?.turns === turns) {
+      this.recentArchives.set(key, previous);
+      return;
+    }
+    if (!turns.length) return;
+    const rows = turns.map(sanitizeTurn);
+    const bytes = encodedBytes(rows);
+    const budget = Math.min(this.maxBytes, RECENT_ARCHIVE_BYTES);
+    if (bytes > budget) return;
+    let total = bytes;
+    for (const entry of this.recentArchives.values()) total += entry.bytes;
+    for (const [oldKey, entry] of this.recentArchives) {
+      if (total <= budget && this.recentArchives.size < RECENT_ARCHIVES) break;
+      this.recentArchives.delete(oldKey);
+      total -= entry.bytes;
+    }
+    this.recentArchives.set(key, {
+      sessionKey: historyPageCacheSessionKey(scope), scopeKey: historyPageCacheScopeKey(scope),
+      turns: rows, bytes,
+    });
   }
 
   private snapshot(scope: HistoryPageCacheScope): EpochSnapshot {
@@ -852,6 +889,9 @@ export class HistoryPageCache {
   ): Promise<HistoryPageCacheResult> {
     if (!validScope(scope)) return { ok: false, reason: "corrupt" };
     const key = historyPageCacheSessionKey(scope);
+    for (const [id, entry] of this.recentArchives) {
+      if (entry.sessionKey === key) this.recentArchives.delete(id);
+    }
     const previousInvalidation = this.sessionInvalidations.get(key);
     const epoch = (this.sessionEpochs.get(key) ?? 0) + 1;
     this.sessionEpochs.set(key, epoch);
@@ -898,6 +938,9 @@ export class HistoryPageCache {
     }
     const key = historyPageCacheScopeKey(scope);
     const sessionKey = historyPageCacheSessionKey(scope);
+    for (const [id, entry] of this.recentArchives) {
+      if (entry.scopeKey === key) this.recentArchives.delete(id);
+    }
     const previousInvalidation = this.revisionInvalidations.get(key);
     const epoch = (this.revisionEpochs.get(key) ?? 0) + 1;
     this.revisionEpochs.set(key, epoch);
@@ -931,6 +974,7 @@ export class HistoryPageCache {
   }
 
   async clear(): Promise<HistoryPageCacheResult> {
+    this.recentArchives.clear();
     const epoch = this.globalEpoch + 1;
     this.globalEpoch = epoch;
     const previousClear = this.clearTask;

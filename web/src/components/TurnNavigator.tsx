@@ -9,7 +9,7 @@ import "./TurnNavigator.css";
 
 const ROW_HEIGHT = 12;
 const MAX_VISIBLE = 50;
-const TOUCH_RAIL = "(hover: none), (pointer: coarse)";
+export const TOUCH_RAIL = "(hover: none), (pointer: coarse)";
 const SCROLL_HINT_IDLE_MS = 720;
 const TRACK_IDLE_MS = 1400;
 type TouchPhase = "hidden" | "hint" | "active";
@@ -24,19 +24,16 @@ export interface TurnNavigatorProps {
   onJump: (mark: TurnNavigationMark) => void;
   onPin?: (mark: TurnNavigationMark) => Promise<void>;
   isPinned: (mark: TurnNavigationMark) => boolean;
-  mobileOpen: boolean;
-  onClose: () => void;
 }
 
 export function TurnNavigator({ marks, onJump, onPin,
-  isPinned, activeId, mobileOpen, onClose, ref }: TurnNavigatorProps & {
+  isPinned, activeId, ref }: TurnNavigatorProps & {
     activeId?: string;
     ref?: Ref<TurnNavigatorHandle>;
   }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
   const previous = useRef<{ marks: readonly TurnNavigationMark[]; top: number; height: number } | null>(null);
   const gesture = useRef<{ y: number; touch: boolean; moved: boolean } | null>(null);
   const hideTimer = useRef<number | null>(null);
@@ -51,7 +48,7 @@ export function TurnNavigator({ marks, onJump, onPin,
   const [pinning, setPinning] = useState<string | null>(null);
   const peekIndex = peekId === null ? -1 : marks.findIndex(mark => canonicalTurnId(mark) === peekId);
   const peek = peekIndex < 0 ? undefined : marks[peekIndex];
-  const touchVisibility = touchInput ? (mobileOpen || peek ? "active" : touchPhase) : undefined;
+  const touchVisibility = touchInput ? (peek ? "active" : touchPhase) : undefined;
   const touchHidden = touchVisibility === "hidden";
   const from = Math.max(0, Math.floor(position.top / ROW_HEIGHT));
   const count = position.height ? Math.ceil(position.height / ROW_HEIGHT) + 1 : 0;
@@ -86,7 +83,7 @@ export function TurnNavigator({ marks, onJump, onPin,
   };
   useImperativeHandle(ref, () => ({
     showScrollHint: () => {
-      if (touchInput && !mobileOpen && !peek && touchLease.current.phase !== "active") {
+      if (touchInput && !peek && touchLease.current.phase !== "active") {
         showTouch("hint", SCROLL_HINT_IDLE_MS);
       }
     },
@@ -150,24 +147,15 @@ export function TurnNavigator({ marks, onJump, onPin,
   }, [peek, peekIndex, position, touchVisibility]);
 
   useEffect(() => {
-    if (!peek && !mobileOpen && touchVisibility !== "active") return;
+    if (!peek && touchVisibility !== "active") return;
     const dismiss = (event: PointerEvent) => {
       if (!(event.target instanceof Node) || navRef.current?.contains(event.target)) return;
       setPeekId(null);
       hideTouch();
-      if (mobileOpen) onClose();
     };
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
-  }, [peek, mobileOpen, onClose, hideTouch, touchVisibility]);
-
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const track = trackRef.current;
-    if (track) track.scrollTop = track.scrollHeight;
-    const frame = window.requestAnimationFrame(() => closeRef.current?.focus({ preventScroll: true }));
-    return () => window.cancelAnimationFrame(frame);
-  }, [mobileOpen]);
+  }, [peek, hideTouch, touchVisibility]);
 
   useEffect(() => {
     const lease = touchLease.current;
@@ -185,13 +173,7 @@ export function TurnNavigator({ marks, onJump, onPin,
   const jump = (mark: TurnNavigationMark) => {
     setPeekId(null);
     hideTouch();
-    if (mobileOpen) onClose();
     onJump(mark);
-  };
-  const close = () => {
-    setPeekId(null);
-    hideTouch();
-    onClose();
   };
   const scroll = (event: UIEvent<HTMLDivElement>) => {
     if (touchInput && touchLease.current.phase === "active") showTouch("active", TRACK_IDLE_MS);
@@ -207,7 +189,7 @@ export function TurnNavigator({ marks, onJump, onPin,
   if (!marks.length) return null;
   const pinLabel = peek && isPinned(peek) ? "取消置顶这轮问答" : "置顶这轮问答";
   return <nav ref={navRef} className="turn-navigation" aria-label="会话导航"
-    data-touch-phase={touchVisibility} data-mobile-open={mobileOpen}
+    data-touch-phase={touchVisibility}
     aria-hidden={touchHidden || undefined} inert={touchHidden} data-lock-horizontal-swipe
     onPointerEnter={() => {
       if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
@@ -220,10 +202,8 @@ export function TurnNavigator({ marks, onJump, onPin,
     onKeyDown={event => {
       if (event.key !== "Escape") return;
       if (peek) setPeekId(null);
-      else if (touchInput) close();
+      else if (touchInput) hideTouch();
     }}>
-    {mobileOpen && <button ref={closeRef} type="button" className="turn-navigation-close"
-      aria-label="收起会话导航" onClick={close}><Icon name="close" size={16} /></button>}
     <div className="turn-navigation-strip" data-older={older} data-newer={newer}
       style={{ height: Math.min(MAX_VISIBLE, marks.length) * ROW_HEIGHT - 1 }}>
       <div className="turn-navigation-track" ref={trackRef} onScroll={scroll}
