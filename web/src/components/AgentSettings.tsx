@@ -8,6 +8,7 @@ import type { RelayWs } from "../ws";
 import { PanelVisible } from "../right-panel-presentation";
 
 type Listener = (reply: AgentSettings) => void;
+const MAX_FINAL_READS = 3; // Final observation plus two retries for a late transcript.
 
 // One batch for mounted cards, shared by the timeline, task list and detail.
 // Labels never open detail pages, claim a turn or populate conversation caches.
@@ -16,8 +17,17 @@ function createStore(sid: string, ws: RelayWs) {
   const listeners = new Map<string, Map<() => void, boolean>>();
   const queue = new Set<string>();
   const requests = new Map<string, string>();
+  const finalReads = new Map<string, number>();
   let interval: ReturnType<typeof setInterval> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  function incomplete(id: string) {
+    const value = values.get(id);
+    return !value?.model || !value.effort;
+  }
+  function hasRunningCard(id: string) {
+    return Array.from(listeners.get(id)?.values() ?? []).some(Boolean);
+  }
   function enqueue(id: string) {
     queue.add(id);
     timer ??= setTimeout(flush, 60);
@@ -31,14 +41,29 @@ function createStore(sid: string, ws: RelayWs) {
     for (const id of ids) {
       queue.delete(id);
       requests.set(id, requestId);
+      if (!hasRunningCard(id)) finalReads.set(id, (finalReads.get(id) ?? 0) + 1);
     }
     ws.sendGetAgentSettings(sid, ids, requestId);
     if (queue.size) timer = setTimeout(flush, 100);
   }
-  function refresh() {
+  function refresh(event?: Event) {
     if (document.hidden) return;
-    for (const [id, active] of listeners) {
-      if (!values.has(id) || Array.from(active.values()).some(Boolean)) enqueue(id);
+    for (const id of listeners.keys()) {
+      // Reopening the tab must not supersede a pending read. The periodic
+      // refresh still recovers requests lost when the connection dropped.
+      if (event && requests.has(id)) continue;
+      if (hasRunningCard(id) || (incomplete(id) && (finalReads.get(id) ?? 0) < MAX_FINAL_READS)) {
+        enqueue(id);
+      }
+    }
+  }
+  // Share one early retry across cards. Use the regular refresh for the last
+  // attempt, since some engines never record both settings.
+  function retryAfterFlush() {
+    retryTimer = undefined;
+    if (document.hidden) return;
+    for (const [id, count] of finalReads) {
+      if (count === 1 && !requests.has(id) && incomplete(id)) enqueue(id);
     }
   }
   return {
@@ -47,19 +72,23 @@ function createStore(sid: string, ws: RelayWs) {
       const active = listeners.get(id) ?? new Map<() => void, boolean>();
       listeners.set(id, active);
       active.set(notify, running);
+      if (running) finalReads.delete(id);
       if (active.size === 1) enqueue(id);
       interval ??= setInterval(refresh, 15000);
       return () => {
         active.delete(notify);
-        if (running && active.size && !Array.from(active.values()).some(Boolean)) enqueue(id);
+        if (running && active.size && !hasRunningCard(id)) enqueue(id);
         if (!active.size) {
           queue.delete(id);
           requests.delete(id);
+          finalReads.delete(id);
           values.delete(id);
           listeners.delete(id);
           if (!listeners.size) {
             clearInterval(interval);
             interval = undefined;
+            clearTimeout(retryTimer);
+            retryTimer = undefined;
           }
         }
       };
@@ -72,6 +101,10 @@ function createStore(sid: string, ws: RelayWs) {
         const value = Object.hasOwn(reply.items, id) ? reply.items[id] : {};
         const prior = values.get(id);
         values.set(id, value);
+        if (finalReads.has(id)) {
+          if (!incomplete(id)) queue.delete(id);
+          else if (finalReads.get(id) === 1) retryTimer ??= setTimeout(retryAfterFlush, 1000);
+        }
         if (prior?.model !== value.model || prior?.effort !== value.effort) {
           listeners.get(id)?.forEach((_, notify) => notify());
         }
@@ -84,6 +117,8 @@ function createStore(sid: string, ws: RelayWs) {
         interval = undefined;
         clearTimeout(timer);
         timer = undefined;
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
         document.removeEventListener("visibilitychange", refresh);
       };
     },

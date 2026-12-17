@@ -6862,6 +6862,54 @@ for (const engine of ["claude", "codex"] as const) {
   });
 }
 
+test("Claude agent settings retry incomplete final reads and stop after two retries", async ({ page }) => {
+  await page.clock.install();
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent";
+  const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+  const reply = (items: Record<string, { model: string; effort?: string }>) =>
+    relay.emit({ type: "agent_settings", session_id: sid,
+      request_id: String(reads().at(-1)!.request_id), items });
+  const children = (done: boolean) => {
+    for (const id of ["late", "missing", "complete"]) {
+      relay.emit({ type: "process", sid, turn_id: "parent", item_id: "activity-" + id,
+        kind: "agent", title: id, input: { agent_run_id: id },
+        phase: done ? "end" : "start", status: done ? "succeeded" : "running" });
+    }
+  };
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "检查子代理" });
+  children(false);
+  const labels = page.locator(".thread .agent-settings");
+  await expect(labels).toHaveCount(3);
+  await expect.poll(() => reads().length).toBe(1);
+  reply({ late: { model: "sonnet" } });
+  await expect(labels.first()).toContainText("sonnet");
+  children(true);
+  await expect.poll(() => reads().length).toBe(2);
+  reply({ late: { model: "sonnet" }, complete: { model: "haiku", effort: "low" } });
+  await expect(labels.last()).toContainText("low");
+
+  await page.clock.fastForward(2000);
+  await expect.poll(() => reads().length).toBe(3);
+  expect(reads()[2].run_ids).toEqual(["late", "missing"]);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.clock.fastForward(200);
+  expect(reads()).toHaveLength(3);
+  reply({ late: { model: "sonnet", effort: "high" } });
+  await expect(labels.first()).toContainText("high");
+  await page.clock.fastForward(16_000);
+  await expect.poll(() => reads().length).toBe(4);
+  expect(reads()[3].run_ids).toEqual(["missing"]);
+  reply({});
+  await page.clock.fastForward(60_000);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.clock.fastForward(500);
+  await expect(labels.nth(1)).toContainText("模型未知");
+  expect(reads()).toHaveLength(4);
+});
+
 test("Claude agent detail recovers stale revisions and follows its own live status", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { engine: "claude" });
   await page.goto("/");
