@@ -2130,7 +2130,7 @@ class WrapperMachine:
     BTW_SID_COMMANDS = frozenset({
         "query", "cancel_queued_query", "get_queued_query",
         "update_queued_query", "reorder_queued_queries",
-        "steer", "interrupt", "takeover",
+        "steer", "interrupt", "stop_background_agent", "takeover",
         "set_model", "set_effort", "set_auto_compact", "set_codex_context",
         "set_service_tier", "set_collaboration_mode", "open_btw", "close_btw",
         "sync_btw",
@@ -7301,6 +7301,47 @@ class WrapperMachine:
             return
         await self._emit(ctx, self._background_process_sync(ctx))
 
+    @staticmethod
+    def _live_claude_agent(ctx: SessionContext, item_id: str):
+        registry = ctx.claude_agents
+        if (ctx.engine != "claude" or registry is None
+                or not callable(getattr(ctx.sdk, "stop_task", None))):
+            return None
+        run = registry.snapshot(item_id)
+        if (run is None or run.status not in {"running", "pending"}
+                or run.parent_run_id or not run.agent_id
+                or run.agent_id not in ctx.claude_active_tasks
+                or registry.run_by_agent.get(run.agent_id) != item_id):
+            return None
+        return run
+
+    async def _handle_stop_background_agent(self, cmd):
+        # Resolve only the exact resident and the native id bound by its SDK.
+        # Do not accept raw task ids or use the focused/main interrupt path.
+        ctx = self.sessions.get(cmd.sid)
+        run = self._live_claude_agent(ctx, cmd.run_id) if ctx is not None else None
+        item = ctx.claude_background_processes.get(cmd.run_id) if run else None
+        if (run is None or item is None or item.kind != "agent"
+                or item.stop_id != cmd.stop_id or run.stop_id != cmd.stop_id
+                or self._is_external(cmd.sid)):
+            error = Error(code="agent_not_running", message="子代理已结束或状态已变化")
+        elif run.stopping:
+            return
+        else:
+            run.stopping = True
+            try:
+                # TaskUpdated/TaskNotification owns the actual terminal.
+                await ctx.sdk.stop_task(run.agent_id)
+                return
+            except Exception:
+                error = Error(code="agent_stop_unconfirmed", message="未能确认子代理已停止")
+            finally:
+                run.stopping = False
+        error.sid, error.request_id, error.to = cmd.sid, cmd.cmd_id, cmd.client_id
+        if error.to:
+            await self.transport.send(error)
+        return error
+
     def _observe_claude_background_process_event(
         self, ctx: SessionContext, message: object,
     ) -> bool:
@@ -7312,7 +7353,9 @@ class WrapperMachine:
             for incoming in message.items[:MAX_BACKGROUND_PROCESS_ITEMS]:
                 old = previous.get(incoming.item_id)
                 old_started = old.started_at if old else None
+                run = self._live_claude_agent(ctx, incoming.item_id)
                 replacement[incoming.item_id] = incoming.model_copy(update={
+                    "stop_id": run.stop_id if run else None,
                     "summary": incoming.summary or (old.summary if old else None),
                     "progress": incoming.progress or (old.progress if old else None),
                     "command": incoming.command or (old.command if old else None),
@@ -7320,7 +7363,7 @@ class WrapperMachine:
                     "started_at": (
                         incoming.started_at
                         if incoming.started_at is not None
-                        else old_started if old_started is not None else now
+                        else old_started
                     ),
                     "updated_at": (
                         incoming.updated_at
@@ -7328,6 +7371,7 @@ class WrapperMachine:
                     ),
                 })
             ctx.claude_background_processes = replacement
+            message.items = list(replacement.values())
             message.generation = self.instance_id
             return False
 
@@ -7340,6 +7384,7 @@ class WrapperMachine:
 
         processes = ctx.claude_background_processes
         membership_changed = False
+        provisional = None
         if message.kind == "agent" and message.parent_id:
             # The native level usually precedes task_started and therefore may
             # initially know only the task id. Once the edge proves the Agent
@@ -7353,7 +7398,7 @@ class WrapperMachine:
                 and candidate in processes
             }
             for stale_id in stale_ids:
-                processes.pop(stale_id, None)
+                provisional = processes.pop(stale_id, None)
                 membership_changed = True
 
         terminal = (
@@ -7368,7 +7413,7 @@ class WrapperMachine:
                 membership_changed = True
             return membership_changed
 
-        previous = processes.get(message.item_id)
+        previous = processes.get(message.item_id) or provisional
         if previous is None and len(processes) >= MAX_BACKGROUND_PROCESS_ITEMS:
             return membership_changed
         now = message.ts
@@ -7376,8 +7421,18 @@ class WrapperMachine:
         progress = message.progress or (previous.progress if previous else None)
         command = message.command or (previous.command if previous else None)
         cwd = message.cwd or (previous.cwd if previous else None)
-        previous_started = previous.started_at if previous else None
+        started = previous.started_at if previous else None
+        if message.phase == "start" and started is None:
+            started = now
+        if message.phase == "update" and message.duration_ms is not None:
+            # SDK usage can recover the actual elapsed time after reattachment.
+            inferred = max(0, now - message.duration_ms / 1000)
+            if started is None or inferred < started - 1:
+                started = inferred
+        run = self._live_claude_agent(ctx, message.item_id)
+        stop_id = run.stop_id if run else None
         processes[message.item_id] = BackgroundProcessItem(
+            stop_id=stop_id,
             item_id=message.item_id,
             kind=message.kind,
             status=message.status,
@@ -7399,12 +7454,11 @@ class WrapperMachine:
                 if command else None
             ),
             cwd=(cwd[:MAX_BACKGROUND_PROCESS_CWD_CHARS] if cwd else None),
-            started_at=(
-                previous_started if previous_started is not None else now
-            ),
+            started_at=started,
             updated_at=now,
         )
-        return membership_changed or previous is None
+        return (membership_changed or previous is None or previous.stop_id != stop_id
+                or previous.started_at != started)
 
     @staticmethod
     def _claude_children_running(ctx: SessionContext) -> bool:
@@ -12451,7 +12505,8 @@ class WrapperMachine:
         if cmd.type in {"get_models", "get_permission_profiles", "antigravity_auth"}:
             self._start_models_command(cmd)
             return
-        if (cmd.type == "steer" and not (self._dsh.targets(cmd) or self._antigravity.targets(cmd))
+        if (cmd.type == "stop_background_agent"
+                or cmd.type == "steer" and not (self._dsh.targets(cmd) or self._antigravity.targets(cmd))
                 or cmd.type == "set_dsh_control"
                 and cmd.kind in {"terminal", "job_stop"}):
             # Session settings must precede later prompt admission. Only

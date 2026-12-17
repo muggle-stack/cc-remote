@@ -205,6 +205,75 @@ try {
     }
   }
 
+  // A detached update after pagination/reconnect is not a new human turn.
+  for (const kind of ["agent", "task"]) {
+    for (const turnId of ["outside-page", null, "main"]) {
+      const sid = "late-child";
+      let current = { ...initialState, focusedSid: sid,
+        sessions: [{ session_id: sid, engine: "claude", state: "idle" }],
+        runtimes: { [sid]: createRuntime() } };
+      const send = (body: Record<string, unknown>) => {
+        current = reduce(current, { type: "event", event: event({ sid, ...body }) });
+      };
+      const refresh = (ts: number) => send({ type: "history", session_id: sid, ts,
+        revision: "same", detail: "summary", in_progress: false, has_more: true, events: [],
+        turns: [{ id: "main", prompt: "Check", ts: 1000, done: true, doneTs: 10000,
+          blocks: [{ kind: "text", message_id: "answer", channel: "final", text: "OK", done: true }] }] });
+      refresh(10);
+      send({ type: "background_process_sync", items: [{ item_id: "x", kind,
+        status: "running", title: "Child", started_at: 4, stop_id: "binding" }] });
+      const child = { type: "process", turn_id: turnId, parent_id: "old-tool", item_id: "x",
+        kind, status: "running", phase: "update", background: true, title: "Running" };
+      send({ ...child, ts: 3750 });
+      send({ type: "state", state: "idle", ts: 3884 });
+      refresh(3884);
+      const rt = current.runtimes[sid];
+      assert.equal(rt.turns.length, 1);
+      assert.equal(rt.turns[0].error, undefined);
+      assert.equal(rt.backgroundProcesses[0].startedTs, 4000);
+      assert.equal(rt.backgroundProcesses[0].stop_id, "binding");
+      assert.doesNotMatch(renderToStaticMarkup(createElement(ChatView,
+        { sid, engine: "claude", turns: rt.turns })), /回复未完成/);
+      send({ type: "user_msg", msg_id: "next", prompt: "Next" });
+      send({ ...child, ts: 3890 });
+      assert.equal(current.runtimes[sid].turns[1].blocks.length, 0);
+      send({ type: "background_process_sync", items: [{ item_id: "y", kind,
+        status: "running", title: "Other" }] });
+      if (turnId === "main") {
+        const old = current.runtimes[sid].turns[0].blocks.find((block: Block) => block.kind === "process");
+        assert.equal(old?.status, "unknown");
+        assert.equal(old?.done, true);
+      }
+      send({ ...child, phase: "end", status: "succeeded" });
+      assert.deepEqual(current.runtimes[sid].backgroundProcesses.map((p: {item_id: string}) => p.item_id), ["y"]);
+    }
+  }
+
+  for (const incomplete of ["none", "text", "command"]) {
+    const sid = "idle-child";
+    let current = { ...initialState, focusedSid: sid, sessions: [{ session_id: sid, engine: "claude" }],
+      runtimes: { [sid]: createRuntime() } };
+    const send = (body: Record<string, unknown>) => {
+      current = reduce(current, { type: "event", event: event({ sid, ...body }) });
+    };
+    send({ type: "user_msg", msg_id: "main", prompt: "Check" });
+    send({ type: "state", state: "running", msg_id: "main" });
+    send({ type: "process", turn_id: "main", kind: "agent", item_id: "child",
+      phase: "start", status: "running", title: "Review", background: true });
+    if (incomplete === "command") send({ type: "process", turn_id: "main", kind: "command",
+      item_id: "cmd", phase: "start", status: "running", title: "Check" });
+    const answer = { turn_id: "main", message_id: "a", channel: "final" };
+    send({ ...answer, type: "assistant_msg_start" });
+    send({ ...answer, type: "delta", text: "Done" });
+    if (incomplete !== "text") send({ ...answer, type: "assistant_msg_end" });
+    send({ type: "state", state: "idle" });
+    send({ type: "history", session_id: sid, revision: "idle", detail: "summary",
+      in_progress: false, has_more: false, events: [], turns: [] });
+    const turn = current.runtimes[sid].turns[0];
+    assert.equal(!!turn.error, incomplete !== "none");
+    assert.equal(turn.blocks[0].status, "running");
+  }
+
   const sid = "claude-background-sync";
   let state = {
     ...initialState,

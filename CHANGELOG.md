@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Claude background agents keep their own clocks when the main reply finishes. A late progress update no longer creates an unfinished reply. You can stop a confirmed child from the background task list without interrupting the main conversation.
 - Source builds use wire protocol v104. The Relay still accepts v100, v102 and v103 Wrappers for chat.
 - Child agent cards show the model and reasoning effort recorded for that child. Missing values appear as unknown, including on mobile.
 

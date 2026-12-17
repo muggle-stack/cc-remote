@@ -2124,7 +2124,15 @@ export function mergeInitialHistory(
         && !liveTurn.forkPointId && !liveTurn.liveTaskId && !liveTurn.codexTurnId
         && liveTurn.blocks.every(block => !itemOwners.has(blockIdentity(block))
           && !(block.kind === "process" && block.background && !block.done));
-      if (unownedIdleSuffix) continue;
+      // Older clients synthesized an empty failed reply when the originating
+      // turn was outside the page. A running child still has its own dock.
+      const orphanedChild = options.settledClaudeHistory && isUnownedReplayTurn(liveTurn)
+        && isIdleHistoryRecovery(liveTurn) && !liveTurn.forkPointId
+        && !liveTurn.liveTaskId && !liveTurn.codexTurnId
+        && !liveTurn.detailProjection && !liveTurn.liveSpillBlocks?.length
+        && liveTurn.blocks.every(block => block.kind === "process" && block.background
+          && (block.processKind === "agent" || block.processKind === "task"));
+      if (unownedIdleSuffix || orphanedChild) continue;
       unmatched.push({ ...liveTurn, blocks: liveTurn.blocks.map((b) => ({ ...b })) });
     }
   }

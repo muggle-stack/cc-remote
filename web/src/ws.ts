@@ -935,6 +935,12 @@ export class RelayWs {
     return cmd_id;
   }
 
+  stopBackgroundAgent(sid: string, runId: string, stopId: string): boolean {
+    return this.sendNativeMutationOnce({
+      type: "stop_background_agent", sid, run_id: runId, stop_id: stopId,
+    }) != null;
+  }
+
   sendDshControl(sid: string, kind: import("./protocol").DshControlKind, value: string, images?: QueryImg[], files?: QueryFile[]): string | null {
     return this.sendNativeMutationOnce({ type: "set_dsh_control", sid, kind, value,
       ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) });

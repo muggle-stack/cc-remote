@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Callable
+from uuid import uuid4
 
 from claude_agent_sdk import get_subagent_messages
 from claude_agent_sdk.types import (
@@ -132,6 +133,8 @@ class AgentRunProjection:
     title: str = "协作代理"
     parent_run_id: str | None = None
     agent_id: str | None = None
+    stop_id: str | None = None
+    stopping: bool = False
     status: str = "running"
     observed_model: str | None = None
     observed_uuid: str | None = None
@@ -252,6 +255,9 @@ class ClaudeAgentRegistry:
         previous_id = run.agent_id
         if not isinstance(agent_id, str) or not _SAFE_AGENT_ID.fullmatch(agent_id):
             return
+        if run.agent_id != agent_id:
+            run.stop_id = uuid4().hex
+            run.stopping = False
         run.agent_id = agent_id
         if previous_id and previous_id != agent_id:
             run.observed_model = run.observed_uuid = None

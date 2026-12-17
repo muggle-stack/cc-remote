@@ -185,6 +185,8 @@ export function presentCommandProblem(
   error: Pick<ErrorMsg, "code" | "message">,
 ): string {
   if (isUpdateMaintenance(error)) return UPDATE_MAINTENANCE_MESSAGE;
+  if (error.code === "agent_not_running") return "子代理已结束或状态已变化，请重新查看后台任务。";
+  if (error.code === "agent_stop_unconfirmed") return "未能确认子代理已停止，请查看后台任务。";
   const setup = engineSetupProblem(error.code);
   if (setup) return setup.message;
   if (Object.hasOwn(GEMINI_PROBLEMS, error.code)) return GEMINI_PROBLEMS[error.code];

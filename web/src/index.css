@@ -868,6 +868,7 @@ button.message-image-error{ font:inherit; cursor:pointer; }
   50%{ transform:scaleY(.35); opacity:1; } }
 @media(prefers-reduced-motion:reduce){ .compact-motion i{ animation:none; } }
 .process-item-title{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:inherit; }
+.process-status-unknown{ white-space:nowrap; color:var(--dim); font-size:11px; }
 .process-item-status{ margin-left:auto; display:grid; place-items:center; color:var(--ok); }
 .process-failed .process-item-status,.process-declined .process-item-status,.process-cancelled .process-item-status,.process-interrupted .process-item-status{ color:var(--danger); }
 .process-activity > summary .process-item-status{ margin-left:auto; }

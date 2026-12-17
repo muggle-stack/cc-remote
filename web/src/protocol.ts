@@ -102,6 +102,7 @@ export interface QueryQueueState extends Base {
   total_bytes: number;
 }
 export interface Steer extends Base { type: "steer"; sid: string; cmd_id: string; client_id: string; prompt: string; msg_id: string; images?: QueryImg[] | null; files?: QueryFile[] | null }
+export interface StopBackgroundAgent extends Base { type: "stop_background_agent"; sid: string; cmd_id: string; run_id: string; stop_id: string }
 export interface Interrupt extends Base { type: "interrupt" }
 export interface Takeover extends Base { type: "takeover"; sid: string; cmd_id: string }
 export interface TakeoverState extends Base { type: "takeover_state"; pending: boolean; message?: string | null }
@@ -279,6 +280,7 @@ export interface ProcessEvent extends Base {
   background?: boolean | null;
 }
 export interface BackgroundProcessItem {
+  stop_id?: string | null;
   item_id: string;
   kind: "agent" | "task";
   status: ProcessStatus;

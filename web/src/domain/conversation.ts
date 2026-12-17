@@ -91,6 +91,7 @@ export interface ToolBlock {
 }
 
 export interface ProcessBlock {
+  stop_id?: string | null;
   /** Source-proven parent block for a Claude return link; local metadata only. */
   returnAnchorId?: string;
   claudePlan?: ClaudePlan;

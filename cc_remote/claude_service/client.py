@@ -370,6 +370,9 @@ class RemoteClient:
     async def interrupt(self):
         return await self.call("interrupt")
 
+    async def stop_task(self, task_id: str):
+        return await self._send_control_request({"subtype": "stop_task", "task_id": task_id})
+
     async def set_model(self, model):
         return await self._send_control_request({"subtype": "set_model", "model": model})
 

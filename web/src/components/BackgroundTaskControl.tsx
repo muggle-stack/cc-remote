@@ -18,6 +18,7 @@ export type RequestTaskParameters = (itemId: string, receive: (event: ProcessEve
 interface Props {
   /** The runtime's authoritative active list; parent reply completion is unrelated. */
   processes: ProcessBlock[];
+  onStopAgent?: (runId: string, stopId: string) => boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
   onRequestParameters?: RequestTaskParameters;
@@ -81,6 +82,26 @@ function TaskActivity({ process, onOpenFile, onOpenAgent, onRequestParameters }:
     onOpenChange={request ? openChanged : undefined} />;
 }
 
+function StopAgent({ runId, stopId, onStop }: {
+  runId: string; stopId: string; onStop: NonNullable<Props["onStopAgent"]>;
+}) {
+  const [stage, setStage] = useState<"idle" | "confirm" | "sent" | "offline" | "unconfirmed">("idle");
+  useEffect(() => {
+    if (stage !== "confirm" && stage !== "sent") return;
+    const timer = window.setTimeout(() => setStage(stage === "sent" ? "unconfirmed" : "idle"),
+      stage === "sent" ? 12000 : 5000);
+    return () => window.clearTimeout(timer);
+  }, [stage]);
+  return <button type="button" className="background-agent-stop" disabled={stage === "sent"}
+    onClick={() => {
+      if (stage !== "confirm") setStage("confirm");
+      else setStage(onStop(runId, stopId) ? "sent" : "offline");
+    }}>
+    {stage === "confirm" ? "确认停止" : stage === "sent" ? "停止中…"
+      : stage === "offline" ? "未发送，重试" : stage === "unconfirmed" ? "未确认，重试" : "停止"}
+  </button>;
+}
+
 function TaskList({ processes, preview = false, ...actions }: Props & {
   preview?: boolean;
 }) {
@@ -98,7 +119,13 @@ function TaskList({ processes, preview = false, ...actions }: Props & {
         <AgentSettingsLabel runId={process.item_id} running={!process.done} />}
       {preview ? <strong>{process.title}</strong>
         : <TaskActivity process={process} {...actions} />}
-      <span className="background-task-meta">{taskStatus(process, now)}</span>
+      <div className="background-task-meta">
+        <span>{taskStatus(process, now)}</span>
+        {!preview && actions.onStopAgent && process.processKind === "agent" && process.stop_id
+          && (process.status === "running" || process.status === "pending") &&
+          <StopAgent key={process.stop_id} runId={process.item_id} stopId={process.stop_id}
+            onStop={actions.onStopAgent} />}
+      </div>
     </li>)}
     {preview && processes.length > visible.length
       && <li className="background-task-more">还有 {processes.length - visible.length} 项 · 点击查看</li>}

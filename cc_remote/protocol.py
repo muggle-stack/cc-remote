@@ -531,6 +531,15 @@ class Interrupt(_Command):
     type: Literal["interrupt"] = "interrupt"
 
 
+class StopBackgroundAgent(_Command):
+    """One specific live Claude child. Never fall back to session interrupt."""
+    type: Literal["stop_background_agent"] = "stop_background_agent"
+    sid: WireId
+    cmd_id: WireId
+    run_id: WireId
+    stop_id: WireId
+
+
 class Takeover(_Command):
     """client -> wrapper: explicitly release a terminal read-only lock."""
     type: Literal["takeover"] = "takeover"
@@ -1096,6 +1105,7 @@ class BackgroundProcessItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
     item_id: WireId
     kind: Literal["agent", "task"]
+    stop_id: Optional[WireId] = None
     status: ProcessStatus = "running"
     # A command can finish before its notification reaches Codex.
     task_notification: Optional[Literal["pending", "accepted"]] = None
@@ -3546,7 +3556,7 @@ AnyMessage = Union[
     BrowseFiles, FilesListed, SetCodexContext, CodexContext,
     GetAgentSettings, AgentSettings,
     GetTurnFileChanges, TurnFileChangesPage,
-    Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, Takeover, TakeoverState, SessionControl, SetModel, SetEffort, SetAutoCompact, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, SyncBtw, BtwOpened, BtwSync, BtwClosed, GetContext, GetStatus, ConsumeRateLimitResetCredit, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetAgentDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
+    Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, StopBackgroundAgent, Takeover, TakeoverState, SessionControl, SetModel, SetEffort, SetAutoCompact, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, SyncBtw, BtwOpened, BtwSync, BtwClosed, GetContext, GetStatus, ConsumeRateLimitResetCredit, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetAgentDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
     ReplayStart, ReplayEnd, Snapshot, StateEvent, Model, Effort, AutoCompact, Perm, PermissionProfiles, PermissionProfile, WebSearch, ContextReport, StatusReport, RateLimitResetResult, Notice, RateLimitUpdate, DiffReport, FilePreview, FileSaveResult, PreviewAsset, PreviewAuthorizationRequired, PreviewAuthorizationResult, History, TurnDetail, AgentDetail, HistoryImage, HistoryInvalidated, ArtifactInvalidated, Models, EngineCapabilities, AskUser, AskUserSync, AskUserClosed, AnswerQuestion, BackgroundProcessSync,
     SessionList, SessionListInvalidated, SessionActivity, SessionFocus, SessionRekey, RenameSession, ArchiveSession, PinSession, WorkDashboard, WorkArtifacts,
     ForkSession, ForkSessionWorktree, SessionForked, MigrateSession, SessionMigrated, DirList,
@@ -3596,6 +3606,7 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "query_queue": QueryQueueState,
     "steer": Steer,
     "interrupt": Interrupt,
+    "stop_background_agent": StopBackgroundAgent,
     "takeover": Takeover,
     "takeover_state": TakeoverState,
     "session_control": SessionControl,

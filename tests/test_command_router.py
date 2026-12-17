@@ -22,6 +22,7 @@ EXPECTED_COMMAND_HANDLERS = {
     "update_queued_query": "_handle_update_queued_query",
     "steer": "_handle_steer",
     "interrupt": "_handle_interrupt",
+    "stop_background_agent": "_handle_stop_background_agent",
     "takeover": "_handle_takeover",
     "set_model": "_handle_set_model",
     "set_effort": "_handle_set_effort",
