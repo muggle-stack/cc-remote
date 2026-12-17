@@ -51,7 +51,7 @@ cc-remote tasks refresh --codex-home /absolute/codex-home \
   --thread-id EXISTING_THREAD_UUID
 ```
 
-It binds only `mcp_servers.cc_remote_tasks.cwd` to the executing immutable release,
+By default this binds only `mcp_servers.cc_remote_tasks.cwd` to the executing immutable release,
 using the official version-checked config write and MCP reload APIs. Codex may
 reuse an unchanged MCP configuration: switching cc-remote's `current` link and
 requesting a reload alone does not prove an existing thread stopped using old
@@ -60,6 +60,11 @@ native MCP manager. Account credentials, launch command, arguments and other
 servers remain untouched. A disabled/missing server, custom launcher or conflicting
 configuration override is not silently replaced. Development launchers need their
 own explicit native configuration refresh.
+
+Add `--include-messages` to refresh an already enabled `cc_remote_messages`
+server for the same account in the same version-checked write. Both servers
+must use the same standard launcher. With a thread ID the command also verifies
+a read-only `list_sessions` call. It never sends a session message.
 
 With `--thread-id`, refresh checks that thread's tool catalog **and calls its
 read-only `task_status` tool**. It does not resume a thread, start a task, or send

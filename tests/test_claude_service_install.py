@@ -7,8 +7,47 @@ from pathlib import Path
 
 import pytest
 
-from deploy.install_claude_service import unit_text
 from deploy import claude_service_upgrade
+from deploy.install_claude_service import unit_text
+
+
+@pytest.mark.parametrize("disappears", [True, False])
+def test_wait_for_launchd_to_release_label(monkeypatch, tmp_path, disappears):
+    upgrade = claude_service_upgrade
+    monkeypatch.setattr(upgrade.sys, "platform", "darwin")
+    tmp_path.chmod(0o700)
+    service = upgrade.Service(str(tmp_path / "service.sock"))
+    states = iter([41, 0, None] if disappears else [41])
+    monkeypatch.setattr(service, "pid", lambda: next(states, 0))
+    now = [0.0]
+    monkeypatch.setattr(upgrade.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(upgrade.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    commands = []
+
+    def manager(*args):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(upgrade, "manager", manager)
+    if disappears:
+        service.stop()
+        assert now[0] == 0.5
+    else:
+        with pytest.raises(upgrade.MigrationError, match="stop could not be verified"):
+            service.stop()
+        assert now[0] == 30
+    assert commands == [("bootout", service.label)]
+
+
+def test_systemd_stop_allows_the_manager_to_finish(monkeypatch):
+    from cc_remote.wrapper import codex_service
+
+    upgrade = claude_service_upgrade
+    monkeypatch.setattr(upgrade.sys, "platform", "linux")
+    monkeypatch.setattr(codex_service, "user_manager_environment", lambda: {})
+    monkeypatch.setattr(upgrade.subprocess, "run", lambda argv, **kwargs: kwargs["timeout"])
+    assert upgrade.manager("stop", upgrade.UNIT) > 90
+    assert upgrade.manager("show", upgrade.UNIT) == 20
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not shutil.which("systemd-analyze"),

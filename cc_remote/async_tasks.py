@@ -494,16 +494,20 @@ def main(argv=None):
     parser.add_argument("command", choices=("mcp", "worker", "refresh"))
     parser.add_argument("--codex-home", type=Path, required=True)
     parser.add_argument("--thread-id", help="refresh: verify task_status on an existing thread (no model turn)")
+    parser.add_argument("--include-messages", action="store_true",
+                        help="refresh: also refresh an already-enabled standard cc_remote_messages launcher")
     parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.thread_id is not None and args.command != "refresh":
         parser.error("--thread-id is only valid for refresh")
+    if args.include_messages and args.command != "refresh":
+        parser.error("--include-messages is only valid for refresh")
     if args.command == "refresh":
         from cc_remote.task_refresh import refresh
 
         try:
             result = asyncio.run(refresh(args.codex_home, Path(__file__).resolve().parent.parent,
-                                         args.thread_id))
+                                         args.thread_id, include_messages=args.include_messages))
         except (ValueError, OSError, task_rpc.Rejected, ConnectionError, TimeoutError) as exc:
             print(str(exc) if isinstance(exc, ValueError)
                   else "Task MCP refresh could not be verified; inspect the existing configuration", file=sys.stderr)

@@ -1,6 +1,8 @@
 import asyncio
 import json
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import tomllib
@@ -35,6 +37,37 @@ def test_store_origin_is_explicit_and_exact():
     assert server.extension_origins(store_id) == [dev, f"chrome-extension://{store_id}/"]
     with pytest.raises(ValueError):
         server.extension_origins("*")
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Requires POSIX launchers")
+def test_managed_launchers_follow_the_next_activation(monkeypatch):
+    with TemporaryDirectory(prefix="ccr-bridge-", dir="/tmp") as directory:
+        root = Path(directory).resolve() / "managed root's"
+        old, new = (root / "releases" / name for name in ("old", "new"))
+        for release in (old, new):
+            python = release / ".venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text(f"#!/bin/sh\necho {release.name}\npwd -P\n")
+            python.chmod(0o700)
+            (release / "release-manifest.json").write_text("{}")
+        (root / "installation.json").write_text("{}")
+        current = root / "current"
+        current.symlink_to(old)
+        monkeypatch.setattr(server, "PACKAGE", old / "plugins/cc_remote_browser")
+        monkeypatch.setattr(server.sys, "prefix", str(current / ".venv"))
+        state = root / "state"
+        server.install(state, root / "chrome")
+        for release in (old, new):
+            current.unlink()
+            current.symlink_to(release)
+            for name in ("native-host", "mcp"):
+                path = state / name
+                assert shlex.quote(str(current)) in path.read_text()
+                assert str(old) not in path.read_text()
+                assert subprocess.check_output([path], text=True).splitlines() == [release.name, str(release)]
+        # An explicitly selected checkout outside the active release stays pinned.
+        prefix, command = server._launcher_command()
+        assert shlex.quote(str(old)) in prefix and command[0] == sys.executable
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="The browser host uses macOS or Linux")
