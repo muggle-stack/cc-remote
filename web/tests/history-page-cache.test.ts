@@ -273,6 +273,52 @@ assert.deepEqual((boundCachedTurns([mediaTurn])[0] as Turn).files, [{ ...video, 
 assert.doesNotMatch(JSON.stringify(storage.records.get(cache.pageKey(scope, videoArchive.pageKey))),
   /PRIVATE_VIDEO_BYTES|upload_id/);
 
+// A hot navigation archive must be available without a storage round trip.
+// Keep only sanitized summaries and evict by recency as well as byte size.
+{
+  const recent = new HistoryPageCache({ storage: null });
+  const pageKey = "complete-navigation:v4:account-a:generation-a";
+  const peek = (sid: string) => recent.peekNavigationArchive({ ...scope, sid }, pageKey);
+  for (const sid of ["a", "b", "c", "d", "e", "f"]) {
+    recent.rememberNavigationArchive({ ...scope, sid }, pageKey, [mediaTurn]);
+  }
+  const first = peek("a")!;
+  assert.deepEqual(first[0].files, [{ ...video, data: "" }]);
+  const a = { ...scope, sid: "a" };
+  recent.rememberNavigationArchive(a, pageKey, first);
+  recent.rememberNavigationArchive({ ...scope, sid: "g" }, pageKey, [turn("7")]);
+  assert.equal(peek("a"), first);
+  assert.equal(peek("b"), undefined);
+  assert.equal(recent.peekNavigationArchive(a, pageKey.replace("account-a", "account-b")), undefined);
+  assert.equal(recent.peekNavigationArchive(a, pageKey.replace("generation-a", "generation-b")), undefined);
+  assert.equal(recent.peekNavigationArchive({ ...a, machineId: "other" }, pageKey), undefined);
+  const revised = { ...a, revision: "new" };
+  assert.equal(recent.peekNavigationArchive(revised, pageKey), undefined);
+  recent.rememberNavigationArchive(revised, pageKey, [turn("8")]);
+  const deleting = recent.deleteRevision(a);
+  assert.equal(peek("a"), undefined);
+  assert.equal(recent.peekNavigationArchive(revised, pageKey)?.[0].id, "8");
+  await deleting;
+  const invalidating = recent.invalidateScope(a);
+  assert.equal(recent.peekNavigationArchive(revised, pageKey), undefined);
+  assert.equal(peek("g")?.[0].id, "7");
+  await invalidating;
+  const clearing = recent.clear();
+  assert.equal(peek("g"), undefined);
+  await clearing;
+}
+{
+  const recent = new HistoryPageCache({ storage: null, maxBytes: 1024 });
+  const rows = [turn("1", { prompt: "x".repeat(600) })];
+  recent.rememberNavigationArchive(scope, "a", rows);
+  assert.equal(recent.peekNavigationArchive(scope, "a")?.length, 1);
+  recent.rememberNavigationArchive(scope, "b", rows);
+  assert.equal(recent.peekNavigationArchive(scope, "a"), undefined);
+  recent.rememberNavigationArchive(scope, "c", [turn("2", { prompt: "长".repeat(500) })]);
+  assert.equal(recent.peekNavigationArchive(scope, "c"), undefined);
+  assert.equal(recent.peekNavigationArchive(scope, "b")?.length, 1);
+}
+
 const generatedRef = {
   image_id: "img-generated", media_type: "image/png", width: 64, height: 32, byte_size: 120,
 };

@@ -12,7 +12,6 @@
   display: flex; flex-direction: column; justify-content: flex-end;
   pointer-events: none;
 }
-.turn-navigation-close { display: none; }
 .work-thread-shell .turn-navigation { --turn-navigation-bg: var(--raised); }
 .turn-navigation-strip { position: relative; max-height: 100%; flex: none; pointer-events: auto; }
 .turn-navigation-track {
@@ -89,19 +88,11 @@
   .turn-navigation {
     inset: 12px auto 16px 1px;
     --turn-navigation-width: 30px;
-    gap: 5px;
-  }
-  .turn-navigation[data-mobile-open="true"] { justify-content: flex-start; }
-  .turn-navigation-close {
-    display: grid; place-items: center; flex: none; width: 100%; height: 38px;
-    background: var(--raised); border: 1px solid var(--border); border-radius: 9px;
-    color: var(--muted); pointer-events: auto;
   }
   .turn-navigation-strip {
     opacity: 0; visibility: hidden; pointer-events: none;
     transition: opacity 180ms ease, visibility 0s linear 180ms;
   }
-  .turn-navigation[data-mobile-open="true"] .turn-navigation-strip { max-height: calc(100% - 43px); }
   .turn-navigation:is([data-touch-phase="hint"],[data-touch-phase="active"]) .turn-navigation-strip {
     opacity: .85; visibility: visible; pointer-events: auto;
     transition: opacity 90ms ease;

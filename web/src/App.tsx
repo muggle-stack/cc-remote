@@ -1578,7 +1578,10 @@ export default function App() {
       ? rt.turns : [...baseHistoryView.turns, ...rt.turns], rt.historyHeadTurns) : null,
   [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.historyHeadTurns, rt.turns]);
   const completeTurns = navigationArchive.complete ? archiveTurns : null;
-  const historyView = completeTurns ? {
+  // A hot archive can supply the rail immediately. Mount the regular page
+  // first so WebKit measures the tail before the virtualizer adds older
+  // rows, using the same guarded prepend as a disk or network restore.
+  const historyView = navigationArchive.restoring ? baseHistoryView : completeTurns ? {
     ...baseHistoryView, turns: completeTurns,
     hasMore: false, hasNewer: false, browsing: false,
     oldestId: completeTurns[0]?.id ?? null,
@@ -1611,24 +1614,20 @@ export default function App() {
   const turnNavigationKey = turnNavigationSource?.key;
   const turnNavigationKeyRef = useRef(turnNavigationKey);
   turnNavigationKeyRef.current = turnNavigationKey;
-  const canNavigateTurns = appearance.turnNavigation && !!turnNavigationKey
-    && !!archiveMarks && archiveMarks.length > 1;
-  const turnNavigationStatus = visibleParentSid && !visibleParentSid.startsWith("tmp-") && !canNavigateTurns
-    ? !appearance.turnNavigation ? "在外观中开启"
+  const navigationReady = !!archiveMarks && archiveMarks.length > 1;
+  const turnNavigationStatus = appearance.turnNavigation && visibleParentSid && !visibleParentSid.startsWith("tmp-")
+    ? navigationArchive.failed ? "历史索引读取失败"
+      : navigationReady ? undefined
       : navigationDevice && !archiveSupported ? "请更新此设备的 Wrapper"
       : archiveMarks || (rt.historyHeadKnown && !rt.turns.length) ? "此会话的可导航问答不足两轮"
       : !navigationDevice || state.connState !== "connected" || !state.wrapperOnline ? "等待设备连接"
-      : navigationArchive.failed ? "历史索引读取失败，点击重试"
       : "正在读取完整历史索引"
     : undefined;
-  const [mobileNavigationKey, setMobileNavigationKey] = useState<string | null>(null);
-  const closeMobileNavigation = useCallback(() => setMobileNavigationKey(null), []);
   const turnNavigationJump = useRef<object | null>(null);
   const navigationReveal = useRef<{ key: string; viewId: string | null; id: string } | null>(null);
   useLayoutEffect(() => {
     turnNavigationJump.current = null;
     navigationReveal.current = null;
-    setMobileNavigationKey(null);
   }, [turnNavigationKey, appearance.turnNavigation]);
   useEffect(() => {
     if (authed && engine === "antigravity" && geminiReady) requestGeminiQuota();
@@ -7261,10 +7260,6 @@ export default function App() {
             onOpenUsageActivity={openUsageActivity}
             onOpenBtw={btwPanelKey && !archivedBrowse ? () => openBtw() : undefined}
             onOpenPins={pinPanelScope ? openPinnedTurns : undefined}
-            onOpenTurnNavigation={canNavigateTurns && turnNavigationKey ? () => {
-              if (pinsShowing) hidePinnedTurns();
-              setMobileNavigationKey(turnNavigationKey);
-            } : undefined}
             turnNavigationStatus={turnNavigationStatus}
             onRetryTurnNavigation={appearance.turnNavigation && navigationArchive.failed
               ? navigationArchive.retry : undefined}
@@ -7397,10 +7392,10 @@ export default function App() {
               ref={pinnedChatRef}
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={historyView.turns}
-              completeArchive={!!completeTurns}
-              turnNavigator={canNavigateTurns && turnNavigationKey && archiveMarks ? {
+              completeArchive={!!completeTurns && !navigationArchive.restoring}
+              turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationKey,
-                marks: archiveMarks,
+                marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {
                   if (turnNavigationKeyRef.current === turnNavigationKey) {
                     pinnedChatRef.current?.revealTurn(mark.id);
@@ -7408,8 +7403,6 @@ export default function App() {
                 },
                 onPin: pinSource && turnPins.ready ? toggleNavigationPin : undefined,
                 isPinned: turnPins.isPinned,
-                mobileOpen: mobileNavigationKey === turnNavigationKey,
-                onClose: closeMobileNavigation,
               } : undefined}
               isTurnPinned={turnPins.isPinned}
               onToggleTurnPin={pinSource && turnPins.ready ? turn => {

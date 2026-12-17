@@ -11,11 +11,14 @@ import { AppearancePalette } from "./AppearancePalette";
 import { AppearanceSessionLayout } from "./AppearanceSessionLayout";
 import "./ThemePicker.css";
 
-export default function ThemePicker({ engine, appearance, onClose, returnFocusRef, boldText, onBoldText }: {
+export default function ThemePicker({ engine, appearance, onClose, returnFocusRef, boldText, onBoldText,
+  turnNavigationStatus, onRetryTurnNavigation }: {
   engine: ThemeEngine;
   appearance: AppearanceController;
   onClose: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  turnNavigationStatus?: string;
+  onRetryTurnNavigation?: () => void;
   boldText?: boolean;
   onBoldText?: (enabled: boolean) => void;
 }) {
@@ -80,6 +83,12 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
           <span><b>会话导航</b><small>在聊天左侧显示历史刻度，手机滑动时浮现</small></span>
           <span className="header-menu-switch" aria-hidden="true" />
         </button>
+        {appearance.turnNavigation && turnNavigationStatus && (
+          <div className="appearance-navigation-status">
+            <span role="status">{turnNavigationStatus}</span>
+            {onRetryTurnNavigation && <button type="button" aria-label="重试会话导航" onClick={onRetryTurnNavigation}>重试</button>}
+          </div>
+        )}
       </section>
     </div>
     <footer className="theme-picker-footer">

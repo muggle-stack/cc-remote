@@ -37,7 +37,9 @@ import type { LoadTurnFilePage } from "../turn-file-pages";
 import { MessageBlock } from "./MessageBlock";
 import { canonicalTurnId } from "../history-browse";
 import { matchesNavigationTurn } from "../turn-navigation";
-import { TurnNavigator, type TurnNavigatorHandle, type TurnNavigatorProps } from "./TurnNavigator";
+import {
+  TOUCH_RAIL, TurnNavigator, type TurnNavigatorHandle, type TurnNavigatorProps,
+} from "./TurnNavigator";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
@@ -524,6 +526,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const recommendations = useDshRecommendations(engine === "dsh" ? dshApi : undefined, sid, incomingTurns);
   const scrollRef = useRef<HTMLDivElement>(null);
   const turnNavigatorRef = useRef<TurnNavigatorHandle>(null);
+  const pendingRailJumpRef = useRef<{ key: string; id: string } | null>(null);
   const contentSizerRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<ScrollFollowController | null>(null);
   if (!controllerRef.current) {
@@ -2820,10 +2823,35 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       return true;
     },
   }));
+  // Mount the touch controller even before its marks arrive. Its normal
+  // hint timer remembers a recent swipe without rendering a placeholder.
+  // Only touch overlays may appear before the new rows: desktop reserves
+  // horizontal space, which would reflow the thread during a gesture.
+  const presentedNavigator = turnNavigator
+    && (stageFirstHistory || scopedPresentedHistory.authorityScope === incomingHistoryPresentation.authorityScope)
+    && (scopedPresentedHistory.completeArchive
+      || (typeof window !== "undefined" && window.matchMedia(TOUCH_RAIL).matches)) ? turnNavigator : undefined;
+
+  useLayoutEffect(() => {
+    const pending = pendingRailJumpRef.current;
+    if (!pending) return;
+    if (pending.key !== presentedNavigator?.scopeKey) {
+      pendingRailJumpRef.current = null;
+    } else if (scopedPresentedHistory.completeArchive) {
+      pendingRailJumpRef.current = null;
+      const mark = presentedNavigator.marks.find(mark => mark.id === pending.id);
+      if (mark && turnIndexes.has(mark.id)) presentedNavigator.onJump(mark);
+    }
+  }, [presentedNavigator, scopedPresentedHistory.completeArchive, turnIndexes]);
+
   const [pinnedTurnHighlight, setPinnedTurnHighlight] = useState<{ scope: string; id: string } | null>(null);
   useEffect(() => {
     if (!pinnedTurnHighlight) return;
-    const timer = window.setTimeout(() => setPinnedTurnHighlight(null), 1800);
+    // An old callback may already be queued as another jump commits,
+    // including when the reader jumps back to the very same turn.
+    const timer = window.setTimeout(() => {
+      setPinnedTurnHighlight(current => current === pinnedTurnHighlight ? null : current);
+    }, 1800);
     return () => window.clearTimeout(timer);
   }, [pinnedTurnHighlight]);
 
@@ -2849,6 +2877,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   };
 
   const markUserScrollIntent = (direction: UserScrollDirection) => {
+    pendingRailJumpRef.current = null;
     clearArchiveOffsetRef.current?.();
     restoreNativeScrollRef.current?.();
     explicitLatestRef.current = null;
@@ -3498,6 +3527,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       interruptTouchMomentum(el);
     }
     rememberLatestTarget(el, "jump");
+    pendingRailJumpRef.current = null;
     clearScrollGesture();
     scrollbarDragIntentRef.current = null;
     manualLatestIntentRef.current = null;
@@ -3874,8 +3904,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     );
   }
 
-  const presentedNavigator = scopedPresentedHistory.completeArchive ? turnNavigator : undefined;
-  const navigationTurn = !presentedNavigator ? undefined
+  const hasNavigation = !!presentedNavigator?.marks.length;
+  const navigationTurn = !hasNavigation ? undefined
     : pinnedTurnHighlight?.scope === scrollScope
       ? turns.find(turn => turn.id === pinnedTurnHighlight.id)
       : scrollState.atBottom && !browseMode ? turns.at(-1)
@@ -3890,7 +3920,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           <span>正在加载更新历史…</span>
         </div>
       )}
-      <div className={presentedNavigator ? "thread-frame has-turn-navigation" : "thread-frame"}>
+      <div className={hasNavigation ? "thread-frame has-turn-navigation" : "thread-frame"}>
         {/* Native keyboard scrolling must target this surface, not document.body. */}
         <div className="thread" ref={scrollRef} tabIndex={0}
         role="region" aria-label="对话记录"
@@ -4503,6 +4533,16 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         </div>
         </div>
         {presentedNavigator && <TurnNavigator key={presentedNavigator.scopeKey} ref={turnNavigatorRef} {...presentedNavigator}
+          onJump={mark => {
+            if (scopedPresentedHistory.completeArchive && turnIndexes.has(mark.id)) {
+              return presentedNavigator.onJump(mark);
+            }
+            // An explicit jump supersedes the gesture. Reveal only after
+            // the new virtualizer has the archive's row indexes.
+            clearScrollGesture();
+            pendingRailJumpRef.current = { key: presentedNavigator.scopeKey, id: mark.id };
+            flushHistoryViewportLease();
+          }}
           activeId={navigationTurn ? canonicalTurnId(navigationTurn) : undefined} />}
         {(browseMode || (!scrollState.atBottom
           && (!scrollState.followOutput || !scrollState.nearBottom))) && (

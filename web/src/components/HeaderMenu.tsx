@@ -27,7 +27,6 @@ interface Props {
   onOpenUsageActivity: () => void;
   onOpenBtw?: () => void;
   onOpenPins?: () => void;
-  onOpenTurnNavigation?: () => void;
   turnNavigationStatus?: string;
   onRetryTurnNavigation?: () => void;
   pinnedTurnCount?: number;
@@ -67,7 +66,6 @@ export function HeaderMenu({
   onOpenUsageActivity,
   onOpenBtw,
   onOpenPins,
-  onOpenTurnNavigation,
   turnNavigationStatus,
   onRetryTurnNavigation,
   pinnedTurnCount = 0,
@@ -209,22 +207,6 @@ export function HeaderMenu({
                   {pinnedTurnCount > 0 && <span className="header-menu-count" aria-hidden="true">{pinnedTurnCount}</span>}
                   <Icon name="chevron-right" size={16} />
                 </button>}
-                {(onOpenTurnNavigation || turnNavigationStatus) && <button type="button"
-                  className={"header-menu-item" + (turnNavigationStatus ? "" : " header-menu-turn-navigation")}
-                  disabled={appearance.turnNavigation && !onOpenTurnNavigation && !onRetryTurnNavigation}
-                  onClick={() => {
-                    if (onRetryTurnNavigation) onRetryTurnNavigation();
-                    else {
-                      close();
-                      if (onOpenTurnNavigation) onOpenTurnNavigation();
-                      else setThemeOpen(true);
-                    }
-                  }}>
-                  <Icon name="history" size={18} />
-                  <span><b>会话导航</b>{turnNavigationStatus && <small>{turnNavigationStatus}</small>}</span>
-                  {(!appearance.turnNavigation || onOpenTurnNavigation || onRetryTurnNavigation) &&
-                    <Icon name="chevron-right" size={16} />}
-                </button>}
                 {onOpenViewer && <button ref={onOpenBtw || onOpenPins ? undefined : firstRef} type="button" className="header-menu-item" onClick={() => {
                   close();
                   onOpenViewer();
@@ -340,6 +322,7 @@ export function HeaderMenu({
       )}
       {themeOpen && <Suspense fallback={null}>
         <ThemePicker key={engine} engine={engine} appearance={appearance}
+          turnNavigationStatus={turnNavigationStatus} onRetryTurnNavigation={onRetryTurnNavigation}
           boldText={boldText} onBoldText={onBoldText}
           onClose={() => setThemeOpen(false)} returnFocusRef={triggerRef} />
       </Suspense>}

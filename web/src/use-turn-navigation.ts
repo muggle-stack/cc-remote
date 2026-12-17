@@ -58,25 +58,38 @@ export function useNavigationArchive(
   const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
   const [failed, setFailed] = useState<{ key: string; requestKey: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const current = loaded?.key === source?.key ? loaded : null;
+  // Restore synchronously so the very first touch after switching sessions
+  // can use the rail. Cached rows still have to match the authoritative head.
+  const restored = useMemo(() => {
+    if (!source) return null;
+    const turns = cache.peekNavigationArchive(source.cacheScope, archivePageKey(source));
+    return turns ? { key: source.key, turns, verifyOpenTurns: true } : null;
+  }, [cache, source]);
+  const current = loaded?.key === source?.key ? loaded : restored;
   const archive = anchor ? current?.turns ?? null : null;
   const extension = useMemo(() => {
     if (!archive || !anchor) return null;
     if (head.length) return contiguousArchiveTail(archive, head);
     return containsArchiveAnchor(archive, anchor) ? [] : null;
   }, [anchor, archive, head]);
+  const complete = extension !== null;
   const visible = useMemo(() => archive && extension?.length
     ? [...archive, ...extension] : archive, [archive, extension]);
 
   useEffect(() => {
     const firstOpen = extension?.findIndex(turn => !turn.done) ?? -1;
     const completed = firstOpen < 0 ? extension : extension?.slice(0, firstOpen);
-    if (!archive || !completed?.length) return;
+    if (current !== loaded || !archive || !completed?.length) return;
     // Advance the in-memory archive without rewriting its full IndexedDB
     // record on every normal turn. Live/open text remains owned by the runtime.
     setLoaded(previous => previous === current && previous
       ? { ...previous, turns: [...archive, ...completed] } : previous);
-  }, [archive, current, extension]);
+  }, [archive, current, extension, loaded]);
+
+  useEffect(() => {
+    if (!source || !archive || !complete) return;
+    cache.rememberNavigationArchive(source.cacheScope, archivePageKey(source), archive);
+  }, [source, archive, cache, complete]);
 
   const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
     // Inserting a complete archive can rebase thousands of rows and marks.
@@ -93,7 +106,11 @@ export function useNavigationArchive(
       if (loaded) setLoaded(null);
       return;
     }
-    if (!anchor || current) return;
+    if (current) {
+      if (current !== loaded) setLoaded(current);
+      return;
+    }
+    if (!anchor) return;
     let cancelled = false;
     void (async () => {
       const cached = await cache.getPage(source.cacheScope, archivePageKey(source));
@@ -111,14 +128,15 @@ export function useNavigationArchive(
 
   const openArchiveIds = useMemo(() => archive?.filter(turn => !turn.done).map(canonicalTurnId),
     [archive]);
+  const verifyOpenTurns = current?.verifyOpenTurns;
   const openRefreshKey = useMemo(() => {
     if (!openArchiveIds?.length) return null;
     const current = new Map(currentTurns.map(turn => [canonicalTurnId(turn), turn.done]));
     const finished = openArchiveIds.filter(id => current.get(id) === true);
     if (finished.length) return JSON.stringify(finished);
-    return loaded?.verifyOpenTurns && openArchiveIds.some(id => !current.has(id))
+    return verifyOpenTurns && openArchiveIds.some(id => !current.has(id))
       ? "open-turn-outside-current-page" : null;
-  }, [openArchiveIds, currentTurns, loaded?.verifyOpenTurns]);
+  }, [openArchiveIds, currentTurns, verifyOpenTurns]);
 
   const newest = head.at(-1);
   const before = extension === null && newest ? canonicalTurnId(newest) : anchor;
@@ -145,7 +163,8 @@ export function useNavigationArchive(
 
   return {
     turns: visible,
-    complete: extension !== null,
+    complete,
+    restoring: !!current && current !== loaded,
     failed: connected && !!source && failed?.key === source.key && failed.requestKey === requestKey,
     retry: () => {
       setFailed(null);
