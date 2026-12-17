@@ -43,6 +43,22 @@ def test_release_workflow_materializes_web_before_python_bundle_tests():
         ".venv/bin/python -m pytest")
 
 
+def test_relay_docker_web_stage_provides_vite_installer_inputs():
+    dockerfile = (ROOT / "deploy/Dockerfile").read_text()
+    stage = dockerfile.split(" AS web-build\n", 1)[1].split("\nFROM ", 1)[0]
+    before_build = stage[:stage.index("RUN npm run build")]
+    copied = {
+        source
+        for line in before_build.splitlines()
+        if line.startswith("COPY ") and line.endswith(" /src/deploy/")
+        for source in line.split()[1:-1]
+    }
+    config = (ROOT / "web/vite.config.ts").read_text()
+    inputs = set(re.findall(r'''["']\.\./(deploy/[^"']+)["']''', config))
+    assert inputs and copied == inputs
+    assert all((ROOT / source).is_file() for source in inputs)
+
+
 def _fake_uv(tmp_path: Path) -> Path:
     uv = tmp_path / "uv"
     version = (ROOT / "deploy" / "uv-version.txt").read_text().strip()
