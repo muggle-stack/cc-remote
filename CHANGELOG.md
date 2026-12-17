@@ -2,11 +2,14 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.14
 
-- Claude background agents keep their own clocks when the main reply finishes. A late progress update no longer creates an unfinished reply. You can stop a confirmed child from the background task list without interrupting the main conversation.
-- Source builds use wire protocol v104. The Relay still accepts v100, v102 and v103 Wrappers for chat.
-- Child agent cards show the model and reasoning effort recorded for that child. Missing values appear as unknown, including on mobile.
+- Use the release installer to set up a server, pair a computer or try cc-remote locally. The update window explains when a device needs a manual upgrade and keeps the server update available.
+- Child agent cards show each child's recorded model and reasoning effort. Large Codex histories load in batches. Codex counts queued and running tasks separately from results awaiting delivery.
+- Stop an individual Claude background agent without interrupting the main conversation. Late progress no longer creates an unfinished reply.
+- Restore the navigation rail on the first swipe when a session has a matching cache. Fix a process detail error during Codex context compaction after a background task completes.
+
+Relay, Wrapper, and the bundled Web client use product version 6.0.14 and wire protocol v104. The Relay still supports chat with v100, v102 and v103 Wrappers. See the [full release notes](docs/releases/v6.0.14.md).
 
 ## v6.0.13
 
