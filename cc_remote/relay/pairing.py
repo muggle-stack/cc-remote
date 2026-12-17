@@ -49,8 +49,8 @@ WRAPPER_LIMIT_CLOSE_CODE = 1013
 WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
 # Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
-# rejects v103-specific attachment references and effort commands at dispatch.
-LEGACY_WRAPPER_PROTOCOLS = {103: frozenset({100, 102})}
+# rejects commands introduced after each connected Wrapper at dispatch.
+LEGACY_WRAPPER_PROTOCOLS = {104: frozenset({100, 102, 103})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -639,7 +639,7 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if wire_protocol != PROTOCOL_VERSION and (
+            if wire_protocol < 103 and (
                 getattr(msg, "effort", None) == "persistent"
                 or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
             ):

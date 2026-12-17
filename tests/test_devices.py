@@ -163,7 +163,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-@pytest.mark.parametrize("legacy_version", [100, 102])
+@pytest.mark.parametrize("legacy_version", [100, 102, 103])
 def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
@@ -226,14 +226,20 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert isinstance(unavailable, TurnNavigation)
                 assert unavailable.status == "unsupported" and unavailable.request_id == "index"
                 browser.send_text(serialize(SetEffort(sid="session", effort="persistent")))
-                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                if legacy_version < 103:
+                    assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                else:
+                    assert wrapper.receive_json()["effort"] == "persistent"
                 browser.send_text(serialize(Query(
                     sid="session", msg_id="media-message", prompt="read clip", cmd_id="media-command",
                     files=[{"filename": "clip.mp4", "upload_id": "a" * 32}],
                 )))
-                rejection = browser.receive_json()
-                assert (rejection["code"], rejection["msg_id"]) == ("wrapper_upgrade_required", "media-message")
-                assert browser.receive_json()["cmd_id"] == "media-command"
+                if legacy_version < 103:
+                    rejection = browser.receive_json()
+                    assert (rejection["code"], rejection["msg_id"]) == ("wrapper_upgrade_required", "media-message")
+                    assert browser.receive_json()["cmd_id"] == "media-command"
+                else:
+                    assert wrapper.receive_json()["cmd_id"] == "media-command"
 
                 browser.send_text(serialize(AnswerQuestion(
                     sid="session", ask_id="question", answer="Yes", cmd_id="answer",

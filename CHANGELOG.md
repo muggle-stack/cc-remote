@@ -2,6 +2,10 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Source builds use wire protocol v104. The Relay still accepts v100, v102 and v103 Wrappers for chat.
+
 ## v6.0.13
 
 - When Claude finishes a reply while child tasks are still running, the header shows background activity and the session list shows the task count. You can keep typing. Completion notifications and unread badges wait for a final reply after the tasks finish.
