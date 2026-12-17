@@ -59,6 +59,7 @@ export const UPDATE_LABELS: Record<UpdatePhase, string> = {
 };
 const REASONS: Record<string, string> = {
   unsupported: "当前安装方式暂不支持应用内更新。页面更新仍可单独使用。",
+  installation_invalid: "无法验证安装目录。请在对应机器上检查当前版本的链接和安装记录，再尝试更新。",
   setup_required: "本次更新需要一次设备管理员认证。",
   server_setup_required: "服务器的更新授权需要管理员认证。",
   server_forbidden: "当前账号仅有设备访问权限，服务器更新需要具有全部设备权限的管理员账号。",
@@ -170,13 +171,18 @@ export function parseAppUpdate(raw: unknown): AppUpdateState {
   const value = raw as Record<string, unknown>;
   const latest = value.latest as Record<string, unknown> | undefined;
   const job = parseUpdateJob(value.job);
+  // Older Wrappers reported a missing managed installation as an update failure.
+  // Preserve actual job errors and permission failures, including offline receipts.
+  const legacyUnmanaged = value.managed === false && value.enabled === false
+    && value.current == null && value.job == null && value.maintenance !== true
+    && value.reason === "update_failed";
   return { managed: value.managed === true, enabled: value.enabled === true,
     online: typeof value.online === "boolean" ? value.online : undefined,
     maintenance: typeof value.maintenance === "boolean" ? value.maintenance
       : !!job && ["updating_relay", "installing", "verifying", "unknown"].includes(job.phase),
     current: validVersion(value.current) ? value.current : undefined,
     relay_version: validVersion(value.relay_version) ? value.relay_version : undefined,
-    reason: typeof value.reason === "string" ? value.reason : null,
+    reason: legacyUnmanaged ? "unsupported" : typeof value.reason === "string" ? value.reason : null,
     busy_count: typeof value.busy_count === "number" && Number.isSafeInteger(value.busy_count)
       ? Math.max(0, value.busy_count) : 0,
     blockers: parseUpdateBlockers(value.blockers),

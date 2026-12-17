@@ -105,6 +105,13 @@ Codex。已有的 `CC_REMOTE_CODEX_DAEMON=off` 设置也会保留。
 
 ### 后续更新
 
+<a id="managed-migration"></a>
+
+标准 Release 安装（macOS LaunchAgent、Linux systemd）会自动登记安装并配置网页更新，
+保留已有的禁用策略。网页提示系统认证时在设备上完成。若提示「当前设备需手动更新」，
+源码或容器按原方式更新，[旧 Linux 服务可核对迁移条件](#linux-旧安装迁入更新器)。
+已有服务请先确认原目录和启动方式，不要重复安装或替换凭据。仅更新服务器和网页不会改动设备端。
+
 包含管理命令的新安装器会注册 `cc-remote`：macOS 位于 `~/.local/bin/cc-remote`，
 Linux 位于 `/usr/local/bin/cc-remote`。macOS 需把 `~/.local/bin` 加到 `PATH`。
 首次安装完成后，在独立终端或 SSH 中运行：

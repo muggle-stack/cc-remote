@@ -252,6 +252,22 @@ def test_cancel_before_install_is_cooperative_and_never_kills_services(managed, 
 
 
 @pytest.mark.asyncio
+async def test_status_of_unregistered_release_has_no_failed_update(tmp_path):
+    machine, _ = _mk_machine()
+    state = await UIUpdates(machine, tmp_path).status(check=True)
+    assert not state["managed"] and not state["enabled"]
+    assert state["reason"] == "unsupported" and state["job"] is None
+
+
+@pytest.mark.asyncio
+async def test_corrupt_installation_is_not_misclassified_as_unregistered(managed):
+    machine, _ = _mk_machine()
+    (managed[0] / "installation.json").write_text("invalid")
+    state = await UIUpdates(machine, managed[0]).status()
+    assert not state["enabled"] and state["reason"] == "installation_invalid"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("side_chat", [True, False])
 async def test_status_reports_receipt_blocker_without_private_chat_metadata(side_chat):
     machine, _ = _mk_machine()

@@ -177,12 +177,27 @@ test("online source-installed device keeps the managed server update accessible"
     } else await route.fulfill({ json: { ...base, busy_count: 0, job } });
   });
   await page.goto(url + "?unified=1"); await open(page);
-  await expect(page.getByRole("button", { name: "更新到 v5.3.15", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "更新到 v5.3.15", exact: true })).toHaveCount(0);
+  await expect(page.getByText("当前设备需手动更新", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: /仅更新服务器和网页/ }).click();
   await expect(page.getByText("设备上线后可继续更新", { exact: false })).toHaveCount(0);
   await page.getByRole("button", { name: "更新服务器至 v5.3.15", exact: true }).click();
   await expect(page.getByRole("heading", { name: "正在安装 服务器 更新", exact: true })).toBeVisible();
   expect(commands).toEqual([{ target: "server", op: "start" }]);
+});
+
+test("legacy unregistered device does not fabricate a failed update or a disconnected device", async ({ page }) => {
+  await page.route("**/api/updates/*", route => route.fulfill({ json: {
+    ...base, online: true, managed: false, enabled: false, reason: "update_failed", current: null, job: null,
+  } }));
+  await page.route("**/api/server-updates", route => route.fulfill({ json: base }));
+  await page.goto(url + "?unified=1"); await open(page);
+  const sheet = page.locator(".app-update-sheet");
+  await expect(sheet.getByText("当前设备需手动更新")).toBeVisible();
+  await expect(sheet).not.toContainText(/待连接|更新没有完成|先更新服务器，再更新/);
+  await expect(sheet.getByRole("button", { name: "更新到 v5.3.15" })).toHaveCount(0);
+  await expect(sheet.getByRole("button", { name: /仅更新服务器和网页/ })).toBeEnabled();
+  await expect(sheet.getByRole("link", { name: "安装与迁移指南" })).toBeVisible();
 });
 
 test("managed device can update through a source-installed relay", async ({ page }) => {

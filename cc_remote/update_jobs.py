@@ -218,6 +218,14 @@ def failure_reason(exc: BaseException) -> str:
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return "network"
     message = str(exc).lower()
+    if isinstance(exc, UpdateError):
+        if isinstance(exc.__cause__, PermissionError):
+            return "permission_required"
+        if message.startswith("not a managed release installation"):
+            return "unsupported"
+        if message.startswith(("cannot read managed installation", "installation metadata does not match",
+                               "current points outside the managed releases directory")):
+            return "installation_invalid"
     for pattern, reason in (
         ("control connection unavailable", "control_unavailable"),
         ("cancelled before activation", "cancelled"),
