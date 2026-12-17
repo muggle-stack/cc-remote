@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import AcknowledgeCompletion, ListSessions, PinSession
+from cc_remote.protocol import AcknowledgeCompletion, Error, ListSessions, PinSession, SwitchSession
 from cc_remote.wrapper.codex_approvals import approval_choices, approval_prompt
 from cc_remote.wrapper.codex_handle import CodexAppServerError, CodexHandle
 from cc_remote.wrapper.codex_organization import PINNED_SECTION_ID, read_receipt_id
@@ -158,11 +158,18 @@ def test_native_receipt_roundtrip_keeps_existing_store_schema(tmp_path):
     assert reloaded.get("codex", "same").completion_revision == first.completion_revision + 1
 
 
-def test_provider_mismatch_requires_authoritative_type():
+def test_provider_mismatch_recognizes_typed_and_legacy_native_errors():
     error = {"code": -32600, "message": "provider changed", "data": {"type": "modelProviderMismatch"}}
     assert CodexAppServerError(error).model_provider_mismatch
     assert _rpc_error(error).model_provider_mismatch
     assert not CodexAppServerError({"code": -32600, "message": "modelProviderMismatch"}).model_provider_mismatch
+    resume_error = {
+        "code": -32600,
+        "message": "failed to load configuration: Cannot change this thread's "
+                   "model provider from `openai` to `cc_remote_openai_http` on resume.",
+    }
+    assert CodexAppServerError(resume_error).model_provider_mismatch
+    assert not CodexAppServerError({**resume_error, "code": -32603}).model_provider_mismatch
 
 
 def test_metadata_notifications_invalidate_without_entering_turn_stream():
@@ -244,6 +251,36 @@ def test_provider_mismatch_never_bootstraps_a_replacement_thread(tmp_path, monke
         assert connect.call_args.kwargs["resume_id"] == "old-thread"
         assert disconnect.await_count == 1
         assert any("切回原服务商" in getattr(event, "message", "") for event in transport.sent)
+    asyncio.run(run())
+
+
+def test_failed_codex_switch_replies_to_the_exact_request(tmp_path, monkeypatch):
+    async def run():
+        machine, transport = _machine(tmp_path)
+        monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _sid: str(tmp_path))
+        machine._resolve_codex_profile_model = AsyncMock(return_value=(None, []))
+        connect = AsyncMock(side_effect=CodexAppServerError({
+            "code": -32600,
+            "message": "failed to load configuration: Cannot change this thread's "
+                       "model provider from `openai` to `other` on resume.",
+        }))
+        monkeypatch.setattr(CodexHandle, "connect", connect)
+        monkeypatch.setattr(CodexHandle, "disconnect", AsyncMock())
+
+        result = await machine._handle_switch_session(SwitchSession(
+            session_id="stack@old-thread", engine="codex",
+            client_id="browser", cmd_id="open-1",
+        ))
+
+        assert isinstance(result, Error)
+        assert (result.sid, result.to, result.request_id) == (
+            "stack@old-thread", "browser", "open-1",
+        )
+        assert "切回原服务商" in result.message
+        assert transport.sent[-1] == result
+        assert connect.await_count == 1
+        assert not machine.sessions
+
     asyncio.run(run())
 
 

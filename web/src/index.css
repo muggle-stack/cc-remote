@@ -178,6 +178,8 @@ body{
 .hstat.idle .sd{ background:var(--ok); }
 .hstat.reconnecting{ color:var(--dim); background:var(--raised); }
 .hstat.reconnecting .sd{ background:var(--dim); animation:pulse 1.4s ease-in-out infinite; }
+.hstat.resume-failed{ color:var(--warn); background:var(--warn-weak); }
+.hstat.resume-failed .sd{ background:var(--warn); }
 @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.25} }
 @media(prefers-reduced-motion:reduce){ .hstat .sd{ animation:none; } }
 
@@ -1711,6 +1713,7 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 /* Composer activity: independently running background tasks. */
 .runbar{ display:none; align-items:center; gap:8px; padding:2px 2px 9px; }
 .runbar.show{ display:flex; }
+.composer-open-error{ color:var(--warn); font-size:12px; flex-wrap:wrap; }
 .stopbtn{ display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:var(--font-weight-600);
   color:var(--danger); background:var(--danger-weak); border:1px solid transparent;
   padding:7px 13px 7px 11px; border-radius:11px; transition:.14s; }

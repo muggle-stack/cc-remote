@@ -9,12 +9,13 @@ import {
   presentSessionControl,
 } from "../session-control-ui";
 
-export type TerminalStatusAvailability = "online" | "syncing" | "offline";
+export type TerminalStatusAvailability = "online" | "syncing" | "offline" | "failed";
 
 interface Props {
   control?: SessionControl | null;
   engine: Engine;
   availability: TerminalStatusAvailability;
+  resumeError?: string | null;
   legacyExternal?: boolean;
   legacyTakeoverPending?: boolean;
   legacyMessage?: string | null;
@@ -39,6 +40,7 @@ export function TerminalControl({
   control,
   engine,
   availability,
+  resumeError,
   legacyExternal = false,
   legacyTakeoverPending = false,
   legacyMessage,
@@ -54,7 +56,15 @@ export function TerminalControl({
     : legacyExternal
       ? presentLegacyExternalControl(engine, legacyTakeoverPending, legacyMessage)
     : presentMissingSessionControl(engine);
-  const ui = availability === "online" ? reportedUi : {
+  const ui = availability === "online" ? reportedUi : availability === "failed" ? {
+    ...reportedUi,
+    title: "会话恢复失败",
+    detail: resumeError ?? "会话连接未完成，请重试。",
+    tone: "attention" as const,
+    backend: "恢复失败",
+    terminal: `上次：${reportedUi.terminal}`,
+    remote: "暂不可用",
+  } : {
     ...reportedUi,
     title: availability === "offline" ? "连接中断" : "终端状态待确认",
     detail: availability === "offline"

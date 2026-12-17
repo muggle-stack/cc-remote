@@ -1919,7 +1919,7 @@ def test_oversized_resume_prefers_shared_daemon_before_newer_private_core(
     asyncio.run(run())
 
 
-def test_oversized_desktop_openai_resume_prefers_shared_daemon_then_http_stdio(
+def test_oversized_desktop_resume_uses_native_provider_on_stdio_fallback(
         monkeypatch):
     async def run():
         manager = _Manager(["/managed/codex", "app-server", "proxy"])
@@ -1927,7 +1927,7 @@ def test_oversized_desktop_openai_resume_prefers_shared_daemon_then_http_stdio(
 
         async def spawn(*argv, **_kwargs):
             spawned.append(list(argv))
-            raise RuntimeError("captured HTTP fallback")
+            raise RuntimeError("captured stdio fallback")
 
         monkeypatch.setattr(
             handle_module, "_resolve_codex_bin", lambda: "/managed/codex")
@@ -1936,13 +1936,13 @@ def test_oversized_desktop_openai_resume_prefers_shared_daemon_then_http_stdio(
             lambda _bin, _sid: None,
         )
         monkeypatch.setattr(
-            handle_module, "_oversized_desktop_openai_resume_requires_http",
+            handle_module, "_is_oversized_desktop_openai_rollout",
             lambda _sid: True,
         )
         monkeypatch.setattr(
             handle_module.asyncio, "create_subprocess_exec", spawn)
 
-        with pytest.raises(RuntimeError, match="captured HTTP fallback"):
+        with pytest.raises(RuntimeError, match="captured stdio fallback"):
             await CodexHandle(
                 _Cfg(), daemon_mode="auto", daemon_manager=manager,
             ).connect(resume_id="oversized-thread", cwd="/tmp")
@@ -1954,8 +1954,7 @@ def test_oversized_desktop_openai_resume_prefers_shared_daemon_then_http_stdio(
         assert argv[:3] == [
             "/managed/codex", "app-server", "--stdio",
         ]
-        assert any(
-            item.endswith("supports_websockets=false") for item in argv)
+        assert not any("model_providers." in item for item in argv)
         assert manager.proxy_calls == 1
 
     asyncio.run(run())
@@ -2183,14 +2182,14 @@ def test_proxy_connect_exposes_shared_state_and_disconnect_keeps_manager(
     asyncio.run(run())
 
 
-def test_oversized_http_resume_keeps_shared_affinity_and_thread_local_provider(
+def test_oversized_desktop_resume_preserves_provider_on_shared_daemon(
         monkeypatch):
     async def run():
         nonce = b"0123456789abcdef"
         monkeypatch.setattr(handle_module.os, "urandom", lambda _size: nonce)
         monkeypatch.setattr(
             handle_module,
-            "_oversized_desktop_openai_resume_requires_http",
+            "_is_oversized_desktop_openai_rollout",
             lambda _sid: True,
         )
         monkeypatch.setattr(
@@ -2219,18 +2218,21 @@ def test_oversized_http_resume_keeps_shared_affinity_and_thread_local_provider(
 
         async def request(method, params=None):
             if method == "initialize":
-                return {"userAgent": "codex_cli_rs/0.147.0 (test)"}
+                return {"userAgent": "codex_cli_rs/0.177.3 (test)"}
             if method == "thread/resume":
                 resume_params.append(params)
+                if params.get("modelProvider", "openai") != "openai":
+                    raise handle_module.CodexAppServerError({
+                        "code": -32600,
+                        "message": "failed to load configuration: Cannot change this thread's "
+                                   "model provider from `openai` to `cc_remote_openai_http` on resume.",
+                    })
                 return {"thread": {"id": "oversized-thread"}}
             raise AssertionError(method)
 
         handle._read_loop = idle  # type: ignore[method-assign]
         handle._request = request  # type: ignore[method-assign]
         handle._notify = lambda *_args: asyncio.sleep(0)  # type: ignore[method-assign]
-        handle._restore_http_provider_state = (  # type: ignore[method-assign]
-            lambda **_kwargs: asyncio.sleep(0)
-        )
         await handle.connect(resume_id="oversized-thread", cwd="/tmp")
 
         assert spawned == [["/managed/codex", "app-server", "proxy"]]
@@ -2239,16 +2241,12 @@ def test_oversized_http_resume_keeps_shared_affinity_and_thread_local_provider(
         expected_resume = {
             "threadId": "oversized-thread",
             "cwd": "/tmp",
-            "modelProvider": handle_module._OPENAI_HTTP_RESUME_PROVIDER_ID,
-            "config": handle_module._openai_http_resume_thread_config(),
             "excludeTurns": True,
         }
         assert resume_params == [expected_resume]
         await handle.disconnect()
 
-        # Reconnecting an already-shared thread must retain its HTTP transport
-        # override while remaining on the shared daemon.  Shared affinity only
-        # disables the private-core fallback, not HTTP-provider detection.
+        # Rejoining retains the original provider and the shared daemon.
         await handle.connect(resume_id="oversized-thread", cwd="/tmp")
         assert spawned == [
             ["/managed/codex", "app-server", "proxy"],

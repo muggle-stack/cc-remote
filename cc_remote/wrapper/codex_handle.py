@@ -156,8 +156,7 @@ _THREAD_REVERT_MIN_VERSION = (0, 154, 0)
 # sessions keep the shared daemon and its CLI <-> Remote live channel.
 _OVERSIZED_RESUME_PRIVATE_CORE_MIN_BYTES = 256 * 1024 * 1024
 _ROLLOUT_SESSION_META_MAX_BYTES = 1024 * 1024
-_OPENAI_HTTP_RESUME_PROVIDER_ID = HTTP_COMPAT_PROVIDER_ID
-_OPENAI_HTTP_RESUME_BASE_URL = "https://chatgpt.com/backend-api/codex"
+_OPENAI_HTTP_BASE_URL = "https://chatgpt.com/backend-api/codex"
 _CODEX_DESKTOP_BIN_CANDIDATES = (
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
@@ -359,7 +358,8 @@ class CodexAppServerError(RuntimeError):
         self.error = error
         self.code = error.get("code") if isinstance(error, dict) else None
         data = error.get("data") if isinstance(error, dict) else None
-        self.model_provider_mismatch = model_provider_mismatch(self.code, data)
+        message = error.get("message") if isinstance(error, dict) else None
+        self.model_provider_mismatch = model_provider_mismatch(self.code, data, message)
         self.codex_error_info = (
             data.get("codexErrorInfo")
             if isinstance(data, dict)
@@ -1291,10 +1291,10 @@ def _newer_private_core_for_oversized_resume(
     return best_path
 
 
-def _oversized_desktop_openai_resume_requires_http(
+def _is_oversized_desktop_openai_rollout(
     resume_id: Optional[str], codex_home: Optional[str] = None,
 ) -> bool:
-    """Use Codex's official Responses HTTP path for one pathological resume.
+    """Identify the Desktop context eligible for an HTTP-only ephemeral fork.
 
     Some very large Codex Desktop rollouts contain many compact records whose
     effective replacement history still includes embedded images.  The native
@@ -1303,10 +1303,8 @@ def _oversized_desktop_openai_resume_requires_http(
     back to HTTPS.  That turns a valid request into minutes of apparent Remote
     failure.
 
-    Keep the workaround deliberately narrow: only an oversized rollout whose
-    immutable first ``session_meta`` says it was created by Codex Desktop and
-    uses the built-in ``openai`` provider.  CLI/shared-daemon sessions and every
-    custom provider retain their native transport and live-channel semantics.
+    Only a new ephemeral fork can use the HTTP alias. A resumed thread keeps
+    its original provider and relies on Codex's native transport fallback.
     """
     if not resume_id:
         return False
@@ -1343,31 +1341,31 @@ def _oversized_desktop_openai_resume_requires_http(
     )
 
 
-def _append_openai_http_resume_provider(argv: list[str]) -> None:
+def _append_openai_http_fork_provider(argv: list[str]) -> None:
     """Register a private, process-local alias for official OpenAI HTTP."""
-    provider = f"model_providers.{_OPENAI_HTTP_RESUME_PROVIDER_ID}"
+    provider = f"model_providers.{HTTP_COMPAT_PROVIDER_ID}"
     argv.extend([
         "-c", f'{provider}.name="cc-remote OpenAI HTTP"',
-        "-c", f'{provider}.base_url={json.dumps(_OPENAI_HTTP_RESUME_BASE_URL)}',
+        "-c", f'{provider}.base_url={json.dumps(_OPENAI_HTTP_BASE_URL)}',
         "-c", f'{provider}.wire_api="responses"',
         "-c", f"{provider}.requires_openai_auth=true",
         "-c", f"{provider}.supports_websockets=false",
     ])
 
 
-def _openai_http_resume_thread_config() -> dict[str, Any]:
-    """Register the HTTP compatibility alias in one thread configuration.
+def _openai_http_fork_config() -> dict[str, Any]:
+    """Register the HTTP compatibility alias for a new ephemeral fork.
 
-    ``thread/resume.config`` is evaluated by the app-server which owns the
-    thread.  Supplying the alias there lets a shared daemon select official
+    ``thread/fork.config`` is evaluated by the app-server which owns the
+    parent. Supplying the alias there lets a shared daemon select official
     Responses HTTP without writing the user's config.toml or starting a second
     independently writable app-server.
     """
     return {
         "model_providers": {
-            _OPENAI_HTTP_RESUME_PROVIDER_ID: {
+            HTTP_COMPAT_PROVIDER_ID: {
                 "name": "cc-remote OpenAI HTTP",
-                "base_url": _OPENAI_HTTP_RESUME_BASE_URL,
+                "base_url": _OPENAI_HTTP_BASE_URL,
                 "wire_api": "responses",
                 "requires_openai_auth": True,
                 "supports_websockets": False,
@@ -1377,13 +1375,13 @@ def _openai_http_resume_thread_config() -> dict[str, Any]:
 
 
 def _code_thread_config(
-    *, http_only_resume: bool, web_search: Optional[str],
+    *, web_search: Optional[str], http_only_fork: bool = False,
     artifact_scope: CodexArtifactScope | None = None,
 ) -> Optional[dict[str, Any]]:
     """Compose independent Code-time overrides without losing either one."""
     config: dict[str, Any] = {}
-    if http_only_resume:
-        config.update(_openai_http_resume_thread_config())
+    if http_only_fork:
+        config.update(_openai_http_fork_config())
     if web_search:
         config["web_search"] = web_search
     if artifact_scope is not None:
@@ -2148,14 +2146,10 @@ class CodexHandle:
         # version-probes subprocesses on first call; keep it off the event loop.
         codex_bin = await asyncio.to_thread(_resolve_codex_bin)
         private_core = None
-        http_only_resume = False
-        if not self.work_mode:
-            http_only_resume = await asyncio.to_thread(
-                _oversized_desktop_openai_resume_requires_http,
-                resume_id,
-            ) if self.codex_home is None else await asyncio.to_thread(
-                _oversized_desktop_openai_resume_requires_http,
-                resume_id, self.codex_home,
+        http_only_fork = False
+        if fork and not self.work_mode:
+            http_only_fork = await asyncio.to_thread(
+                _is_oversized_desktop_openai_rollout, resume_id, self.codex_home,
             )
         if not self.work_mode and not self._daemon_proxy_established:
             private_core = await asyncio.to_thread(
@@ -2172,15 +2166,15 @@ class CodexHandle:
         # choosing it before probing the daemon would split terminal and Web
         # into two independently writable app-servers for every large thread.
         stdio_codex_bin = private_core or codex_bin
-        self._http_provider_root_id = resume_id if http_only_resume else None
-        if http_only_resume:
+        self._http_provider_root_id = resume_id if http_only_fork else None
+        if http_only_fork:
             self._http_provider_repair_stop.clear()
         child_env = _profile_codex_env(codex_bin, self.codex_home)
         stdio_argv = [stdio_codex_bin, "app-server", "--stdio"]
-        if http_only_resume:
-            _append_openai_http_resume_provider(stdio_argv)
+        if http_only_fork:
+            _append_openai_http_fork_provider(stdio_argv)
             log.info(
-                "oversized Codex Desktop resume uses official HTTP transport",
+                "oversized Codex Desktop fork uses official HTTP transport",
                 thread_id=resume_id,
             )
         if self.work_mode:
@@ -2411,7 +2405,7 @@ class CodexHandle:
                 if self.permission_profile:
                     fork_params["permissions"] = self.permission_profile
                 code_config = _code_thread_config(
-                    http_only_resume=http_only_resume,
+                    http_only_fork=http_only_fork,
                     web_search=(
                         None if self.work_mode else self.web_search_override
                     ),
@@ -2419,9 +2413,9 @@ class CodexHandle:
                 )
                 if code_config is not None:
                     fork_params["config"] = code_config
-                if http_only_resume:
+                if http_only_fork:
                     fork_params["modelProvider"] = (
-                        _OPENAI_HTTP_RESUME_PROVIDER_ID)
+                        HTTP_COMPAT_PROVIDER_ID)
                 if self.work_mode:
                     fork_params.update({
                         "baseInstructions": WORK_BASE_INSTRUCTIONS,
@@ -2471,9 +2465,8 @@ class CodexHandle:
                         resume_params["serviceTier"] = self.service_tier
                     if preserve_permission_profile and preserved_profile:
                         resume_params["permissions"] = preserved_profile
-                if http_only_resume:
-                    resume_params["modelProvider"] = (
-                        _OPENAI_HTTP_RESUME_PROVIDER_ID)
+                # Native resume restores the saved provider. The custom HTTP
+                # alias is a different provider and would reject this resume.
                 if self.work_mode:
                     resume_params.update({
                         "baseInstructions": WORK_BASE_INSTRUCTIONS,
@@ -2485,7 +2478,6 @@ class CodexHandle:
                     })
                 else:
                     code_config = _code_thread_config(
-                        http_only_resume=http_only_resume,
                         web_search=self.web_search_override,
                         artifact_scope=artifact_scope,
                     )
@@ -2542,7 +2534,7 @@ class CodexHandle:
                     params["permissions"] = self.permission_profile
                 if not self.work_mode:
                     code_config = _code_thread_config(
-                        http_only_resume=False, web_search=self.web_search_override,
+                        web_search=self.web_search_override,
                         artifact_scope=artifact_scope,
                     )
                     if code_config is not None:
@@ -2561,7 +2553,7 @@ class CodexHandle:
                 bound_thread_id = self.thread_id
             if not self.thread_id:
                 raise RuntimeError("codex app-server did not return a thread id")
-            if http_only_resume:
+            if http_only_fork:
                 await self._restore_http_provider_state(strict=True)
             if isinstance(res, dict):
                 authoritative = res
@@ -2572,7 +2564,7 @@ class CodexHandle:
                     authoritative = dict(res)
                     authoritative.pop("reasoningEffort", None)
                 self._apply_thread_settings(authoritative)
-                if http_only_resume:
+                if http_only_fork:
                     self.model_provider = "openai"
                 if resume_id and not fork and preserve_controls:
                     # Some generations echo config-derived defaults even when
