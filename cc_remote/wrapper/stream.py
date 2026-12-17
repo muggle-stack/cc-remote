@@ -14,6 +14,7 @@ import difflib
 import json
 import os
 import re
+import sqlite3
 import stat
 import time
 import uuid
@@ -31,6 +32,7 @@ from claude_agent_sdk.types import (
 )
 
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
+from cc_remote.wrapper.history_store import history_prefix_samples
 from cc_remote.wrapper.history_metrics import history_stage
 from cc_remote.claude_paths import claude_projects_dir
 from cc_remote.claude_steering import is_interrupted_user_content
@@ -2041,6 +2043,8 @@ def _transcript_graph_index(
     rows: dict[str, tuple[object, ...]] = {}
     leaf: str | None = None
     queued: set[tuple[int, str]] = set()
+    indexed = None
+    busy = False
     if index_store is not None:
         try:
             indexed = index_store.get_claude_compact_index(
@@ -2050,10 +2054,19 @@ def _transcript_graph_index(
                 max_entries=_MAX_TRANSCRIPT_CHAIN_ENTRIES,
                 visible_user=_compact_user_cursor,
             )
+        except sqlite3.OperationalError as exc:
+            # A busy cache must not switch a compacted conversation to the
+            # SDK's post-compact suffix. Use the bounded metadata scan below
+            # for this snapshot only, retaining the index's strict tail checks.
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return None
+            busy = True
         except Exception:
-            indexed = None
-        if indexed is None:
             return None
+        if indexed is None and not busy:
+            return None
+    if indexed is not None:
         rows = indexed.rows
         leaf = indexed.leaf
         queued = set(indexed.queued_notifications)
@@ -2066,6 +2079,11 @@ def _transcript_graph_index(
                     int(snapshot_size) if snapshot_size is not None
                     else int(stat.st_size),
                 )
+                if busy:
+                    if snapshot_size is not None and stat.st_size < snapshot_size:
+                        return None
+                    prefix = history_prefix_samples(source, target_size)
+                    source.seek(0)
                 while source.tell() < target_size:
                     remaining = target_size - source.tell()
                     if remaining <= 0:
@@ -2079,6 +2097,8 @@ def _transcript_graph_index(
                         or (source.tell() == target_size
                             and len(line) <= record_limit)
                     if not complete:
+                        if busy:
+                            return None
                         while (line and not line.endswith(b"\n")
                                and source.tell() < target_size):
                             line = source.readline(min(
@@ -2087,6 +2107,8 @@ def _transcript_graph_index(
                     try:
                         row = json.loads(line)
                     except Exception:
+                        if busy and not line.endswith(b"\n"):
+                            return None
                         continue
                     if not isinstance(row, dict):
                         continue
@@ -2121,6 +2143,12 @@ def _transcript_graph_index(
                     )
                     if row.get("isSidechain") is not True:
                         leaf = uid
+                if busy:
+                    current = os.stat(source_path)
+                    if (source.tell() != target_size or current.st_size < target_size
+                            or not os.path.samestat(stat, current)
+                            or history_prefix_samples(source, target_size) != prefix):
+                        return None
         except OSError:
             return None
     if not leaf:

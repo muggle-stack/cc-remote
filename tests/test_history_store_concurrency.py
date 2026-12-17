@@ -178,6 +178,81 @@ def test_small_old_snapshot_keeps_larger_compact_index(tmp_path):
         assert connection.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == 2
 
 
+def test_compact_snapshot_can_read_through_an_unrelated_writer(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    path.write_text(_row("first") + _row("second"))
+    writer = HistoryIndexStore(tmp_path / "state")
+    assert _index(writer, path).leaf == "second"
+    reader = HistoryIndexStore(tmp_path / "state")
+    with writer._connect(write=True):
+        assert _index(reader, path).leaf == "second"
+        prefix = reader.get_claude_compact_index(
+            str(path), snapshot_size=len(_row("first")), max_record_bytes=1024,
+            max_entries=20, visible_user=lambda row: True,
+        )
+        assert prefix.leaf == "first"
+
+
+def test_busy_compact_cache_keeps_bounded_claude_ancestry(tmp_path, monkeypatch):
+    from cc_remote.wrapper.stream import _transcript_graph_index, transcript_compact_history_page
+
+    path = tmp_path / "transcript.jsonl"
+    rows = [
+        {"uuid": "photo", "type": "user", "isSidechain": False, "message": {"role": "user",
+         "content": [{"type": "image", "source": {
+             "type": "base64", "media_type": "image/png", "data": "AAAA"}}]}},
+        {"uuid": "compact", "type": "system", "subtype": "compact_boundary",
+         "logicalParentUuid": "photo", "isSidechain": False},
+        {"uuid": "tool", "type": "assistant", "parentUuid": "compact", "isSidechain": False,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "result"}]}},
+    ]
+    data = "".join(json.dumps(row) + "\n" for row in rows)
+    path.write_text(data + _row("next"))
+    store = HistoryIndexStore(tmp_path / "state")
+    options = dict(snapshot_size=len(data), max_record_bytes=1024)
+    expected = _transcript_graph_index(str(path), **options)
+    assert expected[0] == "tool" and "photo" in expected[1] and "next" not in expected[1]
+
+    def read_page():
+        return transcript_compact_history_page(
+            "claude-session", path=str(path), index_store=store, **options,
+        )
+
+    # A cold reader cannot publish the new graph until this writer exits.
+    # The bounded source read must finish while the writer still holds it.
+    with ThreadPoolExecutor(1) as pool:
+        with store._connect(write=True):
+            page = pool.submit(read_page).result(timeout=3)
+    assert page is not None
+    assert [message.uuid for message in page.messages] == ["photo", "compact", "tool"]
+    with store._connect() as connection:
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert not connection.execute("SELECT 1 FROM claude_compact_sources").fetchone()
+    assert _transcript_graph_index(str(path), index_store=store, **options) == expected
+
+    def locked(*args, **kwargs):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    monkeypatch.setattr(store, "get_claude_compact_index", locked)
+    assert _transcript_graph_index(str(path), index_store=store, **options) == expected
+    path.write_text(data[:-1])
+    assert _transcript_graph_index(str(path), index_store=store, **options) is None
+    for suffix in ('{"type":', _row("x" * 2048)):
+        path.write_text(data + suffix)
+        assert _transcript_graph_index(str(path), index_store=store, max_record_bytes=1024) is None
+    path.write_text(data)
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("unrelated error")
+
+    monkeypatch.setattr(store, "get_claude_compact_index", broken)
+    assert _transcript_graph_index(str(path), index_store=store, **options) is None
+    monkeypatch.setattr(store, "get_claude_compact_index", lambda *a, **k: None)
+    assert _transcript_graph_index(str(path), index_store=store, **options) is None
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_compact_scan_does_not_publish_offsets_after_source_rewrite(tmp_path, replace):
     path = tmp_path / "transcript.jsonl"

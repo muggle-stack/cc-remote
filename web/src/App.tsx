@@ -1095,8 +1095,10 @@ export default function App() {
   }, []);
   const readTurnNavigationIndex = useCallback(async (source: TurnNavigationSource, before: string) =>
     (await requestTurnNavigation(source, before)).index, [requestTurnNavigation]);
-  const readNavigationArchive = useCallback(async (source: TurnNavigationSource, before: string) =>
-    (await requestTurnNavigation(source, before, undefined, true)).archive ?? null, [requestTurnNavigation]);
+  const readNavigationArchive = useCallback(async (source: TurnNavigationSource, before: string) => {
+    const result = await requestTurnNavigation(source, before, undefined, true);
+    return result.index.status === "unsupported" ? "unsupported" as const : result.archive ?? null;
+  }, [requestTurnNavigation]);
   const readTurnNavigationPage = useCallback((
     source: TurnNavigationSource, before: string, limit?: number,
   ): Promise<History | null> => {
@@ -1597,14 +1599,16 @@ export default function App() {
     : [...rt.turns, ...historyView.turns]), [completeTurns, historyView.turns, rt.turns]);
   const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
   const memoizedMarks = useRef(new WeakMap<Turn, TurnNavigationMark | null>());
-  const archiveMarks = useMemo(() => completeTurns?.flatMap(turn => {
+  const retainNavigation = navigationArchive.retained && historyView.turns === archiveTurns;
+  const navigationTurns = retainNavigation ? archiveTurns : completeTurns;
+  const archiveMarks = useMemo(() => navigationTurns?.flatMap(turn => {
     let mark = memoizedMarks.current.get(turn);
     if (mark === undefined) {
       mark = turnNavigationMark(turn, null);
       memoizedMarks.current.set(turn, mark);
     }
     return mark ?? [];
-  }), [completeTurns]);
+  }), [navigationTurns]);
   const turnNavigation = useTurnNavigation(turnNavigationSource,
     rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current,
     readTurnNavigationPage, readTurnNavigationIndex,
@@ -1617,6 +1621,7 @@ export default function App() {
   const navigationReady = !!archiveMarks && archiveMarks.length > 1;
   const turnNavigationStatus = appearance.turnNavigation && visibleParentSid && !visibleParentSid.startsWith("tmp-")
     ? navigationArchive.failed ? "历史索引读取失败"
+      : retainNavigation ? "正在补全历史索引"
       : navigationReady ? undefined
       : navigationDevice && !archiveSupported ? "请更新此设备的 Wrapper"
       : archiveMarks || (rt.historyHeadKnown && !rt.turns.length) ? "此会话的可导航问答不足两轮"
@@ -5512,7 +5517,7 @@ export default function App() {
   }, [turnNavigationKey, historyView.viewId, historyView.turns]);
   const toggleNavigationPin = async (mark: TurnNavigationMark) => {
     if (turnNavigationKeyRef.current !== turnNavigationKey) return;
-    const turn = completeTurns?.find(candidate => candidate.id === mark.id);
+    const turn = navigationTurns?.find(candidate => candidate.id === mark.id);
     if (!turn || !await turnPins.toggle(turn)) {
       dispatch({ type: "command_error", detail: "无法保存置顶问答，请重试。" });
     }
@@ -7395,6 +7400,7 @@ export default function App() {
               completeArchive={!!completeTurns && !navigationArchive.restoring}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationKey,
+                retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {
                   if (turnNavigationKeyRef.current === turnNavigationKey) {

@@ -265,7 +265,7 @@ class ClaudeCompactChainIndex:
     indexed_size: int
 
 
-def _prefix_samples(source, size: int) -> tuple[str, str]:
+def history_prefix_samples(source, size: int) -> tuple[str, str]:
     sample_size = min(max(0, int(size)), _FINGERPRINT_SAMPLE_BYTES)
     if sample_size == 0:
         empty = hashlib.sha256(b"").hexdigest()
@@ -1987,7 +1987,7 @@ class HistoryIndexStore:
                     or int(stat.st_size) < indexed_size
                 )
                 if not rebuild:
-                    head, tail = _prefix_samples(source, indexed_size)
+                    head, tail = history_prefix_samples(source, indexed_size)
                     rebuild = (
                         head != state["source_head_sha256"]
                         or tail != state["source_tail_sha256"]
@@ -1999,7 +1999,7 @@ class HistoryIndexStore:
             # Parsing a cold/replaced transcript can take seconds. Keep file
             # I/O and JSON decoding outside the database writer transaction.
             sampled_size = max(target_size, indexed_size)
-            scan_samples = _prefix_samples(source, sampled_size)
+            scan_samples = history_prefix_samples(source, sampled_size)
             new_records: list[tuple[object, ...]] = []
             new_queue: list[tuple[object, ...]] = []
             scan_offset = indexed_size
@@ -2070,7 +2070,7 @@ class HistoryIndexStore:
                     ))
                 scan_complete = scan_offset >= target_size
             indexed_size = max(indexed_size, scan_offset)
-            if _prefix_samples(source, sampled_size) != scan_samples:
+            if history_prefix_samples(source, sampled_size) != scan_samples:
                 return None
             try:
                 current_stat = os.stat(resolved)
@@ -2079,8 +2079,77 @@ class HistoryIndexStore:
             if (current_stat.st_dev != device or current_stat.st_ino != inode
                     or current_stat.st_size < sampled_size):
                 return None
-            head, tail = _prefix_samples(source, indexed_size)
-            with self._connect(write=True) as connection:
+            head, tail = history_prefix_samples(source, indexed_size)
+
+            # An unchanged snapshot (including older pagination) needs no
+            # writer. Release a publishing writer before materializing the
+            # entire graph, then verify the exact prefix in one WAL snapshot.
+            def read_snapshot() -> ClaudeCompactChainIndex | None:
+                with self._connect() as connection:
+                    connection.execute("BEGIN")
+                    published = connection.execute(
+                        """
+                        SELECT 1 FROM claude_compact_sources
+                        WHERE source_path=? AND source_device=? AND source_inode=?
+                          AND indexed_size=? AND source_head_sha256=? AND source_tail_sha256=?
+                        """,
+                        (resolved, device, inode, indexed_size, head, tail),
+                    ).fetchone()
+                    if published is None:
+                        raise _CompactIndexChanged
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM claude_compact_records
+                        WHERE source_path=? AND source_device=? AND source_inode=?
+                          AND source_offset + record_bytes <= ?
+                        ORDER BY source_offset
+                        """,
+                        (resolved, device, inode, min(target_size, indexed_size)),
+                    ).fetchall()
+                    if len(rows) > bounded_entries:
+                        return None
+                    queued = connection.execute(
+                        """
+                        SELECT content_length, content_sha256
+                        FROM claude_compact_queue
+                        WHERE source_path=? AND source_device=? AND source_inode=?
+                        """,
+                        (resolved, device, inode),
+                    ).fetchall()
+                leaf = next((str(row["uuid"]) for row in reversed(rows)
+                             if row["is_sidechain"] != 1), None)
+                if leaf is None:
+                    return None
+                metadata = {
+                    str(row["uuid"]): (
+                        row["row_type"], row["subtype"], row["parent_uuid"],
+                        row["logical_parent_uuid"],
+                        (True if row["is_sidechain"] == 1 else False
+                         if row["is_sidechain"] == 0 else None),
+                        int(row["source_offset"]), bool(row["visible_user"]),
+                        int(row["record_bytes"]),
+                        row["public_user_id"],
+                    )
+                    for row in rows
+                }
+                return ClaudeCompactChainIndex(
+                    leaf=leaf,
+                    rows=metadata,
+                    queued_notifications=frozenset(
+                        (int(row["content_length"]), str(row["content_sha256"]))
+                        for row in queued
+                    ),
+                    indexed_size=indexed_size,
+                )
+
+            if not rebuild and not scan_needed:
+                return read_snapshot()
+            with self._connect() as connection:
+                # Publishing this rebuildable cache is optional. If another
+                # writer is busy, let the caller read the bounded graph from
+                # source promptly. Keep the normal timeout for all other writes.
+                connection.execute("PRAGMA busy_timeout=250")
+                connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
                     "SELECT * FROM claude_compact_sources WHERE source_path=?",
                     (resolved,),
@@ -2192,41 +2261,6 @@ class HistoryIndexStore:
                 # suffix did not exist.
                 if not scan_complete:
                     return None
-                rows = connection.execute(
-                    """
-                    SELECT * FROM claude_compact_records
-                    WHERE source_path=? AND source_device=? AND source_inode=?
-                      AND source_offset + record_bytes <= ?
-                    ORDER BY source_offset
-                    """,
-                    (resolved, device, inode, min(target_size, indexed_size)),
-                ).fetchall()
-                if len(rows) > bounded_entries:
-                    return None
-                queued = connection.execute(
-                    """
-                    SELECT content_length, content_sha256
-                    FROM claude_compact_queue
-                    WHERE source_path=? AND source_device=? AND source_inode=?
-                    """,
-                    (resolved, device, inode),
-                ).fetchall()
-                leaf = next((str(row["uuid"]) for row in reversed(rows)
-                             if row["is_sidechain"] != 1), None)
-                if leaf is None:
-                    return None
-                metadata = {
-                    str(row["uuid"]): (
-                        row["row_type"], row["subtype"], row["parent_uuid"],
-                        row["logical_parent_uuid"],
-                        (True if row["is_sidechain"] == 1 else False
-                         if row["is_sidechain"] == 0 else None),
-                        int(row["source_offset"]), bool(row["visible_user"]),
-                        int(row["record_bytes"]),
-                        row["public_user_id"],
-                    )
-                    for row in rows
-                }
                 stale_sources = connection.execute(
                     """
                     SELECT source_path FROM claude_compact_sources
@@ -2248,15 +2282,7 @@ class HistoryIndexStore:
                         "DELETE FROM claude_compact_sources WHERE source_path=?",
                         (stale_path,),
                     )
-                return ClaudeCompactChainIndex(
-                    leaf=leaf,
-                    rows=metadata,
-                    queued_notifications=frozenset(
-                        (int(row["content_length"]), str(row["content_sha256"]))
-                        for row in queued
-                    ),
-                    indexed_size=indexed_size,
-                )
+            return read_snapshot()
 
     def get_page(
         self,
