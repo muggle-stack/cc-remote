@@ -49,7 +49,8 @@ import {
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
   mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
-  restoreCachedTurnDetails, restoreObservedLiveTurnDetails, restoreTurnInterruptionCauses,
+  restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
+  restoreTurnInterruptionCauses,
 } from "./history-merge";
 import { reconcileBoundCompactionOrphanDetailed } from "./compaction-orphans.ts";
 import {
@@ -4742,6 +4743,9 @@ function reduceEvent(
         // Every first page is authoritative for completed turns. Merge only the
         // genuinely unfinished local tail; arbitrary completed cache rows may
         // have been removed by rollback while this browser was offline.
+        if (isClaudeHistory && preserveStableHeadHistory && !e.reset && e.detail === "summary") {
+          built.turns = restoreClaudeHeadOwner(built.turns, base.historyHeadTurns);
+        }
         const cached = new Set(base.hydratedCacheTurnIds);
         const unfinished = unfinishedLiveTail(
           base.turns, base.hydratedCacheTurnIds);

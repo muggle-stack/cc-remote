@@ -672,6 +672,54 @@ try {
   } as ServerEvent);
 
   {
+    const sid = "claude-compacted-image";
+    const image: Turn = {
+      id: "photo", checkpointId: "photo", clientMsgId: "upload", forkPointId: "tool",
+      prompt: "", ts: 1000, doneTs: 9000, done: true, blocks: [], detailEventCount: 3,
+      imageRefs: [{ image_id: "img-photo", media_type: "image/png", width: 64, height: 64, byte_size: 128 }],
+    };
+    const steer: Turn = { id: "steer", prompt: "continue", ts: 2000, done: false, blocks: [] };
+    const fragment: Turn = { id: "tool", forkPointId: "tool", prompt: "", ts: 8000,
+      doneTs: 9000, done: true, blocks: [], detailEventCount: 2 };
+    const full = [{ id: "first", prompt: "old", done: true, ts: 100, blocks: [] }, image, steer];
+    const initial = { ...initialState, focusedSid: sid,
+      sessions: [{ session_id: sid, engine: "claude" }],
+      runtimes: { [sid]: { ...createRuntime(), state: "running" } } };
+    const page = (turns: Turn[], build_seq: number, revision = "r1") => event({
+      type: "history", sid, session_id: sid, authoritative: true, revision,
+      generation: "w1", detail: "summary", in_progress: true, has_more: true,
+      events: [], turns, build_seq, oldest_id: turns[0].id, newest_id: "steer", live_seq: 7,
+    });
+    const loaded = reduce(initial, { type: "event", event: page(full, 1) });
+    let state = loaded;
+    const { mergeNavigationArchive } = await reducerHarness.ssrLoadModule("/src/use-turn-navigation.ts");
+    for (const [i, rows] of [[fragment, steer], [fragment, steer], full].entries()) {
+      state = reduce(state, { type: "event", event: page(rows, i + 2) });
+      const rt = state.runtimes[sid];
+      assert.deepEqual(rt.historyHeadTurns.slice(-2).map((t: Turn) => t.id), ["photo", "steer"]);
+      for (const view of [rt.turns, mergeNavigationArchive(full, rt.turns, rt.historyHeadTurns)]) {
+        assert.deepEqual(view.map((t: Turn) => t.historyTurnId ?? t.id), ["first", "photo", "steer"]);
+        assert.deepEqual(view[1].imageRefs, image.imageRefs);
+        assert.equal(view[1].ts, image.ts);
+        assert.equal(view[1].detailEventCount, 3);
+      }
+    }
+    const reset = reduce(loaded, { type: "event", event: page([fragment, steer], 2, "r2") });
+    assert.equal(reset.runtimes[sid].historyHeadTurns[0].id, "tool");
+    const another = { ...fragment, prompt: "another input", clientMsgId: "different" };
+    const separate = reduce(loaded, { type: "event", event: page([another, steer], 2) });
+    assert.equal(separate.runtimes[sid].historyHeadTurns[0].id, "tool");
+    const poisoned = { ...image, historyTurnId: "tool", ts: fragment.ts };
+    const [repaired] = mergeInitialHistory([image], [poisoned]);
+    assert.equal(repaired.historyTurnId ?? repaired.id, image.id);
+    const ambiguous = reduce(initial, { type: "event", event: page([
+      image, { ...steer, forkPointId: "tool" },
+    ], 1) });
+    const unproven = reduce(ambiguous, { type: "event", event: page([fragment, steer], 2) });
+    assert.equal(unproven.runtimes[sid].historyHeadTurns[0].id, "tool");
+  }
+
+  {
     const sid = "codex-steer-recovery";
     const generation = "steer-generation";
     const revision = "steer-revision";
