@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
+import { deviceInstallCommand } from "../src/device-install.ts";
 import { AppUpdateClient, appUpdateFeedback, cleanupNotice, currentUpdateJob, newerVersion, parseAppUpdate, parseUpdateJob,
   UpdateIntentStore, updateReason, releaseHighlights, parseUpdateReceipt, preferServerUpdate } from "../src/app-updates.ts";
+
+const template = "bash install.sh @ARGS@";
+assert.equal(deviceInstallCommand(template, "https://relay.example:8443", false),
+  "bash install.sh wrapper --relay 'https://relay.example:8443'");
+assert.equal(deviceInstallCommand(template, "http://localhost:8765", true),
+  "python -m cc_remote.device pair 'http://localhost:8765'");
+for (const origin of ["https://bad.example/'", "https://a'b.example", "http://example.test",
+  "https://me:secret@example.test", "https://$(id)", "https://example.test?token=secret", "file:///tmp/a"]) {
+  assert.equal(deviceInstallCommand(template, origin, false), "");
+}
 
 assert(newerVersion("5.10.0", "5.9.99"));
 const legacy = { managed: false, enabled: false, reason: "update_failed", current: null, online: true, job: null };

@@ -192,6 +192,6 @@ bash "$bundle/deploy/setup-vps.sh" "$domain" "$bundle"
 
 echo
 echo "Relay installed. Open https://$domain/ and log in."
-echo "Then open Devices, create a one-time pairing code, and run the"
-echo "wrapper installer on the Mac or Linux machine that hosts Claude/Codex."
+echo "打开设备中心 → 添加设备。复制安装命令到运行 Codex 或 Claude 的电脑。"
+echo "等电脑提示输入时，再点击「生成配对码」。"
 echo "Updates: cc-remote update (check only: cc-remote update --check)"

@@ -3141,6 +3141,49 @@ test("device return paints only authorized content after initial device discover
     .toEqual(["layout-machine"]);
 });
 
+test("device onboarding keeps installation separate from a short-lived pairing code", async ({ page }) => {
+  await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  const code = "AAAAA-BBBBB-CCCCC-DDDDD";
+  let requests = 0;
+  const expires = Math.floor(Date.now() / 1000) + 600;
+  await page.route("**/api/devices", route => route.fulfill({ json: {
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true }],
+    public_origin: "https://relay.example", pairing: { enabled: requests > 0, expires_at: requests ? expires : null },
+  } }));
+  await page.route("**/api/devices/pairing", route => {
+    requests++;
+    return route.fulfill({ json: { code, expires_at: expires } });
+  });
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: async (text: string) => { document.body.dataset.copied = text; } },
+  }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "设备中心", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "设备中心" });
+  await sheet.getByRole("button", { name: "添加设备" }).click();
+  const copy = sheet.getByRole("button", { name: "复制安装命令" });
+  await copy.click();
+  const command = await page.locator("body").getAttribute("data-copied");
+  expect(command).toContain("wrapper --relay 'https://relay.example'");
+  expect(command).toContain("sha256sum -c -");
+  expect(command).not.toMatch(/--pair|@ARGS@|@SHA256@|@VERSION@|python -m/);
+  expect(requests).toBe(0);
+  await sheet.getByRole("button", { name: "查看命令" }).click();
+  await expect(sheet.locator(".device-install-script")).toHaveText(command!);
+  await sheet.getByRole("button", { name: "生成配对码" }).click();
+  await expect(sheet.getByText(code)).toBeVisible();
+  await expect(sheet.locator(".device-install-script")).not.toContainText(code);
+  await sheet.getByRole("button", { name: "复制配对码" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", code);
+  await sheet.getByRole("button", { name: "重新生成配对码" }).click();
+  await expect.poll(() => requests).toBe(2);
+  await sheet.getByRole("button", { name: "源码环境" }).click();
+  await sheet.getByRole("button", { name: "复制配对命令" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", "python -m cc_remote.device pair 'https://relay.example'");
+  expect(requests).toBe(2);
+  expect(await sheet.locator(".device-body").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
 for (const engine of ["claude", "codex", "dsh"] as const) {
   test(`device switching retains isolated instant session cache for ${engine}`, async ({ page }) => {
     let holdFirstDevice = false;

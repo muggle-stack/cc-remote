@@ -22,11 +22,15 @@ function hashTree(path: string) {
 }
 hashTree("src");
 hashTree("public");
+for (const path of ["../deploy/install-command.sh.in", "../deploy/install.sh"]) hashInput(path);
 for (const path of ["index.html", "package-lock.json", "vite.config.ts", "tsconfig.app.json"]) hashInput(path);
 const webBuild = {
   ...JSON.parse(readFileSync(join(root, "public/cc-remote-build.json"), "utf8")),
   build_id: digest.digest("hex"),
 };
+const installerHash = createHash("sha256").update(readFileSync(join(root, "../deploy/install.sh"))).digest("hex");
+const installCommand = readFileSync(join(root, "../deploy/install-command.sh.in"), "utf8")
+  .replaceAll("@SHA256@", installerHash).replaceAll("@VERSION@", webBuild.version).trim();
 const pdfjsRoot = join(root, "node_modules/pdfjs-dist");
 const { version: pdfjsVersion } = JSON.parse(readFileSync(join(pdfjsRoot, "package.json"), "utf8"));
 
@@ -34,7 +38,10 @@ const { version: pdfjsVersion } = JSON.parse(readFileSync(join(pdfjsRoot, "packa
 // WebSocket (and we avoid CORS). Production: the relay serves the built
 // web/dist on the same origin, so /ws is same-origin naturally.
 export default defineConfig({
-  define: { __CC_REMOTE_WEB_BUILD__: JSON.stringify(webBuild) },
+  define: {
+    __CC_REMOTE_WEB_BUILD__: JSON.stringify(webBuild),
+    __CC_REMOTE_INSTALL_COMMAND__: JSON.stringify(installCommand),
+  },
   plugins: [react(), {
     name: "cc-remote-build-identity",
     writeBundle(options) {

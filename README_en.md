@@ -15,11 +15,11 @@ answer a question or steer the task, then return to the same conversation.
 Model authentication, provider configuration and tool execution remain with the
 local engine. cc-remote does not proxy model APIs.
 
-**We recommend the latest stable Release for regular use.** Follow the
-[Release installation guide](docs/installation_en.md#release-install) for your first setup,
-then run `cc-remote update` from an independent terminal or SSH connection to upgrade
-to the latest stable version. Installation and updates use prebuilt artifacts;
-you do not need to clone the repository, run CI or build the frontend.
+**First time here?** Open the [latest stable Release](https://github.com/muggle-stack/cc-remote/releases/latest).
+If you already have a server, open Device Center → Add device and copy the installation command to the computer running Codex or Claude.
+To host your own server, prepare Linux, DNS, and ports 80/443, then follow the release page.
+The [installation guide](docs/installation_en.md#release-install) also covers a [local trial](docs/installation_en.md#local-preview) and migration.
+For managed installations, check for updates in the browser or run `cc-remote update` from a separate terminal.
 
 This README describes the current source tree. For a published package, read the
 documentation at its tag: the same product version does not guarantee the same
@@ -377,7 +377,7 @@ cc-remote update --check   # Check versions only
 cc-remote update           # Install the latest stable Release; no latest argument needed
 ```
 
-The top-right menu also provides **Check for updates** for explicitly enabled managed devices.
+Standard Release installs configure **Check for updates** automatically. Older installations may need one-time system authorization.
 See [in-app update setup and recovery](docs/in-app-updates.md) for supported installations and authorization.
 The global bold-text preference now lives in Appearance → Reading settings.
 

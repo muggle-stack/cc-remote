@@ -1310,16 +1310,21 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .device-pairing>button.subtle{ padding-inline:4px; color:var(--dim); background:transparent; }
 .device-pairing button:disabled{ opacity:.45; cursor:default; }
 .device-code{ grid-column:1/-1; min-width:0; }
-.device-command{ display:flex; align-items:flex-start; gap:10px; padding:12px; border:1px solid var(--divider); border-radius:10px; background:var(--surface); }
-.device-command>code{ flex:1; min-width:0; color:var(--text); font:var(--font-weight-400) 11px/1.65 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
-.device-command>button{ display:flex; align-items:center; justify-content:center; gap:5px; flex:none; min-height:30px; padding:6px 8px; border:0; border-radius:7px; color:var(--accent-ink); background:var(--accent-weak); font-size:11px; white-space:nowrap; }
+.device-install-mode{ display:flex; gap:4px; padding:3px; background:var(--surface); border-radius:10px; margin-bottom:14px; }
+.device-install-mode button,.device-command button{ display:flex; align-items:center; justify-content:center; gap:6px; min-height:36px; padding:6px 10px; border:0; border-radius:8px; color:var(--dim); background:transparent; font-size:12px; }
+.device-install-mode button{ flex:1; }
+.device-install-mode button[aria-pressed=true],.device-command button:first-child{ color:var(--accent-ink); background:var(--accent-weak); font-weight:var(--font-weight-600); }
+.device-command{ display:flex; gap:4px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+.device-code>b{ display:block; margin-top:16px; font-size:13px; }
+.device-install-script{ display:block; margin-top:10px; max-height:12em; overflow:auto; padding:10px; border:1px solid var(--divider); border-radius:10px; background:var(--surface); color:var(--text); font:var(--font-weight-400) 11px/1.65 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
 .device-pairing-meta{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin-top:8px; color:var(--dim); font-size:10.5px; }
 .device-pairing-meta>span,.device-pairing-meta>small{ display:flex; align-items:center; gap:6px; min-width:0; }
-.device-pairing-meta code{ min-width:0; color:var(--text); overflow-wrap:anywhere; font:inherit; font-family:var(--mono); }
+.device-pairing-meta>span{ width:100%; justify-content:space-between; padding:3px 6px 3px 10px; border:1px solid var(--divider); border-radius:10px; background:var(--surface); }
+.device-pairing-meta code{ -webkit-user-select:text; user-select:text; min-width:0; color:var(--text); overflow-wrap:anywhere; font:var(--font-weight-600) clamp(12px, 3.7vw, 15px)/1.5 var(--mono); }
+.device-pairing-meta .device-new-code{ min-height:32px; padding:0; border:0; color:var(--accent-ink); background:transparent; font-size:12px; }
 .device-pairing-meta>small{ font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .device-pairing-status{ display:flex; align-items:center; gap:8px; }
 .device-pairing-status>i{ width:7px; height:7px; border:1px solid var(--dim); border-radius:50%; flex:none; }
-.device-pairing-live{ grid-column:1/-1; }
 .device-list{ margin-top:24px; }
 .device-list h3{ display:flex; align-items:baseline; gap:8px; margin:0 0 12px; font-size:14px; font-weight:var(--font-weight-600); }
 .device-list h3 span{ color:var(--dim); font-size:12px; font-weight:var(--font-weight-400); }
@@ -1362,8 +1367,7 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
   .device-sheet>header{ padding:16px 16px 8px; }
   .device-body{ padding:12px 14px 24px; }
   .device-pairing{ padding:12px; }
-  .device-command{ flex-direction:column; }
-  .device-command>button{ align-self:flex-end; min-height:36px; }
+  .device-command button,.device-install-mode button{ min-height:40px; }
   .device-main{ gap:8px; padding-left:12px; }
   .device-glyph{ width:28px; height:28px; }
 }

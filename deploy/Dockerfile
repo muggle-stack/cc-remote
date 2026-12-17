@@ -23,6 +23,8 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+# Vite embeds the versioned install command and the bootstrap checksum.
+COPY deploy/install-command.sh.in deploy/install.sh /src/deploy/
 RUN npm run build
 
 FROM python:3.13-slim-bookworm AS relay

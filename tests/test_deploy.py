@@ -937,7 +937,7 @@ def test_release_docs_and_examples_describe_one_atomic_layout():
     assert "<key>CODEX_WORK_ROOT</key>" in wrapper_plist
     assert "<string>__CODEX_WORK_ROOT__</string>" in wrapper_plist
     assert "printf 'CLAUDE_BIN=%s/.local/bin/claude" in wrapper_installer
-    assert "daily Claude Code executable is missing" in wrapper_installer
+    assert "daily Claude Code executable is missing" not in wrapper_installer
     snapshot = wrapper_installer.index('"${snapshot_args[@]}"')
     activate = wrapper_installer.index(
         '"$target/deploy/atomic_symlink.py" "$target" "$current"'

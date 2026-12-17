@@ -88,7 +88,7 @@ def test_real_installer_block_runs_new_bundle_preflight_before_local_stop(tmp_pa
     start = source.index("# Older update commands")
     stop = source.index("# Mutable Work metadata", start)
     assert stop < source.index('if [ "$service_was_running" -eq 1 ]; then', stop)
-    settings = {"previous": str(previous), "pair_code": "", "appdir": str(root),
+    settings = {"previous": str(previous), "relay": "", "appdir": str(root),
                 "target": str(target), "target_user": "service-user", "system": "darwin",
                 "service_label": "org.example.wrapper", "relay_ssh": "", "allow_protocol_change": "0",
                 "adopt_root": ""}
