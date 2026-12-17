@@ -9,6 +9,7 @@ import { MessageBlock } from "./MessageBlock";
 import { ProcessTimeline } from "./ProcessTimeline";
 import { PanelResizer } from "./PanelResizer";
 import { WorkingWord } from "./WorkingWord";
+import { AgentSettingsLabel } from "./AgentSettings";
 
 const DshAgentConversation = lazy(() => import("./DshAgentConversation").then(m => ({ default: m.DshAgentConversation })));
 
@@ -55,6 +56,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         </button>
         <div className="agent-detail-heading">
           <strong>{run.title}</strong>
+          <AgentSettingsLabel runId={run.runId} running={!done} />
           <span className={`agent-detail-status agent-status-${run.status}`}>
             {waitingForQuota ? "等待额度" : statusLabel(run)}
           </span>

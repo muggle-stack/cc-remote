@@ -21,7 +21,7 @@ from uuid import uuid4
 from cc_remote.attachments import validate_attachments
 from cc_remote.protocol import (
     ERR_BAD_PROMPT, ERR_NOT_STEERABLE,
-    AgentDetail, BackgroundProcessItem, BackgroundProcessSync, AskQuestion, DshCommandInfo, DshCommandResult, DshGoal, DshState, Effort, EngineCapabilities, Error, FilePreview, FilesListed, History, HistoryImage, Model,
+    AgentDetail, AgentSettings, BackgroundProcessItem, BackgroundProcessSync, AskQuestion, DshCommandInfo, DshCommandResult, DshGoal, DshState, Effort, EngineCapabilities, Error, FilePreview, FilesListed, History, HistoryImage, Model,
     Models, NavigationTurn, Perm, Query, SessionActivity, SessionFocus, SessionForked, SessionInfo,
     SessionList, SessionListInvalidated, StateEvent, TurnBinding, TurnDetail,
     TurnEnd, TurnFileChanges, TurnNavigation, UserMsg,
@@ -271,6 +271,13 @@ class DshRuntime:
         if (cmd.type == "act_dsh_goal" or (cmd.type == "set_dsh_control" and cmd.kind == "command")) and cmd.cmd_id:
             msg = DshCommandResult(sid=sid, request_id=cmd.cmd_id,
                 status="unknown" if exc.outcome_unknown else "error", text=str(exc), to=cmd.client_id)
+            await self.machine.transport.send(msg)
+            return msg
+        if cmd.type == "get_agent_settings":
+            if not cmd.client_id:
+                return
+            msg = AgentSettings(session_id=sid, sid=sid, request_id=cmd.request_id,
+                                to=cmd.client_id, owner_id=cmd.owner_id, route_id=cmd.route_id)
             await self.machine.transport.send(msg)
             return msg
         if cmd.type == "get_agent_detail":
@@ -617,6 +624,33 @@ class DshRuntime:
                                 revision=self.machine.instance_id, events=events[start:end],
                                 has_more=start > 0, oldest_cursor=f"dsh-detail-{start}" if start else None,
                                 before=cmd.before, to=cmd.client_id)
+        await self.machine.transport.send(result)
+        return result
+
+    async def handle_get_agent_settings(self, cmd):
+        from cc_remote.wrapper.agent_settings import observed
+
+        if not cmd.client_id:
+            return
+        result = AgentSettings(session_id=cmd.session_id, sid=cmd.session_id, request_id=cmd.request_id,
+                               to=cmd.client_id, owner_id=cmd.owner_id, route_id=cmd.route_id)
+        rows = {row["sessionId"]: row for row in await self.client.list_sessions()}
+        private = self.sidechats.check()
+        for run_id in dict.fromkeys(cmd.run_ids):
+            if run_id == cmd.session_id or run_id in private:
+                continue
+            try:
+                await self.features.descendant(cmd.session_id, run_id, rows=rows)
+            except DshError:
+                continue
+            # next is only a selection for a future request. Use the last
+            # actual request of this child, never a parent or a preset.
+            child = rows[native_session_id(run_id)]
+            projections = child.get("projections") or {}
+            values = projections.get("values") or {}
+            last = (values.get("modelSelection") or {}).get("lastUsed")
+            if isinstance(last, dict):
+                result.items[run_id] = observed(last.get("model"), last.get("reasoningEffort"))
         await self.machine.transport.send(result)
         return result
 

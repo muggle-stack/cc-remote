@@ -133,6 +133,8 @@ class AgentRunProjection:
     parent_run_id: str | None = None
     agent_id: str | None = None
     status: str = "running"
+    observed_model: str | None = None
+    observed_uuid: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     event_chars: int = 0
     through_seq: int = 0
@@ -247,9 +249,12 @@ class ClaudeAgentRegistry:
         return run
 
     def _bind_agent(self, run: AgentRunProjection, agent_id: Any) -> None:
+        previous_id = run.agent_id
         if not isinstance(agent_id, str) or not _SAFE_AGENT_ID.fullmatch(agent_id):
             return
         run.agent_id = agent_id
+        if previous_id and previous_id != agent_id:
+            run.observed_model = run.observed_uuid = None
         self.run_by_agent[agent_id] = run.run_id
 
     def task_tool_id(self, task_id: str) -> str | None:
@@ -332,6 +337,10 @@ class ClaudeAgentRegistry:
         self, run: AgentRunProjection, message: object,
     ) -> AgentRoute:
         translator = run.ensure_translator(self.tool_result_max, self.task_tool_id)
+        if (isinstance(message, AssistantMessage) and not message.error
+                and message.model and message.model != "<synthetic>"):
+            run.observed_model = message.model
+            run.observed_uuid = message.uuid
         previous_notice = run.quota_notice
         notice = None
         if isinstance(message, AssistantMessage) and (

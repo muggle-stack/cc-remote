@@ -27,7 +27,7 @@ from cc_remote import __version__
 from cc_remote.config import RelayConfig
 from cc_remote.log import logger
 from cc_remote.protocol import (
-    CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
+    AgentSettings, CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
     GetTurnNavigation, HISTORY_ARCHIVE_HEADER, TurnNavigation, TURN_NAVIGATION_HEADER,
     PROTOCOL_VERSION, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
@@ -49,8 +49,8 @@ WRAPPER_LIMIT_CLOSE_CODE = 1013
 WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
 # Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
-# rejects v103-specific attachment references and effort commands at dispatch.
-LEGACY_WRAPPER_PROTOCOLS = {103: frozenset({100, 102})}
+# rejects commands introduced after each connected Wrapper at dispatch.
+LEGACY_WRAPPER_PROTOCOLS = {104: frozenset({100, 102, 103})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -581,7 +581,7 @@ class RelayHub:
                 # browser frame to select another account's private forks.
                 msg.owner_id = conn.owner_id
                 connection_bound = (
-                    msg.type == "hello" or isinstance(msg, GetTurnNavigation) and msg.archive
+                    msg.type in {"hello", "get_agent_settings"} or isinstance(msg, GetTurnNavigation) and msg.archive
                 )
                 msg.route_id = conn.route_id if connection_bound else None
                 if not await self._forward_client_msg(
@@ -627,6 +627,12 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
+            if wire_protocol < 104 and msg.type == "get_agent_settings":
+                try:
+                    await conn.send(AgentSettings(session_id=msg.session_id, request_id=msg.request_id))
+                except (SlowClientError, ConnectionError):
+                    return False
+                return True
             if isinstance(msg, GetTurnNavigation) and (
                 getattr(wrapper, "headers", {}).get(TURN_NAVIGATION_HEADER.lower()) != "1"
                 or (msg.archive and not self.supports_history_archive(machine_id))
@@ -639,7 +645,7 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if wire_protocol != PROTOCOL_VERSION and (
+            if wire_protocol < 103 and (
                 getattr(msg, "effort", None) == "persistent"
                 or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
             ):

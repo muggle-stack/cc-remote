@@ -10,6 +10,7 @@ import { Icon } from "../icons";
 import type { ProcessEvent } from "../protocol";
 import { CenteredSheet } from "./CenteredSheet";
 import { ProcessActivity } from "./ProcessTimeline";
+import { AgentSettingsLabel } from "./AgentSettings";
 import "./BackgroundTaskControl.css";
 
 export type RequestTaskParameters = (itemId: string, receive: (event: ProcessEvent | null) => void) => () => void;
@@ -86,6 +87,8 @@ function TaskList({ processes, preview = false, ...actions }: Props & {
   const visible = preview ? processes.slice(0, 3) : processes;
   return <ul className={`background-task-list${preview ? " preview" : ""}`}>
     {visible.map(process => <li key={process.item_id}>
+      {(preview || !actions.onOpenAgent) && process.processKind === "agent" &&
+        <AgentSettingsLabel runId={process.item_id} running={!process.done} />}
       {preview ? <strong>{process.title}</strong>
         : <TaskActivity process={process} {...actions} />}
       <span className="background-task-meta">{taskStatus(process, now)}</span>

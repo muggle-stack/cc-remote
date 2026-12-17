@@ -10,7 +10,7 @@ import { allowedDuringUpdate, isUpdateMaintenance } from "./update-maintenance.t
 // commands that target a session stamp `sid: focusedSid`.
 import type {
   AntigravityAuth, AntigravityAuthMethod, AntigravityConfigCategory, AskDismissAction, AutoCompactMode, DiffTheme, DshGoalAction, DshReadKind,
-  Engine, GetAntigravityQuota, GetTurnNavigation, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
+  Engine, GetAgentSettings, GetAntigravityQuota, GetTurnNavigation, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
 } from "./protocol.ts";
 import {
   compareSessionControl,
@@ -1226,6 +1226,13 @@ export class RelayWs {
       ...(archiveAck == null ? {} : { archive_ack: archiveAck }),
     };
     return this.send({ ...frame });
+  }
+
+  sendGetAgentSettings(sessionId: string, runIds: string[], requestId: string): void {
+    // A label read only belongs to this connection and these mounted cards.
+    const frame: GetAgentSettings = { v: PROTOCOL_VERSION, ts: nowTs(), type: "get_agent_settings",
+      session_id: sessionId, run_ids: runIds, request_id: requestId };
+    this.sendUntracked({ ...frame, client_id: this.clientId });
   }
 
   sendGetAgentDetail(

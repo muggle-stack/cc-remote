@@ -5453,6 +5453,7 @@ function reduceEvent(
     case "directory_action_plan":
     case "directory_action_progress":
     case "session_artifacts":
+    case "agent_settings":
     case "agent_detail":
       // Agent detail is a requester-correlated side panel projection. App owns
       // it separately so it can never mutate the parent conversation runtime.

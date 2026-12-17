@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { PanelFrame, PanelExpandButton } from "./RightPanelPresentation";
 import { PanelResizer } from "./PanelResizer";
 import { DshManagement } from "./DshManagement";
+import { AgentSettingsLabel } from "./AgentSettings";
 import { DshSettings } from "./DshSettings";
 import { DshStats } from "./DshStats";
 import { DshToolsMenu } from "./DshToolsMenu";
@@ -165,6 +166,7 @@ export default function DshPanel({ sid, selection, api, state, onClose, onOpenFi
                 : tab === "subagents" ? <button className="dsh-feature-link" disabled={!item.mode} onClick={() => item.sid && onOpenAgent(item.sid, item.title)}>{item.title}</button>
                 : <strong>{item.title}</strong>}
               {item.state && <small data-state={item.state}>{states[item.state] ?? item.state}</small>}
+              {tab === "subagents" && <AgentSettingsLabel runId={item.sid ?? undefined} running={item.state === "running"} />}
               {item.detail && <p>{item.detail}</p>}
               {tab === "workflows" && Array.isArray(item.data?.members) && <div className="dsh-workflow-members">{(item.data.members as { sid?: string; label: string; phase?: string; state: string }[]).filter(member => member.sid).map(member => <button key={member.sid} onClick={() => onOpenAgent(member.sid!, member.label)}><span>{member.phase && <small>{member.phase} · </small>}{member.label}</span><small>{states[member.state] ?? member.state} ›</small></button>)}</div>}
               {tab === "trajectory" && Array.isArray(item.data?.events) && <details className="dsh-trajectory"><summary>{String(item.data.events.length)} 项 · 输入 {Number(item.data.input).toLocaleString()} · 输出 {Number(item.data.output).toLocaleString()}</summary><ol>{(item.data.events as { type: string; label: string; time?: number }[]).map((event, index) => <li key={index}><span>{event.label}</span><small>{event.type}</small></li>)}</ol></details>}
