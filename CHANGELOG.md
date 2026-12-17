@@ -2,6 +2,13 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.16
+
+- Restore long Codex Desktop sessions after the Wrapper restarts by using the provider saved with the session.
+- Show a failure message and a retry button when a Codex session cannot resume. Keep the draft available for retry.
+
+Relay, Wrapper and Web use product version 6.0.16 and wire protocol v104. See the [full release notes](docs/releases/v6.0.16.md).
+
 ## v6.0.15
 
 - Return to the same paragraph after selecting text or scrolling up and switching sessions. You can keep scrolling while history loads.
