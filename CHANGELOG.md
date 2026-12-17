@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.15
+
+- Return to the same paragraph after selecting text or scrolling up and switching sessions. You can keep scrolling while history loads.
+- Keep existing navigation marks available for jumps, pins and unpins during a history refresh. Retry temporary Claude history index failures automatically.
+- Fix misplaced, duplicated or unavailable images in Claude history after context compaction.
+- Keep the original progress section and timer when Codex receives a background result before answering in the same turn.
+
+Relay, Wrapper and Web use product version 6.0.15 and wire protocol v104. See the [full release notes](docs/releases/v6.0.15.md).
+
 ## v6.0.14
 
 - Use the release installer to set up a server, pair a computer or try cc-remote locally. The update window explains when a device needs a manual upgrade and keeps the server update available.
