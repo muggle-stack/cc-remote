@@ -39,8 +39,26 @@ VIDEO_TOOL_SPEC = types.Tool(
 )
 
 
+def _video_binary(program: str) -> str | None:
+    # An artifact MCP process is started by Codex, whose PATH can differ
+    # from the Wrapper's. Never resolve a command relative to a workspace.
+    configured = os.environ.get(f"CC_REMOTE_VIDEO_{program.upper()}")
+    if configured and os.path.isabs(configured) and shutil.which(configured):
+        return configured
+    search = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+    return shutil.which(program, path=search)
+
+
+def video_tool_env() -> dict[str, str]:
+    """Pass just the resolved tools to Codex, not the Wrapper environment."""
+    return {
+        f"CC_REMOTE_VIDEO_{name.upper()}": path
+        for name in ("ffprobe", "ffmpeg") if (path := _video_binary(name))
+    }
+
+
 async def _run(program: str, args: list[str], max_bytes: int) -> bytes:
-    executable = shutil.which(program)
+    executable = _video_binary(program)
     if not executable:
         raise ValueError("Video analysis requires FFmpeg and ffprobe on the session device.")
     process = await asyncio.create_subprocess_exec(

@@ -31,7 +31,7 @@ from cc_remote.wrapper.artifact_rendering import (
 from cc_remote.wrapper.artifact_tables import inspect_table
 from cc_remote.wrapper.presentation_preview import prepare_word_preview, validate_presentation_preview
 from cc_remote.wrapper.session_files import PreviewAuthorizationNeeded, read_session_file
-from cc_remote.wrapper.video_inspection import VIDEO_TOOL, VIDEO_TOOL_SPEC, inspect_video
+from cc_remote.wrapper.video_inspection import VIDEO_TOOL, VIDEO_TOOL_SPEC, inspect_video, video_tool_env
 
 SERVER_NAME = "cc_remote_artifact_preview"
 TOOL_NAME = "inspect_file"
@@ -179,6 +179,7 @@ def codex_mcp_config(scope: CodexArtifactScope) -> dict:
         "command": sys.executable,
         "args": ["-I", "-B", str(_ROOT / "deploy" / "artifact_inspect_main.py"), str(database), key],
         "cwd": str(_ROOT),
+        "env": video_tool_env(),
         "startup_timeout_sec": 10,
         "tool_timeout_sec": 35,
     }
