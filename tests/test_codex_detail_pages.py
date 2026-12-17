@@ -7,6 +7,7 @@ import pytest
 
 from cc_remote.wrapper.rollout_io import zstd
 from cc_remote.wrapper.codex_detail_pages import CodexDetailPages, CodexDetailCursorExpired
+from cc_remote.wrapper.codex_navigation import CodexArchiveLocation
 from cc_remote.wrapper.machine import _turn_detail_page
 from tests.test_multisession import _mk_ctx, _mk_machine
 
@@ -61,6 +62,82 @@ def _read(pager, path, before=None, **overrides):
                 max_bytes=512 * 1024, tool_result_max=65536, paginate=_turn_detail_page)
     args.update(overrides)
     return pager.read(str(path), "iris@session", "user-long", "revision-1", **args)
+
+
+def test_autonomous_detail_during_compaction_keeps_one_owner_as_work_arrives(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    rows = _user("previous", "question", "Earlier question")
+    rows += [_event({"type": "task_complete", "turn_id": "previous"})]
+    start = _event({"type": "task_started", "turn_id": "user-long"})
+    start["timestamp"] = "2026-01-01T00:00:00Z"
+    _write(path, [*rows, start])
+    pager = CodexDetailPages()
+    archive = CodexArchiveLocation("user-long", 0, 0)
+
+    def read():
+        events, more, older, newer, after = _read(pager, path, archive=archive)
+        assert (more, older, newer, after) == (False, None, False, None)
+        binding, = [e for e in events if e["type"] == "turn_binding"]
+        assert binding == events[0] and binding["autonomous"] is True
+        assert binding["msg_id"] == binding["turn_id"] == "user-long"
+        assert not any(e["type"] in {"user_msg", "turn_end"} for e in events)
+        return events
+
+    # The browser can request detail before the first visible item. Even the
+    # compaction marker alone is buffered until the translator has an owner.
+    assert len(read()) == 1
+    _write(path, [_event({"type": "context_compacted", "id": "compact"})], "a")
+    assert len(read()) == 1
+    _write(path, [{"type": "response_item", "payload": {
+        "type": "function_call", "call_id": "later", "name": "exec_command",
+        "arguments": '{"cmd":"pwd"}',
+    }}], "a")
+    events = read()
+    assert events[0]["ts"] == 1767225600
+    assert [e["kind"] for e in events if e["type"] == "process"] == ["compaction"]
+    assert [e["tool_use_id"] for e in events if e["type"] == "tool_use"] == ["later"]
+
+
+def test_unfinished_predecessor_cannot_create_an_autonomous_detail(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    _write(path, [*_user("previous", "question", "Still running"),
+                  _event({"type": "task_started", "turn_id": "user-long"})])
+    assert _read(CodexDetailPages(), path, archive=CodexArchiveLocation("user-long", 0, 0)) is None
+
+
+def test_autonomous_detail_repeats_the_same_binding_across_source_windows(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    rows = _user("previous", "question", "Earlier question")
+    rows += [_event({"type": "task_complete", "turn_id": "previous"}),
+             _event({"type": "task_started", "turn_id": "native-long"}), _message("first")]
+    rows += [{"type": "compacted", "payload": {"message": "x" * 60_000}}] * 20
+    _write(path, [*rows, _message("last")])
+    pager = CodexDetailPages()
+    newest = _read(pager, path, archive=CodexArchiveLocation("native-long", 0, 0))
+    assert newest[1] and newest[2]
+    oldest = _read(pager, path, newest[2])
+    assert not oldest[1] and oldest[3]
+    for page, expected in [(newest, "progress-last"), (oldest, "progress-first")]:
+        events = page[0]
+        binding, = [e for e in events if e["type"] == "turn_binding"]
+        assert binding == events[0] and binding["autonomous"] is True
+        assert binding["msg_id"] == "user-long" and binding["turn_id"] == "native-long"
+        assert not any(e["type"] == "user_msg" for e in events)
+        assert [e["message_id"] for e in events if e["type"] == "delta"] == [expected]
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_archive_detail_keeps_user_and_steer_bindings_non_autonomous(tmp_path, index):
+    path = tmp_path / "rollout.jsonl"
+    rows = _user("native-long", "original", "First question")
+    rows += [_user("native-long", "steer", "Follow up")[1]]
+    _write(path, rows)
+    events, *_ = _read(CodexDetailPages(), path, archive=CodexArchiveLocation("native-long", index, 2))
+    user, = [e for e in events if e["type"] == "user_msg"]
+    binding, = [e for e in events if e["type"] == "turn_binding"]
+    assert user["prompt"] == ["First question", "Follow up"][index]
+    assert binding["msg_id"] == user["msg_id"] == "user-long"
+    assert binding["turn_id"] == "native-long" and binding["autonomous"] is False
 
 
 @pytest.mark.parametrize("newer", [False, True])
