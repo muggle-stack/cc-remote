@@ -509,6 +509,50 @@ try {
   }
 
   {
+    // A Codex callback can start compacting before it logs its first item.
+    const id = "native-compacting";
+    const summary: Turn = {
+      id, prompt: "", done: false, ts: 100_000, detailLoading: true,
+      processDetailState: "present", blocks: [{
+        kind: "process", item_id: "compact", processKind: "compaction", turn_id: id,
+        phase: "start", status: "running", title: "正在压缩上下文", done: false,
+      }],
+    };
+    const detail = (events: ServerEvent[]) => event({
+      type: "turn_detail", sid, session_id: sid, turn_id: id, revision,
+      authoritative: true, before: null, has_more: false, events,
+    });
+    let state = reduce({
+      ...initialState, focusedSid: sid, sessions: [{ session_id: sid, engine: "codex" }],
+      runtimes: { [sid]: {
+        ...createRuntime(), state: "running", historyRevision: revision, turns: [summary],
+      } },
+    }, { type: "event", event: detail([
+      event({ type: "turn_binding", sid, ts: 0, msg_id: id, turn_id: id, autonomous: true }),
+    ]) });
+    const pending = state.runtimes[sid].turns[0] as Turn;
+    assert.equal(pending.detailError, undefined);
+    assert.equal(pending.detailLoading, false);
+    assert.equal(pending.detailLoaded, true);
+    assert.equal(pending.ts, summary.ts);
+    assert.equal(pending.done, false);
+    assert.equal(pending.blocks.length, 1);
+    const [compact] = pending.blocks;
+    assert.ok(compact.kind === "process" && compact.processKind === "compaction"
+      && compact.item_id === "compact" && !compact.done);
+
+    state = reduce(state, { type: "event", event: detail([
+      event({ type: "user_msg", sid, msg_id: id, prompt: "", ts: 100 }),
+      ...detailEvents("after-compact").filter(e => e.type === "tool_use" || e.type === "tool_result"),
+    ]) });
+    const turns = state.runtimes[sid].turns;
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].id, id);
+    assert.equal(turns[0].detailError, undefined);
+    assert.equal(projectionHasTool(turns[0], "after-compact"), true);
+  }
+
+  {
     const visibleId = "completed-after-partial-detail";
     const nativeId = "native-completed-after-partial-detail";
     const messageId = "same-native-answer";

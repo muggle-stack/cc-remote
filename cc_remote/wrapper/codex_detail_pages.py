@@ -79,7 +79,7 @@ class _Snapshot:
     start: int
     end: int
     native_turn_id: str | None
-    user: UserMsg
+    user: UserMsg | None  # None for an independent assistant-only turn.
     window_bytes: int
     limit: int
     max_bytes: int
@@ -168,11 +168,15 @@ class CodexDetailPages:
             found, end, native_start = located
             if archive is None and end - found.offset <= window_bytes:
                 return None
-            user = codex_history_boundary_user(path, found.offset, found.cursor)
-            if user is None:
-                # An assistant-only native task has a proven boundary too.
-                user = UserMsg(msg_id=found.cursor, prompt="", ts=0)
-            user = user.model_copy(update={"msg_id": turn_id})
+            user = None
+            if found.user_segment_count:
+                # A bounded read can miss a real prompt. Only the boundary
+                # scan can distinguish that case from an autonomous task.
+                user = codex_history_boundary_user(path, found.offset, found.cursor)
+                if user is None:
+                    user = UserMsg(msg_id=turn_id, prompt="", ts=0)
+                else:
+                    user = user.model_copy(update={"msg_id": turn_id})
             snapshot = _Snapshot(
                 sid, turn_id, revision, source, found.offset, end,
                 found.native_turn_id, user, window_bytes, limit, max_bytes,
@@ -212,13 +216,21 @@ class CodexDetailPages:
         )
         # The source window may omit its user/start. Always repeat the proven
         # envelope; never project the chunk as a new question or a new task.
-        if start > snapshot.start:
+        if start > snapshot.start and snapshot.user is not None:
             events.insert(0, snapshot.user)
         if snapshot.native_turn_id:
-            events.insert(1, TurnBinding(
-                msg_id=turn_id, turn_id=snapshot.native_turn_id,
-                ts=snapshot.user.ts,
-            ))
+            # During compaction task_started may be the entire page. A normal
+            # binding can only attach to an existing user row in the decoder.
+            autonomous = snapshot.user is None and not any(isinstance(e, UserMsg) for e in events)
+            if (autonomous and events and isinstance(events[0], TurnBinding)
+                    and events[0].turn_id == snapshot.native_turn_id):
+                # Once output arrives the translator supplies the native start time.
+                events[0] = events[0].model_copy(update={"msg_id": turn_id, "autonomous": True})
+            else:
+                events.insert(0 if autonomous else 1, TurnBinding(
+                    msg_id=turn_id, turn_id=snapshot.native_turn_id,
+                    ts=snapshot.user.ts if snapshot.user else 0, autonomous=autonomous,
+                ))
         rows = [event.model_dump(mode="json") for event in events]
         for row in rows:
             row["sid"] = sid
