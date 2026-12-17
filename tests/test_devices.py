@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
+    GetAgentSettings,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, TurnNavigation,
     deserialize, serialize,
@@ -220,6 +221,9 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
 
+                browser.send_text(serialize(GetAgentSettings(
+                    session_id="session", request_id="labels", run_ids=["agent"])))
+                assert browser.receive_json()["items"] == {}
                 browser.send_text(serialize(GetTurnNavigation(
                     session_id="session", request_id="index", revision="rev", before="head")))
                 unavailable = deserialize(browser.receive_text())

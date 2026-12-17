@@ -801,6 +801,7 @@ def test_all_existing_command_surfaces_are_exposed_or_owned_by_core_ui():
         "sync_btw",
         "get_history",
         "get_turn_detail",
+        "get_agent_settings",  # Automatic read for visible child cards.
         "answer_question",
     }
     web = {"antigravity_auth", "get_antigravity_quota", "set_antigravity_option"}

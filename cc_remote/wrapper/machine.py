@@ -2114,7 +2114,7 @@ class WrapperMachine:
     }
     SAFE_RETRY_COMMANDS = frozenset({
         "get_rewind_preview",
-        "list_sessions", "get_history", "get_turn_detail", "get_agent_detail",
+        "list_sessions", "get_history", "get_turn_detail", "get_agent_detail", "get_agent_settings",
         "get_history_image", "read_dsh",
         "get_models", "get_permission_profiles", "get_engine_capabilities", "get_antigravity_quota",
         "get_session_artifacts", "get_session_artifact_preview",
@@ -2154,7 +2154,7 @@ class WrapperMachine:
     # These commands address a session through ``session_id`` instead.
     BTW_SESSION_COMMANDS = frozenset({
         "get_rewind_preview",
-        "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail",
+        "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail", "get_agent_settings",
         "get_history_image", "switch_session",
         "rename_session", "archive_session", "pin_session",
         "delete_work_session", "delete_session", "rollback_session",
@@ -12437,7 +12437,7 @@ class WrapperMachine:
             return
         # DSH streams/export packaging can wait on native I/O. Independent read
         # tasks keep focus/create commands and export cancellation responsive.
-        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail", "get_turn_file_changes", "read_dsh", "download_dsh"}
+        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail", "get_agent_settings", "get_turn_file_changes", "read_dsh", "download_dsh"}
                 or (cmd.type == "get_diff" and getattr(cmd, "turn_id", None))):
             self._start_history_command(cmd)
             return
@@ -19217,6 +19217,42 @@ class WrapperMachine:
             has_newer=has_newer,
             newer_cursor=newer,
         )
+
+    async def _handle_get_agent_settings(self, cmd):
+        """Read a bounded batch for visible cards without opening child details."""
+        from cc_remote.protocol import AgentSettings
+        from cc_remote.wrapper.agent_settings import claude_settings
+        from cc_remote.wrapper.codex_agent_activity import CodexAgentActivity
+
+        if not cmd.client_id:
+            return
+        sid = self._resolve_session_alias(cmd.session_id) or cmd.session_id
+        response = AgentSettings(session_id=cmd.session_id, sid=cmd.session_id, request_id=cmd.request_id,
+                                 to=cmd.client_id, owner_id=cmd.owner_id, route_id=cmd.route_id)
+        ctx = self._ctx_by_sid(sid)
+        engine = ctx.engine if ctx else (self._watch.get(sid) or {}).get("engine")
+        try:
+            if engine in {"claude", "codex"} and (ctx is None or ctx.space == "code" and not ctx.btw):
+                profile, native = (self._claude_target(sid) if engine == "claude" else self._codex_target(sid))
+                work = ctx is None and await asyncio.to_thread(
+                    self._work.for_engine(engine).get_by_session, native,
+                    **{f"{engine}_profile_id": profile.id}) is not None
+                if not work and engine == "codex":
+                    reader = self._codex_agent_activity.setdefault(profile.home, CodexAgentActivity())
+                    response.items = await asyncio.to_thread(
+                        reader.settings, profile.home, native, cmd.run_ids)
+                elif not work:
+                    registry = ctx.claude_agents if ctx else None
+                    live = {key: (run.observed_model, run.observed_uuid, run.agent_id)
+                            for key in cmd.run_ids if registry and (run := registry.snapshot(key))}
+                    path = await asyncio.to_thread(
+                        self._claude_transcript_path, profile, native, directory=ctx.cwd if ctx else None)
+                    response.items = await asyncio.to_thread(
+                        claude_settings, native, path, set(cmd.run_ids), live)
+        except Exception as exc:
+            log.warning("Child settings unavailable", error_type=type(exc).__name__)
+        await self.transport.send(response)
+        return response
 
     async def _handle_get_agent_detail(self, cmd) -> AgentDetail:
         """Return one private process detail page without resuming an engine."""

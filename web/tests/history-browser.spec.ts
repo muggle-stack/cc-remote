@@ -6823,6 +6823,45 @@ test("Codex agent detail expands parent reports and still opens nested children"
   expect(relay.commands.filter((c) => ["query", "session_resume", "steer"].includes(String(c.type)))).toEqual([]);
 });
 
+for (const engine of ["claude", "codex"] as const) {
+  test(engine + " agent settings batch uses child identities on mobile and desktop", async ({ page }) => {
+    const relay = await mockRightPanelRelay(page, { engine });
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+    const sid = "layout-parent", key = engine === "codex" ? "codex-agent:one" : "agent-one";
+    relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "检查历史" });
+    for (const run of [key, "agent-two"]) {
+      relay.emit({ type: "process", sid, turn_id: "parent", item_id: "activity-" + run, kind: "agent",
+        phase: "start", status: "running", title: "核对数据",
+        input: { agent_run_id: run, model: "requested", reasoning_effort: "low" } });
+    }
+    const labels = page.locator(".thread .agent-settings");
+    await expect(labels).toHaveCount(2);
+    const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+    await expect.poll(() => reads().length).toBe(1);
+    expect(reads()[0].run_ids).toEqual([key, "agent-two"]);
+    expect(relay.commands.some(c => c.type === "get_agent_detail")).toBe(false);
+    const reply = { type: "agent_settings" as const, session_id: sid,
+      request_id: String(reads()[0].request_id), items: {
+        [key]: { model: "sonnet-5-5", effort: "high" }, "agent-two": { model: "gpt-6" } } };
+    relay.emit({ ...reply, session_id: "other" });
+    await expect(labels.first()).toContainText("模型未知");
+    relay.emit(reply);
+    await expect(labels.first()).toContainText("sonnet-5-5");
+    await expect(labels.first()).toContainText("high");
+    await expect(labels.last()).toContainText("强度未知");
+    await expect(labels.last()).not.toContainText("low");
+    relay.emit({ type: "background_process_sync", sid, items: [
+      { item_id: key, kind: "agent", status: "running", title: "检查历史" }] });
+    await page.getByRole("button", { name: "后台任务，1 项进行中" }).click();
+    const panel = page.getByRole("dialog", { name: "后台任务", exact: true });
+    await expect(panel.locator(".agent-settings")).toContainText("sonnet-5-5");
+    await panel.getByText("检查历史", { exact: true }).click();
+    await expect(page.locator(".agent-detail-heading .agent-settings")).toContainText("high");
+    expect(reads()).toHaveLength(1);
+  });
+}
+
 test("Claude agent detail recovers stale revisions and follows its own live status", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { engine: "claude" });
   await page.goto("/");

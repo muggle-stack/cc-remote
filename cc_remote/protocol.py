@@ -3227,6 +3227,27 @@ class TurnDetail(_Base):
     before: Optional[WireId] = None
 
 
+class GetAgentSettings(_Command):
+    """Read only observed child settings for the visible cards in one session."""
+    type: Literal["get_agent_settings"] = "get_agent_settings"
+    session_id: WireId
+    request_id: WireId
+    run_ids: list[WireId] = Field(min_length=1, max_length=32)
+
+
+class AgentRuntimeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = Field(default=None, max_length=128)
+    effort: str | None = Field(default=None, max_length=32)
+
+
+class AgentSettings(_Base):
+    type: Literal["agent_settings"] = "agent_settings"
+    session_id: WireId
+    request_id: WireId
+    items: dict[WireId, AgentRuntimeSettings] = Field(default_factory=dict, max_length=32)
+
+
 class GetAgentDetail(_Command):
     """client -> wrapper: fetch one subagent or detached task detail page."""
     type: Literal["get_agent_detail"] = "get_agent_detail"
@@ -3519,6 +3540,7 @@ AnyMessage = Union[
     AntigravityAvailability, AntigravityState, SetAntigravityOption, AntigravityAuth, AntigravityAuthResult,
     GetAntigravityQuota, AntigravityQuota,
     BrowseFiles, FilesListed, SetCodexContext, CodexContext,
+    GetAgentSettings, AgentSettings,
     GetTurnFileChanges, TurnFileChangesPage,
     Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, Takeover, TakeoverState, SessionControl, SetModel, SetEffort, SetAutoCompact, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, SyncBtw, BtwOpened, BtwSync, BtwClosed, GetContext, GetStatus, ConsumeRateLimitResetCredit, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetAgentDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
     ReplayStart, ReplayEnd, Snapshot, StateEvent, Model, Effort, AutoCompact, Perm, PermissionProfiles, PermissionProfile, WebSearch, ContextReport, StatusReport, RateLimitResetResult, Notice, RateLimitUpdate, DiffReport, FilePreview, FileSaveResult, PreviewAsset, PreviewAuthorizationRequired, PreviewAuthorizationResult, History, TurnDetail, AgentDetail, HistoryImage, HistoryInvalidated, ArtifactInvalidated, Models, EngineCapabilities, AskUser, AskUserSync, AskUserClosed, AnswerQuestion, BackgroundProcessSync,
@@ -3605,6 +3627,8 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "get_turn_navigation": GetTurnNavigation,
     "turn_navigation": TurnNavigation,
     "get_turn_detail": GetTurnDetail,
+    "get_agent_settings": GetAgentSettings,
+    "agent_settings": AgentSettings,
     "get_agent_detail": GetAgentDetail,
     "get_history_image": GetHistoryImage,
     "get_models": GetModels,

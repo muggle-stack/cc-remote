@@ -212,8 +212,9 @@ class DshFeatures:
         await self.runtime.machine.transport.send(result)
         return result
 
-    async def descendant(self, ancestor: str, child: str):
-        rows = {s["sessionId"]: s for s in await self.client.list_sessions()}
+    async def descendant(self, ancestor: str, child: str, *, rows=None):
+        if rows is None:
+            rows = {s["sessionId"]: s for s in await self.client.list_sessions()}
         cursor = native_session_id(child)
         for _ in range(32):
             row = rows.get(cursor, {})

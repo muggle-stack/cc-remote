@@ -313,7 +313,8 @@ import {
   activeTurnCandidateIds,
   displayActiveTurnOwnerId,
 } from "./process-blocks";
-import type { AgentDetail, FilesListed, ProcessEvent, SessionArtifacts, SessionArtifactInfo } from "./protocol";
+import { AgentSettingsProvider, WithoutAgentSettings } from "./components/AgentSettings";
+import type { AgentDetail, AgentSettings, FilesListed, ProcessEvent, SessionArtifacts, SessionArtifactInfo } from "./protocol";
 import type { AgentDetailSelection } from "./components/AgentDetailController";
 import type { RightPanelView } from "./components/PanelTabs";
 import { useTheme } from "./use-theme";
@@ -516,6 +517,7 @@ export default function App() {
   const [viewerSelections, setViewerSelections] = useState(() => readViewerSelections(sessionStorage));
   const [viewerUrl, setViewerUrl] = useState<{ key: string; href: string; openId: string } | null>(null);
   useEffect(() => writeViewerSelections(sessionStorage, viewerSelections), [viewerSelections]);
+  const agentSettingsListenerRef = useRef<((message: AgentSettings) => void) | null>(null);
   const agentDetailListenerRef = useRef(new Set<(message: AgentDetail) => void>());
   const setAgentDetailListener = useCallback(
     (listener: (message: AgentDetail) => void) => {
@@ -4459,6 +4461,10 @@ export default function App() {
             }
             return;
           }
+          if (msg.type === "agent_settings") {
+            agentSettingsListenerRef.current?.(msg);
+            return;
+          }
           if (msg.type === "agent_detail") {
             for (const listener of agentDetailListenerRef.current) listener(msg);
             // Requester-scoped details never belong in the conversation
@@ -7047,6 +7053,10 @@ export default function App() {
   return (
     <ViewerPagesProvider scope={visibleParentSid && authed
       ? { machineId, sid: visibleParentSid, space, engine } : null} onOpen={openViewerPage}>
+    <AgentSettingsProvider listener={agentSettingsListenerRef}
+      sid={space === "code" && (focusedEngine === "claude" || focusedEngine === "codex" || focusedEngine === "dsh")
+        ? visibleParentSid ?? null : null}
+      ws={activeDeviceOnline ? wsRef.current : null}>
     <RemoteViewerContext.Provider value={visibleParentSid ? openViewerLink : null}>
     <SidebarShell controller={sidebar} className={visibleRightPanel !== null && !panelExpanded && !(visibleRightPanel === "btw" && btwExpanded) ? "panel-open" : ""}>
       <SidebarState controller={sidebar}>{sidebarOpen => <Suspense fallback={null}><SessionsSidebar maintenance={appUpdates.maintenance}
@@ -7968,6 +7978,7 @@ export default function App() {
               && !!state.btwByParentSid[sid];
           }}>
         {btwRendered ? (<Suspense fallback={null}>
+            <WithoutAgentSettings>
             <BtwPanel sid={activeBtwSid ?? undefined} rt={activeBtwSid ? state.runtimes[activeBtwSid] : undefined}
             engine={activeBtw?.engine ?? focusedEngine} opening={btwOpening}
             questionErrorRevision={`${state.connState}:${state.wrapperOnline}:${state.bannerRevision}`}
@@ -8067,6 +8078,7 @@ export default function App() {
             onDismissNotice={(noticeId) => {
               if (activeBtwSid) dispatch({ type: "dismiss_notice", sid: activeBtwSid, noticeId });
             }} />
+            </WithoutAgentSettings>
           </Suspense>) : null}
         </RetainedPanel>
       </RightPanelPresentation.Provider>
@@ -8233,6 +8245,7 @@ export default function App() {
         onClose={() => setDeviceSheetOpen(false)} />
     </SidebarShell>
     </RemoteViewerContext.Provider>
+    </AgentSettingsProvider>
     </ViewerPagesProvider>
   );
 }

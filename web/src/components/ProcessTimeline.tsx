@@ -16,6 +16,7 @@ import type {
   ToolBlock,
 } from "../domain/conversation";
 import { Icon } from "../icons";
+import { AgentSettingsLabel } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
 import { MessageBlock } from "./MessageBlock";
 import { PreviewAuthorizationPrompt } from "./PreviewAuthorizationPrompt";
@@ -443,6 +444,9 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
         <span className="process-item-ic"><Icon name="spark" size={15} /></span>
         <span className="process-agent-copy">
           <span className="process-item-title">{block.title}</span>
+          {block.processKind === "agent" && <AgentSettingsLabel
+            runId={typeof block.input?.agent_run_id === "string" ? block.input.agent_run_id : block.item_id}
+            running={!block.done} />}
           {(block.progress || block.summary) && (
             <span className="process-agent-summary">
               {block.progress || block.summary}
