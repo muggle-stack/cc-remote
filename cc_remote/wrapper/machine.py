@@ -7132,13 +7132,24 @@ class WrapperMachine:
             return
         ctx.claude_active_tasks.add(task_id)
 
+    @staticmethod
+    def _visible_codex_background_processes(
+        processes: dict[str, BackgroundProcessItem] | None,
+    ) -> dict[str, BackgroundProcessItem]:
+        # Recovery and update guards retain all bounded receipts. Apply the
+        # public cap only after removing accepted results and prioritizing work.
+        visible = [item for item in (processes or {}).values() if item.task_notification != "accepted"]
+        visible.sort(key=lambda item: item.task_notification is not None
+                     or item.status not in {"running", "pending"})
+        return {item.item_id: item for item in visible[:MAX_BACKGROUND_PROCESS_ITEMS]}
+
     def _background_process_sync(
         self, ctx: SessionContext,
     ) -> BackgroundProcessSync:
         if ctx.engine == "antigravity":
             live = ctx.sdk.background_processes if ctx.sdk.connected else {}
         elif ctx.engine == "codex":
-            live = ctx.codex_background_processes or {}
+            live = self._visible_codex_background_processes(ctx.codex_background_processes)
         else:
             live = ctx.claude_background_processes
         items = sorted(
@@ -7180,8 +7191,7 @@ class WrapperMachine:
             completed.pop(next(iter(completed)))
 
         previous = ctx.codex_background_processes
-        # Let the next full read fill any slots hidden by a capped snapshot.
-        if ctx.codex_background_scope != scope or not previous or len(previous) >= MAX_BACKGROUND_PROCESS_ITEMS:
+        if ctx.codex_background_scope != scope or not previous:
             return False
         remaining = {
             item_id: item for item_id, item in previous.items()
@@ -7257,18 +7267,15 @@ class WrapperMachine:
                                  if (*scope, item.turn_id) not in ctx.codex_completed_task_turns]
                         native_agents = (agents.get(native_sid, []) if agents is not None else
                                          [item for item in retained if item.item_id.startswith("codex-agent:")])
-                        combined = tasks + native_agents
-                        # Active native agents must not be hidden behind retained
-                        # MCP delivery warnings when the public snapshot is full.
-                        combined.sort(key=lambda item: item.status not in {"running", "pending"})
-                        replacement = {item.item_id: item for item in
-                                       combined[:MAX_BACKGROUND_PROCESS_ITEMS]}
+                        replacement = {item.item_id: item for item in tasks + native_agents}
                         ctx.codex_background_scope = scope
                         if replacement != previous:
                             ctx.codex_background_processes = replacement
-                            # A reconnect may have already painted retained
-                            # tasks. The first verified empty level clears them.
-                            await self._emit_locked(ctx, self._background_process_sync(ctx))
+                            # The first verified empty level clears stale cards.
+                            # Later receipt-only updates must not repaint the dock.
+                            visible = self._visible_codex_background_processes
+                            if previous is None or visible(previous) != visible(replacement):
+                                await self._emit_locked(ctx, self._background_process_sync(ctx))
                     if tasks:
                         # A callback can start while the Wrapper is offline or
                         # before the fresh proxy subscribes. Activity alone does

@@ -1,5 +1,6 @@
 import type {
   AssistantChannel,
+  BackgroundProcessItem,
   ResponseProcessSummary,
   ClaudePlan,
   AsyncQuestionSpec,
@@ -96,6 +97,7 @@ export interface ProcessBlock {
   kind: "process";
   item_id: string;
   processKind: ProcessKind;
+  task_notification?: BackgroundProcessItem["task_notification"];
   phase: "start" | "update" | "end" | "snapshot";
   status: ProcessStatus;
   turn_id?: string | null;

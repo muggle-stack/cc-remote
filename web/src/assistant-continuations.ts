@@ -103,18 +103,21 @@ export function assistantContinuations(blocks: Block[], answers: TextBlock[], en
   const visibleAnswers = new Map(answers.map((block) => [block.message_id, block]));
   let current: AssistantContinuation | undefined;
   let answered = false;
+  let receiptTurn: string | undefined;
   for (const block of blocks) {
     if (isSyntheticReturnReceipt(block)) continue;
     let begins: boolean;
     if (codex) {
       const receipt = isCodexTaskReceipt(block);
-      // Consecutive receipts consumed together share one source label.
-      begins = receipt && (!current || answered);
+      // Tools and progress between receipts are still part of the same
+      // response. A visible answer or a new native turn is a real boundary.
+      begins = receipt && (!current || current.answers.length > 0
+        || !!(receiptTurn && block.turn_id && receiptTurn !== block.turn_id));
+      if (receipt && (begins || !receiptTurn)) receiptTurn = block.turn_id ?? undefined;
       if (!current && !receipt) {
         original.push(block);
         continue;
       }
-      answered = !receipt;
     } else {
       const child = block.kind === "process"
         && (block.processKind === "agent" || block.processKind === "task");
@@ -155,16 +158,23 @@ export function assistantContinuations(blocks: Block[], answers: TextBlock[], en
   // Decorate existing native continuations only. Receipt arrival cannot change
   // their IDs, ordering, clocks, process blocks or disclosure state. In-flight
   // foreground output consumes the receipt without adding a visible boundary.
-  const firstParentBlocks = new Map(continuations.flatMap(segment => {
-    const first = segment.blocks.find(block => hasParentContinuation([block]));
-    return first ? [[first, segment] as const] : [];
-  }));
+  const firstParentBlocks = new Map<Block, AssistantContinuation>();
+  for (const segment of continuations) {
+    let first = true;
+    for (const block of segment.blocks) {
+      if (codex && isCodexTaskReceipt(block)) first = true;
+      if (first && hasParentContinuation([block])) {
+        firstParentBlocks.set(block, segment);
+        first = false;
+      }
+    }
+  }
   let pending: Block[] = [];
   for (const block of blocks) {
     if (isReturnReceipt(block) && !(block.kind === "process" && block.returnAnchorId)) pending.push(block);
     if (hasParentContinuation([block])) {
       const segment = firstParentBlocks.get(block);
-      if (segment) segment.returns = returnedAgents(pending);
+      if (segment && pending.length) segment.returns = returnedAgents([...segment.returns, ...pending]);
       pending = [];
     }
   }

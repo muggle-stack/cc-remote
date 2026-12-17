@@ -282,6 +282,7 @@ export interface BackgroundProcessItem {
   item_id: string;
   kind: "agent" | "task";
   status: ProcessStatus;
+  task_notification?: "pending" | "accepted" | null;
   turn_id?: string | null;
   parent_id?: string | null;
   title: string;

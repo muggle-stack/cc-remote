@@ -90,6 +90,17 @@ try {
   assert.equal(markup.split("Codex 收到后台消息，继续处理").length - 1, 2);
   assert.doesNotMatch(markup, /Claude 继续处理/);
   assert.equal(markup.split("After callback.").length - 1, 1);
+  const batch = Array.from({ length: 32 }, (_, index): Block[] => [
+    { ...receipt("job-" + index), turn_id: "one", status: index < 5 ? "failed" : "succeeded" },
+    { ...thinking, item_id: "step-" + index, processKind: index % 2 ? "command" : "reasoning" },
+  ]).flat();
+  const groupedBatch = codexTaskContinuations([...batch, after], [after]).continuations;
+  assert.equal(groupedBatch.length, 1);
+  assert.deepEqual(groupedBatch[0].blocks, [...batch, after], "retain each result and intervening step");
+  assert.equal(renderChat([before, ...batch, after]).split("Codex 收到后台消息，继续处理").length - 1, 1);
+  assert.equal(codexTaskContinuations([...batch, { ...receipt("separate"), turn_id: "two" }], [])
+    .continuations.length, 2, "do not combine different native turns");
+
   const restored = renderChat([before, receipt("callback-1"), after]);
   assert.match(restored, /Before callback\.[\s\S]*Codex 收到后台消息，继续处理[\s\S]*After callback\./,
     "compact history shows the source label before process details load");
@@ -122,6 +133,12 @@ try {
     const grouped = assistantContinuations([before, agent, second, ...nativeBoundary, resumedAnswer], [before, resumedAnswer], engine);
     assert.equal(grouped.continuations.length, 1);
     assert.deepEqual(grouped.continuations[0]?.returns, [agent, second]);
+    if (engine === "codex") {
+      const together = codexTaskContinuations([agent, receipt("early"), thinking, second,
+        receipt("late"), resumedAnswer], [resumedAnswer]);
+      assert.equal(together.continuations.length, 1);
+      assert.deepEqual(together.continuations[0].returns, [agent, second]);
+    }
     const consumed = assistantContinuations([before, agent, after, ...nativeBoundary, resumedAnswer], [before, after], engine);
     assert.equal(consumed.continuations[0]?.returns.length, 0,
       "an in-flight result cannot be attributed to a later unrelated continuation");
@@ -262,6 +279,21 @@ try {
   assert.match(failedDock, /1 项需要查看/);
   assert.match(failedDock, /background-task-indicator attention/);
   assert.doesNotMatch(failedDock, /进行中/);
+  assert.match(failedDock, /需查看 · 1/);
+  const queued = { ...items[0], item_id: "async-task:queued", status: "pending" };
+  const delivery = { ...queued, item_id: "async-task:waiting", task_notification: "pending" };
+  const accepted = { ...queued, item_id: "async-task:accepted", turn_id: "callback" };
+  const warning = { ...accepted, item_id: "async-task:failed", status: "failed" };
+  const renderDock = () => renderToStaticMarkup(createElement(BackgroundTaskControl, {
+    processes: state.runtimes[sid].backgroundProcesses,
+  }));
+  send({ type: "background_process_sync", items: [accepted, delivery, queued, warning, ...items] });
+  assert.match(renderDock(), /后台任务 · 2/);
+  assert.match(renderDock(), /2 项进行中，1 项需要查看，1 项等待通知/);
+  send({ type: "background_process_sync", items: [delivery] });
+  assert.match(renderDock(), /待通知 · 1/);
+  send({ type: "background_process_sync", items: [accepted, { ...queued, task_notification: "accepted" }] });
+  assert.equal(renderDock(), "");
 
   const agent = { item_id: "codex-agent:native-child", kind: "agent", status: "running",
     title: "/root/finish_release", summary: "协作代理运行中" };

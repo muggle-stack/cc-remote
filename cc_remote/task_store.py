@@ -298,10 +298,34 @@ class TaskStore:
             db.execute("UPDATE tasks SET delivery='unknown',delivery_error='Completion acknowledgment was lost' "
                        "WHERE delivery='sending'")
 
-    def recoverable(self):
+    def recoverable_batches(self):
+        """Group only due, read-only checks for the same native callback turn."""
+        batches = {}
         with self.db() as db:
-            return [row[0] for row in db.execute(f"SELECT id FROM tasks WHERE {_PENDING_WORK} "
-                    "AND next_attempt<=? ORDER BY created LIMIT ?", (time.time(), MAX_RECORDS))]
+            rows = db.execute(
+                # Reconciliation never needs the original command or output.
+                "SELECT id,sid,state,delivery,delivery_turn_id,cancel_requested,delivery_error,"
+                "delivery_accepted_at,delivery_failure_status,delivery_failure_seen_at,"
+                f"delivery_recheck_until FROM tasks WHERE {_PENDING_WORK} "
+                "AND next_attempt<=? ORDER BY created LIMIT ?", (time.time(), MAX_RECORDS))
+            for row in rows:
+                key = row["id"]
+                if (row["state"] in TERMINAL and row["delivery_turn_id"]
+                        and row["delivery"] in {"accepted", "failed", "unknown"}):
+                    key = (row["sid"], row["delivery_turn_id"])
+                batches.setdefault(key, []).append(dict(row))
+        return list(batches.values())
+
+    def recoverable(self):
+        return [row["id"] for batch in self.recoverable_batches() for row in batch]
+
+    def next_turn_check(self, sid, turn_id, now):
+        """Align staggered receipts with the next scheduled read of this turn."""
+        with self.db() as db:
+            return db.execute(
+                "SELECT min(next_attempt) FROM tasks WHERE sid=? AND delivery_turn_id=? "
+                "AND delivery='accepted' AND cancel_requested=0 AND next_attempt>?",
+                (sid, turn_id, now)).fetchone()[0]
 
     def has_pending(self):
         with self.db() as db:

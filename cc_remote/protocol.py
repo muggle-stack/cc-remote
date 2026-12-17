@@ -1097,6 +1097,8 @@ class BackgroundProcessItem(BaseModel):
     item_id: WireId
     kind: Literal["agent", "task"]
     status: ProcessStatus = "running"
+    # A command can finish before its notification reaches Codex.
+    task_notification: Optional[Literal["pending", "accepted"]] = None
     turn_id: Optional[WireId] = None
     parent_id: Optional[WireId] = None
     title: str = Field(min_length=1, max_length=1024)
