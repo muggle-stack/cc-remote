@@ -584,6 +584,71 @@ def test_callback_acceptance_is_not_success_and_outcome_survives_recovery(
     asyncio.run(run())
 
 
+def test_callback_sweep_reads_one_turn_for_many_results(store, delivery_clock):
+    sid = str(uuid4())
+    keys = []
+    for i in range(32):
+        _, key = start(store, sid=sid)
+        keys.append(key)
+        store.update(key, state="failed" if i < 5 else "completed", output=str(i).encode(),
+                     delivery="accepted", delivery_turn_id="native-turn",
+                     delivery_accepted_at=delivery_clock.now)
+
+    async def run():
+        async with daemon(store) as native:
+            await asyncio.wait_for(tasks.run_worker(TaskStore(store.home)), 5)
+            assert native.calls.count("thread/read") == native.calls.count("thread/turns/list") == 1
+            assert not native.commands and not native.receipts
+    asyncio.run(run())
+    for i, key in enumerate(keys):
+        row = store.get(key)
+        assert row["state"] == ("failed" if i < 5 else "completed")
+        assert row["output"] == str(i).encode() and row["delivery"] == "delivered"
+
+
+def test_staggered_callbacks_share_future_reads_but_keep_individual_failure_windows(store, delivery_clock):
+    sid, first = start(store)
+    _, second = start(store, sid=sid)
+    for key in (first, second):
+        store.update(key, state="completed", delivery="accepted", delivery_turn_id="native-turn",
+                     delivery_accepted_at=delivery_clock.now)
+
+    async def run():
+        async with daemon(store, turn_status="inProgress") as native:
+            await tasks.check_delivery(store, store.get(first))
+            delivery_clock.now += 7
+            await tasks.check_delivery(store, store.get(second))
+            assert store.get(first)["next_attempt"] == store.get(second)["next_attempt"]
+            assert not store.recoverable_batches()
+            delivery_clock.now += tasks.RETRY_SECONDS - 7
+            store.update(first, delivery_failure_status="interrupted",
+                         delivery_failure_seen_at=delivery_clock.now - tasks.RETRY_SECONDS)
+            batch, = store.recoverable_batches()
+            assert {row["id"] for row in batch} == {first, second}
+            assert all("spec" not in row and "output" not in row for row in batch)
+            native.outcomes.status = "interrupted"
+            await tasks._process_batch(store, batch)
+            assert store.get(first)["delivery"] == "failed"
+            assert store.get(second)["delivery"] == "accepted"
+            assert store.get(second)["delivery_failure_seen_at"] == delivery_clock.now
+            delivery_clock.now += tasks.RETRY_SECONDS
+            native.outcomes.status = "completed"
+            await asyncio.wait_for(tasks.run_worker(store), 5)
+            assert store.get(first)["delivery"] == store.get(second)["delivery"] == "delivered"
+            assert native.calls.count("thread/turns/list") == 4
+            assert not native.commands and not native.receipts
+    asyncio.run(run())
+
+
+def test_callback_batches_isolate_threads_turns_and_missing_receipts(store, delivery_clock):
+    sid = str(uuid4())
+    for owner, turn in [(sid, "one"), (sid, "two"), (str(uuid4()), "one"), (sid, None), (sid, None)]:
+        _, key = start(store, sid=owner)
+        store.update(key, state="completed", delivery="accepted" if turn else "unknown",
+                     delivery_turn_id=turn, delivery_accepted_at=delivery_clock.now)
+    assert [len(batch) for batch in store.recoverable_batches()] == [1] * 5
+
+
 def test_callback_checks_exact_turn_across_pages_not_latest_success(store, delivery_clock):
     _, key = start(store)
     store.update(key, state="completed")

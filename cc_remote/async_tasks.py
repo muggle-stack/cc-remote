@@ -220,13 +220,20 @@ async def deliver(store, task):
                          delivery_error="Shared daemon unavailable; completion retained for retry")
 
 
-async def check_delivery(store, task):
-    if (task["delivery"] not in {"accepted", "failed", "unknown"}
-            or task["cancel_requested"]
-            or (task["delivery"] != "accepted" and task["delivery_recheck_until"] == 0)):
+async def check_delivery(store, task, *peers):
+    # Only a read of an exact native turn can be shared. Missing acknowledgments
+    # require a receipt lookup by task ID, even inside the same thread.
+    tasks = [row for row in (task, *peers)
+             if row["delivery"] in {"accepted", "failed", "unknown"}
+             and not row["cancel_requested"]
+             and (row["delivery"] == "accepted" or row["delivery_recheck_until"] != 0)]
+    if not tasks:
         return
-    task_id = task["id"]
+    task = tasks[0]
     turn_id = task["delivery_turn_id"]
+    if len(tasks) > 1 and (not turn_id or any(
+            row["sid"] != task["sid"] or row["delivery_turn_id"] != turn_id for row in tasks)):
+        raise ValueError("Cannot share a callback check across native turns")
     if not turn_id and task["delivery"] != "unknown":
         return
     status = None
@@ -243,7 +250,7 @@ async def check_delivery(store, task):
                     except task_rpc.Rejected as exc:
                         if exc.retryable:
                             raise
-                    if status is None and task["delivery"] == "accepted":
+                    if status is None and any(row["delivery"] == "accepted" for row in tasks):
                         # Ephemeral side chats may not support turn history.
                         # The exact thread must still be reachable and inactive.
                         thread = await native.thread(task["sid"])
@@ -255,10 +262,24 @@ async def check_delivery(store, task):
                             and not thread_status.get("activeFlags")
                         )
                 else:
-                    receipt = await native.find_task_receipt(task["sid"], task_id)
+                    receipt = await native.find_task_receipt(task["sid"], task["id"])
     except Exception:
         pass
     now = time.time()
+    retry_at = now + RETRY_SECONDS
+    if turn_id and status == "inProgress":
+        scheduled = store.next_turn_check(task["sid"], turn_id, now)
+        if scheduled is not None:
+            retry_at = min(retry_at, scheduled)
+    for row in tasks:
+        _record_delivery(store, row, now, retry_at, status, receipt,
+                         inactive_ephemeral and row["delivery"] == "accepted")
+
+
+def _record_delivery(store, task, now, retry_at, status, receipt, inactive_ephemeral):
+    # Deadlines and confirmation of a failure belong to each receipt.
+    task_id = task["id"]
+    turn_id = task["delivery_turn_id"]
     updates = {}
     if not turn_id:
         if receipt is None:
@@ -270,7 +291,7 @@ async def check_delivery(store, task):
                              delivery_error="Completion receipt unconfirmed. Result retained in task_result")
             else:
                 store.update(task_id, delivery_recheck_until=deadline,
-                             next_attempt=min(now + RETRY_SECONDS, deadline))
+                             next_attempt=min(retry_at, deadline))
             return
         recovered_turn, status = receipt
         updates.update(delivery="accepted", delivery_turn_id=recovered_turn,
@@ -285,7 +306,7 @@ async def check_delivery(store, task):
         start = (task["delivery_accepted_at"] or 0) if task["delivery"] == "accepted" else now
         deadline = start + DELIVERY_TRACK_SECONDS
     updates.update(delivery_failure_status=None, delivery_failure_seen_at=None,
-                   delivery_recheck_until=deadline, next_attempt=min(now + RETRY_SECONDS, deadline))
+                   delivery_recheck_until=deadline, next_attempt=min(retry_at, deadline))
     observation = status if status in {"failed", "interrupted"} else None
     if inactive_ephemeral:
         observation = "inactive_ephemeral"
@@ -329,12 +350,27 @@ async def check_delivery(store, task):
     store.update(task_id, **updates)
 
 
-async def process_task(store, task_id):
+async def process_task(store, task_id, *, defer_check=False):
     task = store.get(task_id)
     if task["state"] == "queued":
         await execute(store, task)
-    await deliver(store, store.get(task_id))
-    await check_delivery(store, store.get(task_id))
+        task = store.get(task_id)
+    if task["delivery"] == "pending":
+        await deliver(store, task)
+        if defer_check:
+            # Collect concurrent acceptances on the next worker pass. The
+            # receipt is already durable; a restart cannot resubmit it.
+            return
+        task = store.get(task_id)
+    await check_delivery(store, task)
+
+
+async def _process_batch(store, batch):
+    first = batch[0]
+    if first["state"] in TERMINAL and first["delivery"] in {"accepted", "failed", "unknown"}:
+        await check_delivery(store, *batch)
+    else:
+        await process_task(store, first["id"], defer_check=True)
 
 
 async def run_worker(store):
@@ -343,28 +379,34 @@ async def run_worker(store):
     active = {}
     try:
         while True:
-            for key, job in list(active.items()):
+            for job, batch in list(active.items()):
                 if job.done():
                     try:
                         job.result()
                     except Exception:
-                        # Don't spin on a corrupt record or replay a mutation.
-                        store.update(key, state="interrupted", delivery="unknown",
-                                     error="Task worker failed; inspect the retained record")
-                    del active[key]
-            for key in store.recoverable():
+                        # A read failure cannot undo a completed command. Never
+                        # replay an execution or an uncertain notification.
+                        for row in batch:
+                            if row["delivery"] in {"accepted", "failed", "unknown"}:
+                                store.update(row["id"], next_attempt=time.time() + RETRY_SECONDS)
+                            else:
+                                store.update(row["id"], state="interrupted", delivery="unknown",
+                                             error="Task worker failed; inspect the retained record")
+                    del active[job]
+            busy = {row["id"] for batch in active.values() for row in batch}
+            for batch in store.recoverable_batches():
                 if len(active) >= 8:
                     break
-                if key not in active:
-                    active[key] = asyncio.create_task(process_task(store, key))
+                if not any(row["id"] in busy for row in batch):
+                    active[asyncio.create_task(_process_batch(store, batch))] = batch
             if not active and not store.has_pending():
                 # main() rechecks pending work after releasing the lifetime lock.
                 return
             await asyncio.sleep(POLL_SECONDS)
     finally:
-        for job in active.values():
+        for job in active:
             job.cancel()
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        await asyncio.gather(*active, return_exceptions=True)
 
 
 def make_server(store):
@@ -373,7 +415,9 @@ def make_server(store):
 
     server = Server("cc-remote-tasks")
     descriptions = {
-        "task_start": "Start a generic command in the background using the official account daemon's configured "
+        "task_start": "Use for long jobs or work that must outlive this turn. Prefer foreground commands for "
+                      "quick checks. Group related checks when they can run together. "
+                      "Start a generic command in the background using the official account daemon's configured "
                       "permissions (not the current thread's temporary overrides). Return immediately. Completion "
                       "is sent to this Codex thread as tool output; task_status separately tracks callback "
                       "acceptance and its turn outcome. On callback failure, inspect task_result. Reuse request_id only when "

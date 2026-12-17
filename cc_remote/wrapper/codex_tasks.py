@@ -64,7 +64,11 @@ def read_task_activity(home: Path) -> dict[str, list[BackgroundProcessItem]]:
         status = "running" if state == "running" else "pending"
         summary = (f"{TASK_LABELS[state]}，等待通知 Codex" if terminal
                    else "等待执行" if state == "queued" else "后台执行中")
-        if terminal and delivery == "accepted":
+        notification = None
+        if terminal and delivery in {"pending", "sending"}:
+            notification = "pending"
+        elif terminal and delivery == "accepted":
+            notification = "accepted"
             summary = "Codex 已接收结果，等待处理完成"
         elif terminal and delivery in {"failed", "rejected", "unknown"}:
             status = "failed"
@@ -79,6 +83,7 @@ def read_task_activity(home: Path) -> dict[str, list[BackgroundProcessItem]]:
         result.setdefault(sid, []).append(BackgroundProcessItem(
             item_id=f"{TASK_ITEM_PREFIX}{key}", kind="task",
             title=row["title"], status=status, summary=summary, turn_id=callback_turn,
+            task_notification=notification,
             started_at=row["created"], updated_at=row["updated"],
         ))
     return result

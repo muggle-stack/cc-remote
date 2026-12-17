@@ -1505,6 +1505,7 @@ function backgroundProcessBlock(item: BackgroundProcessItem): ProcessBlock {
     item_id: item.item_id,
     processKind: item.kind,
     phase: "snapshot",
+    task_notification: item.task_notification,
     status: item.status,
     turn_id: item.turn_id,
     parent_id: item.parent_id,
@@ -7057,6 +7058,11 @@ function reduceEvent(
         if (e.generation) switchControlGeneration(rt, e.generation);
         rt.backgroundProcesses = e.items
           .slice(0, MAX_BACKGROUND_PROCESS_ITEMS)
+          // Older Wrappers identify accepted command results by callback turn.
+          // A warning can also carry that ID and must remain actionable.
+          .filter(item => !(item.kind === "task" && item.item_id.startsWith("async-task:")
+            && item.status === "pending" && (item.task_notification === "accepted"
+              || (item.task_notification == null && item.turn_id))))
           .map(backgroundProcessBlock);
         rt.backgroundLevelEmpty = e.items.length === 0;
         rt.backgroundLevelTs = eventTimestampMs(e.ts);

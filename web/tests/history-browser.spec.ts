@@ -10607,6 +10607,49 @@ test("right panel layout shares the diff slot and keeps mobile as an overlay", a
   await expectRightPanelSpace(page, false);
 });
 
+test("Codex background task count excludes accepted receipts and keeps failures inspectable", async ({ page }) => {
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(command => command.type === "get_history")).toBe(true);
+  const receipts = Array.from({ length: 32 }, (_, i) => ({
+    kind: "task" as const, item_id: "async-task:" + i, status: "pending" as const,
+    title: "已返回 " + i, turn_id: "callback",
+  }));
+  const sync = (items: Record<string, unknown>[]) => relay.emit({ type: "background_process_sync", sid, items });
+  sync([...receipts, { kind: "task", item_id: "async-task:running", status: "running", title: "归档上传" }]);
+  const trigger = page.getByRole("button", { name: /^后台任务，/ });
+  await expect(trigger).toHaveText("后台任务 · 1");
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "后台任务", exact: true });
+  await expect(dialog.getByText("归档上传", { exact: true })).toBeVisible();
+  await expect(dialog.locator("li")).toHaveCount(1);
+  sync(receipts);
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toHaveCount(0);
+  sync([{ ...receipts[0], status: "failed", summary: "通知失败，结果已保留" }]);
+  await expect(trigger).toHaveText("需查看 · 1");
+  await trigger.click();
+  await expect(dialog.getByText("需要查看", { exact: true })).toBeVisible();
+  sync([]);
+
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "查看后台验证" });
+  for (let i = 0; i < 3; i++) {
+    relay.emit({ type: "process", sid, turn_id: "parent", item_id: "receipt-" + i, kind: "task",
+      phase: "end", server: "cc_remote_tasks", tool: "task_result",
+      status: i === 1 ? "failed" : "succeeded", title: "回执 " + i, detail: "返回内容 " + i });
+    relay.emit({ type: "process", sid, turn_id: "parent", item_id: "command-" + i, kind: "command",
+      phase: "end", status: "succeeded", title: "核对日志" });
+  }
+  const continuation = page.locator(".background-followup");
+  await expect(continuation).toHaveCount(1);
+  await continuation.locator(".turn-process-head").click();
+  await continuation.getByText("回执 1", { exact: true }).click();
+  await expect(continuation).toContainText("返回内容 1");
+  await expect(continuation.getByText("回执 2", { exact: true })).toBeVisible();
+  await expect(page.locator(".background-followup-boundary")).toHaveCount(1);
+});
+
 for (const surface of ["main chat", "side chat"]) {
   test(`Codex background task parameters are requested only on expansion (${surface})`, async ({ page }) => {
     const sideChat = surface === "side chat";

@@ -5,6 +5,11 @@ receive its eventual result in the original thread. Commands can run scripts,
 tests, external agents or other CLIs. No provider-specific adapter or model
 credential handling is involved.
 
+Prefer foreground commands for quick checks whose output you need immediately.
+Use `task_start` when the work takes time or should continue across turns.
+Group related checks in one command when they can run together. Report each
+step's outcome so that failures can be diagnosed independently.
+
 The four tools are `task_start`, `task_status`, `task_result` and `task_cancel`.
 `task_status` without an ID lists the caller's most recent 50 tasks. A start
 requires `argv`, an existing absolute `cwd`, a short `title` and a stable
@@ -98,25 +103,26 @@ already-active turns receive queued tool output. The native result remains tool
 data in history, not a forged human message. cc-remote renders it as a task
 receipt. CLI/App presentation remains owned by the official client.
 
-In cc-remote, the composer shows a clickable **后台任务** count while tasks run
-or wait for their result to be delivered. The panel shows each title, elapsed
-time and current status. It remains available after the main reply ends and
-does not keep the main conversation busy. Wrapper reads the account-local task
-store without sending model requests; reconnecting or refreshing restores the
-current level. Tasks from another account or thread do not appear here.
+In cc-remote, the **后台任务** count above the composer includes queued and
+running commands and active agents. The panel lists pending notifications
+and delivery warnings separately from that count. When no work is active,
+the control reads **待通知** or **需查看**. The panel remains available after the
+main reply ends and does not keep the main conversation busy. The Wrapper
+reads the account-local task store without sending model requests. Reconnecting
+or refreshing restores the current level. Tasks from another account or thread
+do not appear here.
 Expanding a Codex task reads its command and arguments, working directory and
 timeout from the current thread's task record. Common credentials are masked
 in the command preview. These parameters are returned only to the requester.
 
 When a native result arrives, its follow-up is labeled **Codex 收到后台消息，继续处理**.
-This source label also survives compact history restore; expanding the process
-shows the bounded result. Several receipts consumed together share one label.
-Tasks leave the panel after the callback turn completes successfully or a pending
-notification is cancelled. A matching live Codex completion updates the panel
-as it arrives. The worker continues to check delivery outcomes for recovery.
-Accepted callbacks stay visible while processing. Failed, rejected or
-unconfirmed callbacks show a retained-result warning. Their
-command output remains available through `task_result`. The panel is not a
+Receipts within one native turn share that label until the next visible
+answer, even with tool calls and progress updates between them. The label
+survives compact history restore. Expand the process to inspect each result.
+Once Codex accepts a result, its command leaves the panel. The worker still
+tracks the callback for recovery. Failed, rejected or unconfirmed callbacks
+show a retained-result warning. Their command output remains available
+through `task_result`. The panel is not a
 complete archive of successfully delivered tasks.
 
 The worker retries every 30 seconds after a pre-submission disconnect or a
@@ -137,9 +143,11 @@ require no user message, and the command output comes from the saved result.
 An initial receipt records `accepted` plus `notification_turn_id`, not success.
 The worker checks that exact thread and turn through read-only, paginated
 `thread/turns/list` calls with `itemsView="notLoaded"`; it does not fetch items,
-resume a thread or send another message to check progress. Checks run every 30
-seconds, including after worker recovery, and do not occupy a command slot for
-the model's whole turn. Only that turn's `completed` status records `delivered`.
+resume a thread or send another message to check progress. Due receipts for the
+same account, thread and callback turn share one read per pass. In-progress
+receipts join the next scheduled check for that turn within 30 seconds. Each
+receipt keeps its own deadline and failure history. Only that turn's `completed`
+status records `delivered`.
 A first `failed` or `interrupted` snapshot remains `accepted`: history can lag
 the live callback just after acceptance. The same negative status must be read
 again at least 30 seconds later before recording notification `failed`,

@@ -31,7 +31,12 @@ function subscribeMobile(listener: () => void) {
 }
 const isMobile = () => window.matchMedia(MOBILE_QUERY).matches;
 
+function isActive(process: ProcessBlock): boolean {
+  return !process.task_notification && (process.status === "running" || process.status === "pending");
+}
+
 function taskStatus(process: ProcessBlock, now: number): string {
+  if (process.task_notification === "pending") return "等待通知";
   if (process.status === "failed" || process.status === "interrupted"
       || process.status === "declined") return "需要查看";
   const status = process.status === "pending" ? "等待中"
@@ -80,10 +85,12 @@ function TaskList({ processes, preview = false, ...actions }: Props & {
   preview?: boolean;
 }) {
   const [now, setNow] = useState(Date.now);
+  const active = processes.some(isActive);
   useEffect(() => {
+    if (!active) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [active]);
   const visible = preview ? processes.slice(0, 3) : processes;
   return <ul className={`background-task-list${preview ? " preview" : ""}`}>
     {visible.map(process => <li key={process.item_id}>
@@ -152,9 +159,11 @@ function ActiveBackgroundTasks(props: Props) {
   const mobile = useSyncExternalStore(subscribeMobile, isMobile, () => false);
   const anchor = useRef<HTMLButtonElement>(null);
   const id = useId();
-  const needsAttention = props.processes.filter(process =>
-    process.status === "failed" || process.status === "interrupted"
-      || process.status === "declined").length;
+  const active = props.processes.filter(isActive).length;
+  const waiting = props.processes.filter(process => process.task_notification === "pending").length;
+  const needsAttention = props.processes.length - active - waiting;
+  const label = ["后台任务", active && `${active} 项进行中`,
+    needsAttention && `${needsAttention} 项需要查看`, waiting && `${waiting} 项等待通知`].filter(Boolean).join("，");
   const showPreview = visible && preview && !open && !mobile;
   const close = useCallback((restoreFocus = false) => {
     setOpen(false);
@@ -175,9 +184,7 @@ function ActiveBackgroundTasks(props: Props) {
   };
   return <>
     <button ref={anchor} type="button" className="background-task-trigger"
-      aria-label={needsAttention
-        ? `后台任务，${props.processes.length} 项，${needsAttention} 项需要查看`
-        : `后台任务，${props.processes.length} 项进行中`}
+      aria-label={label}
       aria-expanded={open} aria-haspopup="dialog" aria-controls={open ? id : undefined}
       aria-describedby={showPreview ? `${id}-preview` : undefined}
       onPointerEnter={event => { if (event.pointerType === "mouse") setPreview(true); }}
@@ -185,7 +192,7 @@ function ActiveBackgroundTasks(props: Props) {
       onBlur={() => setPreview(false)}
       onClick={() => { setPreview(false); setOpen(value => !value); }}>
       <span className={`background-task-indicator${needsAttention ? " attention" : ""}`} aria-hidden="true" />
-      <span>后台任务 · {props.processes.length}</span>
+      <span>{active ? "后台任务" : needsAttention ? "需查看" : "待通知"} · {active || needsAttention || waiting}</span>
       <Icon name="chev" size={13} />
     </button>
     {showPreview && <TaskPopover {...props} anchor={anchor} id={`${id}-preview`}

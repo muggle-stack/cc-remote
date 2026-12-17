@@ -158,12 +158,13 @@ def test_activity_is_account_scoped_and_independent_of_parent_completion(tmp_pat
     other, other_key = task(tmp_path / "second", sid, "Other account")
     task(store.home, other_sid, "Other session")
     initial = read_task_activity(store.home)
-    assert initial[sid][0].status == "pending"
+    assert initial[sid][0].status == "pending" and initial[sid][0].task_notification is None
     store.update(key, state="running")
     assert read_task_activity(store.home)[sid][0].status == "running"
     store.update(key, state="completed", output=b"PRIVATE_OUTPUT")
     waiting = read_task_activity(store.home)[sid][0]
     assert waiting.status == "pending" and "等待通知" in waiting.summary
+    assert waiting.task_notification == "pending"
     assert "PRIVATE" not in waiting.model_dump_json()
     store.update(key, delivery="delivered")
     assert sid not in read_task_activity(store.home)
@@ -198,12 +199,43 @@ def test_callback_outcomes_remain_visible_without_exposing_output(tmp_path, deli
 
 
 @pytest.mark.asyncio
+async def test_accepted_results_stay_recoverable_without_inflating_the_dock(tmp_path, monkeypatch):
+    sid, turn = str(uuid4()), str(uuid4())
+    for i in range(32):
+        store, key = task(tmp_path, sid)
+        store.update(key, state="failed" if i < 5 else "completed",
+                     delivery="accepted", delivery_turn_id=turn)
+    _, active = task(tmp_path, sid, "Still running")
+    store.update(active, state="running")
+    machine, transport = _mk_machine()
+    ctx = await codex_task_context(machine, sid)
+    monkeypatch.setattr(machine, "_codex_profile_for_ctx", lambda _: SimpleNamespace(home=tmp_path))
+    await machine._refresh_codex_background_processes()
+    assert [item.item_id for item in transport.sent[-1].items] == [f"async-task:{active}"]
+    assert machine._background_process_sync(ctx).items == transport.sent[-1].items
+    assert read_task_callbacks(tmp_path, sid) == (turn,)
+    transport.sent.clear()
+    store.update(key, delivery="delivered")
+    await machine._refresh_codex_background_processes()
+    assert not transport.sent
+    store.update(active, state="completed", delivery="accepted", delivery_turn_id=turn)
+    await machine._refresh_codex_background_processes()
+    assert transport.sent[-1].items == []
+    store.update(active, delivery="failed")
+    await machine._refresh_codex_background_processes()
+    warning, = transport.sent[-1].items
+    assert warning.item_id == f"async-task:{active}" and warning.status == "failed"
+
+
+@pytest.mark.asyncio
 async def test_retained_warnings_do_not_hide_active_tasks_at_snapshot_limit(tmp_path, monkeypatch):
     from cc_remote.protocol import MAX_BACKGROUND_PROCESS_ITEMS
     sid = str(uuid4())
     for _ in range(MAX_BACKGROUND_PROCESS_ITEMS):
         store, key = task(tmp_path, sid)
         store.update(key, state="completed", delivery="failed")
+    _, accepted = task(tmp_path, sid, "Accepted result")
+    store.update(accepted, state="completed", delivery="accepted", delivery_turn_id=str(uuid4()))
     _, active = task(tmp_path, sid, "New active task")
     machine, transport = _mk_machine()
     ctx = _mk_ctx(sid, sid)
@@ -214,6 +246,8 @@ async def test_retained_warnings_do_not_hide_active_tasks_at_snapshot_limit(tmp_
     frames = [frame for frame in transport.sent if frame.type == "background_process_sync"]
     assert len(frames) == 1 and len(frames[0].items) == MAX_BACKGROUND_PROCESS_ITEMS
     assert any(item.item_id == f"async-task:{active}" for item in frames[0].items)
+    assert all(item.task_notification != "accepted" for item in frames[0].items)
+    assert f"async-task:{accepted}" in ctx.codex_background_processes
 
 
 def test_task_activity_rejects_symlink_state(tmp_path):
