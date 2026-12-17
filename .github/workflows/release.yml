@@ -219,11 +219,29 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           notes_file="$RUNNER_TEMP/cc-remote-release-notes.md"
+          # Use the same pinned, fail-closed bootstrap as the device center.
+          digest="$(sha256sum dist/install.sh | cut -d ' ' -f1)"
+          {
+            echo '## 首次安装 · Quick start'
+            echo
+            echo '已有服务器？直接打开网页「设备中心 → 添加设备」。已有安装请用 `cc-remote update`。'
+            echo
+            echo '复制整段到终端。选 1 部署服务器（Ubuntu 22.04+ 或 Debian 12+，提前解析域名并放行 80/443）。选 3 在 Mac 或 Linux 本机体验，无需域名。'
+            echo
+            echo 'Run this block and choose 1 for a Linux server, 2 to connect a computer, or 3 for a local trial.'
+            echo
+            echo '```bash'
+            sed -e "s/@VERSION@/${RELEASE_TAG#v}/g" -e "s/@SHA256@/$digest/g" -e 's/@ARGS@//g' deploy/install-command.sh.in
+            echo '```'
+            echo
+            echo "[安装与迁移](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/installation.md) · [English guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/installation_en.md)"
+            echo
+          } > "$notes_file"
           if [ -f "docs/releases/$RELEASE_TAG.md" ]; then
-            cp "docs/releases/$RELEASE_TAG.md" "$notes_file"
+            cat "docs/releases/$RELEASE_TAG.md" >> "$notes_file"
           else
             gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-              -f tag_name="$RELEASE_TAG" --jq .body > "$notes_file"
+              -f tag_name="$RELEASE_TAG" --jq .body >> "$notes_file"
           fi
           cat "$RUNNER_TEMP/harmony-release-notes.md" >> "$notes_file"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

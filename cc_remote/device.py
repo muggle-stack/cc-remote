@@ -6,6 +6,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -79,15 +80,11 @@ def _write_private_json(path: Path, payload: dict[str, str], *, replace: bool) -
     )
 
 
-def pair(args: argparse.Namespace) -> int:
-    origin = _origin(args.relay)
-    label = (args.name or _default_label()).strip()
-    if not label or len(label) > 64 or any(ord(char) < 32 for char in label):
-        raise ValueError("device name must be 1-64 printable characters")
+def _redeem(origin: str, label: str, code: str) -> dict:
     response = httpx.post(
         f"{origin}/api/devices/pair",
         json={
-            "code": args.code,
+            "code": code,
             "label": label,
             "platform": platform.system().lower()[:32] or "unknown",
             "hostname": socket.gethostname()[:255] or "unknown",
@@ -99,14 +96,48 @@ def pair(args: argparse.Namespace) -> int:
         result = response.json()
     except Exception as exc:
         raise RuntimeError(f"relay returned HTTP {response.status_code}") from exc
+    if (response.status_code == 401 and isinstance(result, dict)
+            and result.get("error") == "invalid_or_expired_code"):
+        raise InvalidPairingCode("配对码无效或已过期，请在设备中心重新生成。")
     if response.status_code != 200 or not isinstance(result, dict) or not result.get("ok"):
         error = result.get("error", "pairing_failed") if isinstance(result, dict) else "pairing_failed"
         raise RuntimeError(f"pairing failed: {error}")
     required = ("relay_url", "token", "machine_id", "label")
     if any(not isinstance(result.get(key), str) or not result[key] for key in required):
         raise RuntimeError("relay returned an invalid device credential")
+    return result
+
+
+class InvalidPairingCode(RuntimeError):
+    pass
+
+
+def pair(args: argparse.Namespace) -> int:
+    origin = _origin(args.relay)
+    label = (args.name or _default_label()).strip()
+    if not label or len(label) > 64 or any(ord(char) < 32 for char in label):
+        raise ValueError("device name must be 1-64 printable characters")
+    target = Path(args.env_file or args.config).expanduser() if args.env_file or args.config else device_config_path()
+    if not args.replace and (target.exists() or target.is_symlink()):
+        raise FileExistsError(f"已有设备凭据 {target}，未使用配对码。请复用原配置或明确指定替换。")
+    if args.code is not None:
+        result = _redeem(origin, label, args.code)
+    else:
+        if not sys.stdin.isatty():
+            raise ValueError("请在交互式终端输入配对码，自动安装请显式提供配对码。")
+        print(f"打开 {origin} → 设备中心 → 添加设备 → 生成配对码。", flush=True)
+        for attempt in range(3):
+            code = getpass.getpass("输入一次性配对码（不回显）: ").strip()
+            if not code:
+                raise ValueError("配对已取消。")
+            try:
+                result = _redeem(origin, label, code)
+                break
+            except InvalidPairingCode as exc:
+                if attempt == 2:
+                    raise
+                print(exc, file=sys.stderr)
     if args.env_file:
-        target = Path(args.env_file).expanduser()
         _write_private_text(
             target,
             "\n".join((
@@ -118,7 +149,6 @@ def pair(args: argparse.Namespace) -> int:
             replace=args.replace,
         )
     else:
-        target = Path(args.config).expanduser() if args.config else device_config_path()
         _write_private_json(
             target,
             {
@@ -140,7 +170,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     command = commands.add_parser("pair", help="pair this machine with a relay")
     command.add_argument("relay", help="relay origin, for example https://remote.example")
-    command.add_argument("code", help="one-time code shown by the web device center")
+    command.add_argument("code", nargs="?", help="one-time code, prompted privately if omitted")
     command.add_argument("--name", help="friendly device name")
     output = command.add_mutually_exclusive_group()
     output.add_argument("--config", help="JSON credential file path")
@@ -157,7 +187,10 @@ def main() -> int:
     args = parser().parse_args()
     try:
         return int(args.handler(args))
-    except (FileExistsError, OSError, RuntimeError, ValueError) as exc:
+    except (KeyboardInterrupt, EOFError):
+        print("配对已取消。", file=sys.stderr)
+        return 130
+    except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
         print(f"cc-remote-device: {exc}", file=sys.stderr)
         return 1
 

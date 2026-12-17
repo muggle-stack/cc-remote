@@ -1216,6 +1216,8 @@ def create_app(
             {
                 "ok": True,
                 "devices": result,
+                "public_origin": cfg.public_origin,
+                "local_preview": cfg.local_preview,
                 "pairing": {
                     "enabled": pairing_expires_at is not None,
                     "expires_at": pairing_expires_at,
@@ -1226,6 +1228,8 @@ def create_app(
 
     @app.post("/api/devices/pairing")
     async def device_pairing_start(req: Request) -> JSONResponse:
+        if cfg.local_preview:
+            return JSONResponse({"error": "local_preview"}, status_code=403)
         if not _request_origin_allowed(req, cfg):
             return JSONResponse({"error": "origin_rejected"}, status_code=403)
         claims = await _active_claims(req, cfg, sessions)

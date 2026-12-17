@@ -12,7 +12,22 @@
 
 <a id="release-install"></a>
 
-## GitHub Release 一键安装（指定已发布版本）
+## 从 GitHub Release 安装
+
+先看[发布页](https://github.com/muggle-stack/cc-remote/releases/latest)上的版本和校验信息，选择与你的情况对应的入口。
+以下向导适用于包含“首次安装”命令的新版 Release。早期版本请看对应标签的指南。
+
+| 你的情况 | 从哪里开始 |
+|---|---|
+| 只是想在电脑上试试 | 在电脑运行发布页的向导，选择「本机体验」，[无需 VPS 或域名](#local-preview) |
+| 还没有服务器 | 在 Linux 服务器上运行发布页的整段命令，选择「部署服务器」。输入域名和网页登录口令 |
+| 已经能登录网页 | 点「设备中心 → 添加设备 → 安装并配对 → 复制安装命令」，在目标电脑运行。终端提示时再点「生成配对码」 |
+| 已经配对、升级或迁移 | 不要重复配对。先看[更新与迁移](#后续更新) |
+
+发布页和设备中心给出的命令均会下载并校验固定版本的安装脚本。每台机器只需粘贴一整段。
+安装器自动选择系统和架构。首次下载 Python 和依赖需要网络，网络受限时可用[本地安装包或镜像](#下载源配置)。
+
+### 手动选择版本与安装方式
 
 正式版把 Relay 和 Wrapper 拆成按系统/架构构建的独立包。Relay 包只含后端和已构建
 Web，Wrapper 包只含本机控制端；两者都自带 `uv`，安装时创建托管的 Python 3.13
@@ -28,12 +43,12 @@ Web，Wrapper 包只含本机控制端；两者都自带 `uv`，安装时创建�
 
 ### 1）下载并校验引导脚本
 
-在 GitHub Release 页面确认版本与 release attestation，再在待安装机器下载同一版本的
-`install.sh` 和 `SHA256SUMS`。下例使用 `6.0.13`。请先确认对应版本已发布，或替换为已选定的已发布 tag
-（变量中不带开头的 `v`）。该路径不会自动安装尚未发布的开发分支：
+在 GitHub Release 页面确认版本与 release attestation，再在待安装机器的空目录下载同一版本的
+`install.sh` 和 `SHA256SUMS`。先将 `CC_REMOTE_VERSION` 设为已发布的版本号（不含开头的 `v`）。
+校验必须显示 `install.sh: OK`，否则停止并检查版本和文件。
 
 ```bash
-export CC_REMOTE_VERSION=6.0.13
+: "${CC_REMOTE_VERSION:?请先设置已发布的版本号}"
 release_base="https://github.com/muggle-stack/cc-remote/releases/download/v${CC_REMOTE_VERSION}"
 curl -fLO "$release_base/install.sh"
 curl -fLO "$release_base/SHA256SUMS"
@@ -71,21 +86,25 @@ Linux 上脚本会自行请求 `sudo`。首次安装会交互要求一个至少 
 已有安装仍保留 `.env`；要开启该模式，先手动把其中的
 `RELAY_HOST=0.0.0.0` 和 `ALLOW_PRIVATE_ORIGINS=1` 一起设置，再用相同参数升级。
 
-打开 `https://remote.example.com/` 登录，在顶部设备中心选择“允许添加设备”，复制
-一次性配对码。
+打开 `https://remote.example.com/` 登录，在顶部「设备中心」选择「添加设备」。
+先不要生成配对码。
 
-### 3）在 Claude / Codex 所在机器安装 Wrapper
+### 3）接入运行 Codex 或 Claude 的电脑
 
-当前 Wrapper 安装器会检查服务用户的 `~/.local/bin/claude` 是否可执行，
-即使主要使用其他引擎也会检查。使用安装器前先准备该日常 CLI；源码运行配置中的
-任意 `CLAUDE_BIN` 覆盖不会绕过这项安装检查。完成实际要用的引擎登录，然后执行：
+在电脑上登录要用的引擎。只用 Codex 就不需要安装 Claude Code。
+使用 Claude 时，默认路径为 `~/.local/bin/claude`，自定义路径请在服务配置中设置绝对路径 `CLAUDE_BIN`。
+安装时不执行用户的引擎命令来探测登录状态，具体可用性由设备端检查。
+
+直接复制网页上的安装命令。如果已在这台电脑上单独下载并校验新版脚本，也可以手工执行：
 
 ```bash
-./install.sh wrapper \
-  --relay https://remote.example.com \
-  --pair XXXXX-XXXXX-XXXXX-XXXXX \
-  --name "我的电脑"
+bash install.sh wrapper --relay https://remote.example.com --name "我的电脑"
 ```
+
+等终端提示输入时，回到网页按「生成配对码」，粘贴到终端。输入时不会显示字符。
+默认有效期 10 分钟，配对码只能使用一次。输错或过期后，在同一次安装中最多可尝试 3 次。
+自动化仍可显式传入 `--pair CODE`，避免把带码的命令存入日志或共享记录。
+安装完成后，到设备中心确认设备在线，选择已登录的引擎。可在独立终端用 `cc-remote update --check` 核对安装登记。
 
 macOS 必须以当前桌面用户运行，安装器创建用户 LaunchAgent；Linux 会请求 `sudo`，
 但 Wrapper 和所有模型/工具子进程仍以发起安装的普通用户运行。设备长凭据只写入
@@ -102,6 +121,28 @@ Codex。已有的 `CC_REMOTE_CODEX_DAEMON=off` 设置也会保留。
 这个检查不发送模型消息。它使用服务环境中的 `codex`；你的 shell 别名、额外参数和
 已打开终端的实际连接仍需按[共享验收](../deploy/README.md#codex-code-shared-control-plane-acceptance)
 确认。多账号需选择相同的 `CODEX_HOME`；Claude 原生 CLI 与 Codex App 不会自动接入。
+
+<a id="local-preview"></a>
+
+### 仅本机体验
+
+在 Mac 或 glibc Linux 的普通用户终端中运行发布页向导，选择「本机体验」。
+也可以用已校验的新版脚本执行 `bash install.sh local`。只监听 `127.0.0.1` 的随机端口，
+网址和临时登录口令显示在当前终端。按 Ctrl+C 停止。无需配对，不安装系统服务，不供手机或外网直接访问。
+
+体验会使用本机真实的 CLI、账号和文件，启动目录就是初始工作目录。请在可信目录启动。
+状态保存在 `~/.cc-remote/local-preview`，退出不会删除原生会话和工作文件。
+Mac 也会下载同版本的 Linux Relay 包，仅使用其中的网页和跨平台依赖清单，执行文件使用本机 Wrapper 包。
+
+在网络良好时可提前准备离线体验目录。指定一个新目录，保留其完整内容和路径：
+
+```bash
+bash install.sh local --prepare "$HOME/cc-remote-preview"
+bash "$HOME/cc-remote-preview/install.sh" local --offline
+```
+
+离线模式复用本机预备的安装包、Python 和依赖缓存。模型调用仍受各引擎网络要求限制。
+此方式不包含 VPS 的系统软件源、域名或证书配置。
 
 ### 后续更新
 
@@ -269,6 +310,8 @@ Wrapper，不执行 Supervisor `reload`/`restart all`，不重启独立 Claude �
 
 ### 下载源配置
 
+可用 `CC_REMOTE_ASSET_DIR=/绝对路径 bash install.sh` 读取本地同一次发布的包和 `SHA256SUMS`，
+仍逐包校验。此选项只替代发布文件下载，正式安装仍可能需要下载系统软件、Python 或依赖。
 `CC_REMOTE_RELEASE_BASE_URL` 可指向可信镜像或本地 `file://` 目录，其中需要包含
 对应安装包和 `SHA256SUMS`。依赖和 Python 下载分别可配置 `UV_DEFAULT_INDEX`、
 `UV_PYTHON_INSTALL_MIRROR`，仍需通过原有校验。安装尚未开始时下载失败可以重试；
@@ -457,12 +500,11 @@ Relay 不需要安装转换器。
 安装器已负责配对和启动的机器可跳过本节。以下用于手工管理的源码安装；
 不要在同一设备上重复启动另一个 Wrapper。
 
-登录网页，点顶部的设备图标，选择“允许添加设备”。页面会生成一个只使用一次、
-默认 10 分钟过期的配对码和命令。在新机器的 cc-remote 仓库中执行：
+登录网页，选择「设备中心 → 添加设备 → 源码环境」。在已配置依赖的仓库中运行下方命令，
+终端提示时再生成配对码。默认有效期为 10 分钟。
 
 ```bash
-.venv/bin/python -m cc_remote.device pair https://your-domain.com XXXXX-XXXXX-XXXXX-XXXXX \
-  --name "我的电脑"
+.venv/bin/python -m cc_remote.device pair https://your-domain.com --name "我的电脑"
 .venv/bin/python -m cc_remote.wrapper
 ```
 
@@ -471,7 +513,7 @@ Relay 不需要安装转换器。
 
 ```bash
 sudo .venv/bin/python -m cc_remote.device pair \
-  https://your-domain.com XXXXX-XXXXX-XXXXX-XXXXX \
+  https://your-domain.com \
   --name "我的服务器" --env-file /etc/cc-remote/device.env
 sudo systemctl restart cc-remote-wrapper
 ```

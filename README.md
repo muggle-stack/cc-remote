@@ -13,9 +13,11 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 开始任务，用手机查看进度、回答询问、补充指令，再回到原来的会话继续工作。
 模型登录、供应商配置和工具执行仍由本机引擎负责；cc-remote 不代理模型 API。
 
-**推荐普通用户部署最新稳定 Release。** 按照 [Release 安装指南](docs/installation.md#release-install)
-完成首次安装后，即可在独立终端或 SSH 中执行 `cc-remote update`，一键更新到最新稳定版。
-安装和更新使用预构建产物，无需自行克隆源码、运行 CI 或构建前端。
+**第一次使用**请打开 [最新稳定 Release](https://github.com/muggle-stack/cc-remote/releases/latest)。
+已有服务器就登录网页，点「设备中心 → 添加设备 → 复制安装命令」，在运行 Codex 或 Claude 的电脑执行。
+自建服务器请先准备 Linux、域名和 80/443 端口，再按发布页指引安装。
+[安装指南](docs/installation.md#release-install)也提供[仅本机体验](docs/installation.md#local-preview)和旧服务迁移说明。
+已有受管安装可从网页检查更新，或在独立终端执行 `cc-remote update`。
 
 本文说明当前源码的能力。安装已发布包时，请阅读对应 tag 的文档；产品版本号相同，
 也不代表不同提交的功能和协议相同。
@@ -310,8 +312,8 @@ cc-remote update --check   # 只检查版本
 cc-remote update           # 升级到最新稳定 Release，不需要加 latest
 ```
 
-也可在右上角「⋮ → 检查更新」查看版本并启动已授权的更新。设备需先启用一次应用内更新，
-入口、支持的安装方式和恢复规则见[应用内更新](docs/in-app-updates.md)。加粗字体位于「外观 → 阅读设置」。
+也可在右上角「⋮ → 检查更新」查看版本并启动已授权的更新。标准 Release 安装会自动配置应用内更新。旧安装可能需要一次系统认证。
+支持的安装方式和恢复规则见[应用内更新](docs/in-app-updates.md)。加粗字体位于「外观 → 阅读设置」。
 
 设备会先检查配对的 VPS：需要时先升级 Relay + Web，已是兼容的新版本则只更新本机。
 首次远程升级 VPS 可用 `cc-remote update --relay-ssh operator@relay-host` 绑定已有的

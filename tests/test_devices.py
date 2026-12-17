@@ -525,3 +525,52 @@ def test_pairing_cli_writes_private_config_without_printing_token(
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert payload["wrapper_token"] == token
     assert token not in capsys.readouterr().out
+
+
+@pytest.fixture
+def isolated_pairing_limits():
+    server._login_limiter.reset()
+    server._pair_limiter.reset()
+    yield
+    server._login_limiter.reset()
+    server._pair_limiter.reset()
+
+
+def test_pair_interactively_against_relay_retries_expired_code_without_exposing_it(
+    tmp_path, monkeypatch, capsys, isolated_pairing_limits,
+):
+    cfg = _cfg(tmp_path)
+    target = tmp_path / "device.json"
+    args = device_cli.parser().parse_args(["pair", cfg.public_origin, "--config", str(target)])
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        assert client.get("/api/devices").json()["public_origin"] == cfg.public_origin
+        code = client.post("/api/devices/pairing").json()["code"]
+        attempts = iter(["AAAAA-BBBBB-CCCCC-DDDDD", code])
+        monkeypatch.setattr(device_cli.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(device_cli.getpass, "getpass", lambda _: next(attempts))
+        monkeypatch.setattr(device_cli.httpx, "post", lambda url, **kw: client.post(url, json=kw["json"]))
+        assert device_cli.pair(args) == 0
+        assert len(client.get("/api/devices").json()["devices"]) == 1
+        captured = capsys.readouterr()
+        assert "重新生成" in captured.err
+        assert code not in captured.out + captured.err
+        assert os.stat(target).st_mode & 0o777 == 0o600
+        with pytest.raises(FileExistsError):
+            device_cli.pair(args)
+
+
+def test_local_preview_does_not_enroll_permanent_devices(tmp_path, isolated_pairing_limits):
+    cfg = _cfg(tmp_path, local_preview=True)
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        assert client.get("/api/devices").json()["local_preview"] is True
+        assert client.post("/api/devices/pairing").status_code == 403
+
+
+def test_pair_without_code_requires_terminal_and_never_posts(tmp_path, monkeypatch):
+    args = device_cli.parser().parse_args(["pair", "https://example.test", "--config", str(tmp_path / "d")])
+    monkeypatch.setattr(device_cli.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(device_cli.httpx, "post", lambda *_a, **_kw: pytest.fail("unexpected redemption"))
+    with pytest.raises(ValueError, match="交互式终端"):
+        device_cli.pair(args)

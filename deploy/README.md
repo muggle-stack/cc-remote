@@ -426,11 +426,15 @@ Quarantine is temporary transaction state, not another retained backup or Trash.
 
 ### Deployment entrypoints
 
-- `install.sh` — versioned GitHub Release bootstrap. It requires an explicit
-  `relay` or `wrapper` role, detects OS/CPU, downloads that one role archive,
-  verifies its `SHA256SUMS` entry before extraction, rejects unsafe archive
-  paths, and then invokes the in-bundle installer. It never pipes a network
-  response into a shell.
+- `install.sh` — versioned GitHub Release bootstrap. Interactive users can select
+  a role in the wizard. Automation passes `relay` or `wrapper` explicitly.
+  The bootstrap detects OS/CPU, downloads the selected role archive, verifies
+  its `SHA256SUMS` entry, rejects unsafe archive paths and invokes the in-bundle
+  installer. The Release page and Device Center use the same
+  `install-command.sh.in` template with the pinned bootstrap SHA-256.
+  `local` uses the native Wrapper and the matching Relay's Web assets and
+  universal dependency lock for a foreground loopback trial. It never installs
+  services. See [local trial and offline preparation](../docs/installation_en.md#local-preview).
 - `cc-remote update` — local management command registered by the role installers
   (`scripts/cc-remote`, `cc_remote/update.py`, `install_cli.py`). It discovers only
   registered installs carrying non-secret `installation.json` metadata, downloads
@@ -523,9 +527,12 @@ Quarantine is temporary transaction state, not another retained backup or Trash.
   activation, stores device authority outside the release, atomically switches
   `current`, installs a per-user LaunchAgent, root-managed systemd unit or
   explicitly selected Supervisor program, and
-  restores the previous release/service definition on failure. The installer
-  requires and explicitly selects the service user's daily
-  `~/.local/bin/claude`; it never silently falls back to the SDK-bundled CLI.
+  restores the previous release/service definition on failure. With `--relay`,
+  an interactive terminal prompts privately for the code after staging. Pass
+  `--pair` for unattended pairing. Omit both to reuse existing credentials.
+  Codex-only installations need no Claude executable. Claude sessions still
+  require the user's daily CLI (default `~/.local/bin/claude`) and never
+  silently fall back to the SDK-bundled CLI.
   After activation, `check_codex_readiness.py` reads a fresh, release- and
   process-bound result from Wrapper startup. Codex is optional: missing or
   incompatible CLI/account connections produce a separate warning instead of

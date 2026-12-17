@@ -204,6 +204,7 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         assert f"{prefix}/deploy/artifact_inspect_main.py" in members
         assert f"{prefix}/requirements-wrapper.lock" in members
         assert f"{prefix}/deploy/install-wrapper.sh" in members
+        assert f"{prefix}/deploy/local_preview.py" in members
         assert f"{prefix}/deploy/install_lock.py" in members
         assert f"{prefix}/deploy/install_claude_service.py" in members
         assert f"{prefix}/deploy/claude_service_upgrade.py" in members
@@ -344,7 +345,7 @@ def test_release_bootstrap_verifies_before_invoking_role_installer(
     marker, _ = _bootstrap_fixture(tmp_path)
     script = ROOT / "deploy" / "install.sh"
     result = subprocess.run(
-        [str(script), "wrapper", "--relay", "https://example.test"],
+        [str(script), "wrapper", "--relay", "https://example.test", "--pair", "fixture-code"],
         env={
             **os.environ,
             "CC_REMOTE_RELEASE_BASE_URL": tmp_path.as_uri(),
@@ -358,6 +359,95 @@ def test_release_bootstrap_verifies_before_invoking_role_installer(
     assert result.returncode == 0, result.stderr
     assert marker.is_file()
     assert "https://example.test" in marker.read_text()
+    assert "fixture-code" in marker.read_text()
+
+
+def test_local_preview_checks_both_packages_match_before_starting(tmp_path, monkeypatch):
+    from deploy import local_preview
+
+    uv = _fake_uv(tmp_path)
+    for role in ("wrapper", "relay"):
+        file = build_bundle(root=ROOT, output_dir=tmp_path, role=role,
+                            system="darwin" if role == "wrapper" else "linux", machine="arm64",
+                            uv_bin=uv, git_sha=FULL_SHA, source_date_epoch=1_740_000_000)
+        with tarfile.open(file) as archive:
+            archive.extractall(tmp_path, filter="data")
+    wrapper = tmp_path / f"cc-remote-wrapper-v{__version__}"
+    relay = tmp_path / f"cc-remote-relay-v{__version__}"
+    monkeypatch.setattr(local_preview, "ROOT", wrapper)
+    monkeypatch.setattr(local_preview.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(local_preview.platform, "machine", lambda: "arm64")
+    # No Linux executable is needed to serve its static Web assets on a Mac.
+    (relay / "bin/uv").unlink()
+    assert local_preview.validate_bundles(relay) == relay / "web/dist"
+    path = relay / "release-manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "git_sha": "a" * 40}))
+    with pytest.raises(ValueError, match="构建来源不一致"):
+        local_preview.validate_bundles(relay)
+
+
+def test_local_offline_rejects_missing_assets_without_curl_or_sudo(tmp_path):
+    for tool in ("curl", "sudo"):
+        stub = tmp_path / tool
+        stub.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+        stub.chmod(0o755)
+    # Run a real noninteractive preparation from a local, incomplete kit.
+    script = ROOT / "deploy/install.sh"
+    result = subprocess.run(
+        ["bash", str(script), "local", "--prepare", str(tmp_path / "new")],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "MARKER": str(tmp_path / "called"),
+             "CC_REMOTE_ASSET_DIR": str(tmp_path)}, text=True, capture_output=True,
+    )
+    assert result.returncode != 0 and not (tmp_path / "called").exists()
+    assert ("普通用户" if os.geteuid() == 0 else "SHA256SUMS") in result.stderr
+
+
+@pytest.mark.parametrize("args", [
+    ["relay", "--domain", "https://example.test"],
+    ["wrapper", "--relay", "http://example.test", "--pair", "fixture-code"],
+    ["wrapper", "--relay", "https://example.test/path"],
+    ["wrapper", "--relay", "https://example.test"],
+    [],
+])
+def test_install_preflight_rejects_bad_inputs_before_download_or_sudo(tmp_path, args):
+    for tool in ("curl", "sudo"):
+        stub = tmp_path / tool
+        stub.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+        stub.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(ROOT / "deploy/install.sh"), *args], stdin=subprocess.DEVNULL,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "MARKER": str(tmp_path / "called"),
+             "CC_REMOTE_TEST_OS": "linux"}, text=True, capture_output=True,
+    )
+    assert result.returncode and "ERROR:" in result.stderr
+    assert not (tmp_path / "called").exists()
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_pinned_install_command_checks_bootstrap_before_execution(tmp_path, tampered):
+    marker, _ = _bootstrap_fixture(tmp_path)
+    bootstrap = ROOT / "deploy/install.sh"
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/bin/sh
+if [ "$1" = "-qfsSL" ]; then
+    cp "$BOOTSTRAP" "$6"
+    if [ "$TAMPERED" = 1 ]; then echo 'echo changed' >> "$6"; fi
+    exit 0
+fi
+exec /usr/bin/curl "$@"
+""")
+    curl.chmod(0o755)
+    command = ((ROOT / "deploy/install-command.sh.in").read_text()
+               .replace("@VERSION@", __version__).replace("@SHA256@", _digest(bootstrap))
+               .replace("@ARGS@", "wrapper --relay 'https://example.test' --pair fixture-code"))
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+                            env={"PATH": f"{tmp_path}:/usr/bin:/bin", "TMPDIR": str(tmp_path),
+                                 "BOOTSTRAP": str(bootstrap), "TAMPERED": str(int(tampered)),
+                                 "CC_REMOTE_INSTALL_MARKER": str(marker), "CC_REMOTE_TEST_OS": "darwin",
+                                 "CC_REMOTE_TEST_ARCH": "arm64", "CC_REMOTE_RELEASE_BASE_URL": tmp_path.as_uri()})
+    assert (result.returncode == 0) is not tampered, result.stderr
+    assert marker.exists() is not tampered
+    assert not list(tmp_path.glob("cc-remote-setup.*"))
 
 
 @pytest.mark.parametrize(

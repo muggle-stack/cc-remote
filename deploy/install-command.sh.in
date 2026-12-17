@@ -1,0 +1,12 @@
+(
+  f=$(mktemp "${TMPDIR:-/tmp}/cc-remote-setup.XXXXXXXX") || exit 1
+  trap 'rm -f "$f"' EXIT
+  trap 'rm -f "$f"; exit 130' HUP INT TERM
+  curl -qfsSL --proto '=https' 'https://github.com/muggle-stack/cc-remote/releases/download/v@VERSION@/install.sh' -o "$f" || exit 1
+  if command -v sha256sum >/dev/null; then
+    printf '%s  %s\n' '@SHA256@' "$f" | sha256sum -c - || exit 1
+  else
+    printf '%s  %s\n' '@SHA256@' "$f" | shasum -a 256 -c - || exit 1
+  fi
+  CC_REMOTE_VERSION=@VERSION@ bash "$f" @ARGS@
+)

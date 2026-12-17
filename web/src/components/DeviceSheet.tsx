@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
+import { deviceInstallCommand } from "../device-install";
 import { Icon } from "../icons";
 import { deviceProtocolBlocked, deviceVersionNotice, type DeviceCompatibility } from "../device-version";
 import { ENGINE_LABELS } from "../protocol";
 import type { DeviceSurfacePreference } from "../surface-preferences";
 import { PanelCloseButton, PanelRowMenu, RefreshButton } from "./PanelActions";
+
+declare const __CC_REMOTE_INSTALL_COMMAND__: string;
 
 export interface RemoteDevice {
   history_archive?: boolean;
@@ -52,6 +55,11 @@ export function DeviceSheet({
   const [error, setError] = useState<string | null>(null);
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [pairExpires, setPairExpires] = useState<number | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [source, setSource] = useState(false);
+  const [origin, setOrigin] = useState("");
+  const [localPreview, setLocalPreview] = useState(false);
+  const [showCommand, setShowCommand] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [label, setLabel] = useState("");
   const [now, setNow] = useState(Date.now);
@@ -67,11 +75,16 @@ export function DeviceSheet({
       if (!response.ok) throw new Error(await responseError(response));
       const payload = await response.json();
       if (!Array.isArray(payload?.devices)) throw new Error("invalid_device_list");
+      setOrigin(typeof payload.public_origin === "string" ? payload.public_origin : window.location.origin);
+      setLocalPreview(payload.local_preview === true);
       const nextPairing = payload.pairing ?? { enabled: false, expires_at: null };
       onDevices(payload.devices, nextPairing);
-      if (!nextPairing.enabled) {
+      if (!nextPairing.enabled || (pairExpires && nextPairing.expires_at !== pairExpires)) {
         setPairCode(null);
         setPairExpires(null);
+        if (pairCode && !nextPairing.enabled && pairExpires && pairExpires * 1000 > Date.now()) {
+          setAdding(false);
+        }
       }
       setError(null);
     } catch (reason) {
@@ -84,7 +97,10 @@ export function DeviceSheet({
 
   useEffect(() => {
     if (open) void refresh();
-    else { setEditing(null); setError(null); }
+    else {
+      setEditing(null); setError(null); setAdding(false); setSource(false);
+      setShowCommand(false); setOrigin(""); setCopied(null);
+    }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -105,16 +121,16 @@ export function DeviceSheet({
     const timer = window.setTimeout(() => setCopied(null), 1500);
     return () => window.clearTimeout(timer);
   }, [copied]);
-  const pairCommand = useMemo(() => pairCode
-    ? `python -m cc_remote.device pair ${window.location.origin} ${pairCode}`
-    : "", [pairCode]);
+  const pairCommand = deviceInstallCommand(__CC_REMOTE_INSTALL_COMMAND__, origin, source);
+  const expanded = adding || pairing.enabled || !!pairCode;
   const remaining = expiresAt == null ? null : Math.max(0, Math.ceil((expiresAt * 1000 - now) / 1000));
   const copy = async (kind: "command" | "code") => {
     try {
       await navigator.clipboard.writeText(kind === "command" ? pairCommand : pairCode ?? "");
       setCopied(kind);
     } catch {
-      setError("复制失败，请选中命令手动复制。");
+      if (kind === "command") setShowCommand(true);
+      setError("复制失败，请长按或选中文字手动复制。");
     }
   };
 
@@ -128,6 +144,7 @@ export function DeviceSheet({
       });
       if (!response.ok) throw new Error(await responseError(response));
       const payload = await response.json();
+      setCopied(null);
       setPairCode(payload.code);
       setPairExpires(payload.expires_at);
       onDevices(devices, { enabled: true, expires_at: payload.expires_at });
@@ -148,6 +165,7 @@ export function DeviceSheet({
       if (!response.ok) throw new Error(await responseError(response));
       setPairCode(null);
       setPairExpires(null);
+      setAdding(false);
       onDevices(devices, { enabled: false, expires_at: null });
       setError(null);
     } catch (reason) {
@@ -208,36 +226,64 @@ export function DeviceSheet({
       </header>
       <div className="device-body">
         {error && <div className="device-error">{error}</div>}
-        <section className="device-pairing">
+        {localPreview ? <section className="device-pairing">
+          <div><b>本机体验</b><p>仅这台电脑可访问。要从手机连接，请先部署服务器。</p></div>
+        </section> : <section className="device-pairing">
           <div>
             <b>添加设备</b>
-            <p>{pairCode ? "在目标设备的终端运行以下命令" : "开启配对，在 Mac 或 Linux 上连接新设备"}</p>
+            <p>{expanded ? "在运行 Codex 或 Claude 的电脑上操作" : "连接一台 Mac 或 Linux 电脑"}</p>
           </div>
-          {!pairing.enabled && !pairCode
-            ? <button disabled={loading} onClick={() => void startPairing()}><Icon name="plus" size={14} />添加设备</button>
+          {!expanded
+            ? <button onClick={() => setAdding(true)}><Icon name="plus" size={14} />添加设备</button>
+            : !pairing.enabled && !pairCode
+            ? <button className="subtle" onClick={() => setAdding(false)}>收起</button>
             : <button className="subtle" disabled={loading} onClick={() => void stopPairing()}>结束配对</button>}
-          {pairCode && <div className="device-code">
-            <div className="device-command">
-              <code>{pairCommand}</code>
-              <button disabled={remaining === 0} onClick={() => void copy("command")}
-                aria-label={copied === "command" ? "命令已复制" : "复制命令"}>
-                <Icon name={copied === "command" ? "check" : "copy"} size={15} /><span>复制命令</span>
-              </button>
+          {expanded && <div className="device-code">
+            <div className="device-install-mode" role="group" aria-label="接入方式">
+              {[false, true].map(option => <button key={String(option)} aria-pressed={source === option}
+                onClick={() => { setSource(option); setCopied(null); setShowCommand(false); }}>
+                {option ? "源码环境" : "安装并配对"}
+              </button>)}
             </div>
-            <div className="device-pairing-meta">
-              <span>配对码 <code>{pairCode}</code><button className="iconbtn panel-action"
-                disabled={remaining === 0} aria-label={copied === "code" ? "配对码已复制" : "复制配对码"}
-                onClick={() => void copy("code")}><Icon name={copied === "code" ? "check" : "copy"} size={14} /></button></span>
-              {remaining !== null && <small title={`有效期至 ${new Date(expiresAt! * 1000).toLocaleTimeString()}`}>
-                <Icon name="clock" size={14} />{remaining === 0 ? "已过期" : `剩余 ${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`}
-              </small>}
-            </div>
-            <p className="device-pairing-status"><i aria-hidden="true" />{remaining === 0 ? "配对码已过期，请重新开启配对" : "等待设备连接…"}</p>
+            <b>1 · {source ? "在已配置好的源码环境中配对" : "在电脑终端安装设备端"}</b>
+            <p>{source ? "仅写入凭据。配对后需自行启动 Wrapper，并按原方式更新。" :
+              "自动识别系统并校验安装包。已有设备可在「检查更新」中查看更新方式。"}</p>
+            {pairCommand ? <>
+              <div className="device-command">
+                <button onClick={() => void copy("command")}>
+                  <Icon name={copied === "command" ? "check" : "copy"} size={15} />
+                  {copied === "command" ? "命令已复制" : source ? "复制配对命令" : "复制安装命令"}
+                </button>
+                <button aria-expanded={showCommand} onClick={() => setShowCommand(!showCommand)}>
+                  {showCommand ? "收起命令" : "查看命令"}
+                </button>
+              </div>
+              {showCommand && <code className="device-install-script">{pairCommand}</code>}
+            </> : <p>{origin ? "配对需要 HTTPS 服务地址，请检查服务器的 PUBLIC_ORIGIN。" : "正在获取服务器地址…"}</p>}
+            <b>2 · 终端提示时再生成配对码</b>
+            {(!pairCode || remaining === 0) && <>
+              <p>{remaining === 0 ? "配对码已过期，请重新生成。" : pairing.enabled ? "重新生成会使之前的配对码失效。" :
+                "将配对码粘贴到终端，按回车确认。每个码只能用一次。"}</p>
+              <div className="device-command">
+                <button disabled={loading} onClick={() => void startPairing()}>
+                  {pairing.enabled || pairCode ? "重新生成配对码" : "生成配对码"}
+                </button>
+              </div>
+            </>}
+            {pairCode && remaining !== 0 && <>
+              <div className="device-pairing-meta">
+                <span><code>{pairCode}</code><button className="iconbtn panel-action"
+                  aria-label={copied === "code" ? "配对码已复制" : "复制配对码"}
+                  onClick={() => void copy("code")}><Icon name={copied === "code" ? "check" : "copy"} size={17} /></button></span>
+                {remaining !== null && <small title={`有效期至 ${new Date(expiresAt! * 1000).toLocaleTimeString()}`}>
+                  <Icon name="clock" size={14} />{`剩余 ${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`}
+                </small>}
+                <button className="device-new-code" disabled={loading} onClick={() => void startPairing()}>重新生成配对码</button>
+              </div>
+              <p className="device-pairing-status"><i aria-hidden="true" />等待输入，终端不会显示已粘贴的字符。</p>
+            </>}
           </div>}
-          {!pairCode && pairing.enabled && <p className="device-pairing-live">
-            配对窗口已开启。为避免刷新后泄露，旧配对码不会再次显示；可关闭后重新生成。
-          </p>}
-        </section>
+        </section>}
         <section className="device-list">
           <h3>我的设备 <span>{devices.length}</span></h3>
           {!devices.length && !loading && <div className="device-empty">尚未发现设备</div>}

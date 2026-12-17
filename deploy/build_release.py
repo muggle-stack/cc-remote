@@ -60,6 +60,7 @@ _RELAY_DEPLOY = (
     "validate_protocol_bundle.py",
 )
 _WRAPPER_DEPLOY = (
+    "local_preview.py",
     "ui_update_broker.py",
     "activation.py",
     "ui_update_job.py",

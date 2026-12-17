@@ -105,7 +105,8 @@ def test_wrapper_preflight_preserves_arguments_under_nounset(tmp_path, shell, ba
         "test_python": sys.executable, "test_recorder": str(recorder),
     }
     source = (ROOT / "deploy/install-wrapper.sh").read_text()
-    block = source.split('  stage=""\nfi\n', 1)[1].split('\nif [ -n "$pair_code" ]; then', 1)[0]
+    block, boundary, _ = source.split('  stage=""\nfi\n', 1)[1].partition('\nif [ -n "$relay" ]; then')
+    assert boundary
     harness = "set -euo pipefail\n" + "\n".join(
         f"{key}={shlex.quote(value)}" for key, value in settings.items()
     ) + r'''
@@ -252,6 +253,7 @@ def test_wrapper_registration_matches_the_activation_commit(tmp_path, previous_i
 
     settings = {
         "activation_id": "c" * 32, "system": "darwin", "appdir": str(root), "target": str(target), "adopt_root": "",
+        "relay": "" if previous_install else "https://relay.example",
         "previous": str(previous) if previous_install else "", "current": str(current),
         "cli_path": str(cli), "target_user": "fixture-user", "target_home": str(tmp_path),
         "service_file": str(tmp_path / "wrapper.plist"), "service_label": "fixture-wrapper",

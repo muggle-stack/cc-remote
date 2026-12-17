@@ -15,7 +15,22 @@ ownership, private configuration and installation layout.
 
 <a id="release-install"></a>
 
-## One-command GitHub Release install (for a selected published version)
+## Install from GitHub Releases
+
+Open the [release page](https://github.com/muggle-stack/cc-remote/releases/latest). These steps apply to
+versions with a **Quick start** command. For older builds, follow the guide at the corresponding tag.
+
+| Situation | Start here |
+|---|---|
+| Just trying it | Run the release command on your computer and choose 3 for a [local trial](#local-preview). |
+| Hosting a server | Run the release command on the Linux server, choose 1, then enter the domain and web password. |
+| Server already available | In Device Center → Add device → Install and pair, copy the installation command to the target computer. Generate the code only when prompted. |
+| Already paired | Reuse existing credentials. Check [updates and migration](#subsequent-updates) first. |
+
+The commands on the release page and in Device Center download and verify the pinned bootstrap script.
+Python and dependencies require network access on a fresh machine. See [download options](#download-configuration).
+
+### Manual installation
 
 Published releases split Relay and Wrapper into system/architecture-specific
 artifacts. Relay contains only the backend and prebuilt Web client; Wrapper
@@ -31,14 +46,13 @@ repository, install Node, or paste tokens into service definitions.
 
 ### 1) Download and verify the bootstrap
 
-Confirm the version and release attestation on GitHub, then download
-`install.sh` and `SHA256SUMS` from that same release. The example uses `6.0.13`.
-First confirm that it is published, or replace it with the published tag you
-selected (without the leading `v`). This
-does not select an unpublished development-branch build:
+Confirm the version and release attestation on GitHub. In an empty directory, set
+`CC_REMOTE_VERSION` to the published version without the leading `v` and
+download the bootstrap and checksums from that release. Continue only if
+the verification prints `install.sh: OK`.
 
 ```bash
-export CC_REMOTE_VERSION=6.0.13
+: "${CC_REMOTE_VERSION:?Set the published version first}"
 release_base="https://github.com/muggle-stack/cc-remote/releases/download/v${CC_REMOTE_VERSION}"
 curl -fLO "$release_base/install.sh"
 curl -fLO "$release_base/SHA256SUMS"
@@ -80,23 +94,26 @@ firewall to admit only trusted LAN/Tailscale peers. Existing installs preserve
 `.env`; enable this mode by setting both `RELAY_HOST=0.0.0.0` and
 `ALLOW_PRIVATE_ORIGINS=1` there before upgrading with the same option.
 
-Open `https://remote.example.com/`, sign in, choose **Allow adding devices** in
-Device Center, and copy the one-time pair code.
+Open `https://remote.example.com/`, sign in and choose **Device Center → Add device**.
+Wait to generate the code until the computer prompts you.
 
-### 3) Install Wrapper where Claude / Codex runs
+### 3) Connect the computer running Codex or Claude
 
-The current Wrapper installer checks that the service user has an executable
-`~/.local/bin/claude`, including when another engine will be used. Install that
-daily CLI before using this installer; an arbitrary `CLAUDE_BIN` override in a
-source-run config does not bypass the installer check. Authenticate whichever
-engine you intend to use. Then run:
+Sign in to the engine you plan to use. Codex-only installations do not require Claude Code.
+Claude defaults to `~/.local/bin/claude`. Set an absolute `CLAUDE_BIN` in the service configuration for a custom path.
+
+Copy the installation command from Device Center. If you already verified the new bootstrap
+on the target computer, you can also run it directly:
 
 ```bash
-./install.sh wrapper \
-  --relay https://remote.example.com \
-  --pair XXXXX-XXXXX-XXXXX-XXXXX \
-  --name "My laptop"
+bash install.sh wrapper --relay https://remote.example.com --name "My laptop"
 ```
+
+Wait for the prompt, generate a single-use code in the browser and paste it in the terminal.
+The terminal hides the input. Codes expire after 10 minutes by default. After an invalid or expired code
+you have up to three attempts in total. Unattended installs still accept `--pair CODE`. Keep codes out of logs.
+Check that the device appears online, then select your engine. Verify registration from a separate terminal with
+`cc-remote update --check`.
 
 Run the macOS installer as the logged-in desktop user; it creates a per-user
 LaunchAgent. Linux requests `sudo`, while Wrapper and all model/tool descendants
@@ -121,6 +138,30 @@ Shell aliases, extra launch arguments and existing terminal connections still
 need [shared-control acceptance](../deploy/README.md#codex-code-shared-control-plane-acceptance).
 Select the same `CODEX_HOME` for multiple accounts. Native Claude CLI and Codex
 App attachment are separate; this installation does not automatically attach them.
+
+<a id="local-preview"></a>
+
+### Local trial
+
+In a regular macOS or glibc Linux terminal, choose 3 in the release wizard or run
+`bash install.sh local` with the verified bootstrap. The terminal displays a random loopback
+URL and temporary password. Press Ctrl+C to stop. No administrator rights, pairing, public
+domain or permanent service required. The address works on the same computer only.
+
+The trial uses your real files and native CLI accounts. Start it from a trusted working directory.
+State lives under `~/.cc-remote/local-preview`. Native sessions and work files survive exit.
+The Mac version also downloads the Linux Relay package for static Web assets and a universal
+dependency lock. The native Wrapper package supplies the executables.
+
+To prepare a local trial ahead of time, select a new directory and leave it in place:
+
+```bash
+bash install.sh local --prepare "$HOME/cc-remote-preview"
+bash "$HOME/cc-remote-preview/install.sh" local --offline
+```
+
+The second command reuses this computer's cached packages, Python and dependencies.
+Model providers may still require internet access. The kit does not supply server OS packages or TLS certificates.
 
 ### Subsequent updates
 
@@ -333,6 +374,10 @@ release and restore both `current` and the service definition if activation
 does not become healthy.
 
 ### Download configuration
+
+Use `CC_REMOTE_ASSET_DIR=/absolute/path bash install.sh` to load the matching release packages
+and `SHA256SUMS` from disk. Each package is verified. This only replaces artifact downloads.
+Regular installation may still need network access for OS packages, Python and dependencies.
 
 `CC_REMOTE_RELEASE_BASE_URL` can select a trusted artifact mirror or local `file://`
 source containing the matching bundles and `SHA256SUMS`. `UV_DEFAULT_INDEX` and
@@ -552,12 +597,11 @@ Skip this section if the installer already paired and started the machine.
 These commands are for a manually managed source installation; do not start a
 second Wrapper for the same device.
 
-Sign in, open the device icon in the header, and choose **Allow adding devices**.
-The page creates a single-use code that expires after 10 minutes by default:
+Open **Device Center → Add device → Source environment**. Run the following commands in
+the prepared repository. Generate the single-use code at the prompt. It expires after 10 minutes by default.
 
 ```bash
-.venv/bin/python -m cc_remote.device pair https://your-domain.com XXXXX-XXXXX-XXXXX-XXXXX \
-  --name "My laptop"
+.venv/bin/python -m cc_remote.device pair https://your-domain.com --name "My laptop"
 .venv/bin/python -m cc_remote.wrapper
 ```
 
@@ -567,7 +611,7 @@ straight to a root-only EnvironmentFile and restart the wrapper:
 
 ```bash
 sudo .venv/bin/python -m cc_remote.device pair \
-  https://your-domain.com XXXXX-XXXXX-XXXXX-XXXXX \
+  https://your-domain.com \
   --name "My server" --env-file /etc/cc-remote/device.env
 sudo systemctl restart cc-remote-wrapper
 ```

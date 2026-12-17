@@ -11,7 +11,7 @@ die() {
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  install-wrapper.sh BUNDLE --relay https://remote.example.com --pair PAIR-CODE [--name LABEL]
+  install-wrapper.sh BUNDLE --relay https://remote.example.com [--pair PAIR-CODE] [--name LABEL]
   install-wrapper.sh BUNDLE [--user USER] [--relay-ssh USER@HOST] [--allow-protocol-change]
   install-wrapper.sh BUNDLE --user USER --adopt-root /absolute/legacy/installation
   install-wrapper.sh BUNDLE --user USER --service-manager supervisor \
@@ -20,8 +20,8 @@ Usage:
     [--install-root /srv/cc-remote] [--home /root] [--device-file /root/.cc-remote/device.json] \
     [--adopt-supervisor]
 
-The relay and pair arguments are required for the first install. They may be
-omitted on upgrades when a device credential already exists. Linux installs
+Use --relay for first install. Without --pair, enter the code at the prompt
+after dependencies are ready. Omit both to reuse an existing credential. Linux installs
 need --user when the invoking account cannot be inferred from sudo.
 EOF
   exit 2
@@ -54,11 +54,13 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --relay)
       [ "$#" -ge 2 ] || usage
+      [ -n "$2" ] || usage
       relay="$2"
       shift 2
       ;;
     --pair)
       [ "$#" -ge 2 ] || usage
+      [ -n "$2" ] || usage
       pair_code="$2"
       shift 2
       ;;
@@ -118,12 +120,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -n "$relay" ] || [ -n "$pair_code" ]; then
-  if [ -z "$relay" ] || [ -z "$pair_code" ]; then
-    die "--relay and --pair must be provided together"
+if [ -n "$relay" ]; then
+  if [ -z "$pair_code" ] && [ ! -t 0 ]; then
+    die "请在交互式终端运行以输入配对码，自动安装请提供 --pair。"
   fi
-elif [ -n "$device_name" ] || [ "$replace_pair" -eq 1 ]; then
-  die "--name and --replace-pair require --relay and --pair"
+elif [ -n "$pair_code$device_name" ] || [ "$replace_pair" -eq 1 ]; then
+  die "--pair, --name and --replace-pair require --relay"
 fi
 
 raw_system="$(uname -s)"
@@ -294,9 +296,12 @@ fi
   --python "$python_runtime" python "$bundle/deploy/install_cli.py" \
   --destination "$cli_path" --check
 
-claude_bin="$target_home/.local/bin/claude"
-if [ "$service_manager" != supervisor ]; then
-  [ -x "$claude_bin" ] || die "daily Claude Code executable is missing: $claude_bin"
+# Each engine checks its own CLI at use time. Do not execute user binaries as root.
+if [ -n "$relay" ] && [ "$service_manager" != supervisor ]; then
+  echo "==> 为 $target_user 准备设备端。只使用 Codex 时无需安装 Claude Code。"
+  if [ ! -x "$target_home/.local/bin/claude" ]; then
+    echo "    默认路径未发现 Claude Code。需要使用时再安装，或在服务配置中指定 CLAUDE_BIN。"
+  fi
 fi
 
 releases="$appdir/releases"
@@ -342,7 +347,7 @@ elif [ -e "$current" ]; then
   die "current must be a symlink"
 fi
 if [ -n "$adopt_root" ]; then
-  [ -z "$pair_code" ] || die "migration preserves pairing; do not supply --pair"
+  [ -z "$relay" ] || die "migration preserves pairing; do not supply --relay or --pair"
   previous="$(
     "$bundle/bin/uv" run --no-project --no-env-file --managed-python \
       --python "$python_runtime" python "$bundle/deploy/adopt_wrapper.py" \
@@ -554,13 +559,15 @@ if [ -e "$device_file" ]; then
     die "$device_file must be a regular file"
   fi
   device_had_file=1
-  if [ -n "$pair_code" ] && [ "$replace_pair" -ne 1 ]; then
-    die "$device_file already exists; pass --replace-pair to replace it"
+  if [ -n "$relay" ] && [ "$replace_pair" -ne 1 ]; then
+    die "已有设备凭据 $device_file。复用原连接请运行安装器 wrapper（不带 --relay 和 --pair），仅在确认更换设备时使用 --replace-pair。"
   fi
-  if [ -n "$pair_code" ]; then
+  if [ -n "$relay" ]; then
     device_backup="$(mktemp "${TMPDIR:-/tmp}/cc-remote-device.XXXXXX")"
     cp -p "$device_file" "$device_backup"
   fi
+elif [ -z "$relay" ] && [ -z "$previous" ] && [ "$service_manager" != supervisor ]; then
+  die "首次安装需要服务器地址。请在网页的设备中心复制安装命令，或添加 --relay https://你的域名。"
 fi
 
 if [ -d "$target" ]; then
@@ -649,8 +656,13 @@ if [ "$previous" != "$target" ]; then
     phase --id "$activation_id" --value waiting --generation "$retention_generation"
 fi
 
-if [ -n "$pair_code" ]; then
-  pair_args=(pair "$relay" "$pair_code")
+if [ -n "$relay" ]; then
+  pair_args=(pair "$relay")
+  if [ -n "$pair_code" ]; then
+    pair_args+=("$pair_code")
+  else
+    echo "==> 运行环境已就绪，准备配对。"
+  fi
   if [ -n "$device_name" ]; then
     pair_args+=(--name "$device_name")
   fi
@@ -697,7 +709,7 @@ if not env.get("RELAY_URL") or len(token) < 32 or token.startswith("change-me"):
     raise SystemExit("existing wrapper credentials are incomplete; inspect the installation")
 PY
   else
-    die "device credential is missing; provide --relay and --pair"
+    die "device credential is missing; provide --relay and enter the pairing code"
   fi
 else
   chmod 0600 "$device_file"
@@ -706,7 +718,7 @@ fi
 # Older update commands only invoke the downloaded installer. Check the Relay
 # here too, before stopping or switching the local Wrapper, so their first
 # upgrade has the same server-first behavior. Fresh pairing is a separate flow.
-if [ -n "$previous" ] && [ -z "$pair_code" ]; then
+if [ -n "$previous" ] && [ -z "$relay" ]; then
   upstream_args=(--root "$appdir" --bundle "$target" --user "$target_user")
   if [ -n "$adopt_root" ]; then
     upstream_args+=(--previous-root "$adopt_root")
@@ -1028,6 +1040,9 @@ fi
 
 echo
 echo "Wrapper v$version installed from $git_sha."
+if [ -n "$relay" ]; then
+  echo "设备端已安装。请回到设备中心确认在线，再选择已登录的引擎。"
+fi
 echo "Active release: $target"
 if [ -n "$previous" ] && [ "$previous" != "$target" ]; then
   echo "Previous release retained for rollback: $previous"

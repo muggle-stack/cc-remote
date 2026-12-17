@@ -238,6 +238,8 @@ class RelayConfig:
     # Exact browser Origin accepted for cookie-authenticated WebSockets, for
     # example https://remote.example.com (no path or trailing slash).
     public_origin: str = field(default_factory=lambda: _env("PUBLIC_ORIGIN", ""))
+    # Only the foreground local trial has ephemeral device credentials.
+    local_preview: bool = False
     # Optional same-port browser access through literal private/loopback IPs.
     # PUBLIC_ORIGIN remains the canonical external origin; this narrowly adds
     # direct LAN/Tailscale entry points without trusting arbitrary hostnames.
