@@ -5517,7 +5517,7 @@ export default function App() {
   }, [turnNavigationKey, historyView.viewId, historyView.turns]);
   const toggleNavigationPin = async (mark: TurnNavigationMark) => {
     if (turnNavigationKeyRef.current !== turnNavigationKey) return;
-    const turn = completeTurns?.find(candidate => candidate.id === mark.id);
+    const turn = navigationTurns?.find(candidate => candidate.id === mark.id);
     if (!turn || !await turnPins.toggle(turn)) {
       dispatch({ type: "command_error", detail: "无法保存置顶问答，请重试。" });
     }

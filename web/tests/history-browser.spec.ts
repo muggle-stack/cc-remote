@@ -2051,6 +2051,7 @@ test("complete turn navigation keeps known marks and retries a gap after a disjo
       return [];
     },
   });
+  const pins = await mockPinnedTurnsApi(page);
   await page.goto("/");
   const nav = page.getByRole("navigation", { name: "会话导航", exact: true });
   const mark = (n: number) => nav.getByRole("button", { name: `历史问题 ${n}`, exact: true });
@@ -2076,6 +2077,13 @@ test("complete turn navigation keeps known marks and retries a gap after a disjo
   const failed = pending.splice(0)[0];
   if (failed.type !== "turn_navigation") throw new Error("missing refresh");
   relay.emit({ ...failed, status: "error", archive_turns: undefined });
+  await mark(14).hover();
+  await nav.getByRole("button", { name: "置顶这轮问答", exact: true }).click();
+  await expect.poll(() => [...pins.values()][0]?.ids).toContain("native-14");
+  const unpin = nav.getByRole("button", { name: "取消置顶这轮问答", exact: true });
+  await expect(unpin).toHaveAttribute("aria-pressed", "true");
+  await unpin.click();
+  await expect.poll(() => pins.size).toBe(0);
   await mark(14).click();
   await expect(page.locator('[data-turn-id="native-14"]')).toBeInViewport();
   await mark(1).click();
