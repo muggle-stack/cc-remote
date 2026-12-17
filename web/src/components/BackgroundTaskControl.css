@@ -37,7 +37,12 @@
 .background-task-list .process-activity { margin:0; }
 .background-task-list .process-activity > summary, .background-task-list .process-agent-card { padding:5px 0; }
 .background-task-list .process-item-title { color:var(--text); font-size:13px; white-space:normal; overflow-wrap:anywhere; }
-.background-task-meta { display:block; margin-top:3px; color:var(--dim); font-size:11px; font-variant-numeric:tabular-nums; }
+.background-agent-stop {
+  padding:5px 10px; min-height:34px; border:1px solid var(--border); border-radius:10px;
+  color:var(--danger); background:var(--surface); font-size:12px; cursor:pointer;
+}
+.background-agent-stop:disabled { color:var(--dim); cursor:default; }
+.background-task-meta { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:3px; color:var(--dim); font-size:11px; font-variant-numeric:tabular-nums; }
 .background-task-list.preview { padding:12px 14px; gap:10px; }
 .background-task-list.preview > li { border:0; padding:0; background:none; }
 .background-task-list.preview strong {

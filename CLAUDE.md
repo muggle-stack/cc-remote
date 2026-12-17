@@ -104,7 +104,7 @@ a separate choice; sharing alone does not authorize them.
   `PROTOCOL_VERSION` in `protocol.py` and `web/src/protocol.ts`. Keep the Relay
   and bundled Web in lockstep. During staged upgrades, the Relay bridges
   compatible v100, v102 and v103 Wrapper chat messages. Media uploads and Persistent
-  reasoning require v103 or later.
+  reasoning require v103 or later. Stopping a single Claude child requires v104.
 - **Device scope is an authorization boundary**: one relay can serve multiple
   wrappers. Every browser command, event, push subscription, and pairing token
   is scoped by `machine_id`; a credential for one enrolled device must never be

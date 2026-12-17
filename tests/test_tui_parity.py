@@ -803,7 +803,10 @@ def test_all_existing_command_surfaces_are_exposed_or_owned_by_core_ui():
         "get_turn_detail",
         "answer_question",
     }
-    web = {"antigravity_auth", "get_antigravity_quota", "set_antigravity_option"}
+    # A child stop requires the current Web dock's short-lived stop id
+    # and confirmation. Never put it on the TUI's replayable command palette.
+    web = {"antigravity_auth", "get_antigravity_quota", "set_antigravity_option",
+           "stop_background_agent"}
     assert commands == set(ACTIONS) | core | web
 
 

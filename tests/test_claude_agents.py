@@ -11,6 +11,7 @@ from claude_agent_sdk.types import (
     AssistantMessage,
     StreamEvent,
     SystemMessage,
+    TaskProgressMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
     TextBlock,
@@ -19,7 +20,7 @@ from claude_agent_sdk.types import (
     UserMessage,
 )
 
-from cc_remote.protocol import BackgroundProcessSync
+from cc_remote.protocol import BackgroundProcessSync, StopBackgroundAgent
 from cc_remote.wrapper import claude_agents as agent_module
 from cc_remote.wrapper.claude_agents import (
     _MAX_AGENT_SOURCE_BYTES,
@@ -40,6 +41,53 @@ def _assistant(content, *, parent=None):
         model="claude-test",
         parent_tool_use_id=parent,
     )
+
+
+def test_stop_only_the_live_native_child_and_keep_its_own_clock(monkeypatch):
+    async def run():
+        machine, transport = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        machine.sessions[ctx.key] = ctx
+        stopped = []
+
+        async def stop(task_id):
+            stopped.append(task_id)
+
+        ctx.sdk = SimpleNamespace(observe_goal_message=lambda *_: (False, None), stop_task=stop)
+        ctx.claude_agents = ClaudeAgentRegistry(64000)
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+
+        async def receive(message):
+            await machine._on_claude_background_message(ctx, message, "turn")
+
+        for child in ("one", "two"):
+            await receive(TaskStartedMessage(
+                subtype="task_started", data={}, task_id="private-" + child, description="Read",
+                task_type="local_agent", uuid="started", session_id=ctx.key, tool_use_id=child))
+        await receive(TaskProgressMessage(
+            subtype="task_progress", data={}, task_id="private-one", description="Running",
+            uuid="progress", session_id=ctx.key, usage={"duration_ms": 3700000}, tool_use_id="one"))
+        key = public_agent_run_id("one")
+        item = ctx.claude_background_processes[key]
+        assert item.stop_id and item.updated_at - item.started_at >= 3699
+        assert "private-one" not in item.model_dump_json()
+        cmd = StopBackgroundAgent(sid=ctx.key, cmd_id="stop", client_id="web",
+                                  run_id=key, stop_id=item.stop_id)
+        for patch in ({"sid": "missing"}, {"run_id": "private-one"}, {"stop_id": "stale"},
+                      {"run_id": public_agent_run_id("two")}):
+            result = await machine._handle_stop_background_agent(cmd.model_copy(update=patch))
+            assert result.code == "agent_not_running" and result.to == "web"
+        assert not stopped
+        assert await machine._handle_stop_background_agent(cmd) is None
+        assert stopped == ["private-one"]
+        assert ctx.state == "idle" and len(ctx.claude_background_processes) == 2
+        await receive(TaskUpdatedMessage(subtype="task_updated", data={}, task_id="private-one",
+                                         patch={}, status="killed", session_id=ctx.key))
+        assert list(ctx.claude_background_processes) == [public_agent_run_id("two")]
+        assert (await machine._handle_stop_background_agent(cmd)).code == "agent_not_running"
+        assert stopped == ["private-one"]
+
+    asyncio.run(run())
 
 
 def test_agent_partial_output_is_live_coalesced_and_not_duplicated(monkeypatch):

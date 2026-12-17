@@ -10536,6 +10536,31 @@ for (const surface of ["main chat", "side chat"]) {
   });
 }
 
+test("Claude detached child stop only targets the confirmed run and waits for the native end", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent";
+  const child = { item_id: "review", kind: "agent", status: "running", title: "检查历史",
+    started_at: Date.now() / 1000 - 3700, stop_id: "binding" };
+  const other = { item_id: "build", kind: "task", status: "running", title: "构建" };
+  relay.emit({ type: "background_process_sync", sid, items: [child, other] });
+  await page.getByRole("button", { name: "后台任务，2 项进行中" }).click();
+  const panel = page.getByRole("dialog", { name: "后台任务", exact: true });
+  await expect(panel).toContainText("运行中 · 1小时");
+  await panel.getByRole("button", { name: "停止", exact: true }).click();
+  const stops = () => relay.commands.filter(c => c.type === "stop_background_agent");
+  expect(stops()).toHaveLength(0);
+  await panel.getByRole("button", { name: "确认停止" }).click();
+  await expect.poll(stops).toHaveLength(1);
+  expect(stops()[0]).toMatchObject({ sid, run_id: "review", stop_id: "binding" });
+  await expect(panel.getByRole("button", { name: "停止中…" })).toBeDisabled();
+  relay.emit({ type: "background_process_sync", sid, items: [other] });
+  await expect(panel).not.toContainText("检查历史");
+  await expect(panel).toContainText("构建");
+  expect(relay.commands.some(c => c.type === "interrupt")).toBe(false);
+});
+
 test("right panel layout preserves Claude agent detail priority over side chats", async ({
   page,
 }) => {

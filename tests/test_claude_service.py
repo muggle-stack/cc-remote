@@ -109,6 +109,29 @@ async def released(session):
             await asyncio.sleep(0.001)
 
 
+def test_stop_task_reaches_only_the_attached_native_child(monkeypatch):
+    calls = []
+
+    async def control(client, request, timeout):
+        calls.append(request)
+        return {}
+
+    monkeypatch.setattr(FakeClient, "_send_control_request", control, raising=False)
+
+    async def run():
+        async with environment() as (service, attach):
+            remote = await attach()
+            worker = service.sessions[remote.id]
+            remote.next_turn = {"id": "main", "prompt": "hello"}
+            await remote.query("hello")
+            await remote.stop_task("target-child")
+            assert calls == [{"subtype": "stop_task", "task_id": "target-child"}]
+            assert worker.turn["id"] == "main"
+            assert worker.client.interrupts == 0
+
+    asyncio.run(run())
+
+
 def test_materialized_image_prompt_reaches_real_sdk_transport(tmp_path):
     import json
     from types import SimpleNamespace

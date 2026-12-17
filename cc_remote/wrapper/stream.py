@@ -1501,7 +1501,9 @@ class StreamTranslator:
                 background=True,
             )]
         if isinstance(msg, TaskProgressMessage):
+            elapsed = msg.usage.get("duration_ms") if isinstance(msg.usage, dict) else None
             return [ProcessEvent(
+                duration_ms=elapsed if type(elapsed) is int and 0 <= elapsed <= 1000 * 86400 * 365 else None,
                 item_id=item_id, kind=kind,
                 phase="update", status="running", turn_id=turn,
                 parent_id=parent, title=title,

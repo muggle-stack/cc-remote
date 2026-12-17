@@ -63,9 +63,12 @@ function durationLabel(ms: number): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
-function statusIcon(status: ProcessBlock["status"], done: boolean) {
+function statusIcon({ status, done, background, processKind }: ProcessBlock) {
   if (!done && (status === "running" || status === "pending" || status === "unknown")) {
     return <span className="process-spin" />;
+  }
+  if (status === "unknown" && background && (processKind === "agent" || processKind === "task")) {
+    return <span className="process-status-unknown" title="已不在后台任务列表，结果未知">状态未知</span>;
   }
   if (status === "failed" || status === "declined" || status === "cancelled"
       || status === "interrupted") {
@@ -450,7 +453,7 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
           )}
         </span>
         {!(block.server === "dsh" && block.tool === "subagent_reference") &&
-          <span className="process-item-status">{statusIcon(block.status, block.done)}</span>}
+          <span className="process-item-status">{statusIcon(block)}</span>}
         <span className="process-item-chev"><Icon name="chev" size={14} /></span>
       </button>
     );
@@ -541,7 +544,7 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
       <div className={`process-activity process-${block.status}`}>
         <span className="process-item-ic"><Icon name={icon} size={15} /></span>
         <span className="process-item-title">{block.title}</span>
-        <span className="process-item-status">{statusIcon(block.status, block.done)}</span>
+        <span className="process-item-status">{statusIcon(block)}</span>
       </div>
     );
   }
@@ -554,7 +557,7 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
         <>
         <span className="process-item-ic"><Icon name={icon} size={15} /></span>
         <span className="process-item-title">{block.title}</span>
-        <span className="process-item-status">{statusIcon(block.status, block.done)}</span>
+        <span className="process-item-status">{statusIcon(block)}</span>
         <span className="process-item-chev"><Icon name="chev" size={14} /></span>
         </>
       }>

@@ -240,8 +240,8 @@ export interface SessionRuntime {
   mirroredRunning: boolean;
   /** Claude-owned detached work, replaced authoritatively on Hello/reconnect. */
   backgroundProcesses: ProcessBlock[];
-  /** True only for an explicit empty level, never inferred from terminal edges. */
-  backgroundLevelEmpty: boolean;
+  /** Only a complete native snapshot can retire missing children. */
+  backgroundLevelComplete: boolean;
   /** Source time of the last authoritative level, used to settle cached detail. */
   backgroundLevelTs?: number;
   model: string;
@@ -534,7 +534,7 @@ export function createRuntime(): SessionRuntime {
     mirroredRunning: false,
     geminiWaitingForSubagents: false,
     backgroundProcesses: [],
-    backgroundLevelEmpty: false,
+    backgroundLevelComplete: false,
     backgroundLevelTs: undefined,
     model: "", effort: "", autoCompact: null, codexContext: null, perm: "",
     permissionProfile: null, permissionProfiles: null, webSearch: null,
@@ -1504,6 +1504,7 @@ function backgroundProcessBlock(item: BackgroundProcessItem): ProcessBlock {
     kind: "process",
     item_id: item.item_id,
     processKind: item.kind,
+    stop_id: item.stop_id,
     phase: "snapshot",
     status: item.status,
     turn_id: item.turn_id,
@@ -1537,10 +1538,8 @@ function applyBackgroundProcessEdge(
     }
     return;
   }
-  // Only a fresh level can prove that no background work remains. A start edge
-  // invalidates a previously empty level; a terminal edge deliberately does
-  // not turn the locally-derived empty list into authority.
-  runtime.backgroundLevelEmpty = false;
+  // A newly observed child invalidates older membership evidence until sync.
+  if (index < 0) runtime.backgroundLevelComplete = false;
   if (index < 0 && current.length >= MAX_BACKGROUND_PROCESS_ITEMS) return;
   const prior = index >= 0 ? current[index] : undefined;
   const stamp = eventTimestampMs(event.ts);
@@ -1548,6 +1547,7 @@ function applyBackgroundProcessEdge(
     kind: "process",
     item_id: event.item_id,
     processKind: event.kind,
+    stop_id: prior?.stop_id,
     phase: event.phase,
     status: event.status,
     turn_id: event.turn_id ?? prior?.turn_id,
@@ -1559,7 +1559,8 @@ function applyBackgroundProcessEdge(
     cwd: event.cwd ?? prior?.cwd,
     background: true,
     done: false,
-    startedTs: prior?.startedTs ?? stamp,
+    startedTs: prior?.startedTs ?? (event.phase === "start" ? stamp
+      : stamp != null && event.duration_ms != null ? stamp - event.duration_ms : undefined),
     updatedTs: stamp ?? prior?.updatedTs,
   };
   runtime.backgroundProcesses = index >= 0
@@ -1911,6 +1912,11 @@ function finishOpenDetailBlocks(
   }
 }
 
+function detachedChild(block: Block): boolean {
+  return block.kind === "process" && block.background === true
+    && (block.processKind === "agent" || block.processKind === "task");
+}
+
 function finishOpenBlockList(
   blocks: Block[],
   status: "succeeded" | "failed" | "interrupted",
@@ -1924,7 +1930,8 @@ function finishOpenBlockList(
     if (block.kind === "text") {
       if (!preserveOpenText) block.done = true;
     } else if (block.kind === "process" && !block.done) {
-      if ((preserveOpenPlans && block.processKind === "plan")
+      // Parent terminals cannot supply the result of a detached native task.
+      if (detachedChild(block) || (preserveOpenPlans && block.processKind === "plan")
           || (preserveBackground && block.background === true)) continue;
       block.done = true;
       if (!terminalProcessStatus(block.status)) block.status = status;
@@ -1977,7 +1984,7 @@ function finishTurnFromIdleHistory(turn: Turn, doneTs: number): void {
     && block.delivery !== "async"
     && block.done
     && block.text.trim().length > 0);
-  const allBlocksClosed = turn.blocks.every((block) => block.done);
+  const allBlocksClosed = turn.blocks.every((block) => block.done || detachedChild(block));
   if (!turn.error && (!completedFinal || !allBlocksClosed)) {
     finishTurnWithoutTerminal(turn, doneTs);
     turn.terminalSource = "idle_history_recovery";
@@ -2347,43 +2354,43 @@ function settleVisibleProcessIfComplete(
 }
 
 function settleOrphanedBackgroundProcessBlocks(
-  turns: Turn[], stamp: number | undefined,
+  turns: Turn[], stamp: number | undefined, active: ProcessBlock[],
 ): Turn[] {
-  const next = cloneTurns(turns);
-  let changed = false;
-  for (const turn of next) {
-    let turnChanged = false;
+  const live = new Set(active.map(block => block.item_id));
+  const missing = (block: Block) => block.kind === "process" && detachedChild(block)
+    && !block.done && !live.has(block.item_id);
+  let next: Turn[] | undefined;
+  for (const [index, source] of turns.entries()) {
+    if (!source.blocks.some(missing) && !source.liveSpillBlocks?.some(missing)
+        && !source.detailProjection?.blocks.some(missing)) continue;
+    next ??= turns.slice();
+    const turn = next[index] = cloneTurns([source])[0];
     const blockLists: Block[][] = [turn.blocks];
     if (turn.liveSpillBlocks) blockLists.push(turn.liveSpillBlocks);
     if (turn.detailProjection) blockLists.push(turn.detailProjection.blocks);
     for (const blocks of blockLists) {
       for (const block of blocks) {
-        if (block.kind !== "process"
-            || block.background !== true
-            || (block.processKind !== "agent" && block.processKind !== "task")
-            || block.done) continue;
+        if (block.kind !== "process" || !missing(block)) continue;
         block.done = true;
         block.phase = "end";
-        // The empty native level proves only that the process is no longer
+        // Absence from a complete native level proves only that the process is no longer
         // active. Do not fabricate success, failure, or cancellation.
         block.status = "unknown";
         block.updatedTs = stamp ?? block.updatedTs;
         block.terminalTs ??= stamp ?? block.updatedTs;
-        turnChanged = true;
-        changed = true;
       }
     }
-    if (turnChanged) settleVisibleProcessIfComplete(turn, stamp);
+    settleVisibleProcessIfComplete(turn, stamp);
   }
-  return changed ? next : turns;
+  return next ?? turns;
 }
 
 function reconcileAuthoritativeBackgroundProcessLevel(
   runtime: SessionRuntime,
 ): void {
-  if (!runtime.backgroundLevelEmpty) return;
+  if (!runtime.backgroundLevelComplete) return;
   runtime.turns = settleOrphanedBackgroundProcessBlocks(
-    runtime.turns, runtime.backgroundLevelTs);
+    runtime.turns, runtime.backgroundLevelTs, runtime.backgroundProcesses);
 }
 
 function markTurnDetailAsLive(
@@ -2465,7 +2472,7 @@ function switchControlGeneration(
     runtime.legacyLiveFallbackBlocked = true;
     runtime.turnUsage = undefined;
     runtime.backgroundProcesses = [];
-    runtime.backgroundLevelEmpty = false;
+    runtime.backgroundLevelComplete = false;
     runtime.backgroundLevelTs = undefined;
   }
   if (runtime.historyGeneration !== null
@@ -5153,9 +5160,9 @@ function reduceEvent(
           };
         }
       }
-      if (base.backgroundLevelEmpty) {
+      if (base.backgroundLevelComplete) {
         turns = settleOrphanedBackgroundProcessBlocks(
-          turns, base.backgroundLevelTs);
+          turns, base.backgroundLevelTs, base.backgroundProcesses);
       }
       let historyBrowse = state.historyBrowse;
       let retainedHistoryBrowse = state.retainedHistoryBrowse;
@@ -7057,7 +7064,8 @@ function reduceEvent(
         rt.backgroundProcesses = e.items
           .slice(0, MAX_BACKGROUND_PROCESS_ITEMS)
           .map(backgroundProcessBlock);
-        rt.backgroundLevelEmpty = e.items.length === 0;
+        // A full page might have been truncated. It cannot disprove membership.
+        rt.backgroundLevelComplete = e.items.length < MAX_BACKGROUND_PROCESS_ITEMS;
         rt.backgroundLevelTs = eventTimestampMs(e.ts);
         reconcileAuthoritativeBackgroundProcessLevel(rt);
       }, listedChild);
@@ -7088,6 +7096,14 @@ function reduceEvent(
         // delayed subagent update creates a phantom new turn or attaches to the
         // wrong conversation.
         if (!owner) owner = findTurnOwningItem(turns, e.parent_id);
+        if (!owner && boundCompletedTurns && e.background === true
+            && (e.kind === "agent" || e.kind === "task")) {
+          // The launch may be outside the loaded history window. The dock
+          // already has the edge. Never create a reply or claim another live
+          // query (including a pending steer) on behalf of a detached task.
+          owner = findTurnByEngineId(turns, e.turn_id);
+          if (!owner) return;
+        }
         if (!owner) {
           owner = findBoundLiveTaskOwner(
             rt, turns, e.turn_id, e.seq, true);
@@ -7097,7 +7113,8 @@ function reduceEvent(
           owner = openTurn(
             turns, e.turn_id || e.item_id, eventTimestampMs(e.ts));
         }
-        const detachedBackground = e.background === true && owner.done;
+        const detachedBackground = e.background === true
+          && (owner.done || e.kind === "agent" || e.kind === "task");
         if (!detachedBackground) {
           // A process item can keep reporting to its original segment after a
           // steer. Update that item without moving the running task back there.

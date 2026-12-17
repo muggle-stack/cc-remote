@@ -639,9 +639,11 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if wire_protocol < 103 and (
-                getattr(msg, "effort", None) == "persistent"
-                or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
+            if (wire_protocol < 104 and msg.type == "stop_background_agent") or (
+                wire_protocol < 103 and (
+                    getattr(msg, "effort", None) == "persistent"
+                    or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
+                )
             ):
                 cmd_id = getattr(msg, "cmd_id", None)
                 try:

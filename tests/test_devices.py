@@ -16,7 +16,7 @@ from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
-    TURN_NAVIGATION_HEADER, TurnNavigation,
+    TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
     deserialize, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
@@ -225,6 +225,10 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 unavailable = deserialize(browser.receive_text())
                 assert isinstance(unavailable, TurnNavigation)
                 assert unavailable.status == "unsupported" and unavailable.request_id == "index"
+                browser.send_text(serialize(StopBackgroundAgent(
+                    sid="session", run_id="agent", stop_id="binding", cmd_id="stop-child")))
+                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                assert browser.receive_json()["cmd_id"] == "stop-child"
                 browser.send_text(serialize(SetEffort(sid="session", effort="persistent")))
                 if legacy_version < 103:
                     assert browser.receive_json()["code"] == "wrapper_upgrade_required"

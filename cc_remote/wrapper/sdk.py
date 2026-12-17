@@ -1315,6 +1315,14 @@ class SdkHandle:
                         self._autonomous_steer_root = None
                     raise
 
+    async def stop_task(self, task_id: str) -> None:
+        # Use the existing SDK connection only. A stale stop must never spawn a
+        # new process, interrupt the parent, or replay across a reconnect.
+        client = self.client
+        if client is None:
+            raise RuntimeError("Claude is not connected")
+        await client.stop_task(task_id)
+
     async def interrupt(self) -> None:
         assert self.client is not None
         await self.client.interrupt()

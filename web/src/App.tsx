@@ -7666,6 +7666,10 @@ export default function App() {
             ? <Suspense fallback={null}>
                 <BackgroundTaskControl key={focusedComposerDraftKey}
                   processes={rt.backgroundProcesses}
+                  onStopAgent={focusedEngine === "claude" && focusedSid && space === "code"
+                    && !(rt.control ? sessionControlLocksInput(rt.control) : rt.external)
+                    ? (runId, stopId) => wsRef.current?.stopBackgroundAgent(focusedSid, runId, stopId) ?? false
+                    : undefined}
                   onOpenFile={historyView.recovering ? undefined : previewFile}
                   onOpenAgent={space === "code" ? openAgentDetail : undefined}
                   onRequestParameters={focusedEngine === "codex" && space === "code" && focusedSid
