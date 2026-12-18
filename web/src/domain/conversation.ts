@@ -147,6 +147,8 @@ export interface TurnDetailSegment {
 }
 
 export interface TurnDetailProjection {
+  /** The retained page was read before this segment closed. */
+  liveSnapshot?: boolean;
   segments: TurnDetailSegment[];
   blocks: Block[];
   capped: boolean;
@@ -211,6 +213,8 @@ export interface Turn {
   detailEventCount?: number;
   detailLoaded?: boolean;
   detailLoading?: boolean;
+  /** Independent of the retained page while a replacement is in flight. */
+  detailRequestedLive?: boolean;
   /** Transient source/read failure for the heavyweight process disclosure. */
   detailError?: string;
   /** Exact failed page request retained only long enough for an in-place retry. */

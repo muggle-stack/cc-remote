@@ -49,6 +49,7 @@ import {
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
   mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
+  reconcileSteeredToolReplay, revalidateClosedDetail,
   restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
   restoreTurnInterruptionCauses,
 } from "./history-merge";
@@ -1392,7 +1393,11 @@ function recoverCodexSteeredHistoryOwner(
   const [previous] = predecessors;
   const [head] = heads;
   const task = head.forkPointId;
-  if (!task || !head.clientMsgId || head.done || !previous.done
+  // During the alias revision the latest native prompt can precede its
+  // client id. In that case require a current binding to the exact closed
+  // predecessor, the shared task and two distinct canonical user rows.
+  if (!task || (!head.clientMsgId && (!binding || !previous.prompt || !head.prompt))
+      || head.done || !previous.done
       || turnsShareIdentityAlias(previous, head)
       || sourceTurns.indexOf(previous) >= sourceTurns.indexOf(head)) return null;
   if (binding && (binding.turnId !== task
@@ -3149,6 +3154,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
           ? {
               ...turn,
               detailLoading: true,
+              detailRequestedLive: action.before == null && !turn.done,
               detailError: undefined,
               detailRetryBefore: action.before ?? null,
               detailRetryDirection: action.before == null
@@ -4856,7 +4862,7 @@ function reduceEvent(
           && (base.historyRevision === e.revision || aliasRevisionChanged)) {
         const loadedDetail = new Map<string, Turn>();
         for (const turn of base.turns) {
-          if (!turn.detailLoaded
+          if (!turn.detailLoaded && !(isCodexHistory && turn.detailLoading)
               && (turn.detailProjection?.segments.length ?? 0) === 0) continue;
           for (const alias of turnIdentityAliases(turn)) {
             loadedDetail.set(alias, turn);
@@ -4867,8 +4873,19 @@ function reduceEvent(
             .map((alias) => loadedDetail.get(alias))
             .find((candidate): candidate is Turn => !!candidate);
           if (!detail) return turn;
-          const merged = mergeAuthoritativeTurnDetail(
+          let merged = mergeAuthoritativeTurnDetail(
             turn, detail, built.turns, settledCodexHistory);
+          if (isCodexHistory) {
+            // A same-revision summary must not cancel an in-flight read or
+            // promote its old live snapshot back to a complete detail.
+            if (detail.detailLoading && base.historyRevision === e.revision) {
+              merged.detailLoading = true;
+              merged.detailLoaded = detail.detailLoaded;
+              merged.detailRetryBefore = detail.detailRetryBefore;
+              merged.detailRetryDirection = detail.detailRetryDirection;
+            }
+            merged = revalidateClosedDetail(merged);
+          }
           // A completed row may be the neutral-steer segment whose text or
           // Plan spans the clarification, but only a current running History
           // (or a newer live frame which raced this page) may keep it open. An
@@ -4984,7 +5001,14 @@ function reduceEvent(
           : base.pendingLiveBinding;
         const responseGeneration = e.generation
           ?? base.controlGeneration ?? base.historyGeneration;
-        if (binding && binding.generation === responseGeneration
+        // Before the steer receipt / client alias arrives the pending binding
+        // may still name its predecessor. Never merge two distinct source
+        // prompts just because the newer head shares that native task.
+        const closedBinding = isCodexHistory && binding && built.turns.some(row =>
+          row.done && row.prompt && turnHasIdentityAlias(row, binding.msgId)
+          && built.turns.some(head => !head.done && head.prompt && head.id === e.newest_id
+            && head.forkPointId === binding.turnId && !turnsShareIdentityAlias(row, head)));
+        if (binding && !closedBinding && binding.generation === responseGeneration
             && e.live_seq >= binding.seq) {
           const bindingRuntime = {
             ...base,
@@ -5429,6 +5453,8 @@ function reduceEvent(
             : turn);
         });
       }
+      const codexDetail = ownership?.engine === "codex"
+        || state.sessions.some(s => s.session_id === sid && s.engine === "codex");
       return patch(state, sid, (rt) => {
         rt.turns = rt.turns.map((turn) => {
           if (turn.id !== e.turn_id
@@ -5437,7 +5463,7 @@ function reduceEvent(
             turn.done && turn.detailRestorePending === true;
           const activeContinuation = rt.state !== "idle"
             && !!rt.liveOwner && turnHasIdentityAlias(turn, rt.liveOwner.turnId);
-          const next = installAuthoritativeTurnDetailPage(
+          let next = installAuthoritativeTurnDetailPage(
             turn,
             detailed,
             {
@@ -5446,9 +5472,21 @@ function reduceEvent(
               hasNewer: !!e.has_newer,
               newerCursor: e.newer_cursor,
             },
-            installed.projection,
+            codexDetail ? {
+              ...installed.projection,
+              liveSnapshot: e.before == null
+                ? (turn.detailRequestedLive ?? !turn.done)
+                : turn.detailProjection?.liveSnapshot,
+            } : installed.projection,
             activeContinuation,
           );
+          next.detailRequestedLive = undefined;
+          if (next.detailProjection?.liveSnapshot && next.done) {
+            const checked = revalidateClosedDetail(next);
+            // The disclosure may already be open while the live request
+            // crosses the steer. Replace it once under the closed segment.
+            if (checked !== next) next = { ...checked, detailRestorePending: true };
+          }
           if (next.done) {
             const status = next.interrupted
               ? "interrupted" : next.error ? "failed" : "succeeded";
@@ -5467,6 +5505,9 @@ function reduceEvent(
           }
           return next;
         });
+        if (codexDetail && target.done && e.authoritative === true) {
+          rt.turns = reconcileSteeredToolReplay(rt.turns, detailed);
+        }
         reconcileAuthoritativeBackgroundProcessLevel(rt);
       });
     }

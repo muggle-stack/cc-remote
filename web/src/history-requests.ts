@@ -493,6 +493,18 @@ export class HistoryDetailRequestCoordinator {
     return registration.accepted && registration.send;
   }
 
+  /** A transient live read can keep its loading state through backoff.
+   * Capture the registration itself: clearing a connection and opening the
+   * same turn again must not let its old timer send a second request. */
+  pendingRuntimeRead(response: {
+    session_id: string; revision: string; turn_id: string; before?: string | null;
+  }): (() => boolean) | null {
+    const key = HistoryDetailRequestCoordinator.key(response);
+    const pending = this.pending.get(key);
+    if (!pending || pending.contexts.some(c => c.target !== "runtime")) return null;
+    return () => this.pending.get(key) === pending;
+  }
+
   complete(response: {
     session_id: string;
     revision: string;

@@ -7,6 +7,7 @@ import { ComposerDraftStore } from "../src/composer-drafts.ts";
 import type { History, ServerEvent } from "../src/protocol.ts";
 import {
   mergeInitialHistory,
+  reconcileSteeredToolReplay,
   restoreCachedTurnDetails,
   restoreObservedLiveTurnDetails,
 } from "../src/history-merge.ts";
@@ -341,6 +342,29 @@ assert.equal(preservedBackground.detailProjection?.blocks[0]?.done, false,
   "without an idle Codex fence genuine late activity stays live");
 assert.equal(staleObservedTurn.blocks[0].done, false,
   "observed-detail restoration never mutates reducer input");
+
+{
+  const call = { kind: "tool" as const, tool_use_id: "call", message_id: "msg",
+    tool: "Read", input: {}, done: true, result: { content: "ok", is_error: false } };
+  const closed: Turn = { id: "earlier", prompt: "check", done: true, blocks: [] };
+  const source = { ...closed, forkPointId: "task", blocks: [call] };
+  const open: Turn = { id: "later", prompt: "continue", done: false, liveTaskId: "task",
+    blocks: [call, { ...call, tool_use_id: "new" }] };
+  const cleaned = reconcileSteeredToolReplay([closed, open], source);
+  assert.deepEqual(cleaned[1].blocks, open.blocks.slice(1));
+  assert.equal(open.blocks.length, 2, "preserve the original reducer state");
+  for (const candidate of [
+    { ...open, liveTaskId: "different" },
+    { ...open, blocks: [{ ...call, done: false }] },
+    { ...open, blocks: [{ ...call, message_id: "other" }] },
+    { ...open, blocks: [{ ...call, result: { ...call.result, content: "more" } }] },
+    { ...open, detailProjection: { blocks: [call], segments: [], capped: false,
+      hasMore: false, hasNewer: false, oldestCursor: null, newerCursor: null } },
+  ]) {
+    const rows = [closed, candidate];
+    assert.equal(reconcileSteeredToolReplay(rows, source), rows);
+  }
+}
 
 const interleavedLiveBlocks: Block[] = [
   { kind: "text", message_id: "ordered-comment-a", text: "A", done: true,
@@ -719,6 +743,61 @@ try {
     assert.equal(unproven.runtimes[sid].historyHeadTurns[0].id, "tool");
   }
 
+  for (const count of [0, 1, 4, 6, 7]) {
+    const sid = "codex-steer-before-summary", generation = "gen";
+    const first: Turn = { id: "first", prompt: "check", ts: 1000, done: false,
+      blocks: [], detailLoaded: false, processDetailState: "none", detailEventCount: 0 };
+    const closed: Turn = { ...first, done: true, doneTs: 2000,
+      processDetailState: "present", detailReasons: ["process"], detailEventCount: 7 };
+    const steer = { ...first, id: "second", ts: 2000, prompt: "follow up" };
+    const initial = { ...initialState, focusedSid: sid,
+      sessions: [{ session_id: sid, engine: "codex" }],
+      runtimes: { [sid]: { ...createRuntime(), state: "running", syncReady: true } } };
+    const history = (revision: string, build_seq: number, turns: Turn[]) => ({
+      type: "event", event: event({ type: "history", sid, session_id: sid, generation,
+        revision, continuity_revision: "r1", build_seq, authoritative: true,
+        in_progress: true, detail: "summary", has_more: false, events: [], turns,
+        oldest_id: first.id, newest_id: turns.at(-1)?.id }),
+    });
+    const request = (revision: string) => ({
+      type: "turn_detail_requested", sid, revision, turnId: first.id, autoLoad: false,
+    });
+    const result = (revision: string, items: number, more = false) => ({
+      type: "event", event: event({ type: "turn_detail", sid, session_id: sid,
+        turn_id: first.id, revision, authoritative: true, has_more: more,
+        oldest_cursor: more ? "older" : null, events: [
+          event({ type: "user_msg", sid, msg_id: first.id, prompt: first.prompt }),
+          ...Array.from({ length: items }, (_, i) => event({ type: "tool_use", sid,
+            tool_use_id: "tool-" + i, message_id: "msg-" + i, tool: "Read", input: {} })),
+        ] }),
+    });
+    const opening = reduce(reduce(initial, history("r1", 1, [first])), request("r1"));
+    const prior = reduce(opening, result("r1", count));
+    const state = reduce(prior, history("r2", 2, [closed, steer]));
+    const current = state.runtimes[sid].turns[0];
+    assert.equal(current.detailLoaded, count === 7, "only a complete live snapshot covers the closed segment");
+    assert.equal(current.detailProjection.blocks.length, count, "keep partial rows while refreshing");
+    assert.equal(current.detailError, undefined);
+    const pending = reduce(state, request("r2"));
+    const newer = reduce(pending, history("r3", 3, [closed, steer]));
+    assert.equal(newer.runtimes[sid].turns[0].detailLoaded, count === 7,
+      "a superseded replacement cannot make the retained live snapshot complete");
+    const refreshed = reduce(pending, result("r2", 7));
+    const repeated = reduce(refreshed, history("r2", 3, [closed, steer]));
+    assert.equal(repeated.runtimes[sid].turns[0].detailLoaded, true);
+    assert.equal(repeated.runtimes[sid].turns[0].detailProjection.blocks.length, 7);
+    assert.equal(repeated.runtimes[sid].turns[1].detailProjection, undefined);
+    if (count !== 1) continue;
+    const settled = reduce(reduce(state, request("r2")), result("r2", 1));
+    assert.equal(reduce(settled, history("r2", 4, [closed, steer]))
+      .runtimes[sid].turns[0].detailLoaded, true, "hidden events do not cause a refresh loop");
+    const paged = reduce(reduce(opening, result("r1", 1, true)), history("r1", 2, [closed, steer]));
+    assert.equal(paged.runtimes[sid].turns[0].detailOldestCursor, "older");
+    const race = reduce(reduce(opening, history("r1", 2, [closed, steer])), result("r1", 1));
+    assert.equal(race.runtimes[sid].turns[0].detailRestorePending, true,
+      "a late live response crossing the closing summary gets a single replacement");
+  }
+
   {
     const sid = "codex-steer-recovery";
     const generation = "steer-generation";
@@ -781,6 +860,15 @@ try {
       })),
     }))), [first.id], "an unrelated open history row cannot claim an owner");
 
+    const beforeReceipt = update(base, history(2, 22, {
+      turns: [first, { ...steered, clientMsgId: undefined }].map(turn => ({
+        ...turn, detailLoaded: false, detailEventCount: turn.blocks.length,
+      })),
+    }));
+    assert.deepEqual(beforeReceipt.runtimes[sid].turns.map((turn: Turn) => turn.prompt),
+      [first.prompt, steered.prompt], "a delayed steer receipt cannot merge the two user rows");
+    assert.deepEqual(activeRows(beforeReceipt), [steered.id],
+      "the exact predecessor binding keeps the live marker on the new prompt");
     const withoutPendingBinding = {
       ...base, runtimes: { [sid]: {
         ...base.runtimes[sid], pendingLiveBinding: null,

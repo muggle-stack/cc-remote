@@ -3157,6 +3157,41 @@ for (const boundary of ["result", "tool", "reasoning"] as const) {
   });
 }
 
+test("Codex live detail retries a steer race before showing an error", async ({ page }) => {
+  const sid = "layout-parent", id = "running", revision = "r1";
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, engine: "codex", parentState: "running",
+    historyReply: () => ({ type: "history", sid, session_id: sid,
+      generation: "layout-generation", revision, in_progress: true,
+      newest_id: id, detail: "summary", events: [], has_more: false, turns: [
+        { id, prompt: "检查一下", done: false, blocks: [], detailLoaded: false,
+          processDetailState: "present", detailEventCount: 1 },
+      ] }),
+  });
+  await page.goto("/");
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail" && c.turn_id === id);
+  await expect.poll(() => reads().length).toBe(1);
+  const row = page.locator(`.thread [data-turn-id="${id}"]`);
+  await expect(row.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
+  await page.evaluate(() => {
+    new MutationObserver(() => {
+      if (document.querySelector(".process-detail-error")) document.body.dataset.sawError = "1";
+    }).observe(document.body, { subtree: true, childList: true });
+  });
+  const detail = { type: "turn_detail" as const, sid, session_id: sid, turn_id: id,
+    revision, has_more: false, has_newer: false };
+  relay.emit({ ...detail, authoritative: false, events: [], error: "详细过程暂时不可用，请稍后重试" });
+  await expect.poll(() => reads().length).toBe(2);
+  relay.emit({ ...detail, authoritative: true, events: [
+    { v: PROTOCOL_VERSION, ts: 1, sid, type: "user_msg", msg_id: id, prompt: "检查一下" },
+    { v: PROTOCOL_VERSION, ts: 2, sid, type: "tool_use",
+      message_id: "msg", tool_use_id: "call", tool: "Read", input: {} },
+  ] });
+  await expect(row).toContainText("工具调用");
+  await expect(page.locator("body")).not.toHaveAttribute("data-saw-error", "1");
+  expect(reads()).toHaveLength(2);
+});
+
 for (const width of [390, 1280]) {
   test(`Claude assistant-only detail pages retain identity after compaction at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -8534,6 +8569,46 @@ test("turn regressions keep the Codex working spark on a steer through a history
   await assertSteeredSpark();
   relay.emit({ type: "state", sid, seq: 10, state: "idle" });
   await expect(page.locator(".turn-working")).toHaveCount(0);
+});
+
+test("turn regressions keep a closed Codex direct answer empty on a repeated navigation summary", async ({ page }) => {
+  const sid = "layout-parent", id = "direct", revision = "layout-history", task = "native";
+  const answer = { kind: "text", message_id: "reply", channel: "final", text: "收到", done: true };
+  const summary = { id, prompt: "好了", done: true, forkPointId: task, blocks: [answer],
+    detailEventCount: 1, detailLoaded: false, processDetailState: "present" as const };
+  // Background history requests must see the same snapshot as a pushed summary.
+  const history: PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> = {
+    type: "history", sid, session_id: sid, revision, generation: "layout-generation",
+    authoritative: true, detail: "summary", events: [], has_more: false, turns: [summary],
+  };
+  const relay = await mockRightPanelRelay(page, { retained: false, engine: "codex", historyReply: () => history });
+  await page.goto("/");
+  const row = page.locator('[data-turn-id="direct"]');
+  const head = row.locator(".turn-process-head");
+  await head.click();
+  await expect.poll(() => relay.commands.some(c => c.type === "get_turn_detail" && c.turn_id === id)).toBe(true);
+  const common = { v: PROTOCOL_VERSION, ts: 2, sid };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, revision, turn_id: id,
+    authoritative: true, has_more: false, has_newer: false, events: [
+      { ...common, type: "user_msg", msg_id: id, prompt: summary.prompt },
+      { ...common, type: "assistant_msg_start", message_id: "reply", channel: "final" },
+      { ...common, type: "delta", message_id: "reply", text: "收到", channel: "final" },
+      { ...common, type: "assistant_msg_end", message_id: "reply", channel: "final" },
+      { ...common, type: "turn_end", turn_id: task, result: { subtype: "success", duration_ms: 12, is_error: false } },
+    ] });
+  await expect(head).toHaveCount(0);
+  const repeat = (count: number) => {
+    history.turns = [{ ...summary, detailEventCount: count },
+      { id: "newer", prompt: "新消息 " + count, done: true, blocks: [], detailLoaded: true, detailEventCount: 0 }];
+    relay.emit(history);
+  };
+  repeat(1);
+  await expect(page.getByText("新消息 1", { exact: true })).toBeVisible();
+  await expect(head).toHaveCount(0);
+  await expect(row).toContainText("收到");
+  repeat(2);
+  await expect(page.getByText("新消息 2", { exact: true })).toBeVisible();
+  await expect(head).toBeVisible();
 });
 
 for (const staleProcess of [false, true]) {

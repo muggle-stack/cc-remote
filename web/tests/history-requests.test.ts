@@ -496,12 +496,23 @@ const sharedBrowseTarget = {
   viewId: "browse-view",
   windowEpoch: 3,
 };
+const sharedReply = {
+  session_id: sharedRuntimeTarget.sid, revision: sharedRuntimeTarget.revision,
+  turn_id: sharedRuntimeTarget.turnId,
+};
+sharedDetailCoordinator.register(sharedRuntimeTarget);
+const pendingRetry = sharedDetailCoordinator.pendingRuntimeRead(sharedReply);
+assert.equal(pendingRetry?.(), true);
+sharedDetailCoordinator.clear();
 assert.deepEqual(sharedDetailCoordinator.register(sharedRuntimeTarget), {
   accepted: true, send: true,
 });
+assert.equal(pendingRetry?.(), false, "a new connection cannot revive an earlier detail retry");
 assert.deepEqual(sharedDetailCoordinator.register(sharedBrowseTarget), {
   accepted: true, send: false,
 }, "a user browse target joins an already-running runtime detail read");
+assert.equal(sharedDetailCoordinator.pendingRuntimeRead(sharedReply), null,
+  "a shared browse/runtime response keeps the normal completion path");
 assert.deepEqual(sharedDetailCoordinator.completeAll({
   session_id: sharedRuntimeTarget.sid,
   revision: sharedRuntimeTarget.revision,
