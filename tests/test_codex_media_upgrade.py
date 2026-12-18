@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import pytest
 
 from cc_remote.media_upload import MEDIA_PROMPT_MARKER, BeginMediaUpload, MediaUploadChunk, original_chat_images
 from cc_remote.protocol import CancelQueuedQuery, GetTurnDetail, History, NewSession, Query, SetEffort
+from cc_remote.wrapper.artifact_inspection import codex_mcp_config
 from cc_remote.wrapper.codex_handle import CodexAppServerError, CodexHandle
 from cc_remote.wrapper.codex_sessions import codex_thread_catalog_row
 from cc_remote.wrapper.machine import WrapperMachine
@@ -332,15 +334,40 @@ def test_invalid_sample_arguments_rejected_before_opening_the_file(tmp_path, arg
         asyncio.run(inspect_video(tmp_path / "does-not-exist.mp4", **arguments))
 
 
+def test_video_tool_passes_only_absolute_wrapper_binaries(tmp_path, monkeypatch):
+    tools = tmp_path / "media tools"
+    tools.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for name in ("ffmpeg", "ffprobe"):
+        monkeypatch.delenv(f"CC_REMOTE_VIDEO_{name.upper()}", raising=False)
+        for folder in (tmp_path, tools):
+            binary = folder / name
+            binary.touch(mode=0o700)
+    monkeypatch.setenv("PATH", os.pathsep.join((".", str(tools))))
+    config = codex_mcp_config((tmp_path / "db", "fixture"))
+    assert config["env"] == {
+        "CC_REMOTE_VIDEO_FFPROBE": str(tools / "ffprobe"),
+        "CC_REMOTE_VIDEO_FFMPEG": str(tools / "ffmpeg"),
+    }
+    monkeypatch.setenv("PATH", ".")
+    assert not codex_mcp_config((tmp_path / "db", "fixture"))["env"]
+
+
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg is optional")
-def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path):
+def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path, monkeypatch):
     target = tmp_path / "clip.mp4"
     subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=2",
         "-f", "lavfi", "-i", "sine=f=880:d=2", "-c:v", "mpeg4", "-c:a", "aac", "-y", str(target),
     ], check=True, timeout=10)
     target.chmod(0o600)
-    result = asyncio.run(inspect_video(target, start_seconds=0.25, seconds=1, frames=2))
+    # The native Codex daemon can launch the MCP child with a minimal PATH.
+    config = codex_mcp_config((tmp_path / "db", "fixture"))
+    with monkeypatch.context() as child:
+        child.setenv("PATH", "")
+        for name, path in config["env"].items():
+            child.setenv(name, path)
+        result = asyncio.run(inspect_video(target, start_seconds=0.25, seconds=1, frames=2))
     assert json.loads(result[0].text)["has_audio"]
     assert [item.type for item in result] == ["text", "text", "image", "text", "image", "text", "audio"]
     with wave.open(io.BytesIO(base64.b64decode(result[-1].data)), "rb") as wav:
