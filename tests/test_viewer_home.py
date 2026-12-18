@@ -59,6 +59,16 @@ def test_html_directly_in_home_needs_no_registration(home_pages):
     assert pages.locate(registry, ["~/demo.html"])[0]["entry"] == "/demo.html"
 
 
+def test_missing_cross_device_hint_does_not_open_local_directory(home_pages, monkeypatch):
+    pages, _, registry = home_pages
+    folder = pages.home / "Documents"
+    folder.mkdir()
+    monkeypatch.setattr("cc_remote.viewer_home.open_home_directory",
+                        lambda *_: pytest.fail("opened a directory for a missing page"))
+    assert pages.locate(registry, [str(folder / "elsewhere.html")]) == []
+    assert not pages.path.exists()
+
+
 def test_file_and_proven_url_share_the_server_namespace(home_pages, monkeypatch):
     pages, project, registry = home_pages
     monkeypatch.setattr("cc_remote.viewer_home.static_page", lambda value: (project / "web", project / "web/index.html"))

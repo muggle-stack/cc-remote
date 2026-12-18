@@ -10560,8 +10560,9 @@ class WrapperMachine:
             from cc_remote.viewer import registry_path
             from cc_remote.viewer_home import HomePages
             from cc_remote.viewer_pages import PageRef
+            from cc_remote.wrapper.viewer_probe import probe_pages
             home_pages = HomePages(Path(self.cfg.state_dir) / "viewer-home-pages.json")
-            values = await asyncio.to_thread(home_pages.locate, registry_path(), paths[:8])
+            values = await probe_pages(registry_path(), home_pages, "locate", paths[:8])
             values = [value for value in values if sum(
                 item["reference"] == value["reference"] for item in values) == 1]
             pages = [PageRef(

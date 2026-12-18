@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import stat
 
 from pydantic import field_validator, model_validator
 
@@ -156,6 +157,11 @@ class HomePages:
                         continue
                     # No lexical traversal, URL escapes, hidden files or symlinks.
                     clean_path("/" + entry.relative_to(self.home).as_posix())
+                    # Another device may have the same home prefix. Avoid opening
+                    # a protected directory here for a file that doesn't exist.
+                    # This is only a negative filter; verify_page still walks FDs.
+                    if not stat.S_ISREG(entry.lstat().st_mode):
+                        continue
                     known = []
                     for site in self.sites().values():
                         try:
