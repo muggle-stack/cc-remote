@@ -1,3 +1,4 @@
+import { visibleMediaPrompt } from "./history-summary.ts";
 import { WEB_BUILD } from "./web-build.ts";
 import type { HistoryBrowsePage } from "./history-browse.ts";
 import { cachedUserFile, type Block, type Turn } from "./domain/conversation.ts";
@@ -172,6 +173,7 @@ function sanitizeTurn(turn: Turn): Turn {
   const deferredBlocks = turn.blocks.length - summaryBlocks.length;
   return {
     ...turn,
+    prompt: visibleMediaPrompt(turn.prompt),
     // Tool/process/thinking bodies are intentionally deferred to
     // GetTurnDetail. Keeping their stripped shells produced dozens of
     // expandable "运行命令" rows with empty bodies after an IndexedDB paint.

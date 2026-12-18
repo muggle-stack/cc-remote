@@ -8471,6 +8471,40 @@ test(`manual compact stays inline, keeps the existing spark and accepts the next
 });
 }
 
+test("turn regressions never paint a Codex video envelope during cross-device echo or history", async ({ page }) => {
+  const sid = "layout-parent", id = "video-user";
+  const media = "a".repeat(32), prompt = "请看录屏";
+  const wire = prompt + "\n\n[cc-remote 上传的媒体附件]\n" + media + "\noriginal-images:1\n"
+    + "Use the mcp__cc_remote_artifact_preview__inspect_video tool to inspect video_id " + media
+    + ' ("录屏.mp4"), including any time range requested by the user.'
+    + 'Opening sample (first 2 seconds) of "录屏.mp4":{"width":1320}Frame at 0.000sAudio starting at 0.000s';
+  const relay = await mockRightPanelRelay(page, { retained: false, engine: "codex" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  await page.evaluate(() => {
+    const inspect = (node: Node) => {
+      if (node.textContent?.includes("original-images:")) document.body.dataset.leaked = "yes";
+    };
+    new MutationObserver(changes => {
+      for (const change of changes) {
+        if (change.type === "characterData") inspect(change.target);
+        change.addedNodes.forEach(inspect);
+      }
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+  relay.emit({ type: "user_msg", sid, seq: 1, msg_id: id, prompt: wire });
+  const bubble = page.locator('[data-turn-id="video-user"] .ubub');
+  await expect(bubble).toHaveText(prompt);
+  relay.emit({ type: "history", sid, session_id: sid, revision: "layout-history", generation: "layout-generation",
+    authoritative: true, live_seq: 1, detail: "summary", events: [], has_more: false, turns: [{
+      id, prompt: wire, done: true, detailLoaded: true, detailEventCount: 0,
+      blocks: [{ kind: "text", message_id: "finished", channel: "final", text: "看完了", done: true }],
+    }] });
+  await expect(page.getByText("看完了", { exact: true })).toBeVisible();
+  await expect(bubble).toHaveText(prompt);
+  expect(await page.locator("body").getAttribute("data-leaked")).toBeNull();
+});
+
 test("turn regressions keep the Codex working spark on a steer through a history gap", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
   const sid = "layout-parent";
