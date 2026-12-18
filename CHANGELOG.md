@@ -2,6 +2,14 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.18
+
+- Claude subagent cards refresh after the first response and on model changes. They show the model used and the reasoning effort when available. Fields with no confirmed value stay hidden.
+- Follow links in an HTML table of contents inside the preview without reloading the page or losing its state.
+- Fix a Wrapper reconnect failure when HTML page discovery stalls on file access.
+
+Relay, Wrapper and Web use product version 6.0.18 and wire protocol v104. See the [full release notes](docs/releases/v6.0.18.md).
+
 ## v6.0.17
 
 - Codex now prefers OpenAI Video Understanding when available. You can choose a tool for each video. **The plugin uploads the original video to OpenAI.** To keep the original on your device, ask Codex to use only local tools and skip the upload.
