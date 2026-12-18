@@ -137,6 +137,31 @@ async def test_archive_video_samples_are_not_user_images(tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [False, True])
+async def test_native_archive_only_counts_public_process(tmp_path, tool):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    items = [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "Hello"}]},
+        {"id": "internal", "type": "reasoning", "summary": [], "content": []},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Hi"},
+    ]
+    if tool:
+        items.insert(2, {"id": "command", "type": "commandExecution", "status": "completed"})
+    _write_native_history(rollout, items)
+    store = HistoryIndexStore(tmp_path / "state")
+    for _ in range(2):
+        reader = CodexOfficialHistory(tool_result_max=1024)
+        row, = await reader.navigation_archive(
+            "wire", "native", tmp_path, str(rollout), store=store, cache_inputs=lambda: ((), {}),
+        )
+        assert row.blocks[0]["text"] == "Hi"
+        assert row.processDetailState == ("present" if tool else "none")
+        assert ("process" in row.detailReasons) is tool
+        assert row.detailEventCount == int(tool)
+
+
+@pytest.mark.asyncio
 async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
     rollout = tmp_path / "session.jsonl"
     rollout.write_bytes(b'{}\n')

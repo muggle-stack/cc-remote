@@ -89,7 +89,8 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
-CODEX_NAVIGATION_CACHE_KIND = "navigation-v2"
+# Rebuild older navigation rows that counted private reasoning as public process.
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v3"
 _MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
 
@@ -881,7 +882,7 @@ class CodexOfficialHistory:
                 if group.user is not None:
                     self.remember_automatic_user(sid, locator.native_turn_id, group.user)
                 # The native presence bit also covers model-only video samples.
-                # Filter on restore so existing navigation-v2 snapshots benefit
+                # Filter on restore so cached navigation snapshots benefit
                 # without forcing a full transcript rebuild.
                 if ("image_deferred" in row.detailReasons
                         and split_chat_media_prompt(row.prompt)[2] == 0):
