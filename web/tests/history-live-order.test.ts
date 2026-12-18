@@ -743,6 +743,22 @@ try {
     assert.equal(unproven.runtimes[sid].historyHeadTurns[0].id, "tool");
   }
 
+  {
+    const { mergeNavigationArchive } = await reducerHarness.ssrLoadModule("/src/use-turn-navigation.ts");
+    const row = (id: string, ts: number): Turn => ({ id, ts, prompt: "same", done: true, blocks: [] });
+    const before = row("before", 9000);
+    const later = { ...row("native", 2000), clientMsgId: "browser", done: false };
+    const local = { ...row("local", 1000), terminalSource: "idle_history_recovery" as const };
+    const archive = [row("first", 3000), before, later];
+    const order = (current: Turn[]) => mergeNavigationArchive(archive, current, [later])
+      .map((turn: Turn) => turn.historyTurnId ?? turn.id);
+    assert.deepEqual(order([before, local, row("browser", 2000), row("tail", 1000)]),
+      ["first", "before", "local", "native", "tail"], "keep the next shared anchor, even across aliases and clock skew");
+    assert.deepEqual(order([later, local, before]), ["first", "before", "native", "local"]);
+    assert.deepEqual(order([local]), ["first", "before", "native", "local"]);
+    assert.deepEqual(order([before, local, later, later]), ["first", "before", "native", "local"]);
+  }
+
   for (const count of [0, 1, 4, 6, 7]) {
     const sid = "codex-steer-before-summary", generation = "gen";
     const first: Turn = { id: "first", prompt: "check", ts: 1000, done: false,
