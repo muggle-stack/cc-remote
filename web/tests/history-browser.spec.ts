@@ -17299,6 +17299,245 @@ test("goal editor stays inside the tablet visual viewport above the keyboard", a
   )).toBeLessThan(2);
 });
 
+test("iOS standalone focusing an idle composer rejects a late native scroll without fighting a reader", async ({
+  page, browserName, isMobile,
+}) => {
+  test.skip(browserName !== "webkit" || !isMobile, "iPhone home-screen app");
+  await page.setViewportSize({ width: 440, height: 956 });
+  await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
+  const seedTurns = Array.from({ length: 75 }, (_, index) => ({
+    id: "row-" + index, prompt: "问题 " + index, done: true, detailLoaded: true, detailEventCount: 0,
+    blocks: [{ kind: "text", message_id: "answer-" + index, channel: "final",
+      text: "这是一条回答。".repeat(index === 73 ? 160 : 11), done: true }],
+  }));
+  await mockRightPanelRelay(page, { retained: false, engine: "codex", seedTurns });
+  await page.goto("/");
+  const input = page.locator(".composer textarea[data-chat-composer]:visible").first();
+  const thread = page.locator(".pane .thread").first();
+  const resize = (height: number) => page.evaluate(h => {
+    Object.defineProperty(visualViewport!, "height", { configurable: true, value: h });
+    visualViewport!.dispatchEvent(new Event("resize"));
+  }, height);
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect(page.locator('[data-turn-id="row-74"]')).toBeVisible();
+  await waitForScrollIdle(page, thread);
+  for (const action of ["open", "again", "reading"]) {
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await input.tap();
+    await resize(540);
+    await expect(page.locator("html")).toHaveAttribute("data-ios-chat-ime", "");
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    if (action === "reading") {
+      await dispatchTouchPhase(page, "touchstart", 100);
+      await dispatchTouchPhase(page, "touchmove", 215);
+    }
+    // Commit a position above the long penultimate reply after the first
+    // correct paint, just as a deferred native scroll would arrive.
+    await thread.evaluate(async el => {
+      for (let i = 0; i < 4; ++i) await new Promise(requestAnimationFrame);
+      el.scrollTop -= 1300;
+    });
+    if (action === "reading") {
+      await dispatchTouchPhase(page, "touchend", 215);
+      await waitForScrollIdle(page, thread);
+      expect(await gap()).toBeGreaterThan(1000);
+      await input.blur();
+      await resize(956);
+      await waitForScrollIdle(page, thread);
+      expect(await gap()).toBeGreaterThan(600);
+      await input.tap();
+      await resize(540);
+      await waitForScrollIdle(page, thread);
+      expect(await gap()).toBeGreaterThan(1000);
+    } else {
+      await expect.poll(gap).toBeLessThanOrEqual(1);
+      await expect(page.locator(".scroll-bottom-btn")).toHaveCount(0);
+      await input.blur();
+      await resize(956);
+      await waitForScrollIdle(page, thread);
+      expect(await gap()).toBeLessThanOrEqual(1);
+    }
+  }
+});
+
+for (const action of ["tap", "touch-held", "done", "overshoot", "stepped", "reading", "interrupt", "resize"] as const) {
+  test(`iOS standalone keyboard dismissal preserves the native scroll path (${action})`, async ({
+    page, browserName, isMobile,
+  }) => {
+    test.skip(browserName !== "webkit" || !isMobile, "iPhone home-screen app");
+    await page.setViewportSize({ width: 440, height: 956 });
+    await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
+    await page.goto("/tests/history-browser.html?mobile-scroll=1&quota-composer=1");
+    const thread = page.locator(".thread");
+    const input = page.getByTestId("quota-composer").locator("textarea");
+    const resize = (height: number) => page.evaluate(h => {
+      Object.defineProperty(visualViewport!, "height", { configurable: true, value: h });
+      visualViewport!.dispatchEvent(new Event("resize"));
+    }, height);
+    await input.fill("保留草稿");
+    await resize(540);
+    await expect(page.locator("html")).toHaveAttribute("data-ios-chat-ime", "");
+    await waitForScrollIdle(page, thread);
+    await thread.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    if (action === "reading") {
+      await dispatchTouchPhase(page, "touchstart", 100);
+      await dispatchTouchPhase(page, "touchmove", 210);
+      await thread.evaluate(el => { el.scrollTop -= 840; });
+      await dispatchTouchPhase(page, "touchend", 210);
+      await waitForScrollIdle(page, thread);
+    }
+    const top = await thread.evaluate((el, overshoot) => {
+      const native = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      const held = el.scrollTop;
+      let height = el.clientHeight;
+      let stuck = overshoot;
+      el.dataset.writes = "0";
+      Object.defineProperty(el, "scrollTop", {
+        configurable: true,
+        get() { return stuck ? held : native.get!.call(el); },
+        set(y) {
+          el.dataset.writes = String(Number(el.dataset.writes) + 1);
+          native.set!.call(el, y);
+          if (y !== held) stuck = false;
+        },
+      });
+      // A same-value write says nothing about what the native layer painted.
+      // Sample the actual scroll mode during expansion as well as after it.
+      new ResizeObserver(() => {
+        if (el.clientHeight <= height) return;
+        height = el.clientHeight;
+        el.dataset.expanded = (el.dataset.expanded ?? "") + getComputedStyle(el).overflowY;
+      }).observe(el);
+      return held;
+    }, action === "overshoot");
+    if (action === "resize") {
+      // Switching keyboard layouts without dismissing the editor.
+      await resize(630);
+      await expect(input).toBeFocused();
+      await expect(thread).toHaveAttribute("data-expanded", "auto");
+      await expect(thread).toHaveAttribute("data-writes", "0");
+      return;
+    }
+    if (action === "tap") {
+      await thread.tap({ position: { x: 12, y: 45 } });
+      await expect(input).not.toBeFocused();
+    } else {
+      if (action === "touch-held") await dispatchTouchPhase(page, "touchstart", 170);
+      await input.blur();
+    }
+    // Focus can leave the composer several frames before the keyboard moves.
+    await expect(page.locator("html")).not.toHaveAttribute("data-ios-chat-ime", "");
+    await expect(page.locator(".shell")).toHaveCSS("position", "relative");
+    if (action === "stepped") {
+      await resize(916);
+      await expect(thread).toHaveAttribute("data-expanded", "hidden");
+    }
+    await resize(956);
+    const direct = action === "tap" || action === "touch-held" || action === "reading";
+    await expect(thread).toHaveAttribute("data-expanded",
+      direct ? "auto" : action === "stepped" ? "hiddenhidden" : "hidden");
+    if (action === "touch-held") await dispatchTouchPhase(page, "touchend", 170);
+    if (action === "interrupt") {
+      await dispatchTouchPhase(page, "touchstart", 170);
+      await expect(thread).toHaveCSS("overflow-y", "auto");
+      await dispatchTouchPhase(page, "touchend", 170);
+    }
+    await expect(thread).toHaveCSS("overflow-y", "auto");
+    await waitForScrollIdle(page, thread);
+    await expect(thread).toHaveAttribute("data-writes", action === "overshoot" ? "1" : "0");
+    const end = await thread.evaluate(el => ({ top: el.scrollTop, max: el.scrollHeight - el.clientHeight }));
+    expect(end.top).toBe(action === "reading" ? top : end.max);
+    await expect(input).toHaveValue("保留草稿");
+  });
+}
+
+test("iOS standalone chat contains edge swipes and removes the keyboard safe area", async ({ page, browserName, isMobile }) => {
+  test.skip(browserName !== "webkit" || !isMobile, "iPhone home-screen app");
+  await page.setViewportSize({ width: 440, height: 956 });
+  await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
+  await page.goto("/tests/history-browser.html?mobile-scroll=1&quota-composer=1");
+  const thread = page.locator(".thread");
+  const shell = page.locator(".shell");
+  const composer = page.getByTestId("quota-composer");
+  const input = composer.locator("textarea");
+  const padding = () => composer.evaluate(node => parseFloat(getComputedStyle(node).paddingBottom));
+  const initialPadding = await padding();
+  const resize = (height: number, offsetTop = 0, scale = 1) => page.evaluate(args => {
+    const viewport = window.visualViewport!;
+    for (const [name, value] of Object.entries(args)) {
+      Object.defineProperty(viewport, name, { configurable: true, value });
+    }
+    viewport.dispatchEvent(new Event("resize"));
+  }, { height, offsetTop, scale });
+  const swipe = (dy: number, dx = 0, fingers = 1, target = thread) => target.evaluate((node, args) => {
+    const send = (name: string, x: number, y: number) => {
+      const event = new Event(name, { bubbles: true, cancelable: true });
+      const touches = Array.from({ length: args.fingers }, (_, identifier) =>
+        ({ identifier, target: node, clientX: x + identifier * 30, clientY: y }));
+      Object.defineProperties(event, {
+        touches: { value: name === "touchend" ? [] : touches },
+        changedTouches: { value: touches },
+      });
+      node.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    send("touchstart", 160, 205);
+    const blocked = send("touchmove", 160 + args.dx, 205 + args.dy);
+    send("touchend", 160 + args.dx, 205 + args.dy);
+    return blocked;
+  }, { dx, dy, fingers });
+  await input.fill("不要丢失草稿");
+  await resize(548);
+  await expect.poll(() => shell.evaluate(e => e.clientHeight)).toBe(548);
+  await waitForScrollIdle(page, thread);
+  await thread.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  expect(await swipe(-48)).toBe(true);
+  await thread.evaluate(el => {
+    const inner = document.createElement("pre");
+    inner.id = "ime-scroll";
+    inner.style.cssText = "position:absolute;top:0;height:40px;overflow:auto";
+    inner.textContent = "line\n".repeat(30);
+    el.append(inner);
+  });
+  const nested = thread.locator("#ime-scroll");
+  expect(await swipe(-48, 0, 1, nested)).toBe(false);
+  await nested.evaluate(el => el.remove());
+  expect(await swipe(48)).toBe(false);
+  expect(await swipe(-8, 55)).toBe(false);
+  expect(await swipe(-48, 0, 2)).toBe(false);
+  expect(await padding()).toBeLessThan(initialPadding);
+  expect(await thread.evaluate(el => getComputedStyle(el).overscrollBehaviorY)).toBe("none");
+  await thread.evaluate(el => { el.scrollTop = (el.scrollHeight - el.clientHeight) / 2; });
+  expect(await swipe(-32)).toBe(false);
+  expect(await swipe(32)).toBe(false);
+  await thread.evaluate(el => { el.scrollTop = 0; });
+  expect(await swipe(32)).toBe(true);
+  expect(await swipe(-32)).toBe(false);
+  // Simulate document displacement independently of the keyboard viewport.
+  await page.addStyleTag({ content: "html{overflow:auto!important}body{min-height:1800px!important}" });
+  await resize(480, 24);
+  await expect.poll(() => shell.evaluate(e => e.clientHeight)).toBe(480);
+  for (const y of [60, 18, 44, 0]) {
+    await page.evaluate(y => window.scrollTo(0, y), y);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(y);
+    expect(await shell.evaluate(node => node.getBoundingClientRect().top)).toBe(24);
+  }
+  await expect(input).toBeFocused();
+  await resize(548, 400);
+  await expect.poll(() => shell.evaluate(e => e.clientHeight)).toBe(548);
+  expect(await padding()).toBeLessThan(initialPadding);
+  await resize(350, 30, 1.5);
+  await expect.poll(padding).toBe(initialPadding);
+  await resize(548);
+  await expect.poll(padding).toBeLessThan(initialPadding);
+  await input.blur();
+  await resize(956);
+  await expect.poll(padding).toBe(initialPadding);
+  await expect(input).toHaveValue("不要丢失草稿");
+  await thread.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  expect(await swipe(-48)).toBe(false);
+});
+
 test("chat keyboard opening keeps the shell offset independent of document scroll", async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/tests/history-browser.html?mobile-scroll=1&quota-composer=1");

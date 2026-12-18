@@ -134,6 +134,8 @@ const THREAD_CONTENT_BOTTOM_PX = 8;
 const WORK_THREAD_CONTENT_TOP_PX = 26;
 const WORK_THREAD_CONTENT_BOTTOM_PX = 20;
 const USER_SCROLL_INTENT_IDLE_MS = 260;
+// Limit recovery to the keyboard animation and its final native scroll commit.
+const IME_SCROLL_SETTLE_MS = 650;
 const SIDEBAR_PRESENTATION_MAX_DELAY_MS = 450;
 // Overlay scrollbars do not subtract their painted width from clientWidth.
 // Keep a small right-edge hit region for the native thumb while still
@@ -651,7 +653,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     target: number; leadingPad: string | undefined; pendingOffset: boolean; source: "touch" | "jump";
   } | null>(null);
   const restoreNativeScrollRef = useRef<(() => void) | null>(null);
-  useLayoutEffect(() => () => restoreNativeScrollRef.current?.(), [sid, visible]);
+  const imeTailUntilRef = useRef(0);
   const clearScrollGesture = useCallback(() => {
     clearTouchEndListener();
     touchYRef.current = null;
@@ -813,6 +815,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   // scope. During a pending empty handoff that is intentionally the old scope,
   // never the incoming revision's scope.
   const scrollScope = scopedPresentedHistory.scope;
+  useLayoutEffect(() => () => {
+    imeTailUntilRef.current = 0;
+    restoreNativeScrollRef.current?.();
+  }, [scrollScope, visible]);
   const {
     turns,
     hasMore,
@@ -1630,14 +1636,66 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
   }, [applyScrollCommand, canFollowLiveTail, setMomentumOffset]);
 
+  const pauseNativeScroll = useCallback((el: HTMLDivElement, afterPaint?: () => void) => {
+    // Keep programmatic scrolls enabled but remove the native pan target for
+    // two full paints. Restoring in the first frame can coalesce both styles.
+    restoreNativeScrollRef.current?.();
+    const overflowY = el.style.overflowY;
+    el.style.overflowY = "hidden";
+    let paints = 0;
+    const settle = () => {
+      if (++paints < 3) {
+        frame = window.requestAnimationFrame(settle);
+        return;
+      }
+      restoreNativeScrollRef.current?.();
+      afterPaint?.();
+    };
+    let frame = window.requestAnimationFrame(settle);
+    restoreNativeScrollRef.current = () => {
+      window.cancelAnimationFrame(frame);
+      el.style.overflowY = overflowY;
+      restoreNativeScrollRef.current = null;
+    };
+  }, []);
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let previousHeight = el.clientHeight;
+    const keyboardOpen = () => document.documentElement.hasAttribute("data-ios-chat-ime");
+    let imeViewportHeight = keyboardOpen() ? window.visualViewport?.height ?? 0 : 0;
     const observer = new ResizeObserver(() => {
       const nextHeight = el.clientHeight;
       if (!visibleRef.current || nextHeight === 0) return;
       if (Math.abs(nextHeight - previousHeight) < 0.5) return;
+      const viewport = window.visualViewport;
+      // A tap in the thread already owns its native scroll gesture. Only
+      // reset a following pane when the keyboard retracts without a gesture
+      // (e.g. Done). Rewriting the same scrollTop can leave WebKit painting
+      // the old scroll layer even though the DOM reports the new maximum.
+      const open = keyboardOpen();
+      // A focus pan can commit an old thread offset *after* the smaller
+      // viewport and its new bottom have already painted. Idle turns have
+      // no streaming update to correct it. Retain only an existing follow,
+      // never an archive, selection or user-owned reading position.
+      if (open && nextHeight < previousHeight && !touchMomentumActiveRef.current
+          && canFollowLiveTail() && contentSizerRef.current?.dataset.trail === "0") {
+        imeTailUntilRef.current = performance.now() + IME_SCROLL_SETTLE_MS;
+      }
+      const closing = !open && imeViewportHeight > 0 && viewport && viewport.scale <= 1.01
+        && canFollowLiveTail() && !touchMomentumActiveRef.current;
+      if (closing && viewport.height > imeViewportHeight && nextHeight > previousHeight
+          && controllerRef.current?.isFollowing() && contentSizerRef.current?.dataset.trail === "0"
+          && isAtLatestEdge(readScrollMetrics(el))) {
+        pauseNativeScroll(el);
+        const max = Math.max(0, el.scrollHeight - nextHeight);
+        if (el.scrollTop > max) el.scrollTop = max;
+      }
+      // Blur can release the fixed shell before visualViewport starts growing.
+      imeViewportHeight = open || (closing
+        && viewport.height + 1 < Math.max(window.innerHeight, document.documentElement.clientHeight))
+        ? viewport?.height ?? 0 : 0;
       previousHeight = nextHeight;
       // Composer actions and the mobile keyboard resize the thread from
       // outside the virtual list. ResizeObserver runs before paint, so retain
@@ -1647,7 +1705,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [maintainFollowedLiveTail, observeScrollLayout, scrollScope]);
+  }, [canFollowLiveTail, maintainFollowedLiveTail, observeScrollLayout, pauseNativeScroll, scrollScope]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -2884,6 +2942,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingRailJumpRef.current = null;
     clearArchiveOffsetRef.current?.();
+    imeTailUntilRef.current = 0;
     restoreNativeScrollRef.current?.();
     explicitLatestRef.current = null;
     pendingReadingRestoreRef.current = undefined;
@@ -2989,6 +3048,17 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       }
     }
     if (shift > 0 || shift !== momentumOffsetRef.current) setMomentumOffset(el, shift);
+    if (imeTailUntilRef.current > performance.now() && !applyingScrollCommandRef.current
+        && canFollowLiveTail() && !touchMomentumActiveRef.current && !deferred
+        && !momentumOffsetRef.current && !pendingRailJumpRef.current
+        && measureBottom(readScrollMetrics(el)).distance > 1) {
+      // Only reset a displaced native layer, once. A real touch/wheel/key
+      // clears this lease synchronously, including during these two paints.
+      imeTailUntilRef.current = 0;
+      pauseNativeScroll(el, () => maintainFollowedLiveTail("momentum"));
+      maintainFollowedLiveTail("momentum");
+      return;
+    }
     const latest = explicitLatestRef.current;
     if (latest && controller.isFollowing() && canFollowLiveTail() && !applyingScrollCommandRef.current) {
       const metrics = readScrollMetrics(el);
@@ -3499,29 +3569,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   };
   detachedTouchEndRef.current = clearTouch;
 
-  const interruptTouchMomentum = (el: HTMLDivElement) => {
-    // The button is outside the scroller. Its tap need not stop a native
-    // fling. Keep programmatic scrolls enabled but remove the pan target for
-    // two full paints; restoring in the first frame can coalesce both styles.
-    const overflowY = el.style.overflowY;
-    el.style.overflowY = "hidden";
-    let paints = 0;
-    const settle = () => {
-      if (++paints < 3) {
-        frame = window.requestAnimationFrame(settle);
-        return;
-      }
-      restoreNativeScrollRef.current?.();
-      maintainFollowedLiveTail("momentum");
-    };
-    let frame = window.requestAnimationFrame(settle);
-    restoreNativeScrollRef.current = () => {
-      window.cancelAnimationFrame(frame);
-      el.style.overflowY = overflowY;
-      restoreNativeScrollRef.current = null;
-    };
-  };
-
   const returnToLatest = () => {
     const el = scrollRef.current;
     const controller = controllerRef.current;
@@ -3529,7 +3576,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     discardMomentumOffset(el);
     restoreNativeScrollRef.current?.();
     if (touchMomentumActiveRef.current || touchOriginRef.current?.intent === "vertical") {
-      interruptTouchMomentum(el);
+      pauseNativeScroll(el, () => maintainFollowedLiveTail("momentum"));
     }
     rememberLatestTarget(el, "jump");
     pendingRailJumpRef.current = null;

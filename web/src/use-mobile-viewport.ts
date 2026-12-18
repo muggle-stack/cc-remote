@@ -36,6 +36,7 @@ export interface MobileViewportBindings {
   setDelay(listener: ViewportListener, delayMs: number): number;
   clearDelay(id: number): void;
   isEditableFocused(): boolean;
+  syncChatKeyboard?(visible: boolean): void;
   resetLayoutScroll(): void;
 }
 
@@ -88,6 +89,9 @@ export function createMobileViewportSync(bindings: MobileViewportBindings): () =
     bindings.setCssProperty(APP_HEIGHT, px(height));
     bindings.setCssProperty(APP_OFFSET_TOP, px(scale <= 1.01 ? offsetTop : 0));
     bindings.setCssProperty(KEYBOARD_INSET, px(keyboardInset));
+    // A focus pan can consume the apparent bottom inset without closing
+    // the keyboard. Use the full height loss for the standalone chat guard.
+    bindings.syncChatKeyboard?.(scale <= 1.01 && layoutHeight - height >= KEYBOARD_OPEN_MIN_INSET);
     // A browser toolbar or pinch zoom can also shorten visualViewport. Only
     // expose the keyboard state when a real editor owns focus and the inset is
     // large enough to be an input method. Auxiliary controls can then yield
@@ -148,6 +152,7 @@ export function createMobileViewportSync(bindings: MobileViewportBindings): () =
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (frameId !== null) bindings.cancelFrame(frameId);
     clearSettleDelays();
+    bindings.syncChatKeyboard?.(false);
     bindings.clearCssProperty(APP_HEIGHT);
     bindings.clearCssProperty(APP_OFFSET_TOP);
     bindings.clearCssProperty(KEYBOARD_INSET);
@@ -161,8 +166,59 @@ function isEditableElement(element: Element | null): boolean {
   );
 }
 
+// WebKit can pan the entire page when a swipe starts at a scroll boundary
+// with the keyboard up (webkit.org/b/332417). Cancel only an outward swipe.
+// Leave the thread's own touch handlers, native momentum and pinch zoom alone.
+function containChatEdges(): () => void {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let start: { thread: HTMLElement; x: number; y: number; id: number } | undefined;
+  const reset = () => { start = undefined; };
+  document.addEventListener("touchend", reset, { passive: true, signal });
+  document.addEventListener("touchcancel", reset, { passive: true, signal });
+  document.addEventListener("touchstart", event => {
+    reset();
+    if (event.touches.length !== 1 || !(event.target instanceof Element)) return;
+    const thread = event.target.closest<HTMLElement>(".thread");
+    if (!thread || event.target.closest("input,textarea,[contenteditable=true]")
+        || window.getSelection()?.isCollapsed === false) return;
+    const touch = event.touches[0];
+    start = { thread, x: touch.clientX, y: touch.clientY, id: touch.identifier };
+  }, { passive: true, signal });
+  document.addEventListener("touchmove", event => {
+    if (!start || !event.cancelable || event.defaultPrevented || event.touches.length !== 1) return;
+    const touch = event.touches[0];
+    const dy = touch.clientY - start.y;
+    const dx = touch.clientX - start.x;
+    start.x = touch.clientX;
+    start.y = touch.clientY;
+    if (touch.identifier !== start.id || Math.abs(dy) <= Math.abs(dx)) return;
+    // Check the thread first. At its boundary an inner code block or tool
+    // result may still be able to scroll in the requested direction.
+    const canScroll = (el: Element) => dy > 0
+      ? el.scrollTop > 0 : el.scrollHeight - el.clientHeight - el.scrollTop > 0.5;
+    if (canScroll(start.thread)) return;
+    for (let el = event.target instanceof Element ? event.target : null;
+      el && el !== start.thread; el = el.parentElement) {
+      if (canScroll(el) && /auto|scroll/.test(getComputedStyle(el).overflowY)) return;
+    }
+    event.preventDefault();
+  }, { passive: false, signal });
+  return () => controller.abort();
+}
+
 function browserBindings(): MobileViewportBindings {
+  const iosStandalone = isIOS() && ((navigator as Navigator & { standalone?: boolean }).standalone
+    || window.matchMedia("(display-mode: standalone)").matches);
+  let releaseEdges: (() => void) | undefined;
   return {
+    syncChatKeyboard: iosStandalone ? visible => {
+      const active = visible && !!document.activeElement?.matches(".composer textarea[data-chat-composer]");
+      if (active === !!releaseEdges) return;
+      document.documentElement.toggleAttribute("data-ios-chat-ime", active);
+      releaseEdges?.();
+      releaseEdges = active ? containChatEdges() : undefined;
+    } : undefined,
     readViewport: () => {
       const viewport = window.visualViewport;
       const layoutHeight = Math.max(window.innerHeight, document.documentElement.clientHeight);
