@@ -1173,6 +1173,12 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 /* COMPOSER */
 .composer{ flex:none; padding:8px 12px calc(12px + env(safe-area-inset-bottom));
   background:var(--bg); }
+/* The keyboard covers the home indicator. Keep the visual viewport's own
+   offset, but don't let a separate document pan displace the chat with it. */
+:root[data-ios-chat-ime], :root[data-ios-chat-ime] body,
+:root[data-ios-chat-ime] .thread{ overscroll-behavior-y:none; }
+:root[data-ios-chat-ime] .shell{ position:fixed; inset-inline:0; }
+:root[data-ios-chat-ime] .composer{ padding-bottom:6px; }
 .composer-in{ max-width:760px; margin:0 auto; position:relative; }
 .paste-card{ position:relative; display:flex; width:min(100%,300px); min-width:0; align-items:center;
   padding:6px 30px 6px 7px; border:1px solid var(--border); border-radius:10px;

@@ -2142,7 +2142,7 @@ function HistoryConversationBrowserFixture() {
           <div className="composer-in">
             <div className="inrow">
               <button className="cmdbtn" type="button" aria-label="add">+</button>
-              <textarea rows={1} aria-label="message"
+              <textarea data-chat-composer rows={1} aria-label="message"
                 placeholder="输入 / 命令，$ Skill" />
               <button className="sendbtn" type="button" aria-label="send">↑</button>
             </div>
