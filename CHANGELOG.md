@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.17
+
+- Codex now prefers OpenAI Video Understanding when available. You can choose a tool for each video. **The plugin uploads the original video to OpenAI.** To keep the original on your device, ask Codex to use only local tools and skip the upload.
+- Fix jumps to older messages when the keyboard opens and empty space after it closes in the iPhone Home Screen web app.
+- Fix transient process errors after steering Codex, empty process sections on direct replies, and internal media instructions briefly appearing in chat.
+- Fix video inspection when the tool cannot find an installed copy of FFmpeg. Recover duplicate local file links with an extra leading slash when the same reply contains a valid match.
+
+Relay, Wrapper and Web use product version 6.0.17 and wire protocol v104. See the [full release notes](docs/releases/v6.0.17.md).
+
 ## v6.0.16
 
 - Restore long Codex Desktop sessions after the Wrapper restarts by using the provider saved with the session.
