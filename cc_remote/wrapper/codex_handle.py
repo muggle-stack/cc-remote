@@ -44,14 +44,14 @@ from cc_remote.wrapper.artifact_inspection import (
     codex_mcp_config,
     discard_pending_codex_scope,
     prepare_codex_scope,
-    register_codex_videos,
 )
 from cc_remote.wrapper.rollout_io import rollout_open, rollout_size
 from cc_remote.log import logger
 from cc_remote.task_store import parse_task_receipt
 from cc_remote.wrapper.token_usage import CodexUsageTracker
 from cc_remote.wrapper.btw_history import CodexBtwCompletions
-from cc_remote.wrapper.video_inspection import VIDEO_TOOL, inspect_video
+from cc_remote.wrapper.codex_video import prepare_video_inputs
+from cc_remote.wrapper.video_inspection import inspect_video
 from cc_remote.protocol import (
     MAX_SAFE_WIRE_INTEGER,
     MAX_SAFE_WIRE_TIMESTAMP_SECONDS,
@@ -2699,8 +2699,9 @@ class CodexHandle:
     async def _media_input(self, prompt, images, attachments):
         if not attachments:
             return _to_input(prompt, images)
+        display = prompt if isinstance(prompt, str) else str(prompt)
         audio = []
-        videos = []
+        video_files = []
         ids = []
         instructions = []
         modalities = {"text", "image"}
@@ -2722,24 +2723,19 @@ class CodexHandle:
             if meta["media_type"].startswith("audio/") and "audio" in modalities:
                 audio.append(path)
             elif meta["media_type"].startswith("video/"):
-                title = json.dumps(meta["filename"], ensure_ascii=False)
-                overview_files.append((path, title))
-                if self._artifact_scope is not None:
-                    videos.append((identifier, path))
-                    tool_name = f"mcp__{ARTIFACT_PREVIEW_SERVER}__{VIDEO_TOOL}"
-                    instructions.append(f"Use the {tool_name} tool to inspect video_id {identifier} "
-                                        f"({title}), including any time range requested by the user.")
-                else:
-                    instructions.append(f"Video {title} is available at {json.dumps(path, ensure_ascii=False)}.")
+                video_files.append((path, meta))
             else:
                 instructions.append(f"An attached file is available on this device at {json.dumps(path, ensure_ascii=False)}.")
-        if videos:
-            await asyncio.to_thread(register_codex_videos, self._artifact_scope, videos)
-        display = prompt if isinstance(prompt, str) else str(prompt)
+        if video_files:
+            video_instructions, overview_files = await prepare_video_inputs(
+                self._request, self.thread_id, self._artifact_scope, display, video_files,
+                audio="audio" in modalities,
+            )
+            instructions.extend(video_instructions)
         marker = MEDIA_PROMPT_MARKER + ",".join(ids) + f"\noriginal-images:{len(images or ())}\n"
         inputs = _to_input(display + marker + "\n".join(instructions), images, audio)
-        # Include an opening sample so a video becomes useful on the first
-        # request, even while the native tool catalog is still loading.
+        # Preserve the opening sample for local-only installations. Avoid a
+        # second decode and duplicate model inputs when the connector is ready.
         if overview_files and ("image" in modalities or "audio" in modalities):
             try:
                 async with asyncio.timeout(10):
