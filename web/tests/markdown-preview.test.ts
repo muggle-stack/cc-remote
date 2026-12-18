@@ -1766,6 +1766,38 @@ $$`,
     assert.doesNotMatch(markup, /message-file-link|href=/,
       "local-file support must not allow remote authorities or other URI schemes");
   }
+  const designPath = "/Users/dev/project/VoiceKit.html";
+  const designLinks = `**[打开交互稿]( ${designPath})**\n\n- [VoiceKit.html](/${designPath})`;
+  for (const done of [false, true]) {
+    const renderLinks = (text: string) => renderToStaticMarkup(createElement(MessageBlock, {
+      text, done, formatReplySections: true, onOpenFile: () => {},
+    }));
+    const design = renderLinks(designLinks);
+    assert.equal(design.split(`aria-label="在 Remote 中打开 ${designPath}"`).length - 1, 2);
+    assert.doesNotMatch(design, /message-link-disabled|href=/);
+
+    // Evidence can follow the typo. Keep the position on the clicked link.
+    const source = renderLinks("[代码](//home/dev/a%20b.ts#L42) [文件](< /home/dev/a b.ts>)");
+    assert.match(source, /aria-label="在 Remote 中打开 \/home\/dev\/a b.ts:42"/);
+    assert.doesNotMatch(source, /message-link-disabled|href=/);
+
+    for (const target of [
+      "//example.org/path/a.html", "//server/share/a.html", "//localhost:8080/a.html",
+      "//Users@host/path/a.html", "//Users/dev/../a.html", "///Users/dev/a.html",
+    ]) {
+      const markup = renderLinks(`[路径](${target.slice(1)}) [保留](${target})`);
+      assert.match(markup, /class="message-link-disabled"[^>]*>保留<\/span>/, target);
+      assert.doesNotMatch(markup, /href=/);
+    }
+    const unconfirmed = renderLinks(`\`[示例](${designPath})\` [另一份](/Users/other/project/VoiceKit.html) `
+      + `[文件](/${designPath})`);
+    assert.match(unconfirmed, /class="message-link-disabled"[^>]*>文件<\/span>/);
+    const image = renderLinks("[原图](/tmp/a.png) ![图片](//tmp/a.png)");
+    assert.match(image, /class="message-image-error">图片不可用/);
+    assert.doesNotMatch(image, /<img\b/);
+  }
+  const noPreviewDesign = renderToStaticMarkup(createElement(MessageBlock, { text: designLinks, done: true }));
+  assert.doesNotMatch(noPreviewDesign, /message-file-link|href=/);
   const unavailableFilePreview = renderToStaticMarkup(createElement(MessageBlock, {
     text: "[试听](file:///tmp/clip.wav)", done: true,
   }));

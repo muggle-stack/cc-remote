@@ -1,4 +1,4 @@
-import type { Nodes, Root } from "mdast";
+import type { Link, Nodes, Root } from "mdast";
 import type { Plugin } from "unified";
 
 export interface LocalFileTarget {
@@ -67,27 +67,52 @@ export function parseLocalFileTarget(rawHref: string): LocalFileTarget | null {
   return { path: value, line, column };
 }
 
-/** Remove literal padding before an absolute path in angle-bracket links.
- * Check the source before URL escaping makes padding indistinguishable from
- * an encoded space in a filename. */
+// A double slash can introduce a network authority. Only consider common
+// filesystem roots, and require a second, unambiguous link to the same file.
+const EXTRA_ROOT_SLASH = /^\/\/(?:Users|Volumes|home|root|tmp|private|var|opt|mnt|workspaces?)\//;
+
+/** Check the source before URL escaping makes literal padding in angle
+ * brackets indistinguishable from an encoded space in a filename. */
+function trimLinkPadding(node: Link, source: string) {
+  const path = node.url.replace(/^[ \t]+(?=\/(?!\/))/, "");
+  if (path === node.url) return;
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start == null || end == null) return;
+  const labelEnd = node.children.at(-1)?.position?.end.offset ?? start + 1;
+  if (/^\]\(\s*<[ \t]+\/(?!\/)/.test(source.slice(labelEnd, end))) {
+    node.url = path;
+  }
+}
+
 export const remarkLocalFileLinks: Plugin<[], Root> = function () {
   return (tree, file) => {
     const source = String(file.value);
-    if (!/<[ \t]+\//.test(source)) return;
+    const checkDuplicates = /\]\(\s*<?\/\//.test(source);
+    if (!checkDuplicates && !/<[ \t]+\//.test(source)) return;
+    const paths = new Set<string>();
+    const candidates: Link[] = [];
     const pending: Nodes[] = [tree];
     while (pending.length) {
       const node = pending.pop()!;
       if (node.type === "link") {
-        const path = node.url.replace(/^[ \t]+(?=\/(?!\/))/, "");
-        if (path === node.url) continue;
-        const start = node.position?.start.offset;
-        const end = node.position?.end.offset;
-        if (start == null || end == null) continue;
-        const labelEnd = node.children.at(-1)?.position?.end.offset ?? start + 1;
-        if (/^\]\(\s*<[ \t]+\/(?!\/)/.test(source.slice(labelEnd, end))) {
-          node.url = path;
+        trimLinkPadding(node, source);
+        if (!checkDuplicates) continue;
+        if (EXTRA_ROOT_SLASH.test(node.url)) {
+          candidates.push(node);
+        } else if (node.url.startsWith("/") || /^file:\/\//i.test(node.url)) {
+          const target = parseLocalFileTarget(node.url);
+          if (target) paths.add(target.path);
         }
       } else if ("children" in node) pending.push(...node.children);
+    }
+    // Resolve after traversal so link order does not matter. Keep the clicked
+    // link's original escaping and source position. Never modify image URLs.
+    for (const node of candidates) {
+      const path = node.url.slice(1);
+      const target = parseLocalFileTarget(path);
+      if (target && paths.has(target.path) && !target.path.includes("\\")
+          && !target.path.split("/").includes("..")) node.url = path;
     }
   };
 };
