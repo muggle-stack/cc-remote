@@ -603,7 +603,7 @@ export interface AgentRuntimeSettings { model?: string | null; effort?: string |
 export interface GetAgentSettings extends Base { type: "get_agent_settings"; session_id: string; request_id: string; run_ids: string[] }
 export interface AgentSettings extends Base {
   type: "agent_settings"; session_id: string; request_id: string;
-  items: Record<string, AgentRuntimeSettings>; scanning?: string[];
+  items: Record<string, AgentRuntimeSettings>; scanning?: string[]; unsupported?: boolean;
 }
 export interface GetAgentDetail extends Base { type: "get_agent_detail"; session_id: string; run_id: string; request_id: string; client_id?: string | null; revision?: string | null; detail_revision?: string | null; before?: string | null; limit?: number | null }
 export interface AgentDetail extends Base { type: "agent_detail"; session_id: string; run_id: string; request_id?: string | null; revision: string; detail_revision: string; authoritative?: boolean; live?: boolean; title: string; parent_run_id?: string | null; status: ProcessStatus; error?: string | null; events: ServerEvent[]; through_seq: number; has_more?: boolean; oldest_cursor?: string | null; has_newer?: boolean; newer_cursor?: string | null; before?: string | null }

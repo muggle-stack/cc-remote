@@ -19284,7 +19284,7 @@ class WrapperMachine:
     async def _handle_get_agent_settings(self, cmd):
         """Read a bounded batch for visible cards without opening child details."""
         from cc_remote.protocol import AgentSettings
-        from cc_remote.wrapper.agent_settings import claude_settings
+        from cc_remote.wrapper.agent_settings import claude_settings, observed
         from cc_remote.wrapper.codex_agent_activity import CodexAgentActivity
 
         if not cmd.client_id:
@@ -19306,12 +19306,21 @@ class WrapperMachine:
                         reader.settings, profile.home, native, cmd.run_ids, scanning=response.scanning)
                 elif not work:
                     registry = ctx.claude_agents if ctx else None
-                    live = {key: (run.observed_model, run.observed_uuid, run.agent_id)
-                            for key in cmd.run_ids if registry and (run := registry.snapshot(key))}
                     path = await asyncio.to_thread(
                         self._claude_transcript_path, profile, native, directory=ctx.cwd if ctx else None)
+                    runs = {key: run for key in cmd.run_ids if registry and (run := registry.snapshot(key))}
+                    live = {key: (run.observed_model, run.observed_uuid, run.agent_id)
+                            for key, run in runs.items()}
                     response.items = await asyncio.to_thread(
-                        claude_settings, native, path, set(cmd.run_ids), live)
+                        claude_settings, native, path, set(cmd.run_ids), live,
+                        resolved={key: run.resolved_model for key, run in runs.items()})
+                    for key, run in runs.items():
+                        # A first reply or a model change can race the disk read.
+                        if live[key] != (run.observed_model, run.observed_uuid, run.agent_id):
+                            response.items.pop(key, None)
+                        if run.observed_model or run.resolved_model:
+                            response.items.setdefault(key, observed(run.observed_model or run.resolved_model, None))
+                        run.watch_settings(response)
         except Exception as exc:
             log.warning("Child settings unavailable", error_type=type(exc).__name__)
         await self.transport.send(response)
@@ -24796,6 +24805,9 @@ class WrapperMachine:
                     and run.agent_id in ctx.claude_active_tasks):
                 ctx.claude_active_tasks.discard(run.agent_id)
                 ctx.queued_query_wakeup.set()
+            if run.settings_readers:
+                for update in run.settings_changes():
+                    await self.transport.send(update)
             if not run.subscribers:
                 continue
             events = list(route.events) if route.run_id == run_id else []

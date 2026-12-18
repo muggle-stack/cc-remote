@@ -629,7 +629,8 @@ class RelayHub:
                 return True
             if wire_protocol < 104 and msg.type == "get_agent_settings":
                 try:
-                    await conn.send(AgentSettings(session_id=msg.session_id, request_id=msg.request_id))
+                    await conn.send(AgentSettings(
+                        session_id=msg.session_id, request_id=msg.request_id, unsupported=True))
                 except (SlowClientError, ConnectionError):
                     return False
                 return True

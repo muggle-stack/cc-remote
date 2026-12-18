@@ -56,7 +56,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         </button>
         <div className="agent-detail-heading">
           <strong>{run.title}</strong>
-          <AgentSettingsLabel runId={run.runId} running={!done} />
+          <AgentSettingsLabel runId={run.runId} running={!done} detail />
           <span className={`agent-detail-status agent-status-${run.status}`}>
             {waitingForQuota ? "等待额度" : statusLabel(run)}
           </span>

@@ -13,11 +13,14 @@ const MAX_SCAN_PAGES = 128; // Bound continuations even if the source keeps chan
 
 // One batch for mounted cards, shared by the timeline, task list and detail.
 // Labels never open detail pages, claim a turn or populate conversation caches.
-function createStore(sid: string, ws: RelayWs) {
-  const values = new Map<string, AgentRuntimeSettings>();
+function createStore(sid: string, ws: RelayWs, claude: boolean) {
+  const values = new Map<string, AgentRuntimeSettings & { unsupported?: boolean; starting?: boolean }>();
   const listeners = new Map<string, Map<() => void, boolean>>();
   const queue = new Set<string>();
   const requests = new Map<string, string>();
+  const watching = new Map<string, string>();
+  const retry = new Map<string, number>();
+  const awaitingFlush = new Set<string>();
   const finalReads = new Map<string, { attempts: number; pages: number }>();
   let interval: ReturnType<typeof setInterval> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -41,6 +44,8 @@ function createStore(sid: string, ws: RelayWs) {
     const requestId = uuid();
     for (const id of ids) {
       queue.delete(id);
+      watching.delete(id);
+      retry.delete(id);
       requests.set(id, requestId);
       if (!hasRunningCard(id)) {
         const reads = finalReads.get(id) ?? { attempts: 0, pages: 0 };
@@ -56,39 +61,54 @@ function createStore(sid: string, ws: RelayWs) {
     for (const id of listeners.keys()) {
       // Reopening the tab must not supersede a pending read. The periodic
       // refresh still recovers requests lost when the connection dropped.
-      if (event && requests.has(id)) continue;
-      if (hasRunningCard(id) || (incomplete(id) && (finalReads.get(id)?.attempts ?? 0) < MAX_FINAL_READS)) {
+      if ((event && requests.has(id)) || values.get(id)?.unsupported) continue;
+      if (hasRunningCard(id) || retry.has(id) || (incomplete(id) && (finalReads.get(id)?.attempts ?? 0) < MAX_FINAL_READS)) {
         enqueue(id);
       }
     }
   }
-  // Share one early retry across cards. Use the regular refresh for the last
-  // attempt, since some engines never record both settings.
+  // Batch the first transcript flush across cards. A model without effort
+  // must not cause a tight read loop.
+  function retrySoon(id: string) {
+    retry.set(id, Date.now() + 700);
+    retryTimer ??= setTimeout(retryAfterFlush, 700);
+  }
   function retryAfterFlush() {
     retryTimer = undefined;
     if (document.hidden) return;
-    for (const [id, reads] of finalReads) {
-      if (reads.attempts <= 1 && !requests.has(id) && incomplete(id)) enqueue(id);
+    const now = Date.now();
+    let next = Infinity;
+    for (const [id, due] of retry) {
+      if (due > now) next = Math.min(next, due);
+      else if (!requests.has(id)) enqueue(id);
     }
+    if (next < Infinity) retryTimer = setTimeout(retryAfterFlush, next - now);
   }
   return {
+    claude,
     get: (id: string) => values.get(id),
     subscribe(id: string, running: boolean, notify: () => void) {
       const active = listeners.get(id) ?? new Map<() => void, boolean>();
       listeners.set(id, active);
+      const wasRunning = hasRunningCard(id);
       active.set(notify, running);
       if (running) finalReads.delete(id);
-      if (active.size === 1) enqueue(id);
+      if (!values.get(id)?.unsupported && (active.size === 1 || (running && !wasRunning))) enqueue(id);
       interval ??= setInterval(refresh, 15000);
       return () => {
         active.delete(notify);
-        if (running && active.size && !hasRunningCard(id)) enqueue(id);
+        if (running && active.size && !hasRunningCard(id) && !values.get(id)?.unsupported) enqueue(id);
         if (!active.size) {
           queue.delete(id);
           requests.delete(id);
+          watching.delete(id);
+          retry.delete(id);
+          awaitingFlush.delete(id);
           finalReads.delete(id);
-          values.delete(id);
           listeners.delete(id);
+          // React replaces the subscription synchronously on running -> done.
+          // Keep the last verified label through that handoff only.
+          queueMicrotask(() => { if (!listeners.has(id)) values.delete(id); });
           if (!listeners.size) {
             clearInterval(interval);
             interval = undefined;
@@ -100,12 +120,39 @@ function createStore(sid: string, ws: RelayWs) {
     },
     receive(reply: AgentSettings) {
       if (reply.session_id !== sid) return;
-      for (const [id, request] of requests) {
-        if (reply.request_id !== request) continue;
+      for (const [id, active] of listeners) {
+        const update = watching.get(id) === reply.request_id;
+        const included = Object.hasOwn(reply.items, id);
+        // A follow-up on an already answered Claude batch carries just the
+        // changed run. Never clear a sibling or accept a superseded request.
+        if (update ? !included : requests.get(id) !== reply.request_id) continue;
         requests.delete(id);
-        const value = Object.hasOwn(reply.items, id) ? reply.items[id] : {};
         const prior = values.get(id);
-        values.set(id, value);
+        if (reply.unsupported) {
+          watching.delete(id);
+          queue.delete(id);
+          retry.delete(id);
+          values.set(id, { unsupported: true });
+          active.forEach((_, notify) => notify());
+          continue;
+        }
+        const value = included ? reply.items[id] : {};
+        const running = hasRunningCard(id);
+        if (claude && running) watching.set(id, reply.request_id);
+        // A newer live UUID can arrive before its row is durable. Retain the
+        // previous pair for one recheck, never across a model change.
+        const lost = prior?.model && (!value.model || (prior.model === value.model && prior.effort && !value.effort));
+        if (claude && lost && !awaitingFlush.has(id)) {
+          awaitingFlush.add(id);
+          retrySoon(id);
+          continue;
+        }
+        awaitingFlush.delete(id);
+        // Keep the line in place until the first flush check instead of
+        // collapsing it for the gap between the initial read and first reply.
+        const starting = claude && running && !prior && !value.model && !value.effort;
+        values.set(id, starting ? { starting: true } : value);
+        if (claude && running && incomplete(id) && (update || !prior || prior.model !== value.model)) retrySoon(id);
         const reads = finalReads.get(id);
         if (reads) {
           // A budget-limited page has no final observation yet. Only the
@@ -115,10 +162,10 @@ function createStore(sid: string, ws: RelayWs) {
             reads.attempts = 0;
           }
           if (!incomplete(id)) queue.delete(id);
-          else if (reads.attempts <= 1) retryTimer ??= setTimeout(retryAfterFlush, 1000);
+          else if (reads.attempts <= 1) retrySoon(id);
         }
-        if (prior?.model !== value.model || prior?.effort !== value.effort) {
-          listeners.get(id)?.forEach((_, notify) => notify());
+        if (!prior || prior.starting || prior.unsupported || prior.model !== value.model || prior.effort !== value.effort) {
+          active.forEach((_, notify) => notify());
         }
       }
     },
@@ -139,10 +186,10 @@ function createStore(sid: string, ws: RelayWs) {
 
 const AgentSettingsContext = createContext<ReturnType<typeof createStore> | null>(null);
 
-export function AgentSettingsProvider({ sid, ws, listener, children }: {
-  sid: string | null; ws: RelayWs | null; listener: RefObject<Listener | null>; children: ReactNode;
+export function AgentSettingsProvider({ sid, ws, claude, listener, children }: {
+  sid: string | null; ws: RelayWs | null; claude: boolean; listener: RefObject<Listener | null>; children: ReactNode;
 }) {
-  const store = useMemo(() => sid && ws ? createStore(sid, ws) : null, [sid, ws]);
+  const store = useMemo(() => sid && ws ? createStore(sid, ws, claude) : null, [sid, ws, claude]);
   useLayoutEffect(() => {
     if (!store) return;
     listener.current = store.receive;
@@ -156,8 +203,15 @@ export function WithoutAgentSettings({ children }: { children: ReactNode }) {
   return <AgentSettingsContext.Provider value={null}>{children}</AgentSettingsContext.Provider>;
 }
 
-export function AgentSettingsLabel({ runId, running }: {
-  runId?: string; running?: boolean;
+function claudeModelLabel(model: string) {
+  const match = /^claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(model);
+  if (!match) return model;
+  const [, family, major, minor] = match;
+  return family[0].toUpperCase() + family.slice(1) + " " + major + (minor ? "." + minor : "");
+}
+
+export function AgentSettingsLabel({ runId, running, detail }: {
+  runId?: string; running?: boolean; detail?: boolean;
 }) {
   const store = useContext(AgentSettingsContext);
   const visible = useContext(PanelVisible);
@@ -166,6 +220,22 @@ export function AgentSettingsLabel({ runId, running }: {
   [runId, visible, store, running]);
   const value = useSyncExternalStore(subscribe,
     () => runId ? store?.get(runId) : undefined, () => undefined);
+  if (!store || !runId) return null;
+  if (value?.unsupported) {
+    return detail ? <span className="agent-settings">设备版本过旧，请更新</span> : null;
+  }
+  if (store.claude) {
+    const { model, effort } = value ?? {};
+    if (!model && !effort) {
+      if (running && (!value || value.starting)) return <span className="agent-settings">正在启动…</span>;
+      if (!detail) return null;
+      return <span className="agent-settings">{!value || running ? "正在确认配置…" : "执行配置未记录"}</span>;
+    }
+    return <span className="agent-settings">
+      {model && <span title={model}>{claudeModelLabel(model)}</span>}
+      {effort && <span>{effort}</span>}
+    </span>;
+  }
   return <span className="agent-settings">
     <span title={value?.model ?? undefined}>{value?.model || "模型未知"}</span>
     <span>{value?.effort || "强度未知"}</span>

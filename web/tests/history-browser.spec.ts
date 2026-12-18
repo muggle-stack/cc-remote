@@ -7231,11 +7231,12 @@ for (const engine of ["claude", "codex"] as const) {
       request_id: String(reads()[0].request_id), items: {
         [key]: { model: "sonnet-5-5", effort: "high" }, "agent-two": { model: "gpt-6" } } };
     relay.emit({ ...reply, session_id: "other" });
-    await expect(labels.first()).toContainText("模型未知");
+    await expect(labels.first()).toContainText(engine === "claude" ? "正在启动" : "模型未知");
     relay.emit(reply);
     await expect(labels.first()).toContainText("sonnet-5-5");
     await expect(labels.first()).toContainText("high");
-    await expect(labels.last()).toContainText("强度未知");
+    if (engine === "claude") await expect(labels.last()).toHaveText("gpt-6");
+    else await expect(labels.last()).toContainText("强度未知");
     await expect(labels.last()).not.toContainText("low");
     relay.emit({ type: "background_process_sync", sid, items: [
       { item_id: key, kind: "agent", status: "running", title: "检查历史" }] });
@@ -7244,9 +7245,104 @@ for (const engine of ["claude", "codex"] as const) {
     await expect(panel.locator(".agent-settings")).toContainText("sonnet-5-5");
     await panel.getByText("检查历史", { exact: true }).click();
     await expect(page.locator(".agent-detail-heading .agent-settings")).toContainText("high");
-    expect(reads()).toHaveLength(1);
+    expect(reads().filter(read => (read.run_ids as string[]).includes(key))).toHaveLength(1);
   });
 }
+
+test("Claude agent settings follow the first reply, tolerate a late row and isolate model switches", async ({ page }) => {
+  await page.clock.install();
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", model = "claude-sonnet-5-5";
+  const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+  const reply = (i: number, items: Record<string, { model: string; effort?: string }>) =>
+    relay.emit({ type: "agent_settings", session_id: sid, request_id: String(reads()[i].request_id), items });
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "检查子代理" });
+  for (const id of ["one", "two"]) relay.emit({ type: "process", sid, turn_id: "parent",
+    item_id: id, kind: "agent", title: id, phase: "start", status: "running",
+    input: { agent_run_id: id, model: "requested", effort: "max" } });
+  const cards = page.locator(".thread .process-agent-card");
+  await expect(cards).toHaveCount(2);
+  await expect.poll(() => reads().length).toBe(1);
+  reply(0, { two: { model: "claude-opus-5-5", effort: "low" } });
+  await expect(cards.last()).toContainText("Opus 5.5");
+  await expect(cards.first()).toContainText("正在启动");
+  await expect(cards.first()).not.toContainText(/requested|max|未知/);
+  reply(0, { one: { model } });
+  await expect(cards.first()).toContainText("Sonnet 5.5");
+  await expect(cards.first().locator(".agent-settings span")).toHaveAttribute("title", model);
+  await expect(cards.last()).toContainText("low");
+  await page.clock.fastForward(1200);
+  await expect.poll(() => reads().length).toBe(2);
+  expect(reads()[1].run_ids).toEqual(["one"]);
+  reply(1, { one: { model, effort: "high" } });
+  await expect(cards.first()).toContainText("high");
+  reply(0, { one: { model: "stale" } });
+  await page.clock.fastForward(16_000);
+  await expect.poll(() => reads().length).toBe(3);
+  const two = { model: "claude-opus-5-5", effort: "low" };
+  reply(2, { one: { model }, two });
+  await page.clock.fastForward(1200);
+  await expect.poll(() => reads().length).toBe(4);
+  await expect(cards.first()).toContainText("high");
+  reply(3, { one: { model, effort: "high" } });
+  reply(3, { one: { model: "claude-haiku-4-5-20251001" } });
+  await expect(cards.first()).toContainText("Haiku 4.5");
+  await expect(cards.first()).not.toContainText(/high|未知/);
+  await expect(cards.last()).toContainText("low");
+  expect(relay.commands.some(c => c.type === "get_agent_detail")).toBe(false);
+});
+
+test("Claude agent settings recheck an unchanged launch model on a late first reply", async ({ page }) => {
+  await page.clock.install();
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", model = "claude-sonnet-5-5";
+  const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "后台任务" });
+  relay.emit({ type: "process", sid, turn_id: "parent", item_id: "child",
+    kind: "agent", title: "核对任务", phase: "start", status: "running" });
+  const reply = (effort?: string) => relay.emit({ type: "agent_settings", session_id: sid,
+    request_id: String(reads().at(-1)!.request_id), items: { child: { model, effort } } });
+  const label = page.locator(".thread .agent-settings");
+  await expect.poll(() => reads().length).toBe(1);
+  reply();
+  await expect(label).toHaveText("Sonnet 5.5");
+  await page.clock.fastForward(1200);
+  await expect.poll(() => reads().length).toBe(2);
+  reply();
+  await page.clock.fastForward(4000);
+  expect(reads()).toHaveLength(2);
+  // The first assistant message can confirm the same model several seconds later.
+  reply();
+  await page.clock.fastForward(1200);
+  await expect.poll(() => reads().length).toBe(3);
+  reply("high");
+  await expect(label).toContainText("high");
+});
+
+test("Claude agent settings explain legacy devices only in details and stop polling", async ({ page }) => {
+  await page.clock.install();
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent";
+  const reads = () => relay.commands.filter(c => c.type === "get_agent_settings");
+  relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "历史任务" });
+  relay.emit({ type: "process", sid, turn_id: "parent", item_id: "old-agent",
+    kind: "agent", title: "核对设备", phase: "start", status: "running" });
+  const card = page.locator(".thread .process-agent-card");
+  await expect.poll(() => reads().length).toBe(1);
+  relay.emit({ type: "agent_settings", session_id: sid, request_id: String(reads()[0].request_id),
+    unsupported: true, items: {} });
+  await expect(card.locator(".agent-settings")).toHaveCount(0);
+  await card.click();
+  await expect(page.locator(".agent-detail-heading")).toContainText("设备版本过旧，请更新");
+  await page.clock.fastForward(32_000);
+  expect(reads()).toHaveLength(1);
+});
 
 test("Codex agent settings finish paged scans beyond the missing-field retry limit", async ({ page }) => {
   await page.clock.install();
@@ -7302,8 +7398,9 @@ test("Claude agent settings retry incomplete final reads and stop after two retr
   };
   relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "检查子代理" });
   children(false);
+  const cards = page.locator(".thread .process-agent-card");
   const labels = page.locator(".thread .agent-settings");
-  await expect(labels).toHaveCount(3);
+  await expect(cards).toHaveCount(3);
   await expect.poll(() => reads().length).toBe(1);
   reply({ late: { model: "sonnet" } });
   await expect(labels.first()).toContainText("sonnet");
@@ -7327,8 +7424,10 @@ test("Claude agent settings retry incomplete final reads and stop after two retr
   await page.clock.fastForward(60_000);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.clock.fastForward(500);
-  await expect(labels.nth(1)).toContainText("模型未知");
+  await expect(cards.nth(1).locator(".agent-settings")).toHaveCount(0);
   expect(reads()).toHaveLength(4);
+  await cards.nth(1).click();
+  await expect(page.locator(".agent-detail-heading")).toContainText("执行配置未记录");
 });
 
 test("Claude agent detail recovers stale revisions and follows its own live status", async ({ page }) => {

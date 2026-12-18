@@ -35,8 +35,9 @@ from claude_agent_sdk.types import (
     UserMessage,
 )
 
-from cc_remote.protocol import Delta, ProcessEvent, ToolUse, TurnEnd, UserMsg
+from cc_remote.protocol import AgentSettings, Delta, ProcessEvent, ToolUse, TurnEnd, UserMsg
 from cc_remote.wrapper import claude_catalog
+from cc_remote.wrapper.agent_settings import observed, result_model
 from cc_remote.wrapper.stream import (
     StreamTranslator,
     _is_agent_task_type,
@@ -127,6 +128,14 @@ def _terminal_status(message: object) -> str | None:
 
 
 @dataclass
+class _SettingsReader:
+    expires: float
+    reply: AgentSettings
+    model: str | None
+    confirmed: bool
+
+
+@dataclass
 class AgentRunProjection:
     run_id: str
     tool_use_id: str
@@ -138,6 +147,10 @@ class AgentRunProjection:
     status: str = "running"
     observed_model: str | None = None
     observed_uuid: str | None = None
+    resolved_model: str | None = None
+    # Only sockets that requested this card may receive model changes. An
+    # ordinary visible-card refresh renews this lease without opening details.
+    settings_readers: dict[str, _SettingsReader] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
     event_chars: int = 0
     through_seq: int = 0
@@ -151,6 +164,31 @@ class AgentRunProjection:
     pending_stream_events: list[dict[str, Any]] = field(default_factory=list)
     last_stream_flush: float | None = None
     quota_notice: str | None = None
+
+    def watch_settings(self, reply: AgentSettings) -> None:
+        if not reply.route_id or not reply.to or self.status != "running":
+            return
+        self.settings_readers.pop(reply.route_id, None)
+        self.settings_readers[reply.route_id] = _SettingsReader(
+            time.monotonic() + 20, reply.model_copy(update={"items": {}}),
+            self.observed_model or self.resolved_model, bool(self.observed_model),
+        )
+        while len(self.settings_readers) > 16:
+            self.settings_readers.pop(next(iter(self.settings_readers)))
+
+    def settings_changes(self) -> list[AgentSettings]:
+        model = self.observed_model or self.resolved_model
+        updates = []
+        now = time.monotonic()
+        for route, reader in tuple(self.settings_readers.items()):
+            if reader.expires <= now or self.status != "running":
+                self.settings_readers.pop(route)
+            # Even when async_launched named this same model, the first
+            # assistant reply is the point at which effort starts to flush.
+            elif model and (model != reader.model or (self.observed_model and not reader.confirmed)):
+                reader.model, reader.confirmed = model, bool(self.observed_model)
+                updates.append(reader.reply.model_copy(update={"items": {self.run_id: observed(model, None)}}))
+        return updates
 
     def ensure_translator(
         self, tool_result_max: int, agent_task_tool_id: Callable[[str], str | None],
@@ -260,12 +298,25 @@ class ClaudeAgentRegistry:
             run.stopping = False
         run.agent_id = agent_id
         if previous_id and previous_id != agent_id:
-            run.observed_model = run.observed_uuid = None
+            run.observed_model = run.observed_uuid = run.resolved_model = None
+            run.settings_readers.clear()
         self.run_by_agent[agent_id] = run.run_id
 
     def task_tool_id(self, task_id: str) -> str | None:
         run = self.runs.get(self.run_by_agent.get(task_id, ""))
         return run.tool_use_id if run is not None else None
+
+    def _observe_result(self, run: AgentRunProjection, result: dict) -> None:
+        self._bind_agent(run, result.get("agentId"))
+        if run.agent_id and run.agent_id == result.get("agentId"):
+            run.resolved_model = result_model(result) or run.resolved_model
+        raw_status = result.get("status")
+        if result.get("isAsync") or str(raw_status).lower() == "async_launched":
+            run.status = "running"
+        else:
+            mapped = _task_status(raw_status)
+            if mapped != "unknown":
+                run.status = mapped
 
     def observe_main(self, message: object) -> tuple[str, ...]:
         """Learn root Agent identities without changing the main translator."""
@@ -283,17 +334,10 @@ class ClaudeAgentRegistry:
                 message.tool_use_result, dict) else {}
             run = self.runs.get(self.run_by_tool.get(tool_id or "", ""))
             if run is not None:
-                self._bind_agent(run, result.get("agentId"))
+                self._observe_result(run, result)
                 title = _short_text(result.get("description"), 1000)
                 if title:
                     run.title = title
-                raw_status = result.get("status")
-                if bool(result.get("isAsync")) or str(raw_status).lower() == "async_launched":
-                    run.status = "running"
-                else:
-                    mapped = _task_status(raw_status)
-                    if mapped != "unknown":
-                        run.status = mapped
                 return (run.run_id,)
         return ()
 
@@ -343,9 +387,10 @@ class ClaudeAgentRegistry:
         self, run: AgentRunProjection, message: object,
     ) -> AgentRoute:
         translator = run.ensure_translator(self.tool_result_max, self.task_tool_id)
+        prior_model = run.observed_model
         if (isinstance(message, AssistantMessage) and not message.error
-                and message.model and message.model != "<synthetic>"):
-            run.observed_model = message.model
+                and (model := observed(message.model, None).model)):
+            run.observed_model = model
             run.observed_uuid = message.uuid
         previous_notice = run.quota_notice
         notice = None
@@ -414,7 +459,8 @@ class ClaudeAgentRegistry:
         public_events = run.pending_stream_events
         run.pending_stream_events = []
         if not public_events:
-            return AgentRoute("detail", run.run_id)
+            touched = (run.run_id,) if prior_model != run.observed_model else ()
+            return AgentRoute("detail", run.run_id, touched_run_ids=touched)
         run.last_stream_flush = now
         seq = run.append(public_events)
         return AgentRoute(
@@ -438,15 +484,7 @@ class ClaudeAgentRegistry:
                 child_tool = _tool_result_id(message)
                 child = self.runs.get(self.run_by_tool.get(child_tool or "", ""))
                 if child is not None:
-                    self._bind_agent(child, result.get("agentId"))
-                    raw_status = result.get("status")
-                    if (bool(result.get("isAsync"))
-                            or str(raw_status).lower() == "async_launched"):
-                        child.status = "running"
-                    else:
-                        mapped = _task_status(raw_status)
-                        if mapped != "unknown":
-                            child.status = mapped
+                    self._observe_result(child, result)
                     touched.append(child.run_id)
             return AgentRoute(
                 route.target, route.run_id, route.events, route.through_seq,
