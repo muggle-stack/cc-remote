@@ -4276,6 +4276,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   : segment ? 0 : deferredProcessCount}
                 detailPending={!!segment && engine === "codex" && deferredProcessCount > 0}
                 detailLoading={t.detailLoading}
+                detailRevision={engine === "codex" ? historyRevision : undefined}
                 quietDetailLoading={activeDetailAnchor?.turnId !== t.id
                   || activeDetailAnchor?.processKey !== group?.id}
                 detailError={segmentDetailError}

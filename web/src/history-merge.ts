@@ -107,6 +107,20 @@ function mergedProcessDetailState(
   if (blocks.some(isPresentableProcessBlock)) return "present";
   const historyState = statedProcessDetailState(history);
   const liveState = statedProcessDetailState(live);
+  // Codex navigation may count an empty reasoning item as a process. Once a
+  // complete closed read proved this exact answer has no process, repeating
+  // that summary must not turn the empty projection into a failed disclosure.
+  const page = live.detailProjection;
+  if (historyState === "present" && history.detailEventCount === 1
+      && live.processDetailState === "none" && live.detailLoaded
+      && page?.liveSnapshot === false && page.segments.length > 0
+      && !page.hasMore && !page.hasNewer && !page.capped
+      && !page.blocks.some(isPresentableProcessBlock)
+      && !live.liveSpillBlocks?.some(isPresentableProcessBlock)
+      && history.done && live.done && sharesExactTurnAlias(history, live)
+      && history.blocks.some(answer => isFinalTextBlock(answer) && answer.done
+        && live.blocks.some(block => isFinalTextBlock(block) && block.done
+          && answer.message_id === block.message_id && answer.text === block.text))) return "none";
   // Exact source emptiness can retire a metadata-only live/cache claim. An
   // accepted steer used to inherit its predecessor's process clock before the
   // native input arrived. Keep real retained process and unread detail pages;
@@ -641,6 +655,62 @@ function blockIdentity(block: Block): string {
     : block.kind === "tool"
       ? `tool:${block.tool_use_id}`
       : `process:${block.item_id}`;
+}
+
+/** A live snapshot can predate every tool in a subsequently closed Codex
+ * segment. Keep the rendered blocks, but let opening the disclosure read
+ * the settled page. The count is only a freshness hint for a live snapshot:
+ * a closed read, a paged projection or a capped window must never loop. */
+export function revalidateClosedDetail(turn: Turn): Turn {
+  const projection = turn.detailProjection;
+  if (!turn.done || !projection?.liveSnapshot || !turn.detailLoaded
+      || turn.detailLoading || turn.processDetailState !== "present"
+      || turn.detailHasMore || turn.detailHasNewer || projection?.capped
+      || projection?.hasMore || projection?.hasNewer) return turn;
+  const seen = new Set<string>();
+  for (const blocks of [turn.blocks, projection?.blocks, turn.liveSpillBlocks]) {
+    for (const block of blocks ?? []) {
+      if (isPresentableProcessBlock(block)) seen.add(blockIdentity(block));
+    }
+  }
+  if (seen.size >= Math.max(1, turn.detailEventCount ?? 0)) return turn;
+  return { ...turn, detailLoaded: false };
+}
+
+/** A task-scoped live replay can land after a steer. Only a completed tool
+ * in the predecessor's source page can prove that the open row's provisional
+ * copy is redundant. Never discard an independently sourced page or a result
+ * with different output. */
+export function reconcileSteeredToolReplay(turns: Turn[], detail: Turn): Turn[] {
+  const task = nativeTaskIdentity(detail);
+  if (!task) return turns;
+  const active = turns.filter(turn => !turn.done && nativeTaskIdentity(turn) === task);
+  if (active.length !== 1) return turns;
+  const [current] = active;
+  const owner = turns.findIndex(turn => sharesExactTurnAlias(turn, detail));
+  if (owner < 0 || owner >= turns.indexOf(current)) return turns;
+  const settled = new Map(detail.blocks.flatMap(block =>
+    block.kind === "tool" && block.done && block.result && !block.background
+      ? [[block.tool_use_id, block] as const] : []));
+  if (!settled.size) return turns;
+  for (const block of current.detailProjection?.blocks ?? []) {
+    if (block.kind === "tool") settled.delete(block.tool_use_id);
+  }
+  const keep = (block: Block) => {
+    if (block.kind !== "tool" || !block.done || block.background) return true;
+    const source = settled.get(block.tool_use_id);
+    const result = block.result;
+    if (!result || !source?.result) return true;
+    return source.message_id !== block.message_id || source.tool !== block.tool
+      || source.output !== block.output || source.diff !== block.diff
+      || (Object.keys(result) as (keyof typeof result)[]).some(key =>
+        result[key] !== source.result?.[key]);
+  };
+  const blocks = current.blocks.filter(keep);
+  const liveSpillBlocks = current.liveSpillBlocks?.filter(keep);
+  if (blocks.length === current.blocks.length
+      && liveSpillBlocks?.length === current.liveSpillBlocks?.length) return turns;
+  return turns.map(turn => turn === current ? { ...turn, blocks, liveSpillBlocks } : turn);
 }
 
 /** Weave two partial timelines around exact shared identities. Source-only
@@ -1288,6 +1358,8 @@ function mergeTurn(
         ? live.durationMs
         : history.durationMs ?? live.durationMs,
     ...processMetadata,
+    ...(processDetailState === "none" && history.processDetailState === "present"
+      ? { detailEventCount: 0 } : {}),
     // Detail is a monotonic, revision-bound local projection. A later summary
     // may legitimately contain no heavyweight blocks; it must not erase pages
     // which the user already expanded in this same revision.
@@ -1304,6 +1376,7 @@ function mergeTurn(
       || (live.detailLoaded || history.detailLoaded)
         && (hasLoadedDetailPayload || !hasDeferredTurnDetail(history))),
     detailLoading: live.detailLoading ?? history.detailLoading,
+    detailRequestedLive: live.detailRequestedLive ?? history.detailRequestedLive,
     detailError: processDetailState === "none" && processMetadata.detailReasons.length === 0
       ? undefined : live.detailError ?? history.detailError,
     detailResetPending:
@@ -1673,7 +1746,7 @@ export function installAuthoritativeTurnDetailPage(
     summary, detail, processBlocks);
   const exactEmptyDetail = summary.done && detail.done
     && sharesExactTurnAlias(summary, detail) && !hasMore && !hasNewer
-    && !detailProjection?.capped
+    && !detailProjection?.capped && !detailProjection?.liveSnapshot
     && !processBlocks.some(isPresentableProcessBlock)
     && !summary.blocks.some(isPresentableProcessBlock)
     && !summary.liveSpillBlocks?.some(isPresentableProcessBlock)

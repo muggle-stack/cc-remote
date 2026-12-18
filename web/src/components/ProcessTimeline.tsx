@@ -717,7 +717,7 @@ function isPayloadFreeUnfinishedCommandShell(block: Block): boolean {
 
 export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcome, problem, durationMs, startTs, doneTs, onOpenFile,
   totalCount, deferredCount = 0, detailPending = false, detailLoading = false,
-  quietDetailLoading = false, detailError, onLoadDetail,
+  quietDetailLoading = false, detailError, detailRevision, onLoadDetail,
   onRetryDetail,
   canLoadEarlier = false, canLoadNewer = false,
   onLoadEarlier, onLoadNewer,
@@ -748,6 +748,7 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   detailPending?: boolean;
   detailLoading?: boolean;
   quietDetailLoading?: boolean;
+  detailRevision?: string | null;
   detailError?: string | null;
   onLoadDetail?: (automatic?: boolean) => boolean | void;
   onRetryDetail?: () => boolean | void;
@@ -833,7 +834,8 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   const [localDetailError, setLocalDetailError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const manuallyToggled = useRef(false);
-  const detailAttempt = useRef<{ turn?: string; requested: boolean }>({ requested: false });
+  const detailKey = JSON.stringify([historyTurnId, detailRevision]);
+  const detailAttempt = useRef<{ key?: string; requested: boolean }>({ requested: false });
   const tapGuard = useRef(new PointerTapGuard());
   const interaction = useProcessInteraction(onInteractionStart, onInteractionEnd);
 
@@ -862,19 +864,22 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
     // A restored/default-open disclosure needs the same request as a click.
     // One attempt per opening prevents rerenders, StrictMode and failed loads
     // from starting a retry loop. Explicit Retry remains available.
-    if (detailAttempt.current.turn !== historyTurnId || !open || !needsAuthoritativeDetail) {
-      detailAttempt.current = { turn: historyTurnId, requested: false };
+    if (detailAttempt.current.key !== detailKey || !open || !needsAuthoritativeDetail) {
+      detailAttempt.current = { key: detailKey, requested: false };
+      if (localDetailError) setLocalDetailError(null);
     }
     if (!open || !needsAuthoritativeDetail) return;
     if (detailLoading) {
-      detailAttempt.current.requested = true;
+      // The previous revision's loading bit can outlive its request for one
+      // render. Only consume a Codex attempt when we actually start that read.
+      if (detailRevision == null) detailAttempt.current.requested = true;
       return;
     }
     if (detailAttempt.current.requested || detailError || localDetailError || !onLoadDetail) return;
     detailAttempt.current.requested = true;
     if (onLoadDetail(true) === false) setLocalDetailError(DETAIL_REQUEST_ERROR);
   }, [open, needsAuthoritativeDetail, detailLoading, detailError, localDetailError,
-    onLoadDetail, historyTurnId]);
+    onLoadDetail, detailKey, detailRevision]);
 
   const hasDeferredOnly = timelineItems.length === 0 && needsAuthoritativeDetail;
   const waitingForContent = timelineItems.length === 0
@@ -922,7 +927,7 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
     ? rawElapsed : null;
   const requestDetail = (load = onLoadDetail) => {
     if (!load) return;
-    detailAttempt.current = { turn: historyTurnId, requested: true };
+    detailAttempt.current = { key: detailKey, requested: true };
     setLocalDetailError(null);
     if (load() === false) {
       setLocalDetailError(DETAIL_REQUEST_ERROR);

@@ -3627,13 +3627,40 @@ export default function App() {
             }
           }
           if (msg.type === "turn_detail") {
-            const detailTargets =
-              historyDetailRequestsRef.current.completeAll(msg);
-            if (detailTargets.length === 0) return;
             const retryKey = [
               "detail", msg.session_id, msg.revision, msg.turn_id,
               msg.before ?? "",
             ].join("\u0000");
+            const coordinator = historyDetailRequestsRef.current;
+            // A steer can advance the history revision before its summary
+            // arrives. Keep the original request pending through bounded
+            // retries so we don't flash an error or start a parallel read.
+            const retryLive = msg.authoritative === false && !msg.reset_required
+              && msg.before == null && engineRef.current === "codex"
+              && stateRef.current.focusedSid === msg.session_id
+              && stateRef.current.runtimes[msg.session_id]?.historyRevision === msg.revision
+              ? coordinator.pendingRuntimeRead(msg) : null;
+            if (retryLive && recoverableReads.retry(retryKey, () => {
+              if (cancelled || !retryLive()) return;
+              const current = stateRef.current;
+              const runtime = current.runtimes[msg.session_id];
+              const valid = current.focusedSid === msg.session_id
+                && runtime?.historyRevision === msg.revision && !runtime.historyInvalidated
+                && runtime.turns.some(t => canonicalTurnId(t) === msg.turn_id && t.detailLoading);
+              if (valid && ws.sendGetTurnDetail(msg.session_id, msg.turn_id, msg.revision)) return;
+              recoverableReads.complete(retryKey);
+              for (const context of coordinator.completeAll(msg)) {
+                dispatch({ type: "history_detail_cancelled", context });
+              }
+              if (valid) dispatch({ type: "event", event: msg, ownership });
+            })) {
+              if (msg.error === "会话历史已更新，请重新展开该轮") {
+                requestHistory(msg.session_id, undefined, HISTORY_INITIAL_PAGE);
+              }
+              return;
+            }
+            const detailTargets = coordinator.completeAll(msg);
+            if (detailTargets.length === 0) return;
             const activeDetailTargets = (
               targets: readonly HistoryDetailRequestContext[],
               retrying = false,
@@ -3769,6 +3796,7 @@ export default function App() {
                 return;
               }
               releaseDetailFailure(detailTargets);
+              if (retryLive) return; // The bounded retry cycle was exhausted.
               recoverableReads.retry(retryKey, () => {
                 if (cancelled) return;
                 if (stateRef.current.focusedSid !== msg.session_id) return;
