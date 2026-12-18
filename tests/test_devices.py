@@ -223,7 +223,8 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
 
                 browser.send_text(serialize(GetAgentSettings(
                     session_id="session", request_id="labels", run_ids=["agent"])))
-                assert browser.receive_json()["items"] == {}
+                settings = browser.receive_json()
+                assert settings["items"] == {} and settings["unsupported"] is True
                 browser.send_text(serialize(GetTurnNavigation(
                     session_id="session", request_id="index", revision="rev", before="head")))
                 unavailable = deserialize(browser.receive_text())

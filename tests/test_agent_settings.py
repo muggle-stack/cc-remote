@@ -4,7 +4,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
-from claude_agent_sdk.types import AssistantMessage, TextBlock
+from claude_agent_sdk.types import AssistantMessage, TextBlock, ToolResultBlock, ToolUseBlock, UserMessage
 
 from cc_remote.protocol import GetAgentSettings, deserialize, serialize
 from cc_remote.wrapper import codex_agent_activity
@@ -49,6 +49,99 @@ def test_claude_batch_takes_effective_pair_from_same_child_row(tmp_path):
     result = claude_settings("session", str(tmp_path / "session.jsonl"), {key},
                              {key: ("new", "unflushed", "one")})
     assert result[key].model_dump() == {"model": "new", "effort": None}
+
+
+def agent_result(child="one", tool="tool-1", **info):
+    return {
+        "type": "user", "sessionId": "session", "isSidechain": False,
+        "message": {"content": [{"type": "tool_result", "tool_use_id": tool}]},
+        "toolUseResult": {"status": "completed", "agentId": child, **info},
+    }
+
+
+def test_claude_missing_sidecar_uses_native_ids_not_dispatch_or_sibling(tmp_path):
+    path = tmp_path / "session.jsonl"
+    key = claude_child(tmp_path, "one", "tool-1",
+                       {"message": {"model": "actual"}, "effort": "low"},
+                       {"message": {"model": "noise"}, "isApiErrorMessage": True},
+                       {"message": {"model": "noise"}, "isMeta": True})
+    (tmp_path / "session/subagents/agent-one.meta.json").unlink()
+    assert not claude_settings("session", str(path), {key}, {})
+    live = {key: ("actual", "last", "one")}
+    assert claude_settings("session", str(path), {key}, live)[key].effort == "low"
+    second = public_agent_run_id("tool-2")
+    third = public_agent_run_id("tool-3")
+    rows = [
+        agent_result(resolvedModel="initial", effort="high"),
+        agent_result("two", "tool-2", resolvedModel="first", modelsUsed=["first", "last"]),
+        agent_result("three", "tool-3", status="async_launched", resolvedModel="background"),
+        dict(agent_result("other"), sessionId="other"),
+        dict(agent_result("other"), isSidechain=True),
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = claude_settings("session", str(path), {key, second, third}, {})
+    assert result[key].model_dump() == {"model": "actual", "effort": "low"}
+    assert result[second].model_dump() == {"model": "last", "effort": None}
+    assert result[third].model == "background"
+    # A tool's ambiguous agent binding must not pick either file.
+    with path.open("a") as stream:
+        stream.write(json.dumps(agent_result("conflict", resolvedModel="fake")) + "\n")
+    assert not claude_settings("session", str(path), {key}, {})
+
+
+def test_claude_parent_lookup_bounded_and_conflicting_identity_rejected(tmp_path):
+    path = tmp_path / "session.jsonl"
+    key = public_agent_run_id("tool-1")
+    result = agent_result(resolvedModel="actual")
+    path.write_text(json.dumps(result) + "\n" + "x" * (513 * 1024) + "\n")
+    assert not claude_settings("session", str(path), {key}, {})
+    path.write_text(json.dumps(result) + "\n")
+    assert not claude_settings("session", str(path), {key}, {key: (None, None, "foreign")})
+    claude_child(tmp_path, "one", "other-tool", {"message": {"model": "other"}})
+    assert not claude_settings("session", str(path), {key}, {})
+    result["message"]["content"].append({"type": "tool_result", "tool_use_id": "tool-2"})
+    result["toolUseResult"]["agentId"] = "two"
+    path.write_text(json.dumps(result) + "\n")
+    assert not claude_settings("session", str(path), {key}, {})
+
+
+@pytest.mark.asyncio
+async def test_claude_card_gets_socket_scoped_model_changes_without_subscribing_to_text(monkeypatch):
+    machine, transport = _mk_machine()
+    ctx = _mk_ctx("session", "session")
+    machine.sessions[ctx.key] = ctx
+    registry = ctx.claude_agents = ClaudeAgentRegistry(64000)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+    key = public_agent_run_id("child")
+    registry.route(AssistantMessage(content=[ToolUseBlock(
+        id="child", name="Agent", input={"model": "requested", "effort": "high"})], model="parent"))
+    cmd = GetAgentSettings(session_id=ctx.key, client_id="browser", request_id="one", run_ids=[key],
+                           owner_id="account", route_id="socket")
+    assert not (await machine._handle_get_agent_settings(cmd)).items
+    cmd.request_id = "two"
+    await machine._handle_get_agent_settings(cmd)
+    transport.sent.clear()
+
+    async def send(msg):
+        await machine._publish_claude_agent_route(ctx, registry.route(msg))
+
+    await send(UserMessage(content=[ToolResultBlock(tool_use_id="child", content="ok")],
+                           tool_use_result={"agentId": "private-agent", "status": "async_launched",
+                                            "resolvedModel": "launched"}))
+    for model in ("launched", "<synthetic>", "launched", "switched"):
+        await send(AssistantMessage(content=[TextBlock(text="PRIVATE")],
+                                    model=model, parent_tool_use_id="child"))
+    assert [m.items[key].model for m in transport.sent] == ["launched", "launched", "switched"]
+    for m in transport.sent:
+        assert (m.request_id, m.to, m.route_id, m.owner_id) == ("two", "browser", "socket", "account")
+        assert m.items[key].effort is None
+        assert "PRIVATE" not in serialize(m) and "private-agent" not in serialize(m)
+        assert "unsupported" not in serialize(m)
+    run = registry.snapshot(key)
+    assert not run.subscribers
+    run.settings_readers["socket"].expires = 0
+    await send(AssistantMessage(content=[], model="later", parent_tool_use_id="child"))
+    assert not run.settings_readers and len(transport.sent) == 3
 
 
 @pytest.mark.asyncio
