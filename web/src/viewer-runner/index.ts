@@ -6,6 +6,33 @@ import { installImages } from "./images";
 import { installMedia } from "./media";
 import { installViewerZoom } from "../viewer-zoom";
 
+function clickedHref(event: MouseEvent) {
+  if (!(event.target instanceof Element)) return;
+  return event.target.closest("a[href]")?.getAttribute("href")?.trim();
+}
+
+function fragmentTarget(name: string) {
+  return document.getElementById(name)
+    ?? Array.from(document.getElementsByName(name)).find(node => node instanceof HTMLAnchorElement);
+}
+
+// Native fragment links resolve against the virtual resource base. Even changing
+// location.hash can reload the sandbox in WebKit, so scroll the existing DOM.
+function followFragment(event: MouseEvent) {
+  if (event.defaultPrevented) return;
+  const href = clickedHref(event);
+  if (!href?.startsWith("#")) return;
+  event.preventDefault();
+  let name = href.slice(1);
+  let target = name ? fragmentTarget(name) : undefined;
+  if (!target && name.includes("%")) {
+    try { name = decodeURIComponent(name); } catch { return; }
+    target = fragmentTarget(name);
+  }
+  if (target) target.scrollIntoView();
+  else if (!name || name.toLowerCase() === "top") window.scrollTo(0, 0);
+}
+
 const id = /^\/__cc_viewer\/bridge\/([a-f0-9]{32})$/.exec(location.pathname)?.[1];
 let opaque = false;
 try { opaque = parent !== window && !parent.document; } catch { opaque = true; }
@@ -59,11 +86,13 @@ if (id && parent !== window && opaque) {
       // Navigation/form submission is outside the static-preview contract.
       document.addEventListener("submit", (event) => { event.preventDefault(); report("远程预览不支持表单提交。"); }, true);
       document.addEventListener("click", (event) => {
-        const link = (event.target as Element | null)?.closest?.("a[href]");
-        if (link && !link.getAttribute("href")?.startsWith("#")) {
+        const href = clickedHref(event);
+        if (href !== undefined && !href.startsWith("#")) {
           event.preventDefault(); report("远程预览暂不支持页面跳转，请从预览列表打开页面。");
         }
       }, true);
+      // Handle fragments on bubble so page controls can cancel their own links.
+      window.addEventListener("click", followFragment);
       for (const item of scripts) {
         await new Promise<void>((resolve, reject) => {
           const script = document.createElement("script");

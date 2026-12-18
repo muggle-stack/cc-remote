@@ -167,6 +167,48 @@ test("Bridge reports a stale runner immediately and reconnects with the current 
   await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
 });
 
+test("Bridge keeps fragment links inside the current page", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge uses a virtual base URL.");
+  const requests: string[] = [];
+  await page.route("https://cc-remote-viewer.invalid/**", route => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.getByRole("button", { name: "显示页面产物" }).click();
+  await page.getByRole("button", { name: "查看页面", exact: true }).click();
+  const frame = page.frameLocator(".viewer-stage iframe");
+  await expect(frame.locator("#status")).toContainText("模型已加载", { timeout: 20000 });
+  await frame.locator("body").evaluate(body => {
+    body.insertAdjacentHTML("afterbegin", `
+      <nav style="height:150vh">
+        <a href="#trace"><b>回放</b></a>
+        <a href="#%E7%AB%A0%E8%8A%82%3A1">目录</a>
+        <a href="#unknown%">无效</a>
+        <a href="#trace" id="custom">自定义</a>
+        <a href="other.html#trace">跨页</a>
+      </nav>
+      <section style="height:150vh"><a id="trace" href="#">回顶部</a></section>
+      <section style="height:150vh"><a name="章节:1" href="#top">开头</a></section>`);
+    document.getElementById("custom")!.onclick = event => event.preventDefault();
+  });
+  await frame.locator("nav b").click();
+  await expect(frame.locator("#trace")).toBeInViewport();
+  await frame.locator("#trace").click();
+  await expect(frame.locator("nav b")).toBeInViewport();
+  await frame.getByText("目录", { exact: true }).press("Enter");
+  await expect(frame.locator('[name="章节:1"]')).toBeInViewport();
+  await frame.getByText("开头", { exact: true }).click();
+  await expect(frame.locator("nav b")).toBeInViewport();
+  await frame.getByText("无效", { exact: true }).click();
+  await frame.locator("#custom").click();
+  expect(await frame.locator("body").evaluate(() => [scrollY, location.hash])).toEqual([0, ""]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  await frame.getByText("跨页", { exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("远程预览暂不支持页面跳转");
+  expect(requests).toEqual([]);
+});
+
 test("Bridge loads images assigned by the page and honors src changes during a read", async ({ page }) => {
   test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge image transport.");
   await page.getByRole("button", { name: "打开远程预览" }).click();
