@@ -11934,6 +11934,27 @@ test("HTML preview opens interactive by default and stays isolated under product
   );
 });
 
+test("local Markdown file links recover a repeated path with an extra slash in saved replies", async ({ page }) => {
+  const path = "/Users/dev/project/demo.html";
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "design", prompt: "设计稿", done: true,
+    blocks: [{ kind: "text", message_id: "design-answer", channel: "final", done: true,
+      text: `**[打开页面]( ${path})**\n\n- [demo.html](/${path})` }],
+  }] });
+  await page.goto("/");
+  const links = page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true });
+  await expect(links).toHaveCount(2);
+  const requests = () => relay.commands.filter(command => command.type === "get_file_preview");
+  expect(requests()).toHaveLength(0);
+  await links.filter({ hasText: "demo.html" }).click();
+  await expect.poll(requests).toHaveLength(1);
+  expect(requests()[0]).toMatchObject({ path, sid: "layout-parent" });
+  const content = "<h1>预览成功</h1>";
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(requests()[0].request_id),
+    path, format: "html", content, data: Buffer.from(content).toString("base64"), size: Buffer.byteLength(content) });
+  await expect(page.frameLocator('iframe[title="HTML 交互预览"]').getByRole("heading")).toHaveText("预览成功");
+});
+
 test("HTML preview fits local resources in the frame and downloads the original bytes", async ({ page }) => {
   const path = "/tmp/layout/deck.html";
   const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
