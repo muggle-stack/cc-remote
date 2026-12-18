@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import json
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -16,10 +18,19 @@ from cc_remote.viewer import (
     CHUNK_SIZE, MAX_REQUESTS, PULL_WINDOW, REQUEST_ID_RE, load_sites, open_resource,
     resource_headers,
 )
-from cc_remote.viewer_pages import locate_pages, verify_page
 from cc_remote.wrapper.session_artifacts import ArtifactStorageFull
+from cc_remote.wrapper.viewer_probe import ProbeBusy, probe_pages, resource_sites
 
 log = logger("cc_remote.wrapper.viewer")
+
+# Streaming uses live, authorized file handles. Keep these reads off the
+# default executor used by asyncio DNS, even on small machines. Discovery
+# and verification have their own killable workers in viewer_probe.
+_FILE_IO = ThreadPoolExecutor(max_workers=MAX_REQUESTS, thread_name_prefix="viewer-file")
+
+
+async def _file_io(func, /, *args):
+    return await asyncio.get_running_loop().run_in_executor(_FILE_IO, copy_context().run, func, *args)
 
 
 class ViewerTransport:
@@ -38,14 +49,13 @@ class ViewerTransport:
         self.media_uploads = media_uploads
 
     def resource_sites(self):
-        manual = load_sites(self.registry)
-        return {**(self.home_pages.sites() if self.home_pages else {}), **manual}
+        return resource_sites(self.registry, self.home_pages)
 
     async def run(self) -> None:
         backoff = 1
         while True:
             try:
-                sites = await asyncio.to_thread(load_sites, self.registry)
+                sites = await _file_io(load_sites, self.registry)
                 if (not sites and self.session_pages is None and self.media_previews is None
                         and self.file_preview is None and self.media_uploads is None):
                     await asyncio.sleep(5)
@@ -87,10 +97,10 @@ class ViewerTransport:
                     if self.media_uploads is not None and loop.time() >= next_upload_prune:
                         next_upload_prune = loop.time() + 3600
                         try:
-                            await asyncio.to_thread(lambda: self.media_uploads().prune())
+                            await _file_io(lambda: self.media_uploads().prune())
                         except Exception:
                             log.warning("expired media upload cleanup unavailable")
-                    current = await asyncio.to_thread(load_sites, self.registry)
+                    current = await _file_io(load_sites, self.registry)
                     public = [site.public() for site in current.values()]
                     if public != previous:
                         await send({"type": "catalog", "sites": public})
@@ -111,28 +121,14 @@ class ViewerTransport:
                     if (set(payload) != {"paths"} or not isinstance(paths, list)
                             or len(paths) > 16 or any(not isinstance(p, str) or len(p) > 4096 for p in paths)):
                         raise ValueError("invalid candidates")
-                    locate = self.home_pages.locate if self.home_pages else locate_pages
-                    result = await asyncio.to_thread(locate, self.registry, paths)
+                    result = await probe_pages(self.registry, self.home_pages, action, paths)
                 elif action == "verify":
                     entries = payload.get("entries")
                     if set(payload) != {"entries"} or not isinstance(entries, list) or len(entries) > 32:
                         raise ValueError("invalid entries")
-                    def verify():
-                        sites = self.resource_sites()
-                        values = []
-                        for entry in entries:
-                            if not isinstance(entry, dict) or set(entry) != {"site_id", "entry"}:
-                                raise ValueError("invalid entry")
-                            site = sites.get(entry["site_id"])
-                            if site is None:
-                                continue
-                            try:
-                                values.append({**verify_page(site, entry["entry"]),
-                                               "publication": site.public()})
-                            except (OSError, ValueError):
-                                continue
-                        return values
-                    result = await asyncio.to_thread(verify)
+                    if any(not isinstance(e, dict) or set(e) != {"site_id", "entry"} for e in entries):
+                        raise ValueError("invalid entry")
+                    result = await probe_pages(self.registry, self.home_pages, action, entries)
                 elif action == "session" and self.session_pages is not None:
                     result = await self.session_pages(payload)
                 elif action == "media_upload" and self.media_uploads is not None:
@@ -154,12 +150,14 @@ class ViewerTransport:
                 await send({"type": "metadata", "request_id": message["request_id"], "result": result})
             except asyncio.CancelledError:
                 raise
+            except ProbeBusy:
+                await send({"type": "metadata", "request_id": message["request_id"], "error": "viewer_busy"})
             except Exception:
                 await send({"type": "metadata", "request_id": message["request_id"], "error": "page_request_failed"})
 
         async def upload_result(operation):
             try:
-                return await asyncio.to_thread(operation)
+                return await _file_io(operation)
             except ArtifactStorageFull:
                 return {"error": "capacity"}
             except FileNotFoundError:
@@ -194,7 +192,7 @@ class ViewerTransport:
                         uploaded_media = True
                         open_args = (lambda: self.media_uploads().open(media_id, owner_id),)
                 else:
-                    sites = await asyncio.to_thread(self.resource_sites)
+                    sites = await _file_io(self.resource_sites)
                     site = sites.get(message.get("site_id"))
                     if site is None or message.get("revision") != site.revision:
                         raise PermissionError("publication changed")
@@ -207,11 +205,11 @@ class ViewerTransport:
                                or not isinstance(v, str) or len(v) > 256
                                for k, v in headers.items())):
                     raise ValueError("invalid headers")
-                opening = asyncio.create_task(asyncio.to_thread(*open_args))
+                opening = asyncio.create_task(_file_io(*open_args))
                 try:
                     stream, info, mime = await asyncio.shield(opening)
                 except asyncio.CancelledError:
-                    # to_thread cannot cancel an OS open; collect and close its
+                    # Cancelling the awaiter cannot stop an OS open. Close its
                     # eventual FD rather than leaking one on every closed tab.
                     try:
                         abandoned, _, _ = await opening
@@ -231,10 +229,10 @@ class ViewerTransport:
                     # Removal / configuration change revokes even an ongoing download.
                     if media and not uploaded_media:
                         await self.media_previews.check_remote(media_id, owner_id)
-                        await asyncio.to_thread(self.media_previews.validate,
+                        await _file_io(self.media_previews.validate,
                             media_id, owner_id, stream)
                     elif not media:
-                        current = (await asyncio.to_thread(self.resource_sites)).get(site.id)
+                        current = (await _file_io(self.resource_sites)).get(site.id)
                         if current is None or current.revision != site.revision:
                             raise PermissionError("publication revoked")
                     def read_chunk():
@@ -244,7 +242,7 @@ class ViewerTransport:
                                 or uploaded_media and now.st_nlink != 1):
                             raise OSError("resource changed during transfer")
                         return stream.read(min(CHUNK_SIZE, remaining))
-                    chunk = await asyncio.to_thread(read_chunk)
+                    chunk = await _file_io(read_chunk)
                     if remaining and not chunk:
                         raise OSError("resource truncated")
                     await send(bytes.fromhex(request_id) + chunk)
