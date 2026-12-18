@@ -1,3 +1,4 @@
+import { conversationTurns, visibleMediaPrompt } from "./history-summary";
 import type { Engine } from "./protocol";
 import {
   acceptanceKindFor, canSubmitSteer, pendingAcceptanceIds,
@@ -4608,27 +4609,7 @@ function reduceEvent(
       }
       const built = scratch.runtimes[sid] ?? createRuntime();
       if (e.detail === "summary" && Array.isArray(e.turns)) {
-        built.turns = e.turns.map((turn) => ({
-          ...turn,
-          fileChangesTurnId: turn.fileChanges ? turn.id : undefined,
-          clientMsgId: turn.clientMsgId ?? undefined,
-          blocks: turn.blocks as Turn["blocks"],
-          forkPointId: turn.forkPointId ?? undefined,
-          checkpointId: turn.checkpointId ?? undefined,
-          interrupted: turn.interrupted ?? undefined,
-          error: turn.error ?? undefined,
-          images: turn.images ?? undefined,
-          imageRefs: turn.imageRefs ?? undefined,
-          files: turn.files ?? undefined,
-          ts: turn.ts ?? undefined,
-          doneTs: turn.doneTs ?? undefined,
-          durationMs: turn.durationMs ?? undefined,
-          processDetailState: turn.processDetailState ?? undefined,
-          detailReasons: turn.detailReasons
-            ? [...turn.detailReasons] : undefined,
-          processStartedTs: turn.processStartedTs ?? undefined,
-          processDoneTs: turn.processDoneTs ?? undefined,
-        }));
+        built.turns = conversationTurns(e.turns);
       }
       if (e.authoritative === false) {
         const provisional = !e.error && built.turns.length > 0;
@@ -6627,6 +6608,7 @@ function reduceEvent(
       }, true);
     }
     case "user_msg": {
+      const prompt = visibleMediaPrompt(e.prompt);
       const next = patch(state, e.sid, (rt) => {
         // query_queue removal normally precedes the user boundary. This fallback
         // also reconciles a replay gap or an older wrapper which emitted only
@@ -6669,11 +6651,11 @@ function reduceEvent(
         // client clock may drift, so authoritative echo time replaces it.
         const stamp = e.ts ? Math.round(e.ts * 1000) : undefined;
         if (existing) {
-          if (!existing.prompt && e.prompt) existing.prompt = e.prompt;
+          if (!existing.prompt && prompt) existing.prompt = prompt;
           if (e.timed_task) existing.timedTask = e.timed_task;
           if (e.source_thread_id) {
             existing.sourceThreadId = e.source_thread_id;
-            existing.prompt = e.prompt;
+            existing.prompt = prompt;
           }
           if (!existing.images && imgs) existing.images = imgs;
           if (fileMeta) existing.files = fileMeta;
@@ -6690,7 +6672,7 @@ function reduceEvent(
             clientMsgId: e.client_msg_id ?? undefined,
             timedTask: e.timed_task ?? undefined,
             sourceThreadId: e.source_thread_id ?? undefined,
-            prompt: e.prompt,
+            prompt,
             images: imgs,
             files: fileMeta,
             blocks: [],
@@ -6718,6 +6700,7 @@ function reduceEvent(
       return sessions === next.sessions ? next : { ...next, sessions };
     }
     case "turn_steered": {
+      const prompt = visibleMediaPrompt(e.prompt);
       const next = patch(state, e.sid, (rt) => {
         if (rt.pendingLiveBinding
             && (typeof e.seq !== "number"
@@ -6760,10 +6743,10 @@ function reduceEvent(
           }
           // Reliable-command replay can deliver the correlated narrative frame
           // again after reconnect. Other duplicates only refresh metadata.
-          existing.prompt ||= e.prompt;
+          existing.prompt ||= prompt;
           if (e.source_thread_id) {
             existing.sourceThreadId = e.source_thread_id;
-            existing.prompt = e.prompt;
+            existing.prompt = prompt;
           }
           existing.images ??= imgs;
           if (fileMeta) existing.files = fileMeta;
@@ -6801,7 +6784,7 @@ function reduceEvent(
           clientMsgId: e.msg_id,
           liveTaskId: e.turn_id,
           sourceThreadId: e.source_thread_id ?? undefined,
-          prompt: e.prompt,
+          prompt,
           images: imgs,
           files: fileMeta,
           blocks: [],
