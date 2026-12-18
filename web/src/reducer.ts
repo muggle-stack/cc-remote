@@ -167,6 +167,7 @@ export interface PendingQuery {
   replacesRetainedBytes?: number;
   queueError?: string;
   queueWaitReason?: QueuedQueryWaitReason;
+  deliveryUnknown?: boolean;
   failedAt?: number;
 }
 

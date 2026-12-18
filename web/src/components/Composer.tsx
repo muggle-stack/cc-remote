@@ -145,7 +145,7 @@ interface Props {
   editPrompt: string | null;
   onEditConsumed: () => void;
   onRewind?: () => void;
-  onSendQuery: (prompt: string, images?: QueryImg[], files?: QueryFile[]) => boolean;
+  onSendQuery: (prompt: string, images?: QueryImg[], files?: QueryFile[]) => boolean | Promise<boolean>;
   onSteerQuery: (prompt: string, images?: QueryImg[], files?: QueryFile[]) => boolean;
   onInterrupt: () => void;
   onEnqueue: (query: PendingQuery) => boolean;
@@ -223,9 +223,7 @@ export function Composer(p: Props) {
     ...current,
     files: typeof next === "function" ? next(current.files) : next,
   })), [updateDraft]);
-  const clearDraft = useCallback(() => updateDraft(() => ({
-    input: "", images: [], files: [], pastes: [],
-  })), [updateDraft]);
+  const savingQuery = useRef(false);
   // Only the modal pickers live in state now; the "/" command palette is a live
   // popover DERIVED from the composer text (no second input box).
   const [sheetKind, setSheetKind] = useState<"models" | "efforts" | "perms" | null>(null);
@@ -532,7 +530,8 @@ export function Composer(p: Props) {
   }, [dshResult, p.draftKey, updateDraft]);
 
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
-  const submitPrompt = (prompt: string, mode: SendMode = "steer"): boolean => {
+  const submitPrompt = async (prompt: string, mode: SendMode = "steer"): Promise<boolean> => {
+    if (savingQuery.current) return false;
     if (stateSyncing) { flash("正在同步会话状态，草稿已保留"); return false; }
     if (mediaUpload.isImporting()) { flash("请等待附件导入完成"); return false; }
     if (locked) return false;
@@ -550,7 +549,13 @@ export function Composer(p: Props) {
     let accepted: boolean;
     if (!busy) {
       if (!expandedPrompt && !hasAttachments) return false;
-      accepted = p.onSendQuery(expandedPrompt, query.images, query.files);
+      savingQuery.current = true;
+      try {
+        const sent = p.onSendQuery(expandedPrompt, query.images, query.files);
+        accepted = typeof sent === "boolean" ? sent : await sent;
+      } finally {
+        savingQuery.current = false;
+      }
     } else {
       const action = classifyBusySubmit(
         inputState, mode, p.engine ?? "claude",
@@ -570,8 +575,10 @@ export function Composer(p: Props) {
         accepted = action === "enqueue" ? p.onEnqueue(query) : p.onSetPending(query);
       }
     }
-    if (accepted) {
-      clearDraft();
+    if (accepted && p.draftKey === draftKeyRef.current) {
+      // Persistence can finish after the user has started another draft.
+      updateDraft(current => current === draft
+        ? { input: "", images: [], files: [], pastes: [] } : current);
       resetTaHeight();
     }
     return accepted;

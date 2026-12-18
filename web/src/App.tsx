@@ -31,6 +31,7 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { RelayWs, sessionScopeKey, type EventOwnership } from "./ws";
 import { useAntigravityQuota } from "./antigravity-quota";
@@ -39,6 +40,7 @@ import {
   composerContextReadout, readComposerReadout, saveComposerReadout,
 } from "./composer-readout-cache";
 import type { QueryAcceptanceResult } from "./outbox";
+import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-recovery";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
 import { MANUAL_UNREAD_STORAGE } from "./manual-unread-storage";
@@ -566,6 +568,9 @@ export default function App() {
   });
   const [machineId, setMachineId] = useState(
     () => localStorage.getItem(MACHINE_KEY) || "default");
+  const queryRecovery = useMemo(() => new QueryRecovery(JSON.stringify([pinAccount, machineId])),
+    [pinAccount, machineId]);
+  const savedQueries = useSyncExternalStore(queryRecovery.subscribe, queryRecovery.snapshot);
   useEffect(() => { setDirectoryScope(null); setDeleteSession(null); }, [machineId, engine, space]);
   const artifactReadingMemory = useMemo(() => ({
     machineId, entries: new Map<string, ArtifactReadingState>(),
@@ -1520,6 +1525,8 @@ export default function App() {
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
   const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
+  const recoveredQueries = useMemo(() => savedQueries.filter(q => authed && q.sid === visibleParentSid
+    && q.engine === focusedEngine && q.space === space), [savedQueries, authed, visibleParentSid, focusedEngine, space]);
   const devicePreferenceSid = visibleParentSid && !visibleParentSid.startsWith("tmp-")
     && (focusedSession?.engine ?? "claude") === engine
     && (focusedSession?.space ?? "code") === space
@@ -1863,12 +1870,12 @@ export default function App() {
   useEffect(() => {
     setQueuedQueryEditor((current) => (
       current
-      && current.sid !== focusedSid
-      && current.sid !== activeBtwSid
+      && ((current.sid !== focusedSid && current.sid !== activeBtwSid)
+        || (current.deliveryUnknown && !recoveredQueries.some(q => q.msg_id === current.msgId)))
         ? null
         : current
     ));
-  }, [activeBtwSid, focusedSid]);
+  }, [activeBtwSid, focusedSid, recoveredQueries]);
 
   useEffect(() => {
     if (focusedEngine === "claude" && authed && focusedSid && !state.newChat
@@ -2967,7 +2974,13 @@ export default function App() {
       let seeded = { cursors: {} as Record<string, number>,
         generations: {} as Record<string, string>,
         controls: {} as Record<string, SessionControl> };
+      // Install recovery copies before Hello so even the first replayed echo
+      // can settle one. They are deliberately never seeded into the outbox.
+      const restored = queryRecovery.restore().catch(() => {
+        if (!cancelled) dispatch({ type: "command_error", detail: "暂时无法读取本机待确认的消息。" });
+      });
       try { seeded = await import("./cache").then((m) => m.loadAllReplayState(machineId)); } catch { /* best-effort */ }
+      await restored;
       if (cancelled) return;
       const ws = new RelayWs({
         onReloadRequired: webUpdate.check,
@@ -2976,6 +2989,7 @@ export default function App() {
         },
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
+          queryRecovery.observe(msg);
           if (msg.type === "turn_navigation") {
             turnNavigationFrames.current.get(msg.request_id)?.(msg);
             return;
@@ -4619,6 +4633,7 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "conn", connState: s, detail });
           if (s !== "connected") {
+            queryRecovery.disconnect();
             resetGeminiQuota();
             turnFileRequestsRef.current.clear();
             goalApiRef.current?.reset();
@@ -4827,6 +4842,7 @@ export default function App() {
     installBrowseHistoryPage,
     invalidateHistoryPageScopes,
     machineId,
+    queryRecovery,
     persistGoalUiPreferences,
     requestHistory,
     requestGeminiQuota,
@@ -5013,11 +5029,11 @@ export default function App() {
         || isHistoryRecoveryPending(state.historyRecovery, sid)) return;
     let cancelled = false;
     const ws = wsRef.current;
-    import("./cache").then(({ saveSession }) => {
+    import("./cache").then(({ saveSession, cacheableTurns }) => {
       if (cancelled) return;
       const live = ws?.lastSeqFor(sid) || 0;
       saveSession(
-        sid, rt.turns, live, revision,
+        sid, cacheableTurns(rt.turns, rt.acceptanceQuery), live, revision,
         ws?.generationFor(sid),
         rt.control,
         rt.historyHeadKnown && !rt.hasMore && !rt.historyInvalidated,
@@ -5028,7 +5044,7 @@ export default function App() {
     return () => { cancelled = true; };
   }, [
     authed, machineId, ownsDeviceState,
-    focusedSid, rt.turns, rt.ccSessionId, rt.historyRevision, rt.historyContinuityRevision, rt.control,
+    focusedSid, rt.turns, rt.acceptanceQuery, rt.ccSessionId, rt.historyRevision, rt.historyContinuityRevision, rt.control,
     rt.historyHeadKnown, rt.hasMore, rt.historyInvalidated,
     state.historyRecovery,
   ]);
@@ -5716,6 +5732,15 @@ export default function App() {
 
   const cancelQueuedQuery = (sid: string, query: PendingQuery): void => {
     if (!query.msg_id) return;
+    if (query.deliveryUnknown) {
+      const id = query.msg_id;
+      if (window.confirm("删除这条消息在本机保存的文字和附件？这不会撤回已送达的消息。")) {
+        void forgetQuery(id).then(() => queryRecovery.remove(id), () => {
+          dispatch({ type: "command_error", detail: "删除失败，消息仍保存在本机。" });
+        });
+      }
+      return;
+    }
     if (query.queueState !== "failed"
         && !wsRef.current?.sendCancelQueuedQueryTo(sid, query.msg_id)) {
       return;
@@ -5732,6 +5757,7 @@ export default function App() {
     setQueuedQueryEditor({
       sid,
       msgId: query.msg_id,
+      deliveryUnknown: query.deliveryUnknown,
       preview: query.prompt,
       prompt: serverOwned ? null : query.prompt,
       kind: query.queueKind ?? null,
@@ -5801,6 +5827,16 @@ export default function App() {
   const retryQueuedQuery = (): boolean => {
     const current = queuedQueryEditor;
     if (!current || current.saving || current.prompt === null) return false;
+    if (current.deliveryUnknown) {
+      const query = recoveredQueries.find(q => q.msg_id === current.msgId);
+      if (!query?.checked || !canRetrySavedQuery) return false;
+      setQueuedQueryEditor({ ...current, saving: true });
+      void sendComposerQuery(query.prompt, query.images, query.files, query).then(sent => {
+        setQueuedQueryEditor(editor => editor?.msgId !== query.msg_id ? editor
+          : sent ? null : { ...editor, saving: false });
+      });
+      return true;
+    }
     if (current.state === "queued") {
       return updateQueuedQuery(current.prompt);
     }
@@ -5824,7 +5860,7 @@ export default function App() {
     return true;
   };
 
-  const sendQuery = (prompt: string, images?: QueryImg[], files?: QueryFile[]): boolean => {
+  const sendQuery = (prompt: string, images?: QueryImg[], files?: QueryFile[], savedId?: string): boolean => {
     const ws = wsRef.current;
     if (!ws || !focusedSid) return false;
     if (focusedEngine === "codex" && currentCodexComposerState(focusedSid) !== "idle") return false;
@@ -5838,6 +5874,7 @@ export default function App() {
       currentRuntime?.queue.length || currentRuntime?.pendingSend
     );
     if (awaitingAcceptance || hasDeferred) {
+      if (savedId) return false;
       const delivery = awaitingAcceptance
         ? "replace" : "queue";
       const unconfirmed = collectUnconfirmedQueries(
@@ -5860,7 +5897,7 @@ export default function App() {
       }
       return sendDeferredQuery(focusedSid, query, delivery);
     }
-    const msg_id = uuid();
+    const msg_id = savedId ?? uuid();
     if (!ws.sendQueryTo(focusedSid, prompt, msg_id, images, files)) return false;
     const activityMs = Date.now();
     const surfaceKey = `${space}:${engine}`;
@@ -5872,6 +5909,60 @@ export default function App() {
     sessionActivityPendingRef.current.add(focusedSid);
     dispatch({ type: "query_sent", sid: focusedSid, prompt, msg_id, images, files,
       ts: activityMs });
+    return true;
+  };
+  const canRetrySavedQuery = activeDeviceOnline && rt.state === "idle" && !rt.acceptancePending
+    && !rt.queue.length && !rt.pendingSend && !rt.historyInvalidated && !archivedBrowse
+    && !appUpdates.maintenance && !!focusedSid && !runtimeIsReadOnly(focusedSid)
+    && (focusedEngine !== "codex" || codexComposerState(rt) === "idle");
+
+  // Persist before handing the command to the socket or clearing the composer.
+  // A pending queue/replace belongs to the wrapper and must not be replayed here.
+  const sendComposerQuery = async (
+    prompt: string, images?: QueryImg[], files?: QueryFile[], previous?: SavedQuery,
+  ): Promise<boolean> => {
+    const ws = wsRef.current;
+    if (!ws || !focusedSid) return false;
+    const current = stateRef.current.runtimes[focusedSid];
+    if (ws.pendingQueryFor(focusedSid) || current?.acceptancePending
+        || current?.queue.length || current?.pendingSend) {
+      return !previous && sendQuery(prompt, images, files);
+    }
+    const msg_id = previous?.msg_id ?? uuid();
+    const query: SavedQuery = { owner: queryRecovery.owner, sid: focusedSid,
+      engine: focusedEngine, space, prompt, images, files, msg_id,
+      savedAt: Math.max(Date.now(), (previous?.savedAt ?? 0) + 1), baseline: ws.queryBaseline(focusedSid) };
+    try {
+      if (!await saveQuery(query, previous)) {
+        queryRecovery.remove(msg_id);
+        dispatch({ type: "command_error", detail: "这条消息已在其他页面处理，未重复发送。" });
+        return false;
+      }
+    } catch {
+      if (previous) {
+        dispatch({ type: "command_error", detail: "本机存储不可用，无法核对这条消息的重试状态，暂未重发。" });
+        return false;
+      }
+      if (wsRef.current !== ws || stateRef.current.focusedSid !== focusedSid
+          || !window.confirm("浏览器无法暂存这条消息。确认送达前刷新页面可能会丢失内容，仍要发送吗？")) return false;
+    }
+    // The user can leave the session, or the original can be acknowledged,
+    // while IndexedDB commits. Never transfer a send to another session.
+    const stateNow = stateRef.current;
+    const stillPending = previous && queryRecovery.snapshot().find(q => q.msg_id === msg_id);
+    if (wsRef.current !== ws || stateNow.focusedSid !== focusedSid || stateNow.newChat
+        || previousMachineRef.current !== machineId || spaceRef.current !== space
+        || engineRef.current !== engine || runtimeIsReadOnly(focusedSid)
+        || (previous && (!stillPending?.checked || stateNow.runtimes[focusedSid]?.state !== "idle"))
+        || !sendQuery(prompt, images, files, msg_id)) {
+      if (stillPending) queryRecovery.replace(query);
+      else void forgetQuery(msg_id).catch(() => {});
+      return false;
+    }
+    if (previous) queryRecovery.remove(msg_id);
+    // Unlike command_ack this receipt requires a correlated echo, binding,
+    // history match or definitive rejection (handled by failedDeferred).
+    void ws.queryReceiptFor(focusedSid, msg_id)?.then(() => forgetQuery(msg_id)).catch(() => {});
     return true;
   };
   const sendSteer = (
@@ -7737,7 +7828,10 @@ export default function App() {
           connectionPhase={connectionPhase}
           queue={rt.queue}
           pendingSend={rt.pendingSend}
-          failedDeferred={rt.failedDeferred}
+          failedDeferred={recoveredQueries.length ? [...rt.failedDeferred, ...recoveredQueries.map(q => ({
+            ...q, deliveryUnknown: true, queueState: "failed" as const,
+            queueError: "没有收到送达确认。请先核对会话记录，确认未送达后再重试，以免重复执行。",
+          }))] : rt.failedDeferred}
           unconfirmedQueued={unconfirmedQueued}
           unconfirmedReplaceable={unconfirmedReplaceable}
           queueCapacity={queueCapacity}
@@ -7762,7 +7856,7 @@ export default function App() {
           archived={focusedSession?.tag === "archived"}
           editPrompt={editPrompt}
           onEditConsumed={() => setEditPrompt(null)}
-          onSendQuery={sendQuery}
+          onSendQuery={sendComposerQuery}
           onSteerQuery={sendSteer}
           onInterrupt={interrupt}
           onEnqueue={(query) => (
@@ -8131,6 +8225,8 @@ export default function App() {
           ? `${queuedQueryEditor.sid}:${queuedQueryEditor.msgId}`
           : "closed"}
         editor={queuedQueryEditor}
+        retryBlocked={queuedQueryEditor.deliveryUnknown && (!canRetrySavedQuery
+          || !recoveredQueries.some(q => q.msg_id === queuedQueryEditor.msgId && q.checked))}
         waitReason={queuedEditorItem?.queueWaitReason}
         onClose={() => {
           if (!queuedQueryEditor?.saving) setQueuedQueryEditor(null);

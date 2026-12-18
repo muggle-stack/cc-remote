@@ -15,6 +15,7 @@ import {
 } from "./domain/conversation.ts";
 import { mergeDetailWithLiveTail } from "./history-merge.ts";
 import { clearComposerReadouts } from "./composer-readout-cache.ts";
+import { clearSavedQueries } from "./query-recovery.ts";
 
 const DB_NAME = "cc_remote_cache";
 const STORE = "sessions";
@@ -393,6 +394,13 @@ function cacheTurn(value: unknown): unknown {
       return cachedUserFile(file ?? {}, filename);
     }),
   };
+}
+
+// An optimistic direct query is not a running engine turn. Restoring it as
+// one lets an idle history page manufacture a missing-terminal error.
+export function cacheableTurns(turns: Turn[], pending: { msg_id?: string } | null): Turn[] {
+  const id = pending?.msg_id;
+  return id ? turns.filter(turn => turn.id !== id) : turns;
 }
 
 /** Bound the structured clone written for one session. */
@@ -833,6 +841,7 @@ export async function clearCache(): Promise<void> {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  await clearSavedQueries();
   if (typeof indexedDB === "undefined") return;
   try {
     const d = await db();

@@ -7,6 +7,46 @@ import {
   queryAcceptanceDescriptor,
 } from "../src/outbox.ts";
 import { shouldAcceptSessionList } from "../src/session-list.ts";
+import { confirmsSavedQuery, type SavedQuery } from "../src/query-recovery.ts";
+import type { History } from "../src/protocol.ts";
+
+{
+  const query: SavedQuery = {
+    owner: "browser", engine: "codex", space: "code", sid: "current", savedAt: 1,
+    msg_id: "pending", prompt: "continue",
+    baseline: { newestId: "old", generation: "g", revision: "r", buildSeq: 1, liveSeq: 1 },
+  };
+  const fields = { v: 104, ts: 2, sid: query.sid };
+  const native = { id: "new", prompt: query.prompt, blocks: [], done: true, detailLoaded: false, detailEventCount: 0 };
+  const old = { ...native, id: "old" };
+  const history: History = { ...fields, type: "history", session_id: query.sid, generation: "g",
+    revision: "r", newest_id: native.id, build_seq: 2, live_seq: 2,
+    has_more: true, in_progress: false, events: [], turns: [old, native] };
+  assert.equal(confirmsSavedQuery(query, { ...fields, type: "command_ack", cmd_id: "cmd", client_id: "page" }), false);
+  assert.equal(confirmsSavedQuery(query, history), true);
+  assert.equal(confirmsSavedQuery(query, history, true), false, "ambiguous pending inputs require exact aliases");
+  assert.equal(confirmsSavedQuery(query, { ...fields, type: "turn_navigation", session_id: query.sid,
+    request_id: "r", revision: "r", status: "archive", archive_turns: [{ ...old, clientMsgId: query.msg_id }] }), true);
+  const live = new QueryAcceptanceLatch();
+  live.begin(query.sid, query.msg_id, queryAcceptanceDescriptor(query.msg_id, query.prompt), query.baseline);
+  assert.equal(live.acceptHistory({ ...history, turns: [old, { ...native, clientMsgId: "other" }] }), false);
+  assert.equal(live.acceptHistory(history), true);
+  for (const patch of [
+    { session_id: "other" }, { authoritative: false }, { before: "cursor" },
+    { build_seq: 1 }, { live_seq: 1 }, { newest_id: old.id }, { turns: [native] },
+    { turns: [old, { ...native, clientMsgId: "another-client" }] },
+    { turns: [old, { ...native, id: "intervening" }, native] },
+  ]) assert.equal(confirmsSavedQuery(query, { ...history, ...patch }), false);
+  assert.equal(confirmsSavedQuery({ ...query, files: [{ filename: "notes", data: "eA==" }] }, history), false);
+  assert.equal(confirmsSavedQuery(query, { ...history, before: "cursor",
+    turns: [{ ...old, clientMsgId: query.msg_id }] }), true);
+  assert.equal(confirmsSavedQuery(query, { ...fields, type: "user_msg", msg_id: "native",
+    client_msg_id: query.msg_id, prompt: query.prompt }), true);
+  assert.equal(confirmsSavedQuery(query, { ...fields, type: "turn_binding",
+    msg_id: query.msg_id, turn_id: "native" }), true);
+  assert.equal(confirmsSavedQuery(query, { ...fields, sid: "other", type: "turn_binding",
+    msg_id: query.msg_id, turn_id: "native" }), false);
+}
 
 const outbox = new CommandOutbox(2, 4096);
 const first = outbox.enqueue(

@@ -693,25 +693,15 @@ export class RelayWs {
 
   sendQuery(prompt: string, msg_id: string, images?: QueryImg[], files?: QueryFile[]): boolean {
     const sid = this.focusedSid;
-    if (!sid || this.queryAcceptance.pendingMessageId(sid)) return false;
-    const sentAt = nowTs();
-    const obj: Record<string, unknown> = {
-      v: PROTOCOL_VERSION, type: "query", prompt, msg_id, sid, ts: sentAt,
-    };
-    if (images && images.length) obj.images = images;
-    if (files && files.length) obj.files = files;
-    if (!this.send(obj)) return false;
+    return !!sid && this.sendQueryTo(sid, prompt, msg_id, images, files);
+  }
+
+  queryBaseline(sid: string): QueryAcceptanceHistoryHead | null {
     const historyHead = this.historyHeadBySession[sid];
-    const baseline = historyHead ? {
+    return historyHead ? {
       ...historyHead,
-      liveSeq: Math.max(
-        historyHead.liveSeq, this.lastSeqBySession[sid] ?? 0),
+      liveSeq: Math.max(historyHead.liveSeq, this.lastSeqBySession[sid] ?? 0),
     } : null;
-    return this.queryAcceptance.begin(
-      sid, msg_id,
-      queryAcceptanceDescriptor(msg_id, prompt, images, files),
-      baseline,
-    );
   }
 
   // ---- /btw ephemeral side-fork ----
@@ -777,12 +767,7 @@ export class RelayWs {
     if (images && images.length) obj.images = images;
     if (files && files.length) obj.files = files;
     if (!this.send(obj)) return false;
-    const historyHead = this.historyHeadBySession[sid];
-    const baseline = historyHead ? {
-      ...historyHead,
-      liveSeq: Math.max(
-        historyHead.liveSeq, this.lastSeqBySession[sid] ?? 0),
-    } : null;
+    const baseline = this.queryBaseline(sid);
     return this.queryAcceptance.begin(
       sid, msg_id,
       queryAcceptanceDescriptor(msg_id, prompt, images, files),
@@ -865,12 +850,7 @@ export class RelayWs {
     };
     if (images && images.length) obj.images = images;
     if (files && files.length) obj.files = files;
-    const historyHead = this.historyHeadBySession[sid];
-    const baseline = historyHead ? {
-      ...historyHead,
-      liveSeq: Math.max(
-        historyHead.liveSeq, this.lastSeqBySession[sid] ?? 0),
-    } : null;
+    const baseline = this.queryBaseline(sid);
     const reserved = this.queryAcceptance.begin(
       sid, msg_id,
       queryAcceptanceDescriptor(msg_id, prompt, images, files),

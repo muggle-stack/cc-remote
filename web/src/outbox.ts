@@ -105,7 +105,7 @@ export function queryAcceptanceHistoryHead(
 function historyNewestTurn(
   history: History,
   newestId: string,
-): Pick<ConversationTurn, "id" | "prompt" | "images" | "imageRefs" | "files"> | null {
+): Pick<ConversationTurn, "id" | "clientMsgId" | "prompt" | "images" | "imageRefs" | "files"> | null {
   const materialized = history.turns?.find((turn) => turn.id === newestId);
   if (materialized) return materialized;
   const user = history.events.find((event) => (
@@ -114,6 +114,7 @@ function historyNewestTurn(
   if (!user || user.type !== "user_msg") return null;
   return {
     id: user.msg_id,
+    clientMsgId: user.client_msg_id,
     prompt: user.prompt,
     images: user.images ?? undefined,
     imageRefs: undefined,
@@ -157,7 +158,7 @@ export function matchQueryAcceptanceHistory(
   }
 
   const newest = historyNewestTurn(history, head.newestId);
-  if (!newest) return null;
+  if (!newest || (newest.clientMsgId && newest.clientMsgId !== pending.messageId)) return null;
   const candidate = attachmentIdentity(
     newest.prompt, newest.images, newest.imageRefs, newest.files);
   if (candidate.prompt !== pending.prompt

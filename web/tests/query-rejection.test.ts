@@ -35,6 +35,9 @@ try {
   const files = [{ filename: "notes.txt", data: "bm90ZXM=" }];
   const sent = reduce(initial, { type: "query_sent", sid, msg_id: rejection.msg_id,
     prompt: "new instruction", images, files, ts: 1790596023950 });
+  const { cacheableTurns } = await harness.ssrLoadModule("/src/cache.ts");
+  const projected = (rt: typeof sent.runtimes[string]) => cacheableTurns(rt.turns, rt.acceptanceQuery);
+  assert.deepEqual(projected(sent.runtimes[sid]), [original], "only the unconfirmed direct query is excluded");
 
   // The same event as the production replay: another browser must not acquire
   // an empty failed turn, a notice, or a different live owner from this error.
@@ -105,6 +108,7 @@ try {
     msg_id: rejection.msg_id, prompt: "new instruction", seq: 2543,
   } });
   assert.equal(accepted.runtimes[sid].acceptanceQuery, null);
+  assert.equal(projected(accepted.runtimes[sid]).at(-1).id, rejection.msg_id, "restore real replies normally");
   const late = reduce(accepted, { type: "event", event: {
     ...rejection, request_id: "send-command", to: "sender",
   } });

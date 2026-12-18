@@ -2,7 +2,7 @@ import type { AppState } from "./reducer";
 import type { Engine, SessionInfo, Space } from "./protocol";
 import type { Turn } from "./domain/conversation";
 import {
-  boundCachedTurns, hasOrphanedActiveCompactionProjection, MAX_CACHE_SESSIONS,
+  boundCachedTurns, cacheableTurns, hasOrphanedActiveCompactionProjection, MAX_CACHE_SESSIONS,
 } from "./cache";
 
 export interface DeviceView {
@@ -36,7 +36,7 @@ export class DeviceViewCache {
       this.views.delete(key);
       return;
     }
-    const turns = boundCachedTurns(runtime.turns) as Turn[];
+    const turns = boundCachedTurns(cacheableTurns(runtime.turns, runtime.acceptanceQuery)) as Turn[];
     if (hasOrphanedActiveCompactionProjection(turns)) {
       this.views.delete(key);
       return;

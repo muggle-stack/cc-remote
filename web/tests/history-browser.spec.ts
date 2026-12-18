@@ -5000,6 +5000,156 @@ test("side chat scope keeps Claude's running spark after hide, reopen and cold r
   expect(relay.commands.some(c => ["query", "steer", "open_btw", "close_btw"].includes(String(c.type)))).toBe(false);
 });
 
+test("unconfirmed query storage isolates devices, bounds retention and permits just one retry", async ({ page }) => {
+  await page.goto("/tests/history-browser.html");
+  const result = await page.evaluate(async () => {
+    const { loadSavedQueries, saveQuery } = await import("/src/query-recovery.ts");
+    const { clearCache } = await import("/src/cache.ts");
+    const base = { owner: "alice@mac", sid: "thread", prompt: "with media",
+      msg_id: "client", baseline: null, savedAt: Date.now(),
+      space: "code", engine: "codex", files: [{ filename: "a.mp4", upload_id: "upload1" }] };
+    await saveQuery({ ...base, msg_id: "expired", savedAt: Date.now() - 86401_000 });
+    await saveQuery(base);
+    const hidden = await loadSavedQueries("bob@mac");
+    const other = await loadSavedQueries("alice@linux");
+    const retained = await loadSavedQueries(base.owner);
+    const claim = () => saveQuery({ ...base, savedAt: base.savedAt + 1 }, base);
+    const claims = await Promise.all([claim(), claim()]);
+    await clearCache();
+    return { hidden, other, retained, claims, after: await loadSavedQueries(base.owner), stale: await claim() };
+  });
+  expect(result.hidden).toEqual([]);
+  expect(result.other).toEqual([]);
+  expect(result.retained).toMatchObject([{ msg_id: "client", files: [{ upload_id: "upload1" }] }]);
+  expect(result.claims.sort()).toEqual([false, true]);
+  expect(result.after).toEqual([]);
+  expect(result.stale).toBe(false);
+});
+
+test("unconfirmed query preserves the draft if local storage fails and the user declines an unsafe send", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "已连接", exact: true })).toBeVisible();
+  const input = page.locator(".composer textarea");
+  const draft = "保留这段输入";
+  await input.fill(draft);
+  await page.evaluate(() => {
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function(...args) {
+      const request = add.apply(this, args);
+      if (this.transaction.db.name === "cc_remote_query_recovery") this.transaction.abort();
+      return request;
+    };
+  });
+  const confirmation = page.waitForEvent("dialog");
+  const click = page.locator(".composer .sendbtn").click();
+  const dialog = await confirmation;
+  expect(dialog.message()).toContain("暂存");
+  await dialog.dismiss();
+  await click;
+  await expect(input).toHaveValue(draft);
+  expect(relay.commands.filter(c => c.type === "query")).toHaveLength(0);
+});
+
+test("unconfirmed query survives reload with attachments outside engine history and retries only on request", async ({ page }) => {
+  const sid = "layout-parent";
+  const old = Array.from({ length: 4 }, (_, i) => ({ id: `old-${i}`, prompt: `历史 ${i}`,
+    done: true, blocks: [], detailLoaded: false, detailEventCount: 0 }));
+  const head = { type: "history" as const, sid, session_id: sid, generation: "layout-generation",
+    revision: "layout-history", build_seq: 1, live_seq: 2, detail: "summary" as const, in_progress: false,
+    authoritative: true, has_more: true, turns: old, newest_id: old[3].id, oldest_id: old[0].id, events: [] };
+  let hold = false;
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    historyReply: c => c.before || hold ? null : head });
+  const queries = () => relay.commands.filter(c => c.type === "query");
+  const prompt = "这个是不是历史合并有问题？";
+  const input = page.locator(".composer textarea");
+  const chip = page.getByRole("button", { name: "查看未确认消息" });
+  await page.goto("/");
+  await expect(page.getByText("历史 3", { exact: true })).toBeVisible();
+  await page.locator(".composer").getByLabel("添加文件", { exact: true }).setInputFiles([
+    { name: "screen.png", mimeType: "image/png", buffer: staticPng(384, 384) },
+    { name: "log.txt", mimeType: "text/plain", buffer: Buffer.from("context") },
+  ]);
+  await expect(page.locator(".composer .attach-image-preview")).toHaveCount(1);
+  await input.fill(prompt);
+  await page.locator(".composer .sendbtn").click();
+  await expect.poll(() => queries().length).toBe(1);
+  await expect(input).toHaveValue("");
+  expect(JSON.stringify(queries()[0].images).length).toBeGreaterThan(384 * 1024);
+  await expect(page.locator(".thread").getByText(prompt)).toBeVisible();
+  // Allow the coalesced transcript projection to commit, as it did before
+  // the original reload. The relay sends a command ACK, no user echo.
+  await expect.poll(() => page.evaluate(async sid => {
+    const { loadSession } = await import("/src/cache.ts");
+    const entry = await loadSession(sid, "layout-machine");
+    return entry?.turns.map((t: { id: string }) => t.id);
+  }, sid)).toEqual(old.map(t => t.id));
+  hold = true;
+  await page.reload();
+  await expect(chip).toHaveText(/发送未确认/);
+  await chip.click();
+  const dialog = page.locator(".queued-query-sheet");
+  await expect(dialog.getByTestId("queued-full-prompt")).toHaveText(prompt);
+  await expect(dialog).toContainText("1 张图片");
+  await expect(dialog).toContainText("1 个文件");
+  await expect(dialog.locator(".queued-query-primary")).toBeDisabled();
+  hold = false;
+  relay.emit({ ...head, build_seq: 2 });
+  await expect(dialog.getByText("重试发送")).toBeEnabled();
+  await expect(page.getByText(/回复未完成/)).toHaveCount(0);
+  await expect(page.locator(".thread").getByText(prompt)).toHaveCount(0);
+  expect(queries()).toHaveLength(1);
+  await dialog.getByText("重试发送").click();
+  await expect.poll(() => queries().length).toBe(2);
+  expect(queries()[1]).toMatchObject({ sid, prompt, images: queries()[0].images, files: queries()[0].files });
+  const id = String(queries()[1].msg_id);
+  expect(id).toBe(queries()[0].msg_id);
+  relay.emit({ type: "user_msg", sid, msg_id: id, prompt });
+  await expect(chip).toHaveCount(0);
+  await expect.poll(() => page.evaluate(async () => {
+    const { loadSavedQueries } = await import("/src/query-recovery.ts");
+    return (await loadSavedQueries(JSON.stringify([null, "layout-machine"]))).length;
+  })).toBe(0);
+  await page.reload();
+  await expect(input).toBeVisible();
+  await expect(chip).toHaveCount(0);
+  expect(queries()).toHaveLength(2);
+});
+
+test("unconfirmed query settles on an exact delayed history receipt without another submission", async ({ page }) => {
+  const sid = "layout-parent";
+  const history = { type: "history" as const, session_id: sid, sid, generation: "layout-generation",
+    revision: "layout-history", authoritative: true, events: [], has_more: false, in_progress: false,
+    turns: [] as ConversationTurn[], newest_id: null as string | null, build_seq: 1, live_seq: 1,
+    detail: "summary" as const };
+  let hold = false;
+  const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => hold ? null : history });
+  const input = page.locator(".composer textarea");
+  const queries = () => relay.commands.filter(c => c.type === "query");
+  const prompt = "怎么说";
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "已连接", exact: true })).toBeVisible();
+  await input.fill(prompt);
+  await page.locator(".composer .sendbtn").click();
+  await expect.poll(() => queries().length).toBe(1);
+  hold = true;
+  await page.reload();
+  const chip = page.getByRole("button", { name: "查看未确认消息" });
+  await chip.click();
+  await expect(page.locator(".queued-query-sheet")).toBeVisible();
+  hold = false;
+  history.turns = [{ id: "native", clientMsgId: String(queries()[0].msg_id),
+    prompt, done: true, detailEventCount: 0, detailLoaded: false, blocks: [] }];
+  history.newest_id = "native";
+  history.build_seq = history.live_seq = 3;
+  relay.emit(history);
+  await expect(chip).toHaveCount(0);
+  await expect(page.locator(".queued-query-sheet")).toHaveCount(0);
+  await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
+  expect(queries()).toHaveLength(1);
+});
+
 for (const running of [false, true]) {
   test(`path-prefixed prompts send verbatim as ${running ? "steering" : "a new message"}`, async ({ page }) => {
     const relay = await mockRightPanelRelay(page, { retained: false });
