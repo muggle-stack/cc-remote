@@ -18,7 +18,7 @@ from cc_remote.media_upload import (
 from cc_remote.protocol import CancelQueuedQuery, GetTurnDetail, History, NewSession, Query, SetEffort
 from cc_remote.wrapper.codex_handle import CodexAppServerError, CodexHandle
 from cc_remote.wrapper.codex_sessions import codex_thread_catalog_row
-from cc_remote.wrapper.codex_video import _video_restriction
+from cc_remote.wrapper.codex_video import _video_restriction, _video_tools
 from cc_remote.wrapper.machine import WrapperMachine
 from cc_remote.wrapper.media_uploads import MediaUploads
 from cc_remote.wrapper.session_artifacts import SessionArtifactStore
@@ -390,12 +390,33 @@ def test_video_restriction_before_model_choice(prompt, restriction):
     assert _video_restriction(prompt, multiple=False) == restriction
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("audio", "prompt"), [
-    (True, "看下两个视频的区别"),
-    (False, "第一段用官方看 2 到 4 秒，第二段只用自研工具"),
+@pytest.mark.parametrize("prompt", [
+    "不要上传。第一段看前两秒，第二段看最后一秒",
+    "第一段看前两秒，第二段看最后一秒，两段都不要上传",
+    "First video: inspect the opening. Second video: inspect the end. Don't upload either.",
 ])
-async def test_codex_video_prefers_official_and_keeps_scoped_local_tool(tmp_path, monkeypatch, audio, prompt):
+def test_turn_wide_no_upload_survives_numbered_instructions(prompt):
+    assert _video_tools(prompt, 2) == [{"local"}, {"local"}]
+
+
+def test_numbered_rules_preserve_defaults_and_cannot_override_a_global_opt_out():
+    assert _video_tools("第二段不要上传，第三段只用官方", 3) == [
+        {"official", "local"}, {"local"}, {"official"},
+    ]
+    assert _video_tools("第一段只用官方，第二段只用本地，两段都别上传", 2) == [set(), {"local"}]
+    assert _video_tools("第一段只用官方第二段别上传", 2) == [{"official"}, {"local"}]
+    assert _video_tools("第一段只用官方，第三段别上传", 2) == [set(), {"local"}]
+    assert _video_tools("First clip: official only. Second clip: don't upload any part of it.", 2) == [
+        {"official"}, {"local"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("audio", "prompt", "official_indices"), [
+    (True, "看下两个视频的区别", {0, 1}),
+    (False, "第一段用官方看 2 到 4 秒，第二段只用自研工具", {0}),
+])
+async def test_codex_video_prefers_official_and_keeps_scoped_local_tool(tmp_path, monkeypatch, audio, prompt, official_indices):
     scope = prepare_codex_scope(tmp_path, "account", "session-a")
     other = prepare_codex_scope(tmp_path, "account", "session-b")
     calls = []
@@ -430,9 +451,12 @@ async def test_codex_video_prefers_official_and_keeps_scoped_local_tool(tmp_path
     assert ('["frames","audio"]' if audio else '["frames"]') in text
     assert ("audio=false" in text) == (not audio)
     assert "mcp__cc_remote_artifact_preview__inspect_video" in text
-    for source, (path, meta) in zip(text.splitlines()[-2:], videos, strict=True):
+    for i, (source, (path, meta)) in enumerate(zip(text.splitlines()[-2:], videos, strict=True)):
         identifier = meta["media_id"]
-        assert json.loads(source) == {"filename": meta["filename"], "video_id": identifier, "path": path}
+        expected = {"filename": meta["filename"], "video_id": identifier}
+        if i in official_indices:
+            expected["path"] = path
+        assert json.loads(source) == expected
         assert str(_codex_video_path(scope, identifier)) == path
         with pytest.raises(ValueError):
             _codex_video_path(other, identifier)
@@ -505,3 +529,55 @@ async def test_codex_official_only_never_bootstraps_local_video(tmp_path, monkey
     assert ("video_understanding_get_metadata" in text) == available
     assert (path in text) == available
     assert ("Do not fall back" if available else "without using another tool") in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prompt", "official_index"), [
+    ("First video: use only the official tool. Second video: use local only, don't upload it", 0),
+    ("第一段只用官方，第二段只用本地，别上传。", 0),
+    ("视频 2 只用官方。视频 1 别上传，用自研。", 1),
+    ("Clip #1: never upload it. Clip #2: official only.", 1),
+])
+@pytest.mark.parametrize("available", [False, True])
+async def test_mixed_video_restrictions_apply_to_the_correct_source(tmp_path, monkeypatch, prompt, official_index, available):
+    scope = prepare_codex_scope(tmp_path, "account", "thread")
+    videos = [_video_file(tmp_path), _video_file(tmp_path, "b")]  # deliberately identical display names
+    official, local = videos[official_index], videos[1 - official_index]
+    discovery, samples = [], []
+
+    async def request(method, params):
+        if method == "model/list":
+            return {"data": []}
+        assert method == "mcpServerStatus/list"
+        discovery.append(params["threadId"])
+        return {"data": [{"name": "codex_apps", "tools": {
+            "video_understanding.get_metadata": {}, "video_understanding.video_view": {},
+        }}] if available else []}
+
+    async def sample(video, **kwargs):
+        samples.append(str(video))
+        return []
+
+    monkeypatch.setattr("cc_remote.wrapper.codex_handle.inspect_video", sample)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=request,
+                             thread_id="thread", _artifact_scope=scope)
+    inputs = await CodexHandle._media_input(handle, prompt, [], videos)
+    text = inputs[0]["text"]
+    assert discovery == ["thread"]
+    assert split_chat_media_prompt(text) == (prompt, ["a" * 32, "b" * 32], 0)
+    assert local[0] not in text
+    assert (official[0] in text) == available
+    assert samples == ([] if available else [local[0]])
+    assert str(_codex_video_path(scope, local[1]["media_id"])) == local[0]
+    with pytest.raises(ValueError):
+        _codex_video_path(scope, official[1]["media_id"])
+    sources = [json.loads(line) for line in text.splitlines() if line.startswith('{"filename":')]
+    local_source = {"filename": local[1]["filename"], "video_id": local[1]["media_id"]}
+    if available:
+        assert sources[1 - official_index] == local_source
+        assert sources[official_index] == {"filename": official[1]["filename"], "path": official[0]}
+        assert "Use local inspection only." not in text
+    else:
+        assert sources == [local_source]
+        assert f"Video {official_index + 1}: official tool unavailable" in text
+        assert f"Source rows in order correspond to videos {2 - official_index}." in text
