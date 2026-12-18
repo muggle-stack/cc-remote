@@ -137,12 +137,14 @@ def read_codex_navigation(
             )
             offset_column = "t.rollout_byte_offset" if has_offsets else "NULL"
             turns = {}
+            # Match history_store and the public timeline. Reasoning is private
+            # metadata and cannot by itself justify an expandable process row.
             for tid, status, started, completed, duration, is_process, first, last, start in conn.execute(
                 f"""
                 SELECT t.turn_id, t.status, t.started_at, t.completed_at, t.duration_ms,
                     EXISTS (SELECT 1 FROM thread_items i
                         WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id
-                        AND i.item_type NOT IN ('userMessage', 'agentMessage')),
+                        AND i.item_type NOT IN ('userMessage', 'agentMessage', 'reasoning')),
                     t.first_user_item_id, t.final_agent_item_id, {offset_column}
                 FROM thread_turns t WHERE t.thread_id=? ORDER BY t.rollout_ordinal
                 """, (native_id,),
