@@ -11,10 +11,14 @@ import wave
 
 import pytest
 
-from cc_remote.media_upload import MEDIA_PROMPT_MARKER, BeginMediaUpload, MediaUploadChunk, original_chat_images
+from cc_remote.wrapper.artifact_inspection import _codex_video_path, prepare_codex_scope
+from cc_remote.media_upload import (
+    MEDIA_PROMPT_MARKER, BeginMediaUpload, MediaUploadChunk, original_chat_images, split_chat_media_prompt,
+)
 from cc_remote.protocol import CancelQueuedQuery, GetTurnDetail, History, NewSession, Query, SetEffort
 from cc_remote.wrapper.codex_handle import CodexAppServerError, CodexHandle
 from cc_remote.wrapper.codex_sessions import codex_thread_catalog_row
+from cc_remote.wrapper.codex_video import _video_restriction
 from cc_remote.wrapper.machine import WrapperMachine
 from cc_remote.wrapper.media_uploads import MediaUploads
 from cc_remote.wrapper.session_artifacts import SessionArtifactStore
@@ -350,7 +354,8 @@ def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path):
     async def model_list(_method, _params):
         return {"data": [{"isDefault": True, "inputModalities": ["text", "image", "audio"]}]}
 
-    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=model_list, _artifact_scope=None)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=model_list,
+                             _artifact_scope=None, thread_id=None)
     inputs = asyncio.run(CodexHandle._media_input(handle, "看看这段视频", ["user-photo.png"], [(
         str(target), {"media_id": "f" * 32, "media_type": "video/mp4", "filename": "clip.mp4"},
     )]))
@@ -358,3 +363,145 @@ def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path):
     assert sum(item["type"] == "image" for item in inputs) == 2
     assert sum(item["type"] == "audio" for item in inputs) == 1
     assert original_chat_images(inputs[0]["text"], ["original", "sample1", "sample2"]) == ["original"]
+
+
+def _video_file(tmp_path, digit="a"):
+    identifier = digit * 32
+    path = tmp_path / "session-artifacts" / f"media-{identifier}.mp4"
+    return str(path), {"media_id": identifier, "media_type": "video/mp4", "filename": '录屏 "1".mp4'}
+
+
+@pytest.mark.parametrize(("prompt", "restriction"), [
+    ("看看第 3 秒", None),
+    ("优先官方，不行用自研", None),
+    ("优先官方，不行的话，用自研", None),
+    ("请用自研分析前两秒", "local"),
+    ("只用本地", "local"),
+    ("这个别上传原片", "local"),
+    ("请用 FFmpeg 看一下", "local"),
+    ("只用官方的看看", "official"),
+    ("Use only the official plugin", "official"),
+    ("Use only the official tool, do not use FFmpeg", "official"),
+    ("Don't use FFmpeg", None),
+    ("Local only for seconds 3 to 5", "local"),
+    ("分析一下，别用本地工具", None),
+])
+def test_video_restriction_before_model_choice(prompt, restriction):
+    assert _video_restriction(prompt, multiple=False) == restriction
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("audio", "prompt"), [
+    (True, "看下两个视频的区别"),
+    (False, "第一段用官方看 2 到 4 秒，第二段只用自研工具"),
+])
+async def test_codex_video_prefers_official_and_keeps_scoped_local_tool(tmp_path, monkeypatch, audio, prompt):
+    scope = prepare_codex_scope(tmp_path, "account", "session-a")
+    other = prepare_codex_scope(tmp_path, "account", "session-b")
+    calls = []
+
+    async def request(method, params):
+        calls.append(method)
+        if method == "model/list":
+            modalities = ["text", "image"] + (["audio"] if audio else [])
+            return {"data": [{"isDefault": True, "inputModalities": modalities}]}
+        assert method == "mcpServerStatus/list"
+        assert params == {"threadId": "session-a", "serverName": "codex_apps",
+                          "connectorId": "connector_openai_video_tool", "detail": "toolsAndAuthOnly"}
+        return {"data": [{"name": "codex_apps", "tools": {
+            "video_understanding.get_metadata": {}, "video_understanding.video_view": {},
+        }}]}
+
+    async def unexpected_sample(*args, **kwargs):
+        pytest.fail("Do not decode a duplicate preview before the user selects a tool")
+
+    monkeypatch.setattr("cc_remote.wrapper.codex_handle.inspect_video", unexpected_sample)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=request,
+                             thread_id="session-a", _artifact_scope=scope)
+    videos = [_video_file(tmp_path), _video_file(tmp_path, "b")]
+    inputs = await CodexHandle._media_input(handle, prompt, ["photo.png"], videos)
+    assert calls == ["model/list", "mcpServerStatus/list"]
+    assert [item["type"] for item in inputs] == ["text", "localImage"]
+    text = inputs[0]["text"]
+    assert split_chat_media_prompt(text) == (prompt, ["a" * 32, "b" * 32], 1)
+    assert "Default to OpenAI Video Understanding" in text
+    assert "mcp__codex_apps__video_understanding_get_metadata" in text
+    assert "mcp__codex_apps__video_understanding_video_view" in text
+    assert ('["frames","audio"]' if audio else '["frames"]') in text
+    assert ("audio=false" in text) == (not audio)
+    assert "mcp__cc_remote_artifact_preview__inspect_video" in text
+    for source, (path, meta) in zip(text.splitlines()[-2:], videos, strict=True):
+        identifier = meta["media_id"]
+        assert json.loads(source) == {"filename": meta["filename"], "video_id": identifier, "path": path}
+        assert str(_codex_video_path(scope, identifier)) == path
+        with pytest.raises(ValueError):
+            _codex_video_path(other, identifier)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["missing", "partial", "wrong-server", "timeout", "rpc", "malformed", "local"])
+async def test_codex_video_keeps_local_fallback_without_exposing_source(tmp_path, monkeypatch, reason):
+    scope = prepare_codex_scope(tmp_path, "account", "thread")
+    path, meta = _video_file(tmp_path)
+    prompt = "只用本地看，别上传" if reason == "local" else "帮我看下"
+    samples = []
+
+    async def request(method, params):
+        if method == "model/list":
+            return {"data": []}
+        assert method == "mcpServerStatus/list" and reason != "local"
+        if reason == "timeout":
+            raise TimeoutError
+        if reason == "rpc":
+            raise RuntimeError("unsupported method")
+        if reason == "malformed":
+            return {"data": 1}
+        if reason == "missing":
+            return {"data": []}
+        tools = {"video_understanding.get_metadata": {}}
+        if reason == "wrong-server":
+            tools["video_understanding.video_view"] = {}
+        return {"data": [{"name": "other" if reason == "wrong-server" else "codex_apps", "tools": tools}]}
+
+    async def sample(video, **kwargs):
+        samples.append((str(video), kwargs["audio"]))
+        return [SimpleNamespace(type="text", text="sample")]
+
+    monkeypatch.setattr("cc_remote.wrapper.codex_handle.inspect_video", sample)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=request,
+                             thread_id="thread", _artifact_scope=scope)
+    inputs = await CodexHandle._media_input(handle, prompt, [], [(path, meta)])
+    text = inputs[0]["text"]
+    assert path not in text and "mcp__codex_apps__" not in text
+    assert "mcp__cc_remote_artifact_preview__inspect_video" in text
+    assert split_chat_media_prompt(text) == (prompt, [meta["media_id"]], 0)
+    assert str(_codex_video_path(scope, meta["media_id"])) == path
+    assert samples == [(path, False)] and inputs[-1]["text"] == "sample"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [False, True])
+async def test_codex_official_only_never_bootstraps_local_video(tmp_path, monkeypatch, available):
+    scope = prepare_codex_scope(tmp_path, "account", "thread")
+    path, meta = _video_file(tmp_path)
+
+    async def request(method, params):
+        if method == "model/list" or not available:
+            return {"data": []}
+        return {"data": [{"name": "codex_apps", "tools": {
+            "video_understanding.get_metadata": {}, "video_understanding.video_view": {},
+        }}]}
+
+    async def unexpected_sample(*args, **kwargs):
+        pytest.fail("A request for the official tool only must skip local sampling")
+
+    monkeypatch.setattr("cc_remote.wrapper.codex_handle.inspect_video", unexpected_sample)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=request,
+                             thread_id="thread", _artifact_scope=scope)
+    inputs = await CodexHandle._media_input(handle, "这段只用官方的看", [], [(path, meta)])
+    assert len(inputs) == 1
+    text = inputs[0]["text"]
+    assert "inspect_video" not in text and '"video_id"' not in text
+    assert ("video_understanding_get_metadata" in text) == available
+    assert (path in text) == available
+    assert ("Do not fall back" if available else "without using another tool") in text

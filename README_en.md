@@ -245,7 +245,7 @@ Symlinks and special files are not opened.
 | Source, text, Markdown | Line navigation and rendered previews; Markdown successfully written by this session supports conflict-safe editing |
 | Images | Lightbox and zoom. The device renders HEIC/HEIF, TIFF and BMP previews, with original-file downloads |
 | PDF | Fit to width, pagination, zoom, text selection and search. Search needs a text layer in the document |
-| Audio and video | Codex Code chat uploads and plays WAV, MP3, M4A, OGG and audio WebM up to 50 MiB, and MP4 or video WebM up to 512 MiB. Video analysis uses `ffmpeg` and `ffprobe` on the session device. Existing file previews support audio up to 8 MiB and stream video up to 256 MiB. Codec support depends on the browser |
+| Audio and video | Codex Code chat uploads and plays WAV, MP3, M4A, OGG and audio WebM up to 50 MiB, and MP4 or video WebM up to 512 MiB. Existing file previews support audio up to 8 MiB and stream video up to 256 MiB. Codec support depends on the browser |
 | XLSX and UTF-8 CSV/TSV | Paged cell previews. XLSX includes worksheet tabs and common date, time and percentage formats. Formulas use saved results. The preview indicates truncation |
 | PPTX and DOCX | Browser rendering for PPTX. DOCX uses sandboxed PDF conversion when available and falls back to browser rendering |
 | DOC/ODT/RTF, XLS/ODS, PPT/ODP | Temporary PDF conversion with LibreOffice and bubblewrap on a Linux Wrapper |
@@ -255,6 +255,18 @@ Parsing/conversion happens on the Wrapper host or in the browser. Files return t
 the requester through an authenticated connection. The relay does not persist
 originals or previews. Viewer defaults to the main site origin without another
 preview domain; it does not proxy arbitrary private-network services.
+
+For Codex Code video analysis, Codex prefers OpenAI Video Understanding when
+the current account provides it. **The plugin uploads the original video to
+OpenAI.** If the plugin is unavailable or fails, Codex can sample the same
+interval locally using `ffmpeg` and `ffprobe` on the Wrapper's `PATH`. When no
+plugin is detected, the session device provides a short opening sample.
+
+Type or dictate “Use local only for seconds 3 to 5, don't upload the video”
+or “Use only the official plugin.” Codex is instructed to report a failure
+instead of switching when you require a specific tool. Local sampling still
+sends selected frames and audio clips to the model. Natural language choices
+do not enforce network access controls.
 
 ## Architecture
 
