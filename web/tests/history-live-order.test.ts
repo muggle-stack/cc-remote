@@ -6,6 +6,7 @@ import { createServer } from "vite";
 import { ComposerDraftStore } from "../src/composer-drafts.ts";
 import type { History, ServerEvent } from "../src/protocol.ts";
 import {
+  mergeAuthoritativeTurnDetail,
   mergeInitialHistory,
   reconcileSteeredToolReplay,
   restoreCachedTurnDetails,
@@ -694,6 +695,68 @@ try {
   const event = (body: Record<string, unknown>): ServerEvent => ({
     v: 22, ts: 10, ...body,
   } as ServerEvent);
+
+  {
+    const { mergeNavigationArchive } = await reducerHarness.ssrLoadModule("/src/use-turn-navigation.ts");
+    const sid = "codex-retried-final";
+    const answer = (message_id: string, text: string) =>
+      ({ kind: "text", message_id, channel: "final", text, done: true } as const);
+    const partial = answer("abandoned", "first attempt with a different body");
+    const first = answer("first", "real earlier answer");
+    const last = answer("last", "successful retry");
+    const source: Turn = { id: "native", clientMsgId: "browser", forkPointId: "task",
+      prompt: "question", done: true, detailReasons: ["process"], blocks: [first, last] };
+    const cached: Turn = { ...source, id: "browser", historyTurnId: source.id,
+      blocks: [first, partial, last, { ...answer("notice", "progress"), channel: "commentary" },
+        { ...answer("question", "ask"), delivery: "async" },
+        { ...answer("detached", "background"), background: true }] };
+    const ids = (turn: Turn) => turn.blocks.map(blockIdentity);
+    const expected = ["first", "last", "notice", "question", "detached"];
+    const initial = { ...initialState, focusedSid: sid, sessions: [{ session_id: sid, engine: "codex" }],
+      runtimes: { [sid]: { ...createRuntime(), turns: [cached], historyGeneration: "g",
+        historyRevision: "r", hasLoadedOlderHistory: true } } };
+    const page = event({ type: "history", sid, session_id: sid, revision: "r",
+      generation: "g", detail: "summary", authoritative: true, has_more: true,
+      in_progress: false, build_seq: 1, live_seq: 0, newest_id: source.id, turns: [source], events: [] });
+    const rt = reduce(initial, { type: "event", event: page }).runtimes[sid];
+    assert.deepEqual(ids(rt.turns[0]), expected, "a paged refresh removes only the superseded final");
+    const detail = mergeAuthoritativeTurnDetail(source, cached, [source], true);
+    assert.deepEqual(ids(detail), expected, "restoring expanded detail must not resurrect an old attempt");
+    const missed = { ...cached, blocks: [partial] };
+    assert.deepEqual(ids(mergeInitialHistory([source], [missed], {}, true)[0]), ["first", "last"],
+      "a disconnected client can miss every delta of the replacement");
+    const offline = { ...missed, done: false, blocks: [{ ...partial, done: false }] };
+    const resumed = reduce({ ...initial, runtimes: { [sid]: {
+      ...initial.runtimes[sid], state: "running", turns: [offline],
+    } } }, { type: "event", event: page });
+    assert.deepEqual(ids(resumed.runtimes[sid].turns[0]), ["first", "last"],
+      "an idle head must settle the original prefix even if TurnEnd was lost");
+    for (const current of [cached, rt.turns[0]]) {
+      const view = mergeNavigationArchive([source], [current], [source], true);
+      assert.deepEqual(ids(view[0]), expected, "navigation must not append the abandoned stream");
+    }
+    const staleArchive = { ...source, blocks: [first, partial, last] };
+    assert.deepEqual(ids(mergeNavigationArchive([staleArchive], [cached], [source], true)[0]),
+      expected, "the accepted head supersedes both stale projections");
+    const retains = (turn: Turn) => assert.ok(ids(turn).includes("abandoned"));
+    retains(mergeInitialHistory([source], [cached])[0]);
+    retains(mergeNavigationArchive([source], [cached], [source])[0]);
+    retains(mergeInitialHistory([source], [{ ...missed, forkPointId: "another-task" }], {}, true)[0]);
+    retains(mergeNavigationArchive([source], [{ ...cached, done: false }], [source], true)[0]);
+    const raced = reduce({ ...initial, runtimes: { [sid]: {
+      ...initial.runtimes[sid], lastNarrativeSeq: 42,
+    } } }, { type: "event", event: page });
+    retains(raced.runtimes[sid].turns[0]);
+    for (const patch of [{ done: false }, { interrupted: true }, { error: "failed" },
+      { detailReasons: ["answer_truncated"] }, { blocks: [] }] satisfies Partial<Turn>[]) {
+      const incomplete = { ...source, ...patch };
+      retains(mergeInitialHistory([incomplete], [cached], {}, true)[0]);
+      retains(mergeNavigationArchive([incomplete], [cached], [incomplete], true)[0]);
+    }
+    const steer = { ...cached, id: "steer", historyTurnId: "other", clientMsgId: "another" };
+    retains(mergeInitialHistory([source], [steer], {}, true)[0]);
+    assert.equal(cached.blocks.length, 6, "do not mutate the cached input");
+  }
 
   {
     const sid = "claude-compacted-image";

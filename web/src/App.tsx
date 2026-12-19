@@ -1582,10 +1582,12 @@ export default function App() {
   }, [navigationArchive.turns, archiveDetails]);
   const archiveRef = useRef({ source: turnNavigationSource, rows: archive });
   archiveRef.current = { source: turnNavigationSource, rows: archive };
+  const settledCodex = focusedEngine === "codex" && rt.state === "idle"
+    && rt.historyHeadKnown && rt.historyLiveSeq >= rt.lastNarrativeSeq;
   const archiveTurns = useMemo(() => archive && !baseHistoryView.recovering
     ? mergeNavigationArchive(archive, baseHistoryView.turns === rt.turns
-      ? rt.turns : [...baseHistoryView.turns, ...rt.turns], rt.historyHeadTurns) : null,
-  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.historyHeadTurns, rt.turns]);
+      ? rt.turns : [...baseHistoryView.turns, ...rt.turns], rt.historyHeadTurns, settledCodex) : null,
+  [archive, baseHistoryView.recovering, baseHistoryView.turns, rt.historyHeadTurns, rt.turns, settledCodex]);
   const completeTurns = navigationArchive.complete ? archiveTurns : null;
   // A hot archive can supply the rail immediately. Mount the regular page
   // first so WebKit measures the tail before the virtualizer adds older

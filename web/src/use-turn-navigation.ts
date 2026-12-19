@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TextBlock, Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
 import type { HistoryPageCache, HistoryPageCacheScope } from "./history-page-cache";
-import { mergeHistoryPageCopies } from "./history-merge";
+import { mergeHistoryPageCopies, reconcileCodexFinals } from "./history-merge";
 import { summaryHistoryTurns } from "./history-summary";
 import type { History, TurnNavigationPage } from "./protocol";
 import {
@@ -199,8 +199,22 @@ function completeFinalAnswers(original: Turn, merged: Turn): TextBlock[] {
 /** Preserve native order and let live lifecycle/detail enrich archived rows. */
 export function mergeNavigationArchive(
   archive: readonly Turn[], current: readonly Turn[], head: readonly Turn[],
+  settledCodex = false,
 ): Turn[] {
   const exact = new Map(archive.map(turn => [canonicalTurnId(turn), turn]));
+  if (settledCodex) {
+    // Either copy may predate the retry. Prefer the fresh head for both,
+    // and the archive for older rows outside that head.
+    const latest = new Map(head.map(turn => [canonicalTurnId(turn), turn]));
+    const reconcile = (turn: Turn) => {
+      if (!turn.done) return turn;
+      const key = canonicalTurnId(turn);
+      const source = latest.get(key) ?? exact.get(key);
+      return source && source !== turn ? reconcileCodexFinals(source, turn) : turn;
+    };
+    archive = archive.map(reconcile);
+    current = current.map(reconcile);
+  }
   // Older pages can supply all image references before the text archive arrives.
   // A partial page can also show a thumbnail. Keep an explicit deferral and
   // give the authoritative head the last word when the pages overlap.
