@@ -27,6 +27,8 @@ TASK = b"""<!doctype html><meta charset="utf-8"><title>Signed-in task page</titl
 <article><h1>Signed-in task page</h1>
 <p>Only the test Chrome session can read this page.</p>
 <label>Notes <input id=notes type=text></label>
+<label>Work hours <input id=hours inputmode=decimal value="0.0"></label>
+<output id=recorded-hours>0.0</output>
 <label>Password <input type=password value="fixture-password"></label>
 <button id=count>Count 0</button>
 <a id=link target=_blank href="/front">Open another window</a>
@@ -43,6 +45,12 @@ button,input{font:inherit;color:#edeaff;background:#303454;border:1px solid #676
 """
 TASK_JS = b"""
 document.getElementById('count').onclick = event => { event.target.textContent = 'Count 1'; };
+const hours = document.getElementById('hours');
+const recordedHours = document.getElementById('recorded-hours');
+hours.addEventListener('change', event => {
+  if (event.isTrusted) recordedHours.textContent = hours.value;
+  else hours.value = recordedHours.textContent;
+});
 document.getElementById('cancelled').onclick = event => event.preventDefault();
 document.getElementById('client-route').onclick = () => {
   setTimeout(() => history.pushState({}, '', '/task?panel=files'), 50);
@@ -180,6 +188,9 @@ async def check_tasks(client, context, worker, front, base):
     task = await new_page.value
     await task.wait_for_load_state("load")
     await task.wait_for_selector("#count")
+    session = await context.new_cdp_session(task)
+    await session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+    assert not await task.evaluate("document.hasFocus()")
     overlay = task.locator("[data-cc-remote-browser]")
     assert await overlay.count() == 0
     tab_count = len(context.pages)
@@ -203,6 +214,9 @@ async def check_tasks(client, context, worker, front, base):
     assert (await call("click", {"ref": refs["Unapproved link"]})).isError
     assert task.url == base + "/task" and len(context.pages) == tab_count
     await ok("fill", {"ref": refs["Notes"], "text": "Background input"})
+    assert await ok("fill", {"ref": refs["Work hours"], "text": "5.0"}) == {"status": "applied", "value": "5.0"}
+    assert await task.locator("#hours").input_value() == "5.0"
+    assert await task.locator("#recorded-hours").inner_text() == "5.0"
     await ok("click", {"ref": refs["Count 0"]})
     assert await task.locator("#count").inner_text() == "Count 1"
     assert await task.locator("#notes").input_value() == "Background input"

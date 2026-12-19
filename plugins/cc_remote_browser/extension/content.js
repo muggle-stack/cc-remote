@@ -356,10 +356,30 @@
     const editable = element instanceof HTMLTextAreaElement
       || (element instanceof HTMLInputElement && ['text', 'search', 'email', 'url', 'tel', 'number'].includes(element.type));
     if (!editable || element.readOnly) throw new Error('This field needs you to take over.');
-    const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, text);
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    element.dispatchEvent(new Event('change', { bubbles: true }));
+    if (element.value === text) return { status: 'applied', value: element.value };
+
+    const previous = document.activeElement;
+    const original = element.value;
+    try {
+      element.focus({ preventScroll: true });
+      element.select();
+      if (document.activeElement !== element || !element.isConnected
+          || element.readOnly || element.matches(':disabled,[aria-disabled=true]') || element.value !== original) {
+        throw new Error('The field changed while taking focus. Read the page again.');
+      }
+      // Chromium runs this edit in the task document and generates input and change events.
+      document.execCommand(text ? 'insertText' : 'delete', false, text);
+    } finally {
+      if (document.activeElement === element) element.blur();
+      if (document.activeElement === document.body && previous !== element && previous instanceof HTMLElement
+          && previous !== document.body && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    }
+    if (!element.isConnected || element.value !== text) {
+      throw new Error('The field did not retain the requested text. Read the page again before continuing.');
+    }
+    return { status: 'applied', value: element.value };
   }
 
   function run(message) {
@@ -389,9 +409,8 @@
     element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     show(element.getBoundingClientRect());
     if (message.action === 'click') return click(element);
-    if (message.action === 'fill') fill(element, message.args.text);
-    else throw new Error('Unknown browser action.');
-    return { status: 'applied' };
+    if (message.action === 'fill') return fill(element, message.args.text);
+    throw new Error('Unknown browser action.');
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {

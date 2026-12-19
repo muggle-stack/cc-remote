@@ -248,9 +248,12 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   else confirmUserNavigation(slot, tab.url);
   if (change.status === 'complete') slot.userNavigation = undefined;
 });
-chrome.runtime.onStartup.addListener(async () => {
+async function reconnectIfEnabled() {
   if ((await chrome.storage.local.get('enabled')).enabled) connect();
-});
+}
+
+chrome.runtime.onStartup.addListener(reconnectIfEnabled);
+chrome.runtime.onInstalled.addListener(reconnectIfEnabled);
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return false;
   if (message.action === 'watch') {
