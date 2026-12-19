@@ -2490,6 +2490,7 @@ class CodexStreamTranslator:
         self._file_diff_stream_aligned: set[str] = set()
         self._open_msg: str | None = None
         self._open_channel = "unknown"
+        self._retrying_final: str | None = None
         self._visible_output = False
         self._final_output = False
         self._completed_plan: tuple[str, str] | None = None
@@ -2543,6 +2544,8 @@ class CodexStreamTranslator:
                 out.append(AssistantMsgStart(message_id=iid, channel=channel))
             delta = p.get("delta")
             if isinstance(delta, str) and delta:
+                if self._retrying_final == iid:
+                    self._retrying_final = None  # Resumed the same native item.
                 self._text_seen.add(iid)
                 digest = self._text_digests.setdefault(iid, hashlib.sha256())
                 digest.update(delta.encode("utf-8", "surrogatepass"))
@@ -2590,6 +2593,8 @@ class CodexStreamTranslator:
                 iid = _live_id(item.get("id") or text, "agent-message")
                 if not self._admit_live_item(iid, out):
                     return out
+                if self._retrying_final == iid:
+                    self._retrying_final = None
                 channel = _assistant_channel(item.get("phase"))
                 if channel == "unknown":
                     channel = self._message_channels.get(iid, "unknown")
@@ -2621,10 +2626,7 @@ class CodexStreamTranslator:
                     self._text_digests[iid] = complete_digest
                 if item.get("delivery") == "async":
                     self._async_messages.add(iid)
-                    self._final_output = any(
-                        mid not in self._async_messages
-                        and self._message_channels.get(mid) == "final"
-                        for mid in self._text_seen)
+                    self._refresh_final_output()
                 elif text and channel == "final":
                     self._final_output = True
                 if iid in self._started:
@@ -3007,6 +3009,12 @@ class CodexStreamTranslator:
             # can replace the generic spinner with a useful status.
             err = p.get("error") if isinstance(p.get("error"), dict) else {}
             if p.get("willRetry"):
+                # A retry can still resume the same item or end in an
+                # interruption. Keep the partial answer until it is replaced.
+                if (self._open_channel == "final"
+                        and self._open_msg in self._text_seen
+                        and self._open_msg not in self._async_messages):
+                    self._retrying_final = self._open_msg
                 out.append(StateEvent(
                     state="running",
                     phase="retrying",
@@ -3020,6 +3028,7 @@ class CodexStreamTranslator:
                 ))
 
         elif method == "turn/completed":
+            self._retrying_final = None
             self._close_open(out)
             turn = p.get("turn") or {}
             st = turn.get("status") or "completed"
@@ -3156,9 +3165,23 @@ class CodexStreamTranslator:
         self._truncated_delta_streams.clear()
         self._finished_delta_items.clear()
 
+    def _refresh_final_output(self) -> None:
+        self._final_output = any(
+            mid not in self._async_messages and self._message_channels.get(mid) == "final"
+            for mid in self._text_seen)
+
     def _close_open(self, out: list) -> None:
         if self._open_msg is None:
             return
+        if self._open_msg == self._retrying_final:
+            # A different item opened without an item/completed for the old
+            # attempt. Retract its prefix before the synthetic end seals it.
+            out.append(Delta(message_id=self._open_msg, channel="final",
+                             text="", replace=True))
+            self._text_seen.discard(self._open_msg)
+            self._text_digests.pop(self._open_msg, None)
+            self._refresh_final_output()
+            self._retrying_final = None
         out.append(AssistantMsgEnd(
             message_id=self._open_msg,
             channel=self._open_channel,

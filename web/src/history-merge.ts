@@ -649,6 +649,34 @@ function retainOwnedTurnBlocks(turn: Turn, owned: (block: Block) => boolean): Tu
   };
 }
 
+/** An abandoned Codex stream can have its own message id and even a synthetic
+ * end. Only an untruncated, successful source row for this exact user segment
+ * can tell us which foreground answers survived. A shared task id alone is
+ * ambiguous across steers. Never apply this to a running or cache-only read. */
+export function reconcileCodexFinals(source: Turn, observed: Turn): Turn {
+  if (!isExactClosedSegment(source, observed) || source.interrupted || source.error
+      || source.terminalSource || source.detailReasons?.includes("answer_truncated")) return observed;
+  const task = nativeTaskIdentity(source);
+  const observedTask = nativeTaskIdentity(observed);
+  if (task && observedTask && task !== observedTask) return observed;
+  const foreground = (b: Block): b is TextBlock =>
+    isFinalTextBlock(b) && b.delivery !== "async" && !b.background;
+  const answers = source.blocks.filter(foreground);
+  if (!answers.length || answers.some(b => !b.done || !b.text)) return observed;
+  const ids = new Set(answers.map(b => b.message_id));
+  // A disconnected client may have missed every replacement delta. Without
+  // the same native task AND user segment, require a shared completed answer.
+  if ((!task || task !== observedTask)
+      && !observed.blocks.some(b => foreground(b) && b.done && ids.has(b.message_id))) {
+    return observed;
+  }
+  // Missing the replacement can also mean missing both native end events.
+  const keep = (b: Block) => !foreground(b) || ids.has(b.message_id);
+  if (observed.blocks.every(keep) && (observed.liveSpillBlocks?.every(keep) ?? true)
+      && (observed.detailProjection?.blocks.every(keep) ?? true)) return observed;
+  return retainOwnedTurnBlocks(observed, keep);
+}
+
 function blockIdentity(block: Block): string {
   return block.kind === "text"
     ? `text:${block.message_id}`
@@ -1225,6 +1253,7 @@ function mergeTurn(
   preserveCompleteLiveOrder = false,
   repairEmptySteer = false,
 ): Turn {
+  if (settledCanonicalText) live = reconcileCodexFinals(history, live);
   const historyImageRefs = history.imageRefs?.length
     ? history.imageRefs : undefined;
   // A matched transcript row keeps its native lookup identity even when the
@@ -1528,6 +1557,7 @@ export function mergeAuthoritativeTurnDetail(
     sharesExactTurnAlias(turn, summary)) ?? -1;
   const canonical = index >= 0 ? canonicalTurns![index] : summary;
   if (index >= 0) {
+    if (preferCanonicalFinals) detail = reconcileCodexFinals(canonical, detail);
     detail = retainOwnedTurnBlocks(detail,
       ownsProcessBlock(indexedBlockOwners(canonicalTurns!), index));
   }

@@ -125,6 +125,60 @@ def test_codex_complete_message_replaces_incomplete_stream(phase):
     assert not any(isinstance(event, Delta) for event in repeated)
 
 
+@pytest.mark.parametrize("replacement", ["stream", "snapshot"])
+def test_retry_retracts_abandoned_final_before_synthetic_end(replacement):
+    def answer(mid, text=""):
+        return {"type": "agentMessage", "id": mid, "phase": "final_answer", "text": text}
+
+    retry = {"method": "error", "params": {"willRetry": True, "error": {}}}
+    events = _feed(CodexStreamTranslator(8_000), [
+        {"method": "item/completed", "params": {"item": answer("kept", "first answer")}},
+        {"method": "item/started", "params": {"item": answer("old")}},
+        {"method": "item/agentMessage/delta", "params": {"itemId": "old", "delta": "partial"}},
+        retry, retry,
+        *([
+            {"method": "item/started", "params": {"item": answer("new")}},
+            {"method": "item/agentMessage/delta", "params": {"itemId": "new", "delta": "ok"}},
+        ] if replacement == "stream" else []),
+        {"method": "item/completed", "params": {"item": answer("new", "ok")}},
+    ])
+    assert [(e.message_id, e.text, e.replace) for e in events if isinstance(e, Delta)] == [
+        ("kept", "first answer", False), ("old", "partial", False),
+        ("old", "", True), ("new", "ok", False),
+    ]
+    assert [e.type for e in events if getattr(e, "message_id", None) == "old"] == [
+        "assistant_msg_start", "delta", "delta", "assistant_msg_end",
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "no_retry", "commentary", "async", "resumed", "completed", "interrupted",
+])
+def test_retry_does_not_retract_unrelated_or_resumed_items(case):
+    tr = CodexStreamTranslator(8_000)
+    item = {"type": "agentMessage", "id": "a", "phase": "final_answer"}
+    if case == "commentary":
+        item["phase"] = "commentary"
+    if case == "async":
+        item["delivery"] = "async"
+    tr.feed({"method": "item/started", "params": {"item": item}})
+    delta = {"method": "item/agentMessage/delta", "params": {"itemId": "a", "delta": "part"}}
+    tr.feed(delta)
+    if case != "no_retry":
+        tr.feed({"method": "error", "params": {"willRetry": True, "error": {}}})
+    if case == "resumed":
+        tr.feed(delta)
+    if case == "completed":
+        tr.feed({"method": "item/completed", "params": {"item": {**item, "text": "part"}}})
+    if case == "interrupted":
+        events = tr.feed({"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}})
+    else:
+        events = tr.feed({"method": "item/started", "params": {"item": {
+            "type": "agentMessage", "id": "b", "phase": "final_answer",
+        }}})
+    assert not any(isinstance(e, Delta) and e.replace for e in events)
+
+
 def test_codex_complete_message_verifies_content_without_repeating_intact_stream():
     translator = CodexStreamTranslator(8_000)
     translator.feed({"method": "item/agentMessage/delta", "params": {
