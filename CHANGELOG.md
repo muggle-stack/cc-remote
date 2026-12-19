@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.19
+
+- Review unconfirmed messages and attachments after refreshing an existing session. The Web client waits for you to decide whether to retry.
+- Keep older local messages in order when session navigation fills in history.
+- Remove superseded Codex answer fragments after a successful retry. Keep partial answers when an async question or progress update arrives.
+- The Chrome extension checks that form edits in background tabs stick after focus leaves the field. It also reconnects after an extension update or reload if the connection was enabled.
+
+Relay, Wrapper and Web use product version 6.0.19 and wire protocol v104. See the [full release notes](docs/releases/v6.0.19.md).
+
 ## v6.0.18
 
 - Claude subagent cards refresh after the first response and on model changes. They show the model used and the reasoning effort when available. Fields with no confirmed value stay hidden.
