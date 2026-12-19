@@ -125,30 +125,108 @@ def test_codex_complete_message_replaces_incomplete_stream(phase):
     assert not any(isinstance(event, Delta) for event in repeated)
 
 
+def _agent_item(mid, text="", *, started=False, **fields):
+    return {"method": "item/started" if started else "item/completed", "params": {
+        "item": {"type": "agentMessage", "id": mid, "phase": "final_answer",
+                 "text": text, **fields},
+    }}
+
+
+def _agent_delta(mid, text):
+    return {"method": "item/agentMessage/delta", "params": {"itemId": mid, "delta": text}}
+
+
+def _retry_attempt(mid):
+    retry = {"method": "error", "params": {"willRetry": True, "error": {}}}
+    return [_agent_item(mid, started=True), _agent_delta(mid, "partial"), retry, retry]
+
+
+def _retractions(events):
+    return [e.message_id for e in events if isinstance(e, Delta) and e.replace and not e.text]
+
+
 @pytest.mark.parametrize("replacement", ["stream", "snapshot"])
 def test_retry_retracts_abandoned_final_before_synthetic_end(replacement):
-    def answer(mid, text=""):
-        return {"type": "agentMessage", "id": mid, "phase": "final_answer", "text": text}
-
-    retry = {"method": "error", "params": {"willRetry": True, "error": {}}}
-    events = _feed(CodexStreamTranslator(8_000), [
-        {"method": "item/completed", "params": {"item": answer("kept", "first answer")}},
-        {"method": "item/started", "params": {"item": answer("old")}},
-        {"method": "item/agentMessage/delta", "params": {"itemId": "old", "delta": "partial"}},
-        retry, retry,
-        *([
-            {"method": "item/started", "params": {"item": answer("new")}},
-            {"method": "item/agentMessage/delta", "params": {"itemId": "new", "delta": "ok"}},
-        ] if replacement == "stream" else []),
-        {"method": "item/completed", "params": {"item": answer("new", "ok")}},
-    ])
-    assert [(e.message_id, e.text, e.replace) for e in events if isinstance(e, Delta)] == [
-        ("kept", "first answer", False), ("old", "partial", False),
-        ("old", "", True), ("new", "ok", False),
-    ]
+    tr = CodexStreamTranslator(8_000)
+    events = _feed(tr, [_agent_item("kept", "first answer"), *_retry_attempt("old")])
+    if replacement == "stream":
+        events += _feed(tr, [_agent_item("new", started=True), _agent_delta("new", "ok")])
+    assert not _retractions(events)
+    events += tr.feed(_agent_item("new", "ok"))
+    assert _retractions(events) == ["old"]
+    assert [(e.message_id, e.text) for e in events if isinstance(e, Delta) and not e.replace] == [
+        ("kept", "first answer"), ("old", "partial"), ("new", "ok")]
     assert [e.type for e in events if getattr(e, "message_id", None) == "old"] == [
         "assistant_msg_start", "delta", "delta", "assistant_msg_end",
     ]
+
+
+@pytest.mark.parametrize("intervening", [
+    [_agent_item("q", "question", delivery="async")],
+    [_agent_item("q", started=True, delivery="async"), _agent_item("q", "question")],
+    [_agent_item("q", started=True), _agent_delta("q", "question"),
+     _agent_item("q", "question", delivery="async")],
+    [_agent_delta("q", "question"), _agent_item("q", "question", delivery="async")],
+    [_agent_item("progress", "checking", phase="commentary")],
+    [_agent_item("empty", started=True)],
+    [_agent_item("empty", "  ")],
+    [_agent_item("unknown", "unclassified", phase=None)],
+    [_agent_item("kept", "first answer")],
+], ids=["async-snapshot", "async-start", "async-late", "async-delta", "commentary",
+        "start-only", "blank", "unknown", "replayed-final"])
+@pytest.mark.parametrize("outcome", ["interrupted", "replaced"])
+def test_retry_waits_for_a_new_completed_foreground_answer(intervening, outcome):
+    tr = CodexStreamTranslator(8_000)
+    events = _feed(tr, [_agent_item("kept", "first answer"), *_retry_attempt("old"), *intervening])
+    assert not _retractions(events)
+    if outcome == "replaced":
+        events += tr.feed(_agent_item("real", "answer"))
+    status = "completed" if outcome == "replaced" else "interrupted"
+    events += tr.feed({"method": "turn/completed", "params": {"turn": {"status": status}}})
+    assert _retractions(events) == (["old"] if outcome == "replaced" else [])
+    assert sum(e.type == "assistant_msg_end" and e.message_id == "old" for e in events) == 1
+    assert isinstance(events[-1], TurnEnd)
+
+
+def test_retry_chain_keeps_async_question_and_retracts_each_replaced_attempt_once():
+    tr = CodexStreamTranslator(8_000)
+    events = _feed(tr, [
+        *_retry_attempt("a"), *_retry_attempt("b"),
+        _agent_item("q", started=True, delivery="async"), _agent_item("q", "question"),
+    ])
+    assert not _retractions(events)
+    assert events[-1].delivery == "async"
+    events += tr.feed(_agent_item("c", "answer"))
+    assert _retractions(events) == ["a", "b"]
+    assert not _retractions(tr.feed(_agent_item("c", "answer")))
+
+
+def test_retry_does_not_cross_a_user_steer_in_the_same_task():
+    tr = CodexStreamTranslator(8_000)
+    events = _feed(tr, [
+        *_retry_attempt("old"),
+        {"method": "item/completed", "params": {"turnId": "task", "item": {
+            "type": "userMessage", "id": "steer",
+            "content": [{"type": "text", "text": "new question"}],
+        }}},
+        _agent_item("other", "other answer"),
+    ])
+    assert not _retractions(events)
+    assert sum(e.type == "assistant_msg_end" and e.message_id == "old" for e in events) == 1
+
+
+def test_retry_can_resume_the_same_answer_after_an_async_question():
+    tr = CodexStreamTranslator(8_000)
+    events = _feed(tr, [
+        *_retry_attempt("original"), _agent_item("q", "question", delivery="async"),
+        _agent_delta("original", " text"), _agent_item("original", "partial text"),
+        _agent_item("later", "another answer"),
+    ])
+    original = [e for e in events if getattr(e, "message_id", None) == "original"]
+    assert [e.type for e in original] == [
+        "assistant_msg_start", "delta", "delta", "assistant_msg_end",
+    ]
+    assert [e.text for e in original if isinstance(e, Delta)] == ["partial", " text"]
 
 
 @pytest.mark.parametrize("case", [
@@ -173,9 +251,7 @@ def test_retry_does_not_retract_unrelated_or_resumed_items(case):
     if case == "interrupted":
         events = tr.feed({"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}})
     else:
-        events = tr.feed({"method": "item/started", "params": {"item": {
-            "type": "agentMessage", "id": "b", "phase": "final_answer",
-        }}})
+        events = _feed(tr, [_agent_item("b", started=True), _agent_item("b", "new answer")])
     assert not any(isinstance(e, Delta) and e.replace for e in events)
 
 

@@ -2490,7 +2490,9 @@ class CodexStreamTranslator:
         self._file_diff_stream_aligned: set[str] = set()
         self._open_msg: str | None = None
         self._open_channel = "unknown"
-        self._retrying_final: str | None = None
+        # A retry can be followed by unrelated messages or another retry.
+        # Keep only the item id and the first possible replacement's ordinal.
+        self._retrying_finals: dict[str, int] = {}
         self._visible_output = False
         self._final_output = False
         self._completed_plan: tuple[str, str] | None = None
@@ -2503,7 +2505,7 @@ class CodexStreamTranslator:
         # allowing every distinct provider id to grow several parallel maps.
         # Rejected ids are not tombstoned individually: once full, *all* new ids
         # stay rejected, so a later completed event cannot resurrect them.
-        self._live_items: set[str] = set()
+        self._live_items: dict[str, int] = {}
         self._live_items_truncated = False
         self._turn_closed = False
 
@@ -2523,6 +2525,10 @@ class CodexStreamTranslator:
         method = msg.get("method")
         p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         out: list = []
+
+        if self._retrying_finals and codex_live_user_message(msg) is not None:
+            # A later steer owns a separate answer within the same native turn.
+            self._finish_retrying_finals(out)
 
         if method == "thread/tokenUsage/updated":
             owner = _optional_wire_id(p.get("turnId"), "turn")
@@ -2544,8 +2550,12 @@ class CodexStreamTranslator:
                 out.append(AssistantMsgStart(message_id=iid, channel=channel))
             delta = p.get("delta")
             if isinstance(delta, str) and delta:
-                if self._retrying_final == iid:
-                    self._retrying_final = None  # Resumed the same native item.
+                if iid in self._retrying_finals:
+                    # Resuming the original stream needs no second start.
+                    del self._retrying_finals[iid]
+                    self._close_open(out)
+                    self._open_msg = iid
+                    self._open_channel = channel
                 self._text_seen.add(iid)
                 digest = self._text_digests.setdefault(iid, hashlib.sha256())
                 digest.update(delta.encode("utf-8", "surrogatepass"))
@@ -2593,13 +2603,20 @@ class CodexStreamTranslator:
                 iid = _live_id(item.get("id") or text, "agent-message")
                 if not self._admit_live_item(iid, out):
                     return out
-                if self._retrying_final == iid:
-                    self._retrying_final = None
+                self._retrying_finals.pop(iid, None)
                 channel = _assistant_channel(item.get("phase"))
                 if channel == "unknown":
                     channel = self._message_channels.get(iid, "unknown")
                 else:
                     self._message_channels[iid] = channel
+                if item.get("delivery") == "async":
+                    self._async_messages.add(iid)
+                elif iid in self._async_messages:
+                    item = {**item, "delivery": "async"}
+                elif self._retrying_finals and channel == "final" and text.strip():
+                    # Delivery may be absent until completion. An item start
+                    # or a delta alone cannot prove that this is a replacement.
+                    self._finish_retrying_finals(out, replacement=iid)
                 # Completion carries the authoritative body. A dropped live
                 # delta must not leave a partial message permanently closed.
                 # Compare bounded digests instead of retaining another full
@@ -2625,7 +2642,6 @@ class CodexStreamTranslator:
                         replace=text_seen))
                     self._text_digests[iid] = complete_digest
                 if item.get("delivery") == "async":
-                    self._async_messages.add(iid)
                     self._refresh_final_output()
                 elif text and channel == "final":
                     self._final_output = True
@@ -3014,7 +3030,11 @@ class CodexStreamTranslator:
                 if (self._open_channel == "final"
                         and self._open_msg in self._text_seen
                         and self._open_msg not in self._async_messages):
-                    self._retrying_final = self._open_msg
+                    self._retrying_finals[self._open_msg] = len(self._live_items)
+                    # Leave its block open until it resumes, is replaced, or
+                    # the turn ends. Other items can now open independently.
+                    self._open_msg = None
+                    self._open_channel = "unknown"
                 out.append(StateEvent(
                     state="running",
                     phase="retrying",
@@ -3028,7 +3048,7 @@ class CodexStreamTranslator:
                 ))
 
         elif method == "turn/completed":
-            self._retrying_final = None
+            self._finish_retrying_finals(out)
             self._close_open(out)
             turn = p.get("turn") or {}
             st = turn.get("status") or "completed"
@@ -3097,7 +3117,7 @@ class CodexStreamTranslator:
         if item_id in self._live_items:
             return True
         if len(self._live_items) < _MAX_LIVE_ITEMS:
-            self._live_items.add(item_id)
+            self._live_items[item_id] = len(self._live_items)
             return True
         if not self._live_items_truncated:
             self._live_items_truncated = True
@@ -3170,18 +3190,21 @@ class CodexStreamTranslator:
             mid not in self._async_messages and self._message_channels.get(mid) == "final"
             for mid in self._text_seen)
 
+    def _finish_retrying_finals(self, out: list, *, replacement: str | None = None) -> None:
+        for mid, boundary in list(self._retrying_finals.items()):
+            if replacement is not None:
+                # Replaying an earlier completed item is not a new answer.
+                if self._live_items[replacement] < boundary:
+                    continue
+                out.append(Delta(message_id=mid, channel="final", text="", replace=True))
+                self._text_seen.discard(mid)
+                self._text_digests.pop(mid, None)
+            out.append(AssistantMsgEnd(message_id=mid, channel="final"))
+            del self._retrying_finals[mid]
+
     def _close_open(self, out: list) -> None:
         if self._open_msg is None:
             return
-        if self._open_msg == self._retrying_final:
-            # A different item opened without an item/completed for the old
-            # attempt. Retract its prefix before the synthetic end seals it.
-            out.append(Delta(message_id=self._open_msg, channel="final",
-                             text="", replace=True))
-            self._text_seen.discard(self._open_msg)
-            self._text_digests.pop(self._open_msg, None)
-            self._refresh_final_output()
-            self._retrying_final = None
         out.append(AssistantMsgEnd(
             message_id=self._open_msg,
             channel=self._open_channel,
