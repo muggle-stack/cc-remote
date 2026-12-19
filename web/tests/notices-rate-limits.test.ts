@@ -75,6 +75,25 @@ try {
   }));
   assert.ok(contextHtml.includes("1,000,000"));
   assert.ok(contextHtml.includes("生效压缩阈值") && contextHtml.includes("500,000"));
+  const nativeReport = {
+    total_tokens: 181_318, max_tokens: 400_000, percentage: 45.33,
+    categories: [], auto_compact_threshold_tokens: 367_000,
+  };
+  const restoredWindow = reduce({
+    ...initialState, focusedSid: "restored",
+    runtimes: { restored: { ...createRuntime(), contextReport: nativeReport } },
+  }, { type: "event", event: {
+    v: 1, ts: 12, type: "auto_compact", sid: "restored",
+    mode: "custom", threshold_tokens: 400_000, applied_mode: "custom",
+    applied_threshold_tokens: 400_000, pending: false,
+  } }).runtimes.restored;
+  assert.equal(restoredWindow.contextReport, nativeReport,
+    "restoring a matching window must retain the CLI's lower compaction trigger");
+  const nativeWindowHtml = renderToStaticMarkup(createElement(ContextPopover, {
+    report: restoredWindow.contextReport, autoCompact: restoredWindow.autoCompact,
+  }));
+  assert.match(nativeWindowHtml, /181,318 \/ 400,000/);
+  assert.match(nativeWindowHtml, /生效压缩阈值.*367,000/);
   const pendingHtml = renderToStaticMarkup(createElement(ContextPopover, {
     report: null, autoCompact: { mode: "custom", threshold_tokens: 500_000,
       applied_mode: "inherit", applied_threshold_tokens: null, pending: true },

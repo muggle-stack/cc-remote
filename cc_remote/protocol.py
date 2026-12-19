@@ -2465,9 +2465,9 @@ class WebSearch(_Base):
 class GetContext(_Command):
     """client -> wrapper: request current context window usage."""
     type: Literal["get_context"] = "get_context"
-    # Automatic focus/TurnEnd reads stay cache-only so an optional Claude
-    # control request can never block the next prompt. User-opened /context
-    # explicitly asks for a fresh native breakdown.
+    # Automatic reads use cached totals. The Wrapper can confirm a provisional
+    # Claude window with a local summary after the first reply. Opening
+    # /context explicitly asks for a fresh native reading.
     refresh: bool = False
 
 

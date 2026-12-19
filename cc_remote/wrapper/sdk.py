@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from uuid import uuid4
 
 from claude_agent_sdk import (
@@ -230,6 +230,12 @@ def _is_control_request_timeout(
     return False
 
 
+def _valid_context_summary(usage: dict) -> bool:
+    total, maximum = usage.get("totalTokens"), usage.get("maxTokens")
+    return (type(total) is int and 0 <= total <= MAX_SAFE_WIRE_INTEGER
+            and type(maximum) is int and 0 < maximum <= MAX_SAFE_WIRE_INTEGER)
+
+
 class SdkHandle:
     def __init__(
         self,
@@ -331,6 +337,9 @@ class SdkHandle:
         # until a successful turn proves normal traffic has resumed.
         self.context_probe_suppressed = False
         self._last_context_usage: dict[str, Any] | None = None
+        # The CLI can report the model ceiling until its first reply settles
+        # the conversation's automatic window. Never infer that window locally.
+        self._context_window_check: Literal["waiting", "due", "done"] = "waiting"
         # Unlike the rich control response, the latest main-chain assistant
         # usage is session/transcript state and remains valid across a child
         # reconnect.  It keeps the UI useful when the optional control request
@@ -707,6 +716,7 @@ class SdkHandle:
         # ordinary same-session reconnect; explicit transcript mutations and
         # fresh forks invalidate it through invalidate_context_usage_cache().
         self._last_context_usage = None
+        self._context_window_check = "waiting"
         if self._last_recent_context_usage is not None:
             # Counts survive a same-session reconnect; the old capacity does
             # not (the reconnect may be applying a different native window).
@@ -872,6 +882,12 @@ class SdkHandle:
             send_control = getattr(query, "_send_control_request", None)
             if not callable(send_control):
                 raise RuntimeError("bounded model control request unavailable")
+            # Only a read started after the result can confirm the window.
+            # A failed read can try again on the next reply, not on every poll.
+            confirm = self._context_window_check == "due"
+            revision = self._context_revision
+            if confirm:
+                self._context_window_check = "waiting"
             try:
                 usage = await send_control(
                     {"subtype": "get_context_usage", "detail": detail},
@@ -886,6 +902,9 @@ class SdkHandle:
                 raise
             if not isinstance(usage, dict):
                 return {}
+            if (confirm and self.client is client and revision == self._context_revision
+                    and _valid_context_summary(usage)):
+                self._context_window_check = "done"
             return usage
 
     async def refresh_message_tools(self) -> bool:
@@ -1102,6 +1121,10 @@ class SdkHandle:
     def context_revision(self) -> int:
         return self._context_revision
 
+    @property
+    def post_reply_context_due(self) -> bool:
+        return self._context_window_check == "due" and not self._control_request_lock.locked()
+
     def invalidate_context_usage_cache(self) -> None:
         """Discard readings after the native transcript changes identity/depth.
 
@@ -1112,6 +1135,7 @@ class SdkHandle:
         """
         self._context_revision += 1
         self._last_context_usage = None
+        self._context_window_check = "waiting"
         self._last_recent_context_usage = None
         self.effective_auto_compact_threshold_tokens = None
         self.raw_context_max_tokens = None
@@ -1130,7 +1154,14 @@ class SdkHandle:
             self._last_recent_context_usage = {**capacity, **recovered}
 
     def _observe_context_boundary(self, message: Any) -> None:
-        """Replace pre-compact counts while retaining this child's capacity."""
+        """Track the first completed reply and replace pre-compact counts."""
+        if isinstance(message, ResultMessage):
+            if (self._context_window_check == "waiting"
+                    and self.applied_auto_compact_mode != "custom"
+                    and message.subtype == "success" and not message.is_error
+                    and message.num_turns > 0):
+                self._context_window_check = "due"
+            return
         if (
             isinstance(message, SystemMessage)
             and message.subtype == "compact_boundary"
@@ -1140,6 +1171,7 @@ class SdkHandle:
             and message.data.get("isSidechain") is not True
         ):
             self._context_revision += 1
+            self._context_window_check = "waiting"
             capacity = {
                 key: value for key, value in {
                     **(self._last_context_usage or {}),
@@ -1581,11 +1613,7 @@ class SdkHandle:
             timeout=_CONTEXT_STARTUP_TIMEOUT, detail="summary")
         if self.client is not client or self._context_revision != revision:
             raise RuntimeError("Claude context changed during summary read")
-        total, maximum = usage.get("totalTokens"), usage.get("maxTokens")
-        if (not isinstance(total, int) or isinstance(total, bool)
-                or not 0 <= total <= MAX_SAFE_WIRE_INTEGER
-                or not isinstance(maximum, int) or isinstance(maximum, bool)
-                or not 0 < maximum <= MAX_SAFE_WIRE_INTEGER):
+        if not _valid_context_summary(usage):
             raise ValueError("Claude summary omitted a valid total or capacity")
         latest_recent = self._last_recent_context_usage
         self._record_context_usage(usage, update_model=True)
@@ -1593,9 +1621,10 @@ class SdkHandle:
             # The sole stream reader may have received a newer assistant while
             # the control response was in flight. Keep its total and only borrow
             # this generation's capacity, never the older category breakdown.
-            self._last_recent_context_usage = latest_recent
-            usage = {**usage, **latest_recent, "categories": []}
-            usage["percentage"] = latest_recent["totalTokens"] / maximum * 100
+            total = latest_recent["totalTokens"]
+            self._last_recent_context_usage = {"totalTokens": total}
+            usage = {**usage, "totalTokens": total, "categories": [],
+                     "percentage": total / usage["maxTokens"] * 100}
         return usage
 
     async def rewind_files(self, user_message_id: str) -> None:

@@ -23469,13 +23469,19 @@ class WrapperMachine:
             if not self._is_resident_context(ctx):
                 return await self._missing_session_error(cmd, "读取上下文")
             sdk = ctx.sdk
+            # TurnEnd can be consumed before or after the idle transition.
+            # Confirm a provisional Claude window once via the same local
+            # summary as live reads. Ordinary polls continue to use the cache.
+            refresh = getattr(cmd, "refresh", False)
             live_summary = bool(
-                ctx.engine == "claude" and getattr(cmd, "refresh", False)
-                and self._claude_context_work_active(ctx)
+                ctx.engine == "claude"
+                and (self._claude_context_work_active(ctx) if refresh else
+                     getattr(sdk, "post_reply_context_due", False))
                 and callable(getattr(sdk, "get_context_summary", None))
                 and not getattr(sdk, "is_claude_broker", False)
                 and not getattr(sdk, "control_plane_failed", False)
                 and not getattr(sdk, "context_probe_suppressed", False)
+                and not getattr(sdk, "service_restart_required", False)
                 and ctx.write_state == "writable" and not ctx.needs_reload
             )
             if not live_summary:

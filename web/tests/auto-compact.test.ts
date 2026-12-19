@@ -249,7 +249,7 @@ relay.setFocusedSid("claude-autocompact", "claude", "code");
 relay.sendGetContext();
 const automaticContextFrame = JSON.parse(socket.sent.at(-1) ?? "{}");
 assert.equal(automaticContextFrame.refresh, false,
-  "automatic context reads must stay cache-only");
+  "automatic context reads must not request a forced refresh");
 relay.sendGetContext(true);
 assert.equal(JSON.parse(socket.sent.at(-1) ?? "{}").refresh, true,
   "an explicit context read must request a fresh native value");

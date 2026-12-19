@@ -715,6 +715,7 @@ export default function App() {
   // synchronous ref as well so a close/reopen double click (or two idle frames
   // in one WebSocket batch) cannot enqueue duplicate native Context RPCs.
   const contextRequestLaunchesRef = useRef<Map<string, string>>(new Map());
+  const pendingClaudeTurnReadsRef = useRef(new Set<string>());
   // An idle State can be published a few milliseconds before the managed
   // Claude runner drops its final task/write claims.  Bound the compensating
   // retries for that narrow finalizer race; a genuinely active turn still
@@ -2901,6 +2902,7 @@ export default function App() {
     const historyRequests = historyRequestsRef.current;
     const turnFileRequests = turnFileRequestsRef.current;
     const contextRequestLaunches = contextRequestLaunchesRef.current;
+    const pendingClaudeTurnReads = pendingClaudeTurnReadsRef.current;
     const contextDeferredRetryAttempts =
       contextDeferredRetryAttemptsRef.current;
     const lifecycleEpoch = ++wsLifecycleEpochRef.current;
@@ -4605,14 +4607,19 @@ export default function App() {
             if (currentSid) requestHistory(
               currentSid, undefined, HISTORY_INITIAL_PAGE, msg.generation);
           }
-          // Refresh from wrapper-owned live/transcript usage. Automatic reads
-          // never issue Claude's optional native control request or use model tokens.
+          // Use the Wrapper's cached totals. It can confirm Claude's window
+          // with one local summary after the first successful reply.
           if (msg.type === "turn_end" && msg.sid) {
             if (engineRef.current === "antigravity" && msg.sid.startsWith("agy@")) requestGeminiQuota(ws);
             const runtime = stateRef.current.runtimes[msg.sid];
-            if (!runtime?.contextRequestId
-                && !runtime?.contextRefreshDeferred) {
-              sendContextRequestTo(msg.sid, false, ws);
+            if (!runtime?.contextRefreshDeferred) {
+              if (!runtime?.contextRequestId && !contextRequestLaunches.has(msg.sid)) {
+                sendContextRequestTo(msg.sid, false, ws);
+              } else if ((ownership?.engine ?? engineRef.current) === "claude") {
+                // A read that began before the result may still have the
+                // provisional window. Coalesce replies behind that read.
+                pendingClaudeTurnReads.add(msg.sid);
+              }
             }
             if (sessionActivityPendingRef.current.delete(msg.sid)) {
               const listed = Object.values(sessionListsBySurfaceRef.current)
@@ -4635,6 +4642,7 @@ export default function App() {
           if (!acceptsLifecycle()) return;
           dispatch({ type: "conn", connState: s, detail });
           if (s !== "connected") {
+            pendingClaudeTurnReads.clear();
             queryRecovery.disconnect();
             resetGeminiQuota();
             turnFileRequestsRef.current.clear();
@@ -4827,6 +4835,7 @@ export default function App() {
       turnFileRequests.clear();
       recoverableReads.clear();
       contextRequestLaunches.clear();
+      pendingClaudeTurnReads.clear();
       contextDeferredRetryAttempts.clear();
     };
   }, [
@@ -5344,6 +5353,18 @@ export default function App() {
   }, [activeDeviceOnline, archiveDetails, loadHistoryTurnDetail, state.historyBrowse, state.runtimes,
     state.focusedSid]);
 
+  // Wait for the matching response to settle in the reducer, including when
+  // TurnEnd and ContextReport arrive in the same WebSocket batch.
+  useEffect(() => {
+    const pending = pendingClaudeTurnReadsRef.current;
+    for (const sid of pending) {
+      const runtime = state.runtimes[sid];
+      if (runtime?.contextRequestId || contextRequestLaunchesRef.current.has(sid)) continue;
+      pending.delete(sid);
+      if (runtime && !runtime.contextRefreshDeferred) sendContextRequestTo(sid, false);
+    }
+  }, [state.runtimes, sendContextRequestTo]);
+
   // Prime the ring as soon as the focused session is usable. Previously the
   // first read only happened when the user opened the popover or a turn ended,
   // so a freshly loaded/restored session misleadingly painted an empty ring.
@@ -5362,8 +5383,8 @@ export default function App() {
       sendContextRequestTo(focusedSid, deferred || focusedEngine === "claude"
         && (contextRuntime?.contextReport?.max_tokens ?? 0) <= 0);
     }
-    // Both engines receive usage during a long turn. Poll cached totals; Claude
-    // only needs a native summary again if its generation's capacity is absent.
+    // Poll cached totals during long turns. Request an explicit Claude read
+    // only if this generation's capacity is still missing.
     if (focusedEngine !== "codex" && focusedEngine !== "claude") return;
     const timer = window.setInterval(() => {
       const runtime = stateRef.current.runtimes[focusedSid];
