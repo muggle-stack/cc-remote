@@ -18,18 +18,20 @@ export interface QueuedQueryEditor {
   loading: boolean;
   saving: boolean;
   error: string | null;
+  deliveryUnknown?: boolean;
 }
 
 interface DialogProps {
   editor: QueuedQueryEditor | null;
   waitReason?: QueuedQueryWaitReason;
+  retryBlocked?: boolean;
   onClose: () => void;
   onSave: (prompt: string) => boolean;
   onRetry: () => boolean;
 }
 
 export function QueuedQueryDialog({
-  editor, waitReason, onClose, onSave, onRetry,
+  editor, waitReason, retryBlocked, onClose, onSave, onRetry,
 }: DialogProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(
@@ -68,7 +70,7 @@ export function QueuedQueryDialog({
   if (!editor) return null;
   const attachmentCount = editor.imageCount + editor.fileCount;
   const emptyDraft = draft.trim().length === 0 && attachmentCount === 0;
-  const canEdit = editor.state !== "submitting";
+  const canEdit = editor.state !== "submitting" && !editor.deliveryUnknown;
   const canRetry = editor.state === "failed"
     || (editor.state === "queued" && !!editor.error);
 
@@ -82,10 +84,10 @@ export function QueuedQueryDialog({
         <div className="sheet-grip" />
         <div className="queued-query-head">
           <div>
-            <div className="sheet-title">排队消息</div>
+            <div className="sheet-title">{editor.deliveryUnknown ? "发送未确认" : "排队消息"}</div>
             <div className="queued-query-kind" aria-live="polite">
               {editor.state === "failed"
-                ? "提交失败，内容仍保存在当前浏览器"
+                ? editor.deliveryUnknown ? "消息已保存在当前浏览器" : "提交失败，内容仍保存在当前浏览器"
                 : editor.state === "submitting"
                   ? "正在等待服务端确认"
                   : waitReason === "claude_background_tasks"
@@ -126,7 +128,7 @@ export function QueuedQueryDialog({
             <div className="queued-query-attachments">
               {editor.imageCount > 0 && <span>{editor.imageCount} 张图片</span>}
               {editor.fileCount > 0 && <span>{editor.fileCount} 个文件</span>}
-              <span>编辑文字不会移除附件</span>
+              {canEdit && <span>编辑文字不会移除附件</span>}
             </div>
           )}
           {!editor.loading && editor.error && editor.prompt !== null && (
@@ -167,9 +169,9 @@ export function QueuedQueryDialog({
                 )}
                 {canRetry && (
                   <button type="button" className="queued-query-primary"
-                    disabled={editor.saving}
+                    disabled={editor.saving || retryBlocked}
                     onClick={onRetry}>
-                    {editor.saving ? "正在重试…" : "重试发送"}
+                    {editor.saving ? "正在重试…" : retryBlocked ? "等待会话同步并空闲" : "重试发送"}
                   </button>
                 )}
               </>

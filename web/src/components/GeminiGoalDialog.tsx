@@ -5,7 +5,7 @@ import { GoalObjective, GoalSheet } from "./GoalDialog";
 export default function GeminiGoalDialog({ disabled, onClose, onSend }: {
   disabled: boolean;
   onClose: () => void;
-  onSend: (prompt: string) => boolean;
+  onSend: (prompt: string) => boolean | Promise<boolean>;
 }) {
   const [objective, setObjective] = useState("");
   const [failed, setFailed] = useState(false);
@@ -14,8 +14,8 @@ export default function GeminiGoalDialog({ disabled, onClose, onSend }: {
   return <GoalSheet engine="antigravity" title="新目标" onClose={onClose} footer={<>
     <button type="button" className="goal-cancel" onClick={onClose}>取消</button>
     <button type="button" className="goal-primary" disabled={disabled || !description}
-      onClick={() => {
-        if (onSend(`/goal ${description}`)) onClose();
+      onClick={async () => {
+        if (await onSend(`/goal ${description}`)) onClose();
         else setFailed(true);
       }}>
       开始目标<Icon name="arrow-right" size={16} />
