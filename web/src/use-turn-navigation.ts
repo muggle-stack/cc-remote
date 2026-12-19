@@ -219,7 +219,7 @@ export function mergeNavigationArchive(
   const readable = archive.map(turn => !turn.done && finished.has(canonicalTurnId(turn))
     ? { ...turn, blocks: turn.blocks.filter(block => block.kind !== "text" || block.channel !== "final") }
     : turn);
-  return mergeHistoryPageCopies([...readable, ...current], "first", {
+  return mergeHistoryPageCopies([...readable, ...current], { archiveSize: readable.length }, {
     preserveCodexReceiptOrder: true,
   }).flatMap(turn => {
     if (!turn) return [];

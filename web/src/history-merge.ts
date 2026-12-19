@@ -1413,13 +1413,15 @@ function mergeTurn(
  * lookup id and already-expanded detail. Browse keeps the last copy's position
  * and page ownership; partial cache writes keep the established first slot.
  * Null slots preserve page boundaries without changing live runtime state.
+ * A navigation archive has no page boundaries. Weave local-only rows before
+ * their next shared row, using the same unambiguous aliases as deduplication.
  *
  * A client alias is usable only when it names one native row across the whole
  * window. Task/fork ids, matching prose and timestamps are never row identity:
  * multiple steered prompts may legitimately share all three. */
 export function mergeHistoryPageCopies(
   turns: readonly Turn[],
-  position: "first" | "last" = "last",
+  position: "first" | "last" | { archiveSize: number } = "last",
   { preserveCodexReceiptOrder = false }: { preserveCodexReceiptOrder?: boolean } = {},
 ): (Turn | null)[] {
   const canonicalId = (turn: Turn) => turn.historyTurnId || turn.id;
@@ -1440,6 +1442,7 @@ export function mergeHistoryPageCopies(
 
   const result: (Turn | null)[] = [...turns];
   const indexes = new Map<string, number>();
+  const observed: number[] = [];
   turns.forEach((turn, index) => {
     let key = canonicalId(turn);
     if (!turn.historyTurnId && !nativeIds.has(key)) {
@@ -1447,7 +1450,8 @@ export function mergeHistoryPageCopies(
       if (targets?.size === 1) key = targets.values().next().value!;
     }
     const previousIndex = indexes.get(key);
-    const retainedIndex = position === "first" ? previousIndex ?? index : index;
+    const retainedIndex = position === "last" ? index : previousIndex ?? index;
+    if (typeof position === "object" && index >= position.archiveSize) observed.push(retainedIndex);
     indexes.set(key, retainedIndex);
     if (previousIndex == null) return;
     const previous = result[previousIndex]!;
@@ -1473,6 +1477,13 @@ export function mergeHistoryPageCopies(
       ts: turn.ts ?? previous.ts,
     };
   });
+  if (typeof position === "object" && observed.some(i => i >= position.archiveSize)) {
+    const archive = [...indexes.values()].filter(i => i < position.archiveSize);
+    const ordered = anchoredOrder(archive, observed, i => String(i));
+    // Disjoint, repeated or contradictory anchors cannot establish order.
+    // Keep the original archive plus every unmatched row in that case.
+    if (ordered.length === indexes.size) return ordered.map(i => result[i]);
+  }
   return result;
 }
 
