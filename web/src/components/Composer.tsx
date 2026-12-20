@@ -248,13 +248,24 @@ export function Composer(p: Props) {
   const pasteGuard = useClipboardPasteGuard(taRef, p.draftKey);
   const [referenceCaret, setReferenceCaret] = useState(0);
   const refs = useDshReferences(p.readDsh, p.dshSid, input, referenceCaret, p.engine === "dsh" && !p.archived);
+  const pendingReference = useRef<{ key: string; value: string; caret: number } | null>(null);
+  // Restore the caret with the controlled value. A later animation frame can
+  // overwrite a new selection or move focus to another session's composer.
+  useLayoutEffect(() => {
+    const pending = pendingReference.current;
+    pendingReference.current = null;
+    const field = taRef.current;
+    if (!pending || pending.key !== p.draftKey || field?.value !== pending.value) return;
+    field.focus();
+    field.setSelectionRange(pending.caret, pending.caret);
+  }, [draft, p.draftKey]);
   const pickReference = (item: DshItem) => {
     if (!refs.token || !item.mention) return;
     const replacement = item.mention + (item.state === "directory" ? "" : " ");
     const next = input.slice(0, refs.token.start) + replacement + input.slice(refs.token.end);
     const caret = refs.token.start + replacement.length;
+    pendingReference.current = { key: p.draftKey, value: next, caret };
     setInput(next); setReferenceCaret(caret);
-    requestAnimationFrame(() => { taRef.current?.focus(); taRef.current?.setSelectionRange(caret, caret); });
   };
   const imeSubmitRef = useRef(new ImeSubmitGuard());
   const buttonSendTimerRef = useRef<number | null>(null);

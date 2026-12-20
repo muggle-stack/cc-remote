@@ -1556,6 +1556,32 @@ test("DSH references insert the native quoted file and session syntax", async ({
   await expect.poll(() => relay.commands.filter(c => c.type === "query" && c.prompt === "关联 @[相关会话](dsh-session:native-session)").length).toBe(1);
 });
 
+test("DSH reference completion preserves a new selection made before the next frame", async ({ page }) => {
+  await openDsh(page, { features: true });
+  const input = page.locator(".composer textarea");
+  await input.fill("检查 @report");
+  await expect(page.getByRole("option", { name: "文件 report notes.md" })).toBeVisible();
+  // Select the completed draft as soon as the list closes, before the next paint.
+  await input.evaluate((field: HTMLTextAreaElement) => {
+    const observer = new MutationObserver(() => {
+      if (field.hasAttribute("aria-controls")) return;
+      observer.disconnect();
+      field.select();
+    });
+    observer.observe(field, { attributes: true, attributeFilter: ["aria-controls"] });
+  });
+  await input.press("Enter");
+  const completed = '检查 @"report notes.md" ';
+  await expect(input).toHaveValue(completed);
+  const selection = await input.evaluate(async (field: HTMLTextAreaElement) => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return [field.selectionStart, field.selectionEnd];
+  });
+  expect(selection).toEqual([0, completed.length]);
+  await page.keyboard.insertText("关联 @session");
+  await expect(input).toHaveValue("关联 @session");
+});
+
 test("DSH Tab completes a file reference before queueing a running task", async ({ page }) => {
   const relay = await openDsh(page, { features: true, running: true });
   const input = page.locator(".composer textarea");
