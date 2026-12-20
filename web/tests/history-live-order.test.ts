@@ -7,7 +7,9 @@ import { ComposerDraftStore } from "../src/composer-drafts.ts";
 import type { History, ServerEvent } from "../src/protocol.ts";
 import {
   mergeAuthoritativeTurnDetail,
+  mergeDetailWithLiveTail,
   mergeInitialHistory,
+  reconcileCodexModerationReplay,
   reconcileSteeredToolReplay,
   restoreCachedTurnDetails,
   restoreObservedLiveTurnDetails,
@@ -695,6 +697,106 @@ try {
   const event = (body: Record<string, unknown>): ServerEvent => ({
     v: 22, ts: 10, ...body,
   } as ServerEvent);
+
+  {
+    const { boundCachedTurns } = await reducerHarness.ssrLoadModule("/src/cache.ts");
+    const sid = "codex-reload", revision = "r", generation = "g";
+    const initial = { ...initialState, focusedSid: sid,
+      sessions: [{ session_id: sid, engine: "codex" }],
+      runtimes: { [sid]: { ...createRuntime(), state: "running", historyRevision: revision,
+        historyGeneration: generation } } };
+    const frame = (body: Record<string, unknown>) =>
+      ({ type: "event", event: event({ sid, ...body }) });
+    const tool = (id: string) => ({ type: "tool_use", message_id: "msg-" + id,
+      tool_use_id: id, tool: "shell", input: {} });
+    const result = (id: string) => ({ type: "tool_result", tool_use_id: id,
+      content: "ok", is_error: false });
+    // A reconnect can start after the user and binding have left the ring.
+    // The live-only moderation item then opens a task-id row in IndexedDB.
+    let old = reduce(initial, frame({ type: "process", kind: "safety", phase: "snapshot",
+      item_id: "moderation:task", title: "内容安全检查", turn_id: "task", status: "succeeded", seq: 1 }));
+    old = reduce(old, frame({ ...tool("early"), seq: 2 }));
+    old = reduce(old, frame({ ...result("early"), seq: 3 }));
+    const cache = boundCachedTurns(old.runtimes[sid].turns) as Turn[];
+    const hydrate = (turns: Turn[]) => reduce(initial,
+      { type: "hydrate_cache", sid, turns, revision, generation });
+    const local = hydrate(cache).runtimes[sid].turns[0];
+    assert.equal(local.detailEventCount, undefined, "never request detail using the fallback task id");
+    const summary: Turn = { id: "native-user", clientMsgId: "browser", forkPointId: "task",
+      prompt: "check", done: false, detailLoaded: false, detailEventCount: 2,
+      processDetailState: "present", blocks: [] };
+    const history = frame({ type: "history", session_id: sid, generation, revision,
+      build_seq: 1, live_seq: 12, authoritative: true, in_progress: true, detail: "summary",
+      events: [], turns: [summary], newest_id: summary.id, oldest_id: summary.id, has_more: true });
+    const detail = frame({ type: "turn_detail", session_id: sid, revision, authoritative: true,
+      turn_id: summary.id, has_more: false, events: [
+        { type: "user_msg", msg_id: summary.id, client_msg_id: "browser", prompt: "check" },
+        tool("early"), result("early"), tool("later"), result("later"),
+      ].map(item => event({ ...item, sid })) });
+    const reload = (turns: Turn[]) => {
+      let state = hydrate(turns);
+      state = reduce(state, frame({ type: "turn_binding", msg_id: "browser", turn_id: "task" }));
+      state = reduce(state, frame({ ...tool("later"), seq: 11 }));
+      state = reduce(state, frame({ ...result("later"), seq: 12 }));
+      return reduce(state, history);
+    };
+    const before = reload(cache);
+    assert.equal(before.runtimes[sid].turns.length, 2,
+      "a bounded summary without shared items cannot discard the prefix");
+    const installed = reduce(before, detail);
+    const repaired = installed.runtimes[sid];
+    assert.equal(repaired.turns.length, 1, "authoritative detail absorbs the duplicate replay");
+    const owner: Turn = repaired.turns[0];
+    assert.equal(owner.historyTurnId ?? owner.id, summary.id);
+    assert.equal(owner.id, repaired.liveOwner.turnId);
+    assert.deepEqual(repaired.liveDetailTurnIds, [owner.id]);
+    assert.ok(!repaired.hydratedCacheTurnIds.includes("task"));
+    assert.equal(owner.prompt, "check");
+    const visible = (turn: Turn) => presentableProcessBlocks(
+      mergeDetailWithLiveTail(turn.detailProjection?.blocks ?? [], turn.blocks), "codex");
+    assert.deepEqual(visible(owner).map(blockIdentity), ["moderation:task", "early", "later"]);
+    let resumed = reduce(installed, frame({ type: "session_focus", session_id: "elsewhere" }));
+    resumed = reduce(resumed, frame({ type: "session_focus", session_id: sid }));
+    resumed = reduce(resumed, frame({ ...tool("latest"), seq: 13 }));
+    assert.equal(resumed.runtimes[sid].turns.length, 1);
+    assert.deepEqual(visible(resumed.runtimes[sid].turns[0]).map(blockIdentity),
+      ["moderation:task", "early", "later", "latest"]);
+    const cachedDuplicate = boundCachedTurns([{
+      ...summary, blocks: visible(owner).slice(1),
+    }, ...cache]);
+    const paint = hydrate(cachedDuplicate).runtimes[sid];
+    assert.deepEqual(paint.hydratedCacheTurnIds, [summary.id]);
+    assert.deepEqual(visible(paint.turns[0]).map(blockIdentity), ["moderation:task", "early", "later"]);
+    assert.equal(paint.turns[0].detailLoaded, false, "cache remains provisional");
+    assert.equal(reduce(reload(boundCachedTurns([owner])), detail).runtimes[sid].turns.length, 1);
+    assert.equal(reduce(reload([]), detail).runtimes[sid].turns.length, 1);
+    assert.equal(before.runtimes[sid].turns.length, 2, "prior state is immutable");
+
+    const source = { ...summary, blocks: visible(owner).slice(1) };
+    const [marker, early] = cache[0].blocks;
+    const rows = [source, cache[0]];
+    assert.equal(reconcileCodexModerationReplay(rows, source).length, 1);
+    assert.equal(reconcileCodexModerationReplay(rows, source, "task"), rows);
+    assert.equal(reconcileCodexModerationReplay(rows, { ...source, forkPointId: "different" }), rows);
+    const steer = { ...source, id: "another", clientMsgId: "other", prompt: "continue" };
+    const unproven = { kind: "text", message_id: "pending", channel: "commentary",
+      text: "unseen progress", done: false } as const;
+    for (const other of [
+      { ...cache[0], prompt: "check" }, { ...cache[0], clientMsgId: "earlier-steer" },
+      { ...cache[0], continuation: "subagent" as const },
+      { ...cache[0], blocks: [marker] }, { ...cache[0], blocks: [marker, early, early] },
+      { ...cache[0], blocks: [marker, early, unproven] },
+      { ...cache[0], blocks: [marker, { ...early, background: true }] },
+      { ...cache[0], blocks: [marker, { ...early, result: { content: "failed", is_error: true } }] },
+    ]) {
+      const separate = [source, other];
+      assert.equal(reconcileCodexModerationReplay(separate, source), separate,
+        "preserve independent user/agent rows and incomplete or conflicting evidence");
+    }
+    const shared = [steer, ...rows];
+    assert.equal(reconcileCodexModerationReplay(shared, source), shared,
+      "shared task and overlapping tool IDs do not identify a unique steer");
+  }
 
   {
     const { mergeNavigationArchive } = await reducerHarness.ssrLoadModule("/src/use-turn-navigation.ts");
