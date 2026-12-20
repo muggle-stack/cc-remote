@@ -78,12 +78,17 @@ document.getElementById('rotate').onclick=()=>{
         sites = [site]
         static_server = None
         if "VIEWER_TEST_SOURCE" not in os.environ:
-            (root / "viewer/wide.html").write_text('''<!doctype html><html><head>
+            (root / "viewer/wide.html").write_text('''<!doctype html>
+<html id="report" lang="zh-CN" dir="ltr" class="preview" data-engine="dsh" data-theme="dark"
+ data-palette="classic" style="--tint:#6ba5ff" onload="document.body.dataset.rootHandler='yes'"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{margin:0;font:20px system-ui}main{width:1400px;background:#eef3ff;min-height:2000px}
 header{display:flex;justify-content:space-between;padding:20px}button{padding:16px}
-input{width:400px}#owned{height:150px;touch-action:none}</style></head><body><main>
+input{width:400px}#owned{height:150px;touch-action:none}
+@supports (mask-image:url('')) {
+  #report.preview[data-engine=dsh][data-theme=dark][data-palette=classic] h1 {color:var(--tint)}
+}</style></head><body><main>
 <header><h1>宽页面缩放测试</h1><button id="counter">计数 0</button></header>
 <label>交互滑块<input id="range" type="range" min="0" max="100" value="50"></label><output id="value">50</output>
 <div id="owned">页面自己的手势区域</div><p style="margin-top:500px" id="anchor">阅读位置</p>

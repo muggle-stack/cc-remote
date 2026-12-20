@@ -9,6 +9,9 @@ const INTERACTIVE_PREVIEW_CSP =
   STATIC_PREVIEW_CSP + "; script-src 'unsafe-inline'";
 
 export type HtmlPreviewTheme = "light" | "dark";
+// Both preview paths rebuild <html>. Styles are handled by their own CSS
+// processors. Never pass through event handlers or URL-bearing attributes.
+export const PREVIEW_ROOT_ATTRIBUTE = /^(?:class|id|lang|dir|data-[a-z0-9_.-]+)$/;
 export interface HtmlPreviewRootAttributes {
   html: Record<string, string>;
   body: Record<string, string>;

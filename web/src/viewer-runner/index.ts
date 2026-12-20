@@ -1,4 +1,5 @@
 import { PROTOCOL_VERSION } from "../protocol";
+import { PREVIEW_ROOT_ATTRIBUTE } from "../html-preview";
 import { Compiler } from "./compiler";
 import { Resources, VIRTUAL_ORIGIN } from "./resources";
 import { installPreviewEscape } from "../preview-keyboard";
@@ -69,8 +70,12 @@ if (id && parent !== window && opaque) {
     window.fetch = resources.fetch;
     void new Compiler(resources, new Set<string>(value.script_origins), base).document().then(async ({ doc, scripts, imports, media }) => {
       installImages(resources, report);
-      document.documentElement.lang = doc.documentElement.lang;
-      document.documentElement.className = doc.documentElement.className;
+      // The compiler has already rewritten inline styles in the inert document.
+      for (const { name, value } of Array.from(doc.documentElement.attributes)) {
+        if (name === "style" || PREVIEW_ROOT_ATTRIBUTE.test(name)) {
+          document.documentElement.setAttribute(name, value);
+        }
+      }
       // Keep the base in place: removing/reinserting it momentarily restores
       // the real document URL and triggers base-uri violations in Chromium.
       for (const child of Array.from(document.head.childNodes)) if (child !== logicalBase) child.remove();

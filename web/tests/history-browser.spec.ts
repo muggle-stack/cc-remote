@@ -12384,6 +12384,8 @@ test("HTML preview retains document root attributes and resource-free nested CSS
   await expect(frame.locator("body")).toHaveAttribute("data-script-ran", "yes");
   await expect(frame.locator("body")).not.toHaveAttribute("data-root-handler-ran");
   await expect(frame.locator("body")).toHaveCSS("padding-right", "11px");
+  await expect(frame.locator("#masked-icon")).toHaveCSS("mask-image", /data:image\/svg\+xml;base64,/);
+  await expect(frame.locator("#masked-icon")).toHaveCSS("width", "16px");
   await expect(frame.locator(".nested-label")).toHaveCSS("color", "rgb(23, 45, 67)");
   await expect(frame.locator("#visualization-theme")).toHaveCSS("color", "rgb(17, 23, 38)");
   await expect(page.getByText("部分资源未加载。")).toHaveCount(0);

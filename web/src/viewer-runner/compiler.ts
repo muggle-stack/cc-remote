@@ -119,7 +119,8 @@ export class Compiler {
         } else throw new Error("无法解析预览样式导入。");
         return walkCSS.skip;
       }
-      if (node.type === "Url" && !node.value.startsWith("#")) {
+      // Empty URLs in mask feature probes must not re-fetch the HTML as an image.
+      if (node.type === "Url" && node.value !== "" && !node.value.startsWith("#")) {
         changes.push(this.resources.asset(node.value, base).then((url) => { node.value = url; }));
       }
     });

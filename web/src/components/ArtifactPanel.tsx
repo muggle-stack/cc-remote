@@ -19,6 +19,7 @@ import { artifactMediaUrl, classifyPreviewTarget } from "../preview-path";
 import { parseLocalFileTarget } from "../file-link";
 import {
   buildInteractiveSandboxDocument,
+  PREVIEW_ROOT_ATTRIBUTE,
   type HtmlPreviewRootAttributes,
   type HtmlPreviewTheme,
 } from "../html-preview";
@@ -53,11 +54,12 @@ const SOURCE_PAGE_LINES = 500;
 const URL_ATTRIBUTES = new Set(["src", "href", "xlink:href", "poster", "action", "formaction"]);
 const INLINE_HTML_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,/i;
 const LOCAL_HTML_IMAGE = /\.(?:png|jpe?g|gif|webp|avif|svg)$/i;
-const INLINE_CSS_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9+/]+={0,2}$/i;
+// Same embedded image formats as <img>. SVG stays an image in the opaque
+// document, never parsed as markup in the parent.
+const INLINE_CSS_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,[a-z0-9+/]+={0,2}$/i;
 const CSS_RESOURCE_RULES = new Set(["import", "namespace"]);
 const CSS_RESOURCE_FUNCTIONS = new Set(["expression", "src", "url"]);
 const CSS_STRING_IMAGE_FUNCTIONS = new Set(["image", "image-set", "-webkit-image-set"]);
-const PREVIEW_ROOT_ATTRIBUTE = /^(?:class|id|lang|dir|data-[a-z0-9_.-]+)$/;
 
 /** css-tree can leave valid nested selectors unparsed. Inspect their tokens
  * for resource syntax before allowing the browser to interpret them. */
@@ -77,10 +79,10 @@ function blockedRawCss(source: string): boolean {
   return blocked;
 }
 
-function blockedCssValue(value: CssNode | null): boolean {
+function blockedCssValue(value: CssNode | null, supports = false): boolean {
   return value !== null && !!find(value, node => {
     if (node.type === "Raw") return blockedRawCss(node.value);
-    if (node.type === "Url") return !INLINE_CSS_IMAGE.test(node.value);
+    if (node.type === "Url") return !(supports && node.value === "") && !INLINE_CSS_IMAGE.test(node.value);
     if (node.type !== "Function") return false;
     const name = ident.decode(node.name).toLowerCase();
     return CSS_RESOURCE_FUNCTIONS.has(name) || (CSS_STRING_IMAGE_FUNCTIONS.has(name)
@@ -95,9 +97,12 @@ function prunePreviewCss(source: string, context: "stylesheet" | "declarationLis
     const retained: string[] = [];
     let start = 0;
     walk(tree, function (node, _item, list) {
+      // A feature probe such as @supports (mask-image:url('')) loads nothing.
+      // Its nested declaration has already been checked in the at-rule prelude.
+      if (node.type === "SupportsDeclaration") return this.skip;
       const blocked = (node.type === "Declaration" && blockedCssValue(node.value))
         || (node.type === "Atrule" && (CSS_RESOURCE_RULES.has(ident.decode(node.name).toLowerCase())
-          || blockedCssValue(node.prelude)))
+          || blockedCssValue(node.prelude, ident.decode(node.name).toLowerCase() === "supports")))
         || (node.type === "Raw" && (list === this.block?.children || list === this.stylesheet?.children
           || (tree.type === "DeclarationList" && list === tree.children)) && blockedRawCss(node.value));
       if (blocked && node.loc) {
