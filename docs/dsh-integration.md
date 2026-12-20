@@ -241,7 +241,22 @@ session files.
   share their native input/answer boundary. Consumed `tool-jobs` notices retain
   a compact source receipt, so autonomous replies show “DeepSeek 继续处理” after
   reload without creating a human prompt or a false child-agent link.
-  Native `apply_patch` changes use the existing authoritative file-change pipeline;
+  On 0.3.0-rc.4 the sidebar follows Host reading records. A focused browser
+  acknowledges only a received turn and preserves explicit reminders while
+  the session stays open. The optional session-auto-resume plugin supplies
+  startup decisions and progress. Only the Host submits a continuation.
+  Installing or enabling that plugin is an operator choice. Both streams
+  share the local Host connection and exclude side chats and delegated sessions.
+- In Session tools → Subagents the newer Host exposes the lead's Agent Team
+  switch and read-only task board. Closing Team mode preserves children and
+  existing tasks. Model changes apply to a verified, continuable direct child
+  with a routable provider, model and supported effort. Old Hosts retain their
+  existing subagent controls.
+- Git-backed plugin indexes on the newer Host accept HTTPS or SSH repositories
+  with an optional relative index path and branch or full commit SHA. Git
+  authentication stays on the device. The legacy Host keeps direct HTTP(S)
+  indexes only.
+- Native `apply_patch` changes use the existing authoritative file-change pipeline;
   cc-remote does not enable optional tools or alter native permissions.
   No DSH Work mode, quota estimate, worktree
   migration, rollback or session deletion is synthesized. Unsupported actions
@@ -287,6 +302,7 @@ npm install --prefix /path/to/isolated/new @deepseek-ai/dsh@0.3.0-rc.4
 npm install --prefix /path/to/isolated/old @deepseek-ai/dsh@0.2.2-rc.1
 python -m tests.dsh_native --installation /path/to/isolated/new
 python -m tests.dsh_native --installation /path/to/isolated/old
+python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
 ```
 
 **Known timing issue in 0.3.0-rc.4.** Immediately pausing and clearing a newly
@@ -308,6 +324,10 @@ conflicts. A loopback npm fixture verifies real plugin installation, version
 selection, update, and restoration after a deliberately broken package. No
 provider credentials or arbitrary provider settings are used by the probe.
 It must be run explicitly; ordinary pytest never calls a live model.
+`--recovery-only` loads the optional recovery plugin into a temporary home,
+interrupts a scripted turn, and starts a second Host in that home. It verifies
+that a stale decision is rejected and a valid decision produces exactly one
+native continuation with no duplicate human prompt.
 `--product-only` runs the statistics, bulk cleanup, market/detail/update and
 recommendation-card acceptance subset against the same isolated runtime.
 

@@ -1,10 +1,11 @@
 """Version selection and updates through the native plugin manager."""
 import json
 import hashlib
-from urllib.parse import urlsplit
+import re
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError
+from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION
 
 
 def source_id(row):
@@ -13,10 +14,10 @@ def source_id(row):
 
 async def sources(client):
     rows = await client.rpc("pluginMarket/listIndexes")
-    revision = sources_revision(rows)
+    capabilities = {"revision": sources_revision(rows), "gitSupported": await client.host_version() == TESTED_DSH_VERSION}
     return [DshItem(id=source_id(row), title=(label(row.get("title")) or f"插件源 {index + 1} · {urlsplit(row['url']).hostname or '本机'}")[:2048],
-                   data={"url": public_url(row["url"]), "revision": revision})
-            for index, row in enumerate(rows[:128])] or [DshItem(id="sources-empty", state="empty", data={"revision": revision})]
+                   data={"url": public_url(row["url"]), **capabilities})
+            for index, row in enumerate(rows[:128])] or [DshItem(id="sources-empty", state="empty", data=capabilities)]
 
 
 def label(value):
@@ -27,8 +28,64 @@ def label(value):
     return ""
 
 
+def git_index(value, path=None, ref=None):
+    """Match the native Git index key. Never forward arbitrary query parameters."""
+    if not isinstance(value, str) or len(value) > 2048 or re.search(r"[\s\\#\x00-\x1f\x7f]", value):
+        raise ValueError
+    if value.startswith("git@github.com:"):
+        value = "ssh://git@github.com/" + value.split(":", 1)[1]
+    parts = urlsplit(value.removeprefix("git+"))
+    if parts.scheme not in {"https", "ssh"} or not parts.hostname or parts.password is not None:
+        raise ValueError
+    if parts.scheme == "ssh":
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", parts.username or ""):
+            raise ValueError
+    elif parts.username is not None:
+        raise ValueError
+    host = parts.hostname.encode("idna").decode("ascii")
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", host) or host.startswith("-"):
+        raise ValueError
+    authority = f"[{host}]" if ":" in host else host
+    if parts.port is not None and (parts.scheme != "https" or parts.port != 443):
+        authority += f":{parts.port}"
+    repo = parts.path
+    if not repo.strip("/") or any(s in {".", ".."} for s in repo.split("/")):
+        raise ValueError
+    if authority == "github.com":
+        if not re.fullmatch(r"/[\w.-]+/[\w.-]+/?", repo, re.ASCII):
+            raise ValueError
+        repo = repo.rstrip("/").removesuffix(".git") + ".git"
+    options = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2, errors="strict")
+    params = dict(options)
+    if len(params) != len(options) or set(params) - {"path", "ref"}:
+        raise ValueError
+    path = path or params.get("path", "index.json")
+    ref = ref or params.get("ref")
+    if (not isinstance(path, str) or re.search(r"[\x00-\x1f\x7f\\]", path)
+            or any(s in {"", ".", ".."} for s in path.split("/"))):
+        raise ValueError
+    query = {}
+    if path != "index.json":
+        query["path"] = path
+    if ref is not None:
+        if (not isinstance(ref, str) or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", ref) or ref in {"@", "HEAD"}
+                or ref.startswith("-") or ".." in ref or "@{" in ref or ref.endswith(".")
+                or any(not s or s.startswith(".") or s.endswith(".lock") for s in ref.split("/"))):
+            raise ValueError
+        query["ref"] = ref.lower() if re.fullmatch(r"[a-fA-F0-9]{40}", ref) else ref
+    user = f"{parts.username}@" if parts.username else ""
+    result = f"git+{parts.scheme}://{user}{authority}{quote(repo, safe='/%:@+,$&;=')}"
+    if query:
+        result += "?" + urlencode(query).replace("~", "%7E")
+    if len(result) > 2048:
+        raise ValueError
+    return result
+
+
 def public_url(value):
     try:
+        if value.startswith("git+"):
+            return git_index(value)
         parts = urlsplit(value)
         return value if parts.scheme in {"http", "https"} and parts.hostname and not (parts.username or parts.password or parts.query or parts.fragment) else None
     except ValueError:
@@ -46,7 +103,14 @@ async def change_source(client, body):
     urls = [row["url"] for row in rows]
     if body["action"] == "market_source_add":
         url = body.get("url")
-        if not isinstance(url, str) or len(url) > 2048 or not public_url(url) or any(char.isspace() for char in url):
+        if body.get("git") is True or (isinstance(url, str) and url.startswith("git+")):
+            if await client.host_version() != TESTED_DSH_VERSION:
+                raise DshError("unsupported", "当前 DSH 不支持 Git 插件源。")
+            try:
+                url = git_index(url, body.get("path"), body.get("ref"))
+            except ValueError:
+                raise DshError("invalid_source", "请检查 Git 仓库地址、索引相对路径和分支。请勿填写密码或令牌。") from None
+        elif not isinstance(url, str) or len(url) > 2048 or not public_url(url) or any(char.isspace() for char in url):
             raise DshError("invalid_source", "请输入不含账号、密钥、查询参数或片段的 HTTP(S) 插件索引地址。")
         if url in urls:
             raise DshError("source_duplicate", "这个插件源已添加。")

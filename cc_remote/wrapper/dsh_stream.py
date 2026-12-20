@@ -313,6 +313,10 @@ class DshProjection:
                     item_id=f"dsh-context-{seq}", turn_id=self.owner, kind="hook",
                     phase="end", status="succeeded", server="dsh", tool="context_injection",
                     title="上下文注入", summary=source)]
+            if source == "session-auto-resume":
+                return self.autonomous(self.turn) + [ProcessEvent(
+                    item_id=f"dsh-resume-{seq}", kind="task", turn_id=self.owner, phase="end",
+                    status="succeeded", title="重启后继续执行", server="dsh", tool="session_resume")]
             if source == "tool-jobs":
                 # Only a consumed native notice proves that a job woke the model.
                 # Keep its output in the job detail, with a compact source receipt

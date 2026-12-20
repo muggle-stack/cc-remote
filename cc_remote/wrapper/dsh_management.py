@@ -3,7 +3,7 @@ import asyncio
 import json
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper import dsh_plugins, dsh_schedules, dsh_stats
+from cc_remote.wrapper import dsh_plugins, dsh_schedules, dsh_stats, dsh_team
 from cc_remote.wrapper.dsh_client import DshError, wire_session_id
 
 READS = {"workflows", "trajectory", "schedules", "schedule_history", "settings", "presets", "bundles"}
@@ -209,6 +209,10 @@ async def apply(runtime, cmd):
     except (ValueError, TypeError, KeyError):
         raise DshError("invalid_control", "设置请求无效。") from None
     client = runtime.client
+    if action in {"session_read", "recovery_decide"}:
+        return await runtime.features.activity.manage(cmd.sid, body)
+    if action in {"team_enabled", "child_model"}:
+        return await dsh_team.manage(runtime, cmd.sid, body)
     if action == "recommendation":
         from cc_remote.wrapper.dsh_recommendations import act
         return await act(runtime, cmd.sid, body)

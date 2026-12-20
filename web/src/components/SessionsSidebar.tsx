@@ -3,7 +3,10 @@ import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useStat
 import type { ClaudeProfileInfo, CodexProfileInfo, Engine, SessionInfo, Space, State } from "../protocol";
 import type { CompletionBadgeKind } from "../completion-badges";
 import type { SessionLayout } from "../appearance";
-import type { DshRead } from "../dsh-api";
+import type { DshApiClient, DshRead } from "../dsh-api";
+import type { Turn } from "../domain/conversation";
+import { useDshActivity } from "../use-dsh-activity";
+const DshRecovery = lazy(() => import("./DshRecovery"));
 const DshSearch = lazy(() => import("./DshSearch"));
 import { Icon, EngineIcon } from "../icons";
 const NO_ACCOUNT_PROFILES: never[] = [];
@@ -34,6 +37,8 @@ const TimedTaskIndicator = lazy(() => import("./TimedTaskIndicator").then(module
 interface Props {
   maintenance?: boolean;
   readDsh?: DshRead;
+  dshApi?: DshApiClient;
+  dshTurns?: Turn[];
   onDshSearch?: (sid: string, query: string) => void;
   open: boolean;
   engine: Engine;
@@ -155,7 +160,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
   </>;
 }
 
-export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, onDshSearch,
+export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, dshApi, dshTurns, onDshSearch,
   profileScopeKey, machineId, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates, backgroundCounts,
@@ -164,6 +169,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
   const sidebarRef = useMobileSidebar(open, onOpenChange);
   const comfortable = sessionLayout === "comfortable";
   const manualUnread = useManualUnread();
+  const activity = useDshActivity(dshApi, profileScopeKey, sessions, activeSessionId, dshTurns);
   const [q, setQ] = useState("");
   const [menuCardId, setMenuCardId] = useState<string | null>(null);
   const menuAnchor = useRef<HTMLButtonElement>(null);
@@ -408,8 +414,11 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     // Prefer live runtime state (resident session) over the list snapshot.
     const st = liveStates?.[s.session_id] ?? s.state;
     const unreadScope = machineId ? { machineId, engine: s.engine ?? engine, space: s.space ?? space } : null;
-    const completion = unreadScope && manualUnread.marks[manualUnreadKey(unreadScope, s.session_id)]
-      ? "unread" : completionBadges?.[s.session_id];
+    const native = activity.current?.reading ? activity.current.records.get(s.session_id) : undefined;
+    const unread = native && (native.manualUnread || native.completedTurn > native.readTurn);
+    const completion = native ? (unread ? "unread" : undefined)
+      : unreadScope && manualUnread.marks[manualUnreadKey(unreadScope, s.session_id)]
+        ? "unread" : completionBadges?.[s.session_id];
     const background = !st || st === "idle" ? backgroundCounts?.[s.session_id] ?? 0 : 0;
     const sessionBusy = st === "running" || st === "interrupting" || background > 0;
     // Parent activity hides its own completion, not an unread side-chat result.
@@ -489,9 +498,11 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
             <button disabled={maintenance} onClick={() => doPin(s)}>
               <Icon name="pin" size={15} />{s.pinned ? "取消置顶" : "置顶"}
             </button>
-            {unreadScope && <button onClick={() => {
-              manualUnread.update(unreadScope, s.session_id, true); setMenuCardId(null); setLifting(false);
-            }}><Icon name="message" size={15} />标记为未读</button>}
+            {unreadScope && <button disabled={!!activity.current?.reading && activity.pending} onClick={() => {
+              if (activity.current?.reading) void activity.mark(s.session_id, unread ? "read" : "unread");
+              else manualUnread.update(unreadScope, s.session_id, true);
+              setMenuCardId(null); setLifting(false);
+            }}><Icon name="message" size={15} />{unread ? "标记为已读" : "标记为未读"}</button>}
             {space === "code" && capabilities.forkWorktree && (
               <button onClick={() => doForkWorktree(s)} disabled={maintenance || forkBlocked}
                 title={maintenance ? "设备正在更新" : forkBlocked ? "请等待当前任务结束" : "从当前 Git HEAD 创建新工作树"}>
@@ -663,6 +674,10 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           </div>
           <div className="s-lists">
             <div className="s-scroll" onClick={closeMenu} onScrollCapture={cancelPress}>
+              {!!activity.current?.recovery.length && <Suspense fallback={null}>
+                <DshRecovery key={profileScopeKey + activity.current.generation} activity={activity} sessions={sessions} />
+              </Suspense>}
+              {activity.error && <p role="alert" className="s-group">{activity.error}</p>}
               {engine === "dsh" && q.trim() && readDsh && onDshSearch && (activeSessionId || sessions.length > 0) && <Suspense fallback={null}><DshSearch key={profileScopeKey} query={q} sid={activeSessionId ?? sessions[0].session_id} read={readDsh} onSelect={onDshSearch} /></Suspense>}
               {filtered.length === 0 && <div className="s-group">{sessions.length === 0 ? "暂无会话" : "无匹配"}</div>}
               {pinned.length > 0 && renderGroup("__pinned__", pinned, "置顶")}

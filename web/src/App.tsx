@@ -7210,6 +7210,10 @@ export default function App() {
         activeSessionId={focusedSid}
         machineId={machineId}
         readDsh={engine === "dsh" ? dshApi.read : undefined}
+        dshApi={engine === "dsh" && activeDeviceOnline && !appUpdates.maintenance ? dshApi : undefined}
+        dshTurns={engine === "dsh" && visibleParentSid === focusedSid && rt.syncReady && !rt.loading
+          && !rt.replaying && !rt.awaitingFocusState && !historyView.browsing && !historyView.recovering
+          && !pinsShowing ? rt.turns : undefined}
         onDshSearch={(sid, query) => {
           if (!focusedSid && !state.sessions.length) return;
           setDshPanel({ sid: focusedSid ?? state.sessions[0].session_id, scope: activeScopeKey,
@@ -7956,6 +7960,7 @@ export default function App() {
       </Suspense>}
       {visibleRightPanel === "dsh" && dshPanel && <Suspense fallback={null}>
         <DshPanel key={`${dshPanel.sid}:${dshPanel.selection.target ?? ""}:${dshPanel.selection.query ?? ""}`}
+          models={focusedCatalog.dsh}
           onOpenAgent={(run, title) => { setDshPanel(null); openAgentDetail(run, title); }}
           onCompose={(prompt, preset) => {
             if (preset) {

@@ -47,6 +47,7 @@ READ_ENDPOINTS = frozenset({
     "terminal/list", "terminal/environment", "terminal/shells", "schedule/catalog", "schedule/history", "schedule/deliveryLimits", "settings/describe", "agentPresets/read", "pluginManager/listBundles", "pluginManager/inspect", "pluginManager/listVersions", "pluginManager/readBundleDetail",
 })
 WRITE_ENDPOINTS = frozenset({
+    "sessionStatus/mark", "sessionAutoResume/decide", "agentTeams/setEnabled", "subagents/selectModelByUser",
     "pluginMarket/setIndexes", "schedule/deleteInactive", "actionCards/act",
     "session/create", "session/prompt", "session/cancel", "session/updateQueue",
     "session/selectModel", "session/rename", "session/fork", "commands/execute",
@@ -56,7 +57,8 @@ WRITE_ENDPOINTS = frozenset({
     "pluginManager/setPluginEnabled", "job/kill", "workspace/archiveSession", "workspace/unarchiveSession",
     "terminal/create", "terminal/rename", "terminal/close", "schedule/create", "schedule/edit", "schedule/run", "settings/update", "settings/mutate", "pluginManager/installBundle", "pluginManager/updateBundle", "pluginManager/setBundleEnabled", "pluginManager/removeBundle",
 })
-STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events"})
+STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events",
+                              "sessionStatus/follow", "sessionAutoResume/watch"})
 
 
 class DshError(RuntimeError):
@@ -255,10 +257,16 @@ class DshClient:
             peer.reader = asyncio.create_task(self._read(peer), name="dsh-api-peer")
             return peer
 
-    async def rpc(self, endpoint: str, args: dict | None = None):
+    @property
+    def generation(self):
+        return self._peer.generation if self._peer else None
+
+    async def rpc(self, endpoint: str, args: dict | None = None, *, generation: str | None = None):
         if endpoint not in READ_ENDPOINTS | WRITE_ENDPOINTS:
             raise DshError("unsupported", "此 DSH 操作尚未适配。")
         peer = await self._connection()
+        if generation is not None and generation != peer.generation:
+            raise DshError("disconnected", "DSH 连接已变化，请刷新后重试。")
         request_id = uuid4().hex
         uncertain = endpoint in WRITE_ENDPOINTS
         envelope = {"type": "client-request", "rpcId": request_id,
@@ -421,8 +429,11 @@ class DshClient:
             local = row.get("origin") == "subagent" and row.get("parentSessionId") == native
             entries.append({**child, "activity": "running" if local and row.get("running") else "inactive",
                 "hasChildren": bool(row.get("projections", {}).get("values", {}).get("subagentCatalog", [])),
+                "modelSelection": row.get("projections", {}).get("values", {}).get("modelSelection") if local else None,
                 "available": local})
-        return {"parentAvailable": bool(rows.get(native, {}).get("agentAvailable")), "entries": entries}
+        return {"parentAvailable": bool(rows.get(native, {}).get("agentAvailable")), "entries": entries,
+                "root": native in rows and rows[native].get("origin") not in ("subagent", "side"),
+                "team": baseline.get("values", {}).get("agentTeam")}
 
     async def history_baseline(self, sid: str) -> dict:
         baseline = await self.rpc("session/projections", {"request": {

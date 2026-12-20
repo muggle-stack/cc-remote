@@ -46,7 +46,7 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
   const commands: Record<string, unknown>[] = [];
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
@@ -55,6 +55,8 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
   let currentGoal = nativeState.goal;
   let recommendationDismissed = false;
   let cleanupCount = 8;
+  let enabled = false, recovery = "awaiting-decision";
+  const reading = { completedTurn: 3, readTurn: 0, manualUnread: false, failed: false };
   const marketSources = [{ id: "source", title: "本机配置的插件源", data: { revision: "sources-1", url: "https://example.test/plugins.json" } }];
   const settingItems: DshItem[] = [
     { id: "subagent", title: "subagent", detail: "", state: "settings", has_children: false, controllable: true, data: { revision: 4, applies: "live", values: { maxDepth: 1, maxActiveSubagents: 8 }, constraints: { maxDepth: { min: 0, step: 1 }, maxActiveSubagents: { min: 1, step: 1 } } } },
@@ -156,7 +158,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
             ...(features ? [{ kind: "tool", message_id: "present", tool_use_id: "present-file", tool: "present",
               input: { files: [{ path: "/tmp/dsh-test/report.xlsx", description: "路线图" }] },
               result: { content: "Presented", is_error: false }, done: true }] : []),
-            { kind: "text", message_id: "answer", text: features ? "[项目目录](/tmp/dsh-test/dir) 和 [文件行号](/tmp/dsh-test/README.md:7)" : "DSH 已准备好。", channel: "final", done: true },
+            { kind: "text", message_id: modern ? "dsh-step-3-2-final" : "answer", text: features ? "[项目目录](/tmp/dsh-test/dir) 和 [文件行号](/tmp/dsh-test/README.md:7)" : "DSH 已准备好。", channel: "final", done: true },
           ] }], ...historyPagination });
       if (cmd.type === "set_dsh_control" && cmd.kind === "terminal" && JSON.parse(String(cmd.value)).action === "input") {
         setTimeout(() => emit({ type: "dsh_command_result", sid: cmd.sid, request_id: cmd.cmd_id, status: "success", text: "" }), 350);
@@ -178,6 +180,12 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "set_dsh_control" && cmd.kind === "manage") {
         const body = JSON.parse(String(cmd.value));
         if (commandSuccess && body.action === "recommendation" && body.verb === "dismiss") recommendationDismissed = true;
+        if (commandSuccess && body.action === "team_enabled") enabled = body.enabled;
+        if (commandSuccess && body.action === "session_read") {
+          if (body.mark !== "unread") reading.readTurn = body.throughTurn;
+          if (body.mark !== "acknowledge") reading.manualUnread = body.mark === "unread";
+        }
+        if (commandSuccess && body.action === "recovery_decide") recovery = body.choice === "resume" ? "resumed" : "";
         if (commandSuccess && body.action === "schedule_cleanup") cleanupCount = 0;
         if (commandSuccess && body.action === "market_source_add") marketSources.push({ id: "added", title: "新增插件源", data: { revision: "sources-2", url: body.url } });
         if (body.action === "settings") {
@@ -231,7 +239,18 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           ...(cmd.run_id === "dsh@grandchild" ? [] : [{ type: "process", item_id: "nested", kind: "agent", phase: "end", status: "unknown", server: "dsh", tool: "subagent_reference", title: "回归测试", input: { agent_run_id: "dsh@grandchild" }, v: PROTOCOL_VERSION, ts: 3 }]),
         ] });
       if (features && cmd.type === "read_dsh") {
-        const items = cmd.kind === "search" ? [{ id: "hit", sid, title: "DSH 原生会话", detail: `匹配 ${cmd.query}` }]
+        const items = modern && cmd.query === "session-activity" ? [
+          { id: "activity", data: { generation: "peer", revision: 1, reading: true, recovery: true } },
+          { id: sid, sid, state: "reading", data: reading },
+          ...(recovery ? [{ id: sid, sid, state: recovery }] : []),
+        ] : modern && cmd.kind === "subagents" && cmd.before_seq === 255 ? [
+          { id: "last", sid: "dsh@last", title: "最后一个子代理", mode: "one-shot", state: "inactive" },
+        ] : modern && cmd.kind === "subagents" && cmd.query === "team" ? [
+          { id: "agent-team", state: "team", controllable: true, data: { generation: "peer", enabled, total: 1,
+            tasks: [{ id: "1", subject: "验证运行环境", status: "pending", description: "检查编译工具", ready: true }] } },
+          { id: "child", sid: "dsh@child", title: "检查构建", mode: "continuable", state: "inactive", controllable: true,
+            data: { generation: "peer", model: "dsh:deepseek-official:deepseek-flash" } },
+        ] : cmd.kind === "search" ? [{ id: "hit", sid, title: "DSH 原生会话", detail: `匹配 ${cmd.query}` }]
           : product && cmd.kind === "plugins" && cmd.query === "recommendations" ? recommendationDismissed ? [] : [{ id: "recommend-1", title: "持久终端", detail: "让开发服务在后台持续运行。", state: "proposed", controllable: true, data: { owner: "native-prompt", name: "@example/plugin" } }]
           : cmd.kind === "references" ? [
             { id: "file", title: "report notes.md", path: "report notes.md", state: "file", mention: '@"report notes.md"' },
@@ -247,7 +266,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           : product && cmd.kind === "schedules" && cmd.query === "cleanup" ? [{ id: "cleanup", data: { count: cleanupCount, revision: "cleanup-1" } }]
           : cmd.kind === "schedules" ? [{ id: "review", sid, title: "每周审查", detail: "检查变更", state: "active", data: { id: "review", kind: "every", title: "每周审查", prompt: "检查变更", everySeconds: 300, updatedAt: "rev1", target: { kind: "session", sid }, scheduledAt: "2026-10-22T00:00:00Z" } }]
           : cmd.kind === "schedule_history" ? [{ id: "delivery", sid, title: "2026-10-22 08:00", detail: "delivery-1", state: "delivered" }]
-          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).sources ? marketSources
+          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).sources ? marketSources.map(r => ({ ...r, data: { ...r.data, gitSupported: modern } }))
           : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).detail ? [{ id: "detail", detail: "## 使用方式\n\n- 启动服务\n- 读取输出\n\n```sh\nnpm run dev\n```\n\n<script>window.fixtureBad = true</script>\n\n[unsafe](javascript:alert(1)) ![preview](https://tracker.invalid/image.png)", state: "found" }]
           : product && cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).market ? [{ id: "market-plugin", title: "市场插件", detail: "原生索引中的示例", state: "not-installed", data: { source: "source", version: "1.0.0", fetchedAt: 1, installTarget: { source: "source", name: "market-plugin", version: "1.0.0" } } }]
           : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).git ? [
@@ -267,7 +286,9 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           : cmd.kind === "conversation" ? [{ id: "message", title: "DSH", detail: `已经检查构建 ${cmd.query ?? ""}`, state: "message" }]
           : cmd.kind === "deliverables" ? [{ id: "file", title: "report.xlsx", path: "/tmp/dsh-test/report.xlsx", detail: "交付文件" }]
           : [{ id: "version", title: "DSH 版本", detail: "0.2.2-rc.1", state: "active" }];
-        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false, ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
+        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false,
+          ...(modern && cmd.kind === "subagents" && !cmd.before_seq ? { has_more: true, next_seq: 255 } : {}),
+          ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
       }
       if (features && cmd.type === "act_dsh_subagent") emit({ type: "dsh_command_result", sid: cmd.sid,
         request_id: cmd.cmd_id, status: "success", text: cmd.action === "stop" ? "已请求停止子代理" : "已加入子代理队列" });
@@ -2659,4 +2680,62 @@ test("DSH terminal batches unsent keystrokes behind delayed acknowledgements", a
     inputFrames: writes().length, characters: text.length }));
   expect(writes().length).toBeLessThan(text.length);
   expect(writes().every(command => new TextEncoder().encode(command.value.data).byteLength <= 2048)).toBe(true);
+});
+
+test("DSH Host reminders follow visible native turns and restart decisions never resend a prompt", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false }));
+  const relay = await openDsh(page, { modern: true, commandSuccess: true, features: true });
+  const writes = () => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)));
+  if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
+  const card = page.locator(".sessions .scard").first();
+  await expect(card.locator(".completed")).toHaveText("未读");
+  expect(writes()).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(card.locator(".completed")).toHaveCount(0);
+  expect(writes()).toEqual([{ action: "session_read", generation: "peer", mark: "acknowledge", throughTurn: 3 }]);
+  await card.getByLabel("更多操作").click();
+  await page.getByRole("button", { name: "标记为未读" }).click();
+  await expect(card.locator(".completed")).toHaveText("未读");
+  await page.getByRole("button", { name: "1 个中断会话待确认" }).click();
+  const dialog = page.getByRole("dialog", { name: "重启后恢复会话" });
+  await dialog.getByRole("button", { name: "继续执行" }).click();
+  await expect(dialog.getByText("已恢复", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "知道了" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes().map(w => w.choice ?? w.mark)).toEqual(["acknowledge", "unread", "resume", "dismiss"]);
+  expect(relay.commands.some(c => c.type === "query")).toBeFalsy();
+  await expect(card.locator(".completed")).toHaveText("未读");
+});
+
+test("DSH Host team board, model selector and Git index configuration", async ({ page }) => {
+  const relay = await openDsh(page, { modern: true, commandSuccess: true, features: true, product: true });
+  await openDshTools(page);
+  const panel = page.getByLabel("DSH 会话工具", { exact: true });
+  await expect(panel.getByRole("button", { name: "最后一个子代理", exact: true })).toBeVisible();
+  await panel.getByRole("switch", { name: "Agent Team" }).click();
+  await expect(panel.getByRole("switch", { name: "Agent Team" })).toBeChecked();
+  await panel.getByText("验证运行环境").click();
+  await expect(panel.getByText("检查编译工具")).toBeVisible();
+  await panel.getByRole("button", { name: "DeepSeek-V41-Flash" }).click();
+  const model = page.getByRole("dialog", { name: "子代理模型" });
+  await model.getByLabel("推理强度").selectOption("off");
+  await model.getByRole("button", { name: "保存模型" }).click();
+  await expect(model).toHaveCount(0);
+  await selectDshTool(page, "插件");
+  await panel.getByRole("button", { name: "插件源", exact: true }).click();
+  await panel.getByRole("button", { name: "管理插件源 · 1" }).click();
+  const sources = page.getByRole("dialog", { name: "管理插件源" });
+  await sources.getByLabel("来源类型").selectOption("git");
+  await sources.getByLabel("仓库地址").fill("https://example.test/plugins.git");
+  await sources.getByLabel("索引文件").fill("market/index.json");
+  await sources.getByLabel("分支或完整提交 SHA").fill("stable");
+  await sources.getByRole("button", { name: "添加来源" }).click();
+  await expect(sources.locator(".dsh-source-row").filter({ hasText: "https://example.test/plugins.git" })).toBeVisible();
+  const writes = relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)));
+  expect(writes).toContainEqual({ action: "team_enabled", enabled: true, generation: "peer" });
+  expect(writes).toContainEqual({ action: "child_model", child: "dsh@child", generation: "peer", model: "dsh:deepseek-official:deepseek-flash", effort: "off" });
+  expect(writes).toContainEqual({ action: "market_source_add", url: "https://example.test/plugins.git", revision: "sources-1", git: true, path: "market/index.json", ref: "stable" });
 });

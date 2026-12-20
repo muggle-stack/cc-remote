@@ -78,6 +78,18 @@ async def exercise(machine, runtime, sid):
             assert not page.error, page
             return page.items
         sources = await read({"sources": True})
+        if sources[0].data["gitSupported"]:
+            added = await manage({"action": "market_source_add", "git": True,
+                                  "url": "https://example.invalid/group/repo.git", "path": "market/index.json",
+                                  "ref": "release/test", "revision": sources[0].data["revision"]})
+            assert added.status == "success", added
+            sources = await read({"sources": True})
+            source = next(row for row in sources if row.data.get("url") ==
+                          "git+https://example.invalid/group/repo.git?path=market%2Findex.json&ref=release%2Ftest")
+            removed = await manage({"action": "market_source_remove", "source": source.id, "revision": source.data["revision"]})
+            assert removed.status == "success", removed
+            sources = await read({"sources": True})
+            print("PASS native Git market index save, readback and removal", flush=True)
         added = await manage({"action": "market_source_add", "url": origin + "/index.json", "revision": sources[0].data["revision"]})
         assert added.status == "success", added
         sources = await read({"sources": True})

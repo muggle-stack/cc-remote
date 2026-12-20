@@ -12,8 +12,9 @@ from cc_remote.protocol import DshCommandResult, DshDownloadChunk, DshItem, DshR
 from cc_remote.wrapper.dsh_client import DshError, SUPPORTED_DSH_VERSIONS, TESTED_DSH_VERSION, native_session_id, wire_session_id
 from cc_remote.wrapper.dsh_stream import text_content
 from cc_remote.wrapper.dsh_card_blocks import card_answer
-from cc_remote.wrapper import dsh_management, dsh_recommendations
+from cc_remote.wrapper import dsh_management, dsh_recommendations, dsh_team
 from cc_remote.wrapper.dsh_terminal import DshTerminals
+from cc_remote.wrapper.dsh_activity import DshActivity
 
 EXPORT_LIMIT = 128 * 1024 * 1024
 CHUNK_SIZE = 256 * 1024
@@ -23,6 +24,7 @@ class DshFeatures:
     def __init__(self, runtime):
         self.runtime = runtime
         self.terminals = DshTerminals(runtime)
+        self.activity = DshActivity(runtime)
         self.exports: dict[str, tuple[str, str, str, int, float]] = {}
         self.export_lock = asyncio.Lock()
         self.sources_lock = asyncio.Lock()
@@ -121,9 +123,11 @@ class DshFeatures:
                     await self.descendant(cmd.sid, parent)
                 result = await self.client.list_subagents(parent)
                 modern = await self.client.host_version() == TESTED_DSH_VERSION
+                generation = self.client.generation if modern and cmd.query == "team" else None
                 can_address = modern or bool(result.get("parentAvailable"))
                 response.items = [DshItem(id=row["id"], sid=wire_session_id(row["id"]) if row.get("mode") in {"one-shot", "continuable"} else None,
                     title=str(row.get("label") or row["id"])[:2048],
+                    data=dsh_team.child_model(row, generation) if generation else None,
                     state=row.get("activity", row.get("reason", "unavailable")),
                     mode=row.get("mode") if row.get("mode") in {"one-shot", "continuable"} else None, has_children=bool(row.get("hasChildren")),
                     controllable=can_address and row.get("available", not modern) is True and row.get("mode") == "continuable",
@@ -131,6 +135,14 @@ class DshFeatures:
                         else "无法确认子代理归属，当前仅可查看" if row.get("available", not modern) is not True
                         else "父会话未运行，当前仅可查看" if not can_address else "")
                     for row in result.get("entries", [])[:256]]
+                if generation and parent == cmd.sid:
+                    # The board shares the 256-item envelope, never a child slot.
+                    offset = cmd.before_seq or 0
+                    if not offset and (team := dsh_team.board(result, generation)):
+                        response.items.insert(0, team)
+                    if len(response.items) > 256:
+                        response.has_more, response.next_seq = True, 255
+                    response.items = response.items[offset:offset + 256]
             elif cmd.kind in {"conversation", "deliverables"}:
                 target = cmd.target_sid or cmd.sid
                 if target != cmd.sid:
@@ -165,6 +177,8 @@ class DshFeatures:
                                 detail=value[:65536], state="message"))
                     response.has_more = bool(snapshot.get("hasMore"))
                     response.next_seq = records[0]["event"]["seq"] if records and response.has_more else None
+            elif cmd.kind == "diagnostics" and cmd.query == "session-activity":
+                response.items = await self.activity.read(cmd, response)
             elif cmd.kind == "diagnostics":
                 snapshot = await self.client.history_snapshot(cmd.sid, max_messages=1)
                 values = snapshot.get("projections", {}).get("values", {})
@@ -349,6 +363,7 @@ class DshFeatures:
 
     async def close(self):
         self.closed = True
+        await self.activity.close()
         await self.terminals.close()
         tasks = [entry[2] for entry in self.inflight.values()]
         if self.cleanup is not None:

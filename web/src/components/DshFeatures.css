@@ -107,3 +107,5 @@
 .dsh-source-row small{display:block;color:var(--dim);overflow-wrap:anywhere;margin-top:4px}
 .dsh-confirm form label{display:grid;gap:8px;margin-top:16px;font-size:13px}
 .dsh-confirm form input{box-sizing:border-box;width:100%;padding:10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg);color:var(--text)}
+.dsh-recovery-link{display:block;width:100%;padding:10px 12px;margin:0 0 6px;border:0;border-radius:10px;text-align:left;font-size:13px;background:var(--accent-weak);color:var(--accent-ink);cursor:pointer}
+.dsh-confirm .dsh-feature-row>button{background:var(--raised);color:var(--text);margin:4px 8px 0 0}

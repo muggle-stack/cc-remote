@@ -36,6 +36,38 @@ async def exercise(machine, runtime, sid, child):
             client_id=browser, cmd_id=uuid4().hex))
         assert (result.status == "success") == success, result
         return result
+    from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
+    if await runtime.client.host_version() == TESTED_DSH_VERSION:
+        activity = (await read("diagnostics", query="session-activity")).items
+        header = activity[0].data
+        assert header["reading"]
+        generation = header["generation"]
+        record = next(item for item in activity if item.sid == sid and item.state == "reading")
+        through = record.data["completedTurn"]
+        assert through > 0
+        for mark, manual in (("unread", True), ("acknowledge", True), ("read", False)):
+            await manage({"action": "session_read", "generation": generation, "mark": mark, "throughTurn": through})
+            async with asyncio.timeout(3):
+                while True:
+                    items = (await read("diagnostics", query="session-activity")).items
+                    row = next(item.data for item in items if item.sid == sid and item.state == "reading")
+                    if row["manualUnread"] == manual and (mark == "unread" or row["readTurn"] >= through):
+                        break
+                    await asyncio.sleep(.05)
+        print("PASS native session read, manual reminder and acknowledgement", flush=True)
+        team = (await read("subagents", query="team")).items
+        assert team[0].state == "team" and team[0].controllable and not team[0].data["enabled"], team
+        for enabled in (True, False):
+            await manage({"action": "team_enabled", "generation": generation, "enabled": enabled})
+            assert (await read("subagents", query="team")).items[0].data["enabled"] == enabled
+        print("PASS native Agent Team enable and disable with projection readback", flush=True)
+        agent = next(item for item in team if item.id == child["id"])
+        assert agent.controllable and agent.data["generation"] == generation
+        await manage({"action": "child_model", "child": agent.sid, "generation": generation,
+                      "model": "dsh:deepseek-official:deepseek-flash", "effort": "off"})
+        selected = next(item for item in (await read("subagents", query="team")).items if item.id == agent.id)
+        assert selected.data.get("effort") == "off", selected
+        print("PASS native child-specific model selection with projection readback", flush=True)
     timing = {"kind": "daily", "daily": {"time": "09:00:00", "time_zone": "Asia/Taipei"}}
     for destination in ({"kind": "session", "sid": sid}, {"kind": "new_once"}, {"kind": "new"}):
         title = "Offline " + destination["kind"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -51,26 +52,8 @@ async def goal_then_schedule(client, sid, native):
     print("PASS direct Host schedule execution after immediate Goal pause/clear", flush=True)
 
 
-async def exercise(installation, root, *, product_only=False, goal_schedule_only=False):
-    manifest = installation / "node_modules/@deepseek-ai/dsh/package.json"
-    version = json.loads(manifest.read_text())["version"]
-    assert version in SUPPORTED_DSH_VERSIONS
-    (root / "node_modules").symlink_to(
-        installation / "node_modules", target_is_directory=True
-    )
-    shutil.copyfile(
-        REPO / "tests/fixtures/dsh/scripted-adapter.mjs", root / "scripted-adapter.mjs"
-    )
-    (root / "toggle-fixture.mjs").write_text("export function apply() {}\n")
-    # Explicitly opt the isolated preset into the upstream optional tool. The
-    # installation and operator presets stay untouched.
-    standard = (installation / "node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml").read_text()
-    patch_preset = textwrap.dedent(standard.split("- insert:\n", 1)[1]).replace("applyPatch: false", "applyPatch: true")
-    (root / "patch.yml").write_text(
-        "- id: tool-fs\n  config:\n    applyPatch: true\n- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n- id: llm-deepseek\n  disabled: true\n- id: llm-pi-ai\n  disabled: true\n- insert:\n"
-        + f"    - id: cc-remote-metadata\n      name: {json.dumps(str(REPO / 'integrations/dsh/cc-remote.mjs'))}\n    - id: offline-model\n      name: {json.dumps(str(root / 'scripted-adapter.mjs'))}\n    - id: cc-remote-toggle-fixture\n      name: {json.dumps(str(root / 'toggle-fixture.mjs'))}\n"
-        + patch_preset
-    )
+@asynccontextmanager
+async def isolated_host(installation, root, version):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -123,6 +106,40 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
         from cc_remote.wrapper.dsh_pair import pair
         await pair(match.group(), root / "control.json")
         assert await client.host_version() == version
+        yield client
+    finally:
+        if client:
+            await client.close()
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+        await asyncio.to_thread(process.wait, timeout=10)
+
+
+async def exercise(installation, root, *, product_only=False, goal_schedule_only=False, recovery_only=False):
+    manifest = installation / "node_modules/@deepseek-ai/dsh/package.json"
+    version = json.loads(manifest.read_text())["version"]
+    assert version in SUPPORTED_DSH_VERSIONS
+    (root / "node_modules").symlink_to(
+        installation / "node_modules", target_is_directory=True
+    )
+    shutil.copyfile(
+        REPO / "tests/fixtures/dsh/scripted-adapter.mjs", root / "scripted-adapter.mjs"
+    )
+    (root / "toggle-fixture.mjs").write_text("export function apply() {}\n")
+    # Explicitly opt the isolated preset into the upstream optional tool. The
+    # installation and operator presets stay untouched.
+    standard = (installation / "node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml").read_text()
+    patch_preset = textwrap.dedent(standard.split("- insert:\n", 1)[1]).replace("applyPatch: false", "applyPatch: true")
+    (root / "patch.yml").write_text(
+        "- id: tool-fs\n  config:\n    applyPatch: true\n- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n- id: llm-deepseek\n  disabled: true\n- id: llm-pi-ai\n  disabled: true\n- insert:\n"
+        + f"    - id: cc-remote-metadata\n      name: {json.dumps(str(REPO / 'integrations/dsh/cc-remote.mjs'))}\n    - id: offline-model\n      name: {json.dumps(str(root / 'scripted-adapter.mjs'))}\n    - id: cc-remote-toggle-fixture\n      name: {json.dumps(str(root / 'toggle-fixture.mjs'))}\n"
+        + patch_preset
+    )
+    if recovery_only:
+        assert version != LEGACY_DSH_VERSION
+        from tests.dsh_native_recovery import exercise as exercise_recovery
+        return await exercise_recovery(lambda: isolated_host(installation, root, version), root)
+    async with isolated_host(installation, root, version) as client:
         catalog = await model_catalog(client)
         print(
             "PASS native API Peer, model catalog",
@@ -576,13 +593,6 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
         finally:
             await runtime.close()
 
-    finally:
-        if client:
-            await client.close()
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-        await asyncio.to_thread(process.wait, timeout=10)
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -591,12 +601,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--product-only", action="store_true")
     mode.add_argument("--goal-schedule-only", action="store_true")
+    mode.add_argument("--recovery-only", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cc-remote-dsh-v4-"))
     print("Offline probe directory:", root, flush=True)
     try:
         asyncio.run(exercise(args.installation.resolve(), root, product_only=args.product_only,
-                             goal_schedule_only=args.goal_schedule_only))
+                             goal_schedule_only=args.goal_schedule_only, recovery_only=args.recovery_only))
     finally:
         if not args.keep:
             shutil.rmtree(root)
