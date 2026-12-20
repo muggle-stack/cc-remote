@@ -786,6 +786,11 @@ export function reconcileCodexToolReplay(
   return turns.slice(0, -1);
 }
 
+function isCodexModerationMarker(block: Block, task: string): boolean {
+  return block.kind === "process" && block.processKind === "safety"
+    && block.turn_id === task && block.item_id === `moderation:${task}`;
+}
+
 /** A Codex moderation snapshot can be the first frame left in the replay
  * ring. Until the user binding arrives, its task id is a local row key, not
  * a GetTurnDetail cursor. A real steer or autonomous turn has its own anchor. */
@@ -794,9 +799,7 @@ function isCodexModerationReplay(turn: Turn): boolean {
     && !turn.done && !turn.error && !turn.interrupted && !turn.continuation
     && !turn.timedTask && !turn.sourceThreadId && !turn.sessionMessages?.length
     && !turn.fileChanges && !turn.detailProjection && !turn.liveSpillBlocks?.length
-    && turn.blocks.some(block => block.kind === "process"
-      && block.processKind === "safety" && block.turn_id === turn.id
-      && block.item_id === `moderation:${turn.id}`);
+    && turn.blocks.some(block => isCodexModerationMarker(block, turn.id));
 }
 
 /** A short summary may omit the entire cached prefix. Retry the proof against
@@ -1977,8 +1980,15 @@ export function installAuthoritativeTurnDetailPage(
   // already received on the live stream. Keep the bounded live row while its
   // native turn is open; rendering merges it with detail by item identity.
   // A later completed detail read can retire this provisional tail.
-  const liveCandidates = summary.done && !preserveLiveTail ? [] : summary.blocks.filter(
-    (block) => !isFinalTextBlock(block));
+  // The native transcript never includes Codex's live moderation check.
+  // Keep that exact task marker in the rendered timeline after completion,
+  // without retaining the provisional calls that proved its ownership.
+  const task = nativeTaskIdentity(summary);
+  const liveCandidates = summary.blocks.filter(block => {
+    if (!summary.done || preserveLiveTail) return !isFinalTextBlock(block);
+    return !!task && isCodexModerationMarker(block, task) && !block.background
+      && !processBlocks.some(item => blockIdentity(item) === blockIdentity(block));
+  });
   const liveIds = new Set(liveCandidates.map(blockIdentity));
   const liveProcess = mergeBlocks(
     processBlocks, liveCandidates, false, false, false, "combine",

@@ -757,6 +757,23 @@ try {
     const visible = (turn: Turn) => presentableProcessBlocks(
       mergeDetailWithLiveTail(turn.detailProjection?.blocks ?? [], turn.blocks), "codex");
     assert.deepEqual(visible(owner).map(blockIdentity), ["moderation:task", "early", "later"]);
+    // The user can finish the task or move on to another steer while
+    // authoritative detail for the closed owner is still in flight.
+    for (const state of ["idle", "running"]) {
+      const runtime = before.runtimes[sid];
+      const closed = { ...runtime, state,
+        liveOwner: state === "idle" ? undefined : { ...runtime.liveOwner, turnId: "next" },
+        turns: runtime.turns.map((row: Turn) => row.id === owner.id
+          ? { ...row, done: true, detailRequestedLive: false } : row) };
+      const settled = reduce({ ...before, runtimes: { [sid]: closed } }, detail);
+      const turns: Turn[] = settled.runtimes[sid].turns;
+      assert.equal(turns.length, 1);
+      assert.equal(turns[0].done, true);
+      assert.deepEqual(visible(turns[0]).map(blockIdentity), ["moderation:task", "early", "later"],
+        "a closed owner keeps its live-only check before the first proven call");
+      const repeated = reduce(settled, detail).runtimes[sid].turns[0];
+      assert.deepEqual(visible(repeated).map(blockIdentity), ["moderation:task", "early", "later"]);
+    }
     let resumed = reduce(installed, frame({ type: "session_focus", session_id: "elsewhere" }));
     resumed = reduce(resumed, frame({ type: "session_focus", session_id: sid }));
     resumed = reduce(resumed, frame({ ...tool("latest"), seq: 13 }));
