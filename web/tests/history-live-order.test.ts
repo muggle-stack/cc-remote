@@ -9,7 +9,9 @@ import {
   mergeAuthoritativeTurnDetail,
   mergeDetailWithLiveTail,
   mergeInitialHistory,
+  pendingCodexToolReplay,
   reconcileCodexModerationReplay,
+  reconcileCodexToolReplay,
   reconcileSteeredToolReplay,
   restoreCachedTurnDetails,
   restoreObservedLiveTurnDetails,
@@ -796,6 +798,106 @@ try {
     const shared = [steer, ...rows];
     assert.equal(reconcileCodexModerationReplay(shared, source), shared,
       "shared task and overlapping tool IDs do not identify a unique steer");
+  }
+
+  {
+    // This reconnect starts in the last shell call of an already cached
+    // successful steer. The command's live envelope is NOT its native owner.
+    const { boundCachedTurns } = await reducerHarness.ssrLoadModule("/src/cache.ts");
+    const sid = "codex-shell-suffix", revision = "r", generation = "g";
+    const initial = { ...initialState, focusedSid: sid,
+      sessions: [{ session_id: sid, engine: "codex", state: "idle" }],
+      runtimes: { [sid]: createRuntime() } };
+    const frame = (body: Record<string, unknown>) =>
+      ({ type: "event", event: event({ sid, ...body }) });
+    const owner: Turn = { id: "steer", clientMsgId: "client", forkPointId: "task",
+      prompt: "submit", done: true, ts: 11000, doneTs: 141000,
+      processStartedTs: 12000, processDoneTs: 131404, detailEventCount: 17,
+      detailLoaded: false, processDetailState: "present",
+      blocks: [{ kind: "text", message_id: "final", text: "Submitted.", channel: "final", done: true }] };
+    const earlier = { ...owner, id: "root", clientMsgId: "first", prompt: "review",
+      blocks: [], doneTs: 11000, processDoneTs: 11000 };
+    const history = (extra: Record<string, unknown> = {}) => frame({
+      type: "history", session_id: sid, generation, revision, detail: "summary",
+      authoritative: true, in_progress: false, has_more: true, build_seq: 2, live_seq: 20,
+      ts: 1200, newest_id: owner.id, oldest_id: earlier.id, turns: [earlier, owner], events: [], ...extra });
+    const tool = { type: "tool_use", tool: "shell", input: {}, message_id: "old-envelope",
+      tool_use_id: "exec-id", ts: 130.097 };
+    const result = { type: "tool_result", tool_use_id: tool.tool_use_id, ts: 131.404,
+      status: "succeeded", duration_ms: 1306, exit_code: 0, is_error: false, content: "ok" };
+    const hydrate = (turns: Turn[]) => reduce(initial, { type: "hydrate_cache", sid,
+      revision, generation, turns: boundCachedTurns(turns) });
+    let live = hydrate([earlier, owner]);
+    for (const body of [
+      { type: "replay_start", generation, from_seq: 11, to_seq: 16 },
+      { ...tool, seq: 11 }, { ...result, seq: 12 },
+      { type: "turn_end", turn_id: "task", seq: 15, ts: 141,
+        result: { subtype: "success", is_error: false } },
+      { type: "state", state: "idle", seq: 16, ts: 141 },
+      { type: "replay_end", to_seq: 16 },
+    ]) live = reduce(live, frame(body));
+    const detail = (id = tool.tool_use_id, extra = {}) => frame({
+      type: "turn_detail", session_id: sid, revision, turn_id: owner.id,
+      authoritative: true, has_more: false, events: [
+        { type: "user_msg", msg_id: owner.id, prompt: owner.prompt },
+        { ...tool, message_id: "native-envelope", tool_use_id: id },
+        { ...result, tool_use_id: id, ...extra },
+      ].map(item => event({ ...item, sid })) });
+    const rows = (s: typeof live): Turn[] => s.runtimes[sid].turns;
+    const pending = reduce(live, history());
+    assert.deepEqual(rows(pending).filter(t => t.detailRestorePending).map(t => t.id), [owner.id],
+      "only ask for the real user's newest detail page, never the replay envelope");
+    const requested = reduce(pending, { type: "turn_detail_requested", sid,
+      revision, turnId: owner.id, autoLoad: false });
+    const again = reduce(requested, history({ build_seq: 3 }));
+    for (const s of [pending, requested, again]) {
+      assert.equal(pendingCodexToolReplay(rows(s), owner.id), tool.message_id);
+    }
+    const failedRead = reduce(requested, frame({ type: "turn_detail", session_id: sid,
+      revision, turn_id: owner.id, error: "timeout", events: [], authoritative: false }));
+    assert.equal(rows(failedRead).length, 3);
+    assert.equal(pendingCodexToolReplay(rows(failedRead), owner.id), undefined);
+    assert.ok(!rows(reduce(failedRead, history({ build_seq: 5 }))).some(t => t.detailRestorePending));
+    assert.ok(!rows(again).some(t => t.detailRestorePending), "a repeated summary cannot schedule a second read");
+    const restored = reduce(again, detail());
+    assert.deepEqual(rows(restored).map(t => t.id), [earlier.id, owner.id]);
+    const settled = rows(restored)[1];
+    assert.equal(settled.error, undefined);
+    assert.equal(settled.processDoneTs! - settled.processStartedTs!, 119404);
+    assert.equal(settled.detailEventCount, 17);
+    assert.equal(settled.detailProjection?.blocks.filter(b => b.kind === "tool").length, 1);
+    assert.ok(!restored.runtimes[sid].liveDetailTurnIds.includes(tool.message_id));
+    assert.equal(rows(pending).length, 3, "unproven content survives until exact detail arrives");
+    const suffix = rows(pending)[2];
+    const installed = [earlier, settled, suffix];
+    assert.equal(reconcileCodexToolReplay(installed, owner, true).length, 2);
+    const conflicting = [earlier, { ...settled, detailProjection: {
+      ...settled.detailProjection!, segments: settled.detailProjection!.segments.map(segment => ({
+        ...segment, events: segment.events.filter(e => e.type !== "tool_use"),
+      })),
+    } }, suffix];
+    assert.equal(reconcileCodexToolReplay(conflicting, owner, true), conflicting,
+      "a tool from a merged live tail alone cannot stand in for a native detail page");
+    for (const mismatch of [detail("other-id"), detail("exec-id", { is_error: true, exit_code: 1 })]) {
+      const separate = reduce(requested, mismatch);
+      assert.equal(pendingCodexToolReplay(rows(separate), owner.id), undefined);
+      assert.equal(rows(separate).length, 3, "neither timing nor a conflicting result can prove ownership");
+      assert.ok(!rows(reduce(separate, history({ build_seq: 4 }))).some(t => t.detailRestorePending));
+    }
+    for (const extra of [{ in_progress: true }, { live_seq: 10 }, { authoritative: false }]) {
+      assert.ok(!rows(reduce(live, history(extra))).some(t => t.detailRestorePending));
+    }
+    const cached = reduce(hydrate(rows(pending)), history());
+    assert.equal(rows(reduce(cached, detail())).length, 2, "a cached synthetic failure is repairable");
+    for (const independent of [
+      { ...suffix, prompt: "a real question" }, { ...suffix, liveTaskId: "other-task" },
+      { ...suffix, terminalSource: "failed" as const }, { ...suffix, continuation: "subagent" as const },
+      { ...suffix, blocks: suffix.blocks.map(b => ({ ...b, background: true })) },
+      { ...suffix, blocks: [...suffix.blocks, ...suffix.blocks] },
+    ]) {
+      const other = reduce(hydrate([earlier, owner, independent]), history());
+      assert.equal(rows(reduce(other, detail())).length, 3);
+    }
   }
 
   {

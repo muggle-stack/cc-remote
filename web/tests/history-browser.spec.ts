@@ -3157,6 +3157,52 @@ for (const boundary of ["result", "tool", "reasoning"] as const) {
   });
 }
 
+test("turn regressions verify a Codex replayed shell suffix against the settled steer", async ({ page }) => {
+  const sid = "layout-parent", id = "latest-steer", revision = "r", generation = "layout-generation";
+  const head = { type: "history" as const, sid, session_id: sid, revision, generation,
+    newest_id: id, oldest_id: id, detail: "summary" as const, has_more: true,
+    authoritative: true, in_progress: false, events: [], turns: [{
+      id, clientMsgId: "client", forkPointId: "native", done: true, prompt: "提交检查结果",
+      detailEventCount: 17, processDetailState: "present" as const, detailLoaded: false,
+      processStartedTs: 12000, processDoneTs: 131404,
+      blocks: [{ kind: "text", message_id: "final", channel: "final", text: "已成功提交。", done: true }],
+    }] };
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    historyReply: () => ({ ...head, build_seq: 1, live_seq: 0 }) });
+  await page.goto("/");
+  const row = page.locator('.thread [data-turn-id="latest-steer"]');
+  await expect(row).toContainText("已成功提交。");
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.turn_id);
+  expect(reads()).toEqual([]);
+  const tool = { type: "tool_use" as const, sid, tool_use_id: "last-call",
+    message_id: "live-envelope", tool: "shell", input: {}, category: "command" as const };
+  const result = { type: "tool_result" as const, sid, tool_use_id: "last-call",
+    is_error: false, content: "ok", duration_ms: 1306, exit_code: 0 };
+  relay.emit({ type: "replay_start", generation, sid, from_seq: 1, to_seq: 4, truncated: false });
+  relay.emit({ ...tool, seq: 1 });
+  relay.emit({ ...result, seq: 2 });
+  relay.emit({ type: "turn_end", sid, turn_id: "native", seq: 3,
+    result: { subtype: "success", duration_ms: 205000, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle", seq: 4 });
+  relay.emit({ type: "replay_end", sid, to_seq: 4, truncated: false });
+  relay.emit({ ...head, build_seq: 2, live_seq: 4 });
+  await expect.poll(reads).toEqual([id]);
+  // Hold the detail response. Slow connections must not flash a false failure.
+  await expect(page.locator(".thread")).not.toContainText("回复未完成", { timeout: 500 });
+  relay.emit({ ...head, build_seq: 3, live_seq: 4 });
+  relay.emit({ type: "turn_detail", sid, session_id: sid, revision, turn_id: id,
+    authoritative: true, has_more: false, events: [
+      { v: PROTOCOL_VERSION, ts: 1, sid, type: "user_msg", msg_id: id, prompt: "提交检查结果" },
+      { v: PROTOCOL_VERSION, ts: 130, ...tool, message_id: "native-envelope" },
+      { v: PROTOCOL_VERSION, ts: 131.404, ...result },
+    ] });
+  await expect(page.locator('.thread [data-turn-id="live-envelope"]')).toHaveCount(0);
+  await expect(row.locator(".turn-process-head")).toContainText("已处理");
+  await expect(row).toContainText("已成功提交。");
+  await expect(page.locator(".thread")).not.toContainText("回复未完成");
+  expect(reads()).toEqual([id]);
+});
+
 test("Codex live detail retries a steer race before showing an error", async ({ page }) => {
   const sid = "layout-parent", id = "running", revision = "r1";
   const relay = await mockRightPanelRelay(page, {

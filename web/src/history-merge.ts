@@ -685,6 +685,107 @@ function blockIdentity(block: Block): string {
       : `process:${block.item_id}`;
 }
 
+function isSettledReplayTool(block: Block): block is ToolBlock {
+  return block.kind === "tool" && !!block.tool_use_id && !block.background
+    && block.done && block.result?.is_error === false
+    && (block.result.exit_code == null || block.result.exit_code === 0)
+    && (block.result.status == null || block.result.status === "succeeded");
+}
+
+/** A reconnect can start at tool_use, after the binding and even the
+ * assistant envelope. TurnEnd closes the real user row. The separate tool
+ * row then gets a synthetic lost-terminal error from idle History. */
+function codexToolReplayCandidate(turns: Turn[], source: TurnIdentity) {
+  const replay = turns.at(-1);
+  if (!replay || turns.length < 2 || !isIdleHistoryRestartOrphan(replay)
+      || replay.terminalSource !== "idle_history_recovery" || nativeTaskIdentity(replay)
+      || replay.continuation || replay.timedTask || replay.sourceThreadId
+      || replay.sessionMessages?.length || replay.fileChanges || replay.tokenUsage
+      || replay.detailProjection?.segments.length || replay.liveSpillBlocks?.length || replay.liveBlocksSpilled
+      || !replay.blocks.every(isSettledReplayTool)
+      || replay.blocks[0].message_id !== replay.id) return;
+  const owners = turns.filter(turn => sharesExactTurnAlias(turn, source));
+  const [owner] = owners;
+  if (owners.length !== 1 || owner === replay || !owner.done || owner.error || owner.interrupted
+      || !nativeTaskIdentity(owner)
+      || !(owner.prompt || owner.images?.length || owner.imageRefs?.length || owner.files?.length)
+      || !owner.blocks.some(b => isFinalTextBlock(b) && b.done && b.text.trim()
+        && b.delivery !== "async" && !b.background)) {
+    return;
+  }
+  const calls = replay.blocks;
+  const ids = new Set(calls.map(b => b.tool_use_id));
+  if (ids.size !== calls.length || replay.detailProjection?.blocks.some(
+    b => !isSettledReplayTool(b) || !ids.has(b.tool_use_id))) return;
+  for (const other of turns) {
+    if (other === replay || other === owner) continue;
+    if (exactTurnAliases(other).has(replay.id) || [other.blocks, other.liveSpillBlocks,
+      other.detailProjection?.blocks].some(blocks =>
+      blocks?.some(b => b.kind === "tool" && ids.has(b.tool_use_id)))) return;
+  }
+  return { owner, calls, ids, replay };
+}
+
+/** Keep unverified data in the runtime, but don't paint a synthetic failure
+ * during the automatic read. On mismatch or read failure it stays visible. */
+export function pendingCodexToolReplay(turns: Turn[], newestId: string | null): string | undefined {
+  const candidate = newestId && codexToolReplayCandidate(turns, { id: newestId });
+  if (!candidate) return;
+  const { owner, replay } = candidate;
+  if (!owner.detailError && (owner.detailRestorePending || (owner.detailLoading
+      && owner.detailAutoLoad === false && owner.detailRetryDirection === "initial"))) return replay.id;
+}
+
+/** A summary normally omits tool ids. Ask for just the canonical newest
+ * detail page and retain the suffix until every call has a unique owner.
+ * The live envelope id can differ from the one in the native transcript. */
+export function reconcileCodexToolReplay(
+  turns: Turn[], source: Turn, requestDetail = false,
+): Turn[] {
+  const candidate = codexToolReplayCandidate(turns, source);
+  if (!candidate || source.error || source.interrupted) return turns;
+  const { owner, calls, ids } = candidate;
+  if (nativeTaskIdentity(source) && nativeTaskIdentity(source) !== nativeTaskIdentity(owner)) return turns;
+  const projection = owner.detailProjection;
+  const installed = !!projection?.segments.length && !projection.liveSnapshot;
+  if (requestDetail && installed) {
+    // Rendered blocks can include a provisional live tail. Require both
+    // halves of each call in the retained native pages themselves.
+    const uses = new Set<string>(), results = new Set<string>();
+    for (const segment of projection.segments) {
+      for (const event of segment.events) {
+        if (event.type !== "tool_use" && event.type !== "tool_result") continue;
+        if (!ids.has(event.tool_use_id)) continue;
+        const seen = event.type === "tool_use" ? uses : results;
+        if (seen.has(event.tool_use_id) || event.background
+            || (event.type === "tool_result" && event.is_error)) return turns;
+        seen.add(event.tool_use_id);
+      }
+    }
+    if (uses.size !== ids.size || results.size !== ids.size) return turns;
+  }
+  const blocks = requestDetail && installed ? projection.blocks : source.blocks;
+  const tools = new Map<string, ToolBlock>();
+  for (const block of blocks) {
+    if (block.kind !== "tool" || !ids.has(block.tool_use_id)) continue;
+    if (tools.has(block.tool_use_id) || !isSettledReplayTool(block)) return turns;
+    tools.set(block.tool_use_id, block);
+  }
+  if (tools.size !== ids.size) {
+    if (!requestDetail || installed || !hasDeferredTurnDetail(source)
+        || owner.detailLoading || owner.detailRestorePending || owner.detailLoaded
+        || owner.detailError || owner.detailResetPending) return turns;
+    return turns.map(turn => turn === owner ? { ...turn, detailRestorePending: true } : turn);
+  }
+  for (const block of calls) {
+    const original = tools.get(block.tool_use_id)!;
+    if (original.tool !== block.tool || (original.parent_id ?? null) !== (block.parent_id ?? null)
+        || (original.result?.duration_ms != null && block.result?.duration_ms != null
+          && original.result.duration_ms !== block.result.duration_ms)) return turns;
+  }
+  return turns.slice(0, -1);
+}
+
 /** A Codex moderation snapshot can be the first frame left in the replay
  * ring. Until the user binding arrives, its task id is a local row key, not
  * a GetTurnDetail cursor. A real steer or autonomous turn has its own anchor. */

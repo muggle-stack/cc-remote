@@ -50,7 +50,7 @@ import {
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
   mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
-  reconcileCodexModerationReplay, restoreCodexReplayCache,
+  reconcileCodexModerationReplay, reconcileCodexToolReplay, restoreCodexReplayCache,
   reconcileSteeredToolReplay, revalidateClosedDetail,
   restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
   restoreTurnInterruptionCauses,
@@ -4933,6 +4933,9 @@ function reduceEvent(
       if (isCodexHistory && e.authoritative && !e.before && e.newest_id) {
         const head = built.turns.find(turn => turn.id === e.newest_id);
         if (head) turns = reconcileCodexModerationReplay(turns, head, base.liveOwner?.turnId);
+        if (head && settledCodexHistory && !e.error && e.live_seq != null && !base.replaying) {
+          turns = reconcileCodexToolReplay(turns, head, e.detail === "summary");
+        }
       }
       // Codex can compact between accepting a browser query and flushing that
       // query back into the bounded History page. Live replay then contains an
@@ -5446,9 +5449,15 @@ function reduceEvent(
       const codexDetail = ownership?.engine === "codex"
         || state.sessions.some(s => s.session_id === sid && s.engine === "codex");
       return patch(state, sid, (rt) => {
-        const rows = codexDetail && e.authoritative === true
+        let rows = codexDetail && e.authoritative === true
           ? reconcileCodexModerationReplay(rt.turns, detailed, rt.liveOwner?.turnId)
           : rt.turns;
+        if (codexDetail && e.authoritative === true && rt.state === "idle"
+            && !rt.mirroredRunning && !rt.replaying && !rt.historyInvalidated
+            && e.turn_id === rt.historyNewestId && rt.lastNarrativeSeq <= rt.historyLiveSeq
+            && rt.lastLifecycleSeq <= rt.historyLiveSeq) {
+          rows = reconcileCodexToolReplay(rows, detailed);
+        }
         const repairedReplay = rows !== rt.turns;
         if (repairedReplay) {
           rt.liveDetailTurnIds = remapTurnProvenanceIds(rt.liveDetailTurnIds, rt.turns, rows);
