@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshError,
+    DshClient, DshConnection, DshError, model_catalog,
 )
 
 
@@ -44,19 +44,19 @@ async def pair(launch_url: str, path: Path) -> None:
     try:
         # Read-only contract validation. Pairing must not create/resume an Agent.
         roster = await client.rpc("agentPresets/list")
-        catalog = await client.rpc("session/modelCatalog")
-        await client.list_sessions()
         await client.draft_catalog(str(Path.cwd()))
+        catalog = await model_catalog(client)
+        await client.list_sessions()
         if (not isinstance(roster, dict) or not isinstance(roster.get("presets"), list)
                 or not isinstance(catalog, dict) or not isinstance(catalog.get("groups"), list)):
-            raise DshError("unsupported", "DSH 未提供 0.2.2-rc.1 的模型与 Preset 接口。")
+            raise DshError("unsupported", "DSH 未提供兼容的模型与 Preset 接口。")
     finally:
         await client.close()
     save_connection(connection, path)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Pair cc-remote with local DSH 0.2.2-rc.1")
+    parser = argparse.ArgumentParser(description="Pair cc-remote with local DSH")
     parser.add_argument("--file", type=Path, required=True, help="Private Wrapper connection file")
     args = parser.parse_args()
     try:

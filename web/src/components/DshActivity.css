@@ -1,0 +1,135 @@
+/* Commentary separates activity groups, just as it did in the native stream. */
+.dsh-process .turn-process-head {
+  min-height:36px; border-bottom:1px solid var(--divider); border-radius:0;
+  background:none; padding:0 0 9px; margin:0 0 12px; font-size:14px; font-weight:400;
+}
+.dsh-process .turn-process-head:hover { background:none; color:var(--text); }
+.dsh-process .process-timeline { padding:0; margin:0; border:0; gap:12px; }
+.dsh-process .process-commentary { padding:0; }
+.dsh-process .process-commentary .prose { font-size:inherit; line-height:1.75; }
+.dsh-activity, .dsh-activity-body, .dsh-process-row { min-width:0; }
+.dsh-activity > summary, .dsh-process-row > summary, .dsh-process-row:not(details) {
+  display:flex; align-items:center; gap:7px; width:fit-content; max-width:100%;
+  min-height:24px; font-size:14px; line-height:24px; list-style:none;
+  color:var(--dim); touch-action:pan-y; user-select:none; -webkit-user-select:none;
+}
+.dsh-process-row:not(details) { user-select:text; -webkit-user-select:text; }
+.dsh-process summary { cursor:pointer; }
+.dsh-process summary::-webkit-details-marker { display:none; }
+.dsh-activity-label, .dsh-row-summary { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dsh-row-summary { display:block; flex:0 1 auto; }
+.dsh-activity-body .dsh-activity-label { flex-shrink:0; max-width:55%; }
+.dsh-row-summary::before { content:""; display:inline-block; width:3px; height:3px;
+  margin:0 7px 3px 0; border-radius:50%; background:currentColor; opacity:.65; }
+.dsh-process-row:not(details) .dsh-row-summary, .dsh-process-row .dsh-activity-label {
+  white-space:normal; overflow-wrap:anywhere;
+}
+.dsh-process-row .dsh-activity-label { flex-shrink:0; max-width:65%; }
+.dsh-activity-error, .dsh-activity-outcome { font-size:12px; flex:none; }
+.dsh-activity-error, .dsh-row-summary.is-error { color:var(--danger); }
+.dsh-row-body { padding:5px 0 8px 26px; font-size:13px; line-height:1.65; color:var(--dim);
+  display:flex; flex-direction:column; gap:5px; overflow-wrap:anywhere; }
+.dsh-activity-icon { display:grid; width:19px; height:19px; flex:none; place-items:center; }
+.dsh-process .dsh-activity-icon svg { grid-area:1/1; margin:0; color:inherit; }
+.dsh-activity-icon svg + svg { opacity:0; }
+.dsh-process details[open] > summary > .dsh-activity-icon svg + svg { transform:rotate(180deg); }
+.dsh-process details[open] > summary > .dsh-activity-icon svg:first-child { opacity:0; }
+.dsh-process details[open] > summary > .dsh-activity-icon svg + svg { opacity:1; }
+.dsh-process details[open] > summary { color:color-mix(in srgb,var(--dim),var(--text) 40%); }
+.dsh-activity-body .process-reasoning[open] > summary .dsh-row-summary { display:none; }
+.dsh-activity-body .process-reasoning-body .prose { font-size:13.5px; line-height:1.65; color:var(--dim); }
+.dsh-activity-body {
+  max-height:min(400px, 50vh); margin-top:8px; overflow-y:auto; overflow-x:hidden;
+  scrollbar-gutter:stable; overscroll-behavior-y:auto; scroll-padding-block:24px;
+}
+.dsh-activity-body:focus-visible { outline:1px solid var(--accent-line); outline-offset:2px; }
+.dsh-activity-body[data-scroll-up] { --steps-top:24px; }
+.dsh-activity-body[data-scroll-down] { --steps-bottom:24px; }
+.dsh-activity-body:is([data-scroll-up],[data-scroll-down]) {
+  mask-image:linear-gradient(to bottom,transparent,black var(--steps-top,0px),
+    black calc(100% - var(--steps-bottom,0px)),transparent);
+}
+.dsh-activity-content, .dsh-activity-body .dsh-tool-tree {
+  display:flex; flex-direction:column; gap:4px; min-width:0;
+}
+.dsh-activity-body .tool {
+  background:transparent; border:0; box-shadow:none; margin:0; border-radius:0; color:var(--dim);
+}
+.dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary {
+  min-height:24px; padding:0; gap:7px; font-size:14px; line-height:24px; border-radius:6px;
+}
+.dsh-activity-body .process-reasoning { margin:0; }
+.dsh-activity-body .tool-h:focus-visible { outline-offset:-2px; }
+.dsh-activity-body .tool-b, .dsh-activity-body .process-reasoning-body { padding:5px 0 9px 26px; }
+.dsh-activity-body .dsh-tool-panel > .tool-b { padding:2px 0 9px 4px; }
+.dsh-tool-panel .tool-raw { margin:6px 0 0; color:var(--dim); }
+.dsh-tool-panel .tool-raw > summary {
+  list-style:none; width:fit-content; padding:3px 10px; border:1px solid var(--border);
+  border-radius:var(--r-pill); font-size:12px; line-height:1.5;
+}
+.dsh-tool-panel .tool-raw[open] > summary { margin-bottom:5px; background:var(--raised); }
+.dsh-command {
+  background:color-mix(in srgb,var(--bg),var(--surface) 62%); color:color-mix(in srgb,var(--text),var(--dim) 24%);
+  border:1px solid var(--border); border-radius:var(--r-card); margin:0; padding:0; overflow:hidden;
+}
+.dsh-command-line { display:grid; grid-template-columns:6px minmax(0,1fr) auto; align-items:start; gap:12px; padding:10px 14px; }
+.dsh-command-dot { width:6px; height:6px; border-radius:50%; background:var(--faint); margin-top:7px; }
+.dsh-command-dot[data-status="succeeded"] { background:var(--ok); }
+.dsh-command-dot[data-status="running"] { background:var(--accent); }
+.dsh-command-dot[data-status="failed"] { background:var(--danger); }
+.dsh-command pre { margin:0; font:12.5px/1.6 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+.dsh-command-line button { color:var(--dim); padding:4px; margin:-4px; line-height:20px; font-size:13px; }
+.dsh-command-output { border-top:1px solid var(--border); padding:12px 14px; max-height:min(55vh,480px); overflow:auto; }
+.dsh-todo-panel { position:relative; }
+.dsh-todo-panel[open] > .tool-h { padding-right:40px; }
+.dsh-todo-panel .tool-raw[data-icon-only] { margin:0; }
+.dsh-todo-panel .tool-raw[data-icon-only] > summary {
+  position:absolute; top:0; right:0; display:grid; place-items:center; width:34px; height:24px;
+  padding:0; border:0; border-radius:var(--r-chip); outline-offset:-2px;
+}
+.dsh-todos {
+  margin:0; padding:8px 13px; list-style:none; border-radius:var(--r-btn);
+  background:color-mix(in srgb,var(--text) 3%,transparent); font-size:13.5px; line-height:1.55;
+}
+.dsh-todos li {
+  display:grid; grid-template-columns:16px minmax(0,1fr); gap:9px; padding:5px 0;
+  overflow-wrap:anywhere; color:color-mix(in srgb,var(--text) 24%,var(--dim));
+}
+.dsh-todos [data-status="completed"] { color:var(--dim); }
+.dsh-todos [data-status="in_progress"] { color:var(--text); font-weight:var(--font-weight-600); }
+.dsh-todo-icon { display:grid; place-items:center; height:1.55em; color:var(--dim); }
+.dsh-todo-icon::before, .dsh-todo-icon::after { grid-area:1/1; border-radius:50%; }
+.dsh-todos [data-status="pending"] .dsh-todo-icon::before {
+  content:""; width:10px; height:10px; border:1.4px solid currentColor;
+}
+.dsh-todos [data-status="in_progress"] .dsh-todo-icon::before,
+.dsh-todos [data-status="in_progress"] .dsh-todo-icon::after {
+  content:""; width:8px; height:8px; background:var(--accent);
+}
+.dsh-todos [data-status="in_progress"] .dsh-todo-icon::after { width:16px; height:16px; opacity:.16; }
+@media (prefers-reduced-motion:no-preference) {
+  .dsh-todos[data-live] [data-status="in_progress"] .dsh-todo-icon::after {
+    animation:dsh-todo-pulse 2.4s ease-in-out infinite;
+  }
+}
+@keyframes dsh-todo-pulse {
+  0%, 100% { transform:scale(.76); opacity:.1; }
+  50% { transform:scale(1); opacity:.26; }
+}
+@media (hover:hover) {
+  .dsh-process details > summary:hover { color:var(--text); background:none; }
+  .dsh-command-line button:hover { color:var(--text); }
+}
+@media (max-width:720px) {
+  .dsh-process .process-timeline { gap:9px; }
+  .dsh-command-line { gap:8px; padding:10px; }
+  .dsh-command-line button { padding:10px 6px; margin:-10px -6px; }
+  .dsh-command-output { padding:10px; }
+  .dsh-todos { padding:7px 10px; }
+  .dsh-todo-panel .tool-raw[data-icon-only] > summary { width:40px; height:40px; }
+  .dsh-activity-body .dsh-tool-panel > .tool-b { padding-left:0; }
+  .dsh-activity-body .dsh-process-row:not(details) { min-height:40px; }
+  .dsh-tool-panel .tool-raw > summary { padding:6px 12px; }
+  .dsh-activity > summary, .dsh-process-row > summary, .dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary,
+  .dsh-process .turn-process-head { min-height:40px; width:100%; }
+}

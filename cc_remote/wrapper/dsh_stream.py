@@ -19,6 +19,7 @@ from cc_remote.protocol import (
 from cc_remote.wrapper.token_usage import UsageLedger, native_usage
 from cc_remote.wrapper.dsh_client import DshError, wire_session_id
 from cc_remote.wrapper.dsh_schedule_messages import schedule_message
+from cc_remote.wrapper.dsh_card_blocks import card_answer, stream_text
 
 
 def model_id(provider: str, model: str) -> str:
@@ -87,6 +88,14 @@ class Attempt:
     started_after: int = -1
     settled: bool = False
     text: dict[int, tuple[str, str]] = field(default_factory=dict)
+    pending_cards: dict[int, str | None] = field(default_factory=dict)
+
+
+@dataclass
+class ModelRetry:
+    step: int
+    number: int
+    event: ProcessEvent
 
 
 class DshProjection:
@@ -103,6 +112,7 @@ class DshProjection:
         self.step_owners: dict[tuple[int, int], str] = {}
         self.superseded: dict[str, None] = {}
         self.attempt: Attempt | None = None
+        self.retries: dict[str, ModelRetry] = {}
         self.model: str | None = None
         self.effort: str | None = None
         self.capacity: int | None = None
@@ -115,8 +125,63 @@ class DshProjection:
         self.turn_owners: dict[int, str] = {}
         self.usage = UsageLedger()
         self.children: dict[str, dict] = {}
+        self.delegated_by: str | None = None
+        self.card_proposals: dict = {}
         self.tool_owners: dict[str, tuple[str, int, int]] = {}
         self.commands: dict[str, tuple[str | None, str]] = {}
+
+    def _retry(self, data: dict, *, started: bool) -> list:
+        # A retry belongs to its original model step even after a steer. One
+        # provider can schedule multiple waits with the same native retryId.
+        turn, step = data.get("turn"), data.get("step")
+        key, number = data.get("retryId"), data.get("retry")
+        if (not isinstance(key, str) or not key or type(number) is not int
+                or not 1 <= number < 2**53 or type(step) is not int
+                or type(turn) is not int or turn != self.turn or not self.running):
+            return []
+        item_id = identity((turn, step, key), "dsh-retry")
+        current = self.retries.get(item_id)
+        if started:
+            if not current or current.number != number or current.event.status != "pending":
+                return []
+            current.event = current.event.model_copy(update={"phase": "update", "status": "running"})
+            return [current.event]
+        if current and current.number >= number:
+            return []
+        maximum = data.get("maxRetries")
+        if data.get("mode") == "always":
+            maximum = "∞"
+        elif type(maximum) is not int or not number <= maximum < 2**53:
+            return []
+        delay = data.get("delayMs")
+        wait = (f"等待 {round(delay)} ms" if type(delay) in (int, float)
+                and 0 <= delay < 2**53 else None)
+        failure = data.get("failure")
+        code = failure.get("code") if isinstance(failure, dict) else None
+        # Provider messages can contain raw response bodies and request URLs.
+        reason = {"TRANSPORT": "连接异常", "EMPTY_RESPONSE": "模型返回空响应",
+                  "TIMEOUT": "请求超时", "RATE_LIMIT": "请求频率受限",
+                  "QUOTA": "额度不足", "AUTH": "授权失败"}.get(code if isinstance(code, str) else None)
+        opening = self.autonomous(turn)
+        event = ProcessEvent(
+            item_id=item_id, turn_id=self.owner_for(data), kind="model",
+            server="dsh", tool="model_retry", phase="update" if current else "start",
+            status="pending", title="模型请求重试", progress=f"{number}/{maximum}",
+            summary=wait, detail=reason or "模型请求未成功")
+        self.retries[item_id] = ModelRetry(step, number, event)
+        return opening + [event]
+
+    def _settle_retries(self, *, step: int | None = None, outcome: str) -> list:
+        settled = []
+        for key, retry in list(self.retries.items()):
+            if step is not None and retry.step != step:
+                continue
+            del self.retries[key]
+            # An interrupted delay never started a request. A later failure
+            # in another step cannot change an already recovered request.
+            status = "cancelled" if retry.event.status == "pending" else outcome
+            settled.append(retry.event.model_copy(update={"phase": "end", "status": status}))
+        return settled
 
     def owner_for(self, data: dict) -> str:
         key = (data.get("turn", self.turn), data.get("step", 0))
@@ -206,6 +271,7 @@ class DshProjection:
             self.tool_owners.clear()
             self.superseded.clear()
             self.attempt = None
+            self.retries.clear()
             return []
         if kind == "workspace/changes":
             turn = data.get("turn")
@@ -228,7 +294,25 @@ class DshProjection:
             # They are not another human prompt, even when sourced from one.
             if isinstance(event.get("surfaceOp"), dict):
                 return []
-            source = data.get("source", {}).get("kind")
+            origin = data.get("source", {})
+            source = origin.get("kind")
+            if self.delegated_by and source in {"user", "agent-message"}:
+                # Only the first non-context message in a proven child's full
+                # history can be its initial task. Later relays stay internal.
+                blocks = data.get("content", [])
+                if (source == "agent-message" and origin.get("form") == "relay"
+                        and origin.get("senderSessionId") == self.delegated_by
+                        and len(blocks) > 1 and blocks[0].get("type") == "text"):
+                    data = {**data, "content": blocks[1:]}
+                    source = "user"
+                self.delegated_by = None
+            # A local context block is activity, never a new human turn. Only
+            # project the known source name, not its sections or prompt text.
+            if source in ("time-context", "runtime-context", "ptc-mode") and self.open and self.owner:
+                return [ProcessEvent(
+                    item_id=f"dsh-context-{seq}", turn_id=self.owner, kind="hook",
+                    phase="end", status="succeeded", server="dsh", tool="context_injection",
+                    title="上下文注入", summary=source)]
             if source == "tool-jobs":
                 # Only a consumed native notice proves that a job woke the model.
                 # Keep its output in the job detail, with a compact source receipt
@@ -299,9 +383,12 @@ class DshProjection:
             owner = self.step_owners.get((data["turn"], data["step"]))
             if owner in self.superseded:
                 self.superseded.pop(owner)
-                return [TurnEnd(turn_id=owner, result=TurnResult(
+                closing = self._settle_retries(step=data["step"], outcome="interrupted")
+                return closing + [TurnEnd(turn_id=owner, result=TurnResult(
                     subtype="steered", duration_ms=0, is_error=False))]
             return []
+        if kind in {"llm/retry", "llm/retry-started"}:
+            return self._retry(data, started=kind == "llm/retry-started")
         if kind in {"request/header", "model/selection"}:
             if kind == "request/header":
                 self.owner_for({"turn": self.turn, "step": self.step})
@@ -337,14 +424,13 @@ class DshProjection:
                         usage = native_usage(chunk.get("usage"), "dsh") or usage
             opening += self.usage.update(owner, usage_key, usage)
             if kind == "assistant/attempt":
+                # Roll back provisional text. Only llm/retry proves a retry,
+                # and only the terminal record proves the turn failed.
                 result = self._replace_text(data, owner, [], settled=False)
-                result.append(ProcessEvent(
-                    item_id=f"dsh-attempt-{seq}", kind="model", phase="end",
-                    status="interrupted", turn_id=owner, title="模型尝试未提交",
-                    detail="DSH 未将本次尝试作为正式回复；后续状态以会话事件为准。"))
             else:
+                opening += self._settle_retries(step=data["step"], outcome="succeeded")
                 content = data.get("message", {}).get("content", [])
-                result = self._replace_text(data, owner, content)
+                result = self._replace_text(data, owner, card_answer(data, self.card_proposals) or content)
                 if isinstance(data.get("usage"), dict) and seq > self.context_projection_seq:
                     self.tokens = input_tokens(data["usage"])
                     self.context_estimated = False
@@ -432,6 +518,8 @@ class DshProjection:
                        "error": "error_model", "max-tokens": "error_max_tokens"}.get(status, status)
             error = status in {"error", "max-tokens", "blocked"}
             details = reason.get("error", {})
+            opening += self._settle_retries(
+                outcome="failed" if error else "succeeded" if status == "completed" else "interrupted")
             out = opening + [TurnEnd(turn_id=owner, result=TurnResult(
                 subtype="steered", duration_ms=0, is_error=False)) for owner in self.superseded]
             self.superseded.clear()
@@ -463,10 +551,13 @@ class DshProjection:
             ended = kind.endswith("done")
             command_id = data["commandId"]
             if not ended:
-                self.commands[command_id] = (self.owner, "/" + data.get("name", "命令"))
+                # Keep self.owner for late workspace results, but never assign
+                # commands issued while idle to the last completed reply.
+                self.commands[command_id] = (self.owner if self.open else None,
+                                             "/" + data.get("name", "命令"))
                 while len(self.commands) > 256:
                     del self.commands[next(iter(self.commands))]
-            owner, title = (self.commands.pop(command_id, (self.owner, "/命令")) if ended
+            owner, title = (self.commands.pop(command_id, (None, "/命令")) if ended
                             else self.commands[command_id])
             # Session setup (notably the initial /permission selection) has no
             # conversation owner. It must not manufacture an empty work turn.
@@ -558,6 +649,10 @@ class DshProjection:
         text = str(chunk.get("text", ""))
         _, old = attempt.text.get(index, (channel, ""))
         attempt.text[index] = (channel, old + text)
+        if channel == "commentary":
+            text = stream_text(attempt.pending_cards, index, text)
+            if not text:
+                return []
         message_id = self.message_id(attempt.turn, attempt.step, channel)
         return [AssistantMsgStart(message_id=message_id, turn_id=attempt.owner, channel=channel),
                 Delta(message_id=message_id, turn_id=attempt.owner, channel=channel, text=text)]

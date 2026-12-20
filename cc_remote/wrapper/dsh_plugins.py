@@ -65,7 +65,7 @@ async def change_source(client, body):
     return "插件源已保存。"
 
 
-async def market_entry(client, query):
+async def market_listing(client, query):
     name = query.get("name")
     if not isinstance(name, str) or not name or len(name) > 256:
         raise DshError("invalid_control", "插件名称无效。")
@@ -78,6 +78,11 @@ async def market_entry(client, query):
     entry = next((row for row in page.get("entries", []) if row.get("name") == name), None)
     if not entry:
         raise DshError("plugin_missing", "插件已不在当前来源中，请重新搜索。")
+    return source, entry
+
+
+async def market_entry(client, query):
+    source, entry = await market_listing(client, query)
     version = next((row for row in entry.get("versions", []) if row.get("version") == query.get("version")), None)
     if not version:
         raise DshError("plugin_version", "这个版本已不可用，请重新搜索。")
@@ -110,6 +115,35 @@ async def detail(client, query):
                     data={"truncated": len(markdown) > 65536})]
 
 
+def update_method(bundle):
+    if bundle.get("readOnlyReason") or bundle.get("error"):
+        return None
+    if "update" in bundle:
+        return bundle["update"] if bundle["update"] in ("registry", "git") else None
+    return "registry" if bundle.get("updatable") is True else None
+
+
+async def git_candidates(client, query):
+    # Git updates must be pinned by a configured market, not a browser spec.
+    # Only the Host can compare the installed repository + subdirectory.
+    source, entry = await market_listing(client, query)
+    bundle = next((b for b in await client.rpc("pluginManager/listBundles") if b["name"] == entry["name"]), {})
+    if update_method(bundle) != "git":
+        raise DshError("plugin_version", "安装来源已变更，请刷新插件列表。")
+    candidates = {}
+    for row in entry["versions"][:128]:
+        spec = row.get("install", {}).get("spec")
+        if (row.get("update") is not True or row.get("compatibility", {}).get("compatible") is not True
+                or not isinstance(spec, str) or not spec):
+            continue
+        version = row["version"]
+        # Re-read and bind the exact pin and installed copy again at click time.
+        revision = hashlib.sha256(json.dumps([source_id(source), bundle["name"], bundle.get("version"),
+                                              bundle.get("source"), version, spec]).encode()).hexdigest()
+        candidates[version] = (revision, spec)
+    return candidates
+
+
 async def versions(client, name):
     if not isinstance(name, str) or not name or len(name) > 256:
         raise DshError("invalid_control", "插件包名无效。")
@@ -128,6 +162,11 @@ async def read(client, cmd):
             raise ValueError
     except (ValueError, TypeError):
         raise DshError("invalid_control", "插件版本请求无效。") from None
+    if query.get("git") is True:
+        candidates = await git_candidates(client, query)
+        return [DshItem(id=version, title=version, state="compatible",
+                        data={"revision": revision, "prerelease": "-" in version})
+                for version, (revision, _) in candidates.items()]
     value = await versions(client, query.get("name"))
     # Do not forward registry credentials or native diagnostic strings.
     return [DshItem(id=row["version"], title=row["version"],
@@ -142,12 +181,19 @@ async def update(client, body, request_id):
         raise DshError("invalid_control", "请选择插件版本。")
     # Revalidate against native metadata at click time; no arbitrary package spec
     # or registry may be smuggled in through the version selector.
-    value = await versions(client, name)
-    if not any(row.get("version") == version and row.get("bundle") and not row.get("incompatible")
-               for row in value.get("versions", [])):
-        raise DshError("plugin_version", "这个版本不可用或与当前 DSH 不兼容，请重新读取版本。")
+    if body.get("git") is True:
+        candidate = (await git_candidates(client, body)).get(version)
+        if not candidate or candidate[0] != body.get("revision"):
+            raise DshError("plugin_version", "Git 更新目标已变化，请重新检查更新。")
+        options = {"spec": candidate[1]}
+    else:
+        value = await versions(client, name)
+        if not any(row.get("version") == version and row.get("bundle") and not row.get("incompatible")
+                   for row in value.get("versions", [])):
+            raise DshError("plugin_version", "这个版本不可用或与当前 DSH 不兼容，请重新读取版本。")
+        options = {"registry": value["registry"]}
     outcome = await client.rpc("pluginManager/updateBundle", {"name": name, "version": version,
-        "options": {"requestId": request_id, "registry": value["registry"]}})
+        "options": {"requestId": request_id, **options}})
     result = outcome.get("result", {})
     application = result.get("application")
     if application in {"failed", "cancelled"}:

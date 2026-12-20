@@ -71,7 +71,9 @@ export function useTheme(engine: ThemeEngine) {
   const selectSessionLayout = useCallback((next: SessionLayout) => changeAppearance({ sessionLayout: next }), [changeAppearance]);
   const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
   const setTurnNavigation = useCallback((turnNavigation: boolean) => changeAppearance({ turnNavigation }), [changeAppearance]);
+  const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
   return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
+    keepReplies: preferences.dsh?.keepReplies ?? false, setKeepReplies,
     selectSessionLayout, snowEffect: preferences.snowEffect ?? false, setSnowEffect,
     turnNavigation: preferences.turnNavigation ?? false, setTurnNavigation };
 }

@@ -42,6 +42,7 @@ import {
 import type { QueryAcceptanceResult } from "./outbox";
 import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-recovery";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
+import { DshKeepReplies } from "./dsh-reply-context";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
 import { MANUAL_UNREAD_STORAGE } from "./manual-unread-storage";
 import type { ViewerPage } from "./remote-viewer";
@@ -7188,6 +7189,7 @@ export default function App() {
         ? visibleParentSid ?? null : null}
       ws={activeDeviceOnline ? wsRef.current : null}>
     <RemoteViewerContext.Provider value={visibleParentSid ? openViewerLink : null}>
+    <DshKeepReplies value={appearance.keepReplies}>
     <SidebarShell controller={sidebar} className={visibleRightPanel !== null && !panelExpanded && !(visibleRightPanel === "btw" && btwExpanded) ? "panel-open" : ""}>
       <SidebarState controller={sidebar}>{sidebarOpen => <Suspense fallback={null}><SessionsSidebar maintenance={appUpdates.maintenance}
         open={sidebarOpen}
@@ -8384,6 +8386,7 @@ export default function App() {
         }}
         onClose={() => setDeviceSheetOpen(false)} />
     </SidebarShell>
+    </DshKeepReplies>
     </RemoteViewerContext.Provider>
     </AgentSettingsProvider>
     </ViewerPagesProvider>

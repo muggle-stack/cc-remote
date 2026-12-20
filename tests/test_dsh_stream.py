@@ -105,6 +105,27 @@ def user(p, client):
                   "content": [{"type": "text", "text": client}]})
 
 
+def test_context_sources_are_labels_on_their_own_turn_only():
+    p = DshProjection()
+    context = {"source": {"kind": "time-context", "sections": ["private"]},
+               "content": [{"type": "text", "text": "private"}]}
+    record(p, "turn/start", {"turn": 1})
+    assert record(p, "user/message", context) == []
+    frames = user(p, "prompt")
+    for kind in ("time-context", "runtime-context", "ptc-mode"):
+        context["source"]["kind"] = kind
+        [label] = record(p, "user/message", context)
+        assert label.type == "process" and label.tool == "context_injection"
+        assert label.summary == kind and label.phase == "end"
+        assert label.turn_id == p.owner and "private" not in label.model_dump_json()
+        frames.append(label)
+    assert len({frame.item_id for frame in frames if frame.type == "process"}) == 3
+    assert record(p, "user/message", context, surfaceOp={}) == []
+    assert record(p, "user/message", {"source": {"kind": "private"}}) == []
+    record(p, "turn/end", {"turn": 1})
+    assert record(p, "user/message", context) == []
+
+
 @pytest.mark.parametrize("done_after_prompt", [False, True])
 def test_initial_permission_command_never_creates_a_conversation_turn(done_after_prompt):
     p = DshProjection()
@@ -231,8 +252,79 @@ def test_failed_attempt_clears_provisional_text_without_committing_it():
     frames = record(p, "assistant/attempt", {"turn": 1, "step": 1, "stream": []})
     assert any(f.type == "delta" and f.replace and not f.text for f in frames)
     assert not any(f.type == "assistant_msg_end" for f in frames)
-    assert frames[-1].type == "process"
+    assert not any(f.type == "process" for f in frames)
     assert p.open  # an abandoned attempt is not a terminal turn
+
+
+def test_retry_recovery_and_idle_permission_do_not_mark_the_answer_as_failed():
+    p = DshProjection()
+    frames = record(p, "turn/start", {"turn": 1}) + user(p, "prompt")
+    for n in (1, 2):
+        attempt = {"turn": 1, "step": 1}
+        frames += record(p, "assistant/attempt", {**attempt, "stream": []})
+        retry = {**attempt, "retryId": "chain", "retry": n}
+        frames += record(p, "llm/retry", {**retry, "mode": "normal", "maxRetries": 5,
+            "delayMs": 464.3, "failure": {"code": "TRANSPORT", "message": "private endpoint"}})
+        frames += record(p, "llm/retry-started", retry)
+    frames += record(p, "assistant/message", {**attempt,
+        "message": {"content": [{"type": "text", "text": "ready"}]}})
+    frames += record(p, "step/end", attempt)
+    frames += record(p, "turn/end", {"turn": 1, "reason": {"kind": "completed"}})
+    assert not record(p, "command/run", {"commandId": "idle", "name": "permission"})
+    assert not record(p, "command/done", {"commandId": "idle", "kind": "success"})
+    changes = [f for f in frames if f.type == "process"]
+    assert [f.status for f in changes] == ["pending", "running", "pending", "running", "succeeded"]
+    assert len({f.item_id for f in changes}) == 1
+    assert changes[-1].progress == "2/5" and changes[-1].summary == "等待 464 ms"
+    assert changes[-1].detail == "连接异常" and changes[-1].tool == "model_retry"
+    assert all(deserialize(serialize(f)) == f for f in changes)
+    events = history_events(frames)
+    assert "private endpoint" not in str(events)
+    row, = materialize_history_turns(events, include_live_detail=True)
+    retry_row, = [b for b in row["blocks"] if b["kind"] == "process"]
+    assert retry_row["done"] and retry_row["status"] == "succeeded" and retry_row["progress"] == "2/5"
+    assert row["done"] and not row.get("error") and not row.get("interrupted")
+
+
+@pytest.mark.parametrize(("reason", "started", "expected"), [
+    ("error", True, "failed"), ("aborted", True, "interrupted"), ("aborted", False, "cancelled"),
+])
+def test_retry_terminal_outcome_and_stale_start(reason, started, expected):
+    p = DshProjection()
+    record(p, "turn/start", {"turn": 1})
+    user(p, "prompt")
+    retry = {"turn": 1, "step": 1, "retryId": "a", "retry": 3}
+    scheduled, = record(p, "llm/retry", {**retry, "mode": "always"})
+    assert scheduled.progress == "3/∞"
+    assert not record(p, "llm/retry-started", {**retry, "retry": 2})
+    if started:
+        record(p, "llm/retry-started", retry)
+    events = record(p, "turn/end", {"turn": 1, "reason": {"kind": reason}})
+    assert events[0].item_id == scheduled.item_id and events[0].status == expected
+    assert events[-1].result.is_error == (reason == "error")
+    assert not record(p, "llm/retry-started", retry)
+
+
+def test_retry_retains_steered_step_owner_and_idle_commands_never_move_to_next_prompt():
+    p = DshProjection()
+    record(p, "turn/start", {"turn": 1})
+    owner = user(p, "initial")[-1].turn_id
+    step = {"turn": 1, "step": 1}
+    record(p, "assistant/attempt", {**step, "stream": []})
+    user(p, "steer")
+    retry = {**step, "retryId": "b", "retry": 1}
+    changes = record(p, "llm/retry", {**retry, "mode": "normal", "maxRetries": 5})
+    changes += record(p, "llm/retry-started", retry)
+    changes += record(p, "assistant/message", {**step, "message": {"content": []}})
+    assert len(changes) == 3 and all(f.turn_id == owner for f in changes)
+    assert changes[-1].status == "succeeded"
+    assert [f.type for f in record(p, "step/end", step)] == ["turn_end"]
+    record(p, "turn/end", {"turn": 1, "reason": {"kind": "completed"}})
+    assert not record(p, "command/run", {"commandId": "permission", "name": "permission"})
+    record(p, "turn/start", {"turn": 2})
+    user(p, "next")
+    for command_id in ("permission", "missing-start"):
+        assert not record(p, "command/done", {"commandId": command_id, "kind": "success"})
 
 
 def test_compaction_replacement_cannot_reintroduce_old_human_or_question():

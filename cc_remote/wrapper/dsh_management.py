@@ -24,6 +24,8 @@ def bundle_item(row):
     meta = row.get("meta") or {}
     data = {k: row[k] for k in ("name", "version", "installed", "enabled", "removable", "updatable", "optional", "availability", "readOnlyReason", "installTarget") if k in row}
     available = row.get("availability") in {"installation", "profile"}
+    method = dsh_plugins.update_method(row)
+    data.update(updatable=bool(method), update=method)
     return DshItem(id=row["name"], title=(localized(meta.get("title")) or row["name"])[:2048],
         detail=localized(meta.get("description")) or localized(row.get("description")),
         state="enabled" if row.get("enabled") else "disabled" if available else "not-installed",
@@ -58,11 +60,12 @@ async def market_read(client, cmd, response):
     for row in page["entries"][:30]:
         version = next((v for v in row["versions"] if v["version"] == row.get("defaultVersion")), None)
         state = row["installation"]["status"]
+        method = dsh_plugins.update_method(bundles.get(row["name"], {}))
         items.append(DshItem(id=row["name"], title=(localized(row.get("title")) or row["name"])[:2048],
             detail=localized(row.get("description")), state=state,
             data={"name": row["name"], "version": version["version"] if version else None,
                   "installedVersion": row["installation"].get("installedVersion"),
-                  "updatable": bundles.get(row["name"], {}).get("updatable", False),
+                  "updatable": bool(method), "update": method,
                   "source": dsh_plugins.source_id(selected), "fetchedAt": page.get("fetchedAt"),
                   "installTarget": {"source": dsh_plugins.source_id(selected), "name": row["name"], "version": version["version"]}
                     if version and state == "not-installed" and version.get("compatibility", {}).get("compatible") is True else None}))
@@ -128,7 +131,7 @@ async def read(runtime, cmd, response=None):
     if cmd.kind == "schedules" and cmd.query == "sessions":
         rows = await client.list_sessions()
         return [DshItem(id=wire_session_id(r["sessionId"]), title=str(r.get("projections", {}).get("values", {}).get("title") or "未命名会话")[:2048],
-                       detail=r.get("cwd", "")) for r in rows if r.get("origin") != "subagent"
+                       detail=r.get("cwd", "")) for r in rows if r.get("origin") not in ("subagent", "side")
                        and wire_session_id(r["sessionId"]) not in runtime.sidechats.check()][:256]
     if cmd.kind in {"schedules", "schedule_history"}:
         return await dsh_schedules.read(runtime, cmd, response)

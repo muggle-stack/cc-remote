@@ -78,6 +78,11 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
           <span><b>加粗字体</b><small>整页文字加粗，更易阅读</small></span>
           <span className="header-menu-switch" aria-hidden="true" />
         </button>}
+        {engine === "dsh" && <button type="button" className="header-menu-item" role="switch" aria-label="完成后保留全部回复"
+          aria-checked={appearance.keepReplies} onClick={() => appearance.setKeepReplies(!appearance.keepReplies)}>
+          <span><b>完成后保留全部回复</b><small>保留中间回复，思考和工具详情仍然收起</small></span>
+          <span className="header-menu-switch" aria-hidden="true" />
+        </button>}
         <button type="button" className="header-menu-item" role="switch" aria-label="会话导航"
           aria-checked={appearance.turnNavigation} onClick={() => appearance.setTurnNavigation(!appearance.turnNavigation)}>
           <span><b>会话导航</b><small>在聊天左侧显示历史刻度，手机滑动时浮现</small></span>

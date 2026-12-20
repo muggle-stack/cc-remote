@@ -1,7 +1,6 @@
 """Explicit offline acceptance for management, child history and native PTY."""
 import asyncio
 import json
-from datetime import datetime, timezone
 from uuid import uuid4
 
 from cc_remote.protocol import CloseBtw, GetAgentDetail, OpenBtw, Query, ReadDsh, SetDshControl, SyncBtw
@@ -58,7 +57,9 @@ async def exercise(machine, runtime, sid, child):
         first_target = history.items[0].sid
         # Admission is a delivery receipt, not a model completion receipt.
         async with asyncio.timeout(90):
-            while any(row.get("executionActive") or (row.get("deliveryFloorEndsAt") and datetime.fromisoformat(row["deliveryFloorEndsAt"].replace("Z", "+00:00")) > datetime.now(timezone.utc)) for row in await runtime.client.rpc("schedule/catalog")):
+            # The Host omits the floor only once its own admission clock allows a new run.
+            while any(row.get("executionActive") or row.get("deliveryFloorEndsAt")
+                      for row in await runtime.client.rpc("schedule/catalog")):
                 await asyncio.sleep(.05)
             while any(row.get("running") for row in await runtime.client.list_sessions()):
                 await asyncio.sleep(.05)

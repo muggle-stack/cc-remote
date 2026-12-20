@@ -1,6 +1,7 @@
 """Native official-plugin action cards, with exact proposal and turn ownership."""
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, native_session_id
+from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id
+from cc_remote.wrapper.dsh_card_blocks import ACTION, card_answer
 from cc_remote.wrapper.dsh_plugins import label
 from cc_remote.wrapper.dsh_stream import DshProjection
 
@@ -17,9 +18,10 @@ async def read(runtime, cmd):
     client = runtime.client
     cards = await view(client, cmd.sid)
     proposals = {key: row for key, row in cards.get("proposals", {}).items()
-                 if row.get("action") == "enable_official_plugin"}
+                 if row.get("action") == ACTION}
     if not proposals:
         return []
+    modern = await client.host_version() == TESTED_DSH_VERSION
     bundles = {row["name"]: row for row in await client.rpc("pluginManager/listBundles")
                if row.get("official") and row.get("optional") and row.get("availability") != "missing"
                and not row.get("readOnlyReason") and not row.get("error")}
@@ -30,7 +32,10 @@ async def read(runtime, cmd):
     for record in records:
         event = record["event"]
         projection.record(event)
-        if event["type"] == "tool/call" and event["data"].get("callId") in proposals:
+        data = event["data"]
+        if modern and event["type"] == "assistant/message" and card_answer(data, proposals) is not None:
+            owners[data["message"]["id"]] = projection.owner_for(data)
+        if not modern and event["type"] == "tool/call" and data.get("name") == "propose_action" and data.get("callId") in proposals:
             call = event["data"]["callId"]
             binding = projection.tool_owners.get(call)
             if binding:
@@ -40,7 +45,9 @@ async def read(runtime, cmd):
     result = []
     for call, proposal in list(proposals.items())[-32:]:
         phase = cards.get("decisions", {}).get(call, {}).get("phase", "proposed")
-        bundle = bundles.get(proposal.get("details", {}).get("name"))
+        details = proposal.get("details")
+        name = details.get("name") if isinstance(details, dict) else None
+        bundle = bundles.get(name) if isinstance(name, str) else None
         if phase in {"dismissed", "replaced"} or not bundle or call not in owners:
             continue
         result.append(DshItem(id=call, title=(label(bundle.get("meta", {}).get("title")) or bundle["name"])[:2048],
@@ -55,15 +62,19 @@ async def act(runtime, sid, body):
     cards = await view(runtime.client, sid)
     call, verb = body.get("call"), body.get("verb")
     proposal = cards.get("proposals", {}).get(call) if isinstance(call, str) else None
-    if not proposal or proposal.get("action") != "enable_official_plugin" or verb not in {"enable", "dismiss"}:
+    modern = await runtime.client.host_version() == TESTED_DSH_VERSION
+    identity = "cardId" if modern else "callId"
+    if (not proposal or proposal.get("action") != ACTION or verb not in {"enable", "dismiss"}
+            or (modern and proposal.get(identity) != call)
+            or cards.get("decisions", {}).get(call, {}).get("phase") not in (None, "failed", "unconfirmed")):
         raise DshError("invalid_recommendation", "这个推荐操作不可用，请刷新。")
-    result = await runtime.client.rpc("actionCards/act", {"agentId": native_session_id(sid), "callId": call, "verb": verb})
+    result = await runtime.client.rpc("actionCards/act", {"agentId": native_session_id(sid), identity: call, "verb": verb})
     if result.get("status") == "unconfirmed":
         raise DshError("recommendation_unknown", "操作结果未确认，请刷新核实；不会自动重试。", outcome_unknown=True)
     if result.get("status") != "settled":
         raise DshError("recommendation_refused", "原生 DSH 未接受这个操作，请刷新推荐状态。")
     decision = result.get("decision", {})
-    if decision.get("callId") != call or decision.get("action") != "enable_official_plugin":
+    if decision.get(identity) != call or decision.get("action") != ACTION:
         raise DshError("recommendation_unknown", "推荐操作返回身份不一致，请刷新核实。", outcome_unknown=True)
     if decision.get("phase") == "dismissed":
         return "这条推荐已忽略，本会话不再提示。"

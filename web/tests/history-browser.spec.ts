@@ -22142,16 +22142,23 @@ for (const [engine, color] of [["codex", "#8590FF"], ["claude", "#DB7C5E"], ["ds
     await page.clock.install({ time: new Date("2026-11-09T00:00:00Z") });
     await page.goto(`/tests/history-browser.html?turn-usage&engine=${engine}&theme=dark`);
     const working = page.locator(".turn-working");
-    const word = working.locator(".working-word-layer.is-current");
-    await expect(word).toHaveText(/\S+\.\.\.$/);
+    const word = working.locator(engine === "dsh" ? ".dsh-shimmer" : ".working-word-layer.is-current");
+    await expect(word).toHaveText(engine === "dsh" ? "深度求索中…" : /\S+\.\.\.$/);
     const initial = await word.textContent();
     await expect(page.getByRole("button", { name: "查看 token 用量" })).toHaveCount(0);
     await expect(working).not.toContainText("tokens");
-    await expect(word).toHaveCSS("animation-duration", "3s, 0.25s");
-    await expect(word).toHaveCSS("--working-word-base", color);
+    if (engine === "dsh") {
+      await expect(word.locator(".dsh-shimmer-sweep")).toHaveCSS("animation-duration", "1.5s");
+      await expect(word).toHaveCSS("--accent-text", color);
+    } else {
+      await expect(word).toHaveCSS("animation-duration", "3s, 0.25s");
+      await expect(word).toHaveCSS("--working-word-base", color);
+    }
     if (engine === "claude") {
       await expect(working.locator(".is-alternating > img")).toHaveCSS(
         "animation-name", "claude-working-entry, claude-working-alternating");
+    } else if (engine === "dsh") {
+      await expect(working.locator(".dsh-whale-motion")).toBeVisible();
     } else {
       await expect(working.locator(".claude-working-mark")).toHaveCount(0);
       await expect(working.locator("svg")).toBeVisible();
@@ -22160,7 +22167,8 @@ for (const [engine, color] of [["codex", "#8590FF"], ["claude", "#DB7C5E"], ["ds
     await page.getByRole("button", { name: "更新用量" }).evaluate(el => (el as HTMLButtonElement).click());
     await expect(word).toHaveText(initial!);
     await page.clock.runFor(8100);
-    await expect(word).not.toHaveText(initial!);
+    if (engine === "dsh") await expect(word).toHaveText(initial!);
+    else await expect(word).not.toHaveText(initial!);
     const rotated = await word.textContent();
     await page.getByRole("button", { name: "切换会话显示" }).click();
     await expect(working).toHaveCount(0);

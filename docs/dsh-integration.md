@@ -4,8 +4,9 @@
 
 DSH integration ships in cc-remote **v5.0.0**. Development started from
 `v4.0.29` (`fb60c7ef9348`) without merging the historical DSH branch.
-The implementation target is exactly `@deepseek-ai/dsh@0.2.2-rc.1`, upstream
-commit `66491b05e3f05ad35bcdd4f6cd7ed26041d9e3db`.
+Both `@deepseek-ai/dsh@0.2.2-rc.1` and `@deepseek-ai/dsh@0.3.0-rc.4` are supported.
+The Wrapper checks metadata contract 3 and the exact version on each new API
+Peer. A version change within one connection or an unknown version fails closed.
 
 DSH owns model credentials, Agent execution, plugins, native session storage,
 and native message admission. cc-remote owns device-scoped routing, its current
@@ -44,7 +45,7 @@ than emulated by writing native files.
 - `session/list` takes `_request`. `session/projections` returns an exact
   `asOfSeq` for current-format cold sessions, or `migration-required` hints.
   `session/page` can read through that exact cursor without creating an Agent.
-- `session/follow` is passive by default in 0.2.2; cc-remote does not set
+- `session/follow` is passive by default. cc-remote does not set
   `activate`. Cold history remains bounded projection/page I/O, and reading
   a prepared session or subscribing to it must not create an Agent or model turn.
 - Control projection frames contain one atomic `changes: [{key, val}]` batch
@@ -54,20 +55,39 @@ than emulated by writing native files.
 - Session logs use the current V4 message contract. Projection-cache hints are
   not proof of live lifecycle or message ownership.
 - Models are provider/model pairs with native reasoning choices. Never limit
-  the catalog to a model hard-coded by an old adapter.
+  the catalog to a model hard-coded by an old adapter. The old Host uses
+  `session/modelCatalog` and the new Host uses `models/catalog`.
+- The new Host accepts `subagents/prompt` using a child ID and delivery mode.
+  It uses `subagents/interruptByUser` for a user stop. Check the native catalog
+  and direct parent before either operation. On the old Host keep the original
+  parent-addressed calls. A child fork can inherit parent history. Read from
+  the native child descriptor and show the initial delegated task only once.
+- New plugin bundles advertise `update` in place of `updatable`. Git upgrades
+  require an eligible pin from a configured market. Recheck the installed
+  bundle, source, compatibility and exact pin before calling the Host.
+- New recommendation cards arrive in assistant Markdown. Only a matching
+  Host proposal with the same message, turn and contents replaces the fence.
+  The old Host uses `propose_action` and its tool call ID.
+- DSH-native side chats (`origin: side`) and their delegated agents stay in
+  DSH. Omit them from the session list, search, references and scheduling.
+  Reject direct access and leave native questions for their own UI.
+  Ordinary user forks remain visible.
 
 ## Official references
 
-- [Pinned release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.1)
-- [Connection](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/client/connection)
-- [Gateway](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/api/gateway)
-- [Session Controller](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/api/session-controller)
-- [Native Session](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/core/session)
-- [SDK protocol](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.1/packages/sdk/protocol)
+- [New release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)
+- [Previous release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.1)
+- [Connection](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/client/connection)
+- [Gateway](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/api/gateway)
+- [Session Controller](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/api/session-controller)
+- [Native Session](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/core/session)
+- [SDK protocol](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/sdk/protocol)
 
 ## Local setup
 
-Use Node 24 and an independently installed `@deepseek-ai/dsh@0.2.2-rc.1`.
+Install DSH separately. Use Node 24.22.3 or newer within 24.x for both pins.
+The newer DSH package specifies `^24.22.3 || >=26.13.1`. The Web build and
+offline probes use Node 24.
 Do not point migration experiments at an existing DSH home. DSH still owns its
 provider login, API endpoints, credentials, presets, and plugin configuration.
 
@@ -242,7 +262,7 @@ session files.
   implementation and existing private associations remain intact for future
   integration; no existing session is deleted, archived or transferred by this
   change. Claude/Codex side chats remain available.
-- This adaptation uses existing protocol v90 envelopes. Stage DSH 0.2.2-rc.1
+- This adaptation uses existing protocol envelopes. Stage the selected DSH pin
   with this integration extension and Wrapper together. Pairing remains private,
   and an incompatible native version is refused. Back up the native home before
   activation; native persistence migration belongs to DSH. Installing this code
@@ -263,8 +283,19 @@ HOME/DSH_HOME, disables network model providers, and supplies a deterministic
 model adapter. It starts and stops only its own temporary native process:
 
 ```sh
-python -m tests.dsh_native --installation /path/to/isolated/npm-install
+npm install --prefix /path/to/isolated/new @deepseek-ai/dsh@0.3.0-rc.4
+npm install --prefix /path/to/isolated/old @deepseek-ai/dsh@0.2.2-rc.1
+python -m tests.dsh_native --installation /path/to/isolated/new
+python -m tests.dsh_native --installation /path/to/isolated/old
 ```
+
+**Known timing issue in 0.3.0-rc.4.** Immediately pausing and clearing a newly
+created Goal can leave its next turn blocked when a schedule delivers to the
+same session. This was reproduced with direct Host calls and history reads
+between Goal operations. The normal probe checks Goal lifecycle and schedule
+delivery independently. Run the additional same-session check with
+`--goal-schedule-only` on each pin before switching a service that uses both.
+A schedule admission receipt alone does not confirm model execution.
 
 The probe covers official authentication and API Peer lifetimes, cold catalogs,
 streaming, native question/approval/multi-question reconnect, steering, queue

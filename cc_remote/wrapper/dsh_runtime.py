@@ -30,7 +30,7 @@ from cc_remote.log import logger
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
 from cc_remote.wrapper.claude_questions import AskUnavailable
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshError, native_session_id, wire_session_id,
+    DshClient, DshConnection, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
 )
 from cc_remote.wrapper.dsh_stream import DshProjection, history_events, identity, model_id, model_parts
 from cc_remote.wrapper.history_store import group_history_events, materialize_history_turns
@@ -246,6 +246,12 @@ class DshRuntime:
                     sid=sid, path=cmd.path, request_id=cmd.request_id, to=cmd.client_id, error=str(exc))
                 await self.machine.transport.send(response)
                 return response
+        if cmd.type == "get_turn_navigation" and sid:
+            try:
+                await self.connection()
+                await self.client.check_session(sid)
+            except DshError as exc:
+                return await self.error(cmd, exc)
         if cmd.type in _COMMON:
             if (cmd.type not in _ARTIFACT_READS
                     and sid in self.sidechats.check() and sid not in self.machine.sessions):
@@ -257,6 +263,8 @@ class DshRuntime:
             return UNHANDLED_COMMAND
         try:
             await self.connection()
+            for session in {sid, getattr(cmd, "target_sid", None)} - {None}:
+                await self.client.check_session(session)
             handler = getattr(self, "handle_" + cmd.type, None)
             if handler is None:
                 raise DshError("unsupported", "当前 DSH 未提供此操作。可查看会话的原生命令。")
@@ -340,8 +348,9 @@ class DshRuntime:
             if ctx.engine != "dsh" or ctx.space != "code":
                 raise DshError("invalid_session", "会话与引擎不匹配。")
             return ctx.cwd
-        row = next((item for item in await self.client.list_sessions() if item["sessionId"] == native), None)
-        cwd = row.get("cwd") if row else None
+        catalog = await self.client.list_sessions()
+        row = next((item for item in catalog if item["sessionId"] == native), None)
+        cwd = row.get("cwd") if row and native not in native_side_ids(catalog) else None
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise DshError("invalid_cwd", "DSH 会话目录不可读取，请刷新会话目录。")
         return cwd
@@ -390,6 +399,9 @@ class DshRuntime:
     def _project(self, snapshot, projection=None):
         records = [record["event"] for record in snapshot["records"]]
         projection = projection or DshProjection()
+        values = snapshot.get("projections", {}).get("values", {})
+        projection.card_proposals = (values.get("actionCards") or {}).get("proposals", {})
+        projection.delegated_by = snapshot.get("delegated_by") if not snapshot.get("hasMore") else None
         projection.cursor = records[0]["seq"] - 1 if records else snapshot["cursor"]
         frames = []
         for record in records:
@@ -591,6 +603,8 @@ class DshRuntime:
         return result
 
     async def handle_get_turn_detail(self, cmd):
+        from cc_remote.wrapper.machine import _turn_detail_page
+
         key = (cmd.session_id, cmd.turn_id)
         if cmd.revision not in {None, self.machine.instance_id}:
             cached = None
@@ -603,27 +617,38 @@ class DshRuntime:
                 self._cache_history(cmd.session_id, snapshot, projection,
                     history_events(frames))
                 cached = self.history_pages.get(key)
-        if cached is None:
-            # A reload paints history before requesting details. Explicitly ask
-            # for a refresh if its bounded backing page is no longer available.
-            result = TurnDetail(session_id=cmd.session_id, turn_id=cmd.turn_id,
-                                revision=self.machine.instance_id, authoritative=False,
-                                error="详情缓存已更新，请刷新会话后重试。", reset_required=True, to=cmd.client_id)
-        else:
-            events = cached[0]
+        result = TurnDetail(session_id=cmd.session_id, turn_id=cmd.turn_id,
+                            revision=self.machine.instance_id, before=cmd.before, to=cmd.client_id)
+        if cached is not None:
+            # Every page is decoded in isolation. Repeat the user/binding and
+            # terminal, and keep each tool with its result even across a seam.
+            events, sequence = cached
+            prefix = "dsh-detail-v2-" + digest((key, sequence, cmd.limit))[:20] + "-"
             try:
-                end = int(cmd.before[len("dsh-detail-"):]) if cmd.before else len(events)
-                if cmd.before and not cmd.before.startswith("dsh-detail-"):
-                    raise ValueError
+                before = None
+                if cmd.before is not None:
+                    if not cmd.before.startswith(prefix):
+                        raise ValueError
+                    before = cmd.before[len(prefix):]
+                    if not before or before.startswith("0"):
+                        raise ValueError
+                page, more, oldest, newer, newest = _turn_detail_page(
+                    events, before=before, limit=cmd.limit, bind_source_turn=True,
+                    include_source_order=True,
+                    max_bytes=min(8 * 1024 * 1024, max(512 * 1024, self.machine.cfg.ws_max_size_bytes // 2)),
+                )
             except ValueError:
-                raise DshError("history_expired", "详情分页已过期，请刷新后重试。") from None
-            if not 0 < end <= len(events):
-                raise DshError("history_expired", "详情分页已过期，请刷新后重试。")
-            start = max(0, end - cmd.limit)
-            result = TurnDetail(session_id=cmd.session_id, turn_id=cmd.turn_id,
-                                revision=self.machine.instance_id, events=events[start:end],
-                                has_more=start > 0, oldest_cursor=f"dsh-detail-{start}" if start else None,
-                                before=cmd.before, to=cmd.client_id)
+                cached = None
+            else:
+                result.events = page
+                result.has_more, result.has_newer = more, newer
+                result.oldest_cursor = prefix + oldest if oldest else None
+                result.newer_cursor = prefix + newest if newest else None
+        if cached is None:
+            # Never splice an old event offset into a new block/snapshot chain.
+            result.authoritative = False
+            result.reset_required = True
+            result.error = "详情缓存已更新，请刷新会话后重试。"
         await self.machine.transport.send(result)
         return result
 
@@ -745,7 +770,7 @@ class DshRuntime:
 
     async def read_catalog(self):
         catalog, presets, permissions = await asyncio.gather(
-            self.client.rpc("session/modelCatalog"), self.client.rpc("agentPresets/list"),
+            model_catalog(self.client), self.client.rpc("agentPresets/list"),
             self.client.rpc("permissionPresets/catalog"))
         self.permissions = permissions.get("options", [])
         routable = set(catalog.get("routableProviders", []))
@@ -785,7 +810,7 @@ class DshRuntime:
             # The native catalog also contains delegated agents. They belong
             # in the parent's subagent panel; ordinary user forks stay here.
             # Keep DshClient.list_sessions unfiltered for descendant controls.
-            if item.get("origin") == "subagent" or wire_session_id(item["sessionId"]) in self.sidechats.check():
+            if item.get("origin") in ("subagent", "side") or wire_session_id(item["sessionId"]) in self.sidechats.check():
                 continue
             sid = wire_session_id(item["sessionId"])
             values = item.get("projections", {}).get("values", {})
@@ -1594,7 +1619,21 @@ class DshRuntime:
                         await self.refresh_goal(ctx)
                         delay = 0.5
                     elif kind == "event":
-                        for message in handle.projection.record(frame["event"]):
+                        event = frame["event"]
+                        if event["type"] == "assistant/message":
+                            blocks = event["data"].get("message", {}).get("content", [])
+                            if any(b.get("type") == "text" and re.search(r"(?i)(?:`{3,}|~{3,})[ \t]*action-card\b", b["text"])
+                                   for b in blocks):
+                                # The control and follow streams can arrive in either order.
+                                # Keep the answer intact if the optional projection is unavailable.
+                                from cc_remote.wrapper.dsh_recommendations import view
+                                try:
+                                    async with asyncio.timeout(2):
+                                        cards = await view(self.client, ctx.key)
+                                    handle.projection.card_proposals = cards.get("proposals", {})
+                                except (DshError, TimeoutError):
+                                    handle.projection.card_proposals = {}
+                        for message in handle.projection.record(event):
                             await self.emit(ctx, message)
                         if frame["event"]["type"] == "workspace/changes":
                             for owner, reference in handle.projection.change_refs.items():
@@ -1798,6 +1837,9 @@ class DshRuntime:
         while native in items and native not in visited:
             visited.add(native)
             item = items[native]
+            if item.get("origin") == "side":
+                # DSH's own UI retains the pending question, including descendant requests.
+                raise DshError("private_session", "请在 DSH 中处理原生侧聊。")
             if item.get("origin") != "subagent":
                 ctx = await self.ctx(wire_session_id(native))
                 if item.get("running"):
@@ -1889,7 +1931,11 @@ class DshRuntime:
                     self.question_progress.pop(event_id, None)
                     self.question_clients.pop(event_id, None)
                     return
-                except (DshError, ConnectionError, TimeoutError):
+                except (DshError, ConnectionError, TimeoutError) as exc:
+                    if isinstance(exc, DshError) and exc.code == "private_session":
+                        self.question_progress.pop(event_id, None)
+                        self.question_clients.pop(event_id, None)
+                        return
                     # A transient catalog/read/result failure is not a user
                     # skip. Retain this delivery and retry, or let the native
                     # pending-event replay resume it on the next connection.

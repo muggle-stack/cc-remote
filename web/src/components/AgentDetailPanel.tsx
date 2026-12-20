@@ -106,7 +106,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         {!done && !waitingForQuota && <div className="turn-working agent-detail-working" role="status"
           aria-live="polite">
           <EngineWorking engine={engine} size={24} />
-          <span className="turn-working-tx"><WorkingWord
+          <span className="turn-working-tx"><WorkingWord engine={engine}
             scope={`${engine}:agent:${run.runId}`} label="子代理处理中" /></span>
         </div>}
         {run.status === "succeeded" && blocks.length > 0 && (

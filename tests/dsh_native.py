@@ -13,18 +13,48 @@ import socket
 import subprocess
 import tempfile
 import textwrap
-from cc_remote.wrapper.dsh_client import DshClient, DshConnection, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DshClient, DshConnection, LEGACY_DSH_VERSION, SUPPORTED_DSH_VERSIONS, model_catalog
 
 REPO = Path(__file__).resolve().parents[1]
 
 
-async def exercise(installation, root, *, product_only=False):
-    assert (
-        json.loads(
-            (installation / "node_modules/@deepseek-ai/dsh/package.json").read_text()
-        )["version"]
-        == TESTED_DSH_VERSION
-    )
+async def goal_then_schedule(client, sid, native):
+    """Direct Host diagnostic. A successful schedule/run can still leave the turn blocked."""
+    agent = {"agentId": native}
+    await client.rpc("goals/create", {**agent, "request": {"objective": "Offline one-round probe", "maxGoalRounds": 1}})
+    for action in ("pause", "clear"):
+        # Mirror a client refreshing the projection between completed commands.
+        await client.history_snapshot(sid, max_messages=1)
+        goal = await client.rpc("goals/get", agent)
+        ref = {"id": goal["id"], "revision": goal["revision"]}
+        await client.rpc("goals/" + action, {**agent, "ref": ref})
+    await client.history_snapshot(sid, max_messages=1)
+    assert not await client.rpc("goals/get", agent)
+    await asyncio.sleep(1)
+    task = await client.rpc("schedule/create", {"request": {
+        "title": "Mixed probe", "prompt": "hi", "target": {"kind": "session", "sessionId": native},
+        "timing": {"kind": "daily", "daily": {"time": "09:00:00", "time_zone": "Asia/Taipei"}}}})
+    start = (await client.history_snapshot(sid))["cursor"]
+    receipt = await client.rpc("schedule/run", {"request": {"id": task["id"]}})
+    assert not receipt.get("code"), receipt.get("code")
+    async with asyncio.timeout(15):
+        while True:
+            records = (await client.history_snapshot(sid))["records"]
+            events = [r["event"] for r in records if r["event"]["seq"] > start]
+            end = next((e for e in events if e["type"] == "turn/end"), None)
+            if end:
+                break
+            await asyncio.sleep(.1)
+    assert end["data"]["reason"]["kind"] == "completed", end["data"]["reason"]
+    assert any(e["type"] == "user/message" and e["data"].get("source", {}).get("kind") == "schedule" for e in events)
+    assert any(e["type"] == "assistant/message" for e in events)
+    print("PASS direct Host schedule execution after immediate Goal pause/clear", flush=True)
+
+
+async def exercise(installation, root, *, product_only=False, goal_schedule_only=False):
+    manifest = installation / "node_modules/@deepseek-ai/dsh/package.json"
+    version = json.loads(manifest.read_text())["version"]
+    assert version in SUPPORTED_DSH_VERSIONS
     (root / "node_modules").symlink_to(
         installation / "node_modules", target_is_directory=True
     )
@@ -46,7 +76,9 @@ async def exercise(installation, root, *, product_only=False):
         port = sock.getsockname()[1]
     log_path = root / "server.log"
     node = shutil.which("node")
-    assert subprocess.check_output([node, "--version"], text=True).startswith("v24.")
+    node_version = subprocess.check_output([node, "--version"], text=True).strip().removeprefix("v")
+    minimum = (24, 9, 0) if version == LEGACY_DSH_VERSION else (24, 22, 3)
+    assert node_version.startswith("24.") and tuple(map(int, node_version.split("."))) >= minimum, node_version
     with log_path.open("wb") as log:
         os.chmod(log_path, 0o600)
         process = subprocess.Popen(
@@ -88,7 +120,10 @@ async def exercise(installation, root, *, product_only=False):
                     break
                 await asyncio.sleep(0.1)
         client = DshClient(DshConnection.from_launch_url(match.group()))
-        catalog = await client.rpc("session/modelCatalog")
+        from cc_remote.wrapper.dsh_pair import pair
+        await pair(match.group(), root / "control.json")
+        assert await client.host_version() == version
+        catalog = await model_catalog(client)
         print(
             "PASS native API Peer, model catalog",
             [(g["id"], len(g["models"])) for g in catalog["groups"]],
@@ -182,6 +217,8 @@ async def exercise(installation, root, *, product_only=False):
         print("PASS native prompt+follow", len(frames), "frames", flush=True)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        if goal_schedule_only:
+            return await goal_then_schedule(client, sid, created["sessionId"])
         from tests.test_multisession import _mk_machine
         from cc_remote.protocol import (
             NewSession,
@@ -438,6 +475,25 @@ async def exercise(installation, root, *, product_only=False):
             )
             child_page = await client.history_snapshot("dsh@" + child["id"])
             assert child_page["records"]
+            _, child_frames = runtime._project(child_page)
+            prompts = [m.prompt for m in child_frames if m.type == "user_msg"]
+            assert len(prompts) == 1 and prompts[0].startswith("compatibility:slow-child"), prompts
+            from cc_remote.protocol import ActDshSubagent
+            async def control_child(action, prompt=""):
+                result = await machine._handle(ActDshSubagent(
+                    sid=ctx.key, target_sid="dsh@" + child["id"], action=action, prompt=prompt,
+                    cmd_id="probe-child-" + action, client_id="native-test"))
+                assert result.status == "success", result
+            await control_child("queue", "compatibility:slow-follow-up")
+            async with asyncio.timeout(15):
+                while not any(r["sessionId"] == child["id"] and r["running"] for r in await client.list_sessions()):
+                    await asyncio.sleep(.05)
+            await control_child("steer", "compatibility:slow-steer")
+            await control_child("stop")
+            async with asyncio.timeout(15):
+                while any(r["sessionId"] == child["id"] and r["running"] for r in await client.list_sessions()):
+                    await asyncio.sleep(.05)
+            print("PASS native child task ownership, queue, steer and stop", flush=True)
             print("PASS native child catalog and parent-addressed history", flush=True)
             # File/image upload uses native admission and native attachment reads.
             import base64
@@ -469,21 +525,6 @@ async def exercise(installation, root, *, product_only=False):
                     cmd_id=action, client_id="native-test"))
                 assert result.status == "success", result
             print("PASS native plugin inventory and enable/disable receipts", flush=True)
-            from cc_remote.protocol import ActDshGoal
-            goal = await machine._handle(ActDshGoal(sid=ctx.key, action="create", objective="Offline one-round probe",
-                max_rounds=1, cmd_id="create-goal", client_id="native-test"))
-            assert goal.status == "success", goal
-            await wait(lambda: ctx.sdk.state.goal)
-            ref = ctx.sdk.state.goal
-            paused = await machine._handle(ActDshGoal(sid=ctx.key, action="pause", goal_id=ref.id, revision=ref.revision,
-                cmd_id="pause-goal", client_id="native-test"))
-            assert paused.status == "success", paused
-            ref = ctx.sdk.state.goal
-            cleared = await machine._handle(ActDshGoal(sid=ctx.key, action="clear", goal_id=ref.id, revision=ref.revision,
-                cmd_id="clear-goal", client_id="native-test"))
-            assert cleared.status == "success", cleared
-            await wait(lambda: ctx.state == "idle")
-            print("PASS exact-revision native Goal create, pause and clear", flush=True)
             for line in ["/plan", "/plan off"]:
                 command = await machine._handle(Query(sid=ctx.key, prompt=line, msg_id="command-"+str(len(line)),
                     cmd_id="native-command-"+str(len(line)), client_id="native-test"))
@@ -509,6 +550,23 @@ async def exercise(installation, root, *, product_only=False):
             await wait(lambda: command_ctx.sdk.state.plan_active)
             assert command_ctx.state == "idle"
             print("PASS native command as the first new-session input", flush=True)
+            # Pausing a Goal before its first request can leave a stale native
+            # reservation. Keep it off the schedule delivery test's inbox.
+            from cc_remote.protocol import ActDshGoal
+            goal = await machine._handle(ActDshGoal(sid=command_ctx.key, action="create", objective="Offline one-round probe",
+                max_rounds=1, cmd_id="create-goal", client_id="native-test"))
+            assert goal.status == "success", goal
+            await wait(lambda: command_ctx.sdk.state.goal)
+            ref = command_ctx.sdk.state.goal
+            paused = await machine._handle(ActDshGoal(sid=command_ctx.key, action="pause", goal_id=ref.id, revision=ref.revision,
+                cmd_id="pause-goal", client_id="native-test"))
+            assert paused.status == "success", paused
+            ref = command_ctx.sdk.state.goal
+            cleared = await machine._handle(ActDshGoal(sid=command_ctx.key, action="clear", goal_id=ref.id, revision=ref.revision,
+                cmd_id="clear-goal", client_id="native-test"))
+            assert cleared.status == "success", cleared
+            await wait(lambda: command_ctx.state == "idle")
+            print("PASS exact-revision native Goal create, pause and clear", flush=True)
             from tests.dsh_native_plugins import exercise as exercise_plugins
             await exercise_plugins(machine, runtime, ctx.key)
             from tests.dsh_native_surfaces import exercise as exercise_surfaces
@@ -530,12 +588,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--installation", type=Path, required=True)
     parser.add_argument("--keep", action="store_true")
-    parser.add_argument("--product-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--product-only", action="store_true")
+    mode.add_argument("--goal-schedule-only", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cc-remote-dsh-v4-"))
     print("Offline probe directory:", root, flush=True)
     try:
-        asyncio.run(exercise(args.installation.resolve(), root, product_only=args.product_only))
+        asyncio.run(exercise(args.installation.resolve(), root, product_only=args.product_only,
+                             goal_schedule_only=args.goal_schedule_only))
     finally:
         if not args.keep:
             shutil.rmtree(root)

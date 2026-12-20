@@ -89,7 +89,9 @@ async def exercise(machine, runtime, sid):
         assert installed.status == "success", installed
         bundles = await runtime.client.rpc("pluginManager/listBundles")
         bundle = next(row for row in bundles if row["name"] == package)
-        assert bundle["updatable"] and bundle["version"] == "1.0.0", bundle
+        assert (bundle.get("updatable") or bundle.get("update") == "registry") and bundle["version"] == "1.0.0", bundle
+        panel = await machine._handle(ReadDsh(sid=sid, kind="bundles", cmd_id=uuid4().hex, client_id="offline-plugin-probe"))
+        assert next(row for row in panel.items if row.id == package).data["update"] == "registry"
         detail = await read({"detail": True, "name": package})
         assert "# Offline plugin" in detail[0].detail and "Native rich detail" in detail[0].detail
         page = await machine._handle(ReadDsh(sid=sid, kind="bundles", query=json.dumps({"versions": True, "name": package}),

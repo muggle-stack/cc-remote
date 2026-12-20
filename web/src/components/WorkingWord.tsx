@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { WORKING_WORDS } from "../working-words";
+import type { Engine } from "../protocol";
 
 const WORD_INTERVAL_MS = 8000;
 const SHIMMER_PERIOD_MS = 3000;
@@ -56,6 +57,11 @@ function RotatingWord({ scope, label }: { scope: string; label: string }) {
   </span>;
 }
 
-export function WorkingWord({ scope, label }: { scope: string; label: string }) {
+export function WorkingWord({ engine, scope, label }: { engine: Engine; scope: string; label: string }) {
+  if (engine === "dsh") {
+    const word = "深度求索中…";
+    return <span className="dsh-shimmer">{word}<span className="dsh-shimmer-sweep"
+      data-text={word} aria-hidden="true" /></span>;
+  }
   return <RotatingWord key={scope} scope={scope} label={label} />;
 }

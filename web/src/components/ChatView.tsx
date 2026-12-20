@@ -54,6 +54,7 @@ import { sidebarDragIntent } from "../responsive-layout";
 import {
   GeneratedImagePreview,
   ProcessTimeline,
+  DshRunningTime,
 } from "./ProcessTimeline";
 import {
   finalTextBlocks,
@@ -382,6 +383,14 @@ interface HistoryPageLoadAcceptance {
 }
 
 type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
+
+// The browser chains scrolling to the transcript at an activity's edges.
+// Inside the group, leave history paging and the transcript's follow state alone.
+function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
+  const body = target instanceof Element && target.closest(".dsh-activity-body");
+  if (!body || !deltaY) return false;
+  return deltaY < 0 ? body.scrollTop > 1 : body.scrollTop + body.clientHeight < body.scrollHeight - 1;
+}
 
 function readScrollMetrics(el: HTMLDivElement): ScrollMetrics {
   return {
@@ -3263,6 +3272,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
 
   const onWheel = (event: WheelEvent<HTMLDivElement>) => {
     if (Math.abs(event.deltaY) <= 0.5) return;
+    if (engine === "dsh" && scrollsWithinActivity(event.target, event.deltaY)) return;
     // A wheel gesture can select the browser's native scroll target while
     // keyboard events still go to body. Establish the same explicit target,
     // but never steal focus from the composer or another active control.
@@ -3328,6 +3338,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       || (event.key === " " && event.shiftKey);
     const towardLatest = ["ArrowDown", "PageDown", "End", " "].includes(event.key);
     if (!towardHistory && !towardLatest) return;
+    if (engine === "dsh" && scrollsWithinActivity(target, towardHistory ? -1 : 1)) return;
     // As with wheel/touch, keep incoming rows pending until native scrolling
     // settles. Otherwise End/ArrowDown can chase a bottom that moves each delta.
     beginHistoryViewportLease();
@@ -3450,6 +3461,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     // Publish the newest finger position before a paging request can
     // synchronously capture its transaction boundary.
     touchYRef.current = currentY;
+    if (engine === "dsh" && scrollsWithinActivity(event.target, previousY - currentY)) return;
     // Movement after the request captured its boundary means the reader has
     // left that row, in EITHER direction. Continuing toward history is the
     // ordinary way a reader walks back through a long conversation; testing
@@ -4560,7 +4572,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 <div className="turn-working" role="status" aria-live="polite">
                   <EngineWorking engine={engine} size={24} />
                   <span className="turn-working-tx">{t.progress
-                    ?? <WorkingWord scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
+                    ?? <WorkingWord engine={engine} scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
+                  {engine === "dsh" && t.ts != null && <DshRunningTime startTs={t.ts} />}
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}
@@ -4579,7 +4592,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           {showSessionWorking && (
             <div className="turn-working" role="status" aria-live="polite">
               <EngineWorking engine={engine} size={24} />
-              <span className="turn-working-tx"><WorkingWord
+              <span className="turn-working-tx"><WorkingWord engine={engine}
                 scope={`${engine}:${sid ?? ""}:session`} label="处理中" /></span>
             </div>
           )}

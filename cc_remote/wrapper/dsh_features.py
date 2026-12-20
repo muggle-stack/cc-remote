@@ -9,8 +9,9 @@ import tempfile
 import time
 
 from cc_remote.protocol import DshCommandResult, DshDownloadChunk, DshItem, DshReadResult
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, SUPPORTED_DSH_VERSIONS, TESTED_DSH_VERSION, native_session_id, wire_session_id
 from cc_remote.wrapper.dsh_stream import text_content
+from cc_remote.wrapper.dsh_card_blocks import card_answer
 from cc_remote.wrapper import dsh_management, dsh_recommendations
 from cc_remote.wrapper.dsh_terminal import DshTerminals
 
@@ -81,12 +82,14 @@ class DshFeatures:
                 response.items = [DshItem(id=row["sessionId"], sid=wire_session_id(row["sessionId"]),
                     title=str(sessions.get(row["sessionId"], {}).get("projections", {}).get("values", {}).get("title") or row["sessionId"])[:2048],
                     detail=row.get("snippet", "")[:65536]) for row in result.get("items", [])[:20]
-                    if wire_session_id(row["sessionId"]) not in self.runtime.sidechats.check()]
+                    if sessions.get(row["sessionId"], {}).get("origin") not in ("side", "subagent")
+                    and wire_session_id(row["sessionId"]) not in self.runtime.sidechats.check()]
                 response.has_more = bool(result.get("hasMore"))
             elif cmd.kind == "references":
                 # Session references are cold reads. File completions use the
                 # session's native resolver and its own cwd boundary.
-                row = next((row for row in await self.client.list_sessions() if row["sessionId"] == native), None)
+                sessions = {s["sessionId"]: s for s in await self.client.list_sessions()}
+                row = sessions.get(native)
                 if not row or not row.get("agentAvailable"):
                     raise DshError("references_cold", "此会话尚未运行；可直接输入 @路径，发送时由 DSH 解析。")
                 values = await asyncio.gather(
@@ -104,7 +107,8 @@ class DshFeatures:
                             response.items.append(DshItem(id="file-" + str(len(response.items)), title=path[:2048],
                                 path=path, state=row["kind"], mention=path_mention(path, row["kind"] == "directory")))
                         else:
-                            if wire_session_id(row["sessionId"]) in self.runtime.sidechats.check():
+                            if (sessions.get(row["sessionId"], {}).get("origin") in ("side", "subagent")
+                                    or wire_session_id(row["sessionId"]) in self.runtime.sidechats.check()):
                                 continue
                             response.items.append(DshItem(id=row["sessionId"], title=row["label"][:2048],
                                 sid=wire_session_id(row["sessionId"]), detail=row.get("cwd", "")[:4096],
@@ -116,13 +120,16 @@ class DshFeatures:
                 if parent != cmd.sid:
                     await self.descendant(cmd.sid, parent)
                 result = await self.client.list_subagents(parent)
+                modern = await self.client.host_version() == TESTED_DSH_VERSION
+                can_address = modern or bool(result.get("parentAvailable"))
                 response.items = [DshItem(id=row["id"], sid=wire_session_id(row["id"]) if row.get("mode") in {"one-shot", "continuable"} else None,
                     title=str(row.get("label") or row["id"])[:2048],
                     state=row.get("activity", row.get("reason", "unavailable")),
                     mode=row.get("mode") if row.get("mode") in {"one-shot", "continuable"} else None, has_children=bool(row.get("hasChildren")),
-                    controllable=bool(result.get("parentAvailable")) and row.get("mode") == "continuable",
+                    controllable=can_address and row.get("available", not modern) is True and row.get("mode") == "continuable",
                     detail="外部代理；结果返回父会话，不支持查看原生过程或追加消息。" if row.get("mode") not in {"one-shot", "continuable"}
-                        else "父会话未运行；当前仅可查看" if not result.get("parentAvailable") else "")
+                        else "无法确认子代理归属，当前仅可查看" if row.get("available", not modern) is not True
+                        else "父会话未运行，当前仅可查看" if not can_address else "")
                     for row in result.get("entries", [])[:256]]
             elif cmd.kind in {"conversation", "deliverables"}:
                 target = cmd.target_sid or cmd.sid
@@ -130,7 +137,7 @@ class DshFeatures:
                     # Search readers may address ordinary sessions returned by
                     # the device catalog. No read promotes them into Agents.
                     catalog = await self.client.list_sessions()
-                    if native_session_id(target) not in {s["sessionId"] for s in catalog}:
+                    if native_session_id(target) not in {s["sessionId"] for s in catalog if s.get("origin") != "side"}:
                         raise DshError("not_found", "会话不在当前设备的目录中。")
                 snapshot = await self.client.history_snapshot(target, before_seq=cmd.before_seq,
                     max_messages=40, query=cmd.query or None, deliverables=cmd.kind == "deliverables")
@@ -148,7 +155,11 @@ class DshFeatures:
                         message = data.get("message", data)
                         if event["type"] == "user/message" and message.get("source", data.get("source", {})).get("kind") != "user":
                             continue
-                        value = text_content(message.get("content", []))
+                        blocks = message.get("content", [])
+                        if event["type"] == "assistant/message":
+                            cards = snapshot.get("projections", {}).get("values", {}).get("actionCards") or {}
+                            blocks = card_answer(data, cards.get("proposals", {})) or blocks
+                        value = text_content(blocks)
                         if value:
                             response.items.append(DshItem(id=str(event["seq"]), title="你" if event["type"] == "user/message" else "DSH",
                                 detail=value[:65536], state="message"))
@@ -160,8 +171,8 @@ class DshFeatures:
                 version = (await self.client.metadata(cmd.sid))["version"]
                 response.items = [DshItem(id="connection", title="本机连接", detail="已连接 · 原生控制接口", state="active"),
                     DshItem(id="version", title="DSH 版本", detail=version or "无法读取实际版本",
-                            state="active" if version == TESTED_DSH_VERSION else "unknown"),
-                    DshItem(id="adapter", title="适配版本", detail=TESTED_DSH_VERSION),
+                            state="active" if version in SUPPORTED_DSH_VERSIONS else "unknown"),
+                    DshItem(id="adapter", title="适配版本", detail=" / ".join(SUPPORTED_DSH_VERSIONS)),
                     DshItem(id="preset", title="当前预设", detail=str(values.get("agentPreset") or "未提供"))]
                 inventory = await self.client.rpc("pluginInventory/list")
                 for row in inventory.get("entries", [])[:200]:
@@ -234,9 +245,17 @@ class DshFeatures:
             child = next((x for x in catalog.get("entries", []) if x["id"] == native_session_id(cmd.target_sid)), None)
             if not child or child.get("mode") != "continuable":
                 raise DshError("not_resumable", "该子代理当前只支持查看。")
-            address = {"parentSessionId": native_session_id(cmd.sid), "childSessionId": native_session_id(cmd.target_sid), "mode": "continuable"}
+            modern = await self.client.host_version() == TESTED_DSH_VERSION
+            address = {"childSessionId": native_session_id(cmd.target_sid)}
+            if modern:
+                # interruptByUser no longer asks the Host to check the parent.
+                if child.get("available") is not True:
+                    raise DshError("unauthorized", "无法确认子代理归属，请刷新后再试。")
+            else:
+                address.update(parentSessionId=native_session_id(cmd.sid), mode="continuable")
             if cmd.action == "stop":
-                receipt = await self.client.rpc("subagents/interruptByParent", address)
+                endpoint = "subagents/interruptByUser" if modern else "subagents/interruptByParent"
+                receipt = await self.client.rpc(endpoint, address)
                 if not isinstance(receipt, dict) or receipt.get("accepted") is not True:
                     raise DshError("invalid_receipt", "停止请求的结果尚未确认，请刷新后检查。", outcome_unknown=True)
                 result.text = "已请求停止子代理"

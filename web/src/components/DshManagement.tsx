@@ -42,14 +42,15 @@ function Management({ sid, kind, api, onCompose, initialSearch = "" }: {
   const [next, setNext] = useState<number | null>(null);
   const marketSnapshot = useRef<number | null>(null);
   const [remove, setRemove] = useState<DshItem | null>(null);
+  const needSources = showMarket || (kind === "bundles" && items.some(item => item.data?.update === "git"));
   useEffect(() => {
-    if (!showMarket) return;
+    if (!needSources) return;
     const abort = new AbortController();
     api.read(sid, "bundles", { query: '{"sources":true}', signal: abort.signal }).then(result => {
       if (!abort.signal.aborted) setSources(result.items);
     }).catch(() => {}); // The source search below presents native availability errors.
     return () => abort.abort();
-  }, [api, sid, showMarket, revision]);
+  }, [api, sid, needSources, revision]);
   const configuredSources = sources.filter(row => row.state !== "empty");
   useEffect(() => {
     const abort = new AbortController();
@@ -126,7 +127,8 @@ function Management({ sid, kind, api, onCompose, initialSearch = "" }: {
       </form>}
       {visible.map(item => <article className={kind === "bundles" ? "dsh-bundle-row" : "dsh-management-card"} key={item.id}>
         {kind === "bundles" ? <DshBundleRow item={item} busy={busy} detail={<DshBundleDetail sid={sid} api={api} item={item} />} onToggle={() => void mutate({ action: item.state === "enabled" ? "bundle_disable" : "bundle_enable", name: item.id })} onRemove={() => setRemove(item)} onInstall={() => void mutate({ action: item.data?.source ? "market_install" : "bundle_install", ...(item.data!.installTarget as Record<string, unknown>) })}>
-          {item.data?.updatable === true && <DshBundleVersions sid={sid} item={item} api={api} busy={busy} onUpdate={version => mutate({ action: "bundle_update", name: item.id, version })} />}
+          {item.data?.updatable === true && <DshBundleVersions key={`${sid}:${item.id}:${item.data.update}:${item.data.source ?? ""}`} sid={sid} item={item} api={api} busy={busy} sources={configuredSources}
+            onUpdate={(version, pin) => mutate({ action: "bundle_update", name: item.id, version, ...pin })} />}
         </DshBundleRow> : <>
         <div className="dsh-management-title"><strong>{item.title}</strong>{status[item.state] && <small>{status[item.state]}</small>}</div>
         {item.detail && <p>{item.detail}</p>}

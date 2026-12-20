@@ -1,10 +1,13 @@
 import { useMemo, useState } from "react";
+import { Icon } from "../icons";
 import { readableToolInput, readableToolOutput } from "../tool-details";
 
-export function RawToolData({ label, value }: { label: string; value: unknown }) {
+export function RawToolData({ label, value, iconOnly }: { label: string; value: unknown; iconOnly?: boolean }) {
   const [open, setOpen] = useState(false);
-  return <details className="tool-raw" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{label}</summary>
+  return <details className="tool-raw" data-icon-only={iconOnly} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    {iconOnly
+      ? <summary title={label} aria-label={label}><Icon name="code" size={16} /></summary>
+      : <summary>{label}</summary>}
     {open && <pre className="tool-pre">{typeof value === "string"
       ? value : JSON.stringify(value, null, 2)}</pre>}
   </details>;

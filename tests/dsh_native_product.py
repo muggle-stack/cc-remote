@@ -36,7 +36,12 @@ async def exercise(machine, runtime, sid):
             rows = await client.rpc("schedule/catalog")
             ended = next(row for row in rows if row["title"] == "Ended cleanup fixture")
             if ended["status"] == "ended" and not ended.get("executionActive") and ctx.state == "idle":
-                break
+                page = await client.history_snapshot(sid)
+                if any(e["event"]["type"] == "user/message" and e["event"]["data"].get("source", {}).get("kind") == "schedule"
+                       and ended["id"] in str(e["event"]["data"].get("content")) for e in page["records"]):
+                    if next((r["event"]["type"] for r in reversed(page["records"])
+                             if r["event"]["type"] in {"turn/start", "turn/end"}), None) == "turn/end":
+                        break
             await asyncio.sleep(.1)
     history_before = await client.history_snapshot(sid)
     plan = (await read("schedules", "cleanup")).items[0].data
@@ -46,11 +51,19 @@ async def exercise(machine, runtime, sid):
     assert not any(row["title"] == "Ended cleanup fixture" for row in rows)
     active = next(row for row in rows if row["title"] == "Active cleanup fixture")
     assert active["status"] == "active"
-    assert (await client.history_snapshot(sid))["records"] == history_before["records"]
+    # Schedule changes can append inbox records. Verify the entire original
+    # page at its own cursor and ensure cleanup did not add another answer.
+    preserved = await client.history_snapshot(sid, through_seq=history_before["cursor"])
+    assert preserved["records"] == history_before["records"]
+    after = await client.history_snapshot(sid)
+    assert not any(row["event"]["type"] in {"turn/start", "assistant/message"}
+                   for row in after["records"] if row["event"]["seq"] > history_before["cursor"])
     await manage({"action": "schedule_delete", "id": active["id"], "expectedUpdatedAt": active.get("updatedAt")})
     print("PASS native bulk cleanup preserves active schedule and conversation history", flush=True)
 
-    await manage({"action": "bundle_enable", "name": "@deepseek-ai/dsh-personalized-recommendations"})
+    from cc_remote.wrapper.dsh_client import LEGACY_DSH_VERSION
+    if await client.host_version() == LEGACY_DSH_VERSION:
+        await manage({"action": "bundle_enable", "name": "@deepseek-ai/dsh-personalized-recommendations"})
     for verb in ("dismiss", "enable"):
         result = await machine._handle(Query(sid=sid, prompt="compatibility:recommend-" + verb, msg_id="native-recommend-" + verb))
         assert result is None or getattr(result, "type", "") != "error", result
@@ -62,6 +75,12 @@ async def exercise(machine, runtime, sid):
                     break
                 await asyncio.sleep(.2)
         assert card.controllable and card.data["owner"].startswith("dsh-seq-")
+        if await client.host_version() != LEGACY_DSH_VERSION:
+            snapshot = await client.history_snapshot(sid)
+            assert card.id in snapshot["projections"]["values"]["actionCards"]["proposals"]
+            _, frames = runtime._project(snapshot)
+            rendered = "".join(f.text for f in frames if f.type == "delta" and f.turn_id == card.data["owner"])
+            assert "可以启用持久终端" in rendered and "action-card" not in rendered, rendered
         await manage({"action": "recommendation", "call": card.id, "verb": verb})
         actual = (await read("plugins", "recommendations")).items
         if verb == "dismiss":
