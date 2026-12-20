@@ -39,7 +39,7 @@ from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.session_ctx import ActiveTurnBinding, SessionContext
 from cc_remote.wrapper.dsh_features import DshFeatures
 from cc_remote.wrapper.dsh_changes import DshChanges
-from cc_remote.wrapper.dsh_sidechats import DshSidechats
+from cc_remote.wrapper.dsh_sidechats import DshSidechats, permits as permits_sidechat
 from cc_remote.wrapper.dsh_mutations import DshMutationJournal, digest
 
 _ARTIFACT_READS = frozenset({"get_session_artifacts", "get_session_artifact_preview"})
@@ -140,7 +140,7 @@ class DshRuntime:
         # IDs are scoped to the native authority and the authenticated owner.
         # Legacy untracked callers have no recovery identity to replay.
         request = (getattr(cmd, "msg_id", None) if kind in {"command", "file_upload"} else None)
-        if kind == "fork":
+        if kind in {"fork", "sidechat"}:
             # A business retry can change cmd_id while retaining this identity.
             request = cmd.request_id
         request = request or getattr(cmd, "cmd_id", None) or getattr(cmd, "request_id", None) or str(uuid4())
@@ -225,16 +225,16 @@ class DshRuntime:
                 native_session_id(sid)
             except DshError as exc:
                 return await self.error(cmd, exc)
-        # Reject stale clients before connecting or creating a native fork.
-        # Keep private associations and the implementation for future support.
-        if cmd.type == "open_btw":
-            return await self.handle_open_btw(cmd)
         owner = getattr(cmd, "owner_id", None) or getattr(cmd, "client_id", None)
         for target in (sid, getattr(cmd, "target_sid", None)):
             try:
                 private = self.sidechats.check().get(target)
                 if private and private["owner"] != owner:
                     raise DshError("sidechat_owner", "这个侧聊属于其他用户。")
+                if cmd.type == "read_dsh" and target == sid and (stopped := await self.features.watch.stop_request(cmd)):
+                    return stopped
+                if private and private.get("native") and (target != sid or not permits_sidechat(cmd, private)):
+                    raise DshError("private_session", "请从所属会话的侧聊面板打开。")
             except DshError as exc:
                 return await self.error(cmd, exc)
         if cmd.type in {"get_file_preview", "browse_files"} and sid and sid not in self.machine.sessions:
@@ -264,6 +264,10 @@ class DshRuntime:
         try:
             await self.connection()
             for session in {sid, getattr(cmd, "target_sid", None)} - {None}:
+                # The owner check above is mandatory even for cold, closed tabs.
+                # Keep the general native-side filter intact for every other ID.
+                if self.sidechats.check().get(session, {}).get("native"):
+                    continue
                 await self.client.check_session(session)
             handler = getattr(self, "handle_" + cmd.type, None)
             if handler is None:
@@ -350,7 +354,11 @@ class DshRuntime:
             return ctx.cwd
         catalog = await self.client.list_sessions()
         row = next((item for item in catalog if item["sessionId"] == native), None)
-        cwd = row.get("cwd") if row and native not in native_side_ids(catalog) else None
+        if self.sidechats.check().get(sid, {}).get("native"):
+            allowed = self.sidechats.matches(sid, row)
+        else:
+            allowed = native not in native_side_ids(catalog)
+        cwd = row.get("cwd") if row and allowed else None
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise DshError("invalid_cwd", "DSH 会话目录不可读取，请刷新会话目录。")
         return cwd
@@ -1325,6 +1333,8 @@ class DshRuntime:
         projection = ctx.sdk.projection
         report = projection.context()
         report.sid, report.to = ctx.key, getattr(cmd, "client_id", None)
+        if ctx.btw:
+            report.owner_id = ctx.owner_client_id
         report.request_id = getattr(cmd, "cmd_id", None)
         await self.machine.transport.send(report)
         return report
@@ -1384,10 +1394,16 @@ class DshRuntime:
             raise DshError("invalid_turn", "DSH 分支点无效，请刷新会话。") from None
 
     async def handle_open_btw(self, cmd):
-        return await self.error(cmd, DshError(
-            "sidechat_unavailable", "DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。"))
+        try:
+            return await self.sidechats.open(cmd)
+        except DshError:
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            raise DshError("sidechat_open", "无法确认侧聊状态，请刷新后重试。") from None
 
     async def handle_sync_btw(self, cmd):
+        if cmd.sid not in self.sidechats.check():
+            raise DshError("private_session", "找不到该侧聊。")
         return await self.sidechats.sync(cmd)
 
     async def handle_close_btw(self, cmd):
@@ -1848,8 +1864,8 @@ class DshRuntime:
         while native in items and native not in visited:
             visited.add(native)
             item = items[native]
-            if item.get("origin") == "side":
-                # DSH's own UI retains the pending question, including descendant requests.
+            if item.get("origin") == "side" and not self.sidechats.matches(wire_session_id(native), item):
+                # Questions on unrelated native side chats stay in the official UI.
                 raise DshError("private_session", "请在 DSH 中处理原生侧聊。")
             if item.get("origin") != "subagent":
                 ctx = await self.ctx(wire_session_id(native))

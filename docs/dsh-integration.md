@@ -70,9 +70,10 @@ than emulated by writing native files.
 - New recommendation cards arrive in assistant Markdown. Only a matching
   Host proposal with the same message, turn and contents replaces the fence.
   The old Host uses `propose_action` and its tool call ID.
-- DSH-native side chats (`origin: side`) and their delegated agents stay in
-  DSH. Omit them from the session list, search, references and scheduling.
-  Reject direct access and leave native questions for their own UI.
+- Native side chats (`origin: side`) and their descendants stay out of the
+  session list, search, references and scheduling. The private panel accepts
+  only Wrapper-created associations for the authenticated owner and source
+  session. Side conversations created elsewhere stay in their own UI.
   Ordinary user forks remain visible.
 
 ## Official references
@@ -166,7 +167,7 @@ session files.
   Fork receipts bind the stable request ID to its parent and completed turn.
   A known child is recorded before history/catalog reads; retries resume only
   those reads or replay the completed response. A lost native fork result never
-  authorizes another fork. These records do not enable the gated side-chat UI.
+  authorizes another fork. Side-chat creation uses a separate receipt namespace.
 - Native jobs expose output and explicit stop. Continuable child agents expose
   queue/steer/stop only while their owning parent is available. One-shot and
   unavailable descendants remain read-only. ZIP exports and process output are
@@ -310,13 +311,23 @@ session files.
   On Agent-owned terminals, user input takes control. Passive viewing, resize
   and terminal status reports do not. Hand-back is scoped to the current
   attachment and may require a second confirmation for a foreground program.
-- DSH side chats are temporarily unavailable until the official API supports
-  session deletion. The session menu explains this limitation; side-chat
-  shortcuts and `/btw` cannot open a panel or create a fork. Wrapper also rejects
-  stale clients' open requests before contacting DSH. The exact-prefix fork
-  implementation and existing private associations remain intact for future
-  integration; no existing session is deleted, archived or transferred by this
-  change. Claude/Codex side chats remain available.
+- DSH side chats require the tested 0.3.0-rc.4 Host with the optional
+  `@deepseek-ai/dsh-client-ui-sidechat` plugin enabled and active. The
+  [official plugin](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/client-ui-sidechat/README.zh.md)
+  is opt-in. To enable it for an initialized Web profile, run
+  `dsh plugin --profile web add @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4`
+  in that profile's environment. Pair it with an updated Wrapper and web client.
+  Legacy Hosts and missing plugins leave the entry disabled.
+- The menu opens the side panel. `/side`, `/btw`, Option+Command+S or
+  Ctrl+Alt+S and the selection action open a new tab. Text supplied with
+  the command or selected in the parent stays in the new draft. A completed
+  side reply can be quoted back into the main draft without sending.
+  The Host's `sidechat/fork` chooses the branch point even during a turn.
+  The Wrapper stores owner, parent and the child cursor locally, and replays
+  only the child's own steps. Closing a tab calls `sidechat/archiveUnused`.
+  Unused tabs are archived by the Host. Used tabs remain private and can be
+  reopened from the same parent's recent side chats. Hiding the panel keeps
+  the tab open. No general session deletion endpoint is required.
 - This adaptation uses existing protocol envelopes. Stage the selected DSH pin
   with this integration extension and Wrapper together. Pairing remains private,
   and an incompatible native version is refused. Back up the native home before
@@ -325,7 +336,7 @@ session files.
 - DSH 0.2.2 changes native defaults for read-before-write/external-modification
   checks and private-network WebFetch access. Existing explicit operator policy
   remains authoritative; cc-remote does not silently re-enable or disable those
-  native policies. Full worktree/PR review UI and DSH side chats remain out of scope.
+  native policies. Full worktree/PR review UI remains out of scope.
 
 ## Verification
 
@@ -344,6 +355,8 @@ python -m tests.dsh_native --installation /path/to/isolated/new
 python -m tests.dsh_native --installation /path/to/isolated/old
 python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
 python -m tests.dsh_native --installation /path/to/isolated/new --controls-only
+npm install --prefix /path/to/isolated/new @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4
+python -m tests.dsh_native --installation /path/to/isolated/new --sidechat-only
 ```
 
 **Known timing issue in 0.3.0-rc.4.** Immediately pausing and clearing a newly

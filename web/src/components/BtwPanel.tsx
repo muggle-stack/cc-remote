@@ -80,7 +80,12 @@ import {
 import { useAttachmentDrop } from "../use-attachment-drop";
 import { useClipboardPasteGuard } from "../use-clipboard-paste-guard";
 import type { PasteReceipt } from "../clipboard-paste-guard";
+import DshQuestions from "./DshQuestions";
+import { DshWhale } from "./DshWhale";
+import type { SavedSidechat } from "../use-dsh-sidechats";
+import type { DshApiClient } from "../dsh-api";
 import "./BtwPanel.css";
+import "./DshSidechat.css";
 
 interface Props {
   onOpenArtifacts?: () => void;
@@ -95,6 +100,8 @@ interface Props {
     needsAnswer: boolean;
   }>;
   opening?: boolean;
+  openingError?: string;
+  onDismissOpeningError?: () => void;
   focusRequested?: boolean;
   onFocusConsumed?: () => void;
   chatViewRef?: Ref<ChatViewHandle>;
@@ -114,6 +121,10 @@ interface Props {
   replaceQueueCapacity: QueueCapacity;
   onTab: (v: RightPanelView) => void;
   onNew: () => void;
+  saved?: SavedSidechat[];
+  onRestore?: (sid: string) => void;
+  onQuoteMain?: (text: string) => void;
+  dshApi?: DshApiClient;
   onSelect: (sid: string) => void;
   onCloseChat: (sid: string) => void;
   onSend: (prompt: string, images?: QueryImg[], files?: QueryFile[]) => boolean;
@@ -154,6 +165,10 @@ export function BtwPanel(props: Props) {
   const visible = useContext(PanelVisible);
   const live = useContext(RetainedPanelData);
   const p = live && props.sid ? { ...props, rt: live.runtimes[props.sid] } : props;
+  const isDsh = p.engine === "dsh";
+  const [showSaved, setShowSaved] = useState(false);
+  const hasSaved = isDsh && !!p.saved?.length;
+  const showHistory = hasSaved && (showSaved || (!p.sid && !p.opening));
   const [questionStore] = useState(() => p.asyncQuestions ?? new AsyncQuestionStore());
   const { expanded } = useContext(RightPanelPresentation);
   const draftKeyRef = useRef(p.draftKey);
@@ -204,7 +219,8 @@ export function BtwPanel(props: Props) {
     : null;
   const inputLockedRef = useRef(inputLocked);
   inputLockedRef.current = inputLocked;
-  const awaitingFirstChat = !!p.opening && !p.sid;
+  // Keep an earlier tab's draft out of reach while the native fork is pending.
+  const awaitingFirstChat = !!p.opening && (!p.sid || isDsh);
   const composerDisabled = inputLocked || awaitingFirstChat || !p.sid;
   const activeTurnCandidates = activeTurnCandidateIds(
     turns,
@@ -397,6 +413,10 @@ export function BtwPanel(props: Props) {
     if (awaitingFirstChat || !p.sid || inputLockedRef.current) return;
     if (importingRef.current) { flash("请等待附件导入完成"); return; }
     const command = parseSlash(value.trim());
+    if (isDsh && (command?.slash === "side" || command?.slash === "btw")) {
+      flash("请从主对话新建侧聊");
+      return;
+    }
     if (mode === "queue" && command
         && (["open", "autocompact"].includes(command.slash)
           || (command.slash === "fast" && p.engine === "codex"))) {
@@ -526,26 +546,31 @@ export function BtwPanel(props: Props) {
     || isSettlingStopDisabled(submitState, hasContent);
 
   return (
-    <PanelFrame className={"btw-panel" + (expanded ? " btw-expanded" : "")}
+    <PanelFrame className={"btw-panel" + (isDsh ? " dsh-sidechat" : "") + (expanded ? " btw-expanded" : "")}
       label="侧边对话" data-attachment-target="btw">
-      <PanelResizer ariaLabel="调整 BTW 面板宽度" />
+      <PanelResizer ariaLabel={isDsh ? "调整侧聊面板宽度" : "调整 BTW 面板宽度"} />
       <div className="btw-head">
         {p.hasArtifact
           ? <PanelTabs active={p.active} artifactKind={p.artifactKind}
-              hasArtifact={p.hasArtifact} hasBtw
+              hasArtifact={p.hasArtifact} hasBtw dsh={isDsh}
               onTab={p.onTab} />
           : <div className="btw-titles">
-              <SideChatIcon />
-              <span className="btw-title">侧边聊天</span>
-              <span className="btw-engine-badge">
-                {p.engine === "dsh" ? "DSH" : p.engine === "codex" ? "Codex" : "Claude"}
-              </span>
+              {isDsh ? <DshWhale size={20} playing={false} /> : <SideChatIcon />}
+              <span className="btw-title">{isDsh ? "侧边对话" : "侧边聊天"}</span>
+              {!isDsh && <span className="btw-engine-badge">
+                {p.engine === "codex" ? "Codex" : "Claude"}
+              </span>}
             </div>}
         {p.onOpenArtifacts && <button className="iconbtn" onClick={p.onOpenArtifacts}
           aria-label="打开侧聊 Artifacts" title="侧聊 Artifacts"><Icon name="archive" /></button>}
-        <button className="iconbtn btw-new" onClick={p.onNew}
+        {hasSaved && p.sid && <button className="iconbtn" aria-label="最近的侧聊" title="最近的侧聊"
+          aria-expanded={showHistory} onClick={() => setShowSaved(value => !value)}>
+          <Icon name="history" />
+        </button>}
+        <button className="iconbtn btw-new" onClick={() => { setShowSaved(false); p.onNew(); }}
           disabled={!!p.opening}
-          aria-label="新建侧边对话" title="新建侧边对话">
+          aria-label="新建侧边对话" title="新建侧边对话"
+          aria-keyshortcuts={isDsh ? "Meta+Alt+S Control+Alt+S" : undefined}>
           <Icon name="plus" />
         </button>
         <PanelExpandButton label="侧边对话" />
@@ -554,6 +579,12 @@ export function BtwPanel(props: Props) {
           <Icon name="chevrons-right" />
         </button>
       </div>
+      {isDsh && p.openingError && <div role="alert" className="dsh-side-error">
+        <span>{p.openingError}</span>
+        <button className="iconbtn" aria-label="关闭侧聊提示" onClick={p.onDismissOpeningError}>
+          <Icon name="close" size={14} />
+        </button>
+      </div>}
       {chats.length > 0 && (
         <div ref={tabsRef} className="btw-chat-tabs" role="tablist"
           aria-label="侧边对话列表">
@@ -563,7 +594,7 @@ export function BtwPanel(props: Props) {
               <button className="btw-chat-tab" role="tab"
                 aria-selected={chat.sid === p.sid}
                 title={chat.title}
-                onClick={() => p.onSelect(chat.sid)}>
+                onClick={() => { setShowSaved(false); p.onSelect(chat.sid); }}>
                 <span className={"btw-chat-state " + chat.state}
                   aria-hidden="true" />
                 <span className="btw-chat-label">{chat.title}</span>
@@ -574,10 +605,10 @@ export function BtwPanel(props: Props) {
                 )}
               </button>
               <button className={"btw-chat-close" + (chat.engine === "dsh" ? " btw-chat-release" : "")}
-                aria-label={chat.engine === "dsh" ? `移至会话列表：${chat.title}` : `关闭 ${chat.title}`}
-                title={chat.engine === "dsh" ? "移至会话列表，保留工作" : "关闭并丢弃这个侧边对话"}
+                aria-label={`关闭 ${chat.title}`}
+                title={chat.engine === "dsh" ? "关闭侧聊，聊过的内容可在此重新打开" : "关闭并丢弃这个侧边对话"}
                 onClick={() => p.onCloseChat(chat.sid)}>
-                <Icon name={chat.engine === "dsh" ? "logout" : "close"} size={12} />
+                <Icon name="close" size={12} />
               </button>
             </div>
           ))}
@@ -585,23 +616,34 @@ export function BtwPanel(props: Props) {
       )}
       <NoticeStack notices={p.rt?.notices ?? []}
         onDismiss={p.onDismissNotice} />
-      <div className="btw-body">
+      {showHistory && <div className="dsh-side-history" aria-label="已关闭的侧聊">
+        <h3>最近的侧聊</h3>
+        {p.saved?.map(chat => <button key={chat.sid} disabled={p.opening}
+          onClick={() => { setShowSaved(false); p.onRestore?.(chat.sid); }}>
+          <Icon name="message" size={15} /><span>{chat.title}</span>
+        </button>)}
+      </div>}
+      <div className="btw-body" hidden={showHistory && !p.sid}>
         {historyView?.truncated && <div className="btw-history-note" role="status">
           较早的部分过程已超出临时对话保留范围
         </div>}
         {awaitingFirstChat
           ? <div className="btw-empty">
-              <span className="thinking"><span/><span/><span/></span>
+              {isDsh ? <DshWhale size={18} /> : <span className="thinking"><span/><span/><span/></span>}
               {" "}正在打开侧边对话…
             </div>
           : (p.rt?.replaying || p.rt?.loading) && !p.rt?.btwReplayView
             ? <div className="btw-empty" role="status" aria-live="polite">
-                <span className="thinking"><span/><span/><span/></span>
+                {isDsh ? <DshWhale size={18} /> : <span className="thinking"><span/><span/><span/></span>}
                 {" "}正在恢复侧边对话…
               </div>
           : turns.length === 0
             ? <div className="btw-empty">
-                {p.sid
+                {isDsh ? <div className="dsh-side-intro">
+                  <DshWhale size={28} playing={false} />
+                  <strong>{p.sid ? "这里可以接着问" : "新建侧边对话"}</strong>
+                  <span>{p.sid ? "已带入主对话的上下文，回复只留在这里。" : "点击上方的加号，沿用主对话的上下文。"}</span>
+                </div> : p.sid
                   ? "问一个基于当前会话的侧边问题 —— 回答不会写进主线。"
                   : "暂无侧边对话。点 + 新建一个基于当前会话上下文的对话。"}
               </div>
@@ -611,6 +653,7 @@ export function BtwPanel(props: Props) {
             : <ChatView key={p.sid} ref={p.chatViewRef} sid={p.sid ?? null} turns={turns}
                 engine={p.engine}
                 activeTurnId={activeTurnId}
+                onQuoteMain={p.onQuoteMain}
                 onEdit={visible && !composerDisabled ? editPrompt : undefined}
                 onGetDiff={() => {}}
                 onOpenFile={p.onOpenFile}
@@ -621,6 +664,8 @@ export function BtwPanel(props: Props) {
                 ambiguousActiveTurnIds={activeTurnCandidates.length > 1
                   ? activeTurnCandidates : []} />}
       </div>
+      {visible && !inputLocked && p.dshApi && p.sid &&
+        <DshQuestions key={p.draftKey} sid={p.sid} api={p.dshApi} />}
       {visible && !inputLocked && p.rt?.pendingQuestion && (
         <QuestionSheet
           key={JSON.stringify([p.draftKey, p.rt.pendingQuestion.ask_id])}
@@ -629,6 +674,8 @@ export function BtwPanel(props: Props) {
             store: p.questionDrafts,
           } : undefined}
           engine={p.engine}
+          timerTarget={p.dshApi && p.sid
+            ? { sid: p.sid, ask: p.rt.pendingQuestion.ask_id, api: p.dshApi } : undefined}
           modelFallback={p.rt.pendingQuestion.model_fallback}
           errorRevision={p.questionErrorRevision}
           sessionLabel="侧边聊天"
@@ -661,7 +708,7 @@ export function BtwPanel(props: Props) {
           || (p.rt?.control ? sessionControlLocksInput(p.rt.control) : p.rt?.external)
           || (runtimeState !== "idle" && runtimeState !== "running")
           ? undefined : p.onReplyAsyncQuestion} />}
-      <div className="btw-composer">
+      <div className="btw-composer" hidden={isDsh && (!p.sid || awaitingFirstChat)}>
         {lockReason && <div className="btw-readonly-notice" role="status">{lockReason}</div>}
         {notice && <div className="btw-composer-notice">{notice}</div>}
         {!!p.rt?.backgroundProcesses.length && (
@@ -722,7 +769,7 @@ export function BtwPanel(props: Props) {
               placeholder={lockReason ?? (awaitingFirstChat ? "正在打开…"
                 : runtimeBusy
                   ? "补充当前任务…"
-                  : "问点什么")}
+                  : isDsh ? "在侧聊中提问" : "问点什么")}
               rows={1}
               disabled={composerDisabled}
               onChange={(event) => {
@@ -768,7 +815,7 @@ export function BtwPanel(props: Props) {
           </div>
         </div>
         <div className="btw-controls">
-          <span>BTW 设置{submitState === "running" && <span className="btw-queue-hint"> · Tab 排队</span>}</span>
+          <span>{isDsh ? "DeepSeek" : "BTW 设置"}{submitState === "running" && <span className="btw-queue-hint"> · Tab 排队</span>}</span>
           <button className="hint-ctl" onClick={() => { p.onRequestModels?.(); setSheetKind("models"); }}
             disabled={inputLocked || busy || !p.sid}>{model?.name
               ?? (p.sid && p.rt ? "选择模型" : "模型读取中")}</button>

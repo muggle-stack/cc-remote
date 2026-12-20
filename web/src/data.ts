@@ -397,7 +397,7 @@ export const commandsFor = (engine?: string, surface: CommandSurface = "code"): 
     ? engine === "codex" ? CODEX_WORK_COMMANDS : WORK_COMMANDS
     : engine === "codex" ? CODEX_COMMANDS : COMMANDS
 );
-export const clientSlashesFor = (engine?: string): Set<string> => (engine === "antigravity" ? GEMINI_SLASHES : engine === "dsh" ? new Set(["model", "context", "diff", "preview", "open", "skills"]) : engine === "codex" ? CODEX_CLIENT_SLASHES : CLIENT_SLASHES);
+export const clientSlashesFor = (engine?: string): Set<string> => (engine === "antigravity" ? GEMINI_SLASHES : engine === "dsh" ? new Set(["model", "context", "diff", "preview", "open", "skills", "side", "btw"]) : engine === "codex" ? CODEX_CLIENT_SLASHES : CLIENT_SLASHES);
 export function isClientSlash(engine: string | undefined, slash: string, args = ""): boolean {
   return clientSlashesFor(engine).has(slash) || (engine === "antigravity" && slash === "goal" && !args);
 }
@@ -405,7 +405,7 @@ export function isGeminiGoalCommand(engine: string | undefined, input: string): 
   return engine === "antigravity" && /^\s*\/goal(?:\s|$)/i.test(input);
 }
 
-export const DSH_SIDECHAT_UNAVAILABLE = "DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。";
+export const DSH_SIDECHAT_UNAVAILABLE = "请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。";
 
 /** A built-in command intentionally available on Code but absent from Work.
  * Unknown slashes return false so user-installed Claude skills remain usable. */
@@ -490,14 +490,14 @@ export function parseSlash(input: string): { slash: string; args: string } | nul
 /** Shared by the welcome composer and the live conversation. Client commands
  * must never accidentally become model prompts just because a session is new. */
 export function routeComposerInput(
-  input: string, engine?: string, surface: CommandSurface = "code",
+  input: string, engine?: string, surface: CommandSurface = "code", dshSidechat = false,
 ): { kind: "empty" } | { kind: "blocked"; message: string }
   | { kind: "client"; slash: string; args: string }
   | { kind: "prompt"; prompt: string } {
   const raw = input.trim();
   if (raw === "/") return { kind: "empty" };
   const parsed = parseSlash(raw);
-  if (engine === "dsh" && parsed?.slash === "btw") {
+  if (engine === "dsh" && !dshSidechat && (parsed?.slash === "btw" || parsed?.slash === "side")) {
     return { kind: "blocked", message: DSH_SIDECHAT_UNAVAILABLE };
   }
   if (surface === "work" && parsed && isKnownCodeOnlySlash(parsed.slash, engine)) {

@@ -39246,7 +39246,15 @@ class WrapperMachine:
 
     def _session_idle(self, key: str, ctx: SessionContext) -> bool:
         """No turn, queued input, question or background work holds the subprocess."""
-        if (ctx.state != "idle" or ctx.btw
+        if ctx.btw:
+            # Only an explicitly closed native tab can be restored after eviction.
+            # An unannounced fork may still be opening or have no saved association.
+            if ctx.engine != "dsh" or ctx.btw_announced:
+                return False
+            row = (self._dsh.sidechats.rows or {}).get(key)
+            if not row or not row.get("native") or not row.get("closed"):
+                return False
+        if (ctx.state != "idle"
                 or ctx.queued_queries or ctx.pending_asks
                 or self._query_queue_task_active(ctx)
                 or self._command_scheduler.owns_target(key)

@@ -56,6 +56,13 @@ try {
       assert.equal(routeComposerInput(input, engine).kind, "client");
     }
   }
+  assert.equal(routeComposerInput("/side question", "dsh").kind, "blocked");
+  for (const slash of ["side", "btw"]) {
+    assert.deepEqual(routeComposerInput("/" + slash + " question", "dsh", "code", true),
+      { kind: "client", slash, args: "question" });
+  }
+  assert.deepEqual(dshCommandMatches("", { commands: [{ name: "side", description: "native" }] }, true)
+    .filter((c: { slash: string }) => c.slash === "side").map((c: { slash: string }) => c.slash), ["side"]);
   assert.equal(commandsFor("dsh").some((command: { slash?: string }) => command.slash === "btw"), false);
   assert.deepEqual(dshCommandMatches("btw", { commands: [{ name: "btw", description: "old command" }] }), []);
   const { initialState, createRuntime, reduce } = await harness.ssrLoadModule("/src/reducer.ts");

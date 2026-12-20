@@ -115,7 +115,7 @@ async def isolated_host(installation, root, version):
         await asyncio.to_thread(process.wait, timeout=10)
 
 
-async def exercise(installation, root, *, product_only=False, goal_schedule_only=False, recovery_only=False, controls_only=False):
+async def exercise(installation, root, *, product_only=False, goal_schedule_only=False, recovery_only=False, controls_only=False, sidechat_only=False):
     manifest = installation / "node_modules/@deepseek-ai/dsh/package.json"
     version = json.loads(manifest.read_text())["version"]
     assert version in SUPPORTED_DSH_VERSIONS
@@ -139,6 +139,8 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
         "- id: tool-fs\n  config:\n    applyPatch: true\n- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n- id: llm-deepseek\n  disabled: true\n- id: llm-pi-ai\n  disabled: true\n- insert:\n"
         + f"    - id: cc-remote-metadata\n      name: {json.dumps(str(REPO / 'integrations/dsh/cc-remote.mjs'))}\n    - id: offline-model\n      name: {json.dumps(str(root / 'scripted-adapter.mjs'))}\n    - id: cc-remote-toggle-fixture\n      name: {json.dumps(str(root / 'toggle-fixture.mjs'))}\n"
         + patch_preset
+        + ("\n- insert:\n    - id: ui-sidechat\n      name: '@deepseek-ai/dsh-client-ui-sidechat'\n"
+           if sidechat_only else "")
     )
     if recovery_only:
         assert version != LEGACY_DSH_VERSION
@@ -303,6 +305,9 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
                 "PASS Wrapper create, model selection, streaming, native terminal",
                 flush=True,
             )
+            if sidechat_only:
+                from tests.dsh_native_surfaces import exercise_sidechat
+                return await exercise_sidechat(machine, runtime, ctx.key, transport)
             if product_only:
                 from tests.dsh_native_plugins import exercise as exercise_plugins
                 from tests.dsh_native_product import exercise as exercise_product
@@ -612,13 +617,14 @@ def main():
     mode.add_argument("--goal-schedule-only", action="store_true")
     mode.add_argument("--recovery-only", action="store_true")
     mode.add_argument("--controls-only", action="store_true")
+    mode.add_argument("--sidechat-only", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cc-remote-dsh-v4-"))
     print("Offline probe directory:", root, flush=True)
     try:
         asyncio.run(exercise(args.installation.resolve(), root, product_only=args.product_only,
                              goal_schedule_only=args.goal_schedule_only, recovery_only=args.recovery_only,
-                             controls_only=args.controls_only))
+                             controls_only=args.controls_only, sidechat_only=args.sidechat_only))
     finally:
         if not args.keep:
             shutil.rmtree(root)

@@ -46,7 +46,7 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false } = {}) {
   const commands: Record<string, unknown>[] = [];
   const models = dualProviders ? ["deepseek-official", "deepseek-account"].flatMap(provider => [
     { id: `dsh:${provider}:deepseek-flash`, display_name: "DeepSeek-V4.1-Flash", efforts: ["off", "low"] },
@@ -55,6 +55,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
   let archived = false;
+  let sideRevision = 0, sideSaved = false;
   let terminalClosed = false;
   let installing: unknown;
   const agent = { origin: "agent", control: "user" };
@@ -106,6 +107,10 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "hello") {
         if (unpaired) emit({ type: "antigravity_availability", enabled: false });
         else snapshot();
+        if (sidechat && sideRevision) emit({ type: "btw_sync", generation: "dsh-generation",
+          revision: sideRevision, sessions: sideSaved ? [] : [
+            { btw_sid: "dsh@side", parent_sid: sid, engine: "dsh", created_at: 1, state: "idle" },
+          ] });
       }
       if (cmd.type === "get_models" && cmd.engine === "dsh" && unpaired) {
         pairingError();
@@ -135,9 +140,22 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         archived = cmd.archived !== false;
         emit({ type: "session_list_invalidated", engine: "dsh" });
       }
+      if (cmd.type === "read_dsh" && cmd.kind === "plugins" && cmd.query === "sidechats") {
+        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, available: true,
+          items: sidechat ? [{ id: "sidechat", state: "available", data: { native: true } },
+            ...(sideSaved ? [{ id: "dsh@side", sid: "dsh@side", state: "saved", title: "更新入口" }] : [])] : [] });
+        emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+        return;
+      }
       if (cmd.type === "open_btw") {
+        if (rejectSidechat) {
+          emit({ type: "error", sid: cmd.sid, code: "dsh_sidechat_limit", request_id: cmd.request_id,
+            message: "打开的侧聊已达上限，请先关闭其他侧聊。" });
+          return;
+        }
+        sideSaved = false;
         emit({ type: "btw_opened", sid: "dsh@side", btw_sid: "dsh@side", parent_sid: sid, engine: "dsh",
-          request_id: cmd.request_id, revision: 1, created_at: 1 });
+          request_id: cmd.request_id, revision: ++sideRevision, created_at: 1 });
         emit({ type: "snapshot", sid: "dsh@side", state: "idle", tail_text: "", cwd: "/tmp/dsh-test", generation: "dsh-generation" });
         emit({ type: "model", sid: "dsh@side", model: "dsh:deepseek-official:deepseek-flash" });
         emit({ type: "effort", sid: "dsh@side", effort: "off" });
@@ -151,7 +169,10 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         emit({ type: "replay_end", sid: cmd.sid, to_seq: 0, truncated: false });
         emit({ type: "snapshot", sid: cmd.sid, state: "idle", tail_text: "", cwd: "/tmp/dsh-test", generation: "dsh-generation" });
       }
-      if (cmd.type === "close_btw") emit({ type: "btw_closed", sid: cmd.sid, btw_sid: cmd.sid, parent_sid: sid, revision: 2 });
+      if (cmd.type === "close_btw") {
+        sideSaved = true;
+        emit({ type: "btw_closed", sid: cmd.sid, btw_sid: cmd.sid, parent_sid: sid, revision: ++sideRevision });
+      }
       if (cmd.type === "switch_session") { emit({ type: "session_focus", session_id: cmd.session_id }); snapshot(); }
       // A prefetched page must echo its cursor. Sending an unscoped empty
       // page here would replace the head before the authoritative update.
@@ -2530,14 +2551,148 @@ test("DSH schedule form creates directly in the selected session", async ({ page
   expect(relay.commands.some(c => c.type === "query")).toBe(false);
 });
 
+test("DSH side chat uses native draft, grouped activity and saved tabs", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
+  const relay = await openDsh(page, { sidechat: true, modern: true, dualProviders: true });
+  const composer = page.locator(".composer textarea");
+  const panel = page.locator(".dsh-sidechat");
+  const input = panel.locator("[data-btw-composer]");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.fill("/side 从哪里检查更新？");
+  await composer.press("Enter");
+  await expect(input).toHaveValue("从哪里检查更新？");
+  await expect(composer).toHaveValue("");
+  await expect(panel).not.toContainText("BTW 设置");
+  await expect.poll(() => relay.commands.some(c => c.type === "sync_btw" && c.sid === "dsh@side")).toBe(true);
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid]);
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+  await panel.locator(".btw-controls .hint-ctl").first().click();
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  await expect(picker.locator(".cmd-group")).toHaveText(["DeepSeek 账号", "DeepSeek API"]);
+  await expect(picker.locator(".cmd-ic")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await panel.locator(".btw-send").click();
+  await expect.poll(() => relay.commands.find(c => c.type === "query")?.sid).toBe("dsh@side");
+  const query = relay.commands.find(c => c.type === "query")!;
+  const emit = (event: Record<string, unknown>) => relay.emit({ sid: "dsh@side", ...event });
+  emit({ type: "user_msg", msg_id: query.msg_id, client_msg_id: query.msg_id, prompt: query.prompt });
+  emit({ type: "state", state: "running" });
+  const turn_id = "dsh-seq-20";
+  emit({ type: "turn_binding", turn_id, msg_id: query.msg_id });
+  emit({ type: "tool_use", turn_id, message_id: "read", tool_use_id: "read-1", tool: "read",
+    category: "file", input: { path: "src/plugin.ts" } });
+  emit({ type: "tool_result", turn_id, tool_use_id: "read-1", content: "plugin source", is_error: false });
+  emit({ type: "tool_use", turn_id, message_id: "search", tool_use_id: "search-1", tool: "grep",
+    input: { pattern: "update" } });
+  await expect(panel.locator(".turn-working .dsh-whale-motion")).toBeVisible();
+  await expect(panel.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
+  await expect(panel.locator(".dsh-activity")).toBeVisible();
+  await panel.screenshot({ path: info.outputPath("sidechat-running.png"), scale: "css" });
+  emit({ type: "tool_result", turn_id, tool_use_id: "search-1", content: "update", is_error: false });
+  const message = { turn_id, message_id: "answer", channel: "final" };
+  const answer = "打开插件面板，选择对应的更新来源。";
+  emit({ ...message, type: "assistant_msg_start" });
+  emit({ ...message, type: "delta", text: answer });
+  emit({ ...message, type: "assistant_msg_end" });
+  emit({ type: "turn_end", turn_id, result: { subtype: "success", is_error: false, duration_ms: 15000 } });
+  emit({ type: "state", state: "idle" });
+  await expect(panel.getByRole("button", { name: "重播鲸尾动画" })).toBeVisible();
+  const head = panel.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await head.click();
+  await expect(panel.locator(".dsh-activity[open]")).toHaveCount(0);
+  await panel.locator(".dsh-activity > summary").click();
+  await expect(panel.locator(".dsh-activity-body")).toContainText("plugin.ts");
+  await panel.getByRole("button", { name: "引用到主对话" }).scrollIntoViewIfNeeded();
+  await panel.screenshot({ path: info.outputPath("sidechat-expanded.png"), scale: "css", animations: "disabled" });
+  await panel.getByRole("button", { name: "引用到主对话" }).click();
+  await expect(page.locator(".composer .quote-card")).toContainText(answer);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "打开侧边聊天", exact: true }).click();
+  await panel.locator(".btw-chat-close").click();
+  const saved = panel.getByRole("button", { name: "更新入口" });
+  await expect(saved).toBeVisible();
+  await saved.click();
+  await expect(input).toBeVisible();
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid, "dsh@side"]);
+  expect(relay.commands.filter(c => c.type === "query")).toHaveLength(1);
+  expect(relay.commands.some(c => ["get_history", "switch_session"].includes(String(c.type))
+    && c.session_id === "dsh@side")).toBe(false);
+});
+
+test("DSH side chat reload restores the same open tab without creating another fork", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  const panel = page.locator(".dsh-sidechat");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.press("Enter");
+  await expect(panel.locator("[data-btw-composer]")).toBeVisible();
+  const countSync = () => relay.commands.filter(c => c.type === "sync_btw" && c.sid === "dsh@side").length;
+  await expect.poll(countSync).toBeGreaterThan(0);
+  const initial = countSync();
+  await page.reload();
+  await expect(panel.locator("[data-btw-composer]")).toBeVisible();
+  await expect.poll(countSync).toBeGreaterThan(initial);
+  expect(relay.commands.filter(c => c.type === "open_btw")).toHaveLength(1);
+  expect(relay.commands.some(c => c.type === "query" || c.type === "close_btw")).toBe(false);
+});
+
+test("DSH side chat keeps the question in the parent if the Host refuses a fork", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true, rejectSidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.fill("/side 只在侧聊问的问题");
+  await composer.press("Enter");
+  await expect.poll(() => relay.commands.filter(c => c.type === "open_btw")).toHaveLength(1);
+  await expect(page.locator(".dsh-sidechat [role=alert]")).toHaveText("打开的侧聊已达上限，请先关闭其他侧聊。");
+  await page.getByRole("button", { name: "关闭侧聊提示" }).click();
+  await expect(page.locator(".dsh-sidechat [role=alert]")).toHaveCount(0);
+  await expect(composer).toHaveValue("/side 只在侧聊问的问题");
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
+
+test("DSH side chat selection opens a private quote without changing the parent draft", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("主对话草稿");
+  await expect.poll(() => relay.commands.some(c => c.query === "sidechats")).toBe(true);
+  await page.getByText("DSH 已准备好。", { exact: true }).evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+  await page.getByRole("button", { name: "侧聊", exact: true }).click();
+  await expect(page.locator(".dsh-sidechat .quote-card")).toContainText("DSH 已准备好。");
+  await expect(composer).toHaveValue("主对话草稿");
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
+
+test("DSH side chat keyboard shortcut and alias are local actions", async ({ page }, info) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("/btw");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toBeVisible();
+  if (info.project.name === "desktop") await composer.press("Control+Alt+s");
+  else await composer.press("Enter");
+  await expect(page.locator(".dsh-sidechat [data-btw-composer]")).toBeVisible();
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid]);
+  expect(relay.commands.some(c => c.type === "query" || c.type === "set_dsh_control")).toBe(false);
+});
+
 test("DSH side chat entry points stay disabled without changing drafts or creating sessions", async ({ page }, info) => {
   const relay = await openDsh(page, { features: true, commandSuccess: true });
   const composer = page.locator(".composer textarea");
   await composer.fill("原来的草稿");
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await expect(page.getByRole("button", { name: "侧边聊天暂未开放", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "侧边聊天暂未开放", exact: true }))
-    .toHaveAttribute("title", "DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。");
+  await expect(page.getByRole("button", { name: "侧边聊天暂不可用", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "侧边聊天暂不可用", exact: true }))
+    .toHaveAttribute("title", "请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。");
   await expect(page.getByRole("button", { name: "打开侧边聊天", exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("sidechat-disabled.png") });
   await page.keyboard.press("Escape");
@@ -2555,14 +2710,14 @@ test("DSH side chat entry points stay disabled without changing drafts or creati
   await expect(page.getByRole("button", { name: /侧边对话/ })).toHaveCount(0);
   await composer.fill("/btw 只在旁聊解释一下");
   await composer.press("Enter");
-  await expect(page.getByText("DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。", { exact: true })).toBeVisible();
+  await expect(page.getByText("请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。", { exact: true })).toBeVisible();
   await expect(composer).toHaveValue("/btw 只在旁聊解释一下");
   await page.locator(".surface-head-title").click();
   await page.getByRole("button", { name: "新会话", exact: true }).click();
   const newComposer = page.locator(".newchat textarea");
   await newComposer.fill("/btw 新会话也不能创建侧聊");
   await newComposer.press("Enter");
-  await expect(page.getByText("DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。", { exact: true })).toBeVisible();
+  await expect(page.getByText("请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。", { exact: true })).toBeVisible();
   await expect(newComposer).toHaveValue("/btw 新会话也不能创建侧聊");
   expect(relay.commands.some(c => ["open_btw", "new_session", "query", "close_btw"].includes(String(c.type)))).toBe(false);
   expect(relay.commands.some(c => c.type === "set_dsh_control" && c.kind === "command")).toBe(false);

@@ -11066,15 +11066,17 @@ test("side chat scope follows its parent through navigation and refresh without 
   await expect(page.locator(".btw-panel:visible")).toContainText("原会话的侧聊仍在运行");
   await expect(page.locator(".btw-panel textarea")).toHaveValue("只属于原会话的草稿");
   await page.getByText("Second parent", { exact: true }).click();
+  await expect(page.getByText("session layout-o", { exact: true })).toBeVisible();
   await page.reload();
-  // The cold catalog chooses its newest parent, not the last browser focus.
-  // Restored visibility must still belong only to the explicitly opened one.
-  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
-  await expect(page.locator(".btw-panel:visible")).toBeVisible();
-  await page.keyboard.press("Control+b");
-  await page.getByText("Second parent", { exact: true }).click();
+  // Device preferences restore the last explicitly focused parent on reload.
+  // Neither a reload nor a late child update may open its sibling's panel.
+  await expect(page.getByText("session layout-o", { exact: true })).toBeVisible();
   await expect(page.locator(".btw-panel:visible")).toHaveCount(0);
+  await page.keyboard.press("Control+b");
   await page.getByText("Layout parent", { exact: true }).click();
+  await expect(page.locator(".btw-panel:visible")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
   await expect(page.locator(".btw-panel:visible")).toBeVisible();
   expect(relay.commands.filter((command) =>
     ["open_btw", "close_btw", "query", "interrupt"].includes(String(command.type))))

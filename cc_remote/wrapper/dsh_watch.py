@@ -1,5 +1,6 @@
 """Bounded, browser-owned DSH subscriptions. Only public projections leave the Host."""
 import asyncio
+import json
 from contextlib import aclosing
 import time
 
@@ -33,6 +34,31 @@ class DshWatch:
         self.slots = {}
         self.questions = {}
         self.listeners = {}
+
+    def stop_session(self, sid):
+        for key, task in list(self.tasks.items()):
+            if key[1] == sid:
+                task.cancel()
+                self.remove(key, task)
+
+    async def stop_request(self, cmd):
+        # A component may unmount after archiveUnused has already removed the
+        # side ID. A release targets only the sender's local lease, never DSH.
+        if (cmd.type != "read_dsh" or cmd.kind != "diagnostics" or not cmd.client_id
+                or cmd.target_sid or not cmd.query.startswith("{")):
+            return None
+        try:
+            body = json.loads(cmd.query)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(body, dict) or body.keys() != {"lease", "stop"}
+                or body["stop"] is not True or not isinstance(body["lease"], str)):
+            return None
+        await self.request(cmd, body)
+        result = DshReadResult(sid=cmd.sid, to=cmd.client_id, owner_id=cmd.owner_id,
+                               request_id=cmd.cmd_id, kind=cmd.kind)
+        await self.runtime.machine.transport.send(result)
+        return result
 
     def changed(self, sid):
         for event in self.listeners.get(sid, ()):

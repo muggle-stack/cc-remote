@@ -60,6 +60,7 @@ WRITE_ENDPOINTS = frozenset({
     "pluginMarket/setIndexes", "schedule/deleteInactive", "actionCards/act",
     "session/create", "session/prompt", "session/cancel", "session/updateQueue",
     "session/selectModel", "session/rename", "session/fork", "commands/execute",
+    "sidechat/fork", "sidechat/archiveUnused",
     "fileReferences/list", "fileUploads/upload", "$events/result",
     "goals/create", "goals/edit", "goals/pause", "goals/resume", "goals/complete",
     "goals/clear", "subagents/prompt", "subagents/interruptByParent", "subagents/interruptByUser",

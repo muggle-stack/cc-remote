@@ -443,7 +443,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   historyCursor: incomingHistoryCursor = null,
   browseMode: incomingBrowseMode = false, hasNewer: incomingHasNewer = false,
   onLoadMore, onLoadNewer, onReturnLatest, onPrefetchOlder,
-  onLoadDetail, onEdit, onQuote, onQuoteBtw, onRewind, onToggleTurnPin, isTurnPinned,
+  onLoadDetail, onEdit, onQuote, onQuoteBtw, onQuoteMain, onRewind, onToggleTurnPin, isTurnPinned,
   pendingReplyId, onOpenTurnDiff, onOpenArchivedDiff, onLoadFilePage, onPreviewMarkdown, onOpenFile: openFile,
   onOpenArtifacts, onFork, forkingPointId, imageAssets, onLoadImage,
   onAuthorizeImage,
@@ -500,6 +500,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   onEdit?: (prompt: string) => void;
   onQuote?: (text: string) => void;
   onQuoteBtw?: (text: string) => void;
+  onQuoteMain?: (text: string) => void;
   onRewind?: (turn: Turn) => void;
   onToggleTurnPin?: (turn: Turn) => void;
   isTurnPinned?: (turn: Turn) => boolean;
@@ -4522,6 +4523,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                     onClick={() => copyText(t.id + "-ai", aiText(t))}
                     aria-label="复制">
                     <Icon name="copy" size={13} />
+                  </button>}
+                  {onQuoteMain && t.done && finalBlocks.length > 0 && <button
+                    className="ubub-act" aria-label="引用到主对话" data-tooltip="引用到主对话"
+                    onClick={() => onQuoteMain(aiText(t))}>
+                    <Icon name="message" size={13} />
                   </button>}
                   {pinAction}
                   {showCompletionFooter && onFork && canForkTurn(engine, t) && (

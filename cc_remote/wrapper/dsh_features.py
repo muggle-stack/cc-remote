@@ -52,6 +52,8 @@ class DshFeatures:
                 response.items, response.next_seq = await self.terminals.read(cmd)
             elif cmd.kind in dsh_management.READS:
                 response.items = await dsh_management.read(self.runtime, cmd, response)
+            elif cmd.kind == "plugins" and cmd.query == "sidechats":
+                response.items = await self.runtime.sidechats.directory(cmd)
             elif cmd.kind == "plugins" and cmd.query == "recommendations":
                 response.items = await dsh_recommendations.read(self.runtime, cmd)
             elif cmd.kind == "plugins":

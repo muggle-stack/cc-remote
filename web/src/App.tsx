@@ -7,6 +7,7 @@ import { WEB_BUILD } from "./web-build";
 import { useAppUpdates } from "./use-app-updates";
 import { appUpdateFeedback, newerVersion, UPDATE_TERMINAL } from "./app-updates";
 const AppUpdateSheet = lazy(() => import("./components/AppUpdateSheet"));
+import { useDshSidechats } from "./use-dsh-sidechats";
 import { lazyDshApi } from "./lazy-dsh-api";
 import type { DshPanelSelection } from "./components/DshPanel";
 import {
@@ -73,7 +74,7 @@ import type { ChatViewHandle } from "./components/ChatView";
 const ChatView = lazy(() => import("./components/ChatView").then(m => ({ default: m.ChatView })));
 import { useChatReadingMemory } from "./chat-reading-memory";
 import type { QuestionDraft } from "./components/QuestionSheet";
-import { Composer } from "./components/Composer";
+import { Composer, type SidechatDraft } from "./components/Composer";
 import { usePanelWidthPreference } from "./use-panel-width";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { SidebarShell, SidebarState } from "./components/SidebarLayout";
@@ -530,7 +531,8 @@ export default function App() {
     }, []);
   // true from the moment /btw is clicked until the fork's btw_opened arrives — so
   // the panel appears instantly (spinner) instead of waiting ~1s for the fork.
-  const [btwOpeningByParentSid, setBtwOpeningByParentSid] = useState<Record<string, boolean>>({});
+  // A failed DSH fork leaves its message with that parent until dismissed or retried.
+  const [btwOpeningByParentSid, setBtwOpeningByParentSid] = useState<Record<string, true | string>>({});
   // Goal remains opt-in, but its reveal preference is scoped across machines,
   // Work/Code and engines so a refresh can restore the correct session only.
   const [goalUiByScope, setGoalUiByScope] = useState<Record<string, {
@@ -859,7 +861,7 @@ export default function App() {
     cwdSource: "default" | "inherited" | "explicit";
   }>>(new Map());
   const pendingBtwByParentRef = useRef(new Map<string, {
-    requestId: string; space: Space; quote?: string;
+    requestId: string; space: Space; quote?: string; input?: SidechatDraft;
   }>());
   const pendingSessionForkRef = useRef<PendingSessionFork | null>(null);
   const forkFocusLeaseRef = useRef<ForkFocusLease | null>(null);
@@ -938,10 +940,10 @@ export default function App() {
     setSessionArtifacts(current => current ? { ...current, selected: null } : current);
     return true;
   }, []);
-  const setBtwOpeningFor = useCallback((parentSid: string, opening: boolean) => {
+  const setBtwOpeningFor = useCallback((parentSid: string, opening: boolean | string) => {
     setBtwOpeningByParentSid((current) => {
       if (opening) {
-        return current[parentSid] ? current : { ...current, [parentSid]: true };
+        return current[parentSid] === opening ? current : { ...current, [parentSid]: opening };
       }
       if (!current[parentSid]) return current;
       const next = { ...current };
@@ -1161,6 +1163,7 @@ export default function App() {
     artifact: typeof state.artifact;
     btwSid: string | null;
     btwAvailable: boolean;
+    newDshSidechat?: () => void;
     rightView: RightPanelView;
     getDiff: (file: string) => void;
     openBtw: () => void;
@@ -1288,9 +1291,13 @@ export default function App() {
     ? null : focusedSid;
   const pinPanelScope = authed && pinAccount !== undefined ? JSON.stringify(["pins", pinAccount]) : null;
   const pinsShowing = pinPanelScope !== null && pinnedPanel === pinPanelScope;
-  // DSH forks persist natively and cannot yet be deleted. Keep the side-chat
-  // implementation dormant, including any retained panel visibility.
-  const btwPanelKey = visibleParentSid && !isCodeOnlyEngine(engine)
+  const focusedSession = state.sessions.find(
+    (session) => session.session_id === focusedSid);
+  const archivedBrowse = focusedSession?.tag === "archived";
+  const dshSides = useDshSidechats(dshApi, JSON.stringify([pinAccount, machineId, space]),
+    authed && engine === "dsh" && !archivedBrowse ? visibleParentSid : null,
+    state.btwRevision, state.connState === "connected" && state.wrapperOnline);
+  const btwPanelKey = visibleParentSid && (!isCodeOnlyEngine(engine) || dshSides)
     ? btwPanelScopeKey(machineId, space, engine, visibleParentSid) : null;
   const btwPanelVisible = !!btwPanelKey && btwPanelScopes.includes(btwPanelKey);
   const btwPanelVisibleRef = useRef(btwPanelVisible);
@@ -1300,8 +1307,8 @@ export default function App() {
   const activeBtw = activeBtwGroup?.chats.find(
     (chat) => chat.sid === activeBtwGroup.activeSid);
   const activeBtwSid = activeBtw?.sid ?? null;
-  const btwOpening = visibleParentSid
-    ? !!btwOpeningByParentSid[visibleParentSid] : false;
+  const btwOpenState = visibleParentSid ? btwOpeningByParentSid[visibleParentSid] : undefined;
+  const btwOpening = btwOpenState === true;
   // The rendered slot owns desktop split space, never retained chat data.
   // A hidden BTW can keep running; an empty/opening visible BTW still needs room.
   const btwShowing = btwPanelVisible && !!visibleParentSid;
@@ -1523,9 +1530,6 @@ export default function App() {
     state.historyBrowse,
     state.retainedHistoryBrowse,
   );
-  const focusedSession = state.sessions.find(
-    (session) => session.session_id === focusedSid);
-  const archivedBrowse = focusedSession?.tag === "archived";
   const focusedEngine = (focusedSession?.engine ?? engine) as Engine;
   const recoveredQueries = useMemo(() => savedQueries.filter(q => authed && q.sid === visibleParentSid
     && q.engine === focusedEngine && q.space === space), [savedQueries, authed, visibleParentSid, focusedEngine, space]);
@@ -3929,12 +3933,16 @@ export default function App() {
             const pendingRequestId = pending?.requestId ?? null;
             // Only the exact fork requested by this window may receive the
             // selection, even if another tab or session is active by now.
-            if (pending?.quote && pending.requestId === msg.request_id
+            if (pending && (pending.quote || pending.input) && pending.requestId === msg.request_id
                 && requestedParent === msg.parent_sid
                 && (knownChat || msg.revision >= stateRef.current.btwRevision)) {
-              btwDraftsRef.current.setQuote(composerDraftKey(
-                machineId, pending.space, msg.engine, `btw:${msg.btw_sid}`,
-              ), pending.quote);
+              const key = composerDraftKey(machineId, pending.space, msg.engine, `btw:${msg.btw_sid}`);
+              const drafts = btwDraftsRef.current;
+              if (pending.input && !drafts.get(key).input) {
+                drafts.set(key, { ...drafts.get(key), input: pending.input.text });
+                pending.input.onTransferred();
+              }
+              if (pending.quote) drafts.setQuote(key, pending.quote);
             }
             if (msg.revision < stateRef.current.btwRevision) {
               // A newer authoritative sync/close already decided this fork's
@@ -4005,6 +4013,10 @@ export default function App() {
             if (!matches) return; // obsolete /btw failure; keep any newer spinner
             pendingBtwByParentRef.current.delete(parentSid);
             btwRequestParentsRef.current.delete(msg.request_id);
+            if (msg.code.startsWith("dsh_")) {
+              setBtwOpeningFor(parentSid, presentCommandProblem(msg));
+              return;
+            }
             setBtwOpeningFor(parentSid, false);
           }
           if (msg.type === "session_forked") {
@@ -5130,6 +5142,13 @@ export default function App() {
           e.preventDefault();
           input.focus({ preventScroll: true });
         }
+        return;
+      }
+      if (e.altKey && (e.metaKey || e.ctrlKey) && !e.shiftKey && e.code === "KeyS"
+          && shortcutRef.current.newDshSidechat && !e.getModifierState("AltGraph")
+          && !hasOtherOverlay(document.querySelector('.btw-panel[aria-modal="true"]'))) {
+        e.preventDefault();
+        if (!e.repeat) shortcutRef.current.newDshSidechat();
         return;
       }
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -6828,16 +6847,16 @@ export default function App() {
     return requestId;
   };
   // Each side chat stays pinned to its parent. Panel visibility is a pure view
-  // concern; only closeBtw sends the destructive native-fork teardown.
-  const createBtw = () => {
+  // concern. Only closeBtw asks the Wrapper to release a tab.
+  const createBtw = (restoreSid?: string, input?: SidechatDraft) => {
     const parentSid = visibleParentSid;
-    if (!btwPanelKey || !parentSid || pendingBtwByParentRef.current.has(parentSid)) return;
-    const requestId = wsRef.current?.sendOpenBtw(parentSid) ?? null;
+    if (!btwPanelKey || !parentSid || pendingBtwByParentRef.current.has(parentSid)) return false;
+    const requestId = wsRef.current?.sendOpenBtw(restoreSid ?? parentSid) ?? null;
     if (!requestId) {
       setBtwOpeningFor(parentSid, false);
-      return;
+      return false;
     }
-    pendingBtwByParentRef.current.set(parentSid, { requestId, space });
+    pendingBtwByParentRef.current.set(parentSid, { requestId, space, input });
     const requestParents = btwRequestParentsRef.current;
     requestParents.set(requestId, parentSid);
     while (requestParents.size > 64) {
@@ -6847,13 +6866,14 @@ export default function App() {
     }
     setBtwOpeningFor(parentSid, true);
     setBtwFocusScope(panelScope("btw"));
+    return true;
   };
   const showCenteredBtw = () => {
     if (!btwPanelKey) return;
     btwChatViewRef.current?.prepareLayoutChange();
     setCenteredBtw(true);
     setBtwFocusScope(btwScope);
-    if (!activeBtwGroup && !btwOpening) createBtw();
+    if (!activeBtwGroup && !btwOpening && !dshSides?.saved.length) createBtw();
   };
   const dismissCenteredBtw = () => {
     btwChatViewRef.current?.prepareLayoutChange();
@@ -6863,9 +6883,9 @@ export default function App() {
     if (btwExpanded) dismissCenteredBtw();
     else showCenteredBtw();
   };
-  const openBtw = (expanded = false) => {
+  const openBtw = (expanded = false, fresh = false, input?: SidechatDraft) => {
     if (expanded) { showCenteredBtw(); return; }
-    if (!btwPanelKey || !confirmArtifactDiscard()) return;
+    if (!btwPanelKey || !confirmArtifactDiscard()) return false;
     setCenteredBtw(false);
     setSessionArtifacts(null);
     setDshPanel(null);
@@ -6875,12 +6895,13 @@ export default function App() {
     setRightView("btw");
     setBtwFocusScope(btwScope);
     setBtwPanelScopes(current => setBtwPanelScope(current, btwPanelKey, true));
-    if (!activeBtwGroup && !btwOpening) createBtw();
+    if (fresh) return createBtw(undefined, input);
+    if (!activeBtwGroup && !btwOpening && !dshSides?.saved.length) return createBtw();
     return true;
   };
   const quoteBtw = (quote: string) => {
-    if (!visibleParentSid || !openBtw()) return;
-    if (activeBtwSid) {
+    if (!visibleParentSid || !openBtw(false, engine === "dsh")) return;
+    if (activeBtwSid && engine !== "dsh") {
       btwDraftsRef.current.setQuote(activeBtwDraftKey, quote);
       return;
     }
@@ -6983,6 +7004,8 @@ export default function App() {
     if (activeBtwGroup?.chats.find(chat => chat.sid === btwSid)?.engine !== "dsh" && hasActiveWork && !window.confirm(
       "这个侧边对话仍在工作或有排队消息，确定关闭并丢弃吗？")) return;
     if (!wsRef.current?.sendCloseBtw(btwSid)) return;
+    // Native DSH may reject archiveUnused. Keep the tab and draft until its acknowledgement.
+    if (engine === "dsh") return;
     const tracked = activeBtwByParentRef.current.get(parentSid);
     if (tracked?.sid === btwSid) activeBtwByParentRef.current.delete(parentSid);
     btwDraftsRef.current.delete(composerDraftKey(
@@ -7009,6 +7032,7 @@ export default function App() {
   shortcutRef.current = {
     artifact: state.artifact, btwSid: activeBtwSid, btwAvailable: !!btwPanelKey, rightView,
     getDiff, openBtw, collapseBtw, toggleCenteredBtw,
+    newDshSidechat: dshSides ? () => openBtw(false, true) : undefined,
     togglePinnedTurns: () => {
       if (!pinsShowing) return openPinnedTurns();
       hidePinnedTurns();
@@ -7602,7 +7626,7 @@ export default function App() {
               onReturnLatest={returnToLatestHistory}
               onLoadDetail={canLoadTurnDetail ? loadHistoryTurnDetail : undefined}
               onQuote={focusedSid && !archivedBrowse && !historyView.recovering
-                && !isCodeOnlyEngine(focusedEngine) && !runtimeIsReadOnly(focusedSid)
+                && (focusedEngine === "dsh" || !isCodeOnlyEngine(focusedEngine)) && !runtimeIsReadOnly(focusedSid)
                 ? text => composerDraftsRef.current.setQuote(focusedComposerDraftKey, text)
                 : undefined}
               onQuoteBtw={btwPanelKey && !archivedBrowse && !historyView.recovering
@@ -7902,7 +7926,7 @@ export default function App() {
             codexProfileId: focusedCodexProfileId ?? newChatCodexProfileId,
           })}
           onContext={requestContext}
-          onOpenBtw={btwPanelKey ? openBtw : undefined}
+          onOpenBtw={btwPanelKey && !archivedBrowse ? input => openBtw(false, engine === "dsh", input) : undefined}
           onDiff={() => getDiff("")}
           onPreview={previewMarkdown}
           onOpenFiles={openFiles}
@@ -8106,7 +8130,7 @@ export default function App() {
           }>
             <ArtifactPanel key={`${state.artifact.sid}:${state.artifact.file}:${state.artifact.requestId}`}
               artifact={state.artifact} machineId={machineId} active="diff"
-              hasBtw={!!activeBtwGroup}
+              hasBtw={!!activeBtwGroup && !!btwPanelKey} dshSidechat={!!dshSides}
               theme={theme}
               onTab={switchRight} onRefresh={refreshArtifactFile} previewDevice={previewDevice}
               onOpenFile={previewArtifactFile} onLoadPreviewAsset={loadPreviewAsset}
@@ -8132,6 +8156,8 @@ export default function App() {
             <WithoutAgentSettings>
             <BtwPanel sid={activeBtwSid ?? undefined} rt={activeBtwSid ? state.runtimes[activeBtwSid] : undefined}
             engine={activeBtw?.engine ?? focusedEngine} opening={btwOpening}
+            openingError={typeof btwOpenState === "string" ? btwOpenState : undefined}
+            onDismissOpeningError={() => visibleParentSid && setBtwOpeningFor(visibleParentSid, false)}
             questionErrorRevision={`${state.connState}:${state.wrapperOnline}:${state.bannerRevision}`}
             focusRequested={btwFocusScope === btwScope}
             onFocusConsumed={consumeBtwFocus}
@@ -8151,7 +8177,19 @@ export default function App() {
             artifactKind={state.artifact?.kind}
             onTab={switchRight}
             onOpenArtifacts={activeBtwSid ? () => openSessionArtifacts(activeBtwSid) : undefined}
-            onNew={createBtw}
+            onNew={() => createBtw()}
+            dshApi={dshSides ? dshApi : undefined}
+            saved={dshSides?.saved}
+            onRestore={dshSides ? sid => createBtw(sid) : undefined}
+            onQuoteMain={dshSides && visibleParentSid && !runtimeIsReadOnly(visibleParentSid)
+              ? text => {
+                if (stateRef.current.focusedSid !== visibleParentSid || stateRef.current.newChat
+                    || previousMachineRef.current !== machineId) return;
+                composerDraftsRef.current.setQuote(focusedComposerDraftKey, text);
+                if (btwExpanded) dismissCenteredBtw();
+                if (btwPanelKey) setBtwPanelScopes(
+                  current => setBtwPanelScope(current, btwPanelKey, false));
+              } : undefined}
             onSelect={selectBtw}
             onCloseChat={closeBtw}
             catalog={focusedCatalog}

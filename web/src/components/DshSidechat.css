@@ -1,0 +1,55 @@
+/* Keep the DSH transcript on the main canvas, including its process disclosures. */
+.btw-panel.dsh-sidechat {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border);
+}
+.dsh-sidechat .btw-head { gap: 6px; border: 0; }
+.dsh-sidechat .btw-titles { color: var(--text); gap: 9px; }
+.dsh-sidechat .dsh-whale { color: var(--accent-text, var(--accent)); }
+.dsh-sidechat .btw-chat-tabs {
+  padding: 0 14px;
+  gap: 12px;
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+}
+.dsh-sidechat .btw-chat-tab-wrap {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+.dsh-sidechat .btw-chat-tab-wrap.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.dsh-sidechat .btw-chat-tab { font-size: 13px; padding: 10px 3px; }
+.dsh-sidechat .btw-chat-state.idle { display: none; }
+.dsh-sidechat .btw-chat-close { width: 32px; height: 36px; }
+.dsh-sidechat .btw-empty { display: flex; justify-content: center; align-items: center; gap: 6px; }
+.dsh-side-intro { display: grid; justify-items: center; gap: 6px; }
+.dsh-side-intro strong { margin-top: 6px; font-size: 15px; font-weight: 500; color: var(--text); }
+.dsh-sidechat .btw-composer { background: transparent; border: 0; }
+.dsh-sidechat .btw-input-card { border-radius: 20px; background: var(--surface); }
+.dsh-sidechat .btw-controls { font-size: 12px; padding: 10px 6px 3px; }
+.dsh-sidechat .btw-body[hidden], .dsh-sidechat .btw-composer[hidden] { display: none; }
+.dsh-side-error {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 4px 14px; color: var(--text); font-size: 13px;
+}
+.dsh-side-history {
+  padding: 12px 16px;
+  overflow-y: auto;
+  max-height: 40%;
+  border-bottom: 1px solid var(--border);
+}
+.dsh-side-history:has(+ [hidden]) { flex: 1; max-height: none; border: 0; }
+.dsh-side-history h3 { font-size: 13px; font-weight: 500; color: var(--dim); margin: 6px 8px; }
+.dsh-side-history button {
+  width: 100%; background: transparent; border: 0; color: var(--text);
+  display: flex; align-items: center; gap: 10px; min-height: 44px;
+  padding: 6px 8px; font: inherit; font-size: 14px; border-radius: 8px; cursor: pointer;
+}
+.dsh-side-history button:hover { background: var(--surface); }
+.dsh-side-history button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.dsh-side-history button svg { flex: none; color: var(--dim); }
