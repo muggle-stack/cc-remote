@@ -46,8 +46,12 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false } = {}) {
   const commands: Record<string, unknown>[] = [];
+  const models = dualProviders ? ["deepseek-official", "deepseek-account"].flatMap(provider => [
+    { id: `dsh:${provider}:deepseek-flash`, display_name: "DeepSeek-V4.1-Flash", efforts: ["off", "low"] },
+    { id: `dsh:${provider}:deepseek-v4-pro`, display_name: "DeepSeek-V4-Pro", description: "Stronger agentic coding", efforts: ["high"] },
+  ]) : [{ id: "dsh:deepseek-official:deepseek-flash", display_name: "DeepSeek-V41-Flash", efforts: ["off", "low"], default_effort: "low" }];
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
   let archived = false;
@@ -106,9 +110,8 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "get_models" && cmd.engine === "dsh" && unpaired) {
         pairingError();
         emit({ type: "models", engine: "dsh", models: [], error: pairingRequired });
-      } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? [
-        { id: "dsh:deepseek-official:deepseek-flash", display_name: "DeepSeek-V41-Flash", efforts: ["off", "low"], default_effort: "low" },
-      ] : [], default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
+      } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? models : [],
+        default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
         { id: "standard", name: "标准模式", description: "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。", available: true, is_default: true },
         { id: "ptc", name: "PTC 模式", description: "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。", available: true, is_default: false },
         { id: "minimal", name: "极简模式", description: "Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。", available: true, is_default: false },
@@ -1250,9 +1253,60 @@ test("DSH model picker reflects the native catalog and preserves native reasonin
   await page.getByTitle("选择模型", { exact: true }).click();
   const models = page.getByRole("dialog", { name: "选择模型", exact: true });
   await expect(models.locator(".cmd-nm")).toHaveText(["DeepSeek-V41-Flash"]);
+  await expect(models.getByRole("group", { name: "DeepSeek API" })).toBeVisible();
+  await expect(models.locator(".cmd-ic")).toHaveCount(0);
   await models.locator(".cmd").click();
   await page.getByTitle("思考强度", { exact: true }).click();
   await expect(page.getByRole("dialog", { name: "选择思考强度", exact: true }).locator(".cmd")).toHaveCount(2);
+});
+
+test("DSH model picker keeps account and API choices distinct in sessions and new chats", async ({ page }, info) => {
+  const relay = await openDsh(page, { dualProviders: true });
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  const account = picker.getByRole("group", { name: "DeepSeek 账号" });
+  const api = picker.getByRole("group", { name: "DeepSeek API" });
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(picker.locator(".cmd-group")).toHaveText(["DeepSeek 账号", "DeepSeek API"]);
+  for (const group of [account, api]) {
+    await expect(group.locator(".cmd-nm")).toHaveText(["DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro"]);
+    await expect(group.locator(".cmd-ic, .cmd-ds")).toHaveCount(0);
+  }
+  await expect(picker.getByRole("searchbox")).toHaveCount(0);
+  await expect(picker.locator(".cmd-check")).toHaveCount(1);
+  await expect(api.getByRole("button", { pressed: true })).toHaveText("DeepSeek-V4.1-Flash");
+  await picker.screenshot({ path: info.outputPath("dsh-model-groups.png"), animations: "disabled" });
+  await account.getByRole("button", { name: "DeepSeek-V4.1-Flash" }).click();
+  await expect.poll(() => relay.commands.filter(c => c.type === "set_model").map(c => c.model))
+    .toEqual(["dsh:deepseek-account:deepseek-flash"]);
+  await page.locator(".surface-head-title").click();
+  await page.getByRole("button", { name: "新会话", exact: true }).click();
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(picker.locator(".cmd-ic")).toHaveCount(0);
+  await expect(picker.getByText("本机默认", { exact: true })).toBeVisible();
+  await account.getByRole("button", { name: "DeepSeek-V4-Pro" }).click();
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(account.getByRole("button", { pressed: true })).toHaveText("DeepSeek-V4-Pro");
+  await expect(api.locator(".cmd-check")).toHaveCount(0);
+});
+
+test("DSH model picker filters larger catalogs without merging or duplicating routes", async ({ page }) => {
+  const relay = await openDsh(page);
+  await page.getByTitle("选择模型", { exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  await expect(picker.locator(".cmd-nm")).toHaveCount(1);
+  const models = Array.from({ length: 5 }, (_, i) => ({
+    id: `dsh:Team%20A:m${i}`, display_name: `Custom ${i}`, efforts: [],
+  }));
+  relay.emit({ type: "models", engine: "dsh", models: [...models, models[0]] });
+  const group = picker.getByRole("group", { name: "Team A" });
+  await expect(group.locator(".cmd")).toHaveCount(5);
+  const search = picker.getByRole("searchbox");
+  await search.fill("missing");
+  await expect(picker.getByRole("status")).toContainText("没有匹配");
+  await search.fill("custom 3");
+  await expect(group.locator(".cmd")).toHaveCount(1);
+  await group.locator(".cmd").click();
+  await expect.poll(() => relay.commands.find(c => c.type === "set_model")?.model).toBe("dsh:Team%20A:m3");
 });
 
 test("DSH native controls remain usable while running and preserve command drafts", async ({ page }) => {

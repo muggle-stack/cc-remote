@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { CatalogModel, DshItem } from "../protocol";
 import { DshConfirm } from "./DshConfirm";
+import { groupDshModels } from "../dsh-models";
 
 type Manage = (body: Record<string, unknown>) => Promise<boolean>;
 type Task = {
@@ -66,7 +67,9 @@ export function DshChildModel({ item, models, busy, manage, notice }: {
         <label>模型<select required disabled={busy} value={choice.model}
           onChange={event => setChoice({ model: event.target.value, effort: "" })}>
           <option value="" disabled>选择模型</option>
-          {models.map(m => <option key={m.id} value={m.id}>{m.display_name}</option>)}
+          {groupDshModels(models).map(group => <optgroup key={group.id} label={group.label}>
+            {group.items.map(m => <option key={m.id} value={m.id}>{m.display_name}</option>)}
+          </optgroup>)}
         </select></label>
         {!!selected?.efforts.length && <label>推理强度<select disabled={busy} value={choice.effort}
           onChange={event => setChoice({ ...choice, effort: event.target.value })}>
