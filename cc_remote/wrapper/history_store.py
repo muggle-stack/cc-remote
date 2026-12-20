@@ -99,7 +99,8 @@ from cc_remote.wrapper.history_responses import response_process_summaries
 # v61 rebuilds Codex summary pages that mislabeled omitted task results.
 # v62 reconnects Claude manual compactions and parallel tool results in history.
 # v63 invalidates persisted Codex navigation after adding native task receipts.
-_SCHEMA_VERSION = 63
+# v64 rebuilds Codex errors that lost the audio input failure reason.
+_SCHEMA_VERSION = 64
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -174,6 +175,7 @@ _SAFE_HISTORY_TURN_FAILURES = frozenset({
     "请求超时，请重新尝试。",
     "Codex 上游服务暂时不可用，请稍后重试。",
     "当前模型繁忙，请稍后重试或切换模型。",
+    "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。",
     "上游模型因安全策略拒绝了本次请求（cyber_policy）。"
     "这不是本地权限或网络错误；请核实并说明任务背景与授权范围，"
     "若属误判请向服务提供方反馈。",
@@ -1449,6 +1451,16 @@ class HistoryIndexStore:
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
             current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current in range(60, 64):
+                # The old translation lost the cause. Only rebuild Codex pages
+                # and details with a generic failure, never the native history.
+                for table in ("history_pages", "history_turn_details"):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE engine='codex' AND "
+                        "(instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)",
+                        (f'"error":"{_GENERIC_HISTORY_TURN_FAILURE}"'.encode(),
+                         '"message":"Codex 本次回复未完成，请重试。"'.encode()),
+                    )
             if current == 60:
                 connection.execute("DELETE FROM history_pages WHERE engine='codex'")
             if current in range(10, 60):

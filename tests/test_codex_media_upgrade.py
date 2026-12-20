@@ -392,6 +392,40 @@ def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path, mo
     assert original_chat_images(inputs[0]["text"], ["original", "sample1", "sample2"]) == ["original"]
 
 
+@pytest.mark.asyncio
+async def test_video_omits_only_silent_pcm_in_each_sample(tmp_path, monkeypatch):
+    target = tmp_path / "recording.mp4"
+    target.touch(mode=0o600)
+    quiet = b"\x00" * 96_000
+    audible = quiet[:-2] + b"\x01\x00"
+
+    async def decode(program, args, limit):
+        if program == "ffprobe":
+            return b'{"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}'
+        if "image2pipe" in args:
+            return b"frame"
+        return quiet if args[args.index("-ss") + 1] == "0.000" else audible
+
+    async def model_list(_method, _params):
+        return {"data": [{"isDefault": True, "inputModalities": ["text", "image", "audio"]}]}
+
+    monkeypatch.setattr("cc_remote.wrapper.video_inspection._run", decode)
+    handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=model_list,
+                             _artifact_scope=None, thread_id=None)
+    inputs = await CodexHandle._media_input(handle, "看录屏", [], [(
+        str(target), {"media_id": "f" * 32, "media_type": "video/mp4", "filename": "recording.mp4"},
+    )])
+    assert sum(item["type"] == "image" for item in inputs) == 2
+    assert not any(item["type"] == "audio" or "Audio starting" in item.get("text", "") for item in inputs)
+    silent = await inspect_video(target, start_seconds=0, seconds=2, frames=0)
+    assert json.loads(silent[0].text)["has_audio"] is True
+    assert all(item.type == "text" for item in silent)
+    later = await inspect_video(target, start_seconds=2, seconds=2, frames=0)
+    assert later[-1].type == "audio"
+    with wave.open(io.BytesIO(base64.b64decode(later[-1].data)), "rb") as wav:
+        assert wav.readframes(wav.getnframes()) == audible
+
+
 def _video_file(tmp_path, digit="a"):
     identifier = digit * 32
     path = tmp_path / "session-artifacts" / f"media-{identifier}.mp4"

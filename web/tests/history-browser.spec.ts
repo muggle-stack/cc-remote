@@ -8755,6 +8755,29 @@ test(`manual compact stays inline, keeps the existing spark and accepts the next
 });
 }
 
+test("turn regressions show an audio failure after compaction and on a text-only follow-up", async ({ page }) => {
+  const sid = "layout-parent";
+  const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  for (const id of ["first", "next"]) {
+    relay.emit({ type: "user_msg", sid, msg_id: id, prompt: "继续" });
+    relay.emit({ type: "turn_binding", sid, msg_id: id, turn_id: id + "-native" });
+    if (id === "first") relay.emit({ type: "process", sid, item_id: "compact",
+      kind: "compaction", phase: "end", status: "succeeded",
+      title: "压缩上下文", turn_id: id + "-native" });
+    relay.emit({ type: "error", sid, msg_id: id, code: "cc_crash",
+      message: "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。" });
+    relay.emit({ type: "turn_end", sid, turn_id: id + "-native",
+      result: { subtype: "error", duration_ms: 3100, is_error: true } });
+    relay.emit({ type: "state", sid, state: "idle" });
+  }
+  await expect(page.locator(".thread .turn-problem")).toHaveCount(2);
+  await expect(page.locator('.turn[data-turn-id="first"] .turn-process-head')).toContainText("音频读取失败");
+  await expect(page.locator('.turn[data-turn-id="next"] .turn-problem')).toContainText("历史录屏");
+  expect(relay.commands.some(c => c.type === "query" || c.type === "steer")).toBe(false);
+});
+
 test("turn regressions never paint a Codex video envelope during cross-device echo or history", async ({ page }) => {
   const sid = "layout-parent", id = "video-user";
   const media = "a".repeat(32), prompt = "请看录屏";
