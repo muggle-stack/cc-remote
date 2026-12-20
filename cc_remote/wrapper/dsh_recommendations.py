@@ -64,7 +64,7 @@ async def act(runtime, sid, body):
     proposal = cards.get("proposals", {}).get(call) if isinstance(call, str) else None
     modern = await runtime.client.host_version() == TESTED_DSH_VERSION
     identity = "cardId" if modern else "callId"
-    if (not proposal or proposal.get("action") != ACTION or verb not in {"enable", "dismiss"}
+    if (not proposal or proposal.get("action") != ACTION or verb not in ("enable", "dismiss")
             or (modern and proposal.get(identity) != call)
             or cards.get("decisions", {}).get(call, {}).get("phase") not in (None, "failed", "unconfirmed")):
         raise DshError("invalid_recommendation", "这个推荐操作不可用，请刷新。")

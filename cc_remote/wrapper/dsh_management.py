@@ -4,7 +4,9 @@ import json
 
 from cc_remote.protocol import DshItem
 from cc_remote.wrapper import dsh_plugins, dsh_schedules, dsh_stats, dsh_team
-from cc_remote.wrapper.dsh_client import DshError, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_watch import current_host
+from cc_remote.wrapper import dsh_connectors, dsh_workspace
 
 READS = {"workflows", "trajectory", "schedules", "schedule_history", "settings", "presets", "bundles"}
 # Model/provider/credential namespaces never enter this adapter. Read only
@@ -102,15 +104,80 @@ def visible_settings(value):
     return fields
 
 
+async def preset_state(runtime, sid):
+    client = runtime.client
+    if await client.host_version() != TESTED_DSH_VERSION:
+        return {}
+    baseline = (await client.history_baseline(sid))["values"]
+    ctx = runtime.machine.sessions.get(sid)
+    active = baseline.get("agentPreset")
+    # composed resolves an Agent. Never use it on a cold session for discovery.
+    if not active and ctx and ctx.state == "running":
+        try:
+            active = await client.rpc("agentPresets/composed", {"agentId": native_session_id(sid)})
+        except DshError:
+            active = None
+    if not isinstance(active, str):
+        active = None
+    return {"current": active, "selectable": baseline.get("agentPresetSelectable") is True
+            and native_session_id(sid) not in runtime.archived
+            and bool(ctx and ctx.state == "idle" and not ctx.queued_queries), "generation": client.generation}
+
+
+async def switch_preset(runtime, sid, body):
+    client = runtime.client
+    generation = await current_host(client)
+    ctx = runtime.machine.sessions.get(sid)
+    if not ctx or ctx.engine != "dsh" or ctx.query_lock.locked():
+        raise DshError("preset_locked", "请在空闲会话中切换预设。")
+    async with ctx.query_lock:
+        await runtime.ensure_unarchived(sid)
+        current = await preset_state(runtime, sid)
+        target = body.get("id")
+        roster = await client.rpc("agentPresets/list")
+        if (not current.get("selectable") or current["current"] != body.get("current")
+                or generation != body.get("generation") or current["current"] == target
+                or not any(r["id"] == target and not r.get("broken") for r in roster["presets"])):
+            raise DshError("preset_locked", "会话已经开始或预设已变化，请刷新。")
+        value = await client.rpc("agentPresets/select",
+            {"agentId": native_session_id(sid), "agentPreset": target}, generation=generation)
+        if value != target:
+            raise runtime.uncertain_mutation()
+        try:
+            meta = await client.metadata(sid)
+            await runtime.snapshot_projections(ctx, {"projections": await client.history_baseline(sid)})
+            # session/control may already have published the new preset with
+            # the previous command list. Always publish the refreshed commands.
+            runtime.set_commands(ctx, meta["commands"])
+            await runtime.projections(ctx, {})
+        except (DshError, KeyError, TypeError, AttributeError, ValueError):
+            return "已切换预设，请重新打开会话以刷新命令。"
+        return "已切换当前会话的预设"
+
+
 async def read(runtime, cmd, response=None):
     client = runtime.client
     if cmd.kind == "trajectory" and cmd.query == "stats":
         return await dsh_stats.read(client, cmd, response)
+    if cmd.kind == "settings" and cmd.query.startswith("{"):
+        query = json.loads(cmd.query)
+        if not isinstance(query, dict):
+            raise ValueError
+        if query.get("panel") == "workspaces":
+            return await dsh_workspace.read(runtime, cmd.sid)
+        if query.get("panel") == "files":
+            return await dsh_workspace.search(client, cmd.sid, query)
+        if query.get("panel") == "mcp-import":
+            return await dsh_connectors.imports(client)
+        if query.get("panel") == "exemptions":
+            return await dsh_plugins.exemptions(client)
+        raise ValueError
     if cmd.kind == "settings":
         return visible_settings(await client.rpc("settings/describe"))
     if cmd.kind == "presets":
         roster = await client.rpc("agentPresets/list")
-        return [DshItem(id=p["id"], title=p.get("name") or p["id"],
+        state = await preset_state(runtime, cmd.sid) if cmd.query == "session" else None
+        return [DshItem(id=p["id"], title=p.get("name") or p["id"], data=state,
             detail=p.get("description") or "", state="failed" if p.get("broken") else "default" if p.get("isDefault") else "available")
             for p in roster.get("presets", [])[:128]]
     if cmd.kind == "bundles":
@@ -181,6 +248,17 @@ async def read(runtime, cmd, response=None):
     return [DshItem(id=k, title=f"第 {k} 轮", state=v["state"], data=v) for k, v in list(turns.items())[-64:]]
 
 
+def interactive(cmd):
+    if cmd.kind in {"terminal", "job_stop"}:
+        return True
+    if cmd.kind != "manage":
+        return False
+    try:
+        return json.loads(cmd.value).get("action") in ("bundle_cancel", "question_hold")
+    except (ValueError, AttributeError, RecursionError):
+        return False
+
+
 async def manage(runtime, cmd):
     identity, fresh, receipt = await runtime.mutation_intent(cmd, "management", {"sid": cmd.sid, "value": cmd.value})
     if not fresh:
@@ -192,10 +270,13 @@ async def manage(runtime, cmd):
         return saved["text"]
     try:
         text = await apply(runtime, cmd)
-    except DshError as exc:
+    except Exception as failure:
+        # A malformed reply can arrive after a native write. Finish the
+        # receipt conservatively and never echo native payloads or retry it.
+        exc = failure if isinstance(failure, DshError) else runtime.uncertain_mutation()
         await asyncio.to_thread(runtime.mutations.finish, identity, {"error": {
             "code": exc.code, "message": str(exc), "outcome_unknown": exc.outcome_unknown}})
-        raise
+        raise exc from None
     await asyncio.to_thread(runtime.mutations.finish, identity, {"text": text})
     return text
 
@@ -206,9 +287,24 @@ async def apply(runtime, cmd):
         action = body["action"]
         if not isinstance(body, dict) or not isinstance(action, str):
             raise ValueError
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         raise DshError("invalid_control", "设置请求无效。") from None
     client = runtime.client
+    if action == "preset_default" and (not isinstance(body.get("id"), str) or not body["id"]):
+        raise DshError("invalid_control", "请选择有效的预设。")
+    if action == "preset_select":
+        return await switch_preset(runtime, cmd.sid, body)
+    if action in {"workspace_add", "workspace_move", "workspace_archive"}:
+        return await dsh_workspace.manage(runtime, cmd.sid, body)
+    if action.startswith("mcp_"):
+        return await dsh_connectors.manage(client, body)
+    if action == "exemption":
+        return await dsh_plugins.change_exemption(client, body)
+    if action == "bundle_cancel":
+        return await dsh_plugins.cancel(runtime, cmd, body)
+    if action in {"question_hold", "question_answer"}:
+        from cc_remote.wrapper.dsh_questions import manage as answer
+        return await answer(runtime, cmd.sid, body, owner=cmd.client_id)
     if action in {"session_read", "recovery_decide"}:
         return await runtime.features.activity.manage(cmd.sid, body)
     if action in {"team_enabled", "child_model"}:
@@ -221,9 +317,6 @@ async def apply(runtime, cmd):
         # Serialize our own clients' observed-revision read/modify/write cycles.
         async with runtime.features.sources_lock:
             return await dsh_plugins.change_source(client, body)
-    if action == "market_install":
-        body = {"action": "bundle_install", **await dsh_plugins.install_target(client, body)}
-        action = "bundle_install"
     if action in {"settings", "preset_default"}:
         ns = "agent-preset-registry" if action == "preset_default" else body.get("ns")
         rows = visible_settings(await client.rpc("settings/describe"))
@@ -241,27 +334,32 @@ async def apply(runtime, cmd):
         return "默认预设已保存，之后新建的会话使用此预设。" if action == "preset_default" else "设置已保存，DSH 已确认生效。"
     if action.startswith("schedule_"):
         return await dsh_schedules.manage(runtime, body)
-    if action == "bundle_update":
-        return await dsh_plugins.update(client, body, cmd.cmd_id)
-    if action == "bundle_install":
-        spec = body.get("spec")
-        if not isinstance(spec, str) or not spec.strip() or len(spec) > 2048:
-            raise DshError("invalid_control", "请输入插件包名或本机路径。")
-        options = {"requestId": cmd.cmd_id}
-        registry = body.get("registry")
-        if registry is not None:
-            # Preserve the native registry validation; never interpolate into a shell.
-            if not isinstance(registry, str) or len(registry) > 2048:
-                raise DshError("invalid_control", "插件源无效。")
-            options["registry"] = registry
-        inspected = await client.rpc("pluginManager/inspect", {"spec": spec,
-            **({"options": {"registry": registry}} if registry else {})})
-        if inspected.get("status") != "accepted":
-            reasons = {"already-installed": "插件包已安装，请在插件详情中选择版本更新。",
-                       "not-found": "未找到这个插件包，请检查包名或路径。", "not-a-bundle": "这个包不是 DSH 插件包。",
-                       "network": "无法连接插件源，请稍后重试。"}
-            raise DshError("plugin_refused", reasons.get(inspected.get("problem"), "DSH 不接受这个插件来源，请检查包名或路径。"))
-        value = await client.rpc("pluginManager/installBundle", {"spec": spec, "options": options})
+    if action in {"bundle_install", "bundle_update", "market_install"}:
+        async with dsh_plugins.installation(runtime, cmd, body.get("operation")) as install:
+            if action == "bundle_update":
+                return await dsh_plugins.update(client, body, install.request_id, install=install)
+            if action == "market_install":
+                body = await dsh_plugins.install_target(client, body)
+            spec = body.get("spec")
+            if not isinstance(spec, str) or not spec.strip() or len(spec) > 2048:
+                raise DshError("invalid_control", "请输入插件包名或本机路径。")
+            options = {"requestId": install.request_id}
+            registry = body.get("registry")
+            if registry is not None:
+                # Preserve the native registry validation; never interpolate into a shell.
+                if not isinstance(registry, str) or len(registry) > 2048:
+                    raise DshError("invalid_control", "插件源无效。")
+                options["registry"] = registry
+            inspected = await client.rpc("pluginManager/inspect", {"spec": spec,
+                **({"options": {"registry": registry}} if registry else {})})
+            if inspected.get("status") != "accepted":
+                reasons = {"already-installed": "插件包已安装，请在插件详情中选择版本更新。",
+                           "not-found": "未找到这个插件包，请检查包名或路径。", "not-a-bundle": "这个包不是 DSH 插件包。",
+                           "network": "无法连接插件源，请稍后重试。"}
+                raise DshError("plugin_refused", reasons.get(inspected.get("problem"), "DSH 不接受这个插件来源，请检查包名或路径。"))
+            value = await client.rpc("pluginManager/installBundle", {"spec": spec, "options": options}, **install.start())
+            if value.get("application") == "cancelled":
+                raise DshError("cancelled", "已取消安装。")
     elif action in {"bundle_enable", "bundle_disable", "bundle_remove"}:
         name = body.get("name")
         if not isinstance(name, str) or len(name) > 256:

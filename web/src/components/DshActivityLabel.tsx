@@ -68,9 +68,10 @@ export function DshActivityBody({ rows, live, renderRow }: {
         body.scrollTop = end;
       }
       const top = body.scrollTop;
-      lastTop = Math.min(end, top);
       const more = end - top > 1;
-      if (!more) following.current = live;
+      // Only an actual downward scroll back to the tail resumes follow.
+      if (!resized && end > 0 && top > lastTop && !more) following.current = live;
+      lastTop = Math.max(0, Math.min(end, top));
       body.toggleAttribute("data-scroll-up", end > 1 && top > 1);
       body.toggleAttribute("data-scroll-down", end > 1 && more);
       if (resized) body.tabIndex = end > 1 ? 0 : -1;

@@ -176,6 +176,7 @@ from cc_remote.protocol import (
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
 from cc_remote.wrapper.dsh_runtime import DshRuntime
+from cc_remote.wrapper.dsh_management import interactive as dsh_interactive
 from cc_remote.wrapper.session_pins import SessionPinStore, SessionPinStoreError
 from cc_remote.wrapper.session_plans import (
     SessionPlanStore,
@@ -12509,7 +12510,7 @@ class WrapperMachine:
         if (cmd.type == "stop_background_agent"
                 or cmd.type == "steer" and not (self._dsh.targets(cmd) or self._antigravity.targets(cmd))
                 or cmd.type == "set_dsh_control"
-                and cmd.kind in {"terminal", "job_stop"}):
+                and dsh_interactive(cmd)):
             # Session settings must precede later prompt admission. Only
             # interactive input/cancellation bypasses the ordered mutation lane.
             self._start_interactive_control_command(cmd)

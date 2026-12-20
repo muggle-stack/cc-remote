@@ -1,0 +1,9 @@
+.dsh-continued-list { width:100%; max-height:min(36dvh,340px); overflow:auto; overscroll-behavior:contain; }
+.dsh-continued { margin:4px auto; border:1px solid var(--border); border-radius:12px; padding:10px 14px; background:var(--raised); color:var(--text); font-size:14px; overflow-wrap:anywhere; }
+.dsh-continued summary { cursor:pointer; color:var(--accent-ink); }
+.dsh-continued fieldset { margin:14px 0; padding:0; border:0; min-width:0; }
+.dsh-continued legend { font-weight:var(--font-weight-600); }
+.dsh-continued label { display:block; margin-block:8px; }
+.dsh-continued textarea { width:100%; box-sizing:border-box; border:1px solid var(--border); border-radius:8px; font-size:16px; background:var(--bg); color:inherit; padding:8px; }
+.dsh-continued button { padding:7px 12px; border:0; border-radius:8px; color:var(--accent-ink); background:var(--accent-weak); cursor:pointer; }
+.dsh-continued button:disabled { opacity:.5; }

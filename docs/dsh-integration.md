@@ -21,7 +21,9 @@ cancel an Agent. Unknown outcomes of mutations must not be retried.
 | Sessions | Current engine selector and new-chat composer, native presets and model catalog, list/search/rename/pin/archive/fork, native identity preservation |
 | History | Read-only cold pages, V4 messages and surfaces, lazy process detail and images, exact live replay and replacement boundaries |
 | Input | Text, images and files; native commands and Skills; steering, queue edits and explicit cancellation |
-| Questions | Current multi-question UI, single/multiple selection and free text, collapse/restore without answering, native cancellation and reconnect |
+| Questions | Current multi-question UI, single/multiple selection and free text, collapse/restore without answering, native cancellation, timed waits and continued answers |
+| Workspaces | Registered project order, confirmed archive of idle members, session-scoped file search and change notifications |
+| MCP | Live server state, optional connector setup, selective import, enable/disable, probe and restart |
 | Permissions | Native permissions/approval choices, exact session and event ownership, no implied approval |
 | Execution | Native model/effort/defaults, context/compaction, goals and plans; no fabricated account quota or token-budget controls |
 | Background work | Native subagent/job status in the shared background-task UI, details and supported continuation/control |
@@ -210,6 +212,35 @@ session files.
   Ongoing tasks and conversation history remain intact. A conflict or uncertain
   write stops the remaining batch, reports the confirmed deletion count, and
   persists that result without automatically replaying partial cleanup.
+- On 0.3.0-rc.4, Session tools → Presets offers a session-specific switch
+  only while the Host reports `agentPresetSelectable` and the session is idle.
+  The Wrapper checks both facts again at submission. Choosing the default
+  preset for future sessions remains a separate action.
+- Questions respect the Host's configured tool mode. Blocking timeouts close
+  the question on expiry. Timed asks can continue without a reply. Editing
+  pauses the countdown through the native hold or foreground claim. Dismissing
+  the timed sheet releases the viewer's claim. Only questions still marked
+  `continued` and without a queued reply may receive a later answer. No
+  approval can be granted by this route. The default question mode stays intact.
+- Session tools → Workspace reorders registered directories. Adding the
+  current directory is explicit. Future sessions in an exact, unique registered
+  directory use its native workspace ID. Existing sessions stay put. Bulk
+  archive revalidates the confirmed idle member set and requests each archive
+  with `stopActivity: false`. It skips busy, queued, delegated and private
+  sessions. A failure stops the batch and reports confirmed progress. Search
+  uses the selected session's root and respects Git ignore rules. Watching a
+  selected file reports changes without streaming its contents.
+- Session tools → MCP connectors shows native connection state. On installations
+  with the optional connectors bundle disabled, enablement is a separate
+  machine-wide action. Add a trusted stdio command or HTTPS endpoint
+  (HTTP is limited to loopback), or select local Codex and Claude Code entries
+  to import. The Wrapper rechecks import digests and configuration revisions.
+  Imported commands, environment, credentials and raw diagnostics stay on the
+  device. The browser can probe, restart or enable/disable a selected server.
+- These live views use bounded, per-browser subscriptions on the existing
+  private DSH read channel. Unmounting releases a subscription. An abandoned
+  browser lease expires after 50 seconds. Connection recovery resubscribes
+  views without replaying mutations.
 - Runtime settings expose only simple execution preferences from an allowlist
   of native namespaces. Writes use the observed native revision. Provider
   configuration and credential fields stay in DSH's native manager.
@@ -223,6 +254,12 @@ session files.
   retain restart-required/overridden outcomes. Native diagnostics and registry
   credentials are not forwarded. Installation/update RPCs have a bounded ten
   minute timeout and no automatic retry. Official bundles stay installation-owned.
+  Native plugin graph changes refresh the open catalog. Cancellation belongs
+  to the initiating browser and session. Preflight cancellation prevents
+  installation. After the native operation starts, DSH reports whether it can
+  still be cancelled. A compatibility exception requires explicit risk
+  acceptance for one package version and one exact runtime version. Revoking
+  an exception restores native checks. Granting one never installs a package.
   Plugin sources can be added/removed with an observed-list revision, then
   searched and installed through native market APIs. The optional native market
   bundle must be enabled; no index URL is supplied by cc-remote. Installation
@@ -270,6 +307,9 @@ session files.
   window, never stored in the recovery outbox or resent after an unknown result.
   Output is privately pushed over the existing control link, batched for xterm
   and bounded by browser render acknowledgements; there is no output polling.
+  On Agent-owned terminals, user input takes control. Passive viewing, resize
+  and terminal status reports do not. Hand-back is scoped to the current
+  attachment and may require a second confirmation for a foreground program.
 - DSH side chats are temporarily unavailable until the official API supports
   session deletion. The session menu explains this limitation; side-chat
   shortcuts and `/btw` cannot open a panel or create a fork. Wrapper also rejects
@@ -303,6 +343,7 @@ npm install --prefix /path/to/isolated/old @deepseek-ai/dsh@0.2.2-rc.1
 python -m tests.dsh_native --installation /path/to/isolated/new
 python -m tests.dsh_native --installation /path/to/isolated/old
 python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
+python -m tests.dsh_native --installation /path/to/isolated/new --controls-only
 ```
 
 **Known timing issue in 0.3.0-rc.4.** Immediately pausing and clearing a newly
@@ -324,6 +365,15 @@ conflicts. A loopback npm fixture verifies real plugin installation, version
 selection, update, and restoration after a deliberately broken package. No
 provider credentials or arbitrary provider settings are used by the probe.
 It must be run explicitly; ordinary pytest never calls a live model.
+`--controls-only` runs the newer Host with an isolated home, a two-second
+timed question fixture, a local stdio MCP server and a loopback plugin
+registry. It exercises preset selection, workspace membership, sorting and
+archive, file change delivery, connector import and control, plugin graph
+events, cancellation during a package download, version exception grant
+and revocation, Agent PTY takeover and return,
+and a late answer after automatic continuation. No production profile or
+provider credentials are used.
+
 `--recovery-only` loads the optional recovery plugin into a temporary home,
 interrupts a scripted turn, and starts a second Host in that home. It verifies
 that a stale decision is rejected and a valid decision produces exactly one

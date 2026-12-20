@@ -5,6 +5,26 @@ const harness = await createServer({ root: process.cwd(), appType: "custom", log
   server: { middlewareMode: true, watch: null } });
 try {
   const { DshApi } = await harness.ssrLoadModule("/src/dsh-api.ts");
+  const { RelayWs } = await harness.ssrLoadModule("/src/ws.ts");
+  const { retryWatch } = await harness.ssrLoadModule("/src/use-dsh-watch.ts");
+  const offline = Object.create(RelayWs.prototype);
+  offline.sendTracked = () => assert.fail("watch frames must never enter the replay queue");
+  const disconnected = new DshApi(() => offline);
+  let unavailable = 0;
+  for (let n = 0; n < 12; n++) {
+    disconnected.observe("dsh@a", '{"watch":"plugins"}', () => assert.fail(), (error: string) => {
+      assert.ok(retryWatch(error)); unavailable++;
+    });
+    disconnected.reset();
+  }
+  assert.equal(unavailable, 12);
+  for (const query of ['{"lease":"l"}', '{"lease":"l","stop":true}']) {
+    assert.equal(offline.sendReadDsh("dsh@a", "diagnostics", { query }), null);
+  }
+  for (const message of ["DSH 订阅过多，请关闭其他面板。", "无法建立 DSH 实时连接。", "无法连接本机 DSH。", "DSH 连接已变化，请重新读取版本。"]) {
+    assert.ok(retryWatch(message));
+  }
+  assert.equal(retryWatch("此功能需要新版 DSH。"), false);
   const { dshReferenceToken } = await harness.ssrLoadModule("/src/components/DshReferences.tsx");
   const { mergeDshPages } = await harness.ssrLoadModule("/src/dsh-management-pages.ts");
   const merged = mergeDshPages([
@@ -26,6 +46,20 @@ try {
   };
   let current = transport;
   const api = new DshApi(() => current);
+  let updates = 0, lost = "";
+  const stop = api.observe("dsh@a", '{"watch":"plugins"}', () => updates++, (err: string) => { lost = err; });
+  const live = { type: "dsh_read_result", sid: "dsh@a", request_id: calls.at(-1)!.id, kind: "diagnostics", has_more: true, items: [] };
+  assert.equal(api.accept({ ...live, sid: "dsh@b" }), false);
+  api.accept(live);
+  api.accept(live);
+  assert.equal(updates, 2);
+  stop();
+  assert.equal(api.accept({ ...live, request_id: calls.at(-1)!.id, has_more: false, error: "连接已切换" }), true);
+  assert.equal(api.accept(live), false);
+  assert.equal(lost, "");
+  api.observe("dsh@a", '{"watch":"plugins"}', () => updates++, (err: string) => { lost = err; });
+  api.reset();
+  assert.equal(lost, "连接已切换");
   let terminalFrames = 0, terminalLost = 0;
   const unwatch = api.watchTerminal("dsh@a", "lease", () => terminalFrames++, () => terminalLost++);
   assert.equal(api.accept({ type: "dsh_read_result", sid: "dsh@b", request_id: "lease", kind: "terminal_output", items: [] }), false);

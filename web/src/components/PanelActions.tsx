@@ -50,13 +50,16 @@ export function PanelRowMenu({ label, disabled, items, className = "" }: {
     const focusFirst = () => [...(root.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])]
       .find(button => button.getClientRects().length)?.focus({ preventScroll: true });
     focusFirst();
-    const resize = new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && root.current?.contains(active) && !active.getClientRects().length) focusFirst();
-    });
     const menu = root.current?.querySelector<HTMLElement>('[role="menu"]');
+    let lastFocused = document.activeElement;
+    const resize = new ResizeObserver(() => {
+      // A container query can hide the focused item and reset focus to body before this callback.
+      const active = document.activeElement === document.body ? lastFocused : document.activeElement;
+      if (active && menu?.contains(active) && !active.getClientRects().length) focusFirst();
+    });
     if (menu) resize.observe(menu);
     const outside = (event: PointerEvent | FocusEvent) => {
+      if (event.type === "focusin") lastFocused = document.activeElement;
       if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
     };
     document.addEventListener("pointerdown", outside);

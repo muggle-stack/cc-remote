@@ -332,6 +332,7 @@ const PinnedTurnsPanel = lazy(() => import("./components/PinnedTurnsPanel").then
 
 const ENGINE_KEY = "cc_remote_engine";  // which backend the NEXT new session uses
 const MACHINE_KEY = "cc_remote_machine";
+const DshQuestions = lazy(() => import("./components/DshQuestions"));
 const DshGoalPanel = lazy(() => import("./components/DshGoalPanel"));
 const GoalPanel = lazy(() => import("./components/GoalPanel").then(
   ({ GoalPanel: Panel }) => ({ default: Panel }),
@@ -7717,6 +7718,9 @@ export default function App() {
                 }} />}
             </Suspense>
 
+            {focusedEngine === "dsh" && focusedSid && !archivedBrowse && !rt.pendingQuestion && (
+              <Suspense fallback={null}><DshQuestions key={focusedComposerDraftKey} sid={focusedSid} api={dshApi} /></Suspense>
+            )}
             {rt.pendingQuestion && !activeBtwQuestionVisible && (
               <Suspense fallback={<div className="scrim show" role="dialog"
                 aria-label="正在加载操作确认" aria-busy="true" />}>
@@ -7725,6 +7729,8 @@ export default function App() {
                 draft={{ key: JSON.stringify([focusedComposerDraftKey, rt.pendingQuestion.ask_id]),
                   store: questionDraftsRef.current }}
                 engine={focusedEngine}
+                timerTarget={focusedEngine === "dsh" && focusedSid
+                  ? { sid: focusedSid, ask: rt.pendingQuestion.ask_id, api: dshApi } : undefined}
                 modelFallback={rt.pendingQuestion.model_fallback}
                 sessionLabel={focusedSession?.summary
                   ? `${focusedSession.summary} · ${focusedNativeSessionId?.slice(0, 8) ?? ""}`

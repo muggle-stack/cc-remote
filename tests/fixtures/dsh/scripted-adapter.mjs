@@ -55,6 +55,13 @@ class ScriptedAdapter extends LlmAdapter {
         return;
       }
     }
+    if (!answered && input === 'compatibility:agent-terminal') {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'fixture-shell', name: 'terminal_open',
+        arguments: JSON.stringify({ type: 'shell', name: 'Offline agent terminal' }) } };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
     if (!answered && input === 'compatibility:patch') {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' };
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'fixture-patch', name: 'apply_patch',

@@ -7,23 +7,34 @@ _OPEN = re.compile(r"^( {0,3})((?:[-+*]|[0-9]{1,9}[.)]) {1,4})?(`{3,}|~{3,})(.*)
 _CARD = re.compile(r"action-card(?![\w-])", re.ASCII | re.IGNORECASE)
 
 
-def stream_text(pending, index, text):
+# Even the list marker before a fenced block may arrive in a separate token.
+_PARTIAL = re.compile(r"^ {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)]) {0,4})?(?:`{1,2}|~{1,2})?$|^ {0,3}[0-9]{1,9}$")
+
+
+def stream_text(pending, index, text, prior=""):
     # A code-fence header can span many tokens. Delay a possible card until the
     # durable message arrives: its replacement restores unrecognized Markdown.
     if index in pending and pending[index] is None:
         return ""
-    text = pending.pop(index, "") + text
-    if "`" not in text and "~" not in text:
+    prefix = pending.pop(index, "")
+    start = len(prior) - len(prefix)
+    line_start = start <= 0 or prior[start - 1] in "\r\n"
+    text = prefix + text
+    if not line_start and "\r" not in text and "\n" not in text:
         return text
     offset = 0
     for line in text.splitlines(keepends=True):
+        if not line_start:
+            line_start = True
+            offset += len(line)
+            continue
         stripped = line.rstrip("\r\n")
         match = _OPEN.match(stripped)
         if match and _CARD.match(match[4].strip()):
             pending[index] = None
             return text[:offset]
         if line == stripped and ((match and "action-card".startswith(match[4].strip().lower()))
-                                 or stripped.strip() in {"`", "``", "~", "~~"}):
+                                 or _PARTIAL.fullmatch(stripped)):
             pending[index] = line
             return text[:offset]
         offset += len(line)

@@ -46,12 +46,15 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
   const commands: Record<string, unknown>[] = [];
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
   let archived = false;
   let terminalClosed = false;
+  let installing: unknown;
+  const agent = { origin: "agent", control: "user" };
+  const agentRow = { id: "pty", title: "zsh", state: "running", data: agent };
   let currentGoal = nativeState.goal;
   let recommendationDismissed = false;
   let cleanupCount = 8;
@@ -160,6 +163,50 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
               result: { content: "Presented", is_error: false }, done: true }] : []),
             { kind: "text", message_id: modern ? "dsh-step-3-2-final" : "answer", text: features ? "[项目目录](/tmp/dsh-test/dir) 和 [文件行号](/tmp/dsh-test/README.md:7)" : "DSH 已准备好。", channel: "final", done: true },
           ] }], ...historyPagination });
+      if (controls && cmd.type === "read_dsh") {
+        const query = String(cmd.query ?? "").startsWith("{") ? JSON.parse(String(cmd.query)) : {};
+        const frames: Record<string, unknown[]> = {
+          mcp: [{ id: "demo", title: "demo", state: "connected", controllable: true }],
+          connectors: [{ id: "revision", data: { revision: "r1" } }, { id: "d1", title: "demo", state: "on", controllable: true }],
+          plugins: [{ id: "plugins", state: "baseline" }],
+          terminals: [agentRow],
+          files: [{ id: "file", state: "ready" }],
+          answers: [{ id: "late", state: "continued", data: { generation: "peer", questions: [
+            { question: "选择归档格式", multi: false, options: ["zip", "tar"] }] } }],
+          question: [{ id: "clock", state: "continue", data: { ms: 30000 } }],
+        };
+        const panels: Record<string, unknown[]> = {
+          workspaces: ["Alpha", "Beta"].map(title => ({ id: title, title, state: "workspace",
+            data: { generation: "peer", order: "order", revision: "idle", count: 4, eligible: 2, includes_current: title === "Alpha" } })),
+          files: [{ id: "f", title: "test.md", path: "src/test.md", state: "file" }],
+          "mcp-import": [{ id: "c1", title: "local", state: "codex", controllable: true, data: { generation: "peer", digest: "d" } }],
+          exemptions: [{ id: "e", title: "example@1.0", detail: "0.3.0-rc.4" }],
+        };
+        const items = query.watch ? frames[query.watch] : query.panel ? panels[query.panel] :
+          cmd.kind === "terminals" ? [agentRow] : cmd.kind === "presets" ? ["standard", "chat"].map(id =>
+            ({ id, title: id, state: "available", data: { current: "standard", selectable: true, generation: "peer" } })) : undefined;
+        if (items || query.lease) {
+          emit({ type: "dsh_read_result", sid, request_id: cmd.cmd_id, kind: cmd.kind,
+            has_more: !!query.watch, items: items ?? [] });
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+      }
+      if (controls && cmd.type === "set_dsh_control") {
+        const body = JSON.parse(String(cmd.value));
+        if (body.action === "hand_back" && !body.confirmed) {
+          emit({ type: "dsh_command_result", sid, request_id: cmd.cmd_id, status: "success", text: "needs-confirmation" });
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+        if (body.action === "bundle_install") {
+          installing = cmd.cmd_id;
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+        if (body.action === "bundle_cancel")
+          emit({ type: "dsh_command_result", sid, request_id: installing, status: "error", text: "已取消安装" });
+      }
       if (cmd.type === "set_dsh_control" && cmd.kind === "terminal" && JSON.parse(String(cmd.value)).action === "input") {
         setTimeout(() => emit({ type: "dsh_command_result", sid: cmd.sid, request_id: cmd.cmd_id, status: "success", text: "" }), 350);
         return;
@@ -1886,7 +1933,12 @@ test("DSH terminal toolbar follows the panel width and keeps its actions on one 
   await panel.evaluate(element => { (element as HTMLElement).style.width = "360px"; });
   await more.click();
   await expect(panel.getByRole("menuitem", { name: isMobile ? "复制终端文字" : "重新连接", exact: true })).toBeFocused();
-  await panel.evaluate(element => { (element as HTMLElement).style.width = "760px"; });
+  await panel.evaluate(element => {
+    const focused = document.activeElement;
+    (element as HTMLElement).style.width = "760px";
+    // Browsers may drop focus on a hidden item before the resize observer runs.
+    if (focused instanceof HTMLElement && !focused.getClientRects().length) focused.blur();
+  });
   await expect(panel.getByRole("menuitem", { name: isMobile ? "复制终端文字" : "关闭终端", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
 });
@@ -2509,7 +2561,7 @@ test("DSH Git plugin updates use a configured market pin on mobile and desktop",
   await expect(row.getByText(/同一 Git 仓库/)).toBeVisible();
   await row.getByRole("button", { name: "更新到所选版本" }).click();
   await expect.poll(() => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)))).toEqual([
-    { action: "bundle_update", name: "git-extension", version: "1.3.0", git: true, source: "source", revision: "pin-1" },
+    { action: "bundle_update", operation: expect.stringMatching(/^[a-z0-9-]{8,80}$/i), name: "git-extension", version: "1.3.0", git: true, source: "source", revision: "pin-1" },
   ]);
 });
 
@@ -2710,6 +2762,18 @@ test("DSH Host reminders follow visible native turns and restart decisions never
   await expect(card.locator(".completed")).toHaveText("未读");
 });
 
+test("DSH failed history with no output steps acknowledges the native turn number", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true }));
+  const relay = await mockDshRelay(page, { modern: true, commandSuccess: true, features: true });
+  const prompt = "未输出正文的失败回合";
+  relay.setHistory([{ id: "native-prompt", prompt, done: true, dshTurn: 3, error: "请求失败",
+    forkPointId: "dsh-seq-751", blocks: [] }]);
+  await page.goto("/");
+  await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+  await expect.poll(() => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value))))
+    .toEqual([{ action: "session_read", mark: "acknowledge", generation: "peer", throughTurn: 3 }]);
+});
+
 test("DSH Host team board, model selector and Git index configuration", async ({ page }) => {
   const relay = await openDsh(page, { modern: true, commandSuccess: true, features: true, product: true });
   await openDshTools(page);
@@ -2738,4 +2802,129 @@ test("DSH Host team board, model selector and Git index configuration", async ({
   expect(writes).toContainEqual({ action: "team_enabled", enabled: true, generation: "peer" });
   expect(writes).toContainEqual({ action: "child_model", child: "dsh@child", generation: "peer", model: "dsh:deepseek-official:deepseek-flash", effort: "off" });
   expect(writes).toContainEqual({ action: "market_source_add", url: "https://example.test/plugins.git", revision: "sources-1", git: true, path: "market/index.json", ref: "stable" });
+});
+
+const controlsOptions = { features: true, commandSuccess: true, controls: true };
+
+function controlsOf(relay: Awaited<ReturnType<typeof openDsh>>, kind = "manage") {
+  return relay.commands.filter(c => c.type === "set_dsh_control" && c.kind === kind).map(c => JSON.parse(String(c.value)));
+}
+
+test("DSH controls answer continued calls and pause the active question on edit", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await page.getByText("代理已继续 · 补充回答").click();
+  const send = page.getByRole("button", { name: "提交补答" });
+  await expect(send).toBeDisabled();
+  await page.getByLabel("zip", { exact: true }).check();
+  await send.click();
+  await expect(send).toHaveCount(0);
+  expect(controlsOf(relay)).toEqual([{ action: "question_answer", id: "late", generation: "peer", answers: [["zip"]] }]);
+  const ask = { question: "选择测试范围", options: [{ label: "全部验证", ds: "运行测试" }], allow_text: true };
+  relay.emit({ type: "ask_user", sid, ask_id: "timed", ...ask, questions: [ask] });
+  await expect(page.getByText(/秒后继续，可补答/)).toBeVisible();
+  const lease = relay.commands.find(c => String(c.query).includes('"watch":"question"'))!.cmd_id;
+  await page.locator(".question-batch .sheet-scroll").evaluate(async el => {
+    el.style.maxHeight = "32px";
+    el.scrollTop = 20;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    el.style.removeProperty("max-height");
+  });
+  expect(controlsOf(relay).filter(c => c.action === "question_hold")).toHaveLength(0);
+  await page.getByText("全部验证", { exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toEqual({ action: "question_hold", ask: "timed" });
+  await page.locator(".question-batch .qa-collapse").click();
+  await expect(page.getByRole("dialog", { name: "操作确认" })).toBeHidden();
+  expect(relay.commands.filter(c => String(c.query).includes(String(lease)) && String(c.query).includes('"stop":true'))).toEqual([]);
+});
+
+test("DSH controls switch presets, confirm archive and follow one selected file", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "预设");
+  await page.getByRole("button", { name: "切换当前会话" }).click();
+  await expect.poll(() => controlsOf(relay)).toEqual([{ action: "preset_select", id: "chat", current: "standard", generation: "peer" }]);
+  await selectDshTool(page, "工作区");
+  await page.getByRole("button", { name: "下移" }).first().click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "workspace_move", id: "Alpha", step: 1 });
+  await page.getByRole("button", { name: "归档空闲会话" }).first().click();
+  await expect(page.getByText(/中的 2 个空闲会话。其.*包括当前会话/)).toBeVisible();
+  expect(controlsOf(relay)).toHaveLength(2);
+  await page.getByRole("button", { name: "确认归档" }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "workspace_archive", id: "Alpha", revision: "idle", confirm: true });
+  await page.getByRole("button", { name: "搜索文件", exact: true }).click();
+  await page.getByLabel("搜索工作区文件").fill("test");
+  await page.getByLabel("搜索工作区文件").press("Enter");
+  await page.getByRole("button", { name: "监听变化" }).click();
+  await expect(page.getByText("正在监听", { exact: true })).toBeVisible();
+  const watch = relay.commands.find(c => String(c.query).includes('"watch":"files"'))!;
+  relay.emit({ type: "dsh_read_result", sid, kind: "diagnostics", request_id: watch.cmd_id,
+    has_more: true, items: [{ id: "file", state: "change" }] });
+  await expect(page.getByText(/文件已更新/)).toBeVisible();
+  await page.getByRole("button", { name: "停止监听" }).click();
+  await expect.poll(() => relay.commands.some(c => c.query === JSON.stringify({ lease: watch.cmd_id, stop: true }))).toBe(true);
+});
+
+test("DSH controls manage MCP and import only selected digests", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "MCP 连接器");
+  await page.getByRole("button", { name: "检测连接" }).click();
+  await expect.poll(() => controlsOf(relay)).toEqual([{ action: "mcp_probe", name: "demo" }]);
+  await page.getByRole("button", { name: "导入", exact: true }).click();
+  await page.getByRole("checkbox", { name: /local/ }).check();
+  await page.getByRole("button", { name: "导入所选" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toEqual({ action: "mcp_import", generation: "peer", picks: [{ id: "c1", digest: "d" }] });
+  await page.getByRole("button", { name: "添加服务器" }).click();
+  await page.getByLabel("名称", { exact: true }).fill("demo-more");
+  await page.getByLabel("服务器地址").fill("https://test.invalid/mcp");
+  await page.getByRole("button", { name: "添加并启用" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "mcp_add", revision: "r1", transport: "streamable-http", name: "demo-more" });
+});
+
+test("DSH stdio arguments preserve spaces and remove line delimiters", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "MCP 连接器");
+  await page.getByRole("button", { name: "添加服务器" }).click();
+  await page.getByLabel("名称", { exact: true }).fill("stdio-demo");
+  await page.getByLabel("连接方式").selectOption("local");
+  await page.getByLabel("启动命令").fill("node");
+  await page.getByLabel("参数，每行一个").fill("-y\r\n\r\nfolder with spaces\n--stdio");
+  await page.getByRole("button", { name: "添加并启用" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({
+    action: "mcp_add", transport: "stdio", args: ["-y", "folder with spaces", "--stdio"],
+  });
+});
+
+test("DSH controls cancel one install and revoke an exact exemption", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page); await selectDshTool(page, "插件");
+  await page.getByRole("button", { name: "添加插件包" }).click();
+  await page.getByLabel("从包名或路径安装").fill("@example/fixture");
+  await page.getByRole("button", { name: "安装", exact: true }).first().click();
+  await page.getByRole("button", { name: "取消安装" }).click();
+  await expect.poll(() => controlsOf(relay)).toHaveLength(2);
+  const [start, cancel] = controlsOf(relay);
+  expect(start.operation).toBeTruthy();
+  expect(cancel).toEqual({ action: "bundle_cancel", operation: start.operation });
+  await page.getByText("版本兼容性例外").click();
+  await page.getByRole("button", { name: "取消例外" }).click();
+  await page.getByRole("button", { name: "确认取消例外" }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "exemption", package: "example@1.0", enabled: false });
+});
+
+test("DSH controls confirm an agent terminal handback on the current lease", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page); await selectDshTool(page, "终端");
+  await page.getByRole("button", { name: "选择终端", exact: true }).click();
+  await page.getByRole("dialog", { name: "选择终端", exact: true }).getByRole("button", { name: /zsh/ }).click();
+  await page.getByRole("button", { name: "交还代理" }).click();
+  await page.getByRole("button", { name: "确认交还" }).click();
+  const commands = () => controlsOf(relay, "terminal");
+  const lease = commands().find(c => c.action === "attach").lease;
+  await expect.poll(() => commands().filter(c => c.action === "hand_back")).toEqual(
+    [false, true].map(confirmed => ({ action: "hand_back", lease, id: "pty", confirmed })));
 });

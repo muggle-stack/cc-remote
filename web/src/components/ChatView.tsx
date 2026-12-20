@@ -387,9 +387,14 @@ type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
 // The browser chains scrolling to the transcript at an activity's edges.
 // Inside the group, leave history paging and the transcript's follow state alone.
 function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
-  const body = target instanceof Element && target.closest(".dsh-activity-body");
-  if (!body || !deltaY) return false;
-  return deltaY < 0 ? body.scrollTop > 1 : body.scrollTop + body.clientHeight < body.scrollHeight - 1;
+  const selector = ".dsh-command-output, .dsh-activity-body";
+  let body = target instanceof Element ? target.closest(selector) : null;
+  while (body) {
+    const end = body.scrollHeight - body.clientHeight;
+    if (end > 0 && (!deltaY || (deltaY < 0 ? body.scrollTop > 0 : body.scrollTop < end))) return true;
+    body = body.parentElement?.closest(selector) ?? null;
+  }
+  return false;
 }
 
 function readScrollMetrics(el: HTMLDivElement): ScrollMetrics {
@@ -3363,6 +3368,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   };
 
   const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    if (engine === "dsh" && scrollsWithinActivity(event.target, 0)) return;
     clearTouchEndListener();
     navigationVerticalTouchRef.current = false;
     const interruptedPage = touchMomentumActiveRef.current && isIOS()

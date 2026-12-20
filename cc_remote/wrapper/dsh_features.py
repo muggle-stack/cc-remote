@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -15,6 +16,7 @@ from cc_remote.wrapper.dsh_card_blocks import card_answer
 from cc_remote.wrapper import dsh_management, dsh_recommendations, dsh_team
 from cc_remote.wrapper.dsh_terminal import DshTerminals
 from cc_remote.wrapper.dsh_activity import DshActivity
+from cc_remote.wrapper.dsh_watch import DshWatch
 
 EXPORT_LIMIT = 128 * 1024 * 1024
 CHUNK_SIZE = 256 * 1024
@@ -25,6 +27,9 @@ class DshFeatures:
         self.runtime = runtime
         self.terminals = DshTerminals(runtime)
         self.activity = DshActivity(runtime)
+        self.watch = DshWatch(runtime)
+        self.workspace_lock = asyncio.Lock()
+        self.installations = {}
         self.exports: dict[str, tuple[str, str, str, int, float]] = {}
         self.export_lock = asyncio.Lock()
         self.sources_lock = asyncio.Lock()
@@ -84,7 +89,7 @@ class DshFeatures:
                 response.items = [DshItem(id=row["sessionId"], sid=wire_session_id(row["sessionId"]),
                     title=str(sessions.get(row["sessionId"], {}).get("projections", {}).get("values", {}).get("title") or row["sessionId"])[:2048],
                     detail=row.get("snippet", "")[:65536]) for row in result.get("items", [])[:20]
-                    if sessions.get(row["sessionId"], {}).get("origin") not in ("side", "subagent")
+                    if row["sessionId"] in sessions and sessions[row["sessionId"]].get("origin") not in ("side", "subagent")
                     and wire_session_id(row["sessionId"]) not in self.runtime.sidechats.check()]
                 response.has_more = bool(result.get("hasMore"))
             elif cmd.kind == "references":
@@ -109,7 +114,7 @@ class DshFeatures:
                             response.items.append(DshItem(id="file-" + str(len(response.items)), title=path[:2048],
                                 path=path, state=row["kind"], mention=path_mention(path, row["kind"] == "directory")))
                         else:
-                            if (sessions.get(row["sessionId"], {}).get("origin") in ("side", "subagent")
+                            if (row["sessionId"] not in sessions or sessions[row["sessionId"]].get("origin") in ("side", "subagent")
                                     or wire_session_id(row["sessionId"]) in self.runtime.sidechats.check()):
                                 continue
                             response.items.append(DshItem(id=row["sessionId"], title=row["label"][:2048],
@@ -177,6 +182,9 @@ class DshFeatures:
                                 detail=value[:65536], state="message"))
                     response.has_more = bool(snapshot.get("hasMore"))
                     response.next_seq = records[0]["event"]["seq"] if records and response.has_more else None
+            elif cmd.kind == "diagnostics" and cmd.query.startswith("{"):
+                if await self.watch.request(cmd, json.loads(cmd.query)):
+                    return
             elif cmd.kind == "diagnostics" and cmd.query == "session-activity":
                 response.items = await self.activity.read(cmd, response)
             elif cmd.kind == "diagnostics":
@@ -201,7 +209,7 @@ class DshFeatures:
             response.error, response.available = "读取 DSH 数据超时，请稍后重试。", False
         except DshError as exc:
             response.error, response.available = str(exc)[:512], False
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, AttributeError, RecursionError, ValueError):
             response.error, response.available = "DSH 返回的数据不完整，请重试。", False
         await self.runtime.machine.transport.send(response)
         return response
@@ -234,6 +242,9 @@ class DshFeatures:
         except DshError as exc:
             result.status = "unknown" if exc.outcome_unknown else "error"
             result.text = str(exc)
+        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, IndexError, OverflowError):
+            result.status = "unknown"
+            result.text = "DSH 操作结果未确认，请刷新核实。"
         await self.runtime.machine.transport.send(result)
         return result
 
@@ -363,6 +374,7 @@ class DshFeatures:
 
     async def close(self):
         self.closed = True
+        await self.watch.close()
         await self.activity.close()
         await self.terminals.close()
         tasks = [entry[2] for entry in self.inflight.values()]

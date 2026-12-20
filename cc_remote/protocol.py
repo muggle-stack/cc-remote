@@ -3090,6 +3090,7 @@ class ConversationTurn(BaseModel):
     ts: Optional[int] = Field(default=None, ge=0)
     doneTs: Optional[int] = Field(default=None, ge=0)
     durationMs: Optional[int] = Field(default=None, ge=0)
+    dshTurn: Optional[int] = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     tokenUsage: Optional[TokenUsage] = None
     # Detail size and process visibility are deliberately separate. A deferred
     # payload may contain only a truncated prompt/final answer (or an image),

@@ -1,4 +1,7 @@
 """Version selection and updates through the native plugin manager."""
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from uuid import uuid4
 import json
 import hashlib
 import re
@@ -6,6 +9,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from cc_remote.protocol import DshItem
 from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_watch import current_host
 
 
 def source_id(row):
@@ -236,10 +240,15 @@ async def read(client, cmd):
     return [DshItem(id=row["version"], title=row["version"],
         state="compatible" if row.get("bundle") and not row.get("incompatible") else "incompatible",
         data={key: row[key] for key in ("version", "tags", "prerelease", "publishedAt") if key in row} |
-             {"deprecated": bool(row.get("deprecated"))}) for row in value.get("versions", [])[:128]]
+             {"deprecated": bool(row.get("deprecated")),
+              **({"exemption": row["incompatible"]["runtimeVersion"]}
+                 if row.get("bundle") and isinstance(row.get("incompatible"), dict)
+                 and row["incompatible"].get("runtimeVersion") == TESTED_DSH_VERSION
+                 and row["incompatible"].get("name") == query.get("name")
+                 and row["incompatible"].get("version") == row["version"] else {})}) for row in value.get("versions", [])[:128]]
 
 
-async def update(client, body, request_id):
+async def update(client, body, request_id, *, install=None):
     name, version = body.get("name"), body.get("version")
     if not isinstance(version, str) or not version or len(version) > 128:
         raise DshError("invalid_control", "请选择插件版本。")
@@ -257,7 +266,7 @@ async def update(client, body, request_id):
             raise DshError("plugin_version", "这个版本不可用或与当前 DSH 不兼容，请重新读取版本。")
         options = {"registry": value["registry"]}
     outcome = await client.rpc("pluginManager/updateBundle", {"name": name, "version": version,
-        "options": {"requestId": request_id, **options}})
+        "options": {"requestId": request_id, **options}}, **(install.start() if install else {}))
     result = outcome.get("result", {})
     application = result.get("application")
     if application in {"failed", "cancelled"}:
@@ -282,3 +291,91 @@ def result_text(application, *, update=False):
         raise DshError("plugin_result", "插件操作未确认成功，请刷新原生插件状态。",
                        outcome_unknown=application not in {"failed", "cancelled"})
     return messages[application]
+
+
+@dataclass
+class Installation:
+    request_id: str
+    generation: str | None
+    started: bool = False
+    cancelled: bool = False
+
+    def start(self):
+        if self.cancelled:
+            raise DshError("cancelled", "已取消安装。")
+        self.started = True
+        return {"generation": self.generation} if self.generation else {}
+
+
+@asynccontextmanager
+async def installation(runtime, cmd, token):
+    if not token:
+        yield Installation(cmd.cmd_id, None)
+        return
+    if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9-]{8,80}", token):
+        raise DshError("invalid", "安装请求无效。")
+    key = cmd.client_id, cmd.sid, token
+    active = runtime.features.installations
+    if key in active:
+        raise DshError("duplicate", "此安装已在运行。")
+    # The native install registry is global. Never share a caller-provided
+    # command id across different owners or reuse it after a reconnect.
+    install = Installation(uuid4().hex, getattr(runtime.client, "generation", None))
+    active[key] = install
+    try:
+        yield install
+    finally:
+        active.pop(key, None)
+
+
+async def cancel(runtime, cmd, body):
+    operation = body.get("operation")
+    if not isinstance(operation, str):
+        raise DshError("invalid", "安装请求无效。")
+    key = cmd.client_id, cmd.sid, operation
+    entry = runtime.features.installations.get(key)
+    if not entry:
+        raise DshError("not_running", "当前没有可取消的安装。")
+    if not entry.started:
+        entry.cancelled = True
+        return "已取消安装，未开始写入。"
+    result = await runtime.client.rpc("pluginManager/cancelInstall", {"requestId": entry.request_id},
+                                      generation=entry.generation)
+    if result.get("status") != "cancelled":
+        raise DshError("too_late", "未能取消，请等待原安装结果。")
+    return "已请求取消，正在核对安装结果。"
+
+
+async def exemptions(client):
+    generation = await current_host(client)
+    result = await client.rpc("pluginManager/listVersionExemptions", generation=generation)
+    return [DshItem(id=hashlib.sha256(f"{pkg}@{version}".encode()).hexdigest(), title=pkg,
+                    detail=version, state="exemption") for pkg, versions in result["exemptions"].items()
+            for version in versions][:256]
+
+
+async def change_exemption(client, body):
+    generation = await current_host(client)
+    package = body.get("package")
+    version = body.get("runtime")
+    enabled = body.get("enabled")
+    if type(enabled) is not bool or not isinstance(package, str) or not isinstance(version, str):
+        raise DshError("invalid", "请指定确切的插件和 DSH 版本。")
+    args = {"packageVersion": package, "runtimeVersion": version, "enabled": enabled}
+    if enabled:
+        name, _, target = package.rpartition("@")
+        if version != TESTED_DSH_VERSION or body.get("acceptRisk") is not True or not name or not target:
+            raise DshError("invalid", "未确认此插件版本的兼容性风险。")
+        listing = await versions(client, name)
+        def matches(row):
+            problem = row.get("incompatible")
+            return (row.get("bundle") and row["version"] == target and isinstance(problem, dict)
+                    and problem.get("name") == name and problem.get("version") == target
+                    and problem.get("runtimeVersion") == version)
+        if not any(matches(row) for row in listing["versions"]):
+            raise DshError("invalid", "插件版本已变化，请重新检查。")
+        args["acceptRisk"] = True
+    elif not any(r.title == package and r.detail == version for r in await exemptions(client)):
+        raise DshError("invalid", "兼容性例外已变化，请刷新。")
+    result = await client.rpc("pluginManager/setVersionExemption", args, generation=generation)
+    return result_text(result.get("application"))

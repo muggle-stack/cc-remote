@@ -23,6 +23,7 @@ from uuid import uuid4
 
 import httpx
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from cc_remote.log import logger
 
@@ -35,10 +36,14 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # the shared byte budget remains the hard memory boundary for every subscription.
 MAX_STREAM_ITEMS = 4096
 MAX_STREAMS = 64
+# Leave room for session/follow, session/control and the Host event stream.
+PANEL_STREAM_LIMIT = MAX_STREAMS - 8
 log = logger("dsh_client")
 _SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,123}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 READ_ENDPOINTS = frozenset({
+    "agentPresets/composed", "connectors/scanImports", "pluginManager/listVersionExemptions",
+    "workspaceFiles/search", "workspaceFiles/stat",
     "pluginMarket/listIndexes", "pluginMarket/search", "pluginMarket/readEntryDetail",
     "session/list", "session/search", "session/modelCatalog", "models/catalog", "session/page",
     "session/projections", "session/events", "session/state", "session/attachment", "agentPresets/list",
@@ -47,6 +52,10 @@ READ_ENDPOINTS = frozenset({
     "terminal/list", "terminal/environment", "terminal/shells", "schedule/catalog", "schedule/history", "schedule/deliveryLimits", "settings/describe", "agentPresets/read", "pluginManager/listBundles", "pluginManager/inspect", "pluginManager/listVersions", "pluginManager/readBundleDetail",
 })
 WRITE_ENDPOINTS = frozenset({
+    "terminal/handBack", "userQuestions/holdTimeout", "userQuestions/answer", "agentPresets/select",
+    "connectors/importServers", "connectors/saveServer", "connectors/setServerEnabled",
+    "mcpManager/probe", "mcpManager/restart", "pluginManager/cancelInstall",
+    "pluginManager/setVersionExemption", "workspace/insertBefore", "workspace/create",
     "sessionStatus/mark", "sessionAutoResume/decide", "agentTeams/setEnabled", "subagents/selectModelByUser",
     "pluginMarket/setIndexes", "schedule/deleteInactive", "actionCards/act",
     "session/create", "session/prompt", "session/cancel", "session/updateQueue",
@@ -58,7 +67,9 @@ WRITE_ENDPOINTS = frozenset({
     "terminal/create", "terminal/rename", "terminal/close", "schedule/create", "schedule/edit", "schedule/run", "settings/update", "settings/mutate", "pluginManager/installBundle", "pluginManager/updateBundle", "pluginManager/setBundleEnabled", "pluginManager/removeBundle",
 })
 STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events",
-                              "sessionStatus/follow", "sessionAutoResume/watch"})
+                              "terminal/watch", "userQuestions/watchTimeout", "userQuestions/attachWait",
+                              "pluginEvents/follow", "connectors/watchServers", "mcpManager/watch",
+                              "workspaceFiles/changes", "sessionStatus/follow", "sessionAutoResume/watch"})
 
 
 class DshError(RuntimeError):
@@ -274,7 +285,8 @@ class DshClient:
         try:
             # Package operations can include a native download/build/restore. A
             # timeout is still an unknown outcome and must never trigger replay.
-            timeout = 600 if endpoint in {"pluginManager/installBundle", "pluginManager/updateBundle"} else 30
+            timeout = 600 if endpoint in {"pluginManager/installBundle", "pluginManager/updateBundle",
+                                         "pluginManager/cancelInstall"} else 30
             async with asyncio.timeout(timeout), peer.http.stream("POST", "/api/" + endpoint, json=envelope,
                                         timeout=httpx.Timeout(timeout, connect=5)) as response:
                 if response.status_code in {401, 403}:
@@ -358,7 +370,8 @@ class DshClient:
         if endpoint not in STREAM_ENDPOINTS:
             raise DshError("unsupported", "此 DSH 订阅尚未适配。")
         peer = await self._connection()
-        if len(peer.streams) >= MAX_STREAMS:
+        core = endpoint == "$events" or endpoint.startswith("session/") or endpoint == "workspace/follow"
+        if len(peer.streams) >= (MAX_STREAMS if core else PANEL_STREAM_LIMIT):
             raise DshError("stream_limit", "DSH 订阅数量已达上限。")
         stream_id = uuid4().hex
         queue: asyncio.Queue = asyncio.Queue(MAX_STREAM_ITEMS)
@@ -385,6 +398,8 @@ class DshClient:
                     terminal = True
                     raise value
                 yield value
+        except (ConnectionClosed, OSError):
+            raise DshError("disconnected", "DSH 实时连接中断，正在等待重新连接。") from None
         finally:
             peer.streams.pop(stream_id, None)
             while not queue.empty():
@@ -413,7 +428,7 @@ class DshClient:
         native = native_session_id(sid)
         if native not in peer.session_privacy:
             await self.list_sessions()
-        if peer is not self._peer or peer.session_privacy.get(native):
+        if peer is not self._peer or peer.session_privacy.get(native) is not False:
             raise DshError("private_session", "请在 DSH 中打开原生侧聊。")
 
     async def list_subagents(self, parent):
@@ -518,6 +533,8 @@ class DshClient:
         if first_turn_seq is not None and page["records"]:
             page["hasMore"] = page["hasMore"] and page["records"][0]["event"]["seq"] > first_turn_seq
             return {**page, "cursor": cursor, "projections": baseline}
+        descriptor = baseline["values"]["subagent"].get("seq") if address["kind"] == "subagent" else None
+        boundary = descriptor if type(descriptor) is int and descriptor >= 0 else -1
         if page["hasMore"]:
             if not page["records"]:
                 raise DshError("invalid_history", "DSH 历史分页未前进。")
@@ -529,10 +546,11 @@ class DshClient:
                 scanned_bytes += len(json.dumps(older).encode())
                 if scanned_records > 40000 or scanned_bytes > MAX_RESPONSE_BYTES:
                     raise DshError("history_too_large", "DSH 历史读取超过安全上限，请使用原生导出。")
-                if any(row["event"]["type"] in {"turn/start", "turn/end", "assistant/message"}
+                if any(row["event"]["seq"] > boundary
+                       and row["event"]["type"] in {"turn/start", "turn/end", "assistant/message"}
                        for row in older["records"]):
                     break
-                if not older["hasMore"]:
+                if not older["hasMore"] or any(row["event"]["seq"] <= boundary for row in older["records"]):
                     page = {**page, "hasMore": False}
                     break
                 if not older["records"]:
@@ -541,11 +559,10 @@ class DshClient:
         if address["kind"] == "subagent":
             # A fork inherits its parent's log. Never label those questions as
             # the child's task. The Host binds this descriptor to the child.
-            descriptor = baseline["values"]["subagent"].get("seq")
-            if type(descriptor) is int and descriptor >= 0:
-                records = [row for row in page["records"] if row["event"]["seq"] >= descriptor]
+            if boundary >= 0:
+                records = [row for row in page["records"] if row["event"]["seq"] >= boundary]
                 page = {**page, "records": records, "hasMore": bool(
-                    page["hasMore"] and records and records[0]["event"]["seq"] > descriptor + 1)}
+                    page["hasMore"] and records and records[0]["event"]["seq"] > boundary + 1)}
         return {**page, "cursor": cursor, "projections": baseline,
                 **({"delegated_by": address["parentSessionId"]} if address["kind"] == "subagent" else {}),
                 **({"commands": metadata["commands"]} if commands else {}),
@@ -603,7 +620,11 @@ class DshClient:
             if not isinstance(value, dict):
                 raise ValueError
             return value
-        except (httpx.HTTPError, ValueError):
+        except DshError:
+            raise
+        except (httpx.HTTPError, ValueError, RuntimeError):
+            if peer.http.is_closed or peer is not self._peer:
+                raise DshError("disconnected", "DSH 连接已变化，请重新读取版本。") from None
             raise DshError("read_failed", "DSH 原生数据读取失败。") from None
 
     async def create_schedule(self, request):

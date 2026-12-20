@@ -382,6 +382,7 @@ def test_model_serialization_failure_is_not_a_user_interrupt_in_live_or_history(
     assert any(f.type == "process" and f.status == "failed" and f.summary == failure["message"] for f in frames)
     row = materialize_history_turns(history_events(frames))[0]
     assert row["done"] and row["error"] and not row.get("interrupted")
+    assert terminal.result.dsh_turn == row["dshTurn"] == 1
 
 
 def test_autonomous_goal_round_opens_its_own_owner_in_live_and_cold_views():

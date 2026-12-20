@@ -115,7 +115,7 @@ async def isolated_host(installation, root, version):
         await asyncio.to_thread(process.wait, timeout=10)
 
 
-async def exercise(installation, root, *, product_only=False, goal_schedule_only=False, recovery_only=False):
+async def exercise(installation, root, *, product_only=False, goal_schedule_only=False, recovery_only=False, controls_only=False):
     manifest = installation / "node_modules/@deepseek-ai/dsh/package.json"
     version = json.loads(manifest.read_text())["version"]
     assert version in SUPPORTED_DSH_VERSIONS
@@ -130,6 +130,11 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
     # installation and operator presets stay untouched.
     standard = (installation / "node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml").read_text()
     patch_preset = textwrap.dedent(standard.split("- insert:\n", 1)[1]).replace("applyPatch: false", "applyPatch: true")
+    if controls_only:
+        marker = "name: '@deepseek-ai/dsh-tool-ask-user'"
+        line = next(row for row in patch_preset.splitlines() if marker in row)
+        indent = " " * line.index("name:")
+        patch_preset = patch_preset.replace(marker, marker + f"\n{indent}config:\n{indent}  mode: timed\n{indent}  timeout: 2")
     (root / "patch.yml").write_text(
         "- id: tool-fs\n  config:\n    applyPatch: true\n- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n- id: llm-deepseek\n  disabled: true\n- id: llm-pi-ai\n  disabled: true\n- insert:\n"
         + f"    - id: cc-remote-metadata\n      name: {json.dumps(str(REPO / 'integrations/dsh/cc-remote.mjs'))}\n    - id: offline-model\n      name: {json.dumps(str(root / 'scripted-adapter.mjs'))}\n    - id: cc-remote-toggle-fixture\n      name: {json.dumps(str(root / 'toggle-fixture.mjs'))}\n"
@@ -140,6 +145,10 @@ async def exercise(installation, root, *, product_only=False, goal_schedule_only
         from tests.dsh_native_recovery import exercise as exercise_recovery
         return await exercise_recovery(lambda: isolated_host(installation, root, version), root)
     async with isolated_host(installation, root, version) as client:
+        if controls_only:
+            assert version != LEGACY_DSH_VERSION
+            from tests.dsh_native_controls import exercise as exercise_controls
+            return await exercise_controls(client, root)
         catalog = await model_catalog(client)
         print(
             "PASS native API Peer, model catalog",
@@ -602,12 +611,14 @@ def main():
     mode.add_argument("--product-only", action="store_true")
     mode.add_argument("--goal-schedule-only", action="store_true")
     mode.add_argument("--recovery-only", action="store_true")
+    mode.add_argument("--controls-only", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="cc-remote-dsh-v4-"))
     print("Offline probe directory:", root, flush=True)
     try:
         asyncio.run(exercise(args.installation.resolve(), root, product_only=args.product_only,
-                             goal_schedule_only=args.goal_schedule_only, recovery_only=args.recovery_only))
+                             goal_schedule_only=args.goal_schedule_only, recovery_only=args.recovery_only,
+                             controls_only=args.controls_only))
     finally:
         if not args.keep:
             shutil.rmtree(root)

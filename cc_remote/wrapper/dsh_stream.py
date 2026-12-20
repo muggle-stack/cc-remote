@@ -536,7 +536,7 @@ class DshProjection:
             while len(self.fork_seqs) > 256:
                 del self.fork_seqs[next(iter(self.fork_seqs))]
             out.append(TurnEnd(turn_id=self.owner, result=TurnResult(
-                subtype=subtype, duration_ms=max(0, int((stamp-self.started)*1000)),
+                subtype=subtype, dsh_turn=data["turn"], duration_ms=max(0, int((stamp-self.started)*1000)),
                 is_error=error, **({"error": str(details.get("message", ""))[:4096]} if error else {}))))
             return out
         if kind in {"compaction/start", "compaction/end"}:
@@ -654,7 +654,7 @@ class DshProjection:
         _, old = attempt.text.get(index, (channel, ""))
         attempt.text[index] = (channel, old + text)
         if channel == "commentary":
-            text = stream_text(attempt.pending_cards, index, text)
+            text = stream_text(attempt.pending_cards, index, text, old)
             if not text:
                 return []
         message_id = self.message_id(attempt.turn, attempt.step, channel)

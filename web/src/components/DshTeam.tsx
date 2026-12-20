@@ -59,6 +59,7 @@ export function DshChildModel({ item, models, busy, manage, notice }: {
       <p>{item.title} · 从下一次调用生效</p>
       <form onSubmit={async event => {
         event.preventDefault();
+        if (busy) return;
         if (selected && await manage({ action: "child_model", child: item.sid, generation: item.data?.generation,
           model: selected.id, effort: choice.effort || undefined })) setChoice(null);
       }}>

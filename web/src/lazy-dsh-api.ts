@@ -10,6 +10,12 @@ export function lazyDshApi(transport: () => RelayWs | null): DshApiClient & { re
     return current ??= new DshApi(transport);
   };
   return {
+    observe: (...args) => {
+      let disposed = false, unsubscribe: (() => void) | undefined;
+      void get().then(api => { if (!disposed) unsubscribe = api.observe(...args); })
+        .catch(() => { if (!disposed) args[3]("连接已变化"); });
+      return () => { disposed = true; unsubscribe?.(); };
+    },
     watchTerminal: (...args) => {
       let disposed = false, unsubscribe: (() => void) | undefined;
       void get().then(api => { if (!disposed) unsubscribe = api.watchTerminal(...args); })

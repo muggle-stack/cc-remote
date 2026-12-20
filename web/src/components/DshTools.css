@@ -192,3 +192,11 @@
 .dsh-team summary small { margin-left: auto; color: var(--dim); white-space: nowrap; }
 .dsh-team [role=alert] { color: var(--danger); }
 .dsh-confirm form select { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); }
+
+.dsh-management-actions, .dsh-management-card, .dsh-confirm p { overflow-wrap: anywhere; }
+.dsh-management-actions small, .dsh-exemptions { font-size:13px; color:var(--dim); }
+.dsh-exemptions { padding-block:14px; }
+.dsh-exemptions summary { cursor:pointer; }
+.dsh-exemptions .dsh-management-actions { justify-content:space-between; }
+.dsh-terminal-notice.dsh-management-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.dsh-terminal-notice button { color:var(--accent-ink); background:none; border:0; padding:6px; cursor:pointer; }

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { PanelFrame, PanelExpandButton } from "./RightPanelPresentation";
 import { PanelResizer } from "./PanelResizer";
+import { useDshWatch } from "../use-dsh-watch";
 import { DshManagement } from "./DshManagement";
 import { AgentSettingsLabel } from "./AgentSettings";
 import { DshSettings } from "./DshSettings";
@@ -16,9 +17,11 @@ import { mergeDshPages } from "../dsh-management-pages";
 import "./DshFeatures.css";
 import "./DshTools.css";
 
+const DshWorkspace = lazy(() => import("./DshWorkspace"));
+const DshConnectors = lazy(() => import("./DshConnectors"));
 const DshTerminal = lazy(() => import("./DshTerminal"));
 
-export type DshPanelSelection = { kind: "subagents" | "jobs" | "deliverables" | "diagnostics" | "conversation" | "plugins" | "workflows" | "trajectory" | "stats" | "schedules" | "settings" | "presets" | "bundles" | "terminals"; target?: string; query?: string };
+export type DshPanelSelection = { kind: "subagents" | "jobs" | "deliverables" | "diagnostics" | "conversation" | "plugins" | "workflows" | "trajectory" | "stats" | "schedules" | "settings" | "presets" | "bundles" | "terminals" | "workspace" | "mcp"; target?: string; query?: string };
 const states: Record<string, string> = { error: "运行异常", enabled: "已启用", disabled: "已停用", running: "运行中", inactive: "未运行", stopping: "停止中", completed: "已结束", killed: "已停止", failed: "失败", active: "正常", unknown: "未知", unavailable: "暂不可用", corrupt: "记录异常" };
 
 export default function DshPanel({ sid, selection, api, state, models = [], onClose, onOpenFile, onOpenSession, onOpenAgent, onCompose }: {
@@ -45,12 +48,16 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const downloadAbort = useRef<AbortController | null>(null);
   const readAbort = useRef<AbortController | null>(null);
+  useDshWatch(api, sid, tab === "plugins" ? { watch: "plugins" } : null,
+    ([event]) => { if (event && event.state !== "baseline") setRevision(value => value + 1); });
+  const teamRequest = useRef<symbol | null>(null);
   const currentTarget = useRef(child?.sid ?? sid);
   currentTarget.current = child?.sid ?? sid;
   useEffect(() => {
     setItems([]); setNotice(""); setActionPending(false);
     downloadAbort.current?.abort(); setDownloadUrl(null); setDownloadProgress(null);
-  }, [child, parent, tab]);
+    return () => { teamRequest.current = null; };
+  }, [child, parent, tab, sid]);
   useEffect(() => {
     if (tab !== "subagents" || child && child.state !== "running") return;
     const timer = setInterval(() => setRevision(value => value + 1), 5000);
@@ -62,7 +69,7 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
   useEffect(() => {
     const abort = new AbortController(); readAbort.current = abort;
     setNext(null); setError(null);
-    if (tab === "stats" || tab === "jobs" || tab === "settings" || tab === "presets" || tab === "bundles" || tab === "schedules" || tab === "terminals") { setLoading(false); return; }
+    if (tab === "workspace" || tab === "mcp" || tab === "stats" || tab === "jobs" || tab === "settings" || tab === "presets" || tab === "bundles" || tab === "schedules" || tab === "terminals") { setLoading(false); return; }
     setLoading(true);
     api.read(sid, child ? "conversation" : tab === "conversation" ? "conversation" : tab,
       { target_sid: child?.sid ?? (parent !== sid ? parent : undefined), query: !child && tab === "subagents" ? "team" : selection.query, signal: abort.signal })
@@ -109,13 +116,21 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
     finally { setActionPending(false); }
   };
   const manageTeam = async (body: Record<string, unknown>) => {
+    if (teamRequest.current || actionPending) return false;
+    const request = Symbol();
+    teamRequest.current = request;
     setActionPending(true); setNotice("");
     try {
       const result = await api.control(parent, "manage", JSON.stringify(body));
+      if (teamRequest.current !== request) return false;
       setNotice(result.text); setRevision(x => x + 1);
       return result.status === "success";
-    } catch (error) { setNotice((error as Error).message); return false; }
-    finally { setActionPending(false); }
+    } catch (error) {
+      if (teamRequest.current === request) setNotice((error as Error).message);
+      return false;
+    } finally {
+      if (teamRequest.current === request) { teamRequest.current = null; setActionPending(false); }
+    }
   };
   const act = async (action: "queue" | "steer" | "stop") => {
     if (!child?.sid) return;
@@ -156,7 +171,10 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
         <DshToolsMenu selected={tab} onSelect={kind => { setTab(kind); setChild(null); setParent(sid); setTrail([]); setNotice(""); }} />
         <PanelExpandButton label="DSH 会话工具" /><button className="iconbtn" aria-label="关闭会话工具" onClick={onClose}><Icon name="close" /></button>
       </header>
-      {tab === "stats" ? <DshStats key={sid} sid={sid} api={api} onTrajectory={() => setTab("trajectory")} /> : tab === "terminals" ? <Suspense fallback={<p role="status">加载终端…</p>}><DshTerminal sid={sid} api={api} /></Suspense> : tab === "settings" ? <DshSettings sid={sid} api={api} /> : ["presets", "bundles", "schedules"].includes(tab) ? <DshManagement key={`${tab}:${selection.query ?? ""}`} initialSearch={selection.query} sid={sid} kind={tab as "presets" | "bundles" | "schedules"} api={api} onCompose={onCompose} /> : <>
+      {tab === "workspace" || tab === "mcp" ? <Suspense fallback={<p role="status">读取中…</p>}>
+        {tab === "workspace" ? <DshWorkspace sid={sid} api={api} onOpenFile={onOpenFile} />
+          : <DshConnectors sid={sid} api={api} />}
+      </Suspense> : tab === "stats" ? <DshStats key={sid} sid={sid} api={api} onTrajectory={() => setTab("trajectory")} /> : tab === "terminals" ? <Suspense fallback={<p role="status">加载终端…</p>}><DshTerminal sid={sid} api={api} /></Suspense> : tab === "settings" ? <DshSettings sid={sid} api={api} /> : ["presets", "bundles", "schedules"].includes(tab) ? <DshManagement key={`${tab}:${selection.query ?? ""}`} initialSearch={selection.query} sid={sid} kind={tab as "presets" | "bundles" | "schedules"} api={api} onCompose={onCompose} /> : <>
       <div className="dsh-panel-actions">
         {(child || trail.length > 0) && <button onClick={() => {
           if (child) { setChild(null); if (tab === "conversation") setTab("subagents"); }

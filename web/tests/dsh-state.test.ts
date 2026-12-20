@@ -20,6 +20,8 @@ try {
   assert.equal(dshThinkingPreview("第一段\n\n还在写", false), "第一段");
   assert.equal(dshThinkingText("\n<signa"), "");
   assert.equal(dshThinkingText("<signature>private"), "");
+  assert.deepEqual(groupDshActivity([{ kind: "item", block: { kind: "text", channel: "thinking",
+    message_id: "signature", text: "<signature>private</signature>" } }]), []);
   assert.equal(dshThinkingText("<signature>private</signature>\n可见内容"), "可见内容");
   assert.equal(dshToolPresentation({ ...command, tool: "web_search", input: { queries: ["本地模型"] } }).summary, "本地模型");
   const todo = { ...command, tool: "todo_write", tool_use_id: "b", input: { todos: [

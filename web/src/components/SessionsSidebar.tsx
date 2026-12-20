@@ -416,7 +416,8 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     const unreadScope = machineId ? { machineId, engine: s.engine ?? engine, space: s.space ?? space } : null;
     const native = activity.current?.reading ? activity.current.records.get(s.session_id) : undefined;
     const unread = native && (native.manualUnread || native.completedTurn > native.readTurn);
-    const completion = native ? (unread ? "unread" : undefined)
+    const badge = completionBadges?.[s.session_id];
+    const completion = native ? (unread ? "unread" : badge === "both" || badge === "btw" ? "btw" : undefined)
       : unreadScope && manualUnread.marks[manualUnreadKey(unreadScope, s.session_id)]
         ? "unread" : completionBadges?.[s.session_id];
     const background = !st || st === "idle" ? backgroundCounts?.[s.session_id] ?? 0 : 0;

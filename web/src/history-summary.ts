@@ -86,6 +86,7 @@ export function conversationTurns(turns: readonly ConversationTurn[]): Turn[] {
     ts: turn.ts ?? undefined,
     doneTs: turn.doneTs ?? undefined,
     durationMs: turn.durationMs ?? undefined,
+    ...(turn.dshTurn !== undefined ? { dshTurn: turn.dshTurn } : {}),
     processDetailState: turn.processDetailState ?? undefined,
     detailReasons: turn.detailReasons
       ? [...turn.detailReasons] : undefined,

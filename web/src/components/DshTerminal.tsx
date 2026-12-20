@@ -1,3 +1,4 @@
+import { useDshWatch } from "../use-dsh-watch";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -15,11 +16,24 @@ import { DshTerminalSelection } from "./DshTerminalSelection";
 import { PanelVisible } from "../right-panel-presentation";
 import "@xterm/xterm/css/xterm.css";
 
+// Mirror _REPORT in dsh_terminal.py. A device reply can arrive at any
+// time, including in the same event loop turn as a real keystroke.
+function terminalReport(data: string): boolean {
+  if (!data.startsWith("\x1b")) return false;
+  const body = data.slice(1);
+  if (body.startsWith("[")) return /^(?:[IO]|0n|\??\d+;\d+R|[?>][0-9;]+c|\??\d+;[0-4]\$y|[468];\d+;\d+t)$/.test(body.slice(1));
+  if (!body.endsWith("\x1b\\")) return false;
+  return /^(?:\](?:1[012]|4;\d+);rgb:[a-fA-F0-9]{4}\/[a-fA-F0-9]{4}\/[a-fA-F0-9]{4}|P(?:0\$r|1\$r(?:0m|\d+;\d+r|[1-6] q|[01]"q|61;1"p)))$/.test(body.slice(0, -2));
+}
+
 export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClient }) {
   const visible = useContext(PanelVisible);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const [items, setItems] = useState<DshItem[]>([]);
+  const currentLease = useRef("");
+  const inputEpoch = useRef(0);
+  const [confirmHandBack, setConfirmHandBack] = useState("");
   const [target, setTarget] = useState("");
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -60,6 +74,19 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
     }).catch(error => { if (!abort.signal.aborted) setError(error.message); });
     return () => abort.abort();
   }, [api, sid]);
+  useDshWatch(api, sid, visible ? { watch: "terminals" } : null, setItems);
+  const handBack = async (confirmed: boolean) => {
+    const lease = currentLease.current;
+    const epoch = inputEpoch.current;
+    setBusy(true); setError(""); setConfirmHandBack("");
+    try {
+      const result = await control({ action: "hand_back", id: target, lease, confirmed });
+      if (lease !== currentLease.current || epoch !== inputEpoch.current) return;
+      if (result.text === "needs-confirmation") setConfirmHandBack(lease);
+      else await reload();
+    } catch (err) { if (lease === currentLease.current) setError((err as Error).message); }
+    finally { setBusy(false); }
+  };
   const control = async (body: Record<string, unknown>) => {
     const result = await api.control(sid, "terminal", JSON.stringify(body));
     if (result.status !== "success") throw new Error(result.text || "终端操作结果未确认，请刷新列表");
@@ -87,6 +114,7 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
     if (!target || !host.current) return;
     let gone = false, writable = false, cursor = 0, pendingBytes = 0, inFlight = 0;
     const lease = uuid(), encoder = new TextEncoder();
+    currentLease.current = lease;
     const queue: { value: Record<string, unknown>; bytes: number }[] = [];
     let rendering = false;
     const output: DshReadResult[] = [];
@@ -131,19 +159,32 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
       const bytes = encoder.encode(JSON.stringify(value)).byteLength;
       if (pendingBytes + bytes > 65536) { fail(new Error("待发送输入过多，请重新连接")); return; }
       const previous = queue.at(-1);
-      if (previous?.value.type === "write" && value.type === "write") {
+      if (previous?.value.type === "write" && value.type === "write" && previous.value.typed && value.typed) {
         const data = String(previous.value.data) + String(value.data);
         if (encoder.encode(data).byteLength <= 2048) {
-          const mergedBytes = encoder.encode(JSON.stringify({ type: "write", data })).byteLength;
+          const mergedBytes = encoder.encode(JSON.stringify({ ...value, data })).byteLength;
           pendingBytes += mergedBytes - previous.bytes;
-          previous.value = { type: "write", data }; previous.bytes = mergedBytes;
+          previous.value = { ...value, data }; previous.bytes = mergedBytes;
           flush();
           return;
         }
       }
       pendingBytes += bytes; queue.push({ value, bytes }); flush();
     };
+    // In alternate-screen programs a wheel event writes arrow keys. Do
+    // not send those while the agent controls the program.
+    const node = host.current;
+    let agentOwnsInput = false;
+    const guardWheel = (event: WheelEvent) => {
+      if (agentOwnsInput && (terminal.buffer.active.type !== "normal" || terminal.modes.mouseTrackingMode !== "none")) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    node.addEventListener("wheel", guardWheel, { capture: true, passive: false });
     const onData = terminal.onData(data => {
+      const typed = !terminalReport(data);
+      if (typed) { inputEpoch.current++; setConfirmHandBack(""); }
       const keyInput = data[0] !== "\x1b" || data.length === 1 || data.length === 3 && data[0] === "\x1b"
         && (data[1] === "[" || data[1] === "O") && "ABCDHFZ".includes(data[2]);
       // Terminal protocol replies also arrive onData. A cursor/status reply
@@ -156,10 +197,10 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
       let part = "", size = 0;
       for (const char of data) {
         const n = encoder.encode(char).length;
-        if (size + n > 2048) { input({ type: "write", data: part }); part = ""; size = 0; }
+        if (size + n > 2048) { input({ type: "write", data: part, typed }); part = ""; size = 0; }
         part += char; size += n;
       }
-      if (part) input({ type: "write", data: part });
+      if (part) input({ type: "write", data: part, typed });
     });
     clipboardTarget.current = { terminal, paste: text => {
       if (gone || !writable) return false;
@@ -227,6 +268,16 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
                 becameWritable ||= !writable && frame.writable === true;
                 writable = frame.writable === true; setConnected(writable);
               }
+              const info = frame.info as Record<string, unknown> | undefined;
+              if (frame.type === "snapshot" || frame.type === "state") {
+                agentOwnsInput = info?.origin === "agent" && info.agentReleased !== true && info.control !== "user";
+                if (!writable || info?.control !== "user" || info.agentReleased === true) {
+                  inputEpoch.current++;
+                  setConfirmHandBack("");
+                }
+              }
+              if (info?.origin === "agent") setItems(list => list.map(item =>
+                item.id === target ? { ...item, data: { ...item.data, origin: "agent", control: info.control, agentReleased: info.agentReleased } } : item));
               const state = (frame.info as { state?: string } | undefined)?.state;
               if (state === "exited" || state === "failed") {
                 writable = false; setConnected(false); setExited(true);
@@ -265,6 +316,8 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
       if (suspend.current === freeze) { suspend.current = null; interrupt.current = null; }
       keyboard.current = null; resetTouch.current = null; sendKey.current = null;
       setView(null); setSelectionActive(false); setModifiers(noTerminalModifiers);
+      node.removeEventListener("wheel", guardWheel, true);
+      currentLease.current = "";
       observer.disconnect(); cancelAnimationFrame(resizeFrame); detachTouch.dispose(); detachWheelScroll(); inputKeyboard.dispose(); onSelection.dispose(); onData.dispose(); terminal.dispose();
       void controlInput({ action: "detach" }).catch(() => {});
     };
@@ -287,6 +340,14 @@ export default function DshTerminal({ sid, api }: { sid: string; api: DshApiClie
       <button className="iconbtn" aria-label="刷新列表" disabled={busy} onClick={() => void reload().catch(error => setError(error.message))}><Icon name="refresh" size={16} /></button>
       <button aria-label="新建终端" disabled={busy} onClick={() => void create()}><Icon name="plus" size={17} />新建</button>
     </div>
+    {connected && selected?.data?.origin === "agent" && selected.data.agentReleased !== true &&
+      <div className="dsh-terminal-notice dsh-management-actions">
+        {selected.data.control === "agent" ? "代理正在控制，输入即可接管" : selected.data.control !== "user" ? "正在确认终端控制状态" : confirmHandBack && confirmHandBack === currentLease.current ? <>
+          <span>前台程序可能仍在运行。交还后代理可直接向它输入。</span>
+          <button disabled={busy} onClick={() => setConfirmHandBack("")}>取消</button>
+          <button disabled={busy} onClick={() => void handBack(true)}>确认交还</button>
+        </> : <><span>你正在控制终端</span><button disabled={busy} onClick={() => void handBack(false)}>交还代理</button></>}
+      </div>}
     {error && <p role="alert" className="dsh-feature-error">{error}</p>}
     {target && !connected && !error && <p role="status" className="dsh-terminal-notice">{connectionStatus}</p>}
     {target ? <div className="dsh-terminal-screen"><div className="dsh-terminal-viewport" ref={host} />

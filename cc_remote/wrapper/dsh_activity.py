@@ -50,10 +50,28 @@ class DshActivity:
         if not self.notification:
             self.notification = asyncio.create_task(self._notify(), name="dsh-activity-refresh")
 
+    async def _frames(self, client, generation, endpoint):
+        delay = 0.5
+        while (generation == self.generation == client.generation
+               and client is self.runtime.client and not self.runtime.closed):
+            try:
+                async for frame in client.stream(endpoint):
+                    delay = 0.5
+                    yield frame
+                return
+            except DshError as exc:
+                if exc.code not in {"stream_limit", "stream_overflow", "disconnected", "timeout", "request_failed"}:
+                    raise
+            except OSError:
+                pass
+            # Retry transient failures even if the socket itself never changed.
+            await asyncio.sleep(delay)
+            delay = min(15, delay * 2)
+
     async def _follow(self, client, generation, channel, ready):
         endpoint = "sessionStatus/follow" if channel == "reading" else "sessionAutoResume/watch"
         try:
-            async for frame in client.stream(endpoint):
+            async for frame in self._frames(client, generation, endpoint):
                 if generation != self.generation or client is not self.runtime.client or generation != client.generation:
                     break
                 if channel == "reading":

@@ -901,10 +901,11 @@ class DshRuntime:
             return tuple(frame for frame in (focus, reply) if frame is not None)
         try:
             focus, reply = await self.create_session(cmd, identity)
-        except DshError as exc:
+        except Exception as failure:
+            exc = failure if isinstance(failure, DshError) else self.uncertain_mutation()
             await asyncio.to_thread(self.mutations.finish, identity, {"error": {
                 "code": exc.code, "message": str(exc), "outcome_unknown": exc.outcome_unknown}})
-            raise
+            raise exc from None
         await asyncio.to_thread(self.mutations.finish, identity, {
             "reply": reply.model_dump(exclude={"v", "ts", "to"}) if reply is not None else None})
         return tuple(frame for frame in (focus, reply) if frame is not None)
@@ -934,8 +935,10 @@ class DshRuntime:
         # Reject a genuinely busy pool before creating a native session that
         # cannot accept its initial prompt.
         await self.ensure_capacity()
+        from cc_remote.wrapper.dsh_workspace import destination
+        location = await destination(self.client, cwd)
         value = await self.client.rpc("session/create", {"request": {
-            "cwd": cwd, **({"agentPreset": preset} if preset else {})}})
+            **location, **({"agentPreset": preset} if preset else {})}})
         sid = wire_session_id(value["sessionId"])
         # Persist the known identity before activation or the initial prompt.
         await asyncio.to_thread(self.mutations.created, identity, sid)
@@ -1481,6 +1484,8 @@ class DshRuntime:
 
     async def projections(self, ctx, values, *, seq=None):
         handle = ctx.sdk
+        if "userQuestions" in values or "inbox" in values:
+            self.features.watch.changed(ctx.key)
         if seq is not None:
             values = {key: value for key, value in values.items()
                       if seq >= handle.projection_seqs.get(key, -1)}
@@ -1753,8 +1758,8 @@ class DshRuntime:
         while not self.closed:
             try:
                 async for frame in self.client.stream("workspace/follow"):
-                    values = frame.get("value", {}) if frame.get("type") == "baseline" else frame
-                    if frame.get("type") in {"baseline", "archived"}:
+                    values = frame.get("value", {}) if frame.get("type") in {"baseline", "replace"} else frame
+                    if frame.get("type") in {"baseline", "replace", "archived"}:
                         self.archived = set(values.get("archivedSessionIds", []))
                         self.workspace_ready.set()
                         await self.invalidate()
@@ -1798,6 +1803,12 @@ class DshRuntime:
                                     await self.machine._emit(ctx, ctx.sdk.state.model_copy(deep=True))
                         if frame.get("event") == "api-session/status" and len(args) == 2:
                             sid = wire_session_id(args[0])
+                            try:
+                                if sid in self.sidechats.check():
+                                    continue
+                                await self.client.check_session(sid)
+                            except DshError:
+                                continue
                             await self.machine.transport.send(SessionActivity(
                                 engine="dsh", session_id=sid, state="running" if args[1] else "idle"))
                             ctx = self.machine.sessions.get(sid)
@@ -1871,8 +1882,10 @@ class DshRuntime:
             return {"kind": "result", "value": "allowed-once" if answer == "允许一次" else "rejected" if answer else "cancelled"}
         if event != "user-questions/request":
             return {"kind": "next"}
+        from cc_remote.wrapper.dsh_questions import Clock
         answers = progress["answers"]
         questions = request.get("questions", [])
+        clock = Clock.from_request(frame.get("agentId"), request)
         for start in range(len(answers), len(questions), 4):
             batch = questions[start:start + 4]
             pages = []
@@ -1884,7 +1897,24 @@ class DshRuntime:
                     text += "\n其他选项可在回答框填写：\n" + "\n".join(o["label"] for o in options[5:])
                 pages.append(AskQuestion(question=text, options=options[:5], allow_text=True,
                     header="计划确认" if plan_review else q.get("header"), multi_select=q.get("multiSelect", False)))
-            reply = await self.machine._on_ask_batch(ctx, pages, ask_id=identity(f"{ask_key}:{start}", "dsh-ask"))
+            ask_id = identity(f"{ask_key}:{start}", "dsh-ask")
+            next_clock = None
+            if clock:
+                self.features.watch.questions[ctx.key, ask_id] = clock
+            try:
+                reply = await self.machine._on_ask_batch(ctx, pages, ask_id=ask_id,
+                    **({"timeout": None} if clock else {}))
+                if clock and start + len(batch) < len(questions):
+                    next_clock = Clock.from_request(frame.get("agentId"), request)
+                    if clock.timed:
+                        clock.handoff(next_clock)
+            finally:
+                if clock:
+                    clock.attached.set()
+                    clock.closed.set()
+                    self.features.watch.questions.pop((ctx.key, ask_id), None)
+                    self.features.watch.changed(ctx.key)
+            clock = next_clock
             for q, answer in zip(batch, reply, strict=True):
                 selected = answer if isinstance(answer, list) else [answer]
                 labels = {o["label"] for o in q.get("options", [])}

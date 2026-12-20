@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import type { DshApiClient } from "../dsh-api";
 import type { DshItem } from "../protocol";
+import { DshExemption } from "./DshExemptions";
 import { ChoicePicker } from "./ChoicePicker";
 
-export function DshBundleVersions({ sid, item, api, busy, sources, onUpdate }: {
+export function DshBundleVersions({ sid, item, api, busy, sources, onUpdate, onManage }: {
+  onManage: (body: Record<string, unknown>) => Promise<boolean>;
   sid: string; item: DshItem; api: DshApiClient; busy: boolean; sources: DshItem[];
   onUpdate: (version: string, pin?: { git: true; source: string; revision: string }) => Promise<boolean>;
 }) {
@@ -12,7 +14,8 @@ export function DshBundleVersions({ sid, item, api, busy, sources, onUpdate }: {
   const [error, setError] = useState("");
   const git = item.data?.update === "git";
   const [selected, setSelected] = useState("");
-  const source = git ? String(item.data?.source || selected || sources[0]?.id || "") : "";
+  const available = sources.find(row => row.id === selected) ?? sources[0];
+  const source = git ? String(item.data?.source || available?.id || "") : "";
   useEffect(() => {
     if (!open) return;
     setVersion(""); setVersions([]);
@@ -42,6 +45,9 @@ export function DshBundleVersions({ sid, item, api, busy, sources, onUpdate }: {
             value: row.id, label: row.title, description: [row.data?.prerelease ? "预发布" : "稳定版", row.data?.deprecated ? "已弃用" : "", ...(row.data?.tags as string[] ?? [])].filter(Boolean).join(" · "),
           }))} onChange={setVersion}>{version || "没有兼容版本"}</ChoicePicker>
           {versions.some(row => row.state === "incompatible") && <p className="dsh-management-meta">不兼容的版本不可选择。</p>}
+          {versions.filter(row => typeof row.data?.exemption === "string").map(row =>
+            <DshExemption key={row.id} target={item.id + "@" + row.id} runtime={String(row.data?.exemption)}
+              enable busy={busy} onManage={onManage} />)}
           <p className="dsh-management-meta">{String(item.data?.installedVersion ?? item.data?.version ?? "当前版本")} → {version || "待选择"}</p>
         </>}
       </>}

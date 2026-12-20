@@ -73,7 +73,7 @@ async def read(runtime, cmd, response):
 
 
 async def target(runtime, value):
-    if not isinstance(value, dict) or value.get("kind") not in {"session", "new_once", "new"}:
+    if not isinstance(value, dict) or value.get("kind") not in ("session", "new_once", "new"):
         raise DshError("invalid_control", "请选择任务执行位置。")
     kind = value["kind"]
     if kind == "session":
@@ -105,7 +105,7 @@ def fields(value, *, creating=False):
                 raise DshError("invalid_control", "请填写有效的任务名称和内容。")
     if "timing" in value or creating:
         timing = value.get("timing")
-        if not isinstance(timing, dict) or timing.get("kind") not in {"after", "at", "every", "daily", "weekly", "cron", "rrule"}:
+        if not isinstance(timing, dict) or timing.get("kind") not in ("after", "at", "every", "daily", "weekly", "cron", "rrule"):
             raise DshError("invalid_control", "请选择有效的执行时间规则。")
     return dict(value)
 

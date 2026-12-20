@@ -114,7 +114,10 @@ export function groupDshActivity(rows: TimelineRow[]): (TimelineRow | DshActivit
   for (const row of rows) {
     let key: string;
     if (row.kind === "tools") key = `tool:${row.tools[0].tool_use_id}`;
-    else if (row.block.kind === "text" && row.block.channel === "thinking") key = `thought:${row.block.message_id}`;
+    else if (row.block.kind === "text" && row.block.channel === "thinking") {
+      if (!dshThinkingText(row.block.text).trim()) continue;
+      key = `thought:${row.block.message_id}`;
+    }
     else if (row.block.kind === "process" && isDshContext(row.block)) key = `context:${row.block.item_id}`;
     else {
       groups.push(row);

@@ -21,7 +21,9 @@ async def test_search_read_is_private_and_never_creates_an_agent(private):
     async def rpc(endpoint, args=None):
         assert endpoint == "session/search"
         assert args == {"request": {"query": "needle"}}
-        return {"items": [{"sessionId": "match", "snippet": "context needle"}], "hasMore": True}
+        return {"items": [{"sessionId": "unknown", "snippet": "hidden"},
+                          {"sessionId": "match", "snippet": "context needle"}], "hasMore": True}
+    client.summaries["match"] = {"sessionId": "match"}
     client.rpc = rpc
     if private:
         runtime.sidechats.rows["dsh@match"] = {"parent": "dsh@root", "owner": "other", "created": 1, "cut": 1}
@@ -43,11 +45,13 @@ async def test_partial_references_preserve_canonical_native_session_mentions():
         assert args == {"agentId": "root", "query": "abc"}
         if endpoint == "fileReferences/list":
             raise DshError("unavailable", "resolver unavailable")
-        return [{"sessionId": "target", "label": "Example", "mention": "@[Example](dsh-session:target)", "cwd": "/tmp"}]
+        return [{"sessionId": "unknown", "label": "Hidden", "mention": "@hidden"},
+                {"sessionId": "target", "label": "Example", "mention": "@[Example](dsh-session:target)", "cwd": "/tmp"}]
+    client.summaries["target"] = {"sessionId": "target"}
     client.summaries["root"] = {"sessionId": "root", "agentAvailable": True}
     client.rpc = rpc
     result = await machine._handle(ReadDsh(sid="dsh@root", kind="references", query="abc", cmd_id="read-ref", client_id="browser"))
-    assert result.error and result.items[0].mention == "@[Example](dsh-session:target)"
+    assert result.error and [item.mention for item in result.items] == ["@[Example](dsh-session:target)"]
     assert machine.sessions == {}
     await runtime.close()
 

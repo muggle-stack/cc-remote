@@ -940,6 +940,9 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   // historical rows until the user actually opens it.
   const rows = open ? groupTimelineRows(timelineItems) : [];
   const displayRows = engine === "dsh" ? groupDshActivity(rows) : rows;
+  // Virtual remounts restore the reader's choice. Finishing a live turn and
+  // explicitly folding the process both start a fresh summary view.
+  const activityKey = (key: string) => `activity:${dshLive ? "live" : "history"}:${key}`;
   // Previous todo_write calls are snapshots, even while this turn is running.
   const liveTodo = dshLive ? timelineItems.findLast(
     (block): block is ToolBlock => block.kind === "tool" && block.tool === "todo_write",
@@ -995,6 +998,13 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
     setAutoCollapsed(false);
     const next = !open;
     if (next && needsAuthoritativeDetail && !detailLoading) requestDetail();
+    if (!next && engine === "dsh") {
+      for (const row of displayRows) {
+        if (row.kind === "activity" && itemOpen?.(activityKey(row.key))) {
+          onItemOpenChange?.(activityKey(row.key), false);
+        }
+      }
+    }
     setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
@@ -1123,7 +1133,10 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
         {displayRows.map(row => {
           if (row.kind !== "activity") return renderRow(row);
           const { label, icon, busy, outcome } = dshActivitySummary(row.rows, processActive);
-          return <ProcessDisclosure key={row.key} className="dsh-activity" unmountOnClose
+          const key = activityKey(row.key);
+          return <ProcessDisclosure key={key} className="dsh-activity" unmountOnClose
+            openOverride={itemOpen?.(key)}
+            onOpenChange={next => onItemOpenChange?.(key, next)}
             onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
             summary={<>
               <DshActivityLabel icon={icon} title={label} status={busy ? "running" : undefined} />

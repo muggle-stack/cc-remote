@@ -609,6 +609,7 @@ def materialize_history_turns(
         started_ms = None
         done_ms = None
         duration_ms = None
+        dsh_turn = None
         token_usage = None
         background_tool_ids = set()
         fork_point = None
@@ -875,6 +876,8 @@ def materialize_history_turns(
                 if isinstance(result, dict):
                     subtype = str(result.get("subtype") or "")
                     steered = subtype == "steered"
+                    if type(result.get("dsh_turn")) is int:
+                        dsh_turn = result["dsh_turn"]
                     ids = result.get("background_tool_ids")
                     if isinstance(ids, list):
                         background_tool_ids.update(item for item in ids[:64] if isinstance(item, str))
@@ -1356,6 +1359,7 @@ def materialize_history_turns(
             "ts": started_ms,
             "doneTs": done_ms,
             "durationMs": duration_ms,
+            **({"dshTurn": dsh_turn} if dsh_turn is not None else {}),
             "tokenUsage": token_usage,
             "processStartedTs": process_started_ms,
             "processDoneTs": process_done_ms,
