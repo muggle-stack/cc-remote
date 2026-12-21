@@ -94,11 +94,11 @@ offline probes use Node 24.
 Do not point migration experiments at an existing DSH home. DSH still owns its
 provider login, API endpoints, credentials, presets, and plugin configuration.
 
-Choose one Host per Wrapper. Use [Desktop sharing](#desktop-sharing) when you
-want to work in the official app and cc-remote on the same conversation. Use
-the Web profile when you need an independent service that stays up after
-Desktop quits. Two processes sharing the session directory can read the same
-history, but only one can hold the writer for a session, even while idle.
+Choose a connection mode for the Wrapper. With [standalone Web](#standalone-web-host)
+you do not need Desktop. [Desktop sharing](#desktop-sharing) uses the official
+app's own Host. [Automatic handoff](#automatic-handoff) adds an independent
+Web Host for use while Desktop is closed. DSH permits just one writer per
+session, even when idle.
 
 ### Standalone Web Host
 
@@ -193,6 +193,71 @@ the standalone Web pairing unused. When Desktop reopens, the Wrapper follows
 the new port and restores open sessions from native history. Reconnecting
 does not resend a prompt or stop, or guarantee that an interrupted model task
 resumes. Reconcile uncertain outcomes in the native session before retrying.
+
+### Automatic handoff
+
+This opt-in mode requires two local DSH 0.3.0-rc.4 Hosts on macOS and one
+Wrapper running under the same user. Desktop keeps its normal window and quit
+behavior. The Wrapper does not launch, quit, update or patch the Desktop app.
+A separate Web service must already be running to continue work after a quit.
+
+1. Set up [Desktop sharing](#desktop-sharing) first. Use the same native session
+   storage for both profiles. Check that their models, login, presets, workspace
+   paths and tool permissions suit the same work. Each Host uses its own
+   configuration. Test with disposable profiles before enabling this for real work.
+2. Create a second private socket directory with
+   `mkdir -p -m 700 "$HOME/.cc-remote/dsh-web"`. Keep all three integration
+   files together. In the **Web profile only**, replace the cc-remote metadata
+   entry with the following entry, using absolute paths. The Web plugin includes
+   metadata. Keep the original Desktop sharing plugin in the Desktop profile.
+
+```yaml
+- insert:
+    - id: cc-remote-web-handoff
+      name: /absolute/path/to/cc-remote/integrations/dsh/web-handoff.mjs
+      config:
+        socket: /absolute/home/.cc-remote/dsh-web/host.sock
+```
+
+3. Start the independent service with that patch. Use loopback only. Both sockets
+   grant access to their Host and must stay private. Verify the Web plugin
+   without creating or activating any session.
+
+```sh
+dsh --profile web --patch /absolute/path/to/web-patch.yml --no-open
+# In another shell, from the Wrapper installation
+python -m cc_remote.wrapper.dsh_pair --handoff-socket "$HOME/.cc-remote/dsh-web/host.sock"
+```
+
+4. Set both values in the Wrapper service environment and restart it when idle.
+
+```sh
+CC_REMOTE_DSH_DESKTOP_SOCKET="$HOME/.cc-remote/dsh-desktop/host.sock"
+CC_REMOTE_DSH_HANDOFF_SOCKET="$HOME/.cc-remote/dsh-web/host.sock"
+```
+
+Only the second socket opts into automatic handoff. The ordinary Web pairing
+file is ignored in both Desktop modes. A missing or refused Desktop socket
+allows takeover. A timeout, invalid credentials or a version mismatch does not.
+The Wrapper follows the same stored conversation on Web and resumes its Agent
+on demand. A quit can interrupt an in-flight turn. Check the last result before
+sending a new prompt. The Wrapper never automatically resends that prompt.
+
+After Desktop reopens, the Wrapper returns each eligible conversation separately.
+It waits for pending input, queued work, active subagents, attached terminals and
+jobs to finish. The official app may report an occupied conversation meanwhile.
+Only the Web plugin's own ordinary Agents can be released. Other plugins' Agents,
+private side chats and subagents are outside this transfer. The Wrapper checks
+the history cursor and destination Agent before enabling writes again. It never
+removes writer locks. To return to Desktop-only sharing, let work finish, stop
+the separate Web service normally, unset `CC_REMOTE_DSH_HANDOFF_SOCKET` and
+restart the Wrapper when idle.
+
+For the offline integration check use Node 24 and run
+`python -m tests.dsh_native_handoff --installation /absolute/path/to/dsh-install`
+from the source tree. This uses two isolated native Web processes and a scripted
+model. One process exercises the Desktop socket plugin. The test does not need
+an Electron window or access to an existing profile.
 
 ## Product behavior and boundaries
 
@@ -422,6 +487,7 @@ python -m tests.dsh_native --installation /path/to/isolated/old
 python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
 python -m tests.dsh_native --installation /path/to/isolated/new --controls-only
 python -m tests.dsh_native --installation /path/to/isolated/new --shared-only
+python -m tests.dsh_native_handoff --installation /path/to/isolated/new
 npm install --prefix /path/to/isolated/new @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4
 python -m tests.dsh_native --installation /path/to/isolated/new --sidechat-only
 ```

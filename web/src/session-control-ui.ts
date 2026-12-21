@@ -162,6 +162,12 @@ export function presentSessionControl(control: SessionControl): ControlPresentat
       };
     case "remote":
       if (locked && control.write_state === "read_only" && control.sid?.startsWith("dsh@") && reason) {
+        if (reason.startsWith("DSH 正在同步会话")) {
+          return {
+            ...base, title: "DSH 正在同步会话", detail: reason, placeholder: "DSH 正在同步会话…",
+            connection: "DSH Host", backend: "同步中", terminal: "不适用",
+          };
+        }
         const occupied = reason.startsWith("该 DSH 会话由");
         if (occupied || reason.startsWith("等待 DSH 桌面端启动")) {
           const title = occupied ? "其他 DSH 进程正在使用此会话" : "等待 DSH 桌面端启动";

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
@@ -184,32 +184,42 @@ class DshDesktop:
         # A restart changes the port and token but must not reset mutation IDs.
         return "desktop:" + str(self.path)
 
-    async def resolve(self) -> DshConnection:
+    @asynccontextmanager
+    async def channel(self, *, limit=1024):
+        """Authenticate a local peer before disclosing any session identity."""
+        writer = None
         try:
-            if not self.path.is_absolute() or len(os.fsencode(self.path)) > 103:
-                raise ValueError
-            directory, listener = self.path.parent.lstat(), self.path.lstat()
-            if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(listener.st_mode)
-                    or directory.st_uid != os.getuid() or listener.st_uid != os.getuid()
-                    or (directory.st_mode | listener.st_mode) & 0o077):
-                raise ValueError
-            async with asyncio.timeout(2):
-                reader, writer = await asyncio.open_unix_connection(self.path, limit=1024)
-                try:
+            try:
+                if not self.path.is_absolute() or len(os.fsencode(self.path)) > 103:
+                    raise ValueError
+                directory, listener = self.path.parent.lstat(), self.path.lstat()
+                if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(listener.st_mode)
+                        or directory.st_uid != os.getuid() or listener.st_uid != os.getuid()
+                        or (directory.st_mode | listener.st_mode) & 0o077):
+                    raise ValueError
+                async with asyncio.timeout(2):
+                    reader, writer = await asyncio.open_unix_connection(self.path, limit=limit)
                     if not same_user(writer):
                         raise ValueError
-                    data = json.loads(await reader.readline())
-                finally:
-                    writer.close()
+                    connection = DshConnection.from_record(json.loads(await reader.readline()))
+                if not connection.origin.startswith("http://127.0.0.1:"):
+                    raise ValueError
+            except (FileNotFoundError, ConnectionRefusedError):
+                raise DshError("desktop_offline", "等待 DSH 桌面端启动，打开后将自动重连。") from None
+            except TimeoutError:
+                raise DshError("disconnected", "DSH 本机连接超时，正在重试。") from None
+            except (OSError, ValueError, TypeError, RecursionError, DshError, AttributeError):
+                raise DshError("invalid_connection", "请检查 DSH 桌面端共享插件和本机套接字权限。") from None
+            yield connection, reader, writer
+        finally:
+            if writer is not None:
+                writer.close()
+                with suppress(OSError):
                     await writer.wait_closed()
-            connection = DshConnection.from_record(data)
-            if not connection.origin.startswith("http://127.0.0.1:"):
-                raise ValueError
+
+    async def resolve(self) -> DshConnection:
+        async with self.channel() as (connection, _, _):
             return connection
-        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
-            raise DshError("desktop_offline", "等待 DSH 桌面端启动，打开后将自动重连。") from None
-        except (OSError, ValueError, TypeError, RecursionError, DshError, AttributeError):
-            raise DshError("invalid_connection", "请检查 DSH 桌面端共享插件和本机套接字权限。") from None
 
 
 def _remote_error(value: object) -> DshError:
@@ -238,6 +248,7 @@ class _Peer:
     queued_bytes: int = 0
     version: str | None = None
     session_privacy: dict[str, bool] = field(default_factory=dict)
+    local_login: DshConnection | None = field(default=None, repr=False)
     reader: asyncio.Task | None = None
 
 
@@ -320,6 +331,7 @@ class DshClient:
                     if not info or info.get("contract") != 3 or info.get("version") != TESTED_DSH_VERSION:
                         raise DshError("metadata_required", "DSH 桌面端共享插件或版本不兼容。")
                     peer.version = TESTED_DSH_VERSION
+                    peer.local_login = connection
                 except BaseException:
                     await peer.socket.close()
                     await peer.http.aclose()

@@ -105,7 +105,8 @@ class DshHandle:
 
 
 class DshRuntime:
-    def __init__(self, machine, client: DshClient | None = None):
+    def __init__(self, machine, client: DshClient | None = None, *, handoff=None):
+        self.handoff = handoff
         self.machine = machine
         self.client = client
         self.lock = asyncio.Lock()
@@ -147,7 +148,8 @@ class DshRuntime:
             request = cmd.request_id
         request = request or getattr(cmd, "cmd_id", None) or getattr(cmd, "request_id", None) or str(uuid4())
         owner = getattr(cmd, "owner_id", None) or getattr(cmd, "client_id", None)
-        identity = digest([self.client.connection.origin, owner, kind, request])
+        authority = self.handoff.authority if self.handoff else self.client.connection.origin
+        identity = digest([authority, owner, kind, request])
         fresh, receipt = await asyncio.to_thread(self.mutations.begin, identity, digest(payload))
         return identity, fresh, receipt
 
@@ -184,7 +186,7 @@ class DshRuntime:
         async with self.lock:
             path = getattr(self.machine.cfg, "dsh_connection_file", "")
             desktop = getattr(self.machine.cfg, "dsh_desktop_socket", "")
-            if desktop or path:
+            if not self.handoff and (desktop or path):
                 connection = (DshDesktop(Path(desktop)) if desktop else
                               await asyncio.to_thread(DshConnection.load, Path(path)))
                 previous = self.client
@@ -209,6 +211,12 @@ class DshRuntime:
     @property
     def desktop_shared(self) -> bool:
         return isinstance(getattr(self.client, "connection", None), DshDesktop)
+
+    def session_client(self, sid):
+        return self.client
+
+    def owns(self, sid):
+        return self.handoff is None or self.handoff.owner(sid) is self
 
     def targets(self, cmd) -> bool:
         engine = getattr(cmd, "engine", None)
@@ -398,6 +406,8 @@ class DshRuntime:
         self.sidechats.bind(ctx)
         self._project(self.sidechats.filter_snapshot(sid, snapshot), handle.projection)
         ctx.state = "running" if handle.projection.running else "idle"
+        if self.handoff:
+            self.handoff.bind(sid, self)
         self.machine.sessions[sid] = ctx
         handle.model, handle.effort = handle.projection.model, handle.projection.effort
         await self.snapshot_projections(ctx, snapshot)
@@ -820,6 +830,8 @@ class DshRuntime:
             except TimeoutError:
                 raise DshError("workspace_unavailable", "DSH 归档状态暂不可读取，请重试。") from None
         items = await self.client.list_sessions()
+        if self.handoff:
+            items = await self.handoff.catalog(self, items)
         rows = []
         pins = self.machine._session_pins.ids("dsh") if self.machine._session_pins else set()
         for item in items:
@@ -981,6 +993,8 @@ class DshRuntime:
 
     def start_follow(self, ctx):
         handle = ctx.sdk
+        if not self.owns(ctx.key):
+            return
         if handle.watch is None or handle.watch.done():
             handle.ready.clear()
             handle.watch = asyncio.create_task(self._follow(ctx), name=f"dsh-follow-{ctx.key}")
@@ -998,6 +1012,8 @@ class DshRuntime:
 
     def desktop_write(self, ctx):
         """Do not deliver an old turn's input or stop to a newly paired Host."""
+        if self.handoff and (not self.owns(ctx.key) or self.handoff.blocked(ctx.key)):
+            raise DshError("disconnected", "DSH 会话已切换，请确认后重试。")
         if not self.desktop_shared:
             return {}
         generation = ctx.sdk.desktop_generation
@@ -1603,6 +1619,11 @@ class DshRuntime:
             return
         epoch = handle.goal_epoch
         with suppress(DshError):
+            # goals/get resolves an Agent, even on a read-only follow. It must
+            # never implicitly claim a cold session on either shared Host.
+            if self.desktop_shared and not (await self.client.rpc(
+                    "session/state", {"request": {"sessionId": handle.native_id}})).get("active"):
+                return
             value = await self.client.rpc("goals/get", {"agentId": handle.native_id})
             goal = handle.state.goal
             if value and goal and epoch == handle.goal_epoch and (value["id"], value["revision"]) == (goal.id, goal.revision):
@@ -1716,6 +1737,8 @@ class DshRuntime:
                     handle.state.goal.activation = None
                 handle.state.connected = False
                 handle.state.error = str(exc) if isinstance(exc, DshError) else "DSH 流状态异常，正在重新同步。"
+                if self.handoff and isinstance(exc, DshError) and exc.code == "desktop_offline":
+                    handle.state.error = "DSH 正在同步会话…"
                 await self.machine._set_session_control(ctx, control_mode="remote",
                     write_state="read_only", terminal_attached=False, reason=handle.state.error)
                 await self.machine._emit(ctx, handle.state.model_copy(deep=True))
@@ -1746,11 +1769,11 @@ class DshRuntime:
                     if frame.get("type") == "baseline":
                         for sid, projection in frame["value"].get("projections", {}).items():
                             ctx = self.machine.sessions.get(wire_session_id(sid))
-                            if ctx:
+                            if ctx and self.owns(ctx.key):
                                 await self.projections(ctx, projection.get("values", {}), seq=projection.get("asOfSeq"))
                     elif frame.get("type") == "projection":
                         ctx = self.machine.sessions.get(wire_session_id(frame["sessionId"]))
-                        if ctx:
+                        if ctx and self.owns(ctx.key):
                             changes = frame.get("changes")
                             if (not isinstance(changes, list) or not changes
                                     or any(not isinstance(change, dict) or not isinstance(change.get("key"), str)
@@ -1769,7 +1792,7 @@ class DshRuntime:
             status=row["status"], detail=str(row.get("detail") or "")[:4096]) for row in rows[:64]]
         self.jobs[sid] = jobs
         ctx = self.machine.sessions.get(wire_session_id(sid))
-        if ctx:
+        if ctx and self.owns(ctx.key):
             ctx.sdk.state.jobs = jobs
             await self.machine._emit(ctx, ctx.sdk.state.model_copy(deep=True))
             await self.background(ctx)
@@ -1842,7 +1865,7 @@ class DshRuntime:
                         if frame.get("event") == "goal/activation-changed" and len(args) == 1:
                             value = args[0]
                             ctx = self.machine.sessions.get(wire_session_id(value["sessionId"]))
-                            if ctx:
+                            if ctx and self.owns(ctx.key):
                                 ctx.sdk.goal_epoch += 1
                                 goal = ctx.sdk.state.goal
                                 update = value.get("goal")
@@ -1853,7 +1876,7 @@ class DshRuntime:
                         if frame.get("event") == "api-session/status" and len(args) == 2:
                             sid = wire_session_id(args[0])
                             try:
-                                if sid in self.sidechats.check():
+                                if not self.owns(sid) or sid in self.sidechats.check():
                                     continue
                                 await self.client.check_session(sid)
                             except DshError:
@@ -1862,7 +1885,7 @@ class DshRuntime:
                                 engine="dsh", session_id=sid, state="running" if args[1] else "idle"))
                             ctx = self.machine.sessions.get(sid)
                             for parent in list(self.machine.sessions.values()):
-                                if parent.engine == "dsh" and any(child["id"] == args[0] for child in parent.sdk.children):
+                                if parent.engine == "dsh" and self.owns(parent.key) and any(child["id"] == args[0] for child in parent.sdk.children):
                                     await self.refresh_children(parent)
                             if ctx and args[1]:
                                 self.start_follow(ctx)
@@ -1882,10 +1905,21 @@ class DshRuntime:
             if not self.closed:
                 await asyncio.sleep(2)
 
+    async def host_stopped(self):
+        # A confirmed Host exit ends its native questions. In contrast, a
+        # transport-only reconnect still rebinds the pending event above.
+        tasks = list(self.questions.values())
+        self.questions.clear()
+        self.question_clients.clear()
+        self.question_progress.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def question_ctx(self, sid):
         ctx = self.machine.sessions.get(sid)
         if ctx is not None:
-            return ctx if ctx.engine == "dsh" else None
+            return ctx if ctx.engine == "dsh" and self.owns(sid) else None
         # Pending native questions are replayed after reconnect, often before
         # the user focuses their session. Restore only a catalog-proven owner
         # with a cold read; do not focus it, activate it or promote a subagent.
@@ -1901,6 +1935,8 @@ class DshRuntime:
                 # Questions on unrelated native side chats stay in the official UI.
                 raise DshError("private_session", "请在 DSH 中处理原生侧聊。")
             if item.get("origin") != "subagent":
+                if not self.owns(wire_session_id(native)):
+                    return None
                 ctx = await self.ctx(wire_session_id(native))
                 if item.get("running"):
                     # This Agent is already executing and waiting for input.
@@ -1912,7 +1948,7 @@ class DshRuntime:
                 return None
             ctx = self.machine.sessions.get(wire_session_id(native))
             if ctx is not None:
-                return ctx if ctx.engine == "dsh" else None
+                return ctx if ctx.engine == "dsh" and self.owns(ctx.key) else None
         return None
 
     async def question_outcome(self, ctx, frame, progress):
@@ -2035,7 +2071,7 @@ class DshRuntime:
         await self.changes.close()
         await self.features.close()
         await asyncio.gather(*(ctx.sdk.disconnect() for ctx in self.machine.sessions.values()
-                               if ctx.engine == "dsh"), return_exceptions=True)
+                               if ctx.engine == "dsh" and self.owns(ctx.key)), return_exceptions=True)
         tasks = [task for task in (self.events_task, self.control_task, self.workspace_task, *self.questions.values()) if task]
         for task in tasks:
             task.cancel()

@@ -77,9 +77,10 @@ Code supports **DSH 0.3.0-rc.4** and **0.2.2-rc.1** with a white and blue
 default palette. It supports native commands, Skills,
 questions and approvals, steering/queueing, Goals, subagents, jobs and artifact
 previews. On macOS, [Desktop sharing](docs/dsh-integration.md#desktop-sharing)
-lets both clients work in the same conversation. Remote writes pause when
-Desktop quits and resume after it reopens. Use the [Web Host](docs/dsh-integration.md#standalone-web-host)
-for independent service. DSH retains model authentication. Connecting does
+lets both clients work in the same conversation. When Desktop quits,
+remote writes pause unless you configure [automatic handoff](docs/dsh-integration.md#automatic-handoff)
+to a separate Web Host. The [Web Host](docs/dsh-integration.md#standalone-web-host)
+can also run independently without Desktop. DSH retains model authentication. Connecting does
 not automatically upgrade or migrate existing DSH data.
 
 This table describes **capabilities connected in cc-remote**. Models, permissions

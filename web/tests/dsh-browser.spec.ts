@@ -467,7 +467,11 @@ test("DSH desktop distinguishes an occupied session and a stopped Host without r
   await expect(composer).toHaveAttribute("placeholder", "会话被占用，请连接同一 DSH Host");
   relay.emit({ ...control, revision: 2, reason: "等待 DSH 桌面端启动，打开后将自动重连。" });
   await expect(composer).toHaveAttribute("placeholder", "等待 DSH 桌面端启动…");
-  relay.emit({ ...control, revision: 3, write_state: "writable" });
+  relay.emit({ ...control, revision: 3, reason: "DSH 正在同步会话…" });
+  await expect(composer).toBeDisabled();
+  await expect(composer).toHaveAttribute("placeholder", "DSH 正在同步会话…");
+  await expect(composer).toHaveValue("继续看这里");
+  relay.emit({ ...control, revision: 4, write_state: "writable" });
   await expect(composer).toBeEnabled();
   await expect(composer).toHaveValue("继续看这里");
   expect(relay.commands.some(c => c.type === "query" || c.type === "steer")).toBe(false);

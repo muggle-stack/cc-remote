@@ -53,6 +53,17 @@ async def verify(connection: DshConnection | DshDesktop) -> None:
         await client.close()
 
 
+async def verify_handoff(connection: DshDesktop) -> None:
+    from cc_remote.wrapper.dsh_handoff import WebOwner
+
+    # Only inspect the ownership list. Never claim or release a session.
+    client = WebOwner(connection, None)
+    try:
+        await client.ownership()
+    finally:
+        await client.close()
+
+
 async def pair(launch_url: str, path: Path) -> None:
     connection = DshConnection.from_launch_url(launch_url)
     await verify(connection)
@@ -64,8 +75,13 @@ def main() -> int:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--file", type=Path, help="Private Wrapper connection file")
     target.add_argument("--desktop-socket", type=Path, help="Check an existing DSH Desktop sharing socket")
+    target.add_argument("--handoff-socket", type=Path, help="Check the private Web Host ownership plugin")
     args = parser.parse_args()
     try:
+        if args.handoff_socket:
+            asyncio.run(verify_handoff(DshDesktop(args.handoff_socket)))
+            print("DSH Web Host 交接插件验证通过。")
+            return 0
         if args.desktop_socket:
             asyncio.run(verify(DshDesktop(args.desktop_socket)))
             print("DSH 桌面端共享连接验证通过。")

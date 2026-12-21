@@ -45,6 +45,10 @@ function login(ctx) {
 }
 
 export function apply(ctx, config) {
+  serve(ctx, config);
+}
+
+export function serve(ctx, config, control) {
   metadata.apply(ctx);
   const path = config?.socket;
   let closed = false;
@@ -54,7 +58,23 @@ export function apply(ctx, config) {
     socket.setTimeout(2000, () => socket.destroy());
     try {
       if (closed || !privatePath(path)) return socket.destroy();
-      socket.end(login(ctx) + '\n');
+      const record = login(ctx) + '\n';
+      if (!control) return socket.end(record);
+      socket.write(record);
+      // The optional Web owner accepts one bounded request on this same
+      // private channel. No owner actions are exposed through browser HTTP.
+      let line = '';
+      socket.setEncoding('utf8');
+      socket.on('data', chunk => {
+        line += chunk;
+        if (line.length > 16384) return socket.destroy();
+        if (!line.includes('\n')) return;
+        socket.pause();
+        socket.setTimeout(15000);
+        void Promise.resolve().then(() => control(JSON.parse(line)))
+          .then(reply => socket.end(JSON.stringify(reply) + '\n'))
+          .catch(() => socket.end('{"status":"failed"}\n'));
+      });
     } catch { socket.destroy(); }
   });
   server.on('error', unavailable);
