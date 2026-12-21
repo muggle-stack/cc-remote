@@ -15,6 +15,13 @@ from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 class Client:
+    async def check_session(self, sid):
+        if self.summaries.get(sid[4:], {}).get("origin") == "side":
+            raise DshError("private_session", "请在 DSH 中打开原生侧聊。")
+
+    async def host_version(self):
+        return "0.2.2-rc.1"
+
     def __init__(self):
         self.connection = SimpleNamespace(origin="http://127.0.0.1:5544")
         self.calls = []
@@ -40,9 +47,8 @@ class Client:
                    if options.get("commands") else {})}
 
     async def metadata(self, sid, **kwargs):
-        from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
         self.calls.append(("metadata", sid))
-        return {"version": TESTED_DSH_VERSION, "deliverables": [], "commands": [
+        return {"version": await self.host_version(), "deliverables": [], "commands": [
             {"name": "goal", "description": "Native goal"},
             {"name": "plan", "description": "Native plan"},
         ]}
@@ -360,6 +366,60 @@ async def test_old_projection_cannot_restore_a_completed_goal_or_old_permission(
     assert ctx.sdk.state.goal.phase == "complete"
     assert ctx.sdk.state.goal.activation == "disarmed"
     assert ctx.sdk.state.permission == "read-only"
+
+
+@pytest.mark.asyncio
+async def test_turn_detail_paginates_complete_tools_with_their_owner():
+    machine, _, runtime, _ = setup_runtime()
+    sid, turn = "dsh@session", "question"
+    events = [
+        {"type": "user_msg", "msg_id": turn, "prompt": "inspect"},
+        {"type": "turn_binding", "msg_id": turn, "turn_id": "task"},
+    ]
+    for i in range(101):
+        events.extend([
+            {"type": "tool_use", "message_id": f"msg-{i}", "tool_use_id": f"tool-{i}",
+             "turn_id": "task", "tool": "read", "input": {}},
+            {"type": "tool_result", "tool_use_id": f"tool-{i}", "content": "ok"},
+        ])
+    events.append({"type": "turn_end", "turn_id": "task",
+                   "result": {"subtype": "success", "is_error": False}})
+    runtime.history_pages[(sid, turn)] = (events, 400)
+
+    async def read(before=None, limit=192):
+        return await machine._handle(GetTurnDetail(
+            session_id=sid, turn_id=turn, client_id="viewer",
+            revision=machine.instance_id, before=before, limit=limit))
+
+    def tools(page):
+        assert page.authoritative and page.to == "viewer"
+        assert page.events[:2] == events[:2] and page.events[-1] == events[-1]
+        body = page.events[2:-1]
+        assert [row["type"] for row in body] == ["tool_use", "tool_result"] * (len(body) // 2)
+        ids = [row["tool_use_id"] for row in body]
+        assert ids[::2] == ids[1::2]
+        return ids[::2]
+
+    # The default window fits all 101 tools, even with 205 wire events.
+    full = await read()
+    assert tools(full) == [f"tool-{i}" for i in range(101)]
+    assert not full.has_more and not full.has_newer
+    latest = await read(limit=50)
+    assert latest.has_more and not latest.has_newer
+    middle = await read(latest.oldest_cursor, 50)
+    assert middle.has_more and middle.has_newer and middle.before == latest.oldest_cursor
+    oldest = await read(middle.oldest_cursor, 50)
+    assert not oldest.has_more and oldest.has_newer
+    assert tools(oldest) + tools(middle) + tools(latest) == tools(full)
+    assert tools(await read(oldest.newer_cursor, 50)) == tools(middle)
+    assert tools(await read(middle.newer_cursor, 50)) == tools(latest)
+
+    # Old event offsets and replaced snapshots must restart at the newest page.
+    runtime.history_pages[(sid, turn)] = (events, 401)
+    for cursor in ("dsh-detail-13", latest.oldest_cursor):
+        expired = await read(cursor, 50)
+        assert expired.before == cursor and expired.reset_required
+        assert not expired.authoritative and not expired.events
 
 
 @pytest.mark.asyncio

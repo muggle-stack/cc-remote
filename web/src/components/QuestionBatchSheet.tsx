@@ -1,3 +1,4 @@
+import { DshCountdown, type TimedAsk } from "./DshQuestions";
 import { ENGINE_LABELS } from "../protocol";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -20,8 +21,9 @@ function complete(question: AskQuestion, page: PageDraft): boolean {
   return answer.length > 0 && (!Array.isArray(answer) || answer.length <= 5);
 }
 
-export function QuestionBatchSheet({ engine, questions, draft, onSubmit, approvalDiff, dismissActions, onDismiss }: {
+export function QuestionBatchSheet({ engine, timerTarget, questions, draft, onSubmit, approvalDiff, dismissActions, onDismiss }: {
   engine: Engine;
+  timerTarget?: TimedAsk;
   questions: AskQuestion[];
   draft?: { key: string; store: Map<string, QuestionDraft> };
   onSubmit: (answers: (string | string[])[]) => boolean | void;
@@ -35,6 +37,7 @@ export function QuestionBatchSheet({ engine, questions, draft, onSubmit, approva
     return saved?.signature === JSON.stringify(questions) ? saved : undefined;
   });
   const [page, setPage] = useState(Math.min(initial?.page ?? 0, questions.length - 1));
+  const [editing, setEditing] = useState(false);
   const [collapsed, setCollapsed] = useState(initial?.collapsed ?? false);
   const resumeRef = useRef<HTMLButtonElement>(null);
   const focusResume = useRef(false);
@@ -63,6 +66,7 @@ export function QuestionBatchSheet({ engine, questions, draft, onSubmit, approva
     while (draft.store.size > 64) draft.store.delete(draft.store.keys().next().value!);
   };
   const update = (patch: Partial<PageDraft>) => {
+    setEditing(true);
     const next = pagesRef.current.map((value, index) => index === page ? { ...value, ...patch } : value);
     save(next);
     setError("");
@@ -155,6 +159,7 @@ export function QuestionBatchSheet({ engine, questions, draft, onSubmit, approva
     <div ref={headingRef} tabIndex={-1} className="question-dialog-title">
       <EngineIcon engine={engine} size={26} />
       <span>{engineName} 想确认一下</span>
+      {timerTarget && <DshCountdown key={timerTarget.ask} target={timerTarget} editing={editing} />}
       {questions.length > 1 && <span className="qa-progress" aria-live="polite"
         aria-label={`第 ${page + 1} 题，共 ${questions.length} 题`}>{page + 1} / {questions.length}</span>}
       <QuestionCollapseButton onPointerDown={ime.commitCompositionBeforePointerSubmit}
@@ -171,7 +176,9 @@ export function QuestionBatchSheet({ engine, questions, draft, onSubmit, approva
     <div ref={scrollRef} className="sheet-scroll" onScroll={() => {
       if (!dialogRef.current?.open) return;
       const scrollTop = scrollRef.current?.scrollTop ?? 0;
-      if (scrollTop !== pagesRef.current[page].scrollTop) update({ scrollTop });
+      if (scrollTop !== pagesRef.current[page].scrollTop) {
+        save(pagesRef.current.map((entry, index) => index === page ? { ...entry, scrollTop } : entry));
+      }
     }}>
       {(question.header || question.multi_select) && <div className="qa-page-meta">
         <span>{question.header}</span>{question.multi_select && <span>可多选</span>}

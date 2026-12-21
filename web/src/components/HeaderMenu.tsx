@@ -182,10 +182,10 @@ export function HeaderMenu({
             onPointerDown={(event) => event.stopPropagation()}>
             {page === "main" ? (
               <div className="header-menu-items">
-                {engine === "dsh" && <button type="button" className="header-menu-item"
-                  disabled aria-label="侧边聊天暂未开放" title={DSH_SIDECHAT_UNAVAILABLE}>
+                {engine === "dsh" && !onOpenBtw && <button type="button" className="header-menu-item"
+                  disabled aria-label="侧边聊天暂不可用" title={DSH_SIDECHAT_UNAVAILABLE}>
                   <SideChatIcon size={18} />
-                  <b>侧边聊天 · 暂未开放</b>
+                  <b>侧边聊天 · 暂不可用</b>
                 </button>}
                 {onOpenBtw && <button ref={firstRef} type="button"
                   className="header-menu-item" aria-label="打开侧边聊天" onClick={() => {

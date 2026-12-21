@@ -10,6 +10,7 @@ import {
 } from "react";
 import { EngineIcon, Icon } from "../icons";
 import { SpeedPicker } from "./SpeedPicker";
+import { DshModelOptions } from "./DshModelOptions";
 import { newChatSpeed, normalizeSpeed, speedsFor } from "../codex-speed";
 import {
   isClientSlash, isGeminiGoalCommand, matchCommands, matchSkills, modelsFor, permsFor, routeComposerInput, skillToken, slashToken, dshPermissionLabel,
@@ -154,13 +155,13 @@ const defaultExecutionControls = (
 });
 
 function NewChatSelectorSheet({
-  open, kind, options, current, showIcons, onClose, onPick, catalogUnavailable, onRequestModels,
+  open, kind, options, current, dshModels, onClose, onPick, catalogUnavailable, onRequestModels,
 }: {
   open: boolean;
   kind: "models" | "efforts";
   options: SelectorOption[];
   current: string | null;
-  showIcons: boolean;
+  dshModels?: Model[];
   onClose: () => void;
   onPick: (value: string | null) => void;
   catalogUnavailable?: boolean;
@@ -182,7 +183,7 @@ function NewChatSelectorSheet({
               className={"cmd" + (option.id === current ? " sel" : "")}
               aria-pressed={option.id === current}
               onClick={() => onPick(option.id)}>
-              {showIcons && <span className="cmd-ic"><Icon name={option.icon} size={17} /></span>}
+              {kind === "efforts" && <span className="cmd-ic"><Icon name={option.icon} size={17} /></span>}
               <span className="cmd-tx">
                 <span className="cmd-nm">{option.name}</span>
                 <span className="cmd-ds">{option.description}</span>
@@ -192,6 +193,7 @@ function NewChatSelectorSheet({
                 : <span className="cmd-kbd" />}
             </button>
           ))}
+          {!!dshModels?.length && <DshModelOptions models={dshModels} current={current} onPick={onPick} />}
         </div>
     </CenteredSheet>
   );
@@ -445,7 +447,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       ? `使用本机配置 · ${localModelName}`
       : "不发送模型覆盖，使用本机配置",
     icon: "cpu",
-  }, ...modelList.map((candidate) => ({
+  }, ...(engine === "dsh" ? [] : modelList).map((candidate) => ({
     id: candidate.id,
     name: candidate.name,
     description: candidate.ds,
@@ -1081,7 +1083,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       <NewChatSelectorSheet
         open={sheetKind !== null}
         kind={sheetKind ?? "models"}
-        showIcons={sheetKind === "efforts" || engine === "dsh"}
+        dshModels={sheetKind === "models" && engine === "dsh" ? modelList : undefined}
         options={sheetKind === "efforts" ? effortOptions : modelOptions}
         catalogUnavailable={(engine === "codex" || engine === "antigravity") && modelList.length === 0}
         onRequestModels={onRequestModels}

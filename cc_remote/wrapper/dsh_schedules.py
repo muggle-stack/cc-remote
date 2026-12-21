@@ -6,14 +6,18 @@ import hashlib
 import json
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, native_session_id, native_side_ids, wire_session_id
 
 FIELDS = ("id", "kind", "title", "prompt", "scheduledAt", "afterSeconds", "everySeconds",
           "time", "timeZone", "weekdays", "expression", "rrule", "updatedAt", "executionActive", "deliveryFloorEndsAt")
 
 
-def visible(runtime, row):
-    private = runtime.sidechats.check()
+async def private_sessions(runtime):
+    rows = await runtime.client.list_sessions()
+    return set(runtime.sidechats.check()) | {wire_session_id(sid) for sid in native_side_ids(rows)}
+
+
+def visible(private, row):
     target = row.get("target", {})
     ids = [*row.get("involvedSessionIds", []), target.get("sessionId")]
     return not any(sid and wire_session_id(sid) in private for sid in ids)
@@ -23,7 +27,8 @@ async def catalog(runtime):
     rows = await runtime.client.rpc("schedule/catalog")
     if not isinstance(rows, list):
         raise DshError("schedule_invalid", "DSH 任务列表格式不兼容。")
-    return [row for row in rows if visible(runtime, row)]
+    private = await private_sessions(runtime)
+    return [row for row in rows if visible(private, row)]
 
 
 def item(row):
@@ -56,7 +61,7 @@ async def read(runtime, cmd, response):
     value = await runtime.client.rpc("schedule/history", {"request": {"id": cmd.query, "limit": 30}})
     if value.get("code"):
         raise DshError("schedule_history", "投递记录暂不可用，请刷新任务列表。")
-    private = runtime.sidechats.check()
+    private = await private_sessions(runtime)
     result = []
     for index, record in enumerate(value.get("records", [])[:30]):
         sid = wire_session_id(record["targetSessionId"]) if record.get("targetSessionId") else None
@@ -68,7 +73,7 @@ async def read(runtime, cmd, response):
 
 
 async def target(runtime, value):
-    if not isinstance(value, dict) or value.get("kind") not in {"session", "new_once", "new"}:
+    if not isinstance(value, dict) or value.get("kind") not in ("session", "new_once", "new"):
         raise DshError("invalid_control", "请选择任务执行位置。")
     kind = value["kind"]
     if kind == "session":
@@ -76,7 +81,7 @@ async def target(runtime, value):
         native = native_session_id(sid)
         rows = await runtime.client.list_sessions()
         if (sid in runtime.sidechats.check() or not any(row["sessionId"] == native
-                and row.get("origin") != "subagent" for row in rows)):
+                and row.get("origin") not in ("subagent", "side") for row in rows)):
             raise DshError("private_session", "请选择当前设备上的普通会话。")
         return {"kind": kind, "sessionId": native}
     create = value.get("create", {})
@@ -100,7 +105,7 @@ def fields(value, *, creating=False):
                 raise DshError("invalid_control", "请填写有效的任务名称和内容。")
     if "timing" in value or creating:
         timing = value.get("timing")
-        if not isinstance(timing, dict) or timing.get("kind") not in {"after", "at", "every", "daily", "weekly", "cron", "rrule"}:
+        if not isinstance(timing, dict) or timing.get("kind") not in ("after", "at", "every", "daily", "weekly", "cron", "rrule"):
             raise DshError("invalid_control", "请选择有效的执行时间规则。")
     return dict(value)
 
@@ -108,9 +113,7 @@ def fields(value, *, creating=False):
 async def manage(runtime, body):
     action = body["action"]
     if action == "schedule_cleanup":
-        rows = await runtime.client.rpc("schedule/catalog")
-        ended = [row for row in rows if row.get("status") == "ended"]
-        allowed = [row for row in ended if visible(runtime, row)]
+        allowed = [row for row in await catalog(runtime) if row.get("status") == "ended"]
         if body.get("revision") != cleanup_revision(allowed):
             raise DshError("schedule_conflict", "已结束任务清单已变化，请重新读取后确认。")
         if not allowed:

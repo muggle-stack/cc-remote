@@ -578,7 +578,7 @@ export function ArtifactPanel(props: ComponentProps<typeof ArtifactContent>) {
   return artifact ? <ArtifactContent {...props} artifact={artifact} /> : null;
 }
 
-function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
+function ArtifactContent({ artifact, active, hasBtw, dshSidechat, onTab, onClose,
   onRefresh, onOpenFile, onLoadPreviewAsset, onEvictPreviewAssets, onAuthorizePreview,
   onSaveMarkdown, onDirtyChange, theme, displayName, machineId, onBack, backLabel, previewDevice }: {
   machineId?: string | null;
@@ -589,6 +589,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   artifact: Artifact;
   active: RightPanelView;
   hasBtw: boolean;
+  dshSidechat?: boolean;
   onTab: (v: RightPanelView) => void;
   onClose: () => void;
   onRefresh?: (path: string, line?: number) => void;
@@ -826,7 +827,7 @@ function ArtifactContent({ artifact, active, hasBtw, onTab, onClose,
   const original = artifactMediaUrl(previewMachineId, artifact.mediaId);
   const downloadUnavailable = artifact.truncated || !!artifact.convertedFrom;
   const tabs = hasBtw ? <PanelTabs active={active}
-    artifactKind={artifact.kind} hasArtifact hasBtw={hasBtw} onTab={switchPanelTab} /> : null;
+    artifactKind={artifact.kind} hasArtifact hasBtw={hasBtw} dsh={dshSidechat} onTab={switchPanelTab} /> : null;
   const controlsUnavailable = loading || !!artifact.error || !!artifact.authorization;
   // The optimistic file request only distinguishes Markdown from generic files.
   // Reserve HTML controls before the device confirms the preview format.

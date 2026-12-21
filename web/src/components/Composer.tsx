@@ -89,6 +89,8 @@ const ContextPopover = lazy(() => import("./ContextPopover"));
 const DshCommandFeedback = lazy(() => import("./DshCommandFeedback"));
 const ComposerSnow = lazy(() => import("./ComposerSnow"));
 
+export type SidechatDraft = { text: string; onTransferred: () => void };
+
 interface Props {
   maintenance?: boolean;
   voiceEnabled?: boolean;
@@ -165,7 +167,7 @@ interface Props {
   onSetCollaborationMode: (mode: CollaborationModeName) => void;
   onClear: () => void;
   onContext: () => void;
-  onOpenBtw?: () => void;
+  onOpenBtw?: (input?: SidechatDraft) => boolean | void;
   onDiff?: () => void;
   onPreview?: (path: string) => void;
   onOpenFiles?: (path?: string) => void;
@@ -246,13 +248,24 @@ export function Composer(p: Props) {
   const pasteGuard = useClipboardPasteGuard(taRef, p.draftKey);
   const [referenceCaret, setReferenceCaret] = useState(0);
   const refs = useDshReferences(p.readDsh, p.dshSid, input, referenceCaret, p.engine === "dsh" && !p.archived);
+  const pendingReference = useRef<{ key: string; value: string; caret: number } | null>(null);
+  // Restore the caret with the controlled value. A later animation frame can
+  // overwrite a new selection or move focus to another session's composer.
+  useLayoutEffect(() => {
+    const pending = pendingReference.current;
+    pendingReference.current = null;
+    const field = taRef.current;
+    if (!pending || pending.key !== p.draftKey || field?.value !== pending.value) return;
+    field.focus();
+    field.setSelectionRange(pending.caret, pending.caret);
+  }, [draft, p.draftKey]);
   const pickReference = (item: DshItem) => {
     if (!refs.token || !item.mention) return;
     const replacement = item.mention + (item.state === "directory" ? "" : " ");
     const next = input.slice(0, refs.token.start) + replacement + input.slice(refs.token.end);
     const caret = refs.token.start + replacement.length;
+    pendingReference.current = { key: p.draftKey, value: next, caret };
     setInput(next); setReferenceCaret(caret);
-    requestAnimationFrame(() => { taRef.current?.focus(); taRef.current?.setSelectionRange(caret, caret); });
   };
   const imeSubmitRef = useRef(new ImeSubmitGuard());
   const buttonSendTimerRef = useRef<number | null>(null);
@@ -413,7 +426,7 @@ export function Composer(p: Props) {
   const cmdToken = slashToken(input);
   const cmdMatches = cmdToken !== null
     ? [...matchCommands(cmdToken, p.engine, p.surface ?? "code", p.antigravity?.commands), ...(p.engine === "dsh"
-      ? dshCommandMatches(cmdToken, p.dsh) : [])] : [];
+      ? dshCommandMatches(cmdToken, p.dsh, !!p.onOpenBtw) : [])] : [];
   const currentSkillToken = p.engine === "codex" || p.engine === "dsh" ? skillToken(input) : null;
   const skillMatches = currentSkillToken !== null && p.skills
     ? matchSkills(currentSkillToken, p.skills) : [];
@@ -704,8 +717,22 @@ export function Composer(p: Props) {
         }
         break;
       case "rollback": flash("Codex Rollback 暂未开放"); break;
-      // /btw: open an ephemeral side-fork panel (both engines).
-      case "btw": p.onOpenBtw?.(); break;
+      case "side":
+      case "btw":
+        if (p.engine === "dsh" && (hasAttachments || pastes.length)) {
+          flash("请打开侧聊后再添加附件"); return;
+        }
+        if (p.engine === "dsh" && args) {
+          // A denied or interrupted fork must leave the original command intact.
+          p.onOpenBtw?.({ text: args, onTransferred: () => {
+            if (draftKeyRef.current === p.draftKey) {
+              updateDraft(current => current === draft ? { ...current, input: "" } : current);
+            }
+          } });
+          return;
+        }
+        if (p.onOpenBtw?.() === false) return;
+        break;
       case "diff":
         if (args.trim()) { flash("/diff 不接受参数"); return; }
         p.onDiff?.();
@@ -772,7 +799,7 @@ export function Composer(p: Props) {
     }
     if (isClientSlash(p.engine, slash) || p.engine === "dsh" && slash === "goal") {
       runClientSlash(slash, "");
-      if (slash !== "btw" && slash !== "goal") focusTa();
+      if (slash !== "side" && slash !== "btw" && slash !== "goal") focusTa();
       return;
     }
     setInput("/" + slash + " ");
@@ -786,7 +813,7 @@ export function Composer(p: Props) {
 
   const send = (value = taRef.current?.value ?? input, mode: SendMode = "steer") => {
     if (locked || mediaUpload.isImporting()) return;
-    const route = routeComposerInput(value, p.engine, p.surface);
+    const route = routeComposerInput(value, p.engine, p.surface, !!p.onOpenBtw);
     if (route.kind === "blocked") { flash(route.message); return; }
     const raw = value.trim();
     const parsed = parseSlash(raw);

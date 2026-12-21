@@ -186,6 +186,8 @@ export interface Turn {
   done: boolean;
   interrupted?: boolean;
   error?: string;
+  /** Authoritative native turn/end number, including failures without a step. */
+  dshTurn?: number;
   /** Browser-side provisional terminal classification. It lets a later
    * authoritative History snapshot repair reconnect/compaction boundaries;
    * it is never native terminal proof by itself. */

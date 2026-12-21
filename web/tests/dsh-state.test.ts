@@ -7,6 +7,36 @@ import type { Turn } from "../src/reducer.ts";
 const harness = await createServer({ root: process.cwd(), appType: "custom",
   logLevel: "silent", server: { middlewareMode: true, watch: null } });
 try {
+  const { dshThinkingPreview, dshThinkingText, dshToolPresentation, dshActivitySummary, groupDshActivity } =
+    await harness.ssrLoadModule("/src/dsh-activity.ts");
+  const command = { kind: "tool", tool: "bash", tool_use_id: "a", done: true,
+    input: { command: "cd /work && npm test", description: "验证移动端\n更多信息" } };
+  assert.equal(dshToolPresentation(command).summary, "验证移动端");
+  assert.equal(dshToolPresentation({ ...command, input: { command: "ls -la" } }).summary, "ls -la");
+  assert.equal(dshToolPresentation({ ...command, tool: "read",
+    input: { file_path: "/workspace/long/folder/README.md" } }).summary, "README.md");
+  assert.equal(dshThinkingPreview("  \n**检查配置**\n\n下一段", true), "检查配置");
+  assert.equal(dshThinkingPreview("第一段\n\n第二段\n还在写", false), "第二段");
+  assert.equal(dshThinkingPreview("第一段\n\n还在写", false), "第一段");
+  assert.equal(dshThinkingText("\n<signa"), "");
+  assert.equal(dshThinkingText("<signature>private"), "");
+  assert.deepEqual(groupDshActivity([{ kind: "item", block: { kind: "text", channel: "thinking",
+    message_id: "signature", text: "<signature>private</signature>" } }]), []);
+  assert.equal(dshThinkingText("<signature>private</signature>\n可见内容"), "可见内容");
+  assert.equal(dshToolPresentation({ ...command, tool: "web_search", input: { queries: ["本地模型"] } }).summary, "本地模型");
+  const todo = { ...command, tool: "todo_write", tool_use_id: "b", input: { todos: [
+    { content: "确定范围", status: "completed" }, { content: "核对参数", status: "in_progress" },
+  ] } };
+  assert.equal(dshToolPresentation(todo).summary, "1/2 已完成 · 核对参数");
+  assert.equal(dshToolPresentation({ ...todo, input: { todos: [null] } }).todos, undefined);
+  assert.equal(dshActivitySummary([{ kind: "tools", tools: [todo, command] }], false).label, "已更新计划并运行命令");
+  const context = { kind: "item", block: { kind: "process", item_id: "i", processKind: "hook",
+    tool: "context_injection", server: "dsh", done: true, title: "上下文注入" } };
+  const groups = groupDshActivity([context, { kind: "tools", tools: [command] },
+    { kind: "item", block: { kind: "text", channel: "commentary", text: "说明" } },
+    { kind: "tools", tools: [todo] }]);
+  assert.deepEqual(groups.map((g: {kind: string}) => g.kind), ["activity", "item", "activity"]);
+  assert.equal(dshActivitySummary(groups[0].rows, false).label, "已运行命令");
   const { producedFiles } = await harness.ssrLoadModule(resolve("../integrations/dsh/cc-remote.mjs"));
   const patchEvents = (text: string, error = false) => [
     { type: "tool/call", data: { callId: "patch", name: "apply_patch", arguments: JSON.stringify({ input: ["created.txt", "moved.txt", "removed.txt", "saved.txt", "forged.txt", "never.txt"].map(path => "*** Add File: " + path).join("\n") }) } },
@@ -26,6 +56,13 @@ try {
       assert.equal(routeComposerInput(input, engine).kind, "client");
     }
   }
+  assert.equal(routeComposerInput("/side question", "dsh").kind, "blocked");
+  for (const slash of ["side", "btw"]) {
+    assert.deepEqual(routeComposerInput("/" + slash + " question", "dsh", "code", true),
+      { kind: "client", slash, args: "question" });
+  }
+  assert.deepEqual(dshCommandMatches("", { commands: [{ name: "side", description: "native" }] }, true)
+    .filter((c: { slash: string }) => c.slash === "side").map((c: { slash: string }) => c.slash), ["side"]);
   assert.equal(commandsFor("dsh").some((command: { slash?: string }) => command.slash === "btw"), false);
   assert.deepEqual(dshCommandMatches("btw", { commands: [{ name: "btw", description: "old command" }] }), []);
   const { initialState, createRuntime, reduce } = await harness.ssrLoadModule("/src/reducer.ts");

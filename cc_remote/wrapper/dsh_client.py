@@ -1,4 +1,4 @@
-"""DSH 0.2.2's official, local API Peer and bounded Remote transport.
+"""DSH's official, local API Peer and bounded Remote transport.
 
 Only control credentials live here. Model authentication stays entirely in DSH.
 Every socket generation owns its own API Cookie; a failed write is never retried.
@@ -23,38 +23,54 @@ from uuid import uuid4
 
 import httpx
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from cc_remote.log import logger
 
-TESTED_DSH_VERSION = "0.2.2-rc.1"
+LEGACY_DSH_VERSION = "0.2.2-rc.1"
+TESTED_DSH_VERSION = "0.3.0-rc.4"
+SUPPORTED_DSH_VERSIONS = (LEGACY_DSH_VERSION, TESTED_DSH_VERSION)
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # A follow snapshot is reconciled through bounded HTTP history reads before
 # consuming its live tail. Reasoning/tool chunks can burst while those complete;
 # the shared byte budget remains the hard memory boundary for every subscription.
 MAX_STREAM_ITEMS = 4096
 MAX_STREAMS = 64
+# Leave room for session/follow, session/control and the Host event stream.
+PANEL_STREAM_LIMIT = MAX_STREAMS - 8
 log = logger("dsh_client")
 _SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,123}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 READ_ENDPOINTS = frozenset({
+    "agentPresets/composed", "connectors/scanImports", "pluginManager/listVersionExemptions",
+    "workspaceFiles/search", "workspaceFiles/stat",
     "pluginMarket/listIndexes", "pluginMarket/search", "pluginMarket/readEntryDetail",
-    "session/list", "session/search", "session/modelCatalog", "session/page",
+    "session/list", "session/search", "session/modelCatalog", "models/catalog", "session/page",
     "session/projections", "session/events", "session/state", "session/attachment", "agentPresets/list",
     "commands/list", "skills/list", "permissionPresets/catalog", "goals/get",
     "pluginInventory/list", "pluginManager/listPlugins", "sessionReferenceResolver/candidates",
     "terminal/list", "terminal/environment", "terminal/shells", "schedule/catalog", "schedule/history", "schedule/deliveryLimits", "settings/describe", "agentPresets/read", "pluginManager/listBundles", "pluginManager/inspect", "pluginManager/listVersions", "pluginManager/readBundleDetail",
 })
 WRITE_ENDPOINTS = frozenset({
+    "terminal/handBack", "userQuestions/holdTimeout", "userQuestions/answer", "agentPresets/select",
+    "connectors/importServers", "connectors/saveServer", "connectors/setServerEnabled",
+    "mcpManager/probe", "mcpManager/restart", "pluginManager/cancelInstall",
+    "pluginManager/setVersionExemption", "workspace/insertBefore", "workspace/create",
+    "sessionStatus/mark", "sessionAutoResume/decide", "agentTeams/setEnabled", "subagents/selectModelByUser",
     "pluginMarket/setIndexes", "schedule/deleteInactive", "actionCards/act",
     "session/create", "session/prompt", "session/cancel", "session/updateQueue",
     "session/selectModel", "session/rename", "session/fork", "commands/execute",
+    "sidechat/fork", "sidechat/archiveUnused",
     "fileReferences/list", "fileUploads/upload", "$events/result",
     "goals/create", "goals/edit", "goals/pause", "goals/resume", "goals/complete",
-    "goals/clear", "subagents/prompt", "subagents/interruptByParent",
+    "goals/clear", "subagents/prompt", "subagents/interruptByParent", "subagents/interruptByUser",
     "pluginManager/setPluginEnabled", "job/kill", "workspace/archiveSession", "workspace/unarchiveSession",
     "terminal/create", "terminal/rename", "terminal/close", "schedule/create", "schedule/edit", "schedule/run", "settings/update", "settings/mutate", "pluginManager/installBundle", "pluginManager/updateBundle", "pluginManager/setBundleEnabled", "pluginManager/removeBundle",
 })
-STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events"})
+STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events",
+                              "terminal/watch", "userQuestions/watchTimeout", "userQuestions/attachWait",
+                              "pluginEvents/follow", "connectors/watchServers", "mcpManager/watch",
+                              "workspaceFiles/changes", "sessionStatus/follow", "sessionAutoResume/watch"})
 
 
 class DshError(RuntimeError):
@@ -76,6 +92,24 @@ def wire_session_id(sid: str) -> str:
     value = "dsh@" + sid
     native_session_id(value)
     return value
+
+
+def native_side_ids(rows):
+    """A delegated session inherits its parent's visibility, even when cold."""
+    private = set()
+    children = {}
+    for row in rows:
+        if row.get("origin") == "side":
+            private.add(row["sessionId"])
+        elif row.get("origin") == "subagent" and row.get("parentSessionId"):
+            children.setdefault(row["parentSessionId"], []).append(row["sessionId"])
+    pending = list(private)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in private:
+                private.add(child)
+                pending.append(child)
+    return private
 
 
 def local_origin(value: str) -> str:
@@ -142,6 +176,8 @@ def _remote_error(value: object) -> DshError:
         "session/migration-required": "此 DSH 会话需要先在官方客户端完成格式升级。",
         "session/writer-held": "该 DSH 会话由其他原生进程持有。",
         "session/model-unavailable": "当前 DSH 模型不可用，请重新选择原生模型。",
+        "models/provider-credentials-unavailable": "DSH 无法读取模型提供方凭据，请检查原生登录状态。",
+        "models/provider-models-unavailable": "DSH 暂时无法读取提供方模型目录。",
         "gateway/not-found": "当前 DSH 未提供此接口或插件。",
         "remote-access/denied": "DSH 未授权此操作。",
         "session/agent-busy": "DSH 当前正在处理任务，请稍后重试。",
@@ -156,7 +192,14 @@ class _Peer:
     generation: str = field(default_factory=lambda: uuid4().hex)
     streams: dict[str, asyncio.Queue] = field(default_factory=dict)
     queued_bytes: int = 0
+    version: str | None = None
+    session_privacy: dict[str, bool] = field(default_factory=dict)
     reader: asyncio.Task | None = None
+
+
+async def model_catalog(client):
+    version = await client.host_version()
+    return await client.rpc("models/catalog" if version == TESTED_DSH_VERSION else "session/modelCatalog")
 
 
 class DshClient:
@@ -226,10 +269,16 @@ class DshClient:
             peer.reader = asyncio.create_task(self._read(peer), name="dsh-api-peer")
             return peer
 
-    async def rpc(self, endpoint: str, args: dict | None = None):
+    @property
+    def generation(self):
+        return self._peer.generation if self._peer else None
+
+    async def rpc(self, endpoint: str, args: dict | None = None, *, generation: str | None = None):
         if endpoint not in READ_ENDPOINTS | WRITE_ENDPOINTS:
             raise DshError("unsupported", "此 DSH 操作尚未适配。")
         peer = await self._connection()
+        if generation is not None and generation != peer.generation:
+            raise DshError("disconnected", "DSH 连接已变化，请刷新后重试。")
         request_id = uuid4().hex
         uncertain = endpoint in WRITE_ENDPOINTS
         envelope = {"type": "client-request", "rpcId": request_id,
@@ -237,7 +286,8 @@ class DshClient:
         try:
             # Package operations can include a native download/build/restore. A
             # timeout is still an unknown outcome and must never trigger replay.
-            timeout = 600 if endpoint in {"pluginManager/installBundle", "pluginManager/updateBundle"} else 30
+            timeout = 600 if endpoint in {"pluginManager/installBundle", "pluginManager/updateBundle",
+                                         "pluginManager/cancelInstall"} else 30
             async with asyncio.timeout(timeout), peer.http.stream("POST", "/api/" + endpoint, json=envelope,
                                         timeout=httpx.Timeout(timeout, connect=5)) as response:
                 if response.status_code in {401, 403}:
@@ -321,7 +371,8 @@ class DshClient:
         if endpoint not in STREAM_ENDPOINTS:
             raise DshError("unsupported", "此 DSH 订阅尚未适配。")
         peer = await self._connection()
-        if len(peer.streams) >= MAX_STREAMS:
+        core = endpoint == "$events" or endpoint.startswith("session/") or endpoint == "workspace/follow"
+        if len(peer.streams) >= (MAX_STREAMS if core else PANEL_STREAM_LIMIT):
             raise DshError("stream_limit", "DSH 订阅数量已达上限。")
         stream_id = uuid4().hex
         queue: asyncio.Queue = asyncio.Queue(MAX_STREAM_ITEMS)
@@ -348,6 +399,8 @@ class DshClient:
                     terminal = True
                     raise value
                 yield value
+        except (ConnectionClosed, OSError):
+            raise DshError("disconnected", "DSH 实时连接中断，正在等待重新连接。") from None
         finally:
             peer.streams.pop(stream_id, None)
             while not queue.empty():
@@ -358,6 +411,7 @@ class DshClient:
                     await peer.socket.send(json.dumps({"type": "cancel", "streamId": stream_id}))
 
     async def list_sessions(self) -> list[dict]:
+        peer = await self._connection()
         result = await self.rpc("session/list", {"_request": {}})
         if not isinstance(result, dict) or not isinstance(result.get("items"), list):
             raise DshError("invalid_catalog", "DSH 会话目录格式不兼容。")
@@ -365,7 +419,18 @@ class DshClient:
             if not isinstance(row, dict) or not isinstance(row.get("sessionId"), str):
                 raise DshError("invalid_catalog", "DSH 会话目录格式不兼容。")
             wire_session_id(row["sessionId"])
+        private = native_side_ids(result["items"])
+        peer.session_privacy = {row["sessionId"]: row["sessionId"] in private for row in result["items"]}
         return result["items"]
+
+    async def check_session(self, sid):
+        # Session origin is immutable. A deep link can arrive before session/list.
+        peer = await self._connection()
+        native = native_session_id(sid)
+        if native not in peer.session_privacy:
+            await self.list_sessions()
+        if peer is not self._peer or peer.session_privacy.get(native) is not False:
+            raise DshError("private_session", "请在 DSH 中打开原生侧聊。")
 
     async def list_subagents(self, parent):
         native = native_session_id(parent)
@@ -380,8 +445,11 @@ class DshClient:
             local = row.get("origin") == "subagent" and row.get("parentSessionId") == native
             entries.append({**child, "activity": "running" if local and row.get("running") else "inactive",
                 "hasChildren": bool(row.get("projections", {}).get("values", {}).get("subagentCatalog", [])),
+                "modelSelection": row.get("projections", {}).get("values", {}).get("modelSelection") if local else None,
                 "available": local})
-        return {"parentAvailable": bool(rows.get(native, {}).get("agentAvailable")), "entries": entries}
+        return {"parentAvailable": bool(rows.get(native, {}).get("agentAvailable")), "entries": entries,
+                "root": native in rows and rows[native].get("origin") not in ("subagent", "side"),
+                "team": baseline.get("values", {}).get("agentTeam")}
 
     async def history_baseline(self, sid: str) -> dict:
         baseline = await self.rpc("session/projections", {"request": {
@@ -466,6 +534,8 @@ class DshClient:
         if first_turn_seq is not None and page["records"]:
             page["hasMore"] = page["hasMore"] and page["records"][0]["event"]["seq"] > first_turn_seq
             return {**page, "cursor": cursor, "projections": baseline}
+        descriptor = baseline["values"]["subagent"].get("seq") if address["kind"] == "subagent" else None
+        boundary = descriptor if type(descriptor) is int and descriptor >= 0 else -1
         if page["hasMore"]:
             if not page["records"]:
                 raise DshError("invalid_history", "DSH 历史分页未前进。")
@@ -477,35 +547,60 @@ class DshClient:
                 scanned_bytes += len(json.dumps(older).encode())
                 if scanned_records > 40000 or scanned_bytes > MAX_RESPONSE_BYTES:
                     raise DshError("history_too_large", "DSH 历史读取超过安全上限，请使用原生导出。")
-                if any(row["event"]["type"] in {"turn/start", "turn/end", "assistant/message"}
+                if any(row["event"]["seq"] > boundary
+                       and row["event"]["type"] in {"turn/start", "turn/end", "assistant/message"}
                        for row in older["records"]):
                     break
-                if not older["hasMore"]:
+                if not older["hasMore"] or any(row["event"]["seq"] <= boundary for row in older["records"]):
                     page = {**page, "hasMore": False}
                     break
                 if not older["records"]:
                     raise DshError("invalid_history", "DSH 历史分页未前进。")
                 before = older["records"][0]["event"]["seq"]
+        if address["kind"] == "subagent":
+            # A fork inherits its parent's log. Never label those questions as
+            # the child's task. The Host binds this descriptor to the child.
+            if boundary >= 0:
+                records = [row for row in page["records"] if row["event"]["seq"] >= boundary]
+                page = {**page, "records": records, "hasMore": bool(
+                    page["hasMore"] and records and records[0]["event"]["seq"] > boundary + 1)}
         return {**page, "cursor": cursor, "projections": baseline,
+                **({"delegated_by": address["parentSessionId"]} if address["kind"] == "subagent" else {}),
                 **({"commands": metadata["commands"]} if commands else {}),
                 **({"deliverables": metadata["deliverables"]} if deliverables else {})}
 
-    async def draft_catalog(self, cwd, preset=None):
-        value = await self.read_route("/api/cc-remote.catalog", {"cwd": cwd, **({"preset": preset} if preset else {})})
-        if not isinstance(value, dict) or value.get("contract") != 3 or value.get("version") != TESTED_DSH_VERSION:
-            raise DshError("metadata_required", f"请加载 DSH {TESTED_DSH_VERSION} 对应的 cc-remote 元数据插件。")
+    async def host_version(self):
+        # Never carry a capability choice over to a reconnected Host.
+        peer = await self._connection()
+        if peer.version is None:
+            await self.draft_catalog(str(Path.cwd()))
+        if peer is not self._peer or not peer.version:
+            raise DshError("disconnected", "DSH 连接已变化，请重新读取版本。")
+        return peer.version
+
+    def _accept_metadata(self, value, peer):
+        if (not isinstance(value, dict) or value.get("contract") != 3
+                or value.get("version") not in SUPPORTED_DSH_VERSIONS):
+            raise DshError("metadata_required", f"请加载与 DSH {' 或 '.join(SUPPORTED_DSH_VERSIONS)} 对应的 cc-remote 元数据插件。")
+        if peer is not self._peer or peer.version not in (None, value["version"]):
+            raise DshError("metadata_required", "DSH 元数据版本或连接已变化，请重新配对。")
+        peer.version = value["version"]
         return value
+
+    async def draft_catalog(self, cwd, preset=None):
+        peer = await self._connection()
+        value = await self.read_route("/api/cc-remote.catalog", {"cwd": cwd, **({"preset": preset} if preset else {})})
+        return self._accept_metadata(value, peer)
 
     async def metadata(self, sid: str, *, query=None):
         params = {"sessionId": native_session_id(sid)}
         if query:
             params["query"] = query
+        peer = await self._connection()
         value = await self.read_route("/api/cc-remote.metadata", params)
-        if (not isinstance(value, dict) or value.get("contract") != 3
-                or value.get("version") != TESTED_DSH_VERSION
-                or value.get("sessionId") != native_session_id(sid)):
-            raise DshError("metadata_required", f"请加载与 DSH {TESTED_DSH_VERSION} 对应的 cc-remote 元数据插件。")
-        return value
+        if not isinstance(value, dict) or value.get("sessionId") != native_session_id(sid):
+            raise DshError("metadata_required", "DSH 会话元数据不可用，请检查 cc-remote 元数据插件。")
+        return self._accept_metadata(value, peer)
 
     async def read_route(self, route: str, params: dict):
         if route not in {"/api/changes.summary", "/api/changes.diff", "/api/cc-remote.metadata", "/api/cc-remote.catalog"}:
@@ -526,7 +621,11 @@ class DshClient:
             if not isinstance(value, dict):
                 raise ValueError
             return value
-        except (httpx.HTTPError, ValueError):
+        except DshError:
+            raise
+        except (httpx.HTTPError, ValueError, RuntimeError):
+            if peer.http.is_closed or peer is not self._peer:
+                raise DshError("disconnected", "DSH 连接已变化，请重新读取版本。") from None
             raise DshError("read_failed", "DSH 原生数据读取失败。") from None
 
     async def create_schedule(self, request):

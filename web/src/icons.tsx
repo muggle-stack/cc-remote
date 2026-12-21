@@ -2,6 +2,7 @@
 // One <Icon name="..."/> component renders the SVG; sizes via prop.
 import { useEffect, useId, useState } from "react";
 import type { Engine } from "./protocol";
+import { DshWhale, DshWhaleReplay } from "./components/DshWhale";
 import geminiMark from "./assets/gemini-mark.svg?no-inline";
 import dshMark from "./assets/dsh-mark.svg?no-inline";
 import engineMarks from "./assets/engine-marks.svg?no-inline";
@@ -25,6 +26,7 @@ function ClaudeDoneReplay({ size }: { size: number }) {
 }
 
 export function EngineWorking({ engine, size = 22 }: { engine: Engine; size?: number }) {
+  if (engine === "dsh") return <DshWhale size={Math.min(18, size)} />;
   return engine === "claude"
     ? <span className="claude-working-mark is-alternating" style={{ width: size, height: size }} aria-hidden="true">
         <img src={claudeAlternatingFrames} width={size * 326} height={size} alt="" draggable={false} />
@@ -41,7 +43,7 @@ export function EngineDone({ engine, size = 22, label }: {
     const timer = window.setTimeout(() => setPlaying(false), 810);
     return () => window.clearTimeout(timer);
   }, [playing]);
-  if (engine === "dsh") return <EngineIcon engine={engine} size={size} />;
+  if (engine === "dsh") return <DshWhaleReplay size={size} label={label} />;
   if (engine !== "claude") {
     return <SparkReplay key={engine} engine={engine} size={size} label={label} />;
   }
@@ -73,6 +75,7 @@ const PATHS: Record<string, string> = {
   bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>',
   queue: '<path d="M4 7h16M4 12h16M4 17h10"/>',
   term: '<path d="M5 8l4 4-4 4M12 16h7"/>',
+  analysis: '<ellipse cx="12" cy="12" rx="5" ry="11" transform="rotate(-45 12 12)"/><ellipse cx="12" cy="12" rx="5" ry="11" transform="rotate(45 12 12)"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/>',
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M5 9h1m3 0h1m3 0h1m3 0h1M5 12h1m3 0h1m3 0h1m3 0h1M7 15h10"/>',
   logout: '<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/>',
   notify: '<path d="M18 8a6 6 0 00-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/>',

@@ -9,10 +9,19 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import re
 import time
 
 from cc_remote.protocol import DshItem, DshReadResult
 from cc_remote.wrapper.dsh_client import DshError, native_session_id
+
+
+# Only complete xterm device reports may bypass takeover. Keep the grammar
+# bounded and identical to the browser, including OSC and DECRPM replies.
+_REPORT = re.compile(
+    r'\x1b(?:\[(?:[IO]|0n|\??\d+;\d+R|[?>][0-9;]+c|\??\d+;[0-4]\$y|[468];\d+;\d+t)'
+    r'|\](?:1[012]|4;\d+);rgb:[a-fA-F0-9]{4}/[a-fA-F0-9]{4}/[a-fA-F0-9]{4}\x1b\\'
+    r'|P(?:0\$r|1\$r(?:0m|\d+;\d+r|[1-6] q|[01]"q|61;1"p))\x1b\\)', re.ASCII)
 
 
 @dataclass
@@ -28,6 +37,11 @@ class Attachment:
     touched: float = field(default_factory=time.monotonic)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     writable: bool = False
+    agent_terminal: bool = False
+    handback_pending: bool = False
+    input_epoch: int = 0
+    control: str = ""
+    generation: str | None = None
     error: str = ""
     exited: bool = False
     sequence: int = 0
@@ -40,6 +54,12 @@ class Attachment:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     push_task: asyncio.Task | None = None
     sent: int = 0
+
+
+def terminal_items(rows):
+    return [DshItem(id=r["id"], title=r["title"], state=r["state"], detail=r["cwd"],
+        data={k: r[k] for k in ("cols", "rows", "origin", "control", "agentReleased") if k in r})
+        for r in rows[:32]]
 
 
 class DshTerminals:
@@ -55,8 +75,7 @@ class DshTerminals:
     async def read(self, cmd):
         if cmd.kind == "terminals":
             rows = await self.client.rpc("terminal/list", {"sessionId": native_session_id(cmd.sid)})
-            return [DshItem(id=r["id"], title=r["title"], state=r["state"], detail=r["cwd"],
-                data={"cols": r["cols"], "rows": r["rows"]}) for r in rows[:32]], None
+            return terminal_items(rows), None
         row = self.get(cmd, cmd.query)
         after = cmd.before_seq or 0
         if after > row.cursor or row.frames and after < row.frames[0][0] - 1:
@@ -77,6 +96,15 @@ class DshTerminals:
             raise DshError("terminal_expired", "终端连接已过期，请重新连接。")
         row.touched = time.monotonic()
         return row
+
+    def peers(self, row):
+        return [other for other in self.attachments.values()
+                if (other.sid, other.terminal) == (row.sid, row.terminal)]
+
+    def invalidate_handback(self, row):
+        for peer in self.peers(row):
+            peer.input_epoch += 1
+            peer.handback_pending = False
 
     async def control(self, cmd):
         try:
@@ -130,6 +158,26 @@ class DshTerminals:
                 row.push_task = asyncio.create_task(self.push(key, row))
             return "终端已连接"
         row = self.get(cmd, body.get("lease"))
+        if action == "hand_back":
+            async with row.lock:
+                if (not row.agent_terminal or row.control != "user" or row.exited or not row.writable
+                        or row.error or any(peer.acks for peer in self.peers(row)) or not row.generation or row.terminal != body.get("id")):
+                    raise DshError("unavailable", "请等输入完成后，确认当前终端仍由你控制。")
+                confirmed = body.get("confirmed") is True
+                if confirmed and not row.handback_pending:
+                    raise DshError("unavailable", "交还确认已失效，请重新操作。")
+                self.invalidate_handback(row)
+                epoch = row.input_epoch
+                outcome = await self.client.rpc("terminal/handBack",
+                    {"agentId": native, "id": row.terminal, "confirmed": confirmed}, generation=row.generation)
+                if outcome == "needs-confirmation":
+                    if epoch != row.input_epoch or not row.writable or row.control != "user":
+                        raise DshError("unavailable", "终端状态已变化，请重新确认。")
+                    row.handback_pending = True
+                    return "needs-confirmation"
+                if outcome != "returned":
+                    raise DshError("unavailable", "当前终端无法交还给代理。")
+                return "已交还代理"
         if action == "detach":
             await self.detach(body["lease"])
             return "已收起终端，进程继续保留"
@@ -155,6 +203,11 @@ class DshTerminals:
                 if not isinstance(data, str) or len(data.encode()) > 4096:
                     raise DshError("terminal_input_size", "单次终端输入过大。")
                 value = {"type": "write", "data": data}
+                # Never let a legacy sender write through an agent-owned terminal
+                # without taking it over. Only identified protocol replies opt out.
+                if row.agent_terminal and not (item.get("typed") is False and _REPORT.fullmatch(data)):
+                    value["typed"] = True
+                    self.invalidate_handback(row)
             elif item.get("type") == "resize" and type(item.get("cols")) is int and type(item.get("rows")) is int:
                 if not 2 <= item["cols"] <= 500 or not 1 <= item["rows"] <= 200:
                     raise DshError("terminal_dimensions", "终端尺寸无效。")
@@ -216,8 +269,18 @@ class DshTerminals:
                 if kind not in {"snapshot", "output", "state"}:
                     raise DshError("terminal_frame", "终端数据格式不兼容。")
                 if kind in {"snapshot", "state"}:
+                    info = value.get("info", {})
+                    if not isinstance(info, dict):
+                        raise DshError("terminal_frame", "终端状态不可用，请重新连接。")
                     row.writable = value["writable"]
-                    row.exited = value.get("info", {}).get("state") in {"exited", "failed"}
+                    row.agent_terminal = info.get("origin") == "agent"
+                    row.control = info.get("control") if not info.get("agentReleased") else ""
+                    if kind == "snapshot":
+                        row.generation = getattr(self.client, "generation", None)
+                    if row.control != "user" or not row.writable:
+                        row.input_epoch += 1
+                        row.handback_pending = False
+                    row.exited = info.get("state") in {"exited", "failed"}
                 # Split only text payloads, preserving complete order and ANSI
                 # sequences across chunks; xterm consumes them as one stream.
                 field = "screen" if kind == "snapshot" else "data"
@@ -241,7 +304,7 @@ class DshTerminals:
                 row.error = "终端连接已结束，可重新连接查看保留的屏幕。"
         except DshError as exc:
             row.error = str(exc)
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, AttributeError, KeyError):
             row.error = "终端数据格式不兼容。"
         finally:
             row.writable = False

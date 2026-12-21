@@ -212,6 +212,19 @@ export function presentCommandProblem(
       return STOP_TIMEOUT_FAILURE;
     case "dsh_invalid_session":
       return "DSH 会话尚未选定或已失效，请重新选择会话。";
+    case "dsh_sidechat_limit":
+      return error.message === "设备的 DSH 侧聊记录已满。" ? error.message : "打开的侧聊已达上限，请先关闭其他侧聊。";
+    case "dsh_session_limit":
+      return "设备上的会话已满，请先结束一个运行中的会话。";
+    case "dsh_sidechat_empty":
+      return "先在主会话发送一条消息，再打开侧聊。";
+    case "dsh_sidechat_unavailable":
+      return "请确认设备已启用 DSH 官方侧聊插件。";
+    case "dsh_sidechat_open":
+    case "dsh_sidechat_invalid":
+    case "dsh_sidechat_save":
+    case "dsh_sidechat_owner":
+      return "未能打开侧聊，请刷新后重试。";
     case "dsh_session/not-found":
       return "DSH 会话不存在，请刷新会话列表。";
     case "dsh_session/migration-required":

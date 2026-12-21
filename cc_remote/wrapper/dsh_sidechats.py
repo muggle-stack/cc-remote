@@ -10,9 +10,39 @@ import os
 import tempfile
 import time
 
-from cc_remote.protocol import BtwOpened, BtwClosed, BtwSessionInfo, Snapshot, Model, Effort, Perm
-from cc_remote.wrapper.dsh_client import DshError, native_session_id, wire_session_id
-from cc_remote.wrapper.dsh_stream import model_parts
+from cc_remote.protocol import BtwClosed, BtwOpened, BtwSessionInfo, DshItem, Effort, Model, Perm, Snapshot
+from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION, DshError, native_session_id, wire_session_id
+
+PLUGIN = "@deepseek-ai/dsh-client-ui-sidechat"
+UNAVAILABLE = "侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。"
+
+
+def permits(cmd, row):
+    """Narrow exception to the native-side exclusion, after owner validation."""
+    if not cmd.client_id:
+        return False
+    if cmd.type in {"open_btw", "close_btw"}:
+        return True
+    if row.get("closed"):
+        return False
+    if cmd.type in {"read_dsh", "set_dsh_control"}:
+        try:
+            if cmd.type == "read_dsh":
+                if cmd.kind != "diagnostics" or cmd.target_sid or not cmd.query.startswith("{"):
+                    return False
+                body = json.loads(cmd.query)
+                return body.get("watch") in ("question", "answers") or ("watch" not in body and "lease" in body)
+            if cmd.kind == "effort":
+                return True
+            return cmd.kind == "manage" and json.loads(cmd.value).get("action") in ("question_hold", "question_answer")
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return False
+    return cmd.type in {
+        "sync_btw", "query", "steer", "interrupt", "set_model", "set_effort", "answer_question",
+        "get_queued_query", "cancel_queued_query", "update_queued_query", "reorder_queued_queries",
+        "get_file_preview", "get_preview_asset", "authorize_preview", "get_history_image",
+        "get_session_artifacts", "get_session_artifact_preview", "acknowledge_completion", "get_context",
+    }
 
 
 class DshSidechats:
@@ -27,7 +57,8 @@ class DshSidechats:
             for sid, row in self.rows.items():
                 native_session_id(sid)
                 native_session_id(row["parent"])
-                if (not isinstance(row["owner"], str) or not row["owner"]
+                if (type(row.get("native", False)) is not bool or type(row.get("closed", False)) is not bool
+                        or not isinstance(row["owner"], str) or not row["owner"]
                         or type(row["cut"]) is not int or row["cut"] < 0
                         or type(row["created"]) not in (int, float)
                         or not math.isfinite(row["created"]) or row["created"] < 0):
@@ -59,12 +90,12 @@ class DshSidechats:
     def catalog(self, owner):
         return [BtwSessionInfo(btw_sid=sid, parent_sid=row["parent"], engine="dsh", created_at=row["created"],
                               state=getattr(self.runtime.machine.sessions.get(sid), "state", "idle"))
-                for sid, row in self.check().items() if row["owner"] == owner]
+                for sid, row in self.check().items() if row["owner"] == owner and not row.get("closed")]
 
     def bind(self, ctx):
         row = self.check().get(ctx.key)
         if row:
-            ctx.btw, ctx.btw_announced = True, True
+            ctx.btw, ctx.btw_announced = True, not row.get("closed")
             ctx.parent_sid, ctx.owner_client_id, ctx.btw_created_at = row["parent"], row["owner"], row["created"]
 
     def filter_snapshot(self, sid, snapshot):
@@ -75,50 +106,90 @@ class DshSidechats:
         return {**snapshot, "records": records,
                 "hasMore": bool(snapshot.get("hasMore") and records and records[0]["event"]["seq"] > row["cut"] + 1)}
 
+    async def available(self):
+        client = self.runtime.client
+        if await client.host_version() != TESTED_DSH_VERSION:
+            return False
+        plugins = await client.rpc("pluginManager/listPlugins")
+        return isinstance(plugins, list) and any(isinstance(p, dict) and p.get("moduleName") == PLUGIN and p.get("enabled") is True
+                   and p.get("fiberPhase") == "active" for p in plugins)
+
+    def matches(self, sid, item):
+        """Only this Wrapper's exact side fork may bypass the native-side filter."""
+        row = self.check().get(sid)
+        return bool(row and row.get("native") and item and item.get("origin") == "side"
+                    and item.get("sessionId") == native_session_id(sid)
+                    and item.get("parentSessionId") == native_session_id(row["parent"]))
+
+    async def directory(self, cmd):
+        # Requester-only. Never adopt the Host's other side conversations.
+        owner = cmd.owner_id or cmd.client_id
+        if not owner or not cmd.client_id or not await self.available():
+            return []
+        items = [DshItem(id="sidechat", state="available", data={"native": True})]
+        saved = {sid: row for sid, row in self.check().items() if row.get("native")
+                 and row["parent"] == cmd.sid and row["owner"] == owner and row.get("closed")}
+        if saved:
+            native = {r["sessionId"]: r for r in await self.runtime.client.list_sessions()}
+            for sid in sorted(saved, key=lambda k: saved[k]["created"], reverse=True):
+                item = native.get(native_session_id(sid))
+                if not self.matches(sid, item) or item["sessionId"] in self.runtime.archived:
+                    continue
+                title = item.get("projections", {}).get("values", {}).get("title") or "侧边对话"
+                items.append(DshItem(id=sid, sid=sid, title=title[:256], state="saved"))
+                if len(items) == 256:
+                    break
+        return items
+
+    def _store(self, sid, row):
+        rows = self.check()
+        previous = rows.pop(sid, None)
+        if row is not None:
+            rows[sid] = row
+        try:
+            self.save()
+        except OSError:
+            rows.pop(sid, None)
+            if previous:
+                rows[sid] = previous
+            raise DshError("sidechat_save", "侧聊关联未能保存，请稍后重试。") from None
+
     async def open(self, cmd):
         machine, runtime = self.runtime.machine, self.runtime
         owner = cmd.owner_id or cmd.client_id
-        if not owner or not cmd.client_id:
-            raise DshError("sidechat_owner", "侧聊需要已认证的连接。")
+        if not owner or not cmd.client_id or not cmd.sid:
+            raise DshError("sidechat_unavailable", UNAVAILABLE)
         async with self.lock:
             rows = self.check()
-            owner_limit = max(0, min(8, machine.cfg.max_concurrent_sessions - 1))
-            if sum(row["owner"] == owner for row in rows.values()) >= owner_limit:
-                raise DshError(
-                    "sidechat_limit",
-                    f"你的侧聊已达到设备设置的上限（{owner_limit} 个），请先将一个侧聊移到会话列表。",
-                )
-            if len(rows) >= 512:
-                raise DshError("sidechat_limit", "设备的 DSH 侧聊已满，请先将一个侧聊移到会话列表。")
-            parent = await runtime.ctx(cmd.sid)
-            if parent.btw:
-                parent = await runtime.ctx(parent.parent_sid)
-            await runtime.ensure_unarchived(parent.key)
-            snapshot = await runtime.client.history_snapshot(parent.key, max_messages=1)
-            cut = snapshot["cursor"]
-            if cut < 0:
-                raise DshError("sidechat_empty", "先在主会话发送一条消息，再打开侧聊。")
-            # Exact current prefix includes an active turn; native fork closes
-            # incomplete structures only in the child, leaving parent untouched.
-            result = await runtime.client.rpc("session/fork", {"request": {"sessionId": parent.sdk.native_id, "atSeq": cut}})
-            sid = wire_session_id(result["sessionId"])
-            rows[sid] = {"parent": parent.key, "owner": owner, "created": time.time(), "cut": cut}
-            self.save()  # Hide the native identity before any follow or emit.
-            inherited = await runtime.client.history_snapshot(sid, max_messages=1)
-            rows[sid]["cut"] = inherited["cursor"]
-            self.save()
+            if not await self.available():
+                raise DshError("sidechat_unavailable", UNAVAILABLE)
+            saved = rows.get(cmd.sid)
+            if saved and (not saved.get("native") or saved["owner"] != owner):
+                raise DshError("sidechat_owner", "无法打开此侧聊。")
+            parent = saved["parent"] if saved else cmd.sid
+            await runtime.client.check_session(parent)
+            await runtime.ensure_unarchived(parent)
+            if not saved or saved.get("closed"):
+                owner_limit = max(0, min(8, machine.cfg.max_concurrent_sessions - 1))
+                if sum(r["owner"] == owner and not r.get("closed") for r in rows.values()) >= owner_limit:
+                    raise DshError("sidechat_limit", "打开的侧聊已达上限，请先关闭其他侧聊。")
+            if saved:
+                # Reopening by private ID can never fall through to another fork.
+                sid = cmd.sid
+                await runtime.ensure_unarchived(sid)
+                if not saved.get("closed"):
+                    raise DshError("sidechat_nested", "侧聊中不能再创建侧聊。")
+            else:
+                if len(rows) >= 512:
+                    raise DshError("sidechat_limit", "设备的 DSH 侧聊记录已满。")
+                sid = await self._fork(cmd, owner)
             child = await runtime.ctx(sid)
-            if parent.sdk.model:
-                provider, model = model_parts(parent.sdk.model)
-                await runtime.client.rpc("session/selectModel", {"request": {"sessionId": child.sdk.native_id,
-                    "provider": provider, "model": model,
-                    **({"reasoningEffort": parent.sdk.effort} if parent.sdk.effort else {})}})
-                child.sdk.model, child.sdk.effort = parent.sdk.model, parent.sdk.effort
-            # Permission projections are inherited by the prefix. Never widen
-            # permissions when source selection is unavailable.
+            if saved:
+                self._store(sid, {**saved, "closed": False})
+                self.bind(child)
             async with machine._btw_lock:
                 machine._btw_revision += 1
-                event = BtwOpened(request_id=cmd.request_id, btw_sid=sid, parent_sid=parent.key, engine="dsh",
+                event = BtwOpened(request_id=cmd.request_id, btw_sid=sid, parent_sid=parent, engine="dsh",
                     created_at=child.btw_created_at, revision=machine._btw_revision, sid=sid, to=cmd.client_id, owner_id=owner)
                 await machine.transport.send(event)
                 await machine._publish_btw_sync(owner)
@@ -131,6 +202,46 @@ class DshSidechats:
                 if frame is not None:
                     await machine._emit(child, frame)
             return event, snap
+
+    async def _fork(self, cmd, owner):
+        runtime = self.runtime
+        identity, fresh, receipt = await runtime.mutation_intent(cmd, "sidechat", {"parent": cmd.sid})
+        if not fresh:
+            sid = receipt["sid"]
+            row = self.check().get(sid)
+            if not row or row["parent"] != cmd.sid or row["owner"] != owner or row.get("closed"):
+                raise runtime.uncertain_mutation()
+            return sid
+        try:
+            await runtime.ensure_capacity()
+        except DshError:
+            await asyncio.to_thread(runtime.mutations.discard_unsent, identity)
+            raise
+        # The Host chooses the cut (also mid-turn), cancels inherited queued
+        # input and sets the child's native origin. Never fall back to session/fork.
+        try:
+            result = await runtime.client.rpc("sidechat/fork", {"request": {
+                "sessionId": native_session_id(cmd.sid), "titlePrefix": "侧边对话"}})
+        except DshError as exc:
+            if exc.code == "session/fork-unavailable":
+                raise DshError("sidechat_empty", "先在主会话发送一条消息，再打开侧聊。") from None
+            raise
+        sid = wire_session_id(result["sessionId"])
+        if sid == cmd.sid or sid in self.check() or sid in runtime.machine.sessions:
+            raise DshError("sidechat_invalid", "DSH 返回了无效的侧聊。")
+        await asyncio.to_thread(runtime.mutations.created, identity, sid)
+        native = native_session_id(sid)
+        item = next((r for r in await runtime.client.list_sessions() if r["sessionId"] == native), None)
+        if not item or item.get("origin") != "side" or item.get("parentSessionId") != native_session_id(cmd.sid):
+            raise DshError("sidechat_invalid", "无法确认 DSH 侧聊归属。")
+        inherited = await runtime.client.history_snapshot(sid, max_messages=1)
+        if type(inherited.get("cursor")) is not int or inherited["cursor"] < 0:
+            raise DshError("sidechat_invalid", "无法确认侧聊的起始位置。")
+        row = {"parent": cmd.sid, "owner": owner, "created": time.time(),
+               "cut": inherited["cursor"], "native": True}
+        self._store(sid, row)
+        await asyncio.to_thread(runtime.mutations.finish, identity, {"sid": sid})
+        return sid
 
     async def sync(self, cmd):
         runtime = self.runtime
@@ -151,17 +262,31 @@ class DshSidechats:
             row = self.check().get(cmd.sid)
             if not row:
                 return None
-            # Releasing is a presentation action, never cancel/interrupt/delete.
-            del self.rows[cmd.sid]
-            try:
-                self.save()
-            except OSError:
-                self.rows[cmd.sid] = row
-                raise DshError("sidechat_save", "侧聊关联未能保存，请稍后重试。") from None
+            if row["owner"] != (cmd.owner_id or cmd.client_id):
+                raise DshError("sidechat_owner", "无法关闭此侧聊。")
+            if row.get("closed"):
+                return None
             ctx = machine.sessions.get(cmd.sid)
-            if ctx:
-                ctx.btw = ctx.btw_announced = False
-                ctx.owner_client_id = ctx.parent_sid = None
+            if row.get("native"):
+                # The official endpoint alone decides whether this tab is unused.
+                # A used side conversation remains private even after the tab closes.
+                result = await self.runtime.client.rpc("sidechat/archiveUnused", {
+                    "request": {"sessionId": native_session_id(cmd.sid)}})
+                if not isinstance(result, dict) or type(result.get("archived")) is not bool:
+                    raise DshError("sidechat_archive", "无法确认侧聊是否已归档。")
+                archived = result["archived"]
+                self._store(cmd.sid, None if archived else {**row, "closed": True})
+                self.runtime.features.watch.stop_session(cmd.sid)
+                if ctx:
+                    ctx.btw_announced = False
+                    if archived:
+                        await machine._detach_idle_session(cmd.sid)
+            else:
+                # Older associations describe ordinary user forks, not native side chats.
+                self._store(cmd.sid, None)
+                if ctx:
+                    ctx.btw = ctx.btw_announced = False
+                    ctx.owner_client_id = ctx.parent_sid = None
             async with machine._btw_lock:
                 machine._btw_revision += 1
                 event = BtwClosed(sid=cmd.sid, btw_sid=cmd.sid, parent_sid=row["parent"],

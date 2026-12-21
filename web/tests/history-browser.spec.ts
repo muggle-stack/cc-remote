@@ -11135,15 +11135,17 @@ test("side chat scope follows its parent through navigation and refresh without 
   await expect(page.locator(".btw-panel:visible")).toContainText("原会话的侧聊仍在运行");
   await expect(page.locator(".btw-panel textarea")).toHaveValue("只属于原会话的草稿");
   await page.getByText("Second parent", { exact: true }).click();
+  await expect(page.getByText("session layout-o", { exact: true })).toBeVisible();
   await page.reload();
-  // The cold catalog chooses its newest parent, not the last browser focus.
-  // Restored visibility must still belong only to the explicitly opened one.
-  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
-  await expect(page.locator(".btw-panel:visible")).toBeVisible();
-  await page.keyboard.press("Control+b");
-  await page.getByText("Second parent", { exact: true }).click();
+  // Device preferences restore the last explicitly focused parent on reload.
+  // Neither a reload nor a late child update may open its sibling's panel.
+  await expect(page.getByText("session layout-o", { exact: true })).toBeVisible();
   await expect(page.locator(".btw-panel:visible")).toHaveCount(0);
+  await page.keyboard.press("Control+b");
   await page.getByText("Layout parent", { exact: true }).click();
+  await expect(page.locator(".btw-panel:visible")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
   await expect(page.locator(".btw-panel:visible")).toBeVisible();
   expect(relay.commands.filter((command) =>
     ["open_btw", "close_btw", "query", "interrupt"].includes(String(command.type))))
@@ -22211,16 +22213,23 @@ for (const [engine, color] of [["codex", "#8590FF"], ["claude", "#DB7C5E"], ["ds
     await page.clock.install({ time: new Date("2026-11-09T00:00:00Z") });
     await page.goto(`/tests/history-browser.html?turn-usage&engine=${engine}&theme=dark`);
     const working = page.locator(".turn-working");
-    const word = working.locator(".working-word-layer.is-current");
-    await expect(word).toHaveText(/\S+\.\.\.$/);
+    const word = working.locator(engine === "dsh" ? ".dsh-shimmer" : ".working-word-layer.is-current");
+    await expect(word).toHaveText(engine === "dsh" ? "深度求索中…" : /\S+\.\.\.$/);
     const initial = await word.textContent();
     await expect(page.getByRole("button", { name: "查看 token 用量" })).toHaveCount(0);
     await expect(working).not.toContainText("tokens");
-    await expect(word).toHaveCSS("animation-duration", "3s, 0.25s");
-    await expect(word).toHaveCSS("--working-word-base", color);
+    if (engine === "dsh") {
+      await expect(word.locator(".dsh-shimmer-sweep")).toHaveCSS("animation-duration", "1.5s");
+      await expect(word).toHaveCSS("--accent-text", color);
+    } else {
+      await expect(word).toHaveCSS("animation-duration", "3s, 0.25s");
+      await expect(word).toHaveCSS("--working-word-base", color);
+    }
     if (engine === "claude") {
       await expect(working.locator(".is-alternating > img")).toHaveCSS(
         "animation-name", "claude-working-entry, claude-working-alternating");
+    } else if (engine === "dsh") {
+      await expect(working.locator(".dsh-whale-motion")).toBeVisible();
     } else {
       await expect(working.locator(".claude-working-mark")).toHaveCount(0);
       await expect(working.locator("svg")).toBeVisible();
@@ -22229,7 +22238,8 @@ for (const [engine, color] of [["codex", "#8590FF"], ["claude", "#DB7C5E"], ["ds
     await page.getByRole("button", { name: "更新用量" }).evaluate(el => (el as HTMLButtonElement).click());
     await expect(word).toHaveText(initial!);
     await page.clock.runFor(8100);
-    await expect(word).not.toHaveText(initial!);
+    if (engine === "dsh") await expect(word).toHaveText(initial!);
+    else await expect(word).not.toHaveText(initial!);
     const rotated = await word.textContent();
     await page.getByRole("button", { name: "切换会话显示" }).click();
     await expect(working).toHaveCount(0);

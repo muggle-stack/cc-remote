@@ -1842,6 +1842,10 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .qa-multi-submit:disabled{ opacity:.45; cursor:default; }
 .cmd-group{ font-size:11px; font-weight:var(--font-weight-600); letter-spacing:.06em; text-transform:uppercase;
   color:var(--faint); padding:12px 12px 5px; }
+.dsh-model-group .cmd-group{ color:var(--dim); text-transform:none; letter-spacing:normal; font-size:12px; }
+.dsh-model-group + .dsh-model-group{ border-top:1px solid var(--border); margin-top:6px; }
+.dsh-model-group .cmd{ min-height:44px; }
+.dsh-model-group .cmd-nm{ display:block; font-weight:var(--font-weight-500); }
 .cmd-empty{ color:var(--dim); font-size:13px; padding:14px 12px 18px; }
 .cmd-search{ display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:5px 12px; }
 .cmd-search button{ min-height:38px; border:1px solid var(--border); border-radius:10px;

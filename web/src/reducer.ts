@@ -7532,6 +7532,7 @@ function reduceEvent(
             t.liveTaskId = undefined;
           }
           if (e.sid?.startsWith("dsh@")) {
+            if (typeof e.result.dsh_turn === "number") t.dshTurn = e.result.dsh_turn;
             t.forkAvailable = e.result.subtype !== "steered";
           }
           if (e.checkpoint_id) t.checkpointId = e.checkpoint_id;

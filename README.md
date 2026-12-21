@@ -234,7 +234,7 @@ Wrapper 主动出站连接 Relay，设备不需要开放公网入站端口。Rel
 - **Codex**：已登录的官方 CLI。共享控制需要同时支持
   `codex app-server daemon --help` 和 `codex app-server proxy --help`。
 
-- **DSH（可选）**：Node 24 与 `@deepseek-ai/dsh@0.2.2-rc.1`。先按 [DSH 接入说明](docs/dsh-integration.md)
+- **DSH（可选）**：支持 `@deepseek-ai/dsh` 的 `0.2.2-rc.1` 和 `0.3.0-rc.4`，两版可共用 Node 24.22.3 及以上的 24.x。先按 [DSH 接入说明](docs/dsh-integration.md)
   启动本地 API、加载元数据插件并完成配对；普通 Wrapper 安装不会自动安装或升级 DSH。
 
 Codex 和 Claude 的 Code 会话可以用 `inspect_file` 在后台查看当前工作目录中的文件。

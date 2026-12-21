@@ -7,7 +7,7 @@ const controls: Record<string, Pick<Cmd, "name" | "ic">> = {
 };
 
 /** Native discovery owns availability; common missing controls explain why. */
-export function dshCommandMatches(token: string, state?: Pick<DshState, "commands" | "agent_preset">): Cmd[] {
+export function dshCommandMatches(token: string, state?: Pick<DshState, "commands" | "agent_preset">, sidechat = false): Cmd[] {
   const commands = state?.commands ?? [];
   const local = clientSlashesFor("dsh");
   const matches: Cmd[] = commands.filter(c => c.name.startsWith(token)
@@ -15,6 +15,12 @@ export function dshCommandMatches(token: string, state?: Pick<DshState, "command
     slash: c.name, name: controls[c.name]?.name ?? c.name,
     ic: controls[c.name]?.ic ?? "term", ds: c.description,
   }));
+  if (sidechat) {
+    const slash = token.startsWith("b") ? "btw" : "side";
+    if (slash.startsWith(token)) matches.push({
+      slash, ic: "message", name: "新建侧边对话", ds: "沿用当前上下文，单独提问",
+    });
+  }
   for (const slash of ["goal", "plan"]) {
     if (!slash.startsWith(token) || commands.some(c => c.name === slash)) continue;
     const unavailableReason = commands.length

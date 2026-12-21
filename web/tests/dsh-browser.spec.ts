@@ -46,15 +46,25 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, features = false, product = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false } = {}) {
   const commands: Record<string, unknown>[] = [];
+  const models = dualProviders ? ["deepseek-official", "deepseek-account"].flatMap(provider => [
+    { id: `dsh:${provider}:deepseek-flash`, display_name: "DeepSeek-V4.1-Flash", efforts: ["off", "low"] },
+    { id: `dsh:${provider}:deepseek-v4-pro`, display_name: "DeepSeek-V4-Pro", description: "Stronger agentic coding", efforts: ["high"] },
+  ]) : [{ id: "dsh:deepseek-official:deepseek-flash", display_name: "DeepSeek-V41-Flash", efforts: ["off", "low"], default_effort: "low" }];
   let historyTurns: Record<string, unknown>[] | undefined;
   let historyPagination: { has_more: boolean; oldest_id?: string } = { has_more: false };
   let archived = false;
+  let sideRevision = 0, sideSaved = false;
   let terminalClosed = false;
+  let installing: unknown;
+  const agent = { origin: "agent", control: "user" };
+  const agentRow = { id: "pty", title: "zsh", state: "running", data: agent };
   let currentGoal = nativeState.goal;
   let recommendationDismissed = false;
   let cleanupCount = 8;
+  let enabled = false, recovery = "awaiting-decision";
+  const reading = { completedTurn: 3, readTurn: 0, manualUnread: false, failed: false };
   const marketSources = [{ id: "source", title: "本机配置的插件源", data: { revision: "sources-1", url: "https://example.test/plugins.json" } }];
   const settingItems: DshItem[] = [
     { id: "subagent", title: "subagent", detail: "", state: "settings", has_children: false, controllable: true, data: { revision: 4, applies: "live", values: { maxDepth: 1, maxActiveSubagents: 8 }, constraints: { maxDepth: { min: 0, step: 1 }, maxActiveSubagents: { min: 1, step: 1 } } } },
@@ -97,13 +107,16 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "hello") {
         if (unpaired) emit({ type: "antigravity_availability", enabled: false });
         else snapshot();
+        if (sidechat && sideRevision) emit({ type: "btw_sync", generation: "dsh-generation",
+          revision: sideRevision, sessions: sideSaved ? [] : [
+            { btw_sid: "dsh@side", parent_sid: sid, engine: "dsh", created_at: 1, state: "idle" },
+          ] });
       }
       if (cmd.type === "get_models" && cmd.engine === "dsh" && unpaired) {
         pairingError();
         emit({ type: "models", engine: "dsh", models: [], error: pairingRequired });
-      } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? [
-        { id: "dsh:deepseek-official:deepseek-flash", display_name: "DeepSeek-V41-Flash", efforts: ["off", "low"], default_effort: "low" },
-      ] : [], default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
+      } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? models : [],
+        default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
         { id: "standard", name: "标准模式", description: "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。", available: true, is_default: true },
         { id: "ptc", name: "PTC 模式", description: "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。", available: true, is_default: false },
         { id: "minimal", name: "极简模式", description: "Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。", available: true, is_default: false },
@@ -127,9 +140,22 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         archived = cmd.archived !== false;
         emit({ type: "session_list_invalidated", engine: "dsh" });
       }
+      if (cmd.type === "read_dsh" && cmd.kind === "plugins" && cmd.query === "sidechats") {
+        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, available: true,
+          items: sidechat ? [{ id: "sidechat", state: "available", data: { native: true } },
+            ...(sideSaved ? [{ id: "dsh@side", sid: "dsh@side", state: "saved", title: "更新入口" }] : [])] : [] });
+        emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+        return;
+      }
       if (cmd.type === "open_btw") {
+        if (rejectSidechat) {
+          emit({ type: "error", sid: cmd.sid, code: "dsh_sidechat_limit", request_id: cmd.request_id,
+            message: "打开的侧聊已达上限，请先关闭其他侧聊。" });
+          return;
+        }
+        sideSaved = false;
         emit({ type: "btw_opened", sid: "dsh@side", btw_sid: "dsh@side", parent_sid: sid, engine: "dsh",
-          request_id: cmd.request_id, revision: 1, created_at: 1 });
+          request_id: cmd.request_id, revision: ++sideRevision, created_at: 1 });
         emit({ type: "snapshot", sid: "dsh@side", state: "idle", tail_text: "", cwd: "/tmp/dsh-test", generation: "dsh-generation" });
         emit({ type: "model", sid: "dsh@side", model: "dsh:deepseek-official:deepseek-flash" });
         emit({ type: "effort", sid: "dsh@side", effort: "off" });
@@ -143,16 +169,68 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         emit({ type: "replay_end", sid: cmd.sid, to_seq: 0, truncated: false });
         emit({ type: "snapshot", sid: cmd.sid, state: "idle", tail_text: "", cwd: "/tmp/dsh-test", generation: "dsh-generation" });
       }
-      if (cmd.type === "close_btw") emit({ type: "btw_closed", sid: cmd.sid, btw_sid: cmd.sid, parent_sid: sid, revision: 2 });
+      if (cmd.type === "close_btw") {
+        sideSaved = true;
+        emit({ type: "btw_closed", sid: cmd.sid, btw_sid: cmd.sid, parent_sid: sid, revision: ++sideRevision });
+      }
       if (cmd.type === "switch_session") { emit({ type: "session_focus", session_id: cmd.session_id }); snapshot(); }
-      if (cmd.type === "get_history") emit({ type: "history", sid, session_id: sid, revision: "dsh-history",
+      // A prefetched page must echo its cursor. Sending an unscoped empty
+      // page here would replace the head before the authoritative update.
+      if (cmd.type === "get_history" && cmd.before) emit({ type: "history", sid, session_id: sid,
+        revision: "dsh-history", generation: "dsh-generation", detail: "summary", before: cmd.before,
+        turns: [], events: [], has_more: false });
+      else if (cmd.type === "get_history") emit({ type: "history", sid, session_id: sid, revision: "dsh-history",
         generation: "dsh-generation", detail: "summary", events: [], turns: historyTurns ?? [{ id: "native-prompt", clientMsgId: "native-prompt",
           prompt: "验证图片、引导与原生控件", done: !running, forkPointId: "dsh-seq-5", blocks: [
             ...(features ? [{ kind: "tool", message_id: "present", tool_use_id: "present-file", tool: "present",
               input: { files: [{ path: "/tmp/dsh-test/report.xlsx", description: "路线图" }] },
               result: { content: "Presented", is_error: false }, done: true }] : []),
-            { kind: "text", message_id: "answer", text: features ? "[项目目录](/tmp/dsh-test/dir) 和 [文件行号](/tmp/dsh-test/README.md:7)" : "DSH 已准备好。", channel: "final", done: true },
+            { kind: "text", message_id: modern ? "dsh-step-3-2-final" : "answer", text: features ? "[项目目录](/tmp/dsh-test/dir) 和 [文件行号](/tmp/dsh-test/README.md:7)" : "DSH 已准备好。", channel: "final", done: true },
           ] }], ...historyPagination });
+      if (controls && cmd.type === "read_dsh") {
+        const query = String(cmd.query ?? "").startsWith("{") ? JSON.parse(String(cmd.query)) : {};
+        const frames: Record<string, unknown[]> = {
+          mcp: [{ id: "demo", title: "demo", state: "connected", controllable: true }],
+          connectors: [{ id: "revision", data: { revision: "r1" } }, { id: "d1", title: "demo", state: "on", controllable: true }],
+          plugins: [{ id: "plugins", state: "baseline" }],
+          terminals: [agentRow],
+          files: [{ id: "file", state: "ready" }],
+          answers: [{ id: "late", state: "continued", data: { generation: "peer", questions: [
+            { question: "选择归档格式", multi: false, options: ["zip", "tar"] }] } }],
+          question: [{ id: "clock", state: "continue", data: { ms: 30000 } }],
+        };
+        const panels: Record<string, unknown[]> = {
+          workspaces: ["Alpha", "Beta"].map(title => ({ id: title, title, state: "workspace",
+            data: { generation: "peer", order: "order", revision: "idle", count: 4, eligible: 2, includes_current: title === "Alpha" } })),
+          files: [{ id: "f", title: "test.md", path: "src/test.md", state: "file" }],
+          "mcp-import": [{ id: "c1", title: "local", state: "codex", controllable: true, data: { generation: "peer", digest: "d" } }],
+          exemptions: [{ id: "e", title: "example@1.0", detail: "0.3.0-rc.4" }],
+        };
+        const items = query.watch ? frames[query.watch] : query.panel ? panels[query.panel] :
+          cmd.kind === "terminals" ? [agentRow] : cmd.kind === "presets" ? ["standard", "chat"].map(id =>
+            ({ id, title: id, state: "available", data: { current: "standard", selectable: true, generation: "peer" } })) : undefined;
+        if (items || query.lease) {
+          emit({ type: "dsh_read_result", sid, request_id: cmd.cmd_id, kind: cmd.kind,
+            has_more: !!query.watch, items: items ?? [] });
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+      }
+      if (controls && cmd.type === "set_dsh_control") {
+        const body = JSON.parse(String(cmd.value));
+        if (body.action === "hand_back" && !body.confirmed) {
+          emit({ type: "dsh_command_result", sid, request_id: cmd.cmd_id, status: "success", text: "needs-confirmation" });
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+        if (body.action === "bundle_install") {
+          installing = cmd.cmd_id;
+          emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
+          return;
+        }
+        if (body.action === "bundle_cancel")
+          emit({ type: "dsh_command_result", sid, request_id: installing, status: "error", text: "已取消安装" });
+      }
       if (cmd.type === "set_dsh_control" && cmd.kind === "terminal" && JSON.parse(String(cmd.value)).action === "input") {
         setTimeout(() => emit({ type: "dsh_command_result", sid: cmd.sid, request_id: cmd.cmd_id, status: "success", text: "" }), 350);
         return;
@@ -173,6 +251,12 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       if (cmd.type === "set_dsh_control" && cmd.kind === "manage") {
         const body = JSON.parse(String(cmd.value));
         if (commandSuccess && body.action === "recommendation" && body.verb === "dismiss") recommendationDismissed = true;
+        if (commandSuccess && body.action === "team_enabled") enabled = body.enabled;
+        if (commandSuccess && body.action === "session_read") {
+          if (body.mark !== "unread") reading.readTurn = body.throughTurn;
+          if (body.mark !== "acknowledge") reading.manualUnread = body.mark === "unread";
+        }
+        if (commandSuccess && body.action === "recovery_decide") recovery = body.choice === "resume" ? "resumed" : "";
         if (commandSuccess && body.action === "schedule_cleanup") cleanupCount = 0;
         if (commandSuccess && body.action === "market_source_add") marketSources.push({ id: "added", title: "新增插件源", data: { revision: "sources-2", url: body.url } });
         if (body.action === "settings") {
@@ -226,7 +310,18 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           ...(cmd.run_id === "dsh@grandchild" ? [] : [{ type: "process", item_id: "nested", kind: "agent", phase: "end", status: "unknown", server: "dsh", tool: "subagent_reference", title: "回归测试", input: { agent_run_id: "dsh@grandchild" }, v: PROTOCOL_VERSION, ts: 3 }]),
         ] });
       if (features && cmd.type === "read_dsh") {
-        const items = cmd.kind === "search" ? [{ id: "hit", sid, title: "DSH 原生会话", detail: `匹配 ${cmd.query}` }]
+        const items = modern && cmd.query === "session-activity" ? [
+          { id: "activity", data: { generation: "peer", revision: 1, reading: true, recovery: true } },
+          { id: sid, sid, state: "reading", data: reading },
+          ...(recovery ? [{ id: sid, sid, state: recovery }] : []),
+        ] : modern && cmd.kind === "subagents" && cmd.before_seq === 255 ? [
+          { id: "last", sid: "dsh@last", title: "最后一个子代理", mode: "one-shot", state: "inactive" },
+        ] : modern && cmd.kind === "subagents" && cmd.query === "team" ? [
+          { id: "agent-team", state: "team", controllable: true, data: { generation: "peer", enabled, total: 1,
+            tasks: [{ id: "1", subject: "验证运行环境", status: "pending", description: "检查编译工具", ready: true }] } },
+          { id: "child", sid: "dsh@child", title: "检查构建", mode: "continuable", state: "inactive", controllable: true,
+            data: { generation: "peer", model: "dsh:deepseek-official:deepseek-flash" } },
+        ] : cmd.kind === "search" ? [{ id: "hit", sid, title: "DSH 原生会话", detail: `匹配 ${cmd.query}` }]
           : product && cmd.kind === "plugins" && cmd.query === "recommendations" ? recommendationDismissed ? [] : [{ id: "recommend-1", title: "持久终端", detail: "让开发服务在后台持续运行。", state: "proposed", controllable: true, data: { owner: "native-prompt", name: "@example/plugin" } }]
           : cmd.kind === "references" ? [
             { id: "file", title: "report notes.md", path: "report notes.md", state: "file", mention: '@"report notes.md"' },
@@ -242,10 +337,12 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           : product && cmd.kind === "schedules" && cmd.query === "cleanup" ? [{ id: "cleanup", data: { count: cleanupCount, revision: "cleanup-1" } }]
           : cmd.kind === "schedules" ? [{ id: "review", sid, title: "每周审查", detail: "检查变更", state: "active", data: { id: "review", kind: "every", title: "每周审查", prompt: "检查变更", everySeconds: 300, updatedAt: "rev1", target: { kind: "session", sid }, scheduledAt: "2026-10-22T00:00:00Z" } }]
           : cmd.kind === "schedule_history" ? [{ id: "delivery", sid, title: "2026-10-22 08:00", detail: "delivery-1", state: "delivered" }]
-          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).sources ? marketSources
+          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).sources ? marketSources.map(r => ({ ...r, data: { ...r.data, gitSupported: modern } }))
           : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).detail ? [{ id: "detail", detail: "## 使用方式\n\n- 启动服务\n- 读取输出\n\n```sh\nnpm run dev\n```\n\n<script>window.fixtureBad = true</script>\n\n[unsafe](javascript:alert(1)) ![preview](https://tracker.invalid/image.png)", state: "found" }]
           : product && cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).market ? [{ id: "market-plugin", title: "市场插件", detail: "原生索引中的示例", state: "not-installed", data: { source: "source", version: "1.0.0", fetchedAt: 1, installTarget: { source: "source", name: "market-plugin", version: "1.0.0" } } }]
-          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).versions ? [
+          : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).git ? [
+            { id: "1.3.0", title: "1.3.0", state: "compatible", data: { revision: "pin-1" } },
+          ] : cmd.kind === "bundles" && cmd.query && JSON.parse(String(cmd.query)).versions ? [
             { id: "2.0.0", title: "2.0.0", state: "incompatible" },
             { id: "1.2.0-rc.1", title: "1.2.0-rc.1", state: "compatible", data: { prerelease: true, tags: ["next"] } },
             { id: "1.1.0", title: "1.1.0", state: "compatible", data: { tags: ["latest"] } },
@@ -253,13 +350,16 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
             { id: "@deepseek-ai/dsh-base", title: "DSH Base", detail: "Core runtime", state: "enabled", data: { version: "0.2.2-rc.1", availability: "installation", readOnlyReason: "management-required" } },
             { id: "@deepseek-ai/dsh-session-titles", title: "Session titles", state: "disabled", controllable: true, data: { version: "0.2.2-rc.1", availability: "installation", optional: true } },
             { id: "@example/plugin", title: "Example", detail: "示例插件", state: "enabled", controllable: true, data: { version: "1.0.0", installed: true, removable: true, updatable: true } },
+            { id: "git-extension", title: "Git Extension", detail: "固定提交", state: "enabled", controllable: true, data: { version: "1.0.0", installed: true, removable: true, updatable: true, update: "git" } },
           ]
           : cmd.kind === "terminals" ? terminalClosed ? [] : [{ id: "pty", title: "zsh", detail: terminalDetail, state: "running", data: { cols: 80, rows: 24 } }]
           : cmd.kind === "terminal_output" ? (cmd.before_seq ? [] : [{ id: "1", title: "screen", data: { type: "snapshot", screen: "DSH terminal ready\r\n\x1b[36m~/workspace\x1b[0m $ pwd\r\n/home/user/workspace\r\n\x1b[36m~/workspace\x1b[0m $ ", writable: true, info: {} } }])
           : cmd.kind === "conversation" ? [{ id: "message", title: "DSH", detail: `已经检查构建 ${cmd.query ?? ""}`, state: "message" }]
           : cmd.kind === "deliverables" ? [{ id: "file", title: "report.xlsx", path: "/tmp/dsh-test/report.xlsx", detail: "交付文件" }]
           : [{ id: "version", title: "DSH 版本", detail: "0.2.2-rc.1", state: "active" }];
-        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false, ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
+        emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false,
+          ...(modern && cmd.kind === "subagents" && !cmd.before_seq ? { has_more: true, next_seq: 255 } : {}),
+          ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
       }
       if (features && cmd.type === "act_dsh_subagent") emit({ type: "dsh_command_result", sid: cmd.sid,
         request_id: cmd.cmd_id, status: "success", text: cmd.action === "stop" ? "已请求停止子代理" : "已加入子代理队列" });
@@ -306,9 +406,13 @@ async function chooseEngine(page: Page, engine: string) {
 
 test("Deferred login form opens and enters the existing session without starting a task", async ({ page }) => {
   const relay = await mockDshRelay(page);
-  await page.route("**/api/session", route => route.fulfill({ status: 401 }));
+  let loggedIn = false;
+  await page.route("**/api/session", route => loggedIn ? route.fulfill({ json: {} }) : route.fulfill({ status: 401 }));
   await page.route("**/api/auth-config", route => route.fulfill({ json: { multi_user: false } }));
-  await page.route("**/api/login", route => route.fulfill({ json: {} }));
+  await page.route("**/api/login", route => {
+    loggedIn = true;
+    return route.fulfill({ json: {} });
+  });
   await page.goto("/");
   await page.getByPlaceholder("访问密码").fill("test-password");
   await page.getByRole("button", { name: "进入", exact: true }).click();
@@ -345,6 +449,13 @@ test(`DSH sidebar uses session cards and directory subtitles (${theme})`, async 
 });
 }
 
+async function expectDshReconnectDetail(page: Page, error: string) {
+  await page.getByRole("button", { name: "状态详情：连接未恢复" }).click();
+  const details = page.getByRole("dialog", { name: "状态详情" });
+  await expect(details).toContainText("DSH 连接尚未恢复，正在自动重连。");
+  await expect(details).toContainText(error);
+}
+
 test("DSH reconnect feedback stays out of the composer and brief resyncs stay quiet", async ({ page }) => {
   const relay = await openDsh(page, { running: true });
   await page.clock.install();
@@ -358,31 +469,42 @@ test("DSH reconnect feedback stays out of the composer and brief resyncs stay qu
   await expect(page.locator(".hstat-label")).toHaveText("运行");
   await page.clock.runFor(8_000);
   await expect(page.getByText(error, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "状态详情：连接未恢复" })).toHaveCount(0);
   relay.emit({ ...nativeState, connected: false, error });
   await expect(page.locator(".hstat-label")).toHaveText("同步中");
   await page.clock.runFor(8_100);
-  await expect(page.locator(".pane > .notice-bar")).toContainText(error);
+  await expectDshReconnectDetail(page, error);
   await expect(page.locator(".composer")).not.toContainText(error);
   relay.emit({ ...nativeState, connected: true, error: null });
-  await expect(page.locator(".pane > .notice-bar")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "状态详情：连接未恢复" })).toHaveCount(0);
+  await expect(page.getByText(error, { exact: true })).toHaveCount(0);
   expect(relay.commands.some(command => command.type === "query" || command.type === "interrupt")).toBe(false);
 });
 
 test("DSH canonical first-turn history clears a stale older-history button", async ({ page }) => {
-  const relay = await openDsh(page);
+  const relay = await mockDshRelay(page);
   const row = { id: "native-prompt", clientMsgId: "native-prompt", prompt: "验证图片、引导与原生控件", done: true,
     blocks: [{ kind: "text", message_id: "answer", text: "DSH 已准备好。", channel: "final", done: true }] };
   const history = { type: "history", sid, session_id: sid, revision: "dsh-history", generation: "dsh-generation",
     detail: "summary", events: [], turns: [row], newest_id: "native-prompt", oldest_id: "dsh-seq-11",
     in_progress: false, live_seq: 0 };
-  relay.emit({ ...history, build_seq: 1, has_more: true });
+  // Every head read during startup must see the same cursor. A second
+  // session-focus request can arrive after the first page is visible.
+  relay.setHistory([row], { has_more: true, oldest_id: history.oldest_id });
+  await page.goto("/");
   await expect(page.getByTestId("load-older-history")).toBeVisible();
+  // A visible cursor warms one page. The canonical first turn must retire
+  // the cursor and prevent another request, even on a trip to the top.
+  const older = () => relay.commands.filter(c => c.type === "get_history" && c.before);
+  await expect.poll(() => older().map(c => c.before)).toEqual(["dsh-seq-11"]);
+  relay.setHistory([row]);
   relay.emit({ ...history, build_seq: 2, has_more: false });
   await expect(page.getByTestId("load-older-history")).toHaveCount(0);
   await expect(page.getByText("正在恢复历史…", { exact: true })).toHaveCount(0);
   await expect(page.getByText("该轮未正常结束", { exact: true })).toHaveCount(0);
   await expect(page.locator(".assistant-answer-segment").getByText("DSH 已准备好。", { exact: true })).toBeVisible();
-  expect(relay.commands.some(command => command.type === "get_history" && command.before)).toBe(false);
+  await page.locator(".thread").dispatchEvent("scroll");
+  expect(older().map(c => c.before)).toEqual(["dsh-seq-11"]);
 });
 
 test("DSH long running narrative stays in the process timeline across history recovery", async ({ page }) => {
@@ -401,8 +523,7 @@ test("DSH long running narrative stays in the process timeline across history re
     }
   }
   const header = page.locator(".turn-process-head").last();
-  await expect(header).toBeVisible();
-  if (await header.getAttribute("aria-expanded") !== "true") await header.click();
+  await expect(header).toHaveCount(0);
   await expect(page.locator(".process-commentary").getByText("Checking item 63", { exact: true })).toBeVisible();
   await expect(page.locator(".assistant-answer-segment")).not.toContainText("Checking item");
   const row = { id: "native-prompt", clientMsgId: "native-prompt", prompt: "验证图片、引导与原生控件", done: false,
@@ -413,7 +534,8 @@ test("DSH long running narrative stays in the process timeline across history re
     newest_id: "native-prompt", in_progress: true, has_more: false });
   await expect(page.getByText("该轮未正常结束", { exact: true })).toHaveCount(0);
   await expect(page.locator(".process-commentary").getByText("Checking item 63", { exact: true })).toBeVisible();
-  await expect(page.locator(".process-reasoning")).not.toHaveCount(0);
+  await expect(page.locator(".dsh-activity > summary").last()).toBeVisible();
+  await expect(page.locator(".process-reasoning")).toHaveCount(0);
   await expect(page.getByText("加载更早的历史", { exact: true })).toHaveCount(0);
   emit({ type: "assistant_msg_start", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary" });
   emit({ type: "delta", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary", text: "Inspection complete" });
@@ -425,6 +547,9 @@ test("DSH long running narrative stays in the process timeline across history re
   emit({ type: "turn_end", turn_id: "dsh-seq-5", result: { subtype: "success", duration_ms: 64000, is_error: false } });
   emit({ type: "state", state: "idle" });
   await expect(header).toContainText("已处理");
+  await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".process-commentary")).toHaveCount(0);
+  await expect(page.locator('.assistant-answer-segment[data-message-id="final-step"]')).toHaveText("Inspection complete");
   await expect(page.getByText("该轮未正常结束", { exact: true })).toHaveCount(0);
 });
 
@@ -496,7 +621,8 @@ test("DSH harness switch fits its label and Work is visibly locked", async ({ pa
   await page.locator(".engine-toggle").click();
   const menu = page.getByRole("menu", { name: "会话引擎" });
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole("menuitemradio")).toHaveCount(3);
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(4);
+  await expect(menu.getByRole("menuitemradio", { name: "Gemini", exact: true })).toBeVisible();
   await expect(menu.getByRole("menuitemradio", { name: "DSH", exact: true }).locator(".engine-brand-icon.dsh")).toHaveCount(1);
   await expect(menu.getByRole("menuitemradio", { name: "DSH", exact: true })).toHaveAttribute("aria-checked", "true");
   for (const theme of ["light", "dark"]) {
@@ -509,7 +635,7 @@ test("DSH harness switch fits its label and Work is visibly locked", async ({ pa
   const work = page.getByRole("tab", { name: "Work", exact: true });
   await expect(work).toBeDisabled();
   await expect(work.locator(".space-lock")).toBeVisible();
-  await expect(work).toHaveAttribute("title", "DSH 暂不支持 Work");
+  await expect(work).toHaveAttribute("title", "DSH 支持 Code");
   await page.locator(".s-head").getByRole("button", { name: "收起", exact: true }).click();
   await expect(menu).toHaveCount(0);
   await chooseEngine(page, "claude");
@@ -556,22 +682,489 @@ test("DSH harness selection clears pointer focus but retains the keyboard focus 
   await expect(page.getByRole("menu", { name: "会话引擎" })).toHaveCount(0);
 });
 
-test("DSH completion uses the official engine mark", async ({ page }) => {
+test("DSH restored replies show the resting tail and retain the header brand", async ({ page }) => {
   await openDsh(page);
-  await expect(page.locator(".turn-done-mark .engine-brand-icon.dsh")).toBeVisible();
+  await expect(page.locator(".engine-toggle .engine-brand-icon.dsh")).toBeVisible();
+  await expect(page.locator(".turn-done-mark .dsh-whale-rest")).toBeVisible();
+  await expect(page.locator(".dsh-whale-motion")).toHaveCount(0);
   await expect(page.locator(".turn-working")).toHaveCount(0);
 });
 
-test("DSH working spark animates while a native turn runs", async ({ page }) => {
+test("DSH resting whale replays on mouse entry without a tooltip or button fill", async ({ page, isMobile }) => {
+  await page.clock.install();
+  await openDsh(page);
+  const tail = page.getByRole("button", { name: "重播鲸尾动画" });
+  const motion = tail.locator(".dsh-whale-motion");
+  await expect(tail).not.toHaveAttribute("title");
+  await tail.dispatchEvent("pointerover", { pointerType: "touch" });
+  await expect(motion).toHaveCount(0);
+  if (isMobile) {
+    await tail.tap();
+  } else {
+    await tail.hover();
+    await expect(tail).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  }
+  await expect(motion).toBeVisible();
+  const frame = await motion.screenshot();
+  await expect.poll(async () => !(await motion.screenshot()).equals(frame)).toBe(true);
+  await page.clock.fastForward(3100);
+  await expect(tail.locator(".dsh-whale-rest")).toBeVisible();
+  if (!isMobile) {
+    await page.mouse.move(1, 1);
+    await tail.hover();
+    await expect(motion).toBeVisible();
+    await page.clock.fastForward(3100);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.mouse.move(1, 1);
+    await tail.hover();
+    await expect(motion).toHaveCount(0);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await tail.press("Enter");
+    await expect(motion).toBeVisible();
+  }
+});
+
+test("DSH whale shimmers during work, rests on completion and replays on demand", async ({ page }) => {
   await page.clock.install();
   const relay = await openDsh(page, { running: true });
   relay.emit({ type: "turn_binding", sid, msg_id: "native-prompt", turn_id: "dsh-seq-5" });
-  const working = page.locator(".turn-working svg");
+  const working = page.locator(".turn-working .dsh-whale-motion");
   await expect(working).toBeVisible();
+  await expect(page.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
+  await expect(page.locator(".dsh-shimmer-sweep")).toHaveCSS("animation-name", "dsh-shimmer-sweep");
+  await expect(working).toHaveCSS("mask-image", /dsh-whale.*png/);
+  // An unsupported or missing mask still has a visible DOM box.
+  const frame = await working.screenshot();
+  await expect.poll(async () => !(await working.screenshot()).equals(frame)).toBe(true);
   await expect(page.locator(".turn-done-mark")).toHaveCount(0);
-  const initial = await working.innerHTML();
-  await page.clock.runFor(180);
-  await expect.poll(() => working.innerHTML()).not.toBe(initial);
+  relay.emit({ type: "turn_end", sid, turn_id: "dsh-seq-5", result: { subtype: "success", duration_ms: 2600, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle" });
+  const replay = page.getByRole("button", { name: "重播鲸尾动画" });
+  await expect(replay.locator(".dsh-whale-rest")).toBeVisible();
+  await expect(page.locator(".turn-working")).toHaveCount(0);
+  await replay.click();
+  await expect(replay.locator(".dsh-whale-motion")).toBeVisible();
+  await page.clock.runFor(1900);
+  await replay.click();
+  await page.clock.runFor(1500);
+  await expect(replay.locator(".dsh-whale-motion")).toBeVisible();
+  await page.clock.runFor(1600);
+  await expect(replay.locator(".dsh-whale-rest")).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await replay.click();
+  await expect(replay.locator(".dsh-whale-motion")).not.toBeVisible();
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
+
+test("DSH activity summaries follow reply order, reset nested details and respect appearance", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
+  const relay = await mockDshRelay(page, { running: true });
+  const prompt = "升级 DSH 后，插件的「检查更新」不见了。帮我看看手机和桌面是不是同一个问题。";
+  relay.setHistory([{ id: "native-prompt", clientMsgId: "native-prompt", prompt, done: false,
+    ts: Date.now() - 86_000, forkPointId: "dsh-seq-5", blocks: [] }]);
+  await page.goto("/");
+  await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+  const turn_id = "dsh-seq-5";
+  let seq = 0;
+  const emit = (event: Record<string, unknown>) => relay.emit({ sid, turn_id, seq: ++seq, ...event });
+  const text = (message_id: string, channel: string, value: string) => {
+    emit({ type: "assistant_msg_start", channel, message_id });
+    emit({ type: "delta", channel, message_id, text: value });
+    emit({ type: "assistant_msg_end", channel, message_id });
+  };
+  emit({ type: "turn_binding", msg_id: "native-prompt" });
+  text("thought", "thinking", "先检查插件的更新入口。");
+  emit({ type: "tool_use", message_id: "read", tool_use_id: "read-1", tool: "read", category: "file", input: { path: "src/plugin.ts" } });
+  emit({ type: "tool_result", tool_use_id: "read-1", content: "plugin source", is_error: false });
+  emit({ type: "tool_use", message_id: "search", tool_use_id: "search-1", tool: "grep", input: { pattern: "updatable" } });
+  emit({ type: "tool_result", tool_use_id: "search-1", content: "src/plugin.ts", is_error: false });
+  text("update", "commentary", "两端共用同一个插件面板。");
+  emit({ type: "tool_use", message_id: "cmd", tool_use_id: "cmd-1", tool: "shell", category: "command",
+    input: { command: "npm test", description: "验证手机端的插件更新入口" } });
+  const groups = page.locator(".dsh-activity");
+  await expect(groups).toHaveCount(2);
+  await expect(groups.first().locator("> summary")).toContainText("已读取文件并搜索代码");
+  await expect(groups.last().locator("> summary")).toContainText("正在运行命令 · 验证手机端的插件更新入口");
+  await expect(page.locator(".dsh-running-time")).toHaveText(/^1m \d+s$/);
+  await expect(page.locator(".process-commentary")).toHaveText("两端共用同一个插件面板。");
+  await expect(page.locator(".process-reasoning, .tool-h")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("dsh-activity-running.png"), scale: "css" });
+  await groups.first().locator("> summary").click();
+  const shortGroup = groups.first().locator(".dsh-activity-body");
+  await expect(shortGroup).toHaveAttribute("tabindex", "-1");
+  await expect(shortGroup).toHaveCSS("mask-image", "none");
+  await page.locator(".process-reasoning > summary").click();
+  await expect(page.locator(".process-reasoning-body")).toContainText("先检查插件");
+  await expect(groups.first().locator(".tool-h")).toHaveCount(2);
+  await groups.first().locator(".tool-h").first().click();
+  await expect(groups.first()).toContainText("plugin source");
+  emit({ type: "tool_result", tool_use_id: "cmd-1", content: "tests passed", is_error: false });
+  text("final", "final", "手机和桌面验证通过。");
+  emit({ type: "turn_end", result: { subtype: "success", duration_ms: 88000, is_error: false } });
+  emit({ type: "state", state: "idle" });
+  const header = page.locator(".turn-process-head");
+  await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".process-commentary")).toHaveCount(0);
+  await expect(page.locator(".assistant-answer-segment").last()).toHaveText("手机和桌面验证通过。");
+  await page.screenshot({ path: info.outputPath("dsh-activity-finished.png"), scale: "css", animations: "disabled" });
+  await header.click();
+  await expect(page.locator(".process-commentary")).toHaveCount(1);
+  await expect(groups).toHaveCount(2);
+  await expect(page.locator(".dsh-activity[open]")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("dsh-activity-replies.png"), scale: "css", animations: "disabled" });
+  await groups.last().locator("> summary").click();
+  await groups.last().locator(".tool-h").click();
+  await expect(groups.last().getByText("tests passed")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("dsh-activity-expanded.png"), scale: "css" });
+  await header.click();
+  await header.click();
+  await expect(page.locator(".dsh-activity[open]")).toHaveCount(0);
+  await header.click();
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: /^外观/ }).click();
+  await page.getByRole("switch", { name: "完成后保留全部回复" }).click();
+  await page.locator(".appearance-done").click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cc_remote_appearance_v2")!).dsh.keepReplies)).toBe(true);
+  await expect(page.locator(".process-commentary")).toHaveCount(1);
+  await expect(groups).toHaveCount(0);
+  await header.click();
+  await expect(page.locator(".process-commentary")).toHaveCount(1);
+  await expect(groups).toHaveCount(2);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+});
+
+test("DSH activity previews and typed details stay in source order", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
+  await page.addInitScript(() => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (value: string) => { copied = value; }, readText: async () => copied,
+    } });
+  });
+  const relay = await mockDshRelay(page);
+  const command = "printf 'ready\\n'\nls -la src";
+  const plan = ["检查构建目录", "确认依赖版本", "验证启动参数", "运行集成测试"];
+  const tool = (id: string, name: string, input: object, content = "OK") => ({
+    kind: "tool", tool: name, tool_use_id: id, message_id: id, done: true, input, result: { content, is_error: false },
+  });
+  const path = "/workspace/application/services/worker/src/config.ts";
+  const text = (message_id: string, channel: string, text: string) =>
+    ({ kind: "text", message_id, channel, text, done: true });
+  relay.setHistory([{ id: "native-prompt", prompt: "检查构建环境并运行集成测试。", done: true,
+    ts: Date.now() - 716000, doneTs: Date.now(), durationMs: 716000, blocks: [
+      text("initial", "thinking", "先看看当前环境。"),
+      text("intro", "commentary", "先核对本地依赖和构建目录，再运行测试。"),
+      { kind: "process", item_id: "context", processKind: "hook", tool: "context_injection", server: "dsh",
+        title: "上下文注入", summary: "time-context", done: true, status: "succeeded", phase: "end" },
+      tool("start", "todo_write", { todos: plan.map((content, i) => ({
+        content, status: i === 0 ? "completed" : i === 1 ? "in_progress" : "pending",
+      })) }),
+      tool("cmd", "bash", { command, description: "检查构建目录和源代码" }, "ready\nconfig.ts\nworker.ts"),
+      text("think", "thinking", "<signature>hidden</signature>\n**构建目录已就绪**，下一步需要确认依赖版本并核对所有服务的启动参数。\n\n- 核对锁文件\n- 运行测试"),
+      text("next", "commentary", "构建目录已就绪，开始确认依赖版本。"),
+      tool("read", "read", { file_path: path }, "export const port = 3000"),
+      tool("finish", "todo_write", { todos: plan.map(content => ({ content, status: "completed" })) }),
+      text("answer", "final", "集成测试全部通过。"),
+    ] }]);
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  const groups = page.locator(".dsh-activity");
+  await expect(groups).toHaveCount(3);
+  const group = groups.nth(1);
+  await expect(group.locator("> summary")).toContainText("已更新计划并运行命令");
+  await group.locator("> summary").click();
+  const rows = group.locator(".tool-h");
+  const thought = group.locator(".process-reasoning");
+  await expect(group.locator(".dsh-process-row")).toContainText("time-context");
+  await expect(rows.first()).toContainText("1/4 已完成 · 确认依赖版本");
+  await expect(rows.last().locator(".dsh-row-summary")).toHaveText("检查构建目录和源代码");
+  await expect(rows.last()).not.toContainText("printf");
+  await expect(thought.locator(".dsh-row-summary")).toContainText("构建目录已就绪");
+  await expect(thought).not.toContainText("hidden");
+  await expect(group.locator(".tool-b, .process-reasoning-body")).toHaveCount(0);
+  const checkWidth = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    expect(await group.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  };
+  await checkWidth();
+  await page.screenshot({ path: info.outputPath("dsh-previews.png"), scale: "css", animations: "disabled" });
+  await rows.first().click();
+  const todos = group.getByRole("list", { name: "本次更新的待办清单" });
+  await expect(rows.first().locator(".dsh-row-summary")).toHaveText("1/4 已完成");
+  await expect(todos.getByRole("listitem")).toHaveText(plan);
+  await expect(todos.getByRole("img", { name: "已完成" })).toHaveCount(1);
+  await expect(todos.getByRole("img", { name: "待处理" })).toHaveCount(2);
+  const current = todos.getByRole("img", { name: "进行中" });
+  await expect(current).toBeVisible();
+  expect(await current.evaluate(el => getComputedStyle(el, "::after").animationName)).toBe("none");
+  await group.locator(".tool").first().evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await checkWidth();
+  await page.screenshot({ path: info.outputPath("dsh-plan.png"), scale: "css", animations: "disabled" });
+  await group.locator(".tool").first().screenshot({ path: info.outputPath("dsh-todos-focus.png"), animations: "disabled" });
+  const raw = group.getByTitle("原始记录");
+  await expect(group.locator(".tool-raw pre")).toHaveCount(0);
+  await raw.click();
+  await expect(group.locator(".tool-raw pre")).toContainText("in_progress");
+  await checkWidth();
+  await raw.press("Enter");
+  await expect(group.locator(".tool-raw pre")).toHaveCount(0);
+  await expect(todos).toBeVisible();
+  await rows.first().click();
+  await expect(rows.first()).toContainText("1/4 已完成 · 确认依赖版本");
+  await rows.last().click();
+  await expect(group.locator(".dsh-command-output")).toContainText("config.ts");
+  await group.locator(".dsh-command").scrollIntoViewIfNeeded();
+  await checkWidth();
+  await page.screenshot({ path: info.outputPath("dsh-command.png"), scale: "css", animations: "disabled" });
+  await group.getByRole("button", { name: "复制命令" }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+  await rows.last().click();
+  await thought.locator("> summary").click();
+  await expect(thought.locator(".dsh-row-summary")).toBeHidden();
+  await expect(thought.locator(".prose strong")).toHaveText("构建目录已就绪");
+  await expect(thought).not.toContainText("hidden");
+  await thought.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("dsh-thought.png"), scale: "css", animations: "disabled" });
+  await checkWidth();
+  await groups.last().locator("> summary").click();
+  const last = groups.last().locator(".tool-h");
+  await expect(last.last()).toContainText("4/4 已完成");
+  await expect(last.first().locator(".dsh-row-summary")).toHaveText("config.ts");
+  await last.first().click();
+  await expect(groups.last().locator(".tool-b")).toContainText(path);
+});
+
+test("DSH activity todo highlights only the latest live snapshot and respects reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const relay = await openDsh(page, { running: true });
+  const turn_id = "dsh-seq-5";
+  relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
+  const update = (id: string, content: string) => {
+    relay.emit({ type: "tool_use", sid, turn_id, message_id: id, tool_use_id: id, tool: "todo_write",
+      input: { todos: [{ status: "in_progress", content }] } });
+    relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: id, content: "OK", is_error: false });
+  };
+  update("first", "检查依赖");
+  await page.locator(".dsh-activity > summary").click();
+  const rows = page.locator(".dsh-activity .tool-h");
+  await rows.first().click();
+  const icons = page.locator(".dsh-todos .dsh-todo-icon");
+  const animations = () => icons.evaluateAll(nodes => nodes.map(el => getComputedStyle(el, "::after").animationName));
+  await expect.poll(animations).toEqual(["dsh-todo-pulse"]);
+  update("next", "验证服务启动参数 " + "long_filename".repeat(12));
+  await expect(rows).toHaveCount(2);
+  await rows.last().click();
+  await expect.poll(animations).toEqual(["none", "dsh-todo-pulse"]);
+  await expect(page.locator(".dsh-todos").first()).toContainText("检查依赖");
+  expect(await page.locator(".dsh-todos").last().evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect.poll(animations).toEqual(["none", "none"]);
+});
+
+test("DSH activity scrolls long history in place with edge fades and accessible details", async ({ page, isMobile }) => {
+  const relay = await mockDshRelay(page);
+  // One uninterrupted group with 3 injections, 31 thoughts, 23 commands and 13 reads.
+  const steps: Record<string, unknown>[] = ["runtime-context", "ptc-mode", "time-context"].map(name => ({
+    kind: "process", item_id: name, processKind: "hook", tool: "context_injection", server: "dsh",
+    title: "上下文注入", summary: name, done: true, status: "succeeded", phase: "end",
+  }));
+  for (let i = 0; i < 36; i++) {
+    if (i < 31) steps.push({ kind: "text", message_id: "thought-" + i, channel: "thinking", text: "检查第 " + i + " 项", done: true });
+    const read = i >= 16 && i < 29;
+    steps.push({
+      kind: "tool", message_id: "step-" + i, tool_use_id: "tool-" + i, tool: read ? "read" : "bash", done: true,
+      input: read ? { file_path: "/src/test-" + i + ".ts" } : { command: "echo " + i, description: "验证第 " + i + " 项" },
+      result: { content: i === 0 ? "权限不足" : String(i), is_error: i === 0 },
+    });
+  }
+  relay.setHistory([{ id: "native-prompt", prompt: "验证构建产物", ts: Date.now() - 120000, done: true,
+    blocks: [...steps, { kind: "text", message_id: "answer", channel: "final", done: true, text: "验证结束。\n\n".repeat(24) }] }]);
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  const summary = page.locator(".dsh-activity > summary");
+  await summary.click();
+  const body = page.getByRole("group", { name: "处理步骤" });
+  const rows = body.locator(".tool-h, .process-reasoning > summary, .dsh-process-row");
+  await expect(rows).toHaveCount(70);
+  await expect(summary).toContainText("有错误");
+  await expect(body.locator(".tool-h").first()).toContainText("权限不足");
+  await expect(body).toHaveAttribute("data-scroll-down", "");
+  await expect(body).not.toHaveAttribute("data-scroll-up", "");
+  await expect(body).toHaveAttribute("tabindex", "0");
+  await expect(body).not.toHaveCSS("mask-image", "none");
+  const top = () => body.evaluate(el => el.scrollTop);
+  expect(await top()).toBe(0);
+  expect(await body.evaluate(el => Math.abs(el.clientHeight - Math.min(400, window.innerHeight / 2)))).toBeLessThan(1);
+  await body.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  const thread = page.locator(".thread");
+  const height = await thread.evaluate(el => el.scrollHeight);
+  if (!isMobile) {
+    await body.hover();
+    const before = await thread.evaluate(el => el.scrollTop);
+    await page.mouse.wheel(0, 248);
+    await expect.poll(top).toBeGreaterThan(0);
+    expect(await thread.evaluate(el => el.scrollTop)).toBe(before);
+  } else {
+    await body.evaluate(el => { el.scrollTop = 248; });
+  }
+  await expect(body).toHaveAttribute("data-scroll-up", "");
+  await expect(body).toHaveAttribute("data-scroll-down", "");
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(body).not.toHaveAttribute("data-scroll-down", "");
+  await rows.last().click();
+  await expect(body.locator(".dsh-command-line pre")).toHaveText("echo 35");
+  await body.evaluate(el => { el.scrollTop = 0; });
+  await expect(body).not.toHaveAttribute("data-scroll-up", "");
+  await expect(body.locator(".dsh-command-line pre")).toHaveText("echo 35");
+  expect(await thread.evaluate(el => el.scrollHeight)).toBe(height);
+  if (!isMobile) {
+    await page.setViewportSize({ width: 1280, height: 640 });
+    await expect.poll(() => body.evaluate(el => el.clientHeight)).toBe(320);
+  }
+  await body.evaluate(el => { el.scrollTop = 130; });
+  await summary.click();
+  await expect(body).toHaveCount(0);
+  await summary.click();
+  await expect(rows).toHaveCount(70);
+  expect(await top()).toBe(0);
+});
+
+test("DSH activity follows the live tail until the reader scrolls away", async ({ page }) => {
+  const relay = await openDsh(page, { running: true });
+  const turn_id = "dsh-seq-5";
+  relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
+  const add = (i: number) => {
+    const id = "step-" + i;
+    relay.emit({ type: "tool_use", sid, turn_id, message_id: id, tool_use_id: id, tool: "bash",
+      input: { command: "echo " + i, description: "验证第 " + i + " 项" } });
+    relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: id, content: String(i), is_error: false });
+  };
+  for (let i = 0; i < 22; i++) add(i);
+  await page.locator(".dsh-activity > summary").click();
+  const body = page.locator(".dsh-activity-body");
+  const rows = body.locator(".tool-h");
+  const bottom = () => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect(rows).toHaveCount(22);
+  await expect(body).toHaveAttribute("data-scroll-up", "");
+  await expect.poll(bottom).toBeLessThanOrEqual(1);
+  // WebKit can deliver the previous scroll-to-end event after the next
+  // row mounts but before ResizeObserver sees the new height.
+  await body.evaluate(el => {
+    const observer = new MutationObserver(() => {
+      if (el.querySelectorAll(".tool-h").length !== 23) return;
+      observer.disconnect();
+      el.dispatchEvent(new Event("scroll"));
+    });
+    observer.observe(el, { childList: true, subtree: true });
+  });
+  add(22);
+  await expect(rows).toHaveCount(23);
+  await expect.poll(bottom).toBeLessThanOrEqual(1);
+  await body.evaluate(el => { el.scrollTop = 60; });
+  await expect(body).toHaveAttribute("data-scroll-down", "");
+  add(23);
+  await expect(rows).toHaveCount(24);
+  expect(await body.evaluate(el => el.scrollTop)).toBe(60);
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(body).not.toHaveAttribute("data-scroll-down", "");
+  add(24);
+  await expect(rows).toHaveCount(25);
+  await expect.poll(bottom).toBeLessThanOrEqual(1);
+  await rows.last().click();
+  await expect(body.locator(".dsh-command-line pre")).toHaveText("echo 24");
+  await expect(body).toHaveAttribute("data-scroll-down", "");
+  const paused = await body.evaluate(el => el.scrollTop);
+  add(25);
+  await expect(rows).toHaveCount(26);
+  expect(await body.evaluate(el => el.scrollTop)).toBe(paused);
+});
+
+test("DSH activity retains failed calls and supports keyboard disclosure", async ({ page }) => {
+  const relay = await openDsh(page, { running: true });
+  const turn_id = "dsh-seq-5";
+  relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
+  relay.emit({ type: "tool_use", sid, turn_id, message_id: "cmd", tool_use_id: "failed",
+    tool: "shell", category: "command", input: { command: "npm test" } });
+  relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: "failed", content: "Test failed", is_error: true });
+  const summary = page.locator(".dsh-activity > summary");
+  await expect(summary).toContainText("有错误");
+  await expect(page.locator(".tool-h")).toHaveCount(0);
+  await summary.press("Enter");
+  await expect(page.locator(".tool-h .dsh-activity-error")).toHaveText("失败");
+  await expect(page.locator(".tool-h .dsh-row-summary")).toHaveText("Test failed");
+  await expect(page.locator(".tool-h .tool-st, .tool-h .tool-chev")).toHaveCount(0);
+  await page.locator(".tool-h").click();
+  await expect(page.locator(".dsh-activity-body .tool-b")).toContainText("Test failed");
+  await summary.press("Space");
+  await expect(page.locator(".dsh-activity-body")).toHaveCount(0);
+});
+
+test("DSH retry and command headers use leading disclosures and inline outcomes", async ({ page, isMobile }, info) => {
+  const relay = await openDsh(page, { running: true });
+  const turn_id = "dsh-seq-5";
+  relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
+  const send = (fields: Record<string, unknown>) => relay.emit({
+    type: "process", sid, turn_id, phase: "end", status: "succeeded", ...fields,
+  });
+  const retry = { item_id: "retry", kind: "model", title: "模型请求重试", server: "dsh",
+    tool: "model_retry", progress: "1/5", summary: "等待 464 ms", detail: "连接异常" };
+  send({ ...retry, phase: "start", status: "pending" });
+  const row = page.locator("details.dsh-process-row").first();
+  const header = row.locator("> summary");
+  await expect(header).toContainText("正在重试模型请求（1/5）");
+  await expect(header.locator(".status-shimmer")).toHaveClass(/is-active/);
+  send({ ...retry, phase: "update", status: "running" });
+  send(retry);
+  await expect(page.locator(".dsh-process-row")).toHaveCount(1);
+  await expect(header).toContainText("已重试模型请求（1/5）");
+  await expect(header.locator(".status-shimmer")).not.toHaveClass(/is-active/);
+  await expect(header.locator(".dsh-activity-error")).toHaveCount(0);
+  const leading = header.locator("> .dsh-activity-icon");
+  await expect(leading.locator("svg").last()).toHaveCSS("opacity", "0");
+  if (!isMobile) {
+    await header.hover();
+    await expect(leading.locator("svg").last()).toHaveCSS("opacity", "0");
+    await expect(leading.locator("svg").first()).toHaveCSS("opacity", "1");
+  }
+  await header.press("Enter");
+  await expect(leading.locator("svg").last()).toHaveCSS("opacity", "1");
+  await expect(leading.locator("svg").first()).toHaveCSS("opacity", "0");
+  await expect(header).toBeFocused();
+  await expect(row.locator(".dsh-row-body")).toContainText("连接异常");
+  await header.press("Space");
+  await expect(row.locator(".dsh-row-body")).toHaveCount(0);
+  send({ item_id: "ok", kind: "command", title: "/permission", summary: "只读" });
+  const inline = page.locator("div.dsh-process-row");
+  await expect(inline).toContainText("/permission");
+  await expect(inline).toContainText("只读");
+  await expect(inline.locator("svg")).toHaveCount(1);
+  send({ item_id: "fail", kind: "command", title: "/test", status: "failed",
+    summary: "无法运行\n请检查配置" });
+  const failure = page.locator("details.dsh-process-row").last();
+  await expect(failure.locator("summary .dsh-activity-error")).toHaveText("失败");
+  await expect(failure.locator("> summary")).toContainText("无法运行");
+  await failure.locator("> summary").click();
+  await expect(failure.locator("> summary")).not.toBeFocused();
+  await expect(failure.locator(".dsh-row-body")).toContainText("请检查配置");
+  await expect(page.locator(".dsh-process .process-item-status, .dsh-process .process-item-chev")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: info.outputPath("dsh-retry-command.png"), scale: "css" });
+});
+
+test("DSH cancelled tools stay neutral and nested icons only change for their own row", async ({ page }) => {
+  const relay = await openDsh(page, { running: true });
+  const turn_id = "dsh-seq-5";
+  relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
+  relay.emit({ type: "tool_use", sid, turn_id, message_id: "cmd", tool_use_id: "stopped",
+    tool: "shell", category: "command", input: { command: "npm test" } });
+  relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: "stopped", status: "cancelled",
+    content: "Stopped by user", is_error: true });
+  const group = page.locator(".dsh-activity > summary");
+  await expect(group).toContainText("已取消");
+  await group.click();
+  await expect(page.locator(".tool-h .dsh-activity-outcome")).toHaveText("已取消");
+  await expect(page.locator(".tool-h .dsh-activity-icon svg").first()).toHaveCSS("opacity", "1");
+  await expect(page.locator(".dsh-activity-error, .tool-st.err")).toHaveCount(0);
 });
 
 test("DSH child-result continuation stays connected across completion, refresh and a new question", async ({ page }, info) => {
@@ -681,9 +1274,60 @@ test("DSH model picker reflects the native catalog and preserves native reasonin
   await page.getByTitle("选择模型", { exact: true }).click();
   const models = page.getByRole("dialog", { name: "选择模型", exact: true });
   await expect(models.locator(".cmd-nm")).toHaveText(["DeepSeek-V41-Flash"]);
+  await expect(models.getByRole("group", { name: "DeepSeek API" })).toBeVisible();
+  await expect(models.locator(".cmd-ic")).toHaveCount(0);
   await models.locator(".cmd").click();
   await page.getByTitle("思考强度", { exact: true }).click();
   await expect(page.getByRole("dialog", { name: "选择思考强度", exact: true }).locator(".cmd")).toHaveCount(2);
+});
+
+test("DSH model picker keeps account and API choices distinct in sessions and new chats", async ({ page }, info) => {
+  const relay = await openDsh(page, { dualProviders: true });
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  const account = picker.getByRole("group", { name: "DeepSeek 账号" });
+  const api = picker.getByRole("group", { name: "DeepSeek API" });
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(picker.locator(".cmd-group")).toHaveText(["DeepSeek 账号", "DeepSeek API"]);
+  for (const group of [account, api]) {
+    await expect(group.locator(".cmd-nm")).toHaveText(["DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro"]);
+    await expect(group.locator(".cmd-ic, .cmd-ds")).toHaveCount(0);
+  }
+  await expect(picker.getByRole("searchbox")).toHaveCount(0);
+  await expect(picker.locator(".cmd-check")).toHaveCount(1);
+  await expect(api.getByRole("button", { pressed: true })).toHaveText("DeepSeek-V4.1-Flash");
+  await picker.screenshot({ path: info.outputPath("dsh-model-groups.png"), animations: "disabled" });
+  await account.getByRole("button", { name: "DeepSeek-V4.1-Flash" }).click();
+  await expect.poll(() => relay.commands.filter(c => c.type === "set_model").map(c => c.model))
+    .toEqual(["dsh:deepseek-account:deepseek-flash"]);
+  await page.locator(".surface-head-title").click();
+  await page.getByRole("button", { name: "新会话", exact: true }).click();
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(picker.locator(".cmd-ic")).toHaveCount(0);
+  await expect(picker.getByText("本机默认", { exact: true })).toBeVisible();
+  await account.getByRole("button", { name: "DeepSeek-V4-Pro" }).click();
+  await page.getByTitle("选择模型", { exact: true }).click();
+  await expect(account.getByRole("button", { pressed: true })).toHaveText("DeepSeek-V4-Pro");
+  await expect(api.locator(".cmd-check")).toHaveCount(0);
+});
+
+test("DSH model picker filters larger catalogs without merging or duplicating routes", async ({ page }) => {
+  const relay = await openDsh(page);
+  await page.getByTitle("选择模型", { exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  await expect(picker.locator(".cmd-nm")).toHaveCount(1);
+  const models = Array.from({ length: 5 }, (_, i) => ({
+    id: `dsh:Team%20A:m${i}`, display_name: `Custom ${i}`, efforts: [],
+  }));
+  relay.emit({ type: "models", engine: "dsh", models: [...models, models[0]] });
+  const group = picker.getByRole("group", { name: "Team A" });
+  await expect(group.locator(".cmd")).toHaveCount(5);
+  const search = picker.getByRole("searchbox");
+  await search.fill("missing");
+  await expect(picker.getByRole("status")).toContainText("没有匹配");
+  await search.fill("custom 3");
+  await expect(group.locator(".cmd")).toHaveCount(1);
+  await group.locator(".cmd").click();
+  await expect.poll(() => relay.commands.find(c => c.type === "set_model")?.model).toBe("dsh:Team%20A:m3");
 });
 
 test("DSH native controls remain usable while running and preserve command drafts", async ({ page }) => {
@@ -708,8 +1352,8 @@ test("DSH native controls remain usable while running and preserve command draft
 
 for (const theme of ["light", "dark"] as const) {
 test(`DSH native progress distinguishes inactive continuation and fits the viewport (${theme})`, async ({ page }, info) => {
-  if (info.project.name === "chromium") await page.setViewportSize({ width: 1440, height: 900 });
-  await page.addInitScript(theme => localStorage.setItem("cc_remote_theme", theme), theme);
+  if (info.project.name === "desktop") await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: theme });
   const relay = await openDsh(page, { commandSuccess: true });
   await page.getByRole("button", { name: /查看 DSH Goal/ }).click();
   const goal = page.getByRole("dialog", { name: "DSH Goal" });
@@ -725,7 +1369,7 @@ test(`DSH native progress distinguishes inactive continuation and fits the viewp
   await expect(goal.getByRole("button", { name: "继续目标", exact: true })).toBeDisabled();
   await goal.getByRole("button", { name: "关闭" }).click();
   await page.clock.runFor(8_100);
-  await expect(page.locator(".pane > .notice-bar")).toContainText("DSH 连接中断，正在重新连接。");
+  await expectDshReconnectDetail(page, "DSH 连接中断，正在重新连接。");
 });
 }
 
@@ -912,6 +1556,32 @@ test("DSH references insert the native quoted file and session syntax", async ({
   await expect.poll(() => relay.commands.filter(c => c.type === "query" && c.prompt === "关联 @[相关会话](dsh-session:native-session)").length).toBe(1);
 });
 
+test("DSH reference completion preserves a new selection made before the next frame", async ({ page }) => {
+  await openDsh(page, { features: true });
+  const input = page.locator(".composer textarea");
+  await input.fill("检查 @report");
+  await expect(page.getByRole("option", { name: "文件 report notes.md" })).toBeVisible();
+  // Select the completed draft as soon as the list closes, before the next paint.
+  await input.evaluate((field: HTMLTextAreaElement) => {
+    const observer = new MutationObserver(() => {
+      if (field.hasAttribute("aria-controls")) return;
+      observer.disconnect();
+      field.select();
+    });
+    observer.observe(field, { attributes: true, attributeFilter: ["aria-controls"] });
+  });
+  await input.press("Enter");
+  const completed = '检查 @"report notes.md" ';
+  await expect(input).toHaveValue(completed);
+  const selection = await input.evaluate(async (field: HTMLTextAreaElement) => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return [field.selectionStart, field.selectionEnd];
+  });
+  expect(selection).toEqual([0, completed.length]);
+  await page.keyboard.insertText("关联 @session");
+  await expect(input).toHaveValue("关联 @session");
+});
+
 test("DSH Tab completes a file reference before queueing a running task", async ({ page }) => {
   const relay = await openDsh(page, { features: true, running: true });
   const input = page.locator(".composer textarea");
@@ -966,7 +1636,7 @@ test("DSH produced XLSX files preview multiple sheets and preserve the original 
   await expect(sheet).toContainText("<script>bad()</script>");
   expect(await sheet.locator("script").count()).toBe(0);
   const downloadEvent = page.waitForEvent("download");
-  await sheet.getByRole("link", { name: "下载原文件" }).click();
+  await page.getByRole("link", { name: "下载原文件", exact: true }).click();
   expect((await downloadEvent).suggestedFilename()).toBe("report.xlsx");
   await page.screenshot({ path: info.outputPath("dsh-spreadsheet.png") });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -1279,9 +1949,10 @@ test("DSH workflow opens exact children and nested work without a model request"
   await panel.getByRole("button", { name: /检查构建.*运行中/ }).click();
   const agent = page.getByLabel("协作代理详情", { exact: true });
   await expect(agent).toContainText("检查构建并验证回归");
+  await agent.locator(".dsh-activity > summary").first().click();
   await expect(agent.locator(".dsh-tool-children > summary")).toHaveText("1 个内部调用");
   await agent.locator(".dsh-tool-children > summary").click();
-  await agent.locator(".dsh-tool-children .tool-group-h").click();
+  await agent.locator(".dsh-tool-children .tool-h").click();
   await expect(agent.locator(".dsh-tool-children")).toContainText("README.md");
   await expect(agent.locator(".process-agent-card .process-item-status")).toHaveCount(0);
   await agent.getByRole("button", { name: /回归测试/ }).click();
@@ -1363,7 +2034,12 @@ test("DSH terminal toolbar follows the panel width and keeps its actions on one 
   await panel.evaluate(element => { (element as HTMLElement).style.width = "360px"; });
   await more.click();
   await expect(panel.getByRole("menuitem", { name: isMobile ? "复制终端文字" : "重新连接", exact: true })).toBeFocused();
-  await panel.evaluate(element => { (element as HTMLElement).style.width = "760px"; });
+  await panel.evaluate(element => {
+    const focused = document.activeElement;
+    (element as HTMLElement).style.width = "760px";
+    // Browsers may drop focus on a hidden item before the resize observer runs.
+    if (focused instanceof HTMLElement && !focused.getClientRects().length) focused.blur();
+  });
   await expect(panel.getByRole("menuitem", { name: isMobile ? "复制终端文字" : "关闭终端", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
 });
@@ -1901,13 +2577,148 @@ test("DSH schedule form creates directly in the selected session", async ({ page
   expect(relay.commands.some(c => c.type === "query")).toBe(false);
 });
 
+test("DSH side chat uses native draft, grouped activity and saved tabs", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
+  const relay = await openDsh(page, { sidechat: true, modern: true, dualProviders: true });
+  const composer = page.locator(".composer textarea");
+  const panel = page.locator(".dsh-sidechat");
+  const input = panel.locator("[data-btw-composer]");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.fill("/side 从哪里检查更新？");
+  await composer.press("Enter");
+  await expect(input).toHaveValue("从哪里检查更新？");
+  await expect(composer).toHaveValue("");
+  await expect(panel).not.toContainText("BTW 设置");
+  await expect.poll(() => relay.commands.some(c => c.type === "sync_btw" && c.sid === "dsh@side")).toBe(true);
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid]);
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+  await panel.locator(".btw-controls .hint-ctl").first().click();
+  const picker = page.getByRole("dialog", { name: "选择模型", exact: true });
+  await expect(picker.locator(".cmd-group")).toHaveText(["DeepSeek 账号", "DeepSeek API"]);
+  await expect(picker.locator(".cmd-ic")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await panel.locator(".btw-send").click();
+  await expect.poll(() => relay.commands.find(c => c.type === "query")?.sid).toBe("dsh@side");
+  const query = relay.commands.find(c => c.type === "query")!;
+  const emit = (event: Record<string, unknown>) => relay.emit({ sid: "dsh@side", ...event });
+  emit({ type: "user_msg", msg_id: query.msg_id, client_msg_id: query.msg_id, prompt: query.prompt });
+  emit({ type: "state", state: "running" });
+  const turn_id = "dsh-seq-20";
+  emit({ type: "turn_binding", turn_id, msg_id: query.msg_id });
+  emit({ type: "tool_use", turn_id, message_id: "read", tool_use_id: "read-1", tool: "read",
+    category: "file", input: { path: "src/plugin.ts" } });
+  emit({ type: "tool_result", turn_id, tool_use_id: "read-1", content: "plugin source", is_error: false });
+  emit({ type: "tool_use", turn_id, message_id: "search", tool_use_id: "search-1", tool: "grep",
+    input: { pattern: "update" } });
+  await expect(panel.locator(".turn-working .dsh-whale-motion")).toBeVisible();
+  await expect(panel.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
+  await expect(panel.locator(".dsh-activity")).toBeVisible();
+  await panel.screenshot({ path: info.outputPath("sidechat-running.png"), scale: "css" });
+  emit({ type: "tool_result", turn_id, tool_use_id: "search-1", content: "update", is_error: false });
+  const message = { turn_id, message_id: "answer", channel: "final" };
+  const answer = "打开插件面板，选择对应的更新来源。";
+  emit({ ...message, type: "assistant_msg_start" });
+  emit({ ...message, type: "delta", text: answer });
+  emit({ ...message, type: "assistant_msg_end" });
+  emit({ type: "turn_end", turn_id, result: { subtype: "success", is_error: false, duration_ms: 15000 } });
+  emit({ type: "state", state: "idle" });
+  await expect(panel.getByRole("button", { name: "重播鲸尾动画" })).toBeVisible();
+  const head = panel.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await head.click();
+  await expect(panel.locator(".dsh-activity[open]")).toHaveCount(0);
+  await panel.locator(".dsh-activity > summary").click();
+  await expect(panel.locator(".dsh-activity-body")).toContainText("plugin.ts");
+  await panel.getByRole("button", { name: "引用到主对话" }).scrollIntoViewIfNeeded();
+  await panel.screenshot({ path: info.outputPath("sidechat-expanded.png"), scale: "css", animations: "disabled" });
+  await panel.getByRole("button", { name: "引用到主对话" }).click();
+  await expect(page.locator(".composer .quote-card")).toContainText(answer);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "打开侧边聊天", exact: true }).click();
+  await panel.locator(".btw-chat-close").click();
+  const saved = panel.getByRole("button", { name: "更新入口" });
+  await expect(saved).toBeVisible();
+  await saved.click();
+  await expect(input).toBeVisible();
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid, "dsh@side"]);
+  expect(relay.commands.filter(c => c.type === "query")).toHaveLength(1);
+  expect(relay.commands.some(c => ["get_history", "switch_session"].includes(String(c.type))
+    && c.session_id === "dsh@side")).toBe(false);
+});
+
+test("DSH side chat reload restores the same open tab without creating another fork", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  const panel = page.locator(".dsh-sidechat");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.press("Enter");
+  await expect(panel.locator("[data-btw-composer]")).toBeVisible();
+  const countSync = () => relay.commands.filter(c => c.type === "sync_btw" && c.sid === "dsh@side").length;
+  await expect.poll(countSync).toBeGreaterThan(0);
+  const initial = countSync();
+  await page.reload();
+  await expect(panel.locator("[data-btw-composer]")).toBeVisible();
+  await expect.poll(countSync).toBeGreaterThan(initial);
+  expect(relay.commands.filter(c => c.type === "open_btw")).toHaveLength(1);
+  expect(relay.commands.some(c => c.type === "query" || c.type === "close_btw")).toBe(false);
+});
+
+test("DSH side chat keeps the question in the parent if the Host refuses a fork", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true, rejectSidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("/side");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toHaveCount(1);
+  await composer.fill("/side 只在侧聊问的问题");
+  await composer.press("Enter");
+  await expect.poll(() => relay.commands.filter(c => c.type === "open_btw")).toHaveLength(1);
+  await expect(page.locator(".dsh-sidechat [role=alert]")).toHaveText("打开的侧聊已达上限，请先关闭其他侧聊。");
+  await page.getByRole("button", { name: "关闭侧聊提示" }).click();
+  await expect(page.locator(".dsh-sidechat [role=alert]")).toHaveCount(0);
+  await expect(composer).toHaveValue("/side 只在侧聊问的问题");
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
+
+test("DSH side chat selection opens a private quote without changing the parent draft", async ({ page }) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("主对话草稿");
+  await expect.poll(() => relay.commands.some(c => c.query === "sidechats")).toBe(true);
+  await page.getByText("DSH 已准备好。", { exact: true }).evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+  await page.getByRole("button", { name: "侧聊", exact: true }).click();
+  await expect(page.locator(".dsh-sidechat .quote-card")).toContainText("DSH 已准备好。");
+  await expect(composer).toHaveValue("主对话草稿");
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
+
+test("DSH side chat keyboard shortcut and alias are local actions", async ({ page }, info) => {
+  const relay = await openDsh(page, { sidechat: true });
+  const composer = page.locator(".composer textarea");
+  await composer.fill("/btw");
+  await expect(page.locator(".cmd").filter({ hasText: "新建侧边对话" })).toBeVisible();
+  if (info.project.name === "desktop") await composer.press("Control+Alt+s");
+  else await composer.press("Enter");
+  await expect(page.locator(".dsh-sidechat [data-btw-composer]")).toBeVisible();
+  expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid]);
+  expect(relay.commands.some(c => c.type === "query" || c.type === "set_dsh_control")).toBe(false);
+});
+
 test("DSH side chat entry points stay disabled without changing drafts or creating sessions", async ({ page }, info) => {
   const relay = await openDsh(page, { features: true, commandSuccess: true });
   const composer = page.locator(".composer textarea");
   await composer.fill("原来的草稿");
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await expect(page.getByRole("button", { name: "侧边聊天暂未开放", exact: true })).toBeDisabled();
-  await expect(page.getByText("等待官方提供会话删除能力后再接入", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "侧边聊天暂不可用", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "侧边聊天暂不可用", exact: true }))
+    .toHaveAttribute("title", "请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。");
   await expect(page.getByRole("button", { name: "打开侧边聊天", exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("sidechat-disabled.png") });
   await page.keyboard.press("Escape");
@@ -1925,14 +2736,14 @@ test("DSH side chat entry points stay disabled without changing drafts or creati
   await expect(page.getByRole("button", { name: /侧边对话/ })).toHaveCount(0);
   await composer.fill("/btw 只在旁聊解释一下");
   await composer.press("Enter");
-  await expect(page.getByText("DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。", { exact: true })).toBeVisible();
+  await expect(page.getByText("请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。", { exact: true })).toBeVisible();
   await expect(composer).toHaveValue("/btw 只在旁聊解释一下");
   await page.locator(".surface-head-title").click();
   await page.getByRole("button", { name: "新会话", exact: true }).click();
   const newComposer = page.locator(".newchat textarea");
   await newComposer.fill("/btw 新会话也不能创建侧聊");
   await newComposer.press("Enter");
-  await expect(page.getByText("DSH 侧聊暂未开放，等待官方提供会话删除能力后再接入。", { exact: true })).toBeVisible();
+  await expect(page.getByText("请在已有对话中使用侧聊，并确认设备已启用 DSH 官方侧聊插件。", { exact: true })).toBeVisible();
   await expect(newComposer).toHaveValue("/btw 新会话也不能创建侧聊");
   expect(relay.commands.some(c => ["open_btw", "new_session", "query", "close_btw"].includes(String(c.type)))).toBe(false);
   expect(relay.commands.some(c => c.type === "set_dsh_control" && c.kind === "command")).toBe(false);
@@ -1973,6 +2784,20 @@ test("DSH schedule actions use revision and rejected edits retain draft", async 
   await expect.poll(() => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value))).find(c => c.action === "schedule_update")).toMatchObject({
     expectedUpdatedAt: "rev1", patch: { prompt: "保留我的修改" },
   });
+});
+
+test("DSH Git plugin updates use a configured market pin on mobile and desktop", async ({ page }) => {
+  const relay = await openDsh(page, { features: true });
+  await openDshTools(page); await selectDshTool(page, "插件");
+  const row = page.locator(".dsh-bundle-row").filter({ hasText: "Git Extension" });
+  await row.locator("summary").click();
+  await row.getByRole("button", { name: "检查更新", exact: true }).click();
+  await expect(row.getByText("1.0.0 → 1.3.0", { exact: true })).toBeVisible();
+  await expect(row.getByText(/同一 Git 仓库/)).toBeVisible();
+  await row.getByRole("button", { name: "更新到所选版本" }).click();
+  await expect.poll(() => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)))).toEqual([
+    { action: "bundle_update", operation: expect.stringMatching(/^[a-z0-9-]{8,80}$/i), name: "git-extension", version: "1.3.0", git: true, source: "source", revision: "pin-1" },
+  ]);
 });
 
 test("DSH plugin updates select compatible versions and keep selection after refusal", async ({ page }, info) => {
@@ -2142,4 +2967,199 @@ test("DSH terminal batches unsent keystrokes behind delayed acknowledgements", a
     inputFrames: writes().length, characters: text.length }));
   expect(writes().length).toBeLessThan(text.length);
   expect(writes().every(command => new TextEncoder().encode(command.value.data).byteLength <= 2048)).toBe(true);
+});
+
+test("DSH Host reminders follow visible native turns and restart decisions never resend a prompt", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false }));
+  const relay = await openDsh(page, { modern: true, commandSuccess: true, features: true });
+  const writes = () => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)));
+  if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
+  const card = page.locator(".sessions .scard").first();
+  await expect(card.locator(".completed")).toHaveText("未读");
+  expect(writes()).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(card.locator(".completed")).toHaveCount(0);
+  expect(writes()).toEqual([{ action: "session_read", generation: "peer", mark: "acknowledge", throughTurn: 3 }]);
+  await card.getByLabel("更多操作").click();
+  await page.getByRole("button", { name: "标记为未读" }).click();
+  await expect(card.locator(".completed")).toHaveText("未读");
+  await page.getByRole("button", { name: "1 个中断会话待确认" }).click();
+  const dialog = page.getByRole("dialog", { name: "重启后恢复会话" });
+  await dialog.getByRole("button", { name: "继续执行" }).click();
+  await expect(dialog.getByText("已恢复", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "知道了" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes().map(w => w.choice ?? w.mark)).toEqual(["acknowledge", "unread", "resume", "dismiss"]);
+  expect(relay.commands.some(c => c.type === "query")).toBeFalsy();
+  await expect(card.locator(".completed")).toHaveText("未读");
+});
+
+test("DSH failed history with no output steps acknowledges the native turn number", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true }));
+  const relay = await mockDshRelay(page, { modern: true, commandSuccess: true, features: true });
+  const prompt = "未输出正文的失败回合";
+  relay.setHistory([{ id: "native-prompt", prompt, done: true, dshTurn: 3, error: "请求失败",
+    forkPointId: "dsh-seq-751", blocks: [] }]);
+  await page.goto("/");
+  await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+  await expect.poll(() => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value))))
+    .toEqual([{ action: "session_read", mark: "acknowledge", generation: "peer", throughTurn: 3 }]);
+});
+
+test("DSH Host team board, model selector and Git index configuration", async ({ page }) => {
+  const relay = await openDsh(page, { modern: true, commandSuccess: true, features: true, product: true });
+  await openDshTools(page);
+  const panel = page.getByLabel("DSH 会话工具", { exact: true });
+  await expect(panel.getByRole("button", { name: "最后一个子代理", exact: true })).toBeVisible();
+  await panel.getByRole("switch", { name: "Agent Team" }).click();
+  await expect(panel.getByRole("switch", { name: "Agent Team" })).toBeChecked();
+  await panel.getByText("验证运行环境").click();
+  await expect(panel.getByText("检查编译工具")).toBeVisible();
+  await panel.getByRole("button", { name: "DeepSeek-V41-Flash" }).click();
+  const model = page.getByRole("dialog", { name: "子代理模型" });
+  await model.getByLabel("推理强度").selectOption("off");
+  await model.getByRole("button", { name: "保存模型" }).click();
+  await expect(model).toHaveCount(0);
+  await selectDshTool(page, "插件");
+  await panel.getByRole("button", { name: "插件源", exact: true }).click();
+  await panel.getByRole("button", { name: "管理插件源 · 1" }).click();
+  const sources = page.getByRole("dialog", { name: "管理插件源" });
+  await sources.getByLabel("来源类型").selectOption("git");
+  await sources.getByLabel("仓库地址").fill("https://example.test/plugins.git");
+  await sources.getByLabel("索引文件").fill("market/index.json");
+  await sources.getByLabel("分支或完整提交 SHA").fill("stable");
+  await sources.getByRole("button", { name: "添加来源" }).click();
+  await expect(sources.locator(".dsh-source-row").filter({ hasText: "https://example.test/plugins.git" })).toBeVisible();
+  const writes = relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)));
+  expect(writes).toContainEqual({ action: "team_enabled", enabled: true, generation: "peer" });
+  expect(writes).toContainEqual({ action: "child_model", child: "dsh@child", generation: "peer", model: "dsh:deepseek-official:deepseek-flash", effort: "off" });
+  expect(writes).toContainEqual({ action: "market_source_add", url: "https://example.test/plugins.git", revision: "sources-1", git: true, path: "market/index.json", ref: "stable" });
+});
+
+const controlsOptions = { features: true, commandSuccess: true, controls: true };
+
+function controlsOf(relay: Awaited<ReturnType<typeof openDsh>>, kind = "manage") {
+  return relay.commands.filter(c => c.type === "set_dsh_control" && c.kind === kind).map(c => JSON.parse(String(c.value)));
+}
+
+test("DSH controls answer continued calls and pause the active question on edit", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await page.getByText("代理已继续 · 补充回答").click();
+  const send = page.getByRole("button", { name: "提交补答" });
+  await expect(send).toBeDisabled();
+  await page.getByLabel("zip", { exact: true }).check();
+  await send.click();
+  await expect(send).toHaveCount(0);
+  expect(controlsOf(relay)).toEqual([{ action: "question_answer", id: "late", generation: "peer", answers: [["zip"]] }]);
+  const ask = { question: "选择测试范围", options: [{ label: "全部验证", ds: "运行测试" }], allow_text: true };
+  relay.emit({ type: "ask_user", sid, ask_id: "timed", ...ask, questions: [ask] });
+  await expect(page.getByText(/秒后继续，可补答/)).toBeVisible();
+  const lease = relay.commands.find(c => String(c.query).includes('"watch":"question"'))!.cmd_id;
+  await page.locator(".question-batch .sheet-scroll").evaluate(async el => {
+    el.style.maxHeight = "32px";
+    el.scrollTop = 20;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    el.style.removeProperty("max-height");
+  });
+  expect(controlsOf(relay).filter(c => c.action === "question_hold")).toHaveLength(0);
+  await page.getByText("全部验证", { exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toEqual({ action: "question_hold", ask: "timed" });
+  await page.locator(".question-batch .qa-collapse").click();
+  await expect(page.getByRole("dialog", { name: "操作确认" })).toBeHidden();
+  expect(relay.commands.filter(c => String(c.query).includes(String(lease)) && String(c.query).includes('"stop":true'))).toEqual([]);
+});
+
+test("DSH controls switch presets, confirm archive and follow one selected file", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "预设");
+  await page.getByRole("button", { name: "切换当前会话" }).click();
+  await expect.poll(() => controlsOf(relay)).toEqual([{ action: "preset_select", id: "chat", current: "standard", generation: "peer" }]);
+  await selectDshTool(page, "工作区");
+  await page.getByRole("button", { name: "下移" }).first().click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "workspace_move", id: "Alpha", step: 1 });
+  await page.getByRole("button", { name: "归档空闲会话" }).first().click();
+  await expect(page.getByText(/中的 2 个空闲会话。其.*包括当前会话/)).toBeVisible();
+  expect(controlsOf(relay)).toHaveLength(2);
+  await page.getByRole("button", { name: "确认归档" }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "workspace_archive", id: "Alpha", revision: "idle", confirm: true });
+  await page.getByRole("button", { name: "搜索文件", exact: true }).click();
+  await page.getByLabel("搜索工作区文件").fill("test");
+  await page.getByLabel("搜索工作区文件").press("Enter");
+  await page.getByRole("button", { name: "监听变化" }).click();
+  await expect(page.getByText("正在监听", { exact: true })).toBeVisible();
+  const watch = relay.commands.find(c => String(c.query).includes('"watch":"files"'))!;
+  relay.emit({ type: "dsh_read_result", sid, kind: "diagnostics", request_id: watch.cmd_id,
+    has_more: true, items: [{ id: "file", state: "change" }] });
+  await expect(page.getByText(/文件已更新/)).toBeVisible();
+  await page.getByRole("button", { name: "停止监听" }).click();
+  await expect.poll(() => relay.commands.some(c => c.query === JSON.stringify({ lease: watch.cmd_id, stop: true }))).toBe(true);
+});
+
+test("DSH controls manage MCP and import only selected digests", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "MCP 连接器");
+  await page.getByRole("button", { name: "检测连接" }).click();
+  await expect.poll(() => controlsOf(relay)).toEqual([{ action: "mcp_probe", name: "demo" }]);
+  await page.getByRole("button", { name: "导入", exact: true }).click();
+  await page.getByRole("checkbox", { name: /local/ }).check();
+  await page.getByRole("button", { name: "导入所选" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toEqual({ action: "mcp_import", generation: "peer", picks: [{ id: "c1", digest: "d" }] });
+  await page.getByRole("button", { name: "添加服务器" }).click();
+  await page.getByLabel("名称", { exact: true }).fill("demo-more");
+  await page.getByLabel("服务器地址").fill("https://test.invalid/mcp");
+  await page.getByRole("button", { name: "添加并启用" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "mcp_add", revision: "r1", transport: "streamable-http", name: "demo-more" });
+});
+
+test("DSH stdio arguments preserve spaces and remove line delimiters", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page);
+  await selectDshTool(page, "MCP 连接器");
+  await page.getByRole("button", { name: "添加服务器" }).click();
+  await page.getByLabel("名称", { exact: true }).fill("stdio-demo");
+  await page.getByLabel("连接方式").selectOption("local");
+  await page.getByLabel("启动命令").fill("node");
+  await page.getByLabel("参数，每行一个").fill("-y\r\n\r\nfolder with spaces\n--stdio");
+  await page.getByRole("button", { name: "添加并启用" }).click();
+  await page.getByRole("button", { name: "确认", exact: true }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({
+    action: "mcp_add", transport: "stdio", args: ["-y", "folder with spaces", "--stdio"],
+  });
+});
+
+test("DSH controls cancel one install and revoke an exact exemption", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page); await selectDshTool(page, "插件");
+  await page.getByRole("button", { name: "添加插件包" }).click();
+  await page.getByLabel("从包名或路径安装").fill("@example/fixture");
+  await page.getByRole("button", { name: "安装", exact: true }).first().click();
+  await page.getByRole("button", { name: "取消安装" }).click();
+  await expect.poll(() => controlsOf(relay)).toHaveLength(2);
+  const [start, cancel] = controlsOf(relay);
+  expect(start.operation).toBeTruthy();
+  expect(cancel).toEqual({ action: "bundle_cancel", operation: start.operation });
+  await page.getByText("版本兼容性例外").click();
+  await page.getByRole("button", { name: "取消例外" }).click();
+  await page.getByRole("button", { name: "确认取消例外" }).click();
+  await expect.poll(() => controlsOf(relay).at(-1)).toMatchObject({ action: "exemption", package: "example@1.0", enabled: false });
+});
+
+test("DSH controls confirm an agent terminal handback on the current lease", async ({ page }) => {
+  const relay = await openDsh(page, controlsOptions);
+  await openDshTools(page); await selectDshTool(page, "终端");
+  await page.getByRole("button", { name: "选择终端", exact: true }).click();
+  await page.getByRole("dialog", { name: "选择终端", exact: true }).getByRole("button", { name: /zsh/ }).click();
+  await page.getByRole("button", { name: "交还代理" }).click();
+  await page.getByRole("button", { name: "确认交还" }).click();
+  const commands = () => controlsOf(relay, "terminal");
+  const lease = commands().find(c => c.action === "attach").lease;
+  await expect.poll(() => commands().filter(c => c.action === "hand_back")).toEqual(
+    [false, true].map(confirmed => ({ action: "hand_back", lease, id: "pty", confirmed })));
 });

@@ -30,6 +30,7 @@ interface Props {
   allowText?: boolean;
   secret?: boolean;
   multiSelect?: boolean;
+  timerTarget?: import("./DshQuestions").TimedAsk;
   questions?: AskQuestion[] | null;
   draft?: { key: string; store: Map<string, QuestionDraft> };
   modelFallback?: ModelFallbackPrompt | null;
@@ -47,7 +48,7 @@ export function QuestionSheet(props: Props) {
     draft={props.draft} sessionLabel={props.sessionLabel} accountLabel={props.accountLabel}
     errorRevision={props.errorRevision} onAnswer={props.onAnswer} />;
   return props.questions?.length ? <QuestionBatchSheet key={JSON.stringify(props.questions)}
-    engine={props.engine} questions={props.questions} draft={props.draft}
+    engine={props.engine} timerTarget={props.timerTarget} questions={props.questions} draft={props.draft}
     approvalDiff={props.approvalDiff} dismissActions={props.dismissActions} onDismiss={props.onDismiss}
     onSubmit={props.onAnswers ?? (() => false)} /> : <SingleQuestionSheet {...props} />;
 }

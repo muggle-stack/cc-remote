@@ -184,3 +184,19 @@
 .dsh-schedule-week button { flex:1; padding:10px 0; }
 .dsh-schedule-week [aria-pressed=true] { border-color:var(--accent); background:var(--accent-weak); color:var(--accent-ink); }
 .dsh-schedule-form-actions { display:flex; justify-content:flex-end; gap:10px; padding-top:8px; }
+
+.dsh-team > [role=switch] { margin-left: 12px; color: var(--dim); background: var(--raised); }
+.dsh-team > [aria-checked=true] { color: var(--accent-ink); }
+.dsh-team details { border-top: 1px solid var(--border); font-size: 13px; }
+.dsh-team summary { display: flex; gap: 12px; align-items: baseline; padding: 10px 0; cursor: pointer; }
+.dsh-team summary small { margin-left: auto; color: var(--dim); white-space: nowrap; }
+.dsh-team [role=alert] { color: var(--danger); }
+.dsh-confirm form select { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); }
+
+.dsh-management-actions, .dsh-management-card, .dsh-confirm p { overflow-wrap: anywhere; }
+.dsh-management-actions small, .dsh-exemptions { font-size:13px; color:var(--dim); }
+.dsh-exemptions { padding-block:14px; }
+.dsh-exemptions summary { cursor:pointer; }
+.dsh-exemptions .dsh-management-actions { justify-content:space-between; }
+.dsh-terminal-notice.dsh-management-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.dsh-terminal-notice button { color:var(--accent-ink); background:none; border:0; padding:6px; cursor:pointer; }

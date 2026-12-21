@@ -1588,6 +1588,7 @@ function mergeTurn(
     doneTs: liveOwnsLifecycle
       ? live.doneTs
       : Math.max(history.doneTs ?? 0, live.doneTs ?? 0) || undefined,
+    dshTurn: history.dshTurn ?? live.dshTurn,
     durationMs: recovered ? recovered.durationMs
       : history.durationMs === 0 && (live.durationMs ?? 0) > 0
         ? live.durationMs

@@ -2,6 +2,7 @@ import type { Engine } from "../protocol";
 import {
   lazy,
   Suspense,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -16,6 +17,12 @@ import type {
   ToolBlock,
 } from "../domain/conversation";
 import { Icon } from "../icons";
+import {
+  groupDshActivity, dshActivitySummary, dshThinkingPreview, dshThinkingText, isDshContext, type TimelineRow,
+} from "../dsh-activity";
+import { DshKeepReplies } from "../dsh-reply-context";
+import { DshActivityBody, DshActivityLabel, DshOutcome, DshProcessLabel } from "./DshActivityLabel";
+import "./DshActivity.css";
 import { AgentSettingsLabel } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
 import { MessageBlock } from "./MessageBlock";
@@ -62,6 +69,15 @@ function durationLabel(ms: number): string {
   if (minutes < 60) return `${minutes}m ${rest}s`;
   const hours = Math.floor(minutes / 60);
   return `${hours}h ${minutes % 60}m`;
+}
+
+export function DshRunningTime({ startTs }: { startTs: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return now - startTs >= 500 && <span className="dsh-running-time" aria-hidden="true">{durationLabel(now - startTs)}</span>;
 }
 
 function statusIcon({ status, done, background, processKind }: ProcessBlock) {
@@ -125,11 +141,12 @@ function useProcessInteraction(
   };
 }
 
-function ProcessDisclosure({ className, summary, children, defaultOpen = false, openOverride,
+function ProcessDisclosure({ className, summary, children, unmountOnClose, defaultOpen = false, openOverride,
   onOpenChange, onInteractionStart, onInteractionEnd }: {
   className: string;
   summary: ReactNode;
   children: ReactNode;
+  unmountOnClose?: boolean;
   defaultOpen?: boolean;
   openOverride?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -182,11 +199,15 @@ function ProcessDisclosure({ className, summary, children, defaultOpen = false, 
         }}
         onClick={(event) => {
           event.preventDefault();
-          if (tapGuard.current.consumeClick(event.detail)) setOpen(!open);
+          if (!tapGuard.current.consumeClick(event.detail)) return;
+          // The pointer-down focus above can inherit the previous control's
+          // keyboard focus ring. Keep it only for keyboard activation.
+          if (event.detail > 0 && event.currentTarget.closest(".dsh-process")) event.currentTarget.blur();
+          setOpen(!open);
         }}>
         {summary}
       </summary>
-      {children}
+      {(!unmountOnClose || open) && children}
     </details>
   );
 }
@@ -399,12 +420,13 @@ export function GeneratedImagePreview({ block, ...props }: {
   </figure>;
 }
 
-export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
+export function ProcessActivity({ block, dsh, onOpenFile, imageAssets, onLoadImage,
   onAuthorizeImage,
   historyTurnId, historyImageAssets, onLoadHistoryImage,
   onPreviewImage, onPreviewHistoryImage, openOverride, onOpenChange,
   onInteractionStart, onInteractionEnd, onOpenAgent }: {
   block: ProcessBlock;
+  dsh?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   imageAssets?: Record<string, InlineImageAsset>;
   onLoadImage?: (path: string, previewId?: string) => boolean;
@@ -427,7 +449,7 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
 }) {
-  if (block.processKind === "compaction" && !block.done && block.status === "running") {
+  if (!dsh && block.processKind === "compaction" && !block.done && block.status === "running") {
     return (
       <div className="process-activity process-compaction-running" role="status">
         <span className="compact-motion" aria-hidden="true">
@@ -456,8 +478,10 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
             </span>
           )}
         </span>
-        {!(block.server === "dsh" && block.tool === "subagent_reference") &&
-          <span className="process-item-status">{statusIcon(block)}</span>}
+        {!(block.server === "dsh" && block.tool === "subagent_reference") && (
+          dsh ? <DshOutcome status={block.status} />
+            : <span className="process-item-status">{statusIcon(block)}</span>
+        )}
         <span className="process-item-chev"><Icon name="chev" size={14} /></span>
       </button>
     );
@@ -486,7 +510,8 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
       )?.icon
     : undefined;
   const icon = semanticIcon ?? PROCESS_IC[block.processKind];
-  const hasBody = !!(block.summary || block.detail || block.output || block.diff
+  const inlineSummary = dsh && block.processKind === "command" && !block.summary?.includes("\n");
+  const hasBody = !!((!inlineSummary && block.summary) || block.detail || block.output || block.diff
     || block.progress || block.explanation || block.command || block.cwd
     || block.plan?.length || block.exit_code != null || block.duration_ms != null
     || Object.keys(displayInput).length);
@@ -543,6 +568,20 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
     </>
   );
 
+  if (dsh) {
+    const label = <DshProcessLabel block={block} icon={icon} expandable={hasBody} />;
+    if (!hasBody) return <div className="dsh-process-row">{label}</div>;
+    return <ProcessDisclosure className="dsh-process-row" summary={label} unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
+      <div className="dsh-row-body">
+        {block.tool === "model_retry"
+          ? <>{block.summary && <div>{block.summary}</div>}{block.detail && <div>失败原因　{block.detail}</div>}</>
+          : body}
+      </div>
+    </ProcessDisclosure>;
+  }
+
   if (!hasBody) {
     return (
       <div className={`process-activity process-${block.status}`}>
@@ -570,13 +609,14 @@ export function ProcessActivity({ block, onOpenFile, imageAssets, onLoadImage,
   );
 }
 
-function TimelineItem({ block, expandThinking, onOpenFile, imageAssets, onLoadImage,
+function TimelineItem({ block, dsh, expandThinking, onOpenFile, imageAssets, onLoadImage,
   onAuthorizeImage, onPreviewImage,
   historyTurnId, historyImageAssets, onLoadHistoryImage,
   onPreviewHistoryImage,
   itemOpen, onItemOpenChange, onInteractionStart, onInteractionEnd,
   onOpenAgent }: {
   block: Block;
+  dsh: boolean;
   expandThinking: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   imageAssets?: Record<string, InlineImageAsset>;
@@ -601,9 +641,14 @@ function TimelineItem({ block, expandThinking, onOpenFile, imageAssets, onLoadIm
   onOpenAgent?: (runId: string, title?: string) => void;
 }) {
   if (block.kind === "process") {
+    if (dsh && isDshContext(block)) {
+      return <div className="dsh-process-row">
+        <DshActivityLabel icon="download" title={block.title} summary={block.summary} expandable={false} />
+      </div>;
+    }
     const key = `process:${block.item_id}`;
     return <ProcessActivity
-      block={block as ProcessBlock} onOpenFile={onOpenFile}
+      block={block as ProcessBlock} dsh={dsh} onOpenFile={onOpenFile}
       imageAssets={imageAssets} onLoadImage={onLoadImage}
       onAuthorizeImage={onAuthorizeImage}
       historyTurnId={historyTurnId}
@@ -619,17 +664,20 @@ function TimelineItem({ block, expandThinking, onOpenFile, imageAssets, onLoadIm
   const text = block as TextBlock;
   if (text.channel === "thinking") {
     const key = `reasoning:${text.message_id}`;
+    const content = dsh ? dshThinkingText(text.text) : text.text;
+    if (dsh && !content.trim()) return null;
     return (
-      <ProcessDisclosure className="process-reasoning"
+      <ProcessDisclosure className="process-reasoning" unmountOnClose={dsh}
         defaultOpen={expandThinking}
         openOverride={itemOpen?.(key)}
         onOpenChange={(open) => onItemOpenChange?.(key, open)}
         onInteractionStart={onInteractionStart}
         onInteractionEnd={onInteractionEnd}
-        summary={<><Icon name="spark" size={14} />
+        summary={dsh ? <DshActivityLabel icon="analysis" title="思考"
+          summary={dshThinkingPreview(content, text.done)} /> : <><Icon name="spark" size={14} />
           <span className="process-item-title">思考</span>
           <Icon name="chev" size={13} /></>}>
-        <div className="process-reasoning-body"><MessageBlock text={text.text}
+        <div className="process-reasoning-body"><MessageBlock text={content}
           done={text.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
           onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
           onPreviewImage={onPreviewImage} /></div>
@@ -641,10 +689,6 @@ function TimelineItem({ block, expandThinking, onOpenFile, imageAssets, onLoadIm
     onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
     onPreviewImage={onPreviewImage} /></div>;
 }
-
-type TimelineRow =
-  | { kind: "item"; block: TextBlock | ProcessBlock }
-  | { kind: "tools"; tools: ToolBlock[] };
 
 function groupTimelineRows(items: Block[]): TimelineRow[] {
   const rows: TimelineRow[] = [];
@@ -784,6 +828,8 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
+  const keepReplies = useContext(DshKeepReplies);
+  const dshLive = engine === "dsh" && !done && !foregroundPaused;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
   // Codex does not expose its private chain of thought in official clients.
   // Keep actionable commentary, plans, hook failures and tools, but suppress
@@ -830,7 +876,7 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   const terminalOutcome = processSettled && done ? outcome : undefined;
   const [uncontrolledOpen, setUncontrolledOpen] = useState(!collapseReady);
   const [autoCollapsed, setAutoCollapsed] = useState(false);
-  const open = openOverride ?? uncontrolledOpen;
+  const open = dshLive || (openOverride ?? uncontrolledOpen);
   const [localDetailError, setLocalDetailError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const manuallyToggled = useRef(false);
@@ -855,10 +901,10 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
     }
   }, [detailLoading, needsAuthoritativeDetail]);
   useEffect(() => {
-    if (!processActive) return;
+    if (!processActive || dshLive) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [processActive]);
+  }, [processActive, dshLive]);
 
   useEffect(() => {
     // A restored/default-open disclosure needs the same request as a click.
@@ -893,6 +939,20 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
   const rows = open ? groupTimelineRows(timelineItems) : [];
+  const displayRows = engine === "dsh" ? groupDshActivity(rows) : rows;
+  // Virtual remounts restore the reader's choice. Finishing a live turn and
+  // explicitly folding the process both start a fresh summary view.
+  const activityKey = (key: string) => `activity:${dshLive ? "live" : "history"}:${key}`;
+  // Previous todo_write calls are snapshots, even while this turn is running.
+  const liveTodo = dshLive ? timelineItems.findLast(
+    (block): block is ToolBlock => block.kind === "tool" && block.tool === "todo_write",
+  ) : undefined;
+  // Reuse already available commentary. A collapsed history row must not
+  // trigger a detail read merely to populate this optional display mode.
+  const keptReplies = !open && engine === "dsh" && keepReplies
+    ? timelineItems.filter((block): block is TextBlock =>
+      block.kind === "text" && block.channel === "commentary")
+    : [];
   const toolCount = timelineItems.reduce(
     (count, block) => count + (block.kind === "tool" ? 1 : 0), 0);
   const countLabel = visibleDetailError && timelineItems.length === 0
@@ -938,6 +998,13 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
     setAutoCollapsed(false);
     const next = !open;
     if (next && needsAuthoritativeDetail && !detailLoading) requestDetail();
+    if (!next && engine === "dsh") {
+      for (const row of displayRows) {
+        if (row.kind === "activity" && itemOpen?.(activityKey(row.key))) {
+          onItemOpenChange?.(activityKey(row.key), false);
+        }
+      }
+    }
     setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
@@ -965,12 +1032,36 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
       tapGuard.current,
       event.currentTarget, event.pointerId, event.pointerType);
   };
+  const renderRow = (row: TimelineRow, nested = false) => (
+    row.kind === "tools"
+      ? engine === "dsh" ? <Suspense key={`tools-${row.tools[0].tool_use_id}`} fallback={null}>
+          <DshToolTree tools={row.tools} active={processActive} liveTodoId={liveTodo?.tool_use_id}
+            sessionMessages={sessionMessages} sessionLink={sessionLink} onOpenSession={onOpenSession} />
+        </Suspense> : <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
+          active={processActive} sessionMessages={sessionMessages}
+          sessionLink={sessionLink} onOpenSession={onOpenSession} />
+      : <TimelineItem key={row.block.kind === "text"
+          ? `text-${row.block.message_id}` : `process-${row.block.item_id}`}
+          block={row.block} dsh={engine === "dsh"} expandThinking={engine === "claude" || engine === "antigravity"}
+          onOpenFile={onOpenFile}
+          imageAssets={imageAssets} onLoadImage={onLoadImage}
+          onAuthorizeImage={onAuthorizeImage}
+          onPreviewImage={onPreviewImage}
+          historyTurnId={historyTurnId}
+          historyImageAssets={historyImageAssets}
+          onLoadHistoryImage={onLoadHistoryImage}
+          onPreviewHistoryImage={onPreviewHistoryImage}
+          onOpenAgent={onOpenAgent}
+          itemOpen={nested ? undefined : itemOpen} onItemOpenChange={nested ? undefined : onItemOpenChange}
+          onInteractionStart={onInteractionStart}
+          onInteractionEnd={onInteractionEnd} />
+  );
   return (
     <section data-process-detail-root data-process-detail-key={detailAnchorKey}
       data-process-auto-collapsed={!open && autoCollapsed || undefined}
-      className={`turn-process${open ? " open" : ""}`}>
+      className={`turn-process${engine === "dsh" ? " dsh-process" : ""}${open ? " open" : ""}`}>
       <div className="turn-process-controls">
-        {showOuterDisclosure && <button type="button" className="turn-process-head"
+        {!dshLive && showOuterDisclosure && <button type="button" className="turn-process-head"
           aria-expanded={open} aria-busy={open && detailLoading}
           onPointerDown={pointerDown} onPointerMove={pointerMove}
           onPointerUp={pointerUp} onPointerCancel={pointerCancel}
@@ -988,7 +1079,7 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
             {terminalOutcome ? presentTurnOutcome(terminalOutcome, problem)
             : processSettled ? "已处理" : "正在处理"}
             {elapsed == null ? null : ` ${durationLabel(elapsed)}`}</span>
-          <span className="turn-process-count">{countLabel}</span>
+          {(engine !== "dsh" || visibleDetailError) && <span className="turn-process-count">{countLabel}</span>}
           <Icon name="chev" size={15} />
         </button>}
         {inlinePlanBlock && <Suspense fallback={
@@ -1006,6 +1097,9 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
               ? requestDetail : undefined} />
         </Suspense>}
       </div>
+      {keptReplies.length > 0 && <div className="process-timeline">
+        {keptReplies.map(block => renderRow({ kind: "item", block }))}
+      </div>}
       {showOuterDisclosure && open && <div className="process-timeline">
         {visibleDetailError && (
           <div className="process-detail-error" role="alert">
@@ -1036,29 +1130,22 @@ export function ProcessTimeline({ blocks, done, active, foregroundPaused, outcom
             加载更早过程
           </button>
         )}
-        {rows.map((row) => (
-          row.kind === "tools"
-            ? engine === "dsh" ? <Suspense key={`tools-${row.tools[0].tool_use_id}`} fallback={<ToolGroup tools={row.tools} active={processActive} />}>
-                <DshToolTree tools={row.tools} active={processActive} />
-              </Suspense> : <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
-                active={processActive} sessionMessages={sessionMessages}
-                sessionLink={sessionLink} onOpenSession={onOpenSession} />
-            : <TimelineItem key={row.block.kind === "text"
-                ? `text-${row.block.message_id}` : `process-${row.block.item_id}`}
-                block={row.block} expandThinking={engine === "claude" || engine === "antigravity"}
-                onOpenFile={onOpenFile}
-                imageAssets={imageAssets} onLoadImage={onLoadImage}
-                onAuthorizeImage={onAuthorizeImage}
-                onPreviewImage={onPreviewImage}
-                historyTurnId={historyTurnId}
-                historyImageAssets={historyImageAssets}
-                onLoadHistoryImage={onLoadHistoryImage}
-                onPreviewHistoryImage={onPreviewHistoryImage}
-                onOpenAgent={onOpenAgent}
-                itemOpen={itemOpen} onItemOpenChange={onItemOpenChange}
-                onInteractionStart={onInteractionStart}
-                onInteractionEnd={onInteractionEnd} />
-        ))}
+        {displayRows.map(row => {
+          if (row.kind !== "activity") return renderRow(row);
+          const { label, icon, busy, outcome } = dshActivitySummary(row.rows, processActive);
+          const key = activityKey(row.key);
+          return <ProcessDisclosure key={key} className="dsh-activity" unmountOnClose
+            openOverride={itemOpen?.(key)}
+            onOpenChange={next => onItemOpenChange?.(key, next)}
+            onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
+            summary={<>
+              <DshActivityLabel icon={icon} title={label} status={busy ? "running" : undefined} />
+              {outcome === "failed" ? <span className="dsh-activity-error">有错误</span> : <DshOutcome status={outcome} />}
+            </>}>
+            <DshActivityBody rows={row.rows} renderRow={renderRow}
+              live={dshLive && row === displayRows.at(-1)} />
+          </ProcessDisclosure>;
+        })}
         {canLoadNewer && (
           <button type="button" className="process-page-control newer"
             disabled={detailLoading} onClick={onLoadNewer}>

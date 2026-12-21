@@ -28,7 +28,8 @@ export function readBtwPanelScopes(
         return Array.isArray(scope) && scope.length === 4
           && typeof scope[0] === "string" && !!scope[0]
           && (scope[1] === "code" || scope[1] === "work")
-          && (scope[2] === "codex" || scope[2] === "claude")
+          && (scope[2] === "codex" || scope[2] === "claude"
+            || (scope[2] === "dsh" && scope[1] === "code"))
           && typeof scope[3] === "string" && !!scope[3];
       } catch { return false; }
     }))].slice(-MAX_OPEN_PANELS);

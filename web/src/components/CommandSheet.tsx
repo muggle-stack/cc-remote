@@ -8,6 +8,7 @@ import {
 import { Icon } from "../icons";
 import type { DshPermissionOption, DshState, PermissionProfileInfo } from "../protocol";
 import { CenteredSheet } from "./CenteredSheet";
+import { DshModelOptions } from "./DshModelOptions";
 
 interface Props {
   dsh?: DshState;
@@ -211,6 +212,8 @@ export function CommandSheet({
                 <span className="cmd-tx"><span className="cmd-nm">重新读取模型列表</span></span>
               </button>}
             </>
+          ) : engine === "dsh" ? (
+            <DshModelOptions models={MODELS} current={currentModel} onPick={onPickModel} />
           ) : (
             MODELS.map((m) => (
               <button
@@ -219,7 +222,6 @@ export function CommandSheet({
                 aria-pressed={m.id === currentModel}
                 onClick={() => onPickModel?.(m.id)}
               >
-                {engine === "dsh" && <span className="cmd-ic"><Icon name={m.ic} size={17} /></span>}
                 <span className="cmd-tx">
                   <span className="cmd-nm">{m.name}</span>
                   <span className="cmd-ds">{m.ds}</span>

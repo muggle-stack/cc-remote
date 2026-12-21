@@ -18710,6 +18710,10 @@ function testBtwPanelScopes() {
   assert.deepEqual(readBtwPanelScopes({ getItem: (key) => (
     key === BTW_PANEL_SCOPES_KEY ? JSON.stringify(openedBtwScopes) : null
   ) }), openedBtwScopes, "refresh restores only the explicitly opened parent");
+  const dshScope = btwPanelScopeKey("machine-a", "code", "dsh", "dsh@parent");
+  assert.deepEqual(readBtwPanelScopes({ getItem: () => JSON.stringify([
+    dshScope, btwPanelScopeKey("machine-a", "work", "dsh", "dsh@parent"),
+  ]) }), [dshScope], "only Code can restore a DSH panel");
   assert.deepEqual(readBtwPanelScopes({ getItem: (key) => (
     key === "cc-remote:btw-panel-visible" ? "1" : null
   ) }), [], "a legacy global open flag has no trustworthy parent and cannot migrate");
@@ -18731,7 +18735,7 @@ assert.match(appSource,
   /const activeBtwGroup = visibleParentSid[\s\S]{0,100}state\.btwByParentSid\[visibleParentSid\][\s\S]{0,160}activeBtwGroup\.activeSid/,
   "only the focused parent session may expose its selected side chat");
 assert.match(appSource,
-  /const openBtw = \(expanded = false\) => \{[\s\S]{0,150}if \(!btwPanelKey \|\| !confirmArtifactDiscard\(\)\) return;/,
+  /const openBtw = \(expanded = false[^)]*\) => \{[\s\S]{0,150}if \(!btwPanelKey \|\| !confirmArtifactDiscard\(\)\) return false;/,
   "opening side chat must preserve the dirty Markdown discard guard");
 assert.match(appSource,
   /const closeBtw = \(btwSid = activeBtwSid\) => \{[\s\S]*?sendCloseBtw\(btwSid\)/,
@@ -18739,7 +18743,7 @@ assert.match(appSource,
 assert.match(appSource,
   /latest\.collapseBtw\(\);[\s\S]{0,80}else latest\.openBtw\(\)/,
   "the keyboard shortcut must collapse the panel without destroying a chat");
-assert.match(appSource, /onNew=\{createBtw\}/,
+assert.match(appSource, /onNew=\{\(\) => createBtw\(\)\}/,
   "the visible side-chat panel must expose creation of additional chats");
 assert.doesNotMatch(appSource, /sendCloseBtw\(msg\.btw_sid\)/,
   "navigation or a late open response must never destroy a side chat");

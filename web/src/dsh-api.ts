@@ -7,13 +7,34 @@ export type DshRead = (sid: string, kind: DshReadKind, options?: {
 }) => Promise<DshReadResult>;
 
 /** Request identity and session identity both bind every private response. */
-export type DshApiClient = Pick<DshApi, "read" | "act" | "goal" | "download" | "control" | "watchTerminal">;
+export type DshApiClient = Pick<DshApi, "read" | "act" | "goal" | "download" | "control" | "watchTerminal"> & Partial<Pick<DshApi, "observe">>;
 export class DshApi {
   private pending = new Map<string, { sid: string; finish: (value?: Reply, error?: Error) => void }>();
   private terminals = new Map<string, { sid: string; receive: (value: DshReadResult) => void; fail: () => void }>();
   watchTerminal(sid: string, lease: string, receive: (value: DshReadResult) => void, fail: () => void) {
     this.terminals.set(lease, { sid, receive, fail });
     return () => { this.terminals.delete(lease); };
+  }
+  private watches = new Map<string, { sid: string; receive: (frame: DshReadResult) => void; end: (error?: string) => void }>();
+  observe(sid: string, query: string, receive: (frame: DshReadResult) => void, ended: (error?: string) => void) {
+    const ws = this.transport();
+    const lease = ws?.sendReadDsh(sid, "diagnostics", { query });
+    if (!ws || !lease) { ended("连接不可用"); return () => {}; }
+    const end = (error?: string, stop = false) => {
+      if (!this.watches.delete(lease)) return;
+      clearInterval(timer);
+      if (stop && this.transport() === ws) {
+        void this.read(sid, "diagnostics", { query: JSON.stringify({ lease, stop }) }).catch(() => {});
+      }
+      if (!stop) ended(error);
+    };
+    const timer = setInterval(() => {
+      if (ws !== this.transport()) { end("连接已切换"); return; }
+      void this.read(sid, "diagnostics", { query: JSON.stringify({ lease }) })
+        .then(result => { if (result.error) end(result.error.includes("订阅已结束") ? "订阅已结束" : result.error); }).catch(() => end("订阅已结束"));
+    }, 20000);
+    this.watches.set(lease, { sid, receive, end });
+    return () => end(undefined, true);
   }
   private transport: () => RelayWs | null;
   constructor(transport: () => RelayWs | null) { this.transport = transport; }
@@ -50,7 +71,9 @@ export class DshApi {
     let timeout = 30000;
     if (kind === "manage") {
       try {
-        if (["bundle_install", "bundle_update", "market_install"].includes(JSON.parse(value)?.action)) timeout = 660000;
+        const action = JSON.parse(value)?.action;
+        if (["bundle_install", "bundle_update", "market_install", "bundle_cancel"].includes(action)) timeout = 660000;
+        else if (["workspace_archive", "mcp_probe", "mcp_import"].includes(action)) timeout = 120000;
       } catch { /* The native request validator reports malformed controls. */ }
     }
     return this.request<DshCommandResult>(sid, () => this.transport()?.sendDshControl(sid, kind, value) ?? null, undefined,
@@ -72,6 +95,15 @@ export class DshApi {
   accept(event: ServerEvent): boolean {
     if (!["dsh_read_result", "dsh_command_result", "dsh_download_chunk", "error"].includes(event.type)
         || !("request_id" in event) || !event.request_id) return false;
+    const watch = this.watches.get(event.request_id);
+    if (watch && event.sid === watch.sid) {
+      if (event.type === "error") watch.end(event.message);
+      else if (event.type === "dsh_read_result" && event.kind === "diagnostics") {
+        if (event.has_more) watch.receive(event);
+        else watch.end(event.error ?? undefined);
+      }
+      return true;
+    }
     const terminal = this.terminals.get(event.request_id);
     if (terminal && event.sid === terminal.sid && event.type === "dsh_read_result" && event.kind === "terminal_output") {
       terminal.receive(event); return true;
@@ -84,6 +116,7 @@ export class DshApi {
   }
 
   reset() {
+    for (const watch of [...this.watches.values()]) watch.end("连接已切换");
     for (const terminal of [...this.terminals.values()]) terminal.fail();
     this.terminals.clear();
     for (const pending of [...this.pending.values()]) pending.finish(undefined, new Error("连接或会话已切换；操作结果请刷新确认"));

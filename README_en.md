@@ -301,7 +301,7 @@ Prepare at least one working engine:
 - **Codex:** an authenticated official CLI. Shared control requires both
   `codex app-server daemon --help` and `codex app-server proxy --help`.
 
-- **DSH (optional):** Node 24 and `@deepseek-ai/dsh@0.2.2-rc.1`. Follow [DSH integration](docs/dsh-integration.md)
+- **DSH (optional):** Use `@deepseek-ai/dsh` at `0.2.2-rc.1` or `0.3.0-rc.4`. Node 24.x from 24.22.3 works with both. Follow [DSH integration](docs/dsh-integration.md)
   to start the local API, load the metadata plugin and pair. Wrapper installation does not install or upgrade DSH automatically.
 
 Codex and Claude Code sessions can call `inspect_file` to inspect files inside their workspace in the background.

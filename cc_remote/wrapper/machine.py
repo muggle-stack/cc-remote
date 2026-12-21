@@ -176,6 +176,7 @@ from cc_remote.protocol import (
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
 from cc_remote.wrapper.dsh_runtime import DshRuntime
+from cc_remote.wrapper.dsh_management import interactive as dsh_interactive
 from cc_remote.wrapper.session_pins import SessionPinStore, SessionPinStoreError
 from cc_remote.wrapper.session_plans import (
     SessionPlanStore,
@@ -12509,7 +12510,7 @@ class WrapperMachine:
         if (cmd.type == "stop_background_agent"
                 or cmd.type == "steer" and not (self._dsh.targets(cmd) or self._antigravity.targets(cmd))
                 or cmd.type == "set_dsh_control"
-                and cmd.kind in {"terminal", "job_stop"}):
+                and dsh_interactive(cmd)):
             # Session settings must precede later prompt admission. Only
             # interactive input/cancellation bypasses the ordered mutation lane.
             self._start_interactive_control_command(cmd)
@@ -39245,7 +39246,15 @@ class WrapperMachine:
 
     def _session_idle(self, key: str, ctx: SessionContext) -> bool:
         """No turn, queued input, question or background work holds the subprocess."""
-        if (ctx.state != "idle" or ctx.btw
+        if ctx.btw:
+            # Only an explicitly closed native tab can be restored after eviction.
+            # An unannounced fork may still be opening or have no saved association.
+            if ctx.engine != "dsh" or ctx.btw_announced:
+                return False
+            row = (self._dsh.sidechats.rows or {}).get(key)
+            if not row or not row.get("native") or not row.get("closed"):
+                return False
+        if (ctx.state != "idle"
                 or ctx.queued_queries or ctx.pending_asks
                 or self._query_queue_task_active(ctx)
                 or self._command_scheduler.owns_target(key)

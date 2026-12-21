@@ -928,6 +928,10 @@ export class RelayWs {
   }
 
   sendReadDsh(sid: string, kind: DshReadKind, fields: { job_id?: string; query?: string; target_sid?: string; before_seq?: number }): string | null {
+    // Watch opens, keepalives and stops belong to this socket only.
+    if (kind === "diagnostics" && fields.query?.startsWith("{")) {
+      return this.sendNativeMutationOnce({ type: "read_dsh", sid, kind, ...fields });
+    }
     return this.sendTracked({ v: PROTOCOL_VERSION, type: "read_dsh", ts: nowTs(), sid, kind, ...fields });
   }
 

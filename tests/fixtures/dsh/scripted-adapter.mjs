@@ -28,6 +28,13 @@ class ScriptedAdapter extends LlmAdapter {
           action: 'enable_official_plugin', title: '持久终端', brief: '为开发服务保留终端。',
           details: { name: '@deepseek-ai/dsh-experimental-terminal-bundle' },
         };
+        if (name === 'propose_action' && !options.tools.some(tool => tool.name === name)) {
+          const text = '可以启用持久终端。\n\n```action-card\n' + JSON.stringify(args) + '\n```';
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+          yield { type: 'finish', reason: { kind: 'stop' } }; return;
+        }
         yield { type: 'block-start', index: 0, blockType: 'tool-call' };
         yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: `${input}-${name}`, name, arguments: JSON.stringify(args) } };
         yield { type: 'finish', reason: { kind: 'tool-calls' } }; return;
@@ -47,6 +54,13 @@ class ScriptedAdapter extends LlmAdapter {
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
+    }
+    if (!answered && input === 'compatibility:agent-terminal') {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'fixture-shell', name: 'terminal_open',
+        arguments: JSON.stringify({ type: 'shell', name: 'Offline agent terminal' }) } };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
     }
     if (!answered && input === 'compatibility:patch') {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' };
@@ -107,7 +121,7 @@ export function apply(ctx) {
   }});
 
   ctx.connection.fetch.register({ path: '/api/cc-remote.test-state', methods: ['GET'], requestBody: 'buffered',
-    fetch: () => Response.json({ ...telemetry, agents: ctx.agents.roots().map(agent => agent.id) }),
+    fetch: () => Response.json({ ...telemetry, agents: ctx.agents.list().map(agent => agent.id) }),
   });
   ctx.llm.registerAdapter(['deepseek-official'], new ScriptedAdapter());
   ctx.tools.register(defineTool({ name: 'cc_remote_test_approval', description: 'Offline approval contract fixture', parameters: {},

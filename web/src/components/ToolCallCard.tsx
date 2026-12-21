@@ -8,10 +8,13 @@ import {
   releaseDraggedPointer,
 } from "../pointer-tap";
 import { isToolFailure, presentTool } from "../tool-presentation";
-import { ToolInput, ToolOutput } from "./ToolDetails";
+import { RawToolData, ToolInput, ToolOutput } from "./ToolDetails";
 import { sessionMessageForTool } from "../session-message-receipts";
 import type { SessionMessageToolContext } from "../session-messages";
 import { SessionMessageToolDetails, SessionMessageToolStatus } from "./SessionMessageToolDetails";
+import { DshActivityLabel } from "./DshActivityLabel";
+import { dshToolPresentation, dshToolStatus } from "../dsh-activity";
+import { DshCommandDetails, DshTodoDetails } from "./DshToolDetails";
 
 function EditDiff({ oldString, newString, serverDiff }: {
   oldString: string; newString: string; serverDiff?: string | null;
@@ -39,8 +42,8 @@ function EditDiff({ oldString, newString, serverDiff }: {
   );
 }
 
-export function ToolCallCard({ block, active = true, sessionMessages, sessionLink, onOpenSession }: {
-  block: ToolBlock; active?: boolean;
+export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessages, sessionLink, onOpenSession }: {
+  block: ToolBlock; active?: boolean; dsh?: boolean; liveTodo?: boolean;
 } & SessionMessageToolContext) {
   const [open, setOpen] = useState(false);
   const tapGuard = useRef(new PointerTapGuard());
@@ -61,7 +64,13 @@ export function ToolCallCard({ block, active = true, sessionMessages, sessionLin
     || block.result?.exit_code != null
     || block.result?.duration_ms != null
   );
-  const header = (
+  const dshStatus = dsh ? dshToolStatus(block, active) : undefined;
+  const activity = dsh && !message ? dshToolPresentation(block, presentation, open) : null;
+  const header = activity ? (
+    <DshActivityLabel icon={activity.icon} title={activity.title} expandable={hasBody}
+      status={dshStatus}
+      summary={dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
+  ) : (
     <>
       <span className="tool-ic"><Icon name={presentation.icon} size={15} /></span>
       <span className="tool-nm">{message
@@ -85,8 +94,10 @@ export function ToolCallCard({ block, active = true, sessionMessages, sessionLin
       </div>
     );
   }
+  const panelClass = message ? " session-message-tool" : activity?.todos
+    ? " dsh-tool-panel dsh-todo-panel" : activity?.command ? " dsh-tool-panel" : "";
   return (
-    <details className={`tool${message ? " session-message-tool" : ""}`} open={open}>
+    <details className={`tool${panelClass}`} open={open}>
       <summary className="tool-h"
         onPointerDown={(event) => {
           tapGuard.current.pointerDown(
@@ -109,7 +120,9 @@ export function ToolCallCard({ block, active = true, sessionMessages, sessionLin
         }}
         onClick={(event) => {
           event.preventDefault();
-          if (tapGuard.current.consumeClick(event.detail)) setOpen(!open);
+          if (!tapGuard.current.consumeClick(event.detail)) return;
+          if (dsh && event.detail > 0) event.currentTarget.blur();
+          setOpen(!open);
         }}>{header}</summary>
       {open && <div className="tool-b">
         {message ? <SessionMessageToolDetails block={block} message={message}
@@ -118,7 +131,15 @@ export function ToolCallCard({ block, active = true, sessionMessages, sessionLin
         {resultSummary && resultSummary !== output && (
           <div className="tool-progress">{resultSummary}</div>
         )}
-        {isEdit ? (
+        {activity?.command ? <>
+          <DshCommandDetails command={activity.command} truncated={block.result?.truncated}
+            status={dshStatus ?? (block.result && block.done ? "succeeded" : undefined)}
+            output={finalOutput ? block.result?.content : block.output} />
+          <RawToolData label="原始参数" value={block.input} />
+        </> : activity?.todos ? <>
+          <DshTodoDetails todos={activity.todos} live={!!liveTodo && (!dshStatus || dshStatus === "running")} />
+          <RawToolData label="原始记录" iconOnly value={{ input: block.input, result: block.result ?? block.output }} />
+        </> : isEdit ? (
           <>
             <div className="tool-lbl">{inp.file_path}</div>
             <EditDiff oldString={inp.old_string || ""} newString={inp.new_string || ""} serverDiff={diff} />
@@ -137,9 +158,9 @@ export function ToolCallCard({ block, active = true, sessionMessages, sessionLin
             <pre className="tool-pre tool-diff">{diff}</pre>
           </>
         )}
-        {output && (
+        {output && !activity?.command && (!activity?.todos || dshStatus === "failed") && (
           <ToolOutput output={output} truncated={block.result?.truncated}
-            label={block.result?.is_error ? "输出（失败）"
+            label={(dsh ? dshStatus === "failed" : block.result?.is_error) ? "输出（失败）"
               : presentation.group === "搜索" ? "搜索结果" : "输出"} />
         )}
         {block.result && (block.result.exit_code != null || block.result.duration_ms != null) && (

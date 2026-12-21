@@ -13,12 +13,14 @@ export interface EngineAppearance {
   light: AppearanceLook;
   dark: AppearanceLook;
   sessionLayout?: SessionLayout;
+  keepReplies?: boolean;
 }
 export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance>> & {
   snowEffect?: boolean;
   turnNavigation?: boolean;
 };
 export type AppearanceChange = { mode: AppearanceMode }
+  | { keepReplies: boolean }
   | { sessionLayout: SessionLayout }
   | { snowEffect: boolean }
   | { turnNavigation: boolean }
@@ -100,6 +102,7 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
     if (raw.sessionLayout === "comfortable" || raw.sessionLayout === "compact") {
       next[engine].sessionLayout = raw.sessionLayout;
     }
+    if (engine === "dsh" && typeof raw.keepReplies === "boolean") next[engine].keepReplies = raw.keepReplies;
   }
   return next;
 }
@@ -115,6 +118,7 @@ export function saveAppearanceChange(storage: Pick<Storage, "getItem" | "setItem
     if ("turnNavigation" in change) return { ...source, turnNavigation: change.turnNavigation };
     const previous = source[engine] ?? { mode: "system", light: {}, dark: {} };
     const edited: EngineAppearance = "mode" in change ? { ...previous, mode: change.mode }
+      : "keepReplies" in change ? { ...previous, keepReplies: change.keepReplies }
       : "sessionLayout" in change ? { ...previous, sessionLayout: change.sessionLayout }
       : { ...previous, [change.target]: sanitizeLook("replace" in change ? change.replace
         : { ...previous[change.target], ...change.patch }, change.target) };
