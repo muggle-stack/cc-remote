@@ -134,6 +134,12 @@ async def inspect_video(path: Path, start_seconds=None, seconds=4, frames=3, aud
             data = await _run("ffmpeg", ["-nostdin", "-ss", f"{start_seconds:.3f}", *args,
                 "-map", "0:a:0", "-t", f"{length:.3f}", "-ac", "1", "-ar", "24000",
                 "-f", "s16le", "pipe:1"], 520_000)
+            # Screen recordings can have a real audio track but an entirely
+            # silent opening. Only skip exact digital silence in THIS window.
+            if data and not any(data):
+                result.append(types.TextContent(
+                    type="text", text=f"Silent audio segment at {start_seconds:.3f}s."))
+                return result
             if data:
                 stream = io.BytesIO()
                 with wave.open(stream, "wb") as wav:

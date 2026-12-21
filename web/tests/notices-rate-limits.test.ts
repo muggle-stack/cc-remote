@@ -487,6 +487,7 @@ try {
     "请求超时，请重新尝试。",
     "Codex 上游服务暂时不可用，请稍后重试。",
     "当前模型繁忙，请稍后重试或切换模型。",
+    "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。",
     quotaFailure,
     quotaRetry,
   ]) {
@@ -497,6 +498,9 @@ try {
     assert.equal(presentHistoricalTurnProblem(safeMessage), safeMessage);
   }
   assert.equal(presentTurnOutcome("failed", quotaRetry), "账号额度已用完");
+  const audioFailure = "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。";
+  assert.equal(presentTurnOutcome("failed", audioFailure), "音频读取失败");
+  assert.equal(presentHistoricalTurnProblem(audioFailure + " private detail"), null);
   assert.equal(presentTurnOutcome("interrupted", quotaRetry), "已打断");
   for (const unsafe of [
     quotaRetry + " PRIVATE_SECRET",

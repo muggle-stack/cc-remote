@@ -92,6 +92,7 @@ const TURN_FAILURE_ALIASES = new Map([
   ["Codex 共享通道意外断开；为避免重复执行工具，本次任务未自动重试。"
     + "请确认已有结果后重新发送。", CODEX_CONNECTION_INTERRUPTION],
 ]);
+const CODEX_AUDIO_INPUT_FAILURE = "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。";
 const SAFE_TURN_FAILURE_MESSAGES = new Set([
   // Keep the former network copy safe for replayed rows from an older wrapper.
   "网络异常，连接失败，请重新尝试。",
@@ -101,6 +102,7 @@ const SAFE_TURN_FAILURE_MESSAGES = new Set([
   "请求超时，请重新尝试。",
   "Codex 上游服务暂时不可用，请稍后重试。",
   "当前模型繁忙，请稍后重试或切换模型。",
+  CODEX_AUDIO_INPUT_FAILURE,
   CODEX_UPDATE_INTERRUPTION,
   CODEX_CONNECTION_INTERRUPTION,
   STOP_TIMEOUT_FAILURE,
@@ -142,6 +144,7 @@ export function presentTurnOutcome(
   const cause = codexTransportInterruption(message);
   if (cause === "update") return "Codex 自动升级，本轮中断";
   if (cause === "connection") return "连接中断，回复未完成";
+  if (outcome === "failed" && message?.trim() === CODEX_AUDIO_INPUT_FAILURE) return "音频读取失败";
   if (outcome === "failed" && message
       && safeTurnFailureMessage(message) === STOP_TIMEOUT_FAILURE) return "停止确认超时";
   if (outcome === "failed" && message && isUsageLimitFailure(message.trim())) return "账号额度已用完";

@@ -3549,6 +3549,7 @@ _POLICY_TURN_FAILURE = (
 )
 
 _CAPACITY_TURN_FAILURE = "当前模型繁忙，请稍后重试或切换模型。"
+_AUDIO_INPUT_FAILURE = "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。"
 
 
 def _is_model_capacity_error(error: dict) -> bool:
@@ -3597,6 +3598,10 @@ def _provider_failure_message(error: object) -> str:
         return _RATE_LIMIT_TURN_FAILURE
     if status == "408":
         return _TIMEOUT_TURN_FAILURE
+    # A text-only follow-up can inherit audio from an older video sample.
+    # Match the provider's specific error, never forward attachment details.
+    if status in (None, "400") and "we couldn't read the audio input" in combined:
+        return _AUDIO_INPUT_FAILURE
     if _is_model_capacity_error(error):
         return _CAPACITY_TURN_FAILURE
     if status is not None:

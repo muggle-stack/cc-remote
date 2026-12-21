@@ -36,6 +36,50 @@ def _record(kind, **payload):
             "payload": {"type": kind, "turn_id": "turn-1", **payload}}
 
 
+def test_audio_failure_survives_live_and_history_without_provider_text(tmp_path):
+    reason = ("We couldn't read the audio input. Please remove or replace "
+              "the affected audio attachment and try again.")
+    expected = "Codex 无法读取音频，可能来自历史录屏。请更换附件，或在新会话中继续。"
+    error = {"message": reason, "codexErrorInfo": "badRequest",
+             "additionalDetails": "400 private provider text"}
+    for notification in [
+        {"method": "error", "params": {"error": error, "willRetry": False}},
+        {"method": "turn/completed", "params": {
+            "turn": {"id": "turn-1", "status": "failed", "error": error}}},
+    ]:
+        live = CodexStreamTranslator(8000).feed(notification)
+        assert [e.message for e in live if isinstance(e, Error)] == [expected]
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in [
+        _record("task_started"), _record("user_message", message="text only"),
+        _record("task_complete", error={"message": reason, "codex_error_info": "bad_request"}),
+    ]))
+    events, _ = codex_translate_history(str(path), 8000)
+    turns = materialize_history_turns([e.model_dump(mode="json") for e in events])
+    assert turns[0]["error"] == expected
+    assert _historical_turn_failure(expected + " secret") == "该轮未正常结束"
+    assert _provider_failure_message({"message": "400 unrelated audio input failure"}) != expected
+    assert _provider_failure_message({"message": reason, "codexErrorInfo": "cyberPolicy"}) != expected
+
+    # A previously indexed failure has different generic copy in the
+    # persisted error event and in the summary. Both need retranslation.
+    source = HistorySourceFingerprint.capture(path)
+    stale_events = tuple(
+        dict(e.model_dump(mode="json"), message="Codex 本次回复未完成，请重试。")
+        if isinstance(e, Error) else e.model_dump(mode="json") for e in events)
+    stale = materialize_history_turns(stale_events)[0]
+    page = MaterializedHistoryPage(
+        events=stale_events, turns=(stale,), has_more=False,
+        oldest_id=stale["id"], newest_id=stale["id"])
+    store = HistoryIndexStore(tmp_path / "state")
+    assert store.put_page("session", "codex", source, before=None, limit=4, page=page)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA user_version=63")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    assert migrated.get_page("session", "codex", source, before=None, limit=4) is None
+    assert migrated.get_turn_detail("session", "codex", source, stale["id"]) is None
+
+
 @pytest.mark.parametrize("visible", [False, True])
 @pytest.mark.parametrize("error", [
     {"codex_error_info": "cyber_policy", "message": "private provider text"},
@@ -115,7 +159,7 @@ def test_policy_summary_accepts_only_the_reviewed_product_copy():
         assert _historical_turn_failure(raw) == "该轮未正常结束"
 
 
-@pytest.mark.parametrize("old_version", [31, 32, 36])
+@pytest.mark.parametrize("old_version", [31, 32, 36, 63])
 def test_cached_policy_failure_is_rebuilt_once_without_changing_rollout(tmp_path, old_version):
     path = tmp_path / "rollout.jsonl"
     raw = "".join(json.dumps(row) + "\n" for row in [
