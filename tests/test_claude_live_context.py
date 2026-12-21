@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from claude_agent_sdk.types import AssistantMessage, SystemMessage, TextBlock
+from claude_agent_sdk.types import AssistantMessage, ResultMessage, SystemMessage, TextBlock
 
 from cc_remote.config import WrapperConfig
 from cc_remote.protocol import ContextReport, Error, GetContext, Interrupt
@@ -36,6 +36,137 @@ class SummaryClient:
         if self.read is not None:
             return self.read()
         return dict(SUMMARY)
+
+
+def finish_reply(sdk, *, error=False):
+    sdk._observe_recent_context_usage(assistant(181_318))
+    sdk._observe_context_boundary(ResultMessage(
+        subtype="error_during_execution" if error else "success",
+        duration_ms=1, duration_api_ms=1, is_error=error,
+        num_turns=1, session_id=SESSION_ID,
+    ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,window", [
+    ("inherit", 400_000), ("auto", 400_000), ("inherit", 1_000_000),
+])
+@pytest.mark.parametrize("state", ["running", "idle"])
+async def test_first_successful_reply_confirms_native_window_once(mode, window, state):
+    sdk = SdkHandle(WrapperConfig())
+    sdk.applied_auto_compact_mode = mode
+    sdk._record_context_usage(dict(SUMMARY, maxTokens=1_000_000,
+                                   autoCompactThreshold=967_000))
+    client = sdk.client = SummaryClient(lambda: dict(
+        SUMMARY, maxTokens=window, rawMaxTokens=window,
+        autoCompactThreshold=window - 33_000, totalTokens=181_318,
+        percentage=181_318 / window * 100,
+    ))
+    machine, _, ctx = _machine_with_sdk(sdk)
+    ctx.state = state  # TurnEnd can reach the browser before the idle event.
+    poll = GetContext(sid=SESSION_ID, refresh=False)
+    finish_reply(sdk, error=True)
+    assert (await machine._handle_get_context(poll)).max_tokens == 1_000_000
+    assert not client.requests
+
+    finish_reply(sdk)
+    report = await machine._handle_get_context(poll)
+    assert report.max_tokens == report.raw_max_tokens == window
+    assert report.auto_compact_threshold_tokens == window - 33_000
+    assert report.percentage == pytest.approx(181_318 / window * 100)
+    finish_reply(sdk)
+    later = await machine._handle_get_context(poll)
+    assert (later.total_tokens, later.max_tokens) == (181_318, window)
+    assert client.requests == [(
+        {"subtype": "get_context_usage", "detail": "summary"}, 5.0)]
+
+
+@pytest.mark.asyncio
+async def test_explicit_window_does_not_need_post_reply_probe():
+    sdk = SdkHandle(WrapperConfig())
+    sdk.applied_auto_compact_mode = "custom"
+    sdk.applied_auto_compact_threshold_tokens = 500_000
+    sdk._record_context_usage(dict(SUMMARY))
+    client = sdk.client = SummaryClient()
+    machine, _, _ = _machine_with_sdk(sdk)
+    finish_reply(sdk)
+    report = await machine._handle_get_context(GetContext(sid=SESSION_ID))
+    assert (report.total_tokens, report.max_tokens) == (181_318, 500_000)
+    assert not client.requests
+
+
+@pytest.mark.asyncio
+async def test_failed_window_confirmation_keeps_usage_until_next_reply():
+    sdk = SdkHandle(WrapperConfig())
+    sdk._record_context_usage(dict(SUMMARY))
+    readings = iter([{"totalTokens": 0, "maxTokens": False},
+                     dict(SUMMARY, maxTokens=400_000, autoCompactThreshold=367_000)])
+    client = sdk.client = SummaryClient(lambda: next(readings))
+    machine, _, _ = _machine_with_sdk(sdk)
+    poll = GetContext(sid=SESSION_ID)
+    finish_reply(sdk)
+    for _ in range(3):
+        report = await machine._handle_get_context(poll)
+        assert (report.total_tokens, report.max_tokens) == (181_318, 500_000)
+    assert len(client.requests) == 1
+    finish_reply(sdk)
+    report = await machine._handle_get_context(poll)
+    assert (report.max_tokens, report.auto_compact_threshold_tokens) == (400_000, 367_000)
+    assert len(client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_summary_confirms_window_only_for_current_generation():
+    sdk = SdkHandle(WrapperConfig())
+    client = sdk.client = SummaryClient()
+    machine, _, ctx = _machine_with_sdk(sdk)
+    ctx.state = "running"
+    finish_reply(sdk)
+    await machine._handle_get_context(GetContext(sid=SESSION_ID, refresh=True))
+    await machine._handle_get_context(GetContext(sid=SESSION_ID))
+    assert len(client.requests) == 1
+    sdk.invalidate_context_usage_cache()
+    finish_reply(sdk)
+    await machine._handle_get_context(GetContext(sid=SESSION_ID))
+    assert len(client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_summary_started_before_reply_cannot_confirm_the_window():
+    sdk = SdkHandle(WrapperConfig())
+    machine, _, ctx = _machine_with_sdk(sdk)
+    ctx.state = "running"
+
+    def complete_turn():
+        finish_reply(sdk)
+        return dict(SUMMARY, maxTokens=1_000_000, autoCompactThreshold=967_000)
+
+    client = sdk.client = SummaryClient(complete_turn)
+    await machine._handle_get_context(GetContext(sid=SESSION_ID, refresh=True))
+    client.read = None
+    report = await machine._handle_get_context(GetContext(sid=SESSION_ID))
+    assert report.max_tokens == SUMMARY["maxTokens"]
+    assert len(client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_newer_turn_total_does_not_replace_the_confirmed_window():
+    sdk = SdkHandle(WrapperConfig())
+    sdk.remember_recent_context_usage({
+        "totalTokens": 100_000, "maxTokens": 1_000_000, "autoCompactThreshold": 967_000,
+    })
+    finish_reply(sdk)
+
+    def advance():
+        sdk._observe_recent_context_usage(assistant(190_000))
+        return dict(SUMMARY, maxTokens=400_000, autoCompactThreshold=367_000)
+
+    sdk.client = SummaryClient(advance)
+    summary = await sdk.get_context_summary()
+    assert summary["totalTokens"] == 190_000
+    assert summary["maxTokens"] == 400_000
+    assert summary["autoCompactThreshold"] == 367_000
+    assert summary["percentage"] == pytest.approx(47.5)
 
 
 def test_stop_reaches_sdk_while_live_context_read_is_pending():

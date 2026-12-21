@@ -6444,6 +6444,37 @@ test("session workspace Claude context window limits constrain presets and custo
   expect(relay.commands.some(c => c.type === "query" || c.type === "reconnect")).toBe(false);
 });
 
+test("session workspace Claude context rechecks the window when a startup read overlaps turn end", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, engine: "claude", parentState: "running",
+  });
+  await page.goto("/");
+  const sid = "layout-parent";
+  const reads = () => relay.commands.filter(c => c.type === "get_context" && c.sid === sid);
+  await expect.poll(() => reads().length).toBe(1);
+  const initial = reads()[0];
+  relay.emit({ type: "turn_end", sid, turn_id: "first-answer",
+    result: { subtype: "success", duration_ms: 30, is_error: false } });
+  relay.emit({ type: "state", sid, state: "idle" });
+  const usage = {
+    type: "context_report" as const, sid, model: "claude-fable-5-2",
+    total_tokens: 181318, source: "control" as const, categories: [],
+  };
+  relay.emit({ ...usage, request_id: String(initial.cmd_id), max_tokens: 1000000,
+    percentage: 18.13, auto_compact_threshold_tokens: 967000 });
+  await expect.poll(() => reads().length, { timeout: 3000 }).toBe(2);
+  expect(reads()[1].refresh).toBe(false);
+  relay.emit({ ...usage, request_id: String(reads()[1].cmd_id), max_tokens: 400000,
+    percentage: 45.33, auto_compact_threshold_tokens: 367000 });
+  relay.emit({ type: "auto_compact", sid, mode: "inherit", applied_mode: "inherit",
+    pending: false, phase: "stable", mutable: true });
+  await page.getByRole("button", { name: "上下文占用", exact: true }).click();
+  const details = page.getByRole("dialog", { name: "上下文占用", exact: true });
+  await expect(details).toContainText("181,318 / 400,000 (45%)");
+  await expect(details).toContainText("367,000");
+  expect(relay.commands.some(c => ["query", "set_auto_compact", "reconnect"].includes(String(c.type)))).toBe(false);
+});
+
 test("session workspace Claude context refreshes while running and keeps its last reading silently", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, {
     retained: false, engine: "claude", parentState: "running",

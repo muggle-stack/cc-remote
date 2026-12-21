@@ -6066,6 +6066,9 @@ function reduceEvent(
           && e.applied_mode === "custom"
           && e.applied_threshold_tokens != null
           && rt.contextReport?.auto_compact_threshold_tokens != null
+          // Claude can reserve a buffer inside the configured window. Older
+          // versions reported the configured value as the trigger itself.
+          && rt.contextReport.max_tokens !== e.applied_threshold_tokens
           && rt.contextReport.auto_compact_threshold_tokens
             !== e.applied_threshold_tokens;
         rt.autoCompact = e;

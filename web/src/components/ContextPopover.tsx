@@ -104,9 +104,10 @@ export default function ContextPopover(p: Props) {
       </div>}
       {p.autoCompact && <>
         <div className="ctx-pop-row"><span>生效压缩阈值</span>
-          <span className="ctx-pop-nums">{p.autoCompact.applied_mode === "custom"
-            ? p.autoCompact.applied_threshold_tokens?.toLocaleString() ?? "待确认"
-            : p.report?.auto_compact_threshold_tokens?.toLocaleString() ?? "Claude 默认值"}</span>
+          <span className="ctx-pop-nums">{p.report?.auto_compact_threshold_tokens?.toLocaleString()
+            ?? (p.autoCompact.applied_mode === "custom"
+              ? p.autoCompact.applied_threshold_tokens?.toLocaleString() ?? "待确认"
+              : "Claude 默认值")}</span>
         </div>
         {p.autoCompact.pending && <div className="ctx-pop-status" role="status">
           已保存 {p.autoCompact.mode === "custom"
