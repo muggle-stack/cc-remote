@@ -52,6 +52,77 @@ async function open(page: Page, source: string, mode = "docked") {
   return image;
 }
 
+test("artifact-svg skips a superseded file while the sanitizer loads", async ({ page }) => {
+  const purifier = /\/dompurify\.js(?:\?|$)/;
+  const gate = Promise.withResolvers<void>();
+  await page.route(purifier, async route => {
+    await gate.promise;
+    await route.continue();
+  });
+  await page.addInitScript(() => {
+    const create = URL.createObjectURL.bind(URL);
+    const urls: string[] = [];
+    Object.assign(window, { previewUrls: urls });
+    URL.createObjectURL = value => {
+      const url = create(value);
+      if (value instanceof Blob && value.type === "image/svg+xml") urls.push(url);
+      return url;
+    };
+  });
+  const requested = page.waitForRequest(purifier);
+  try {
+    await page.goto("/tests/history-browser.html?artifact-svg=1&image-gestures=1", {
+      waitUntil: "domcontentloaded",
+    });
+    await requested;
+    await page.getByRole("button", { name: "换一张图片" }).evaluate((button: HTMLButtonElement) => button.click());
+  } finally {
+    gate.resolve();
+  }
+  const image = page.getByRole("img", { name: "diagram.svg" });
+  await expect.poll(() => image.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBe(900);
+  expect(await page.evaluate(() => (window as unknown as { previewUrls: string[] }).previewUrls))
+    .toEqual([await image.getAttribute("src")]);
+});
+
+test("artifact-svg rejects a missing sanitizer result and invalid document roots", async ({ page }) => {
+  await open(page, svg("<rect/>"));
+  const errors = await page.evaluate(async source => {
+    // @ts-expect-error Vite serves this module to the browser.
+    const { sanitizeSvgMarkup } = await import("/src/safe-svg.ts");
+    // @ts-expect-error Vite serves the installed browser dependency.
+    const { default: DOMPurify } = await import("/node_modules/.vite/deps/dompurify.js");
+    return [
+      () => sanitizeSvgMarkup(source, { sanitize: () => null }),
+      () => sanitizeSvgMarkup("<div></div>", DOMPurify),
+      () => sanitizeSvgMarkup(source + source, DOMPurify),
+    ].map(run => {
+      try { run(); return "accepted"; }
+      catch (error) { return (error as Error).message; }
+    });
+  }, svg("<rect/>"));
+  expect(errors).toEqual(["SVG 根元素无效", "SVG 根元素无效", "SVG 根元素无效"]);
+});
+
+test("artifact-svg counts the root in both element and nesting limits", async ({ page }) => {
+  await open(page, svg("<rect/>"));
+  const results = await page.evaluate(async () => {
+    // @ts-expect-error Vite serves this module to the browser.
+    const { sanitizeSvgMarkup, MAX_SAFE_SVG_ELEMENTS, MAX_SAFE_SVG_DEPTH } = await import("/src/safe-svg.ts");
+    // @ts-expect-error Vite serves the installed browser dependency.
+    const { default: DOMPurify } = await import("/node_modules/.vite/deps/dompurify.js");
+    const nested = (depth: number) => "<g>".repeat(depth) + "</g>".repeat(depth);
+    return [
+      "<rect/>".repeat(MAX_SAFE_SVG_ELEMENTS - 1), "<rect/>".repeat(MAX_SAFE_SVG_ELEMENTS),
+      nested(MAX_SAFE_SVG_DEPTH - 1), nested(MAX_SAFE_SVG_DEPTH),
+    ].map(body => {
+      try { sanitizeSvgMarkup(`<svg>${body}</svg>`, DOMPurify); return "accepted"; }
+      catch (error) { return (error as Error).message; }
+    });
+  });
+  expect(results).toEqual(["accepted", "SVG 元素过多", "accepted", "SVG 嵌套过深"]);
+});
+
 test("artifact-svg retains native animation values, easing, timing and local references", async ({ page }) => {
   const image = await open(page, animatedSvg);
   const clean = await image.evaluate(node => (window as unknown as {
@@ -177,7 +248,7 @@ test("artifact-svg cannot animate unsafe attributes or external resources after 
   });
   const disallowed = ["href", "xlink:href", "HREF", "style", "onclick", "onload", "id", "class", "attributeName"];
   const image = await open(page, svg(`
-    <rect id="safe" width="240" height="240" fill="red"/>
+    <rect id="safe" width="240" height="240" fill="red" from="0" to="1" calcMode="linear"/>
     ${disallowed.map((name, i) => `<set id="bad-${i}" href="#safe" attributeName="${name}" to="javascript:alert(1)" begin="0s"/>`).join("")}
     <animate id="external-target" href="https://svg-test.invalid/target.svg#x" attributeName="opacity" values="0;1" dur="1s"/>
     <animate id="outside-target" href="#outside" attributeName="opacity" values="0;1" dur="1s"/>
@@ -197,9 +268,17 @@ test("artifact-svg cannot animate unsafe attributes or external resources after 
       svgBlobs: Map<string, Blob>;
     }).svgBlobs.get((node as HTMLImageElement).src)!.text();
     const doc = new DOMParser().parseFromString(text, "image/svg+xml");
-    return { text, animations: [...doc.querySelectorAll("animate,set,animateTransform")].map(el => el.id), uses: doc.querySelectorAll("use").length };
+    return {
+      text,
+      animations: [...doc.querySelectorAll("animate,set,animateTransform")].map(el => el.id),
+      uses: doc.querySelectorAll("use").length,
+      rectAttributes: doc.getElementById("safe")!.getAttributeNames(),
+    };
   });
   expect(result.animations).toEqual(["good"]);
+  expect(result.rectAttributes).not.toContain("from");
+  expect(result.rectAttributes).not.toContain("to");
+  expect(result.rectAttributes).not.toContain("calcMode");
   expect(result.uses).toBe(0);
   expect(result.text).not.toMatch(/<script|onload=|javascript:|svg-test\.invalid/);
   await page.evaluate(async text => {

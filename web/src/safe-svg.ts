@@ -131,22 +131,16 @@ export function removeSvgRootLayoutStyles(
 }
 
 function assertSvgComplexity(root: Element): void {
-  const elements = [root, ...root.querySelectorAll("*")];
-  if (elements.length > MAX_SAFE_SVG_ELEMENTS) {
-    throw new Error("SVG 元素过多");
-  }
-  const stack: Array<{ element: Element; depth: number }> = [
-    { element: root, depth: 1 },
-  ];
-  while (stack.length) {
-    const current = stack.pop()!;
-    if (current.depth > MAX_SAFE_SVG_DEPTH) {
-      throw new Error("SVG 嵌套过深");
-    }
-    for (const child of Array.from(current.element.children)) {
-      stack.push({ element: child, depth: current.depth + 1 });
+  // Stop at the first exceeded limit without collecting an unbounded node list.
+  let count = 0;
+  function visit(element: Element, depth: number): void {
+    if (depth > MAX_SAFE_SVG_DEPTH) throw new Error("SVG 嵌套过深");
+    if (++count > MAX_SAFE_SVG_ELEMENTS) throw new Error("SVG 元素过多");
+    for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
+      visit(child, depth + 1);
     }
   }
+  visit(root, 1);
 }
 
 export function sanitizeSvgMarkup(
@@ -174,6 +168,9 @@ export function sanitizeSvgMarkup(
     ],
     FORBID_ATTR: ["src", "target"],
   });
+  if (!clean || clean.childElementCount !== 1 || clean.firstElementChild?.localName !== "svg") {
+    throw new Error("SVG 根元素无效");
+  }
   // DOMPurify's HTML string serialization can turn a numeric SVG entity into
   // &nbsp;, which is undefined in XML. Serialize the sanitized DOM as XML so
   // text and namespaces survive without allowing DTD/entity resolution.
