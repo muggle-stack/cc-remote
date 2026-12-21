@@ -161,6 +161,17 @@ export function presentSessionControl(control: SessionControl): ControlPresentat
         terminal: "Codex App 使用中",
       };
     case "remote":
+      if (locked && control.write_state === "read_only" && control.sid?.startsWith("dsh@") && reason) {
+        const occupied = reason.startsWith("该 DSH 会话由");
+        if (occupied || reason.startsWith("等待 DSH 桌面端启动")) {
+          const title = occupied ? "其他 DSH 进程正在使用此会话" : "等待 DSH 桌面端启动";
+          return {
+            ...base, title, detail: reason,
+            placeholder: occupied ? "会话被占用，请连接同一 DSH Host" : "等待 DSH 桌面端启动…",
+            connection: "DSH Host", backend: occupied ? "会话只读" : "等待恢复", terminal: "不适用",
+          };
+        }
+      }
       return {
         ...base,
         title: pending ? "等待接管" : busy ? "Remote 输入忙碌"

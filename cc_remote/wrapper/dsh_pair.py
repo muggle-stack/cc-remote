@@ -1,4 +1,4 @@
-"""Pair a Wrapper with an already-running DSH using its official login URL.
+"""Pair a Wrapper with DSH Web or check a private Desktop sharing socket.
 
 Run locally: python -m cc_remote.wrapper.dsh_pair --file <private-file>
 The URL is read without echo, never placed in argv or sent to the relay.
@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshError, model_catalog,
+    DshClient, DshConnection, DshDesktop, DshError, model_catalog,
 )
 
 
@@ -38,8 +38,7 @@ def save_connection(connection: DshConnection, path: Path) -> None:
             os.unlink(staging)
 
 
-async def pair(launch_url: str, path: Path) -> None:
-    connection = DshConnection.from_launch_url(launch_url)
+async def verify(connection: DshConnection | DshDesktop) -> None:
     client = DshClient(connection)
     try:
         # Read-only contract validation. Pairing must not create/resume an Agent.
@@ -52,14 +51,25 @@ async def pair(launch_url: str, path: Path) -> None:
             raise DshError("unsupported", "DSH 未提供兼容的模型与 Preset 接口。")
     finally:
         await client.close()
+
+
+async def pair(launch_url: str, path: Path) -> None:
+    connection = DshConnection.from_launch_url(launch_url)
+    await verify(connection)
     save_connection(connection, path)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Pair cc-remote with local DSH")
-    parser.add_argument("--file", type=Path, required=True, help="Private Wrapper connection file")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--file", type=Path, help="Private Wrapper connection file")
+    target.add_argument("--desktop-socket", type=Path, help="Check an existing DSH Desktop sharing socket")
     args = parser.parse_args()
     try:
+        if args.desktop_socket:
+            asyncio.run(verify(DshDesktop(args.desktop_socket)))
+            print("DSH 桌面端共享连接验证通过。")
+            return 0
         url = getpass.getpass("DSH 本机登录地址（输入不回显）：")
         asyncio.run(pair(url, args.file))
     except (EOFError, KeyboardInterrupt):

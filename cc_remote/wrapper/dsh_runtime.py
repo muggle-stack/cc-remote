@@ -30,7 +30,7 @@ from cc_remote.log import logger
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
 from cc_remote.wrapper.claude_questions import AskUnavailable
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
+    DshClient, DshConnection, DshDesktop, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
 )
 from cc_remote.wrapper.dsh_stream import DshProjection, history_events, identity, model_id, model_parts
 from cc_remote.wrapper.history_store import group_history_events, materialize_history_turns
@@ -89,6 +89,7 @@ class DshHandle:
     # Ambiguous prompt writes must not be retried automatically by the queue.
     admitted: set[str] = field(default_factory=set)
     connected: bool = False
+    desktop_generation: str | None = None
     projection_seqs: dict[str, int] = field(default_factory=dict)
     goal_epoch: int = 0
     goal_activation: dict | None = None
@@ -100,6 +101,7 @@ class DshHandle:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.connected = False
+        self.desktop_generation = None
 
 
 class DshRuntime:
@@ -181,8 +183,10 @@ class DshRuntime:
     async def connection(self) -> DshClient:
         async with self.lock:
             path = getattr(self.machine.cfg, "dsh_connection_file", "")
-            if path:
-                connection = await asyncio.to_thread(DshConnection.load, Path(path))
+            desktop = getattr(self.machine.cfg, "dsh_desktop_socket", "")
+            if desktop or path:
+                connection = (DshDesktop(Path(desktop)) if desktop else
+                              await asyncio.to_thread(DshConnection.load, Path(path)))
                 previous = self.client
                 if previous and connection.origin != previous.connection.origin:
                     raise DshError("connection_changed", "DSH 连接地址已更改，请重启 Wrapper 以切换实例。")
@@ -201,6 +205,10 @@ class DshRuntime:
             if self.workspace_task is None or self.workspace_task.done():
                 self.workspace_task = asyncio.create_task(self._workspaces(), name="dsh-workspaces")
         return self.client
+
+    @property
+    def desktop_shared(self) -> bool:
+        return isinstance(getattr(self.client, "connection", None), DshDesktop)
 
     def targets(self, cmd) -> bool:
         engine = getattr(cmd, "engine", None)
@@ -883,6 +891,9 @@ class DshRuntime:
         items = await self.client.list_sessions()
         if any(i["sessionId"] == ctx.sdk.native_id and i["running"] for i in items):
             await self.activate(ctx)
+        elif self.desktop_shared:
+            # Follow before Desktop starts its next turn, even when opened idle.
+            self.start_follow(ctx)
         return None
 
     async def handle_new_session(self, cmd):
@@ -923,6 +934,8 @@ class DshRuntime:
         focus = SessionFocus(session_id=ctx.key, cwd=ctx.cwd,
                              request_id=cmd.request_id, to=cmd.client_id)
         await self.machine.transport.send(focus)
+        if self.desktop_shared:
+            self.start_follow(ctx)
         return focus
 
     async def create_session(self, cmd, identity):
@@ -983,6 +996,15 @@ class DshRuntime:
         if not handle.connected:
             raise DshError("disconnected", handle.state.error or "DSH 连接中断。")
 
+    def desktop_write(self, ctx):
+        """Do not deliver an old turn's input or stop to a newly paired Host."""
+        if not self.desktop_shared:
+            return {}
+        generation = ctx.sdk.desktop_generation
+        if not generation or generation != self.client.generation:
+            raise DshError("disconnected", "等待 DSH 桌面端同步会话后再试。")
+        return {"generation": generation}
+
     async def ensure_unarchived(self, sid):
         if self.workspace_task is not None:
             try:
@@ -1005,6 +1027,7 @@ class DshRuntime:
             await self.connection()
             await self.ensure_unarchived(ctx.key)
             await self.activate(ctx)
+            peer = self.desktop_write(ctx)
             if not steer and ctx.state != "idle":
                 raise DshError("busy", "DSH 正在运行，请使用引导或排队。")
             handle = ctx.sdk
@@ -1043,7 +1066,7 @@ class DshRuntime:
                 ctx.state = "running"
                 await self.machine._emit(ctx, StateEvent(state="running"))
             try:
-                await self.client.rpc("session/prompt", {"request": request})
+                await self.client.rpc("session/prompt", {"request": request}, **peer)
             except DshError as exc:
                 if exc.outcome_unknown:
                     handle.admitted.add(cmd.msg_id)
@@ -1131,7 +1154,8 @@ class DshRuntime:
             return None
         try:
             ctx = await self.ctx(sid)
-            await self.client.rpc("session/cancel", {"request": {"sessionId": ctx.sdk.native_id}})
+            await self.client.rpc("session/cancel", {"request": {"sessionId": ctx.sdk.native_id}},
+                                  **self.desktop_write(ctx))
         except DshError as exc:
             await asyncio.to_thread(self.mutations.finish, identity, {"error": {
                 "code": exc.code, "message": str(exc), "outcome_unknown": exc.outcome_unknown}})
@@ -1597,17 +1621,25 @@ class DshRuntime:
                     "maxMessages": 16, "assistantStream": True}}):
                     kind = frame.get("type")
                     if kind == "snapshot":
+                        generation = self.client.generation if self.desktop_shared else None
                         snapshot = await self.client.history_snapshot(ctx.key, through_seq=frame["cursor"], max_messages=100)
                         projection, _ = self._project(self.sidechats.filter_snapshot(ctx.key, snapshot))
                         handle.projection = projection
                         ctx.state = "running" if projection.running else "idle"
+                        await self.snapshot_projections(ctx, frame)
+                        # In a shared profile an idle Desktop tab must remain cold.
+                        if self.desktop_shared:
+                            commands = (await self.client.metadata(ctx.key))["commands"]
+                            if not generation or generation != self.client.generation:
+                                raise DshError("disconnected", "DSH 桌面端已重连，正在重新同步。")
+                            handle.desktop_generation = generation
+                        else:
+                            commands = await self.client.rpc("commands/list", {"agentId": handle.native_id})
+                        self.set_commands(ctx, commands)
                         handle.connected = True
                         handle.state.connected, handle.state.error = True, None
                         await self.machine._set_session_control(ctx, control_mode="remote",
                             write_state="writable", terminal_attached=False)
-                        await self.snapshot_projections(ctx, frame)
-                        commands = await self.client.rpc("commands/list", {"agentId": handle.native_id})
-                        self.set_commands(ctx, commands)
                         await self.machine._emit(ctx, handle.state.model_copy(deep=True))
                         # Reconnect restores the canonical tail before additional deltas.
                         history_cmd = SimpleNamespace(type="get_history",
@@ -1677,6 +1709,7 @@ class DshRuntime:
                 log.warning("DSH follow resynchronizing", sid=ctx.key,
                             error_type=type(exc).__name__, code=getattr(exc, "code", None))
                 handle.connected = False
+                handle.desktop_generation = None
                 handle.goal_activation = None
                 handle.goal_epoch += 1
                 if handle.state.goal:
@@ -1689,7 +1722,7 @@ class DshRuntime:
                 await self.machine._emit(ctx, self.machine._session_control(ctx))
                 handle.ready.set()
                 await asyncio.sleep(delay)
-                delay = min(15, delay * 2)
+                delay = min(3 if self.desktop_shared else 15, delay * 2)
 
     async def emit(self, ctx, frame):
         if isinstance(frame, TurnBinding):

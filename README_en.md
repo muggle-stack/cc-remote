@@ -76,8 +76,10 @@ library. Work sessions and material are separate from Code.
 Code supports **DSH 0.3.0-rc.4** and **0.2.2-rc.1** with a white and blue
 default palette. It supports native commands, Skills,
 questions and approvals, steering/queueing, Goals, subagents, jobs and artifact
-previews. See [DSH integration](docs/dsh-integration.md) for pairing, verification
-and capability boundaries. DSH retains model authentication; connecting does
+previews. On macOS, [Desktop sharing](docs/dsh-integration.md#desktop-sharing)
+lets both clients work in the same conversation. Remote writes pause when
+Desktop quits and resume after it reopens. Use the [Web Host](docs/dsh-integration.md#standalone-web-host)
+for independent service. DSH retains model authentication. Connecting does
 not automatically upgrade or migrate existing DSH data.
 
 This table describes **capabilities connected in cc-remote**. Models, permissions

@@ -94,6 +94,14 @@ offline probes use Node 24.
 Do not point migration experiments at an existing DSH home. DSH still owns its
 provider login, API endpoints, credentials, presets, and plugin configuration.
 
+Choose one Host per Wrapper. Use [Desktop sharing](#desktop-sharing) when you
+want to work in the official app and cc-remote on the same conversation. Use
+the Web profile when you need an independent service that stays up after
+Desktop quits. Two processes sharing the session directory can read the same
+history, but only one can hold the writer for a session, even while idle.
+
+### Standalone Web Host
+
 Add this integration extension to the native DSH patch configuration, using the
 absolute path in the active cc-remote source tree or Wrapper release:
 
@@ -127,6 +135,64 @@ Session execution, native history, models,
 questions, approvals, goals, jobs, subagents, and plugin toggles use official
 DSH Remote APIs. The extension never performs model requests or mutates native
 session files.
+
+### Desktop sharing
+
+This optional mode targets [DeepSeek Harness Desktop 0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md)
+and a Wrapper running as the same user on macOS. Desktop owns the Host.
+cc-remote opens an independent API Peer on that Host. Both clients see the
+same native turns and can submit prompts, steer, answer questions and stop work.
+Closing the window while the app stays running keeps the Host available.
+Quitting the app stops its Host and can interrupt running work.
+
+1. Before switching, finish existing work on any separate Web Host using that
+   profile. A running Host can retain idle sessions. Shut it down normally
+   before opening those sessions from Desktop. Never delete a writer lock.
+2. Create a private directory on the Wrapper machine with
+   `mkdir -m 700 -p "$HOME/.cc-remote/dsh-desktop"`. Use one directory per
+   profile. The socket's absolute path must fit in 103 bytes.
+3. With Desktop closed, add the following entry to
+   `$DSH_HOME/profiles/desktop/cordis.patch.yml` (default
+   `~/.dsh/profiles/desktop/cordis.patch.yml`). Keep existing unrelated entries.
+   Use actual absolute paths. Keep both integration files together at a
+   stable location owned by the user. This plugin includes the metadata
+   extension, so load it only once in this profile.
+
+```yaml
+- insert:
+    - id: cc-remote-desktop
+      name: /absolute/path/to/cc-remote/integrations/dsh/desktop-shared.mjs
+      config:
+        socket: /absolute/home/.cc-remote/dsh-desktop/host.sock
+```
+
+4. Open Desktop and run the read-only preflight from the Wrapper installation.
+   It checks the metadata contract, native presets, models and session list
+   without activating an Agent, sending a prompt or saving a login URL.
+
+```sh
+python -m cc_remote.wrapper.dsh_pair --desktop-socket "$HOME/.cc-remote/dsh-desktop/host.sock"
+```
+
+5. Set `CC_REMOTE_DSH_DESKTOP_SOCKET` to that same absolute socket path in
+   the Wrapper service environment and restart the Wrapper when idle.
+   This takes priority over `CC_REMOTE_DSH_CONNECTION_FILE`. To revert, let
+   work finish, quit Desktop, remove the Desktop patch entry and unset the
+   socket variable. Restore the Web Host, pair it and restart the Wrapper.
+
+The plugin uses the [Web login provider](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/host/authentication-token/README.md)
+on the Host's own loopback listener. Treat access to the socket as owner
+access. Keep it private and never forward it. The Wrapper checks the enclosing
+directory, socket permissions and OS peer identity. Each new connection
+obtains the current local address and token in memory, exchanges the token
+for an API Cookie and verifies the Host version before use. The plugin
+does not access the Electron IPC credential or model login.
+
+While Desktop is unavailable, the Wrapper waits for that profile and leaves
+the standalone Web pairing unused. When Desktop reopens, the Wrapper follows
+the new port and restores open sessions from native history. Reconnecting
+does not resend a prompt or stop, or guarantee that an interrupted model task
+resumes. Reconcile uncertain outcomes in the native session before retrying.
 
 ## Product behavior and boundaries
 
@@ -355,6 +421,7 @@ python -m tests.dsh_native --installation /path/to/isolated/new
 python -m tests.dsh_native --installation /path/to/isolated/old
 python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
 python -m tests.dsh_native --installation /path/to/isolated/new --controls-only
+python -m tests.dsh_native --installation /path/to/isolated/new --shared-only
 npm install --prefix /path/to/isolated/new @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4
 python -m tests.dsh_native --installation /path/to/isolated/new --sidechat-only
 ```

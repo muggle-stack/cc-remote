@@ -59,7 +59,8 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 
 Code 可接入 **DSH 0.3.0-rc.4** 和 **0.2.2-rc.1**，默认使用白蓝配色。
 支持原生命令、Skills、询问与审批、引导/排队、Goal、子代理、后台任务和产物预览。
-安装配对、验证方式与原生功能边界见 [DSH 接入说明](docs/dsh-integration.md)；
+macOS 上可选用 [DSH 桌面端共享](docs/dsh-integration.md#desktop-sharing)，在官方桌面端和 cc-remote 里继续同一个会话。
+桌面应用彻底退出后会暂停远程写入，重新打开后自动重连。需要独立常驻服务时可使用 [Web 配对](docs/dsh-integration.md#standalone-web-host)。
 模型认证仍由 DSH 管理，接入不会自动升级或迁移现有 DSH 数据。
 
 下表描述 **cc-remote 已接入的能力**。模型、权限和扩展目录仍以所选设备上的原生

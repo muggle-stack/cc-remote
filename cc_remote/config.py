@@ -320,6 +320,9 @@ class WrapperConfig:
     # Optional local DSH control credential, created by dsh_pair.
     dsh_connection_file: str = field(default_factory=lambda: _env(
         "CC_REMOTE_DSH_CONNECTION_FILE", "").strip())
+    # Explicit Desktop mode. Do not fall through to a different Web writer.
+    dsh_desktop_socket: str = field(default_factory=lambda: _env(
+        "CC_REMOTE_DSH_DESKTOP_SOCKET", "").strip())
     # Optional proxy inherited only by Codex subprocesses launched by this
     # wrapper.  It deliberately does not mutate the wrapper process or the
     # user's shell/CLI environment.
