@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.20
+
+- Support DeepSeek Harness 0.3.0-rc.4 alongside 0.2.2-rc.1. Inspect activity by step, manage workspaces and plugins, answer timed questions and take control of agent terminals. Native side chats require the optional plugin.
+- Prevent repeated Codex steps and false incomplete replies after reconnects. Omit all-zero audio samples from video previews and identify upstream audio input errors.
+- Refresh Claude’s native context window after the first successful reply in a resumed session. Preserve the native compaction policy.
+- Restore embedded SVG masks in HTML file previews and preserve page themes in the Bridge preview.
+
+Relay, Wrapper and Web use product version 6.0.20 and wire protocol v104. See the [full release notes](docs/releases/v6.0.20.md).
+
 ## v6.0.19
 
 - Review unconfirmed messages and attachments after refreshing an existing session. The Web client waits for you to decide whether to retry.

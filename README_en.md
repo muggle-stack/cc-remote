@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.19** · Current source uses wire protocol v104
+**Product version: v6.0.20** · Current source uses wire protocol v104
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -41,8 +41,8 @@ paging and the dark-theme snow effect.
   Claude, Codex, DSH and Gemini support steering or queueing while busy, depending
   on the current session state.
 - **Manage longer tasks.** `/goal` exposes each engine's native progress, budget
-  and controls. Claude and Codex also offer temporary `/btw` side conversations
-  while the main task continues.
+  and controls. Use `/btw` in Claude, Codex or DSH 0.3.0-rc.4 with the side chat
+  plugin enabled to ask a separate question while the main task continues.
 - **Read files directly.** File and directory links in messages connect to
   `/open` and the preview panel: source, Markdown, images, HTML, PDF, audio and XLSX.
 - **Connect machines and accounts.** Pair, switch and revoke devices in Device
@@ -73,8 +73,8 @@ library. Work sessions and material are separate from Code.
 
 ## Engines and features
 
-v5.0.0 adds optional **DSH 0.2.1-rc.2** integration, using the current Code chat UI
-and a separate white/blue default palette. It supports native commands, Skills,
+Code supports **DSH 0.3.0-rc.4** and **0.2.2-rc.1** with a white and blue
+default palette. It supports native commands, Skills,
 questions and approvals, steering/queueing, Goals, subagents, jobs and artifact
 previews. See [DSH integration](docs/dsh-integration.md) for pairing, verification
 and capability boundaries. DSH retains model authentication; connecting does
@@ -91,12 +91,12 @@ and extensions still depend on the native installation on the selected device.
 | Models and reasoning | Native models and supported levels | Native models, reasoning effort, service tier | Native models, reasoning levels, permissions and presets | Native models, supported reasoning levels and permission modes |
 | Plan | Native Plan mode | Native Plan collaboration mode | Native command catalog; depends on the preset | Native `/plan` |
 | Goal | Completion condition, check count, latest feedback, token usage and elapsed time | Objective, optional token budget, pause/resume, complete and clear | Objective, round limit, pause/resume, complete and clear | Native `/goal` and goal panel |
-| `/btw` side conversation | Supported | Supported | Disabled pending native session deletion | — |
+| `/btw` side conversation | Supported | Supported | Requires 0.3.0-rc.4 and the active side chat plugin | — |
 | Archive and delete | Archive, restore, delete | Archive, restore, delete | Archive and restore; no deletion | Hide and restore visibility. Deletion requires agy ≥ 1.5.19 |
 | Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree | — |
 | File changes | Project Git diff and per-turn records | Project Git diff and per-turn records | Project Git diff and native per-turn snapshots; released, unsaved snapshots cannot be recovered | Project Git diff and tool diffs exposed by ACP |
 | Engine-specific tools | Hook management, native questions and tool approvals | Review, idle-session directory migration, status and account limits | Subagents, jobs, workflows, trajectory, terminals and schedules | Native questions and approvals, background tasks, context and account usage |
-| Extensions | Skills, plugins, MCP, Hooks and supported management | Skills, plugins, Apps, MCP; read-only Hooks | Skills, local plugins and bundles; no marketplace yet | Browse Skills, plugins, MCP servers and Hooks. Optional macOS tools below |
+| Extensions | Skills, plugins, MCP, Hooks and supported management | Skills, plugins, Apps, MCP; read-only Hooks | Skills, MCP, local plugins, bundles and the optional native marketplace | Browse Skills, plugins, MCP servers and Hooks. Optional macOS tools below |
 
 ### Gemini setup
 
@@ -134,10 +134,15 @@ outputs, automation, runtime settings, plugins, presets, terminals and diagnosti
 - **Settings and extensions:** save settings according to native application scopes and manage local plugins/bundles. Changes requiring restart remain pending until the next launch.
 - **Plugin market:** enable the native market bundle to add indexes, search, install and read plugin details. Installed packages support compatible version updates. Optional official-plugin cards support explicit enablement and conversation dismissal.
 
-**Current boundaries:** DSH supports Code only. Suitable session deletion APIs remain
-unavailable. The market uses locally configured DSH sources; cc-remote supplies no default index.
-Side-chat menus, shortcuts and `/btw` are disabled pending upstream support.
-Archiving hides sessions without reclaiming native history. DSH supports project Git diffs
+**Native side chats** require the updated Web client, Wrapper and DSH 0.3.0-rc.4.
+Follow the [DSH integration guide](docs/dsh-integration.md) to activate
+`@deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4`. Use the side chat menu, a text
+selection, `/side` or `/btw` to start a side chat. Reopen recent side chats from
+their parent session.
+
+DSH supports Code only. Archiving hides sessions and keeps native history.
+Session deletion remains unavailable. The marketplace uses sources configured
+in the local DSH installation. DSH supports project Git diffs
 and archived native per-turn file snapshots. Released snapshots that were not saved are
 shown as unavailable; current Git state never substitutes for historical changes.
 
@@ -150,7 +155,7 @@ Type `/` in the composer to see commands available for the current engine.
 | `/model` | Choose a model and reasoning level |
 | `/goal` | Open the current engine's goal dialog |
 | `/plan` | Claude/Codex exit with `/normal`. DSH follows native commands and uses `/plan off` when available. Gemini uses native `/plan` |
-| `/btw [question]` | Start a temporary side conversation based on the current Claude/Codex session |
+| `/btw [question]` | Start a side conversation in Claude, Codex or DSH with native side chats enabled |
 | `/open [path]` | Browse directories; also available from More → Session files |
 | `/preview <path>` | Open a file preview |
 | `/diff` | Inspect current project Git changes |
@@ -435,7 +440,7 @@ procedures, independent of core deployment success.
 ### Web, PWA and Desktop
 
 Web/PWA are the released graphical clients, sharing one UI across all four engines.
-The existing macOS Desktop is an experimental Electron shell. v6.0.19 does not ship a new
+The existing macOS Desktop is an experimental Electron shell. v6.0.20 does not ship a new
 Desktop installer. The compatibility repair loads the configured Relay's pages instead of
 outdated bundled assets, retaining sign-in and native integrations. `cc-remote update` updates
 Relay, Web and Wrapper, not the Electron application. See [Desktop compatibility](docs/desktop.md).
