@@ -2232,12 +2232,16 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 @media (min-width:980px){
   /* Reserve the final reading-column width in one layout, just like the right
      panel. Interpolating width rewraps long answers on every animation frame. */
-  .shell{ display:block; height:var(--app-height,100dvh); }
+  .shell{ --sidebar-w:352px; display:block; height:var(--app-height,100dvh); }
   .pane{ width:100%; margin-left:0; }
-  .shell.sidebar-open .pane{ width:calc(100% - 352px); margin-left:352px; }
-  .sessions{ position:fixed; width:352px; height:var(--app-height,100dvh); overflow:hidden; }
-  .s-inner{ width:100%; }
+  .shell.sidebar-open .pane{ width:calc(100% - var(--sidebar-w)); margin-left:var(--sidebar-w); }
+  .sessions{ position:fixed; width:var(--sidebar-w); height:var(--app-height,100dvh); }
+  .s-inner{ width:100%; overflow:hidden; }
   .shell.sidebar-open .sessions{ border-right:1px solid var(--divider); }
+  /* Straddle the divider so the list scrollbar stays usable. */
+  .sidebar-resizer{ display:block; left:auto; right:-8px; width:10px; }
+  .sidebar-resizer::after{ left:2px; width:2px; }
+  .sidebar-resizer:active::after{ opacity:1; background:var(--accent); }
   .scrim-side{ display:none; }
 }
 /* CONTEXT REPORT MODAL */

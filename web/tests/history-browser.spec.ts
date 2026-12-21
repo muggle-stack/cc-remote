@@ -11251,6 +11251,93 @@ test("side chat scope keeps late fork creation and sibling visibility with the o
   expect(relay.commands.filter((c) => c.type === "close_btw")).toHaveLength(0);
 });
 
+test("right panel layout remembers desktop session sidebar drags, keyboard changes and reset", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 880 });
+  await mockRightPanelRelay(page, { secondParent: true });
+  await page.goto("/");
+  const sidebar = page.locator(".sessions.show");
+  const handle = page.getByRole("button", { name: "调整会话栏宽度" });
+  const toggle = page.getByLabel("显示会话侧栏", { exact: true });
+  const key = "cc_remote_session_sidebar_width";
+  const saved = () => page.evaluate(k => localStorage.getItem(k), key);
+  const check = async (width: number) => {
+    await expect(sidebar).toHaveCSS("width", `${width}px`);
+    await expect(page.locator(".pane")).toHaveCSS("margin-left", `${width}px`);
+    await expect.poll(async () => (await sidebar.boundingBox())?.x).toBe(0);
+  };
+  await toggle.click();
+  await check(352);
+  expect(await saved()).toBeNull();
+  // Grab the actual boundary (including the pane side), not just the button center.
+  await page.mouse.move(354, 400);
+  await page.mouse.down();
+  await page.mouse.move(446, 400, { steps: 5 });
+  await check(444);
+  expect(await saved()).toBeNull();
+  await page.mouse.up();
+  await expect.poll(saved).toBe("444");
+  await page.getByText("Second parent", { exact: true }).click();
+  await check(444);
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  await expect(page.locator(".pane")).toHaveCSS("margin-left", "0px");
+  await toggle.click();
+  await check(444);
+  await page.reload();
+  await toggle.click();
+  await check(444);
+  await handle.press("ArrowLeft");
+  await check(420);
+  expect(await saved()).toBe("420");
+  await page.mouse.move(419, 400);
+  await page.mouse.down();
+  await page.mouse.move(660, 400);
+  await check(540);
+  await handle.dispatchEvent("pointercancel", { pointerId: 1 });
+  await page.mouse.up();
+  await check(420);
+  await expect(page.locator("html")).not.toHaveClass(/panel-resizing/);
+  expect(await saved()).toBe("420");
+  await handle.dblclick();
+  await check(352);
+  expect(await saved()).toBeNull();
+  await page.reload();
+  await toggle.click();
+  await check(352);
+});
+
+test("right panel layout fits both panels temporarily without changing saved widths or the mobile drawer", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 880 });
+  await mockRightPanelRelay(page, { visible: true });
+  await page.goto("/");
+  await expectRightPanelSpace(page, true);
+  await page.getByLabel("显示会话侧栏", { exact: true }).click();
+  const sidebar = page.locator(".sessions.show");
+  const handle = page.getByRole("button", { name: "调整会话栏宽度" });
+  const right = page.locator(".btw-panel:visible");
+  await handle.press("ArrowRight");
+  await expect(sidebar).toHaveCSS("width", "376px");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expectRightPanelSpace(page, true, true, 456);
+  await expect(right).toHaveCSS("width", "456px");
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await expect(sidebar).toHaveCSS("width", "292px");
+  await expect(right).toHaveCSS("width", "360px");
+  await handle.press("ArrowRight");
+  expect(await page.evaluate(() => localStorage.getItem("cc_remote_session_sidebar_width"))).toBe("376");
+  await page.keyboard.press("Control+Shift+k");
+  await expectRightPanelSpace(page, false);
+  await expect(sidebar).toHaveCSS("width", "376px");
+  await page.setViewportSize({ width: 390, height: 820 });
+  await expect(handle).toBeHidden();
+  await expect.poll(async () => (await sidebar.boundingBox())?.width).toBeCloseTo(390 * .82, 1);
+  await page.setViewportSize({ width: 1600, height: 880 });
+  await expect(sidebar).toHaveCSS("width", "376px");
+  await page.keyboard.press("Control+Shift+k");
+  await expectRightPanelSpace(page, true);
+  await expect(right).toHaveCSS("width", "520px");
+  expect(await page.evaluate(() => localStorage.getItem("cc_remote_artifact_panel_width"))).toBe("520");
+});
+
 test("right panel layout avoids repeated paragraph reflow while side chat opens and closes", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1160, height: 881 });
   await mockRightPanelRelay(page, { seedTurns: [{
