@@ -139,6 +139,29 @@ need [shared-control acceptance](../deploy/README.md#codex-code-shared-control-p
 Select the same `CODEX_HOME` for multiple accounts. Native Claude CLI and Codex
 App attachment are separate; this installation does not automatically attach them.
 
+#### Optional DSH Desktop sharing and Web handoff on macOS
+
+If Desktop or the CLI is detected during first interactive pairing, press
+Enter to enable sharing or enter `n` to skip it and keep existing settings.
+Desktop is optional and must match DSH `0.3.0-rc.4`. For a new Web service,
+the installer reuses a compatible npm CLI and Node.js when available. Otherwise
+it downloads and verifies a private runtime from nodejs.org and registry.npmjs.org.
+This leaves global commands and user credentials alone. Sign in through DSH
+if necessary. The official side chat plugin remains optional.
+For unattended setup, explicitly add `--dsh-handoff`
+to the Wrapper command. On an already paired standard installation, run
+
+```bash
+bash install.sh wrapper --dsh-handoff
+```
+
+The installer reuses a recognized local Web service or creates a loopback-only
+user service. Web works independently without Desktop. If Desktop is already
+open, finish work and quit and reopen it once. Handoff preserves history and
+never resends an interrupted prompt. If readiness or idleness cannot be
+confirmed, the installer keeps the old setup. Check the separate DSH result.
+Regular upgrades keep the selection. See [requirements and recovery](dsh-integration.md#installer-managed-handoff).
+
 <a id="local-preview"></a>
 
 ### Local trial

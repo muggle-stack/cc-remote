@@ -19,7 +19,7 @@ usage() {
 cc-remote 安装向导
   bash install.sh                              交互式安装
   bash install.sh relay --domain remote.example.com [--allow-private-origins]
-  bash install.sh wrapper --relay https://remote.example.com [--name LABEL]
+  bash install.sh wrapper --relay https://remote.example.com [--name LABEL] [--dsh-handoff]
   bash install.sh wrapper                      复用已配对设备的凭据
   bash install.sh local                        本机体验，仅监听 127.0.0.1
   bash install.sh local --prepare DIR          为本机准备离线体验目录
@@ -27,6 +27,8 @@ cc-remote 安装向导
 
 服务器需要 Ubuntu 22.04+ / Debian 12+、域名和 80/443 端口。
 设备支持 macOS、glibc Linux。配对码在依赖准备好后输入，自动安装可传 --pair CODE。
+macOS 可选 --dsh-handoff 启用本机 DSH 桌面共享和 Web 自动接管。后续更新保留选择。
+缺少兼容 CLI 时将从 nodejs.org 和 registry.npmjs.org 单独安装所需依赖。
 已有安装建议使用 cc-remote update。迁移和 Supervisor 部署见安装指南。
 EOF
 }

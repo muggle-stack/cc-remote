@@ -122,6 +122,26 @@ Codex。已有的 `CC_REMOTE_CODEX_DAEMON=off` 设置也会保留。
 已打开终端的实际连接仍需按[共享验收](../deploy/README.md#codex-code-shared-control-plane-acceptance)
 确认。多账号需选择相同的 `CODEX_HOME`；Claude 原生 CLI 与 Codex App 不会自动接入。
 
+#### macOS 可选的 DSH 桌面共享与 Web 自动接管
+
+首次交互配对时，检测到 DSH Desktop 或命令行工具会询问是否允许接入 DSH。
+按回车接受推荐选项，输入 `n` 保留原设置并跳过接入。自动化安装仅在显式传入
+`--dsh-handoff` 时启用。已有 Desktop 需要与支持的 DSH `0.3.0-rc.4` 版本一致。
+只装了 Desktop 也可以接入。新建 Web 服务时先复用兼容的 npm 版 DSH CLI 和 Node.js，
+缺少时从 nodejs.org 和 registry.npmjs.org 下载并校验专用版本，放在 Wrapper 私有目录。
+不会改变全局命令或复制登录凭据。尚未登录时请使用 DSH 原生登录。官方侧聊插件仍需按需启用。
+已使用标准安装器配对的电脑可以直接运行以下命令，后续常规升级保留选择。
+
+```bash
+bash install.sh wrapper --dsh-handoff
+```
+
+安装器会复用可确认归属的本机 Web 服务，或新建一个仅监听本机的用户服务。
+没有 Desktop 时可独立使用 Web。Desktop 已打开时，等任务结束后完全退出再打开一次。
+接管保留会话历史，中断的请求不会自动重发。安装器无法确认服务空闲时会保留原配置，
+并提示稍后重试。请单独核对终端输出中的 DSH 验证结果。
+详见[接管条件和恢复](dsh-integration.md#installer-managed-handoff)。
+
 <a id="local-preview"></a>
 
 ### 仅本机体验

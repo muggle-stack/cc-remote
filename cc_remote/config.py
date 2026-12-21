@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import json
+import logging
 import os
 import re
 import stat
@@ -163,15 +164,15 @@ def _antigravity_service_socket() -> str:
     return _registered_service_value("gemini-service.json", "Gemini", "socket")
 
 
-def _registered_service_value(filename: str, label: str, key: str) -> str:
+def _registered_service(filename: str, label: str) -> dict:
     # A system-managed Wrapper can use its user's private registration without
     # granting that user permission to rewrite root-owned service credentials.
     directory = Path(_env("CC_REMOTE_STATE_DIR", str(Path.home() / ".cc-remote"))).expanduser()
     path = directory / filename
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return ""
+        return {}
     with os.fdopen(fd, "r") as source:
         info = os.fstat(source.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -180,6 +181,11 @@ def _registered_service_value(filename: str, label: str, key: str) -> str:
         payload = json.loads(source.read(4097))
     if not isinstance(payload, dict) or not isinstance(payload.get("socket"), str):
         raise ValueError(f"invalid {label} service registration")
+    return payload
+
+
+def _registered_service_value(filename: str, label: str, key: str) -> str:
+    payload = _registered_service(filename, label)
     value = payload.get(key, "")
     if not isinstance(value, str):
         raise ValueError(f"invalid {label} service registration")
@@ -637,9 +643,25 @@ def validate_relay_config(cfg: RelayConfig) -> None:
 def wrapper_config() -> WrapperConfig:
     # Read the opt-in installation registration only at actual Wrapper startup;
     # constructing test/development config objects must not attach live workers.
-    return WrapperConfig(claude_service_socket=_claude_service_socket(),
-                         claude_service_drain_socket=_claude_service_socket("drain_socket"),
-                         antigravity_service_socket=_antigravity_service_socket())
+    cfg = WrapperConfig(claude_service_socket=_claude_service_socket(),
+                        claude_service_drain_socket=_claude_service_socket("drain_socket"),
+                        antigravity_service_socket=_antigravity_service_socket())
+    # Both paths are one binding. An explicit Desktop-only setup must never
+    # silently inherit a Web writer from a different installation.
+    if not {"CC_REMOTE_DSH_DESKTOP_SOCKET", "CC_REMOTE_DSH_HANDOFF_SOCKET"}.intersection(os.environ):
+        try:
+            binding = _registered_service("dsh-service.json", "DSH")
+            if binding:
+                desktop, web = binding["socket"], binding.get("handoff_socket")
+                if desktop == web or not all(isinstance(p, str) and Path(p).is_absolute()
+                                             and len(os.fsencode(p)) <= 103 for p in (desktop, web)):
+                    raise ValueError("invalid DSH socket pair")
+                cfg.dsh_desktop_socket, cfg.dsh_handoff_socket = desktop, web
+        except (OSError, ValueError, RecursionError):
+            # Keep other engines online without falling through to a different writer.
+            cfg.dsh_connection_file = ""
+            logging.getLogger(__name__).warning("Invalid dsh-service.json, DSH disabled")
+    return cfg
 
 
 def validate_wrapper_config(cfg: WrapperConfig) -> None:

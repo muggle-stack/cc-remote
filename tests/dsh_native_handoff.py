@@ -11,6 +11,7 @@ from cc_remote.protocol import AnswerQuestion, NewSession, Query, SwitchSession
 from cc_remote.wrapper.dsh_client import DshDesktop, TESTED_DSH_VERSION
 from cc_remote.wrapper.dsh_pair import verify_handoff
 from cc_remote.wrapper.dsh_handoff import DshHandoff
+from deploy.install_dsh_handoff import SetupError, idle, profiles
 from tests.dsh_native import isolated_host, REPO
 from tests.dsh_native_shared import wait
 from tests.test_multisession import _mk_machine
@@ -18,13 +19,13 @@ from tests.test_multisession import _mk_machine
 
 def prepare(base, installation, plugin):
     root = base / plugin
-    root.mkdir()
+    root.mkdir(mode=0o700)
     (root / "user").mkdir()
     (root / "home").mkdir()
     (root / "home/sessions").symlink_to(base / "sessions", target_is_directory=True)
     (root / "node_modules").symlink_to(installation / "node_modules", target_is_directory=True)
     shutil.copyfile(REPO / "tests/fixtures/dsh/scripted-adapter.mjs", root / "scripted-adapter.mjs")
-    (root / "patch.yml").write_text(f"""- id: session-query-sqlite
+    original = f"""- id: session-query-sqlite
   config:
     path: ':memory:'
     openAt: first-search
@@ -34,12 +35,19 @@ def prepare(base, installation, plugin):
   disabled: true
 - insert:
     - id: cc-remote-metadata
-      name: {REPO}/integrations/dsh/{plugin}.mjs
-      config:
-        socket: {root}/dsh.sock
+      name: {REPO}/integrations/dsh/cc-remote.mjs
     - id: offline-model
       name: {root}/scripted-adapter.mjs
-""")
+"""
+    # Exercise the same generated layers as an upgrade from standalone Web.
+    sockets = {"socket": str(base / "desktop-shared/dsh.sock"),
+               "handoff_socket": str(base / "web-handoff/dsh.sock")}
+    native = [shutil.which("node"), installation / "node_modules/.bin/dsh"]
+    result = profiles(native, original, [original], "", REPO / "integrations/dsh", sockets)
+    again = profiles(native, result["desktop"], [original], "", REPO / "integrations/dsh", sockets)
+    assert result == again
+    text = result["desktop"] if plugin == "desktop-shared" else original + result["web"]
+    (root / "patch.yml").write_text(text)
     return root
 
 
@@ -104,6 +112,7 @@ async def exercise(installation, base):
                 await client.rpc("session/selectModel", {"request": {
                     "sessionId": native, "provider": "deepseek-official", "model": "deepseek-flash"}})
                 await desktop_prompt(client, native, "desktop")
+                await idle(client.connection)
                 await wrapper._handle(SwitchSession(session_id=key, engine="dsh", client_id="phone"))
                 ctx = wrapper.sessions[key]
                 await wait(lambda: ctx.sdk.connected)
@@ -148,6 +157,12 @@ async def exercise(installation, base):
                 await completed(web, held.key, "question")
                 await wait(lambda: rt.owner(held.key) is rt.desktop and held.sdk.connected)
                 assert rt.owner(job.key) is rt.web
+                try:
+                    await idle(web.connection)
+                except SetupError:
+                    print("PASS installer refused to restart Web with a live job", flush=True)
+                else:
+                    raise AssertionError("running Web job did not block the installer")
                 await web.rpc("job/kill", {"request": {"sessionId": job.sdk.native_id, "jobId": jid}})
                 await wait(lambda: rt.owner(job.key) is rt.desktop and job.sdk.connected)
                 assert not await rt.web.client.ownership()

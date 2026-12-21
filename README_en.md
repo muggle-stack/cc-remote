@@ -78,7 +78,7 @@ default palette. It supports native commands, Skills,
 questions and approvals, steering/queueing, Goals, subagents, jobs and artifact
 previews. On macOS, [Desktop sharing](docs/dsh-integration.md#desktop-sharing)
 lets both clients work in the same conversation. When Desktop quits,
-remote writes pause unless you configure [automatic handoff](docs/dsh-integration.md#automatic-handoff)
+remote writes pause unless you configure [automatic handoff](docs/dsh-integration.md#installer-managed-handoff)
 to a separate Web Host. The [Web Host](docs/dsh-integration.md#standalone-web-host)
 can also run independently without Desktop. DSH retains model authentication. Connecting does
 not automatically upgrade or migrate existing DSH data.

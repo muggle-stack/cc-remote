@@ -381,6 +381,15 @@ def recover(root: Path, identity: str) -> str:
         if snapshot.parent != root / "rollback-data":
             raise ValueError("snapshot escapes managed rollback data")
         restore_snapshot(snapshot)
+        # An interrupted macOS opt-in may have switched the separate Web job
+        # before switching the Wrapper. Use the exact release that wrote it.
+        dsh = snapshot / "dsh-handoff"
+        if (sys.platform == "darwin" and row.get("role") == "wrapper"
+                and (dsh / "changes.json").is_file()):
+            release = Path(value["release"])
+            subprocess.run([str(release / ".venv/bin/python"), "-IB", str(release / "deploy/install_dsh_handoff.py"),
+                            "--wrapper-plist", row["service_file"], "--backup", str(dsh), "--restore"],
+                           check=True, timeout=120, pass_fds=(int(os.environ[LOCK_FD_ENV]),))
     backup = Path(row["backup"])
     files = read_json(backup / "files.json", root.stat().st_uid, limit=1024 * 1024)
     # Configuration restoration follows exactly the installer-owned inventory.

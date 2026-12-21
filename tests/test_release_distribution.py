@@ -208,6 +208,7 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         assert f"{prefix}/deploy/setup-vps.sh" in members
         assert f"{prefix}/deploy/Caddyfile.insecure" in members
         assert f"{prefix}/deploy/install-wrapper.sh" not in members
+        assert not any("/deploy/dsh-cli/" in name for name in members)
         assert f"{prefix}/requirements-wrapper.lock" not in members
     else:
         assert not any("/web/" in name for name in members)
@@ -225,6 +226,12 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         assert f"{prefix}/deploy/install_claude_service.py" in members
         assert f"{prefix}/deploy/claude_service_upgrade.py" in members
         assert f"{prefix}/deploy/install_gemini_service.py" in members
+        assert f"{prefix}/deploy/install_dsh_handoff.py" in members
+        for filename in ("dsh_cli.py", "dsh-cli/package.json", "dsh-cli/package-lock.json"):
+            assert f"{prefix}/deploy/{filename}" in members
+        assert f"{prefix}/deploy/dsh_profiles.cjs" in members
+        for plugin in ("web-handoff", "desktop-shared", "cc-remote"):
+            assert f"{prefix}/integrations/dsh/{plugin}.mjs" in members
         assert f"{prefix}/deploy/check_codex_readiness.py" in members
         assert f"{prefix}/deploy/check_codex_lifetime.py" in members
         assert f"{prefix}/deploy/adopt_wrapper.py" in members
@@ -361,7 +368,7 @@ def test_release_bootstrap_verifies_before_invoking_role_installer(
     marker, _ = _bootstrap_fixture(tmp_path)
     script = ROOT / "deploy" / "install.sh"
     result = subprocess.run(
-        [str(script), "wrapper", "--relay", "https://example.test", "--pair", "fixture-code"],
+        [str(script), "wrapper", "--relay", "https://example.test", "--pair", "fixture-code", "--dsh-handoff"],
         env={
             **os.environ,
             "CC_REMOTE_RELEASE_BASE_URL": tmp_path.as_uri(),
@@ -376,6 +383,7 @@ def test_release_bootstrap_verifies_before_invoking_role_installer(
     assert marker.is_file()
     assert "https://example.test" in marker.read_text()
     assert "fixture-code" in marker.read_text()
+    assert "--dsh-handoff" in marker.read_text().splitlines()
 
 
 def test_local_preview_checks_both_packages_match_before_starting(tmp_path, monkeypatch):

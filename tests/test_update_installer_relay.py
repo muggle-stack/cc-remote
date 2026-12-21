@@ -91,7 +91,7 @@ def test_real_installer_block_runs_new_bundle_preflight_before_local_stop(tmp_pa
     settings = {"previous": str(previous), "relay": "", "appdir": str(root),
                 "target": str(target), "target_user": "service-user", "system": "darwin",
                 "service_label": "org.example.wrapper", "relay_ssh": "", "allow_protocol_change": "0",
-                "adopt_root": ""}
+                "adopt_root": "", "dsh_handoff": "0"}
     marker = tmp_path / "local-service-stopped"
     # A v4.0.1 caller has no new CLI flags or coordination environment marker.
     harness = "set -euo pipefail\n" + "\n".join(

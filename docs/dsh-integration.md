@@ -88,7 +88,9 @@ than emulated by writing native files.
 
 ## Local setup
 
-Install DSH separately. Use Node 24.22.3 or newer within 24.x for both pins.
+On macOS, [installer-managed handoff](#installer-managed-handoff) can provision
+the Web Host and its dependencies. For manual setup, install DSH separately.
+Use Node 24.22.3 or newer within 24.x for both pins.
 The newer DSH package specifies `^24.22.3 || >=26.13.1`. The Web build and
 offline probes use Node 24.
 Do not point migration experiments at an existing DSH home. DSH still owns its
@@ -99,6 +101,74 @@ you do not need Desktop. [Desktop sharing](#desktop-sharing) uses the official
 app's own Host. [Automatic handoff](#automatic-handoff) adds an independent
 Web Host for use while Desktop is closed. DSH permits just one writer per
 session, even when idle.
+
+### Installer-managed handoff
+
+On macOS, run the [Wrapper installer](installation_en.md#3-connect-the-computer-running-codex-or-claude)
+with `--dsh-handoff` or accept the first interactive pairing prompt when DSH
+is detected. Enter `n` to skip it and retain a manual setup. Unattended installs
+skip DSH unless explicitly requested. Native sign-in, sessions and Desktop
+remain under the desktop user's control. The official side chat plugin is a
+separate choice.
+
+For a new Web service the installer probes the npm CLI `0.3.0-rc.4`, its required
+modules and Node.js on PATH. If the probe fails (including when `dsh` launches
+Desktop), it prepares a private runtime under `dsh-handoff/`. This uses the
+official Node.js 24.23.0 macOS archive from nodejs.org with a pinned SHA-256
+and `npm ci --ignore-scripts` with the shipped lock and registry.npmjs.org
+tarball integrity checks. Failed downloads leave the existing configuration
+intact. A validated runtime can be reused after rollback. No global install or
+shell changes are needed.
+
+The installer recognizes a same-user
+cc-remote Web LaunchAgent with an explicit Node and DSH entry, `--profile web`,
+optional absolute `--patch` files, and `--host 127.0.0.1 --port PORT --no-open`.
+A running service must have its matching local Wrapper pairing and private
+stdout log for rollback. Multiple candidates, unknown ownership, conflicting
+manual sockets, incompatible versions and active work leave the setup unchanged.
+For other layouts use the manual instructions below.
+
+Both profiles must use the same native home, user and session store. Check
+model access, permissions and presets in each profile. The installer appends a
+Web overlay after existing patches and merges the Desktop profile only when a
+compatible app is installed in Applications. Without Desktop, Web works alone.
+Rerun the opt-in after installing Desktop later. An already running Desktop
+loads its sharing plugin on the next full quit and reopen. The Wrapper uses
+the Web Host in the meantime. See [handoff behavior](#automatic-handoff).
+
+The private Wrapper state directory holds `dsh-handoff/` with versioned plugin
+copies and local sockets. The installer writes `dsh-service.json` only after
+the Web ownership and API probes succeed. A running Desktop plugin must also
+pass the API probe. These checks never send model messages. Ordinary Wrapper
+updates retain this binding without restarting Web. Explicit socket environment
+settings take precedence as a pair.
+
+For a custom activation, run the helper as the desktop user. Prepare dependencies
+before stopping the Wrapper. Run the second command inside the normal activation
+transaction with the Wrapper stopped. Pass the actual Wrapper plist and an
+unused private backup directory.
+
+```sh
+"$release/.venv/bin/python" -IB "$release/deploy/install_dsh_handoff.py" \
+  --wrapper-plist "$wrapper_plist" --prepare
+# After the regular Wrapper stop barrier
+"$release/.venv/bin/python" -IB "$release/deploy/install_dsh_handoff.py" \
+  --wrapper-plist "$wrapper_plist" --backup "$backup"
+```
+
+Use `--check` with just `--wrapper-plist` for a read-only connection check.
+The standard installer restores the DSH backup if activation fails. To undo a
+custom activation, let work finish, quit Desktop, stop the Wrapper normally and
+repeat the helper command with the original backup and `--restore`. Concurrent
+profile changes stop automatic rollback. On rollback of a running legacy Web
+job, the helper verifies the fresh launch token from newly appended private
+stdout and refreshes the original local control pairing. Do not share the log
+or the backup. The helper never restarts the Wrapper on its own.
+
+For an offline install, repeat-install and rollback check, run
+`python -m tests.dsh_native_install --installation /absolute/path/to/dsh-install`
+on macOS with Node 24. The test uses a disposable home, real local Web
+processes, a scripted model and a substitute for launchd.
 
 ### Standalone Web Host
 
@@ -196,7 +266,8 @@ resumes. Reconcile uncertain outcomes in the native session before retrying.
 
 ### Automatic handoff
 
-This opt-in mode requires two local DSH 0.3.0-rc.4 Hosts on macOS and one
+For the manual equivalent of [installer-managed handoff](#installer-managed-handoff),
+use two local DSH 0.3.0-rc.4 Hosts on macOS and one
 Wrapper running under the same user. Desktop keeps its normal window and quit
 behavior. The Wrapper does not launch, quit, update or patch the Desktop app.
 A separate Web service must already be running to continue work after a quit.
