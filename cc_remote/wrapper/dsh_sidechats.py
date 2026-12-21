@@ -14,7 +14,36 @@ from cc_remote.protocol import BtwClosed, BtwOpened, BtwSessionInfo, DshItem, Ef
 from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION, DshError, native_session_id, wire_session_id
 
 PLUGIN = "@deepseek-ai/dsh-client-ui-sidechat"
-UNAVAILABLE = "侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。"
+BLOCKERS = {
+    "missing_owner": "无法确认侧聊所属账号，请重新登录。",
+    "missing_parent": f"请先选择主会话。侧聊需要 DSH {TESTED_DSH_VERSION} 和已启用的官方侧聊插件。",
+    "version": f"请先将 DSH 更新到 {TESTED_DSH_VERSION}，再启用官方侧聊插件。",
+    "plugin_missing": "请在当前 DSH 的插件管理中添加官方侧聊插件。",
+    "plugin_disabled": "请在当前 DSH 的插件管理中启用官方侧聊插件。",
+    "plugin_inactive": "官方侧聊插件尚未就绪，请检查 DSH 插件运行状态。",
+}
+
+
+class SidechatUnavailable(DshError):
+    """Keep the existing wire code for older clients."""
+
+    def __init__(self, blocker):
+        super().__init__("sidechat_unavailable", BLOCKERS[blocker])
+        self.blocker = blocker
+
+
+def open_diagnostic(exc):
+    # Don't log arbitrary Host codes or details. Only emit known classifications.
+    if isinstance(exc, SidechatUnavailable):
+        return "preflight", exc.blocker
+    if exc.code in {"sidechat_empty", "sidechat_invalid", "sidechat_save", "uncertain_mutation"}:
+        return "fork", exc.code
+    if exc.code in {"sidechat_limit", "session_limit", "sidechat_owner", "sidechat_nested",
+                    "sidechat_index", "invalid_session", "private_session", "sidechat_unavailable"}:
+        return "preflight", exc.code
+    if exc.code in {"disconnected", "not_configured", "auth_required", "auth_expired", "unavailable"}:
+        return "connection", exc.code
+    return "open", "unconfirmed" if exc.outcome_unknown else "host_error"
 
 
 def permits(cmd, row):
@@ -106,13 +135,23 @@ class DshSidechats:
         return {**snapshot, "records": records,
                 "hasMore": bool(snapshot.get("hasMore") and records and records[0]["event"]["seq"] > row["cut"] + 1)}
 
-    async def available(self):
+    async def blocker(self):
         client = self.runtime.client
         if await client.host_version() != TESTED_DSH_VERSION:
-            return False
+            return "version"
         plugins = await client.rpc("pluginManager/listPlugins")
-        return isinstance(plugins, list) and any(isinstance(p, dict) and p.get("moduleName") == PLUGIN and p.get("enabled") is True
-                   and p.get("fiberPhase") == "active" for p in plugins)
+        if not isinstance(plugins, list):
+            return "plugin_inactive"
+        matches = [p for p in plugins if isinstance(p, dict) and p.get("moduleName") == PLUGIN]
+        if not matches:
+            return "plugin_missing"
+        enabled = [p for p in matches if p.get("enabled") is True]
+        if not enabled:
+            return "plugin_disabled"
+        return None if any(p.get("fiberPhase") == "active" for p in enabled) else "plugin_inactive"
+
+    async def available(self):
+        return await self.blocker() is None
 
     def matches(self, sid, item):
         """Only this Wrapper's exact side fork may bypass the native-side filter."""
@@ -124,8 +163,11 @@ class DshSidechats:
     async def directory(self, cmd):
         # Requester-only. Never adopt the Host's other side conversations.
         owner = cmd.owner_id or cmd.client_id
-        if not owner or not cmd.client_id or not await self.available():
+        if not owner or not cmd.client_id:
             return []
+        blocker = await self.blocker()
+        if blocker:
+            return [DshItem(id="sidechat", state="unavailable", data={"reason": blocker})]
         items = [DshItem(id="sidechat", state="available", data={"native": True})]
         saved = {sid: row for sid, row in self.check().items() if row.get("native")
                  and row["parent"] == cmd.sid and row["owner"] == owner and row.get("closed")}
@@ -157,12 +199,15 @@ class DshSidechats:
     async def open(self, cmd):
         machine, runtime = self.runtime.machine, self.runtime
         owner = cmd.owner_id or cmd.client_id
-        if not owner or not cmd.client_id or not cmd.sid:
-            raise DshError("sidechat_unavailable", UNAVAILABLE)
+        if not owner or not cmd.client_id:
+            raise SidechatUnavailable("missing_owner")
+        if not cmd.sid:
+            raise SidechatUnavailable("missing_parent")
         async with self.lock:
             rows = self.check()
-            if not await self.available():
-                raise DshError("sidechat_unavailable", UNAVAILABLE)
+            blocker = await self.blocker()
+            if blocker:
+                raise SidechatUnavailable(blocker)
             saved = rows.get(cmd.sid)
             if saved and (not saved.get("native") or saved["owner"] != owner):
                 raise DshError("sidechat_owner", "无法打开此侧聊。")
@@ -171,6 +216,8 @@ class DshSidechats:
             await runtime.ensure_unarchived(parent)
             if not saved or saved.get("closed"):
                 owner_limit = max(0, min(8, machine.cfg.max_concurrent_sessions - 1))
+                if not owner_limit:
+                    raise DshError("sidechat_limit", "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。")
                 if sum(r["owner"] == owner and not r.get("closed") for r in rows.values()) >= owner_limit:
                     raise DshError("sidechat_limit", "打开的侧聊已达上限，请先关闭其他侧聊。")
             if saved:

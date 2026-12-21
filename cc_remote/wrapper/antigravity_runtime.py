@@ -391,7 +391,8 @@ class AntigravityRuntime:
         if cmd.type == "list_sessions":
             await self.send(SessionList(engine=_ENGINE, sessions=[], request_id=cmd.cmd_id, **target))
         if cmd.type == "open_btw":
-            return await self.machine._send_btw_error(cmd, "gemini_unsupported", str(exc))
+            return await self.machine._send_btw_error(cmd, "gemini_unsupported", str(exc),
+                                                      engine="antigravity", stage="preflight", reason="unsupported")
         code = exc.code
         if code not in {ERR_BUSY, ERR_BAD_PROMPT, ERR_NOT_STEERABLE}:
             code = "gemini_" + code

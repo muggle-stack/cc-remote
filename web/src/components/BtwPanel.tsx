@@ -579,7 +579,7 @@ export function BtwPanel(props: Props) {
           <Icon name="chevrons-right" />
         </button>
       </div>
-      {isDsh && p.openingError && <div role="alert" className="dsh-side-error">
+      {p.openingError && <div role="alert" className="btw-open-error">
         <span>{p.openingError}</span>
         <button className="iconbtn" aria-label="关闭侧聊提示" onClick={p.onDismissOpeningError}>
           <Icon name="close" size={14} />
@@ -632,6 +632,7 @@ export function BtwPanel(props: Props) {
               {isDsh ? <DshWhale size={18} /> : <span className="thinking"><span/><span/><span/></span>}
               {" "}正在打开侧边对话…
             </div>
+          : !p.sid && p.openingError ? null
           : (p.rt?.replaying || p.rt?.loading) && !p.rt?.btwReplayView
             ? <div className="btw-empty" role="status" aria-live="polite">
                 {isDsh ? <DshWhale size={18} /> : <span className="thinking"><span/><span/><span/></span>}

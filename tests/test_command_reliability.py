@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -655,6 +656,51 @@ def test_open_btw_missing_parent_error_is_correlated_targeted_and_replayed():
         )
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "reason"), [(1, "no_side_slots"), (2, "owner_limit")])
+async def test_codex_btw_preflight_logs_only_reason_once(monkeypatch, limit, reason):
+    machine, transport = _mk_machine()
+    machine.cfg.max_concurrent_sessions = limit
+    parent = _mk_ctx("private-parent", "private-parent")
+    parent.engine = "codex"
+    machine.sessions[parent.key] = parent
+    if limit > 1:
+        other = _mk_ctx("private-child")
+        other.btw, other.owner_client_id = True, "private-owner"
+        machine.sessions[other.key] = other
+    logger = Mock()
+    monkeypatch.setattr(machine_module, "log", logger)
+    command = OpenBtw(sid=parent.key, client_id="private-client", owner_id="private-owner",
+                      cmd_id="private-command", request_id="private-request")
+    await machine._process_command(command)
+    await machine._process_command(command)
+    errors = [m for m in transport.sent if isinstance(m, Error)]
+    assert len(errors) == 2 and all(e.code == "busy" and e.to == "private-client" for e in errors)
+    logger.warning.assert_called_once_with(
+        "side chat open failed", engine="codex", stage="preflight", reason=reason)
+
+
+@pytest.mark.asyncio
+async def test_codex_btw_fork_failure_redacts_provider_exception(monkeypatch):
+    machine, transport = _mk_machine()
+    parent = _mk_ctx("private-parent", "private-parent")
+    parent.engine = "codex"
+    parent.sdk = SimpleNamespace(approval="never", approval_policy="never",
+                                 permission_profile=None, web_search_override=None, web_search="cached")
+    machine.sessions[parent.key] = parent
+    provider = SimpleNamespace(connect=AsyncMock(side_effect=RuntimeError("secret-prompt /private/path")),
+                               disconnect=AsyncMock())
+    monkeypatch.setattr(machine_module, "CodexHandle", lambda *a, **kw: provider)
+    logger = Mock()
+    monkeypatch.setattr(machine_module, "log", logger)
+    await machine._handle(OpenBtw(sid=parent.key, client_id="private-client", request_id="private-request"))
+    provider.disconnect.assert_awaited_once()
+    logger.warning.assert_called_once_with(
+        "side chat open failed", engine="codex", stage="fork", reason="connect_failed")
+    assert "secret-prompt" not in str(logger.mock_calls) + str(transport.sent)
+    logger.exception.assert_not_called()
 
 
 def test_ownerless_open_btw_fails_closed_without_broadcast():

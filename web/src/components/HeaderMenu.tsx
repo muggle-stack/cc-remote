@@ -26,6 +26,7 @@ interface Props {
   onNotificationMode: (mode: NotificationMode) => Promise<boolean>;
   onOpenUsageActivity: () => void;
   onOpenBtw?: () => void;
+  dshSidechatProblem?: string;
   onOpenPins?: () => void;
   turnNavigationStatus?: string;
   onRetryTurnNavigation?: () => void;
@@ -65,6 +66,7 @@ export function HeaderMenu({
   onNotificationMode,
   onOpenUsageActivity,
   onOpenBtw,
+  dshSidechatProblem,
   onOpenPins,
   turnNavigationStatus,
   onRetryTurnNavigation,
@@ -183,9 +185,11 @@ export function HeaderMenu({
             {page === "main" ? (
               <div className="header-menu-items">
                 {engine === "dsh" && !onOpenBtw && <button type="button" className="header-menu-item"
-                  disabled aria-label="侧边聊天暂不可用" title={DSH_SIDECHAT_UNAVAILABLE}>
+                  disabled aria-label="侧边聊天暂不可用" title={dshSidechatProblem ?? DSH_SIDECHAT_UNAVAILABLE}>
                   <SideChatIcon size={18} />
-                  <b>侧边聊天 · 暂不可用</b>
+                  <span><b>侧边聊天 · 暂不可用</b>
+                    <small>{dshSidechatProblem ?? DSH_SIDECHAT_UNAVAILABLE}</small>
+                  </span>
                 </button>}
                 {onOpenBtw && <button ref={firstRef} type="button"
                   className="header-menu-item" aria-label="打开侧边聊天" onClick={() => {

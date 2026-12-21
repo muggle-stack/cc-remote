@@ -39,7 +39,7 @@ from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.session_ctx import ActiveTurnBinding, SessionContext
 from cc_remote.wrapper.dsh_features import DshFeatures
 from cc_remote.wrapper.dsh_changes import DshChanges
-from cc_remote.wrapper.dsh_sidechats import DshSidechats, permits as permits_sidechat
+from cc_remote.wrapper.dsh_sidechats import DshSidechats, open_diagnostic, permits as permits_sidechat
 from cc_remote.wrapper.dsh_mutations import DshMutationJournal, digest
 
 _ARTIFACT_READS = frozenset({"get_session_artifacts", "get_session_artifact_preview"})
@@ -279,7 +279,9 @@ class DshRuntime:
     async def error(self, cmd, exc):
         sid = getattr(cmd, "session_id", None) or getattr(cmd, "sid", None)
         if cmd.type == "open_btw":
-            return await self.machine._send_btw_error(cmd, "dsh_" + exc.code, str(exc))
+            stage, reason = open_diagnostic(exc)
+            return await self.machine._send_btw_error(cmd, "dsh_" + exc.code, str(exc),
+                                                      engine="dsh", stage=stage, reason=reason)
         if (cmd.type == "act_dsh_goal" or (cmd.type == "set_dsh_control" and cmd.kind == "command")) and cmd.cmd_id:
             msg = DshCommandResult(sid=sid, request_id=cmd.cmd_id,
                 status="unknown" if exc.outcome_unknown else "error", text=str(exc), to=cmd.client_id)

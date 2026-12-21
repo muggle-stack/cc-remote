@@ -84,7 +84,7 @@ const BackgroundTaskControl = lazy(() => import("./components/BackgroundTaskCont
 import type { QueuedQueryEditor } from "./components/QueuedQueryDialog";
 import { HeaderFeedback } from "./components/HeaderFeedback";
 import { headerConnectionPhase, isHeaderNotice } from "./header-feedback";
-import { presentCommandProblem } from "./problem-presentation";
+import { presentCommandProblem, presentSidechatOpenProblem } from "./problem-presentation";
 import { sessionControlNeedsCwd } from "./session-control-ui";
 const LoginForm = lazy(() => import("./components/LoginForm").then(m => ({ default: m.LoginForm })));
 import {
@@ -1296,7 +1296,7 @@ export default function App() {
   const focusedSession = state.sessions.find(
     (session) => session.session_id === focusedSid);
   const archivedBrowse = focusedSession?.tag === "archived";
-  const dshSides = useDshSidechats(dshApi, JSON.stringify([pinAccount, machineId, space]),
+  const { available: dshSides, problem: dshSidechatProblem } = useDshSidechats(dshApi, JSON.stringify([pinAccount, machineId, space]),
     authed && engine === "dsh" && !archivedBrowse ? visibleParentSid : null,
     state.btwRevision, state.connState === "connected" && state.wrapperOnline);
   const btwPanelKey = visibleParentSid && (!isCodeOnlyEngine(engine) || dshSides)
@@ -4021,11 +4021,8 @@ export default function App() {
             if (!matches) return; // obsolete /btw failure; keep any newer spinner
             pendingBtwByParentRef.current.delete(parentSid);
             btwRequestParentsRef.current.delete(msg.request_id);
-            if (msg.code.startsWith("dsh_")) {
-              setBtwOpeningFor(parentSid, presentCommandProblem(msg));
-              return;
-            }
-            setBtwOpeningFor(parentSid, false);
+            setBtwOpeningFor(parentSid, presentSidechatOpenProblem(msg));
+            return;
           }
           if (msg.type === "session_forked") {
             const pendingMessageFork = pendingSessionForkRef.current;
@@ -6880,7 +6877,7 @@ export default function App() {
     if (!btwPanelKey || !parentSid || pendingBtwByParentRef.current.has(parentSid)) return false;
     const requestId = wsRef.current?.sendOpenBtw(restoreSid ?? parentSid) ?? null;
     if (!requestId) {
-      setBtwOpeningFor(parentSid, false);
+      setBtwOpeningFor(parentSid, "侧聊请求未发送，请检查连接后重试。");
       return false;
     }
     pendingBtwByParentRef.current.set(parentSid, { requestId, space, input });
@@ -7451,6 +7448,7 @@ export default function App() {
             } : undefined}
             onOpenUsageActivity={openUsageActivity}
             onOpenBtw={btwPanelKey && !archivedBrowse ? () => openBtw() : undefined}
+            dshSidechatProblem={dshSidechatProblem}
             onOpenPins={pinPanelScope ? openPinnedTurns : undefined}
             turnNavigationStatus={turnNavigationStatus}
             onRetryTurnNavigation={appearance.turnNavigation && navigationArchive.failed
@@ -7954,6 +7952,7 @@ export default function App() {
           })}
           onContext={requestContext}
           onOpenBtw={btwPanelKey && !archivedBrowse ? input => openBtw(false, engine === "dsh", input) : undefined}
+          dshSidechatProblem={dshSidechatProblem}
           onDiff={() => getDiff("")}
           onPreview={previewMarkdown}
           onOpenFiles={openFiles}
