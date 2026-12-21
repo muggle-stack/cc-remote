@@ -685,6 +685,212 @@ function blockIdentity(block: Block): string {
       : `process:${block.item_id}`;
 }
 
+function isSettledReplayTool(block: Block): block is ToolBlock {
+  return block.kind === "tool" && !!block.tool_use_id && !block.background
+    && block.done && block.result?.is_error === false
+    && (block.result.exit_code == null || block.result.exit_code === 0)
+    && (block.result.status == null || block.result.status === "succeeded");
+}
+
+/** A reconnect can start at tool_use, after the binding and even the
+ * assistant envelope. TurnEnd closes the real user row. The separate tool
+ * row then gets a synthetic lost-terminal error from idle History. */
+function codexToolReplayCandidate(turns: Turn[], source: TurnIdentity) {
+  const replay = turns.at(-1);
+  if (!replay || turns.length < 2 || !isIdleHistoryRestartOrphan(replay)
+      || replay.terminalSource !== "idle_history_recovery" || nativeTaskIdentity(replay)
+      || replay.continuation || replay.timedTask || replay.sourceThreadId
+      || replay.sessionMessages?.length || replay.fileChanges || replay.tokenUsage
+      || replay.detailProjection?.segments.length || replay.liveSpillBlocks?.length || replay.liveBlocksSpilled
+      || !replay.blocks.every(isSettledReplayTool)
+      || replay.blocks[0].message_id !== replay.id) return;
+  const owners = turns.filter(turn => sharesExactTurnAlias(turn, source));
+  const [owner] = owners;
+  if (owners.length !== 1 || owner === replay || !owner.done || owner.error || owner.interrupted
+      || !nativeTaskIdentity(owner)
+      || !(owner.prompt || owner.images?.length || owner.imageRefs?.length || owner.files?.length)
+      || !owner.blocks.some(b => isFinalTextBlock(b) && b.done && b.text.trim()
+        && b.delivery !== "async" && !b.background)) {
+    return;
+  }
+  const calls = replay.blocks;
+  const ids = new Set(calls.map(b => b.tool_use_id));
+  if (ids.size !== calls.length || replay.detailProjection?.blocks.some(
+    b => !isSettledReplayTool(b) || !ids.has(b.tool_use_id))) return;
+  for (const other of turns) {
+    if (other === replay || other === owner) continue;
+    if (exactTurnAliases(other).has(replay.id) || [other.blocks, other.liveSpillBlocks,
+      other.detailProjection?.blocks].some(blocks =>
+      blocks?.some(b => b.kind === "tool" && ids.has(b.tool_use_id)))) return;
+  }
+  return { owner, calls, ids, replay };
+}
+
+/** Keep unverified data in the runtime, but don't paint a synthetic failure
+ * during the automatic read. On mismatch or read failure it stays visible. */
+export function pendingCodexToolReplay(turns: Turn[], newestId: string | null): string | undefined {
+  const candidate = newestId && codexToolReplayCandidate(turns, { id: newestId });
+  if (!candidate) return;
+  const { owner, replay } = candidate;
+  if (!owner.detailError && (owner.detailRestorePending || (owner.detailLoading
+      && owner.detailAutoLoad === false && owner.detailRetryDirection === "initial"))) return replay.id;
+}
+
+/** A summary normally omits tool ids. Ask for just the canonical newest
+ * detail page and retain the suffix until every call has a unique owner.
+ * The live envelope id can differ from the one in the native transcript. */
+export function reconcileCodexToolReplay(
+  turns: Turn[], source: Turn, requestDetail = false,
+): Turn[] {
+  const candidate = codexToolReplayCandidate(turns, source);
+  if (!candidate || source.error || source.interrupted) return turns;
+  const { owner, calls, ids } = candidate;
+  if (nativeTaskIdentity(source) && nativeTaskIdentity(source) !== nativeTaskIdentity(owner)) return turns;
+  const projection = owner.detailProjection;
+  const installed = !!projection?.segments.length && !projection.liveSnapshot;
+  if (requestDetail && installed) {
+    // Rendered blocks can include a provisional live tail. Require both
+    // halves of each call in the retained native pages themselves.
+    const uses = new Set<string>(), results = new Set<string>();
+    for (const segment of projection.segments) {
+      for (const event of segment.events) {
+        if (event.type !== "tool_use" && event.type !== "tool_result") continue;
+        if (!ids.has(event.tool_use_id)) continue;
+        const seen = event.type === "tool_use" ? uses : results;
+        if (seen.has(event.tool_use_id) || event.background
+            || (event.type === "tool_result" && event.is_error)) return turns;
+        seen.add(event.tool_use_id);
+      }
+    }
+    if (uses.size !== ids.size || results.size !== ids.size) return turns;
+  }
+  const blocks = requestDetail && installed ? projection.blocks : source.blocks;
+  const tools = new Map<string, ToolBlock>();
+  for (const block of blocks) {
+    if (block.kind !== "tool" || !ids.has(block.tool_use_id)) continue;
+    if (tools.has(block.tool_use_id) || !isSettledReplayTool(block)) return turns;
+    tools.set(block.tool_use_id, block);
+  }
+  if (tools.size !== ids.size) {
+    if (!requestDetail || installed || !hasDeferredTurnDetail(source)
+        || owner.detailLoading || owner.detailRestorePending || owner.detailLoaded
+        || owner.detailError || owner.detailResetPending) return turns;
+    return turns.map(turn => turn === owner ? { ...turn, detailRestorePending: true } : turn);
+  }
+  for (const block of calls) {
+    const original = tools.get(block.tool_use_id)!;
+    if (original.tool !== block.tool || (original.parent_id ?? null) !== (block.parent_id ?? null)
+        || (original.result?.duration_ms != null && block.result?.duration_ms != null
+          && original.result.duration_ms !== block.result.duration_ms)) return turns;
+  }
+  return turns.slice(0, -1);
+}
+
+function isCodexModerationMarker(block: Block, task: string): boolean {
+  return block.kind === "process" && block.processKind === "safety"
+    && block.turn_id === task && block.item_id === `moderation:${task}`;
+}
+
+/** A Codex moderation snapshot can be the first frame left in the replay
+ * ring. Until the user binding arrives, its task id is a local row key, not
+ * a GetTurnDetail cursor. A real steer or autonomous turn has its own anchor. */
+function isCodexModerationReplay(turn: Turn): boolean {
+  return isUnownedReplayTurn(turn) && !nativeTaskIdentity(turn)
+    && !turn.done && !turn.error && !turn.interrupted && !turn.continuation
+    && !turn.timedTask && !turn.sourceThreadId && !turn.sessionMessages?.length
+    && !turn.fileChanges && !turn.detailProjection && !turn.liveSpillBlocks?.length
+    && turn.blocks.some(block => isCodexModerationMarker(block, turn.id));
+}
+
+/** A short summary may omit the entire cached prefix. Retry the proof against
+ * each accepted detail window, never against a union of unrelated live rows. */
+export function reconcileCodexModerationReplay(
+  turns: Turn[], source: Turn, activeOwnerId?: string | null,
+): Turn[] {
+  if (turns.length < 2) return turns;
+  const owners = turns.filter(turn => sharesExactTurnAlias(turn, source));
+  if (owners.length !== 1) return turns;
+  const [owner] = owners;
+  const task = nativeTaskIdentity(owner);
+  if (!task || task === activeOwnerId || task === owner.id
+      || !(owner.prompt || owner.images?.length || owner.imageRefs?.length || owner.files?.length)
+      || (nativeTaskIdentity(source) && nativeTaskIdentity(source) !== task)) return turns;
+  const replays = turns.filter(turn => turn.id === task);
+  if (replays.length !== 1 || !isCodexModerationReplay(replays[0])) return turns;
+  const [replay] = replays;
+
+  // A native task may span several steers. Require a unique source item for
+  // every block except the live-only moderation marker. Missing, conflicting
+  // or partial evidence must leave the original row intact.
+  const markerId = `process:moderation:${task}`;
+  const keys = new Set(replay.blocks.map(blockIdentity));
+  if (keys.size < 2 || keys.size !== replay.blocks.length) return turns;
+  const proof = new Map(source.blocks.map(block => [blockIdentity(block), block]));
+  if (proof.size !== source.blocks.length) return turns;
+  for (const block of replay.blocks) {
+    const key = blockIdentity(block);
+    if (block.background || isFinalTextBlock(block)
+        || (block.kind === "text" && (block.delivery || block.questions?.length))
+        || (block.kind === "process" && block.turn_id && block.turn_id !== task)) return turns;
+    if (key === markerId) continue;
+    const original = proof.get(key);
+    if (!original || original.background || isFinalTextBlock(original)
+        || (original.kind === "text" && (original.delivery || original.questions?.length))
+        || (original.kind === "process" && original.turn_id && original.turn_id !== task)
+        || (block.done && !original.done)) return turns;
+    if (block.kind === "tool") {
+      if (original.kind !== "tool" || original.tool !== block.tool) return turns;
+      // IndexedDB clips output to its remaining byte budget. Only structured
+      // status, never a comparison of clipped text, can disprove the match.
+      if (block.result && original.result?.is_error !== block.result.is_error) return turns;
+      if (block.result?.exit_code != null && original.result?.exit_code != null
+          && block.result.exit_code !== original.result.exit_code) return turns;
+    }
+  }
+  for (const other of turns) {
+    if (other === replay || other === owner) continue;
+    if (exactTurnAliases(other).has(task) || [other.blocks, other.liveSpillBlocks,
+      other.detailProjection?.blocks].some(blocks =>
+      blocks?.some(block => keys.has(blockIdentity(block))))) return turns;
+  }
+
+  // Keep the live-only marker before its first proven source item. The normal
+  // detail installer rebases the live chronology around that shared anchor.
+  const marker = replay.blocks.find(block => blockIdentity(block) === markerId)!;
+  const present = new Set([...owner.blocks, ...(owner.liveSpillBlocks ?? []),
+    ...(owner.detailProjection?.blocks ?? [])].map(blockIdentity));
+  let retained = owner;
+  if (!present.has(markerId)) {
+    const anchor = source.blocks.find(block => keys.has(blockIdentity(block))
+      && blockIdentity(block) !== markerId)!;
+    const anchorId = blockIdentity(anchor);
+    const blocks = [...owner.blocks];
+    const index = blocks.findIndex(block => blockIdentity(block) === anchorId);
+    blocks.splice(Math.max(0, index), 0, { ...marker, liveOrder: undefined },
+      ...(present.has(anchorId) ? [] : [cloneDetailBlock(anchor)]));
+    retained = { ...owner, blocks };
+  }
+  return turns.filter(turn => turn !== replay).map(turn => turn === owner ? retained : turn);
+}
+
+/** Repair an already duplicated instant paint without promoting cached
+ * content to server detail. A lone replay has no valid cursor of its own. */
+export function restoreCodexReplayCache(turns: Turn[]): Turn[] {
+  let restored = turns;
+  for (const replay of turns) {
+    if (!isCodexModerationReplay(replay)) continue;
+    const owners = restored.filter(turn => nativeTaskIdentity(turn) === replay.id
+      && (turn.historyTurnId || turn.clientMsgId));
+    if (owners.length === 1) restored = reconcileCodexModerationReplay(restored, owners[0]);
+    if (restored.includes(replay)) {
+      restored = restored.map(turn => turn === replay ? {
+        ...turn, detailEventCount: undefined, detailLoaded: undefined, detailRestorePending: false,
+      } : turn);
+    }
+  }
+  return restored;
+}
+
 /** A live snapshot can predate every tool in a subsequently closed Codex
  * segment. Keep the rendered blocks, but let opening the disclosure read
  * the settled page. The count is only a freshness hint for a live snapshot:
@@ -1774,8 +1980,15 @@ export function installAuthoritativeTurnDetailPage(
   // already received on the live stream. Keep the bounded live row while its
   // native turn is open; rendering merges it with detail by item identity.
   // A later completed detail read can retire this provisional tail.
-  const liveCandidates = summary.done && !preserveLiveTail ? [] : summary.blocks.filter(
-    (block) => !isFinalTextBlock(block));
+  // The native transcript never includes Codex's live moderation check.
+  // Keep that exact task marker in the rendered timeline after completion,
+  // without retaining the provisional calls that proved its ownership.
+  const task = nativeTaskIdentity(summary);
+  const liveCandidates = summary.blocks.filter(block => {
+    if (!summary.done || preserveLiveTail) return !isFinalTextBlock(block);
+    return !!task && isCodexModerationMarker(block, task) && !block.background
+      && !processBlocks.some(item => blockIdentity(item) === blockIdentity(block));
+  });
   const liveIds = new Set(liveCandidates.map(blockIdentity));
   const liveProcess = mergeBlocks(
     processBlocks, liveCandidates, false, false, false, "combine",

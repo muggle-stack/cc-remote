@@ -50,6 +50,7 @@ import {
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
   mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
+  reconcileCodexModerationReplay, reconcileCodexToolReplay, restoreCodexReplayCache,
   reconcileSteeredToolReplay, revalidateClosedDetail,
   restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
   restoreTurnInterruptionCauses,
@@ -3595,16 +3596,19 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             rt.historyGeneration = cacheGeneration;
           }
           if (action.turns.length) {
-            replaceWithBoundedTurns(rt, cloneTurns(action.turns).map((turn) => (
+            const cached = cloneTurns(action.turns).map((turn) => {
               // Cache paint has no current lifecycle authority. Keep native
               // text and Plans open until the first accepted History page
               // says whether the enclosing task is still running.
-              finishCompletedTurnChildren(turn, true),
-              !turn.forkPointId && turn.codexTurnId
+              finishCompletedTurnChildren(turn, true);
+              return !turn.forkPointId && turn.codexTurnId
                 ? { ...turn, forkPointId: turn.codexTurnId }
-                : turn
-            )));
-            rt.hydratedCacheTurnIds = action.turns.map((turn) => turn.id);
+                : turn;
+            });
+            const codex = state.sessions.some(session =>
+              session.session_id === action.sid && session.engine === "codex");
+            replaceWithBoundedTurns(rt, codex ? restoreCodexReplayCache(cached) : cached);
+            rt.hydratedCacheTurnIds = rt.turns.map((turn) => turn.id);
           }
         } else if (rt.turns.length > 0
             && action.revision != null
@@ -4926,6 +4930,13 @@ function reduceEvent(
           base.turns.filter((turn) => observedIds.has(turn.id)),
         );
       }
+      if (isCodexHistory && e.authoritative && !e.before && e.newest_id) {
+        const head = built.turns.find(turn => turn.id === e.newest_id);
+        if (head) turns = reconcileCodexModerationReplay(turns, head, base.liveOwner?.turnId);
+        if (head && settledCodexHistory && !e.error && e.live_seq != null && !base.replaying) {
+          turns = reconcileCodexToolReplay(turns, head, e.detail === "summary");
+        }
+      }
       // Codex can compact between accepting a browser query and flushing that
       // query back into the bounded History page. Live replay then contains an
       // exact bound user row plus a promptless compaction continuation row.
@@ -5438,7 +5449,22 @@ function reduceEvent(
       const codexDetail = ownership?.engine === "codex"
         || state.sessions.some(s => s.session_id === sid && s.engine === "codex");
       return patch(state, sid, (rt) => {
-        rt.turns = rt.turns.map((turn) => {
+        let rows = codexDetail && e.authoritative === true
+          ? reconcileCodexModerationReplay(rt.turns, detailed, rt.liveOwner?.turnId)
+          : rt.turns;
+        if (codexDetail && e.authoritative === true && rt.state === "idle"
+            && !rt.mirroredRunning && !rt.replaying && !rt.historyInvalidated
+            && e.turn_id === rt.historyNewestId && rt.lastNarrativeSeq <= rt.historyLiveSeq
+            && rt.lastLifecycleSeq <= rt.historyLiveSeq) {
+          rows = reconcileCodexToolReplay(rows, detailed);
+        }
+        const repairedReplay = rows !== rt.turns;
+        if (repairedReplay) {
+          rt.liveDetailTurnIds = remapTurnProvenanceIds(rt.liveDetailTurnIds, rt.turns, rows);
+          rt.hydratedCacheTurnIds = rt.hydratedCacheTurnIds.filter(id =>
+            rows.some(turn => turn.id === id));
+        }
+        rt.turns = rows.map((turn) => {
           if (turn.id !== e.turn_id
               && canonicalTurnId(turn) !== e.turn_id) return turn;
           const refreshAfterInFlight =
@@ -5485,7 +5511,7 @@ function reduceEvent(
             next.detailRestorePending = true;
             next.detailRestoreIncomplete = true;
           }
-          return next;
+          return repairedReplay ? withLimitedTurnBlocks(next) : next;
         });
         if (codexDetail && target.done && e.authoritative === true) {
           rt.turns = reconcileSteeredToolReplay(rt.turns, detailed);

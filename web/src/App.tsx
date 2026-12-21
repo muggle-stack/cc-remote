@@ -225,6 +225,7 @@ import {
   type HistoryRequestKey,
 } from "./history-requests";
 import type { HistoryPagePrefetch } from "./history-prefetch";
+import { pendingCodexToolReplay } from "./history-merge";
 import { RecoverableReadCoordinator } from "./recoverable-read";
 import { InlineImageAssetCache } from "./inline-image-assets";
 import { HistoryImageAssetCache } from "./history-image-assets";
@@ -1598,6 +1599,11 @@ export default function App() {
     oldestId: completeTurns[0]?.id ?? null,
   } : archiveTurns && !baseHistoryView.browsing
     ? { ...baseHistoryView, turns: archiveTurns } : baseHistoryView;
+  const verifyingReplay = activeDeviceOnline && settledCodex && !rt.historyInvalidated
+    && !historyView.browsing && !historyView.recovering
+    ? pendingCodexToolReplay(rt.turns, rt.historyNewestId) : undefined;
+  const chatTurns = useMemo(() => verifyingReplay && historyView.turns.at(-1)?.id === verifyingReplay
+    ? historyView.turns.slice(0, -1) : historyView.turns, [historyView.turns, verifyingReplay]);
   const chatReadingMemory = useChatReadingMemory(
     activeScopeKey, focusedSid, rt, state.historyBrowse, dispatch,
     !state.newChat && !isHistoryRecoveryPending(state.historyRecovery, focusedSid), authed,
@@ -7525,7 +7531,7 @@ export default function App() {
             <Suspense fallback={<div className="thread" />}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
               ref={pinnedChatRef}
               {...chatReadingMemory}
-              sid={focusedSid} machineId={machineId} turns={historyView.turns}
+              sid={focusedSid} machineId={machineId} turns={chatTurns}
               completeArchive={!!completeTurns && !navigationArchive.restoring}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationKey,
