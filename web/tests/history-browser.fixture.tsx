@@ -2931,6 +2931,7 @@ function ArtifactPreviewFixture({ kind }: {
   const blockedCss = "https://cc-remote-preview-test.invalid";
   const mixedCss = new URLSearchParams(location.search).has("mixed-css");
   const documentAttributes = new URLSearchParams(location.search).has("document-attributes");
+  const icon = btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>');
   const htmlAttributes = documentAttributes
     ? ' lang="zh-CN" dir="rtl" class="report" data-theme="light" data-engine="codex" data-label="布局 &quot;示例&quot; &amp; 属性" style="--report-inset:11px"'
     : "";
@@ -2972,12 +2973,17 @@ function ArtifactPreviewFixture({ kind }: {
       content: `<!doctype html><html${htmlAttributes}><head>
         <style>#head-style { color: rgb(12, 34, 56); }</style>
         ${documentAttributes ? `<style id="document-style">
+          @supports (mask-mode:alpha) and (mask-image:url('')) {
+            #masked-icon { width:16px; height:16px; background:currentColor; }
+          }
           html.report[data-engine="codex"] body.report-page[data-mode="compact"] .report-section {
             .nested-label { color: rgb(23, 45, 67); }
           }
         </style>` : ""}
         ${mixedCss ? `<style id="mixed-css">
           @import "${blockedCss}/style.css";
+          @supports (mask-image:url("${blockedCss}/feature.svg")) { .feature { display:block } }
+          @supports (mask-image:url('')) { .feature { mask-image:url("${blockedCss}/external.svg") } }
           @media (min-width: 1px) {
             #mixed-style {
               --panel-image: url("${cssImage}");
@@ -2991,6 +2997,7 @@ function ArtifactPreviewFixture({ kind }: {
           }
         </style>` : ""}
         </head><body${bodyAttributes}><div id="head-style">head css retained</div>
+        ${documentAttributes ? `<div id="masked-icon" style="mask-image:url('data:image/svg+xml;base64,${icon}')"></div>` : ""}
         ${documentAttributes ? `<div class="report-section"><span class="nested-label">Nested CSS</span></div>` : ""}
         ${mixedCss ? `<div id="mixed-style">CSS grid</div>
           <div id="mixed-inline" style="padding:12px; list-style-image:url(${blockedCss}/bullet.png);

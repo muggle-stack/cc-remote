@@ -25,6 +25,18 @@ test.beforeEach(async ({ page }) => {
   expect(status).toBe(200);
 });
 
+test("Bridge preserves authored root theme and inline mask probes without copying handlers", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^宽页面缩放测试/ }).click();
+  const frame = page.frameLocator(".viewer-stage iframe");
+  await expect(frame.locator("h1")).toHaveCSS("color", "rgb(107, 165, 255)");
+  await expect(frame.locator("html")).toHaveAttribute("dir", "ltr");
+  await expect(frame.locator("html")).not.toHaveAttribute("onload");
+  await expect(frame.locator("body")).not.toHaveAttribute("data-root-handler");
+  await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
+});
+
 test("HTML page zoom fits wide content and preserves controls and retained state", async ({ page }, info) => {
   await page.getByRole("button", { name: "打开远程预览" }).click();
   await page.getByRole("button", { name: /^宽页面缩放测试/ }).click();
