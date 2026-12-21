@@ -731,7 +731,15 @@ test("DSH whale shimmers during work, rests on completion and replays on demand"
   const working = page.locator(".turn-working .dsh-whale-motion");
   await expect(working).toBeVisible();
   await expect(page.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
-  await expect(page.locator(".dsh-shimmer-sweep")).toHaveCSS("animation-name", "dsh-shimmer-sweep");
+  const shimmer = page.locator(".turn-working .dsh-shimmer");
+  await expect(shimmer).toHaveCount(1);
+  await expect(shimmer.locator("*")).toHaveCount(0);
+  await expect(shimmer).toHaveCSS("animation-name", "dsh-shimmer-sweep");
+  await expect(shimmer).toHaveCSS("background-clip", "text");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(shimmer).toHaveCSS("animation-name", "none");
+  await expect(shimmer).not.toHaveCSS("color", "rgba(0, 0, 0, 0)");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(working).toHaveCSS("mask-image", /dsh-whale.*png/);
   // An unsupported or missing mask still has a visible DOM box.
   const frame = await working.screenshot();

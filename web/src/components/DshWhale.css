@@ -18,16 +18,19 @@
   margin:14px 0 0; padding:14px 0; }
 .turn-working .dsh-whale + .turn-working-tx { font-size:14px; line-height:1.56; color:var(--accent-text); }
 .dsh-running-time { font-size:12px; font-variant-numeric:tabular-nums; color:var(--dim); }
-.dsh-shimmer { display:inline-grid; position:relative; white-space:nowrap; overflow:clip; }
-.dsh-shimmer-sweep { position:absolute; inset:0; overflow:hidden; color:#f7fcff;
-  pointer-events:none; user-select:none;
-  mask-image:linear-gradient(105deg,transparent,black 40% 60%,transparent);
-  transform:translateX(-100%); animation:dsh-shimmer-sweep 1.5s steps(48,end) .3s infinite; }
-:root[data-theme="light"] .dsh-shimmer-sweep { color:#78b9ff; }
-.dsh-shimmer-sweep::after { content:attr(data-text); display:block; transform:translateX(100%);
-  animation:dsh-shimmer-text 1.5s steps(48,end) .3s infinite; }
-@keyframes dsh-shimmer-sweep { 0%{transform:translateX(-100%)} 66.6667%,100%{transform:translateX(100%)} }
-@keyframes dsh-shimmer-text { 0%{transform:translateX(100%)} 66.6667%,100%{transform:translateX(-100%)} }
-@media (prefers-reduced-motion:reduce),(forced-colors:active){
-  .dsh-shimmer-sweep { display:none; animation:none; }
+.dsh-shimmer { display:inline-block; white-space:nowrap; color:var(--accent-text); }
+/* Move the highlight across one set of glyphs. Two independently composited
+   copies of the text can drift apart when animation frames are dropped. */
+@supports (background-clip:text) or (-webkit-background-clip:text) {
+  @media (prefers-reduced-motion:no-preference) and (forced-colors:none) {
+    .dsh-shimmer {
+      --dsh-shine:#f7fcff;
+      background:linear-gradient(105deg,var(--accent-text) 34%,var(--dsh-shine) 47% 53%,var(--accent-text) 66%)
+        100% 0 / 300% 100% no-repeat;
+      -webkit-background-clip:text; background-clip:text; color:transparent;
+      animation:dsh-shimmer-sweep 1.5s steps(48,end) .3s infinite;
+    }
+    :root[data-theme="light"] .dsh-shimmer { --dsh-shine:#78b9ff; }
+  }
 }
+@keyframes dsh-shimmer-sweep { 0%{background-position:100% 0} 66.6667%,100%{background-position:0 0} }
