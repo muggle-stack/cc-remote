@@ -11216,6 +11216,64 @@ test("side chat scope scrolls an eighth tab into view when opened", async ({ pag
   expect(await strip.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
 });
 
+test("side chat scope retains a safe opening error until dismissed or retried", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 881 });
+  const relay = await mockRightPanelRelay(page, { visible: true, retained: false, engine: "codex" });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  const add = panel.getByRole("button", { name: "新建侧边对话", exact: true });
+  const alert = panel.getByRole("alert");
+  const requests = () => relay.commands.filter((c) => c.type === "open_btw");
+  const start = async (count: number) => {
+    await add.click();
+    await expect.poll(() => requests().length).toBe(count);
+    await expect(alert).toHaveCount(0);
+    await expect(panel).toContainText("正在打开侧边对话");
+    return String(requests()[count - 1].request_id);
+  };
+  await expect(panel).toContainText("暂无侧边对话");
+  const first = await start(1);
+  relay.emit({ type: "error", sid: "layout-parent", code: "busy", request_id: first,
+    message: "你的侧聊已达到设备设置的上限（0 个），请关闭一个后再新建。" });
+  await expect(alert).toContainText("MAX_CONCURRENT_SESSIONS");
+  await expect(panel).not.toContainText("暂无侧边对话");
+  await expect(page.getByText("操作未完成", { exact: true })).toHaveCount(0);
+  const second = await start(2);
+  relay.emit({ type: "error", sid: "layout-parent", code: "internal", request_id: second,
+    message: "private-provider-diagnostic" });
+  await expect(alert).toContainText("未能打开侧聊");
+  await expect(page.locator("body")).not.toContainText("private-provider-diagnostic");
+  await panel.getByRole("button", { name: "关闭侧聊提示" }).click();
+  await expect(panel).toContainText("暂无侧边对话");
+  const third = await start(3);
+  relay.emit({ type: "btw_opened", sid: "btw-layout-child",
+    btw_sid: "btw-layout-child", parent_sid: "layout-parent", engine: "codex",
+    created_at: 1, revision: 2, request_id: third });
+  await expect(panel.locator(".btw-chat-tab")).toHaveCount(1);
+  await expect(alert).toHaveCount(0);
+});
+
+test("side chat scope keeps delayed opening errors with the originating parent", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 881 });
+  const relay = await mockRightPanelRelay(page, { visible: true, retained: false, secondParent: true });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await panel.getByRole("button", { name: "新建侧边对话", exact: true }).click();
+  const requests = () => relay.commands.filter((c) => c.type === "open_btw");
+  await expect.poll(() => requests().length).toBe(1);
+  await page.keyboard.press("Control+b");
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect(panel).toHaveCount(0);
+  await page.keyboard.press("Control+Shift+k");
+  await expect.poll(() => requests().length).toBe(2);
+  relay.emit({ type: "error", sid: "layout-parent", code: "not_running",
+    message: "private-diagnostic", request_id: String(requests()[0].request_id) });
+  await expect(panel).toContainText("正在打开侧边对话");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await page.getByText("Layout parent", { exact: true }).click();
+  await expect(panel.getByRole("alert")).toContainText("主会话尚未加载");
+});
+
 test("side chat scope keeps late fork creation and sibling visibility with the originating parent", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 881 });
   const relay = await mockRightPanelRelay(page, {

@@ -184,8 +184,48 @@ export function presentTurnProblem(error: Pick<ErrorMsg, "code" | "message">): s
   return "本次回复未完成，请重试。";
 }
 
+export const DSH_SIDECHAT_BLOCKERS = new Map([
+  ["missing_owner", "无法确认侧聊所属账号，请重新登录。"],
+  ["missing_parent", "请先选择主会话。侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。"],
+  ["version", "请先将 DSH 更新到 0.3.0-rc.4，再启用官方侧聊插件。"],
+  ["plugin_missing", "请在当前 DSH 的插件管理中添加官方侧聊插件。"],
+  ["plugin_disabled", "请在当前 DSH 的插件管理中启用官方侧聊插件。"],
+  ["plugin_inactive", "官方侧聊插件尚未就绪，请检查 DSH 插件运行状态。"],
+]);
+
+const NO_SIDECHAT_SLOTS = "设备只允许一个会话。请将 MAX_CONCURRENT_SESSIONS 调至至少 2，再打开侧聊。";
+
+// Rejections from older Wrappers share generic command codes. Only recognize
+// known messages here, never render an arbitrary diagnostic from a provider.
+export function presentSidechatOpenProblem(error: Pick<ErrorMsg, "code" | "message">): string {
+  const { code, message } = error;
+  if (isUpdateMaintenance(error)) return UPDATE_MAINTENANCE_MESSAGE;
+  if (code === "dsh_sidechat_limit" && message === "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。")
+    return NO_SIDECHAT_SLOTS;
+  if (code === "busy") {
+    const limit = /^你的侧聊已达到设备设置的上限（([0-8]) 个），请关闭一个后再新建。$/.exec(message);
+    if (limit) return limit[1] === "0"
+      ? NO_SIDECHAT_SLOTS
+      : `已打开 ${limit[1]} 个侧聊，已达上限。请先关闭一个侧聊。`;
+    if (message === "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。")
+      return "设备的会话已满，请关闭一个侧聊或等待其他会话结束。";
+    if (message === "临时侧边会话已满，请稍后重试。") return message;
+    return "设备暂时无法新建侧聊，请稍后重试。";
+  }
+  if (code === "not_running") return message === "侧边对话在打开完成前已经关闭，请重试。"
+    ? message : "主会话尚未加载，请重新进入该会话后再打开侧聊。";
+  if (code === "internal" && message === "这个会话还没有上下文,先发一条消息再开 btw")
+    return "先在主会话发送一条消息，再打开侧聊。";
+  if (code === "auth") return "当前会话或账号无法创建侧聊，请核对账号和会话权限。";
+  if (code === "cc_crash") return message === CODEX_PROVIDER_MISMATCH
+    ? message : "侧聊启动失败，请检查设备上的模型服务后重试。";
+  if (code === "dsh_uncertain_mutation") return "尚未确认侧聊是否创建成功，请先刷新查看。";
+  return presentCommandProblem(error, "未能打开侧聊，请稍后重试。");
+}
+
 export function presentCommandProblem(
   error: Pick<ErrorMsg, "code" | "message">,
+  fallback = "操作未完成，请稍后重试。",
 ): string {
   if (isUpdateMaintenance(error)) return UPDATE_MAINTENANCE_MESSAGE;
   if (error.code === "agent_not_running") return "子代理已结束或状态已变化，请重新查看后台任务。";
@@ -219,7 +259,8 @@ export function presentCommandProblem(
     case "dsh_sidechat_empty":
       return "先在主会话发送一条消息，再打开侧聊。";
     case "dsh_sidechat_unavailable":
-      return "请确认设备已启用 DSH 官方侧聊插件。";
+      return [...DSH_SIDECHAT_BLOCKERS.values()].find(text => text === error.message)
+        ?? "侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。";
     case "dsh_sidechat_open":
     case "dsh_sidechat_invalid":
     case "dsh_sidechat_save":
@@ -282,7 +323,7 @@ export function presentCommandProblem(
     case "steer_outcome_unknown":
       return "引导已发出，尚未确认是否生效。请先查看后续结果。";
     default:
-      return "操作未完成，请稍后重试。";
+      return fallback;
   }
 }
 

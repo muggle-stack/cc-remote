@@ -491,6 +491,7 @@ export function parseSlash(input: string): { slash: string; args: string } | nul
  * must never accidentally become model prompts just because a session is new. */
 export function routeComposerInput(
   input: string, engine?: string, surface: CommandSurface = "code", dshSidechat = false,
+  dshSidechatProblem = DSH_SIDECHAT_UNAVAILABLE,
 ): { kind: "empty" } | { kind: "blocked"; message: string }
   | { kind: "client"; slash: string; args: string }
   | { kind: "prompt"; prompt: string } {
@@ -498,7 +499,7 @@ export function routeComposerInput(
   if (raw === "/") return { kind: "empty" };
   const parsed = parseSlash(raw);
   if (engine === "dsh" && !dshSidechat && (parsed?.slash === "btw" || parsed?.slash === "side")) {
-    return { kind: "blocked", message: DSH_SIDECHAT_UNAVAILABLE };
+    return { kind: "blocked", message: dshSidechatProblem };
   }
   if (surface === "work" && parsed && isKnownCodeOnlySlash(parsed.slash, engine)) {
     return { kind: "blocked", message: `/${parsed.slash} 是 Code 指令，请切换到 Code 使用` };

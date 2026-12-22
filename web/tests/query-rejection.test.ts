@@ -10,7 +10,18 @@ const harness = await createServer({
 });
 
 try {
-  const { presentCommandProblem, presentTurnProblem } = await harness.ssrLoadModule("/src/problem-presentation.ts");
+  const { presentCommandProblem, presentSidechatOpenProblem, presentTurnProblem } =
+    await harness.ssrLoadModule("/src/problem-presentation.ts");
+  for (const code of ["busy", "not_running", "internal", "cc_crash", "auth", "dsh_sidechat_unavailable", "unknown"]) {
+    const problem = presentSidechatOpenProblem({ code, message: "private-provider-diagnostic" });
+    assert.ok(problem && !problem.includes("private-provider-diagnostic"));
+  }
+  assert.match(presentSidechatOpenProblem({ code: "internal", message: "这个会话还没有上下文,先发一条消息再开 btw" }),
+    /先在主会话发送一条消息/);
+  assert.match(presentSidechatOpenProblem({ code: "busy", message: "你的侧聊已达到设备设置的上限（3 个），请关闭一个后再新建。" }),
+    /已打开 3 个侧聊/);
+  assert.match(presentSidechatOpenProblem({ code: "dsh_sidechat_limit", message: "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。" }),
+    /至少 2/);
   const providerMismatch = "当前模型服务商与此会话保存的服务商不同，本次未发送。"
     + "历史仍可查看；请切回原服务商继续，或使用分支功能在当前服务商下创建新会话。";
   assert.equal(presentCommandProblem({ code: "cc_crash", message: providerMismatch }), providerMismatch);

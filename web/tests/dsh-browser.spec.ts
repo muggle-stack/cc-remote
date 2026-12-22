@@ -46,7 +46,7 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false, sidechatBlocker = "" } = {}) {
   const commands: Record<string, unknown>[] = [];
   const models = dualProviders ? ["deepseek-official", "deepseek-account"].flatMap(provider => [
     { id: `dsh:${provider}:deepseek-flash`, display_name: "DeepSeek-V4.1-Flash", efforts: ["off", "low"] },
@@ -142,7 +142,8 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       }
       if (cmd.type === "read_dsh" && cmd.kind === "plugins" && cmd.query === "sidechats") {
         emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, available: true,
-          items: sidechat ? [{ id: "sidechat", state: "available", data: { native: true } },
+          items: sidechatBlocker ? [{ id: "sidechat", state: "unavailable", data: { reason: sidechatBlocker } }]
+            : sidechat ? [{ id: "sidechat", state: "available", data: { native: true } },
             ...(sideSaved ? [{ id: "dsh@side", sid: "dsh@side", state: "saved", title: "更新入口" }] : [])] : [] });
         emit({ type: "command_ack", client_id: cmd.client_id, cmd_id: cmd.cmd_id });
         return;
@@ -2710,6 +2711,28 @@ test("DSH side chat keyboard shortcut and alias are local actions", async ({ pag
   expect(relay.commands.filter(c => c.type === "open_btw").map(c => c.sid)).toEqual([sid]);
   expect(relay.commands.some(c => c.type === "query" || c.type === "set_dsh_control")).toBe(false);
 });
+
+for (const [reason, text] of [
+  ["version", "0.3.0-rc.4"], ["plugin_missing", "添加官方侧聊插件"],
+  ["plugin_disabled", "启用官方侧聊插件"], ["plugin_inactive", "插件尚未就绪"],
+]) {
+  test(`DSH side chat explains ${reason} without opening a fork`, async ({ page }) => {
+    const relay = await openDsh(page, { features: true, sidechatBlocker: reason });
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    const item = page.getByRole("button", { name: "侧边聊天暂不可用", exact: true });
+    await expect(item).toBeDisabled();
+    await expect(item.locator("small")).toBeVisible();
+    await expect(item).toContainText(text);
+    const explanation = await item.locator("small").innerText();
+    await page.keyboard.press("Escape");
+    const composer = page.locator(".composer textarea");
+    await composer.fill("/btw 保留这条草稿");
+    await composer.press("Enter");
+    await expect(page.getByText(explanation, { exact: true })).toBeVisible();
+    await expect(composer).toHaveValue("/btw 保留这条草稿");
+    expect(relay.commands.some(c => c.type === "open_btw")).toBe(false);
+  });
+}
 
 test("DSH side chat entry points stay disabled without changing drafts or creating sessions", async ({ page }, info) => {
   const relay = await openDsh(page, { features: true, commandSuccess: true });

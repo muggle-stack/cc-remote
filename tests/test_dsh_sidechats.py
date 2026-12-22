@@ -1,10 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from cc_remote.protocol import CloseBtw, GetContext, ListSessions, OpenBtw, Query, ReadDsh, SetDshControl, SyncBtw
-from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
+from cc_remote.wrapper import machine as machine_module
+from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION, DshError
 from cc_remote.wrapper.dsh_sidechats import PLUGIN, DshSidechats
 from cc_remote.wrapper.dsh_stream import model_id
 from tests.test_dsh_runtime import setup_runtime
@@ -12,7 +13,7 @@ from tests.test_dsh_runtime import setup_runtime
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_sid", [True, False])
-async def test_legacy_sidechat_open_never_forks(tmp_path, explicit_sid):
+async def test_legacy_sidechat_open_never_forks(tmp_path, explicit_sid, monkeypatch):
     machine, transport, runtime, client = setup_runtime()
     runtime.sidechats.path = tmp_path / "sides.json"
     if not explicit_sid:
@@ -20,15 +21,57 @@ async def test_legacy_sidechat_open_never_forks(tmp_path, explicit_sid):
         machine.focused_sid = "dsh@root"
     client.calls.clear()
     transport.sent.clear()
+    log = Mock()
+    monkeypatch.setattr(machine_module, "log", log)
     result = await machine._handle(OpenBtw(
         sid="dsh@root" if explicit_sid else None,
         client_id="browser", owner_id="owner", request_id="open"))
     assert result.type == "error" and result.code == "dsh_sidechat_unavailable"
     assert result.request_id == "open" and result.to == "browser"
     assert result.owner_id == "owner" and "官方侧聊插件" in result.message
+    assert TESTED_DSH_VERSION in result.message
+    # A missing explicit parent must fail before probing the Host.
+    log.warning.assert_called_once_with("side chat open failed", engine="dsh", stage="preflight",
+                                        reason="version" if explicit_sid else "missing_parent")
     assert not any(c[0].endswith("/fork") for c in client.calls)
     assert not runtime.sidechats.path.exists()
     assert not any(ctx.btw for ctx in machine.sessions.values())
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("plugins", "reason"), [
+    (None, "version"),
+    ([], "plugin_missing"),
+    ([{"moduleName": PLUGIN, "enabled": False}], "plugin_disabled"),
+    ([{"moduleName": PLUGIN, "enabled": True, "fiberPhase": "failed"}], "plugin_inactive"),
+])
+async def test_unavailable_directory_reports_only_the_capability_reason(plugins, reason):
+    machine, _, runtime, client = setup_runtime()
+    if plugins is not None:
+        client.host_version = AsyncMock(return_value=TESTED_DSH_VERSION)
+    client.rpc = AsyncMock(return_value=plugins)
+    reply = await machine._handle(ReadDsh(cmd_id="status", sid="dsh@root", kind="plugins",
+                                          query="sidechats", client_id="web", owner_id="owner"))
+    assert reply.to == "web" and len(reply.items) == 1
+    item = reply.items[0]
+    assert item.id == "sidechat" and item.state == "unavailable" and item.data == {"reason": reason}
+    assert not item.sid
+    if plugins is None:
+        client.rpc.assert_not_awaited()
+    else:
+        client.rpc.assert_awaited_once_with("pluginManager/listPlugins")
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_sidechat_diagnostic_does_not_log_host_code_or_message(monkeypatch):
+    machine, _, runtime, _ = setup_runtime()
+    log = Mock()
+    monkeypatch.setattr(machine_module, "log", log)
+    await runtime.error(OpenBtw(sid="dsh@root", request_id="private-id", client_id="private-client"),
+                        DshError("private-code", "private diagnostic"))
+    log.warning.assert_called_once_with("side chat open failed", engine="dsh", stage="open", reason="host_error")
     await runtime.close()
 
 
@@ -72,6 +115,16 @@ def with_plugin(tmp_path, *, archived=False, origin="side"):
         return await rpc(endpoint, args)
     client.rpc = call
     return machine, transport, runtime, client
+
+
+@pytest.mark.asyncio
+async def test_only_one_session_allowed_suggests_configuration_not_closing_a_sidechat(tmp_path):
+    machine, _, runtime, client = with_plugin(tmp_path)
+    machine.cfg.max_concurrent_sessions = 1
+    event = await machine._handle(OpenBtw(sid="dsh@root", client_id="web", request_id="no-slot"))
+    assert event.code == "dsh_sidechat_limit" and "MAX_CONCURRENT_SESSIONS" in event.message
+    assert not any(endpoint == "sidechat/fork" for endpoint, _ in client.calls)
+    await runtime.close()
 
 
 @pytest.mark.asyncio

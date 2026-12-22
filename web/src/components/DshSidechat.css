@@ -33,10 +33,6 @@
 .dsh-sidechat .btw-input-card { border-radius: 20px; background: var(--surface); }
 .dsh-sidechat .btw-controls { font-size: 12px; padding: 10px 6px 3px; }
 .dsh-sidechat .btw-body[hidden], .dsh-sidechat .btw-composer[hidden] { display: none; }
-.dsh-side-error {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; padding: 4px 14px; color: var(--text); font-size: 13px;
-}
 .dsh-side-history {
   padding: 12px 16px;
   overflow-y: auto;

@@ -168,6 +168,7 @@ interface Props {
   onClear: () => void;
   onContext: () => void;
   onOpenBtw?: (input?: SidechatDraft) => boolean | void;
+  dshSidechatProblem?: string;
   onDiff?: () => void;
   onPreview?: (path: string) => void;
   onOpenFiles?: (path?: string) => void;
@@ -813,7 +814,7 @@ export function Composer(p: Props) {
 
   const send = (value = taRef.current?.value ?? input, mode: SendMode = "steer") => {
     if (locked || mediaUpload.isImporting()) return;
-    const route = routeComposerInput(value, p.engine, p.surface, !!p.onOpenBtw);
+    const route = routeComposerInput(value, p.engine, p.surface, !!p.onOpenBtw, p.dshSidechatProblem);
     if (route.kind === "blocked") { flash(route.message); return; }
     const raw = value.trim();
     const parsed = parseSlash(raw);

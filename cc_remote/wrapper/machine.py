@@ -1564,10 +1564,12 @@ _CODEX_CATALOG_PRIORITY = "_cc_remote_catalog_priority"
 class _BtwSpawnFailure(Exception):
     """Expected /btw rejection that must be correlated and ACKed."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, reason: str, stage: str = "preflight"):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.reason = reason
+        self.stage = stage
 
 
 class _SpawnFailure(Exception):
@@ -22610,12 +22612,16 @@ class WrapperMachine:
             ctx.announced_collaboration_mode = mode
             await self._emit(ctx, CollaborationMode(mode=mode))
 
-    async def _send_btw_error(self, cmd, code: str, message: str) -> Error:
+    async def _send_btw_error(self, cmd, code: str, message: str, *,
+                              engine: str, stage: str, reason: str) -> Error:
         """Send a one-request /btw rejection without polluting another session.
 
         The Error is returned so reliable-command dedupe can cache and replay the
         same terminal response if its first copy or ACK was lost.
         """
+        # Only local categories. Native diagnostics, user text, raw error codes
+        # and the private parent/child identities do not belong in this log.
+        log.warning("side chat open failed", engine=engine, stage=stage, reason=reason)
         client_id = getattr(cmd, "client_id", None)
         owner_id = (getattr(cmd, "owner_id", None)
                     or getattr(cmd, "client_id", None))
@@ -22629,20 +22635,18 @@ class WrapperMachine:
         )
         if client_id:
             await self.transport.send(error)
-        else:
-            # ``to=None`` is a relay broadcast. An ownerless request must never
-            # turn even a terminal /btw control response into a shared frame.
-            log.warning("dropping unroutable btw error", code=code)
         return error
 
     async def _handle_open_btw(self, cmd):
         if not getattr(cmd, "client_id", None):
             return await self._send_btw_error(
-                cmd, ERR_AUTH, "btw requires an authenticated owner")
+                cmd, ERR_AUTH, "btw requires an authenticated owner",
+                engine="unknown", stage="routing", reason="missing_owner")
         parent = self._ctx_for(getattr(cmd, "sid", None))
         if parent is None:
             return await self._send_btw_error(
-                cmd, ERR_NOT_RUNNING, "没有可 fork 的会话")
+                cmd, ERR_NOT_RUNNING, "没有可 fork 的会话",
+                engine="unknown", stage="routing", reason="parent_not_loaded")
         if parent.btw:  # never fork a fork — fork its parent instead
             parent = self._ctx_by_sid(parent.parent_sid or "") or parent
         try:
@@ -22651,7 +22655,8 @@ class WrapperMachine:
                 owner_client_id=(getattr(cmd, "owner_id", None)
                                  or getattr(cmd, "client_id", None)))
         except _BtwSpawnFailure as exc:
-            return await self._send_btw_error(cmd, exc.code, exc.message)
+            return await self._send_btw_error(cmd, exc.code, exc.message,
+                                              engine=parent.engine, stage=exc.stage, reason=exc.reason)
         cid = getattr(cmd, "client_id", None)
         owner_id = (getattr(cmd, "owner_id", None)
                     or getattr(cmd, "client_id", None))
@@ -22664,6 +22669,7 @@ class WrapperMachine:
                 return await self._send_btw_error(
                     cmd, ERR_NOT_RUNNING,
                     "侧边对话在打开完成前已经关闭，请重试。",
+                    engine=parent.engine, stage="publish", reason="child_closed",
                 )
             self._btw_revision += 1
             ev = BtwOpened(
@@ -40630,7 +40636,7 @@ class WrapperMachine:
         streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
         discarded on close. Its turns reuse the normal _run_turn path."""
         if not owner_client_id:
-            raise _BtwSpawnFailure(ERR_AUTH, "btw requires a bound client")
+            raise _BtwSpawnFailure(ERR_AUTH, "btw requires a bound client", reason="missing_owner")
         max_owner_forks = max(
             0, min(8, self.cfg.max_concurrent_sessions - 1))
         owner_forks = sum(
@@ -40642,6 +40648,7 @@ class WrapperMachine:
             raise _BtwSpawnFailure(
                 ERR_BUSY,
                 f"你的侧聊已达到设备设置的上限（{max_owner_forks} 个），请关闭一个后再新建。",
+                reason="owner_limit" if max_owner_forks else "no_side_slots",
             )
         pending_private_forks = sum(
             1 for resident in self.sessions.values()
@@ -40657,18 +40664,18 @@ class WrapperMachine:
                 or len(self._private_btw_sessions) - pending_private_ids
                     >= self.PRIVATE_BTW_RETIRED_CAP)):
             raise _BtwSpawnFailure(
-                ERR_BUSY, "临时侧边会话已满，请稍后重试。")
+                ERR_BUSY, "临时侧边会话已满，请稍后重试。", reason="private_limit")
         parent_id = parent.session_id
         if not parent_id:
             raise _BtwSpawnFailure(
-                ERR_INTERNAL, "这个会话还没有上下文,先发一条消息再开 btw")
+                ERR_INTERNAL, "这个会话还没有上下文,先发一条消息再开 btw", reason="empty_parent")
         engine = parent.engine
         parent_space = parent.space
         work_record = None
         if parent_space == "work":
             if not parent.work_id:
                 raise _BtwSpawnFailure(
-                    ERR_AUTH, "Work 会话注册信息不存在，无法打开 btw")
+                    ERR_AUTH, "Work 会话注册信息不存在，无法打开 btw", reason="work_unregistered")
             try:
                 if (engine == "claude"
                         and not self._claude_profiles.is_multi_profile):
@@ -40682,14 +40689,8 @@ class WrapperMachine:
                     parent.work_id,
                 )
             except Exception as exc:
-                log.warning(
-                    "Work btw registry lookup failed",
-                    engine=engine,
-                    work_id=parent.work_id,
-                    error_type=type(exc).__name__,
-                )
                 raise _BtwSpawnFailure(
-                    ERR_INTERNAL, "Work 会话状态无法确认，请稍后重试。") from exc
+                    ERR_INTERNAL, "Work 会话状态无法确认，请稍后重试。", reason="work_lookup") from exc
             if (
                 work_record is None
                 or work_record.session_id != parent_id
@@ -40699,7 +40700,7 @@ class WrapperMachine:
                     work_record.cwd)
             ):
                 raise _BtwSpawnFailure(
-                    ERR_AUTH, "Work 会话目录或账号归属不一致，已拒绝打开 btw")
+                    ERR_AUTH, "Work 会话目录或账号归属不一致，已拒绝打开 btw", reason="work_mismatch")
         codex_profile = (
             self._codex_profile_for_ctx(parent)
             if engine == "codex" else None
@@ -40716,6 +40717,7 @@ class WrapperMachine:
             raise _BtwSpawnFailure(
                 ERR_AUTH,
                 "当前 Claude 账号目录不存在或不可访问，无法打开 btw",
+                reason="profile_missing",
             )
         if (
             work_record is not None
@@ -40723,27 +40725,27 @@ class WrapperMachine:
             and work_record.claude_profile_id != claude_profile.id
         ):
             raise _BtwSpawnFailure(
-                ERR_AUTH, "Claude Work 会话不属于当前账号，已拒绝打开 btw")
+                ERR_AUTH, "Claude Work 会话不属于当前账号，已拒绝打开 btw", reason="profile_mismatch")
         if (
             work_record is not None
             and engine == "codex"
             and work_record.codex_profile_id != codex_profile.id
         ):
             raise _BtwSpawnFailure(
-                ERR_AUTH, "Codex Work 会话不属于当前账号，已拒绝打开 btw")
+                ERR_AUTH, "Codex Work 会话不属于当前账号，已拒绝打开 btw", reason="profile_mismatch")
         if engine != "codex":
             try:
                 await asyncio.to_thread(SdkHandle.preflight, self.cfg.claude_bin)
             except Exception as exc:
-                log.warning("Claude preflight failed for btw", error=str(exc))
                 raise _BtwSpawnFailure(
                     ERR_CC_CRASH,
                     _claude_preflight_user_message(exc),
+                    reason="cli_preflight",
                 ) from exc
         # btw counts toward the cap; evict an idle, non-focused, non-btw victim.
         if not await self._ensure_session_capacity():
             raise _BtwSpawnFailure(
-                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。")
+                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。", reason="session_limit")
         if engine == "codex":
             codex_handle_kwargs = {
                 "cwd": parent.cwd,
@@ -40780,13 +40782,8 @@ class WrapperMachine:
                         claude_profile),
                 )
             except Exception as exc:
-                log.warning(
-                    "Claude Work btw policy preparation failed",
-                    work_id=parent.work_id,
-                    error_type=type(exc).__name__,
-                )
                 raise _BtwSpawnFailure(
-                    ERR_INTERNAL, "Work 隔离策略无法建立，请稍后重试。") from exc
+                    ERR_INTERNAL, "Work 隔离策略无法建立，请稍后重试。", reason="work_policy") from exc
             sdk.permission_mode = getattr(
                 parent.sdk, "permission_mode", "acceptEdits")
         elif engine != "codex":
@@ -40880,8 +40877,10 @@ class WrapperMachine:
             except Exception as exc:
                 raise _BtwSpawnFailure(
                     ERR_INTERNAL, "侧边对话的私有状态暂时无法保存，请稍后重试。",
+                    reason="private_state",
                 ) from exc
             ctx.btw_reserved_id = ctx.sdk.fork_session_id = reserved_id
+        stage = "fork"
         try:
             connect_kwargs = {
                 "resume_id": parent_id, "cwd": parent.cwd, "fork": True,
@@ -40900,6 +40899,7 @@ class WrapperMachine:
                     ctx.sdk.model = inherited_model
                     connect_kwargs["model_override"] = inherited_model
             await ctx.sdk.connect(**connect_kwargs)
+            stage = "initialize"
             if engine == "codex":
                 native_thread_id = getattr(ctx.sdk, "thread_id", None)
                 if not isinstance(native_thread_id, str) or not native_thread_id:
@@ -40918,8 +40918,6 @@ class WrapperMachine:
                             # safe even if this repaint hint could not be sent.
                             log.warning(
                                 "Codex BTW catalog invalidation could not be sent",
-                                profile_id=ctx.codex_profile_id,
-                                thread_id=native_thread_id,
                                 space=catalog_space,
                                 error_type=type(exc).__name__,
                             )
@@ -40948,16 +40946,15 @@ class WrapperMachine:
                 log.warning("btw fork failure cleanup failed")
             await self._delete_claude_btw_transcripts(
                 ctx, retire=disconnected)
-            log.exception("btw fork initialization failed", error=str(e))
             raise _BtwSpawnFailure(
-                ERR_CC_CRASH, "临时侧边会话暂时无法打开，请稍后重试。"
+                ERR_CC_CRASH, "临时侧边会话暂时无法打开，请稍后重试。",
+                reason="connect_failed" if stage == "fork" else "setup_failed", stage=stage,
             ) from e
         key = f"btw-{uuid4().hex}"
         self.sessions[key] = ctx
         ctx.key = key
         ctx.btw_created_at = time.time()
-        log.info("btw fork spawned", parent=parent_id, key=key, engine=engine,
-                 fork_thread=getattr(ctx.sdk, "thread_id", None))
+        log.info("btw fork spawned", engine=engine)
         return ctx
 
     async def _load_history(self, ctx: SessionContext, session_id: Optional[str]) -> None:
