@@ -1559,6 +1559,10 @@ def _codex_catalog_default_model(models: list[dict]) -> Optional[str]:
 
 
 _CODEX_CATALOG_PRIORITY = "_cc_remote_catalog_priority"
+_BTW_POOL_FULL = "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。"
+_BTW_WORK_UNVERIFIED = "无法确认主会话的工作区归属，未打开侧聊。"
+_BTW_PERMISSION_UNVERIFIED = "无法确认主会话的执行权限，请检查权限配置后重试。"
+_BTW_RESUME_FAILED = "主会话恢复失败，请重新打开主会话后重试。"
 
 
 class _BtwSpawnFailure(Exception):
@@ -1570,6 +1574,23 @@ class _BtwSpawnFailure(Exception):
         self.message = message
         self.reason = reason
         self.stage = stage
+
+    @classmethod
+    def from_codex_resume(cls, exc: "_SpawnFailure") -> "_BtwSpawnFailure":
+        # Native exceptions can contain account, provider or directory details.
+        if exc.code == ERR_CC_CRASH and exc.message == PROVIDER_MISMATCH_MESSAGE:
+            return cls(exc.code, exc.message, stage="resume", reason="provider_mismatch")
+        if exc.code == ERR_AUTH and exc.message == _BTW_PERMISSION_UNVERIFIED:
+            return cls(exc.code, exc.message, stage="resume", reason="permission_profile")
+        failures = {
+            ERR_BUSY: ("session_limit", _BTW_POOL_FULL),
+            ERR_INVALID_CWD: ("invalid_cwd", "主会话的工作目录不可用，请恢复目录后重试。"),
+            ERR_AUTH: ("work_mismatch", _BTW_WORK_UNVERIFIED),
+            ERR_CC_CRASH: ("parent_unavailable", "无法恢复 Codex 主会话，请检查设备上的 Codex 服务后重试。"),
+            ERR_BAD_PROMPT: ("controls_invalid", "无法恢复主会话的模型设置，请检查模型和账号后重试。"),
+        }
+        reason, message = failures.get(exc.code, ("resume_failed", _BTW_RESUME_FAILED))
+        return cls(exc.code if exc.code in failures else ERR_INTERNAL, message, stage="resume", reason=reason)
 
 
 class _SpawnFailure(Exception):
@@ -2446,8 +2467,8 @@ class WrapperMachine:
         # ``tmp-<uuid>`` key until a brand-new session captures its native id).
         # Secondary Codex accounts therefore remain ``profile@native`` here.
         self.sessions: dict[str, SessionContext] = {}
-        # Only a successful pool eviction can authorize a background OpenBtw
-        # resume. Keep identity, never a disconnected SDK or transcript.
+        # After eviction require the original scope even if the registry changes.
+        # Missing entries must independently prove their native scope on resume.
         self._evicted_codex_parents: OrderedDict[
             str, tuple[str, str, str | None]
         ] = OrderedDict()
@@ -22650,30 +22671,56 @@ class WrapperMachine:
         return error
 
     async def _resume_btw_parent(self, sid: str, owner_id: str) -> SessionContext | None:
-        identity = self._evicted_codex_parents.get(sid)
-        if identity is None:
+        """OpenBtw carries no engine or space. Only resume a proven Codex parent."""
+        try:
+            profile, native_sid = self._codex_target(sid)
+        except ValueError:
             return None
+        if sid in self._released_claude_sessions or sid in self._private_btw_sessions:
+            return None
+        profile_id = profile.id
+        identity = self._evicted_codex_parents.get(sid)
+        if identity is not None and identity[:2] != (profile_id, native_sid):
+            return None
+        if (profile_id, native_sid) in self._private_codex_btw_threads:
+            raise _BtwSpawnFailure(
+                ERR_AUTH, "临时侧聊不能作为主会话恢复。", reason="private_parent")
         self._check_btw_owner_limit(owner_id)
         # Leave room for both handles without displacing a focused or busy session.
         slots_for_others = self.cfg.max_concurrent_sessions - 2
         if (len(self.sessions) > slots_for_others
                 and sum(not self._session_can_evict(k, c)
                         for k, c in self.sessions.items()) > slots_for_others):
-            raise _BtwSpawnFailure(
-                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。",
-                reason="session_limit")
-        profile_id, native_sid, work_id = identity
+            raise _BtwSpawnFailure(ERR_BUSY, _BTW_POOL_FULL, reason="session_limit")
         try:
-            if (not self._codex_profile_migration_ok or not self._codex_work_profile_migration_ok
-                    or self._codex_wire_sid(profile_id, native_sid) != sid
-                    or (profile_id, native_sid) in self._private_codex_btw_threads
-                    or await self._native_session_archived_state("codex", sid) is not False
+            archived = await self._native_session_archived_state("codex", sid)
+            if archived is True:
+                raise _BtwSpawnFailure(
+                    ERR_AUTH, "主会话已归档，请取消归档后再打开侧聊。", reason="archived_parent")
+            if (archived is not False
                     or not await asyncio.to_thread(self._codex_catalog_rollout_for_wire, sid)):
                 return None
+            if not self._codex_profile_migration_ok or not self._codex_work_profile_migration_ok:
+                raise _BtwSpawnFailure(ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="profile_migration")
             store = self._work.for_engine("codex")
+            if identity is None:
+                # After a restart or cache eviction, an override alone cannot
+                # prove that a lost Work binding is safe to reopen as Code.
+                native_cwd = await asyncio.to_thread(self._codex_resume_cwd_for_wire, sid)
+                if not isinstance(native_cwd, str) or not os.path.isabs(native_cwd):
+                    return None
+                record = await asyncio.to_thread(
+                    store.get_by_session, native_sid, codex_profile_id=profile_id)
+                if record is None and store.contains_cwd(native_cwd):
+                    raise _BtwSpawnFailure(ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="missing_work")
+                if record is not None and os.path.realpath(native_cwd) != os.path.realpath(record.cwd):
+                    raise _BtwSpawnFailure(ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="work_mismatch")
+                work_id = record.work_id if record else None
+            else:
+                work_id = identity[2]
             if not await asyncio.to_thread(
                     store.matches_codex_scope, native_sid, profile_id, work_id):
-                return None
+                raise _BtwSpawnFailure(ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="work_mismatch")
             if self._evicted_codex_parents.get(sid) is not identity or sid in self.sessions:
                 return None
             parent = await self._spawn(
@@ -22683,12 +22730,13 @@ class WrapperMachine:
             if parent is not None:
                 await parent.sdk.activate_runtime_events()
             return parent
-        except Exception as exc:
-            # Native exceptions can include paths, thread IDs and provider text.
+        except _BtwSpawnFailure:
+            raise
+        except _SpawnFailure as exc:
+            raise _BtwSpawnFailure.from_codex_resume(exc) from None
+        except Exception:
             raise _BtwSpawnFailure(
-                exc.code if isinstance(exc, _SpawnFailure) else ERR_INTERNAL,
-                "主会话暂时无法恢复，请重新打开主会话后再试。",
-                stage="resume", reason="parent_unavailable") from None
+                ERR_INTERNAL, _BTW_RESUME_FAILED, stage="resume", reason="resume_failed") from None
 
     async def _handle_open_btw(self, cmd):
         cid = getattr(cmd, "client_id", None)
@@ -22702,8 +22750,8 @@ class WrapperMachine:
         if parent is not None and parent.btw:
             # An existing tab can outlive its evicted parent. Never fork the
             # private thread itself or fall back to the current focus.
-            sid = parent.parent_sid
-            parent = self._ctx_by_sid(sid) if sid else None
+            sid = parent.parent_sid if parent.engine == "codex" else None
+            parent = self._ctx_by_sid(parent.parent_sid) if parent.parent_sid else None
         try:
             if (parent is None and sid
                     and self._session_aliases.get(sid, {}).get("engine") != "claude"):
@@ -39467,6 +39515,10 @@ class WrapperMachine:
         after connect; codex model as a per-turn field. An omitted Claude model
         resolves from current settings, then falls back to the curated default;
         omitted Codex controls retain native defaults."""
+        if _btw_resume and not (
+            engine == "codex" and resume_id and raise_on_failure and not bootstrap
+        ):
+            raise ValueError("side chat recovery requires an exact, non-bootstrap Codex resume")
         explicit_claude_model = engine == "claude" and model is not None
         explicit_claude_auto_compact = bool(
             engine == "claude" and auto_compact_mode is not None)
@@ -40095,7 +40147,7 @@ class WrapperMachine:
                             error_type=type(exc).__name__,
                         )
                     if _btw_resume and not restored_control_profile:
-                        await reject(ERR_AUTH, "无法确认主会话的执行环境")
+                        await reject(ERR_AUTH, _BTW_PERMISSION_UNVERIFIED)
                         return None
                     if restored_control_profile:
                         sdk.permission_profile = controls.permission_profile
@@ -40145,7 +40197,7 @@ class WrapperMachine:
                                 error_type=type(exc).__name__,
                             )
                     if _btw_resume and not previous_profile_allowed:
-                        await reject(ERR_AUTH, "无法确认主会话的执行环境")
+                        await reject(ERR_AUTH, _BTW_PERMISSION_UNVERIFIED)
                         return None
                     if previous_profile_allowed:
                         sdk.permission_profile = previous_profile
@@ -40844,8 +40896,7 @@ class WrapperMachine:
                 ) from exc
         # btw counts toward the cap; evict an idle, non-focused, non-btw victim.
         if not await self._ensure_session_capacity(parent=parent):
-            raise _BtwSpawnFailure(
-                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。", reason="session_limit")
+            raise _BtwSpawnFailure(ERR_BUSY, _BTW_POOL_FULL, reason="session_limit")
         if engine == "codex":
             codex_handle_kwargs = {
                 "cwd": parent.cwd,

@@ -194,12 +194,22 @@ export const DSH_SIDECHAT_BLOCKERS = new Map([
 ]);
 
 const NO_SIDECHAT_SLOTS = "设备只允许一个会话。请将 MAX_CONCURRENT_SESSIONS 调至至少 2，再打开侧聊。";
+const SIDECHAT_PARENT_PROBLEMS = new Map([
+  ["主会话已归档，请取消归档后再打开侧聊。", "auth"],
+  ["无法确认主会话的工作区归属，未打开侧聊。", "auth"],
+  ["无法确认主会话的执行权限，请检查权限配置后重试。", "auth"],
+  ["主会话的工作目录不可用，请恢复目录后重试。", "invalid_cwd"],
+  ["无法恢复 Codex 主会话，请检查设备上的 Codex 服务后重试。", "cc_crash"],
+  ["无法恢复主会话的模型设置，请检查模型和账号后重试。", "bad_prompt"],
+  ["主会话恢复失败，请重新打开主会话后重试。", "internal"],
+]);
 
 // Rejections from older Wrappers share generic command codes. Only recognize
 // known messages here, never render an arbitrary diagnostic from a provider.
 export function presentSidechatOpenProblem(error: Pick<ErrorMsg, "code" | "message">): string {
   const { code, message } = error;
   if (isUpdateMaintenance(error)) return UPDATE_MAINTENANCE_MESSAGE;
+  if (SIDECHAT_PARENT_PROBLEMS.get(message) === code) return message;
   if (code === "dsh_sidechat_limit" && message === "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。")
     return NO_SIDECHAT_SLOTS;
   if (code === "busy") {

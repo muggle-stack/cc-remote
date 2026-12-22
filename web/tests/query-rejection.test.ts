@@ -22,9 +22,25 @@ try {
     /已打开 3 个侧聊.*收起面板仍占名额.*关闭一个侧聊标签/);
   assert.match(presentSidechatOpenProblem({ code: "dsh_sidechat_limit", message: "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。" }),
     /至少 2/);
+  for (const [code, message] of [
+    ["auth", "主会话已归档，请取消归档后再打开侧聊。"],
+    ["auth", "无法确认主会话的工作区归属，未打开侧聊。"],
+    ["auth", "无法确认主会话的执行权限，请检查权限配置后重试。"],
+    ["cc_crash", "无法恢复 Codex 主会话，请检查设备上的 Codex 服务后重试。"],
+    ["bad_prompt", "无法恢复主会话的模型设置，请检查模型和账号后重试。"],
+    ["internal", "主会话恢复失败，请重新打开主会话后重试。"],
+    ["invalid_cwd", "主会话的工作目录不可用，请恢复目录后重试。"],
+  ]) {
+    assert.equal(presentSidechatOpenProblem({ code, message }), message);
+    assert.notEqual(presentSidechatOpenProblem({ code: "unknown", message }), message);
+    assert.ok(!presentSidechatOpenProblem({ code, message: message + "SECRET" }).includes("SECRET"));
+  }
+  assert.match(presentSidechatOpenProblem({ code: "busy", message: "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。" }),
+    /会话已满/);
   const providerMismatch = "当前模型服务商与此会话保存的服务商不同，本次未发送。"
     + "历史仍可查看；请切回原服务商继续，或使用分支功能在当前服务商下创建新会话。";
   assert.equal(presentCommandProblem({ code: "cc_crash", message: providerMismatch }), providerMismatch);
+  assert.equal(presentSidechatOpenProblem({ code: "cc_crash", message: providerMismatch }), providerMismatch);
   assert.equal(presentCommandProblem({ code: "not_steerable", message: providerMismatch }), providerMismatch);
   assert.equal(presentTurnProblem({ code: "cc_crash", message: providerMismatch }), providerMismatch);
   assert.ok(!presentCommandProblem({ code: "cc_crash", message: "modelProviderMismatch SECRET" }).includes("SECRET"));
