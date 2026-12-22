@@ -12,7 +12,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   install-wrapper.sh BUNDLE --relay https://remote.example.com [--pair PAIR-CODE] [--name LABEL]
-  install-wrapper.sh BUNDLE [--user USER] [--relay-ssh USER@HOST] [--allow-protocol-change]
+  install-wrapper.sh BUNDLE [--user USER] [--relay-ssh USER@HOST] [--allow-protocol-change] [--dsh-handoff]
   install-wrapper.sh BUNDLE --user USER --adopt-root /absolute/legacy/installation
   install-wrapper.sh BUNDLE --user USER --service-manager supervisor \
     --supervisor-config /etc/supervisor/supervisord.conf --service-name wrapper \
@@ -23,6 +23,8 @@ Usage:
 Use --relay for first install. Without --pair, enter the code at the prompt
 after dependencies are ready. Omit both to reuse an existing credential. Linux installs
 need --user when the invoking account cannot be inferred from sudo.
+On macOS, --dsh-handoff enables DSH sharing and Web handoff. Missing CLI
+dependencies are installed privately from nodejs.org and registry.npmjs.org.
 EOF
   exit 2
 }
@@ -49,6 +51,8 @@ service_home=""
 wrapper_env_file=""
 paired_file=""
 adopt_supervisor=0
+dsh_handoff=0
+dsh_backup=""
 linux_profile=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -107,6 +111,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --adopt-supervisor) adopt_supervisor=1; shift ;;
+    --dsh-handoff) dsh_handoff=1; shift ;;
     --relay-ssh)
       [ "$#" -ge 2 ] || usage
       relay_ssh="$2"
@@ -133,6 +138,7 @@ case "$raw_system" in
   Darwin) system=darwin ;;
   Linux)
     system=linux
+    [ "$dsh_handoff" -eq 0 ] || die "--dsh-handoff requires macOS"
     command -v getconf >/dev/null 2>&1 || \
       die "published Linux wrapper bundles require glibc"
     getconf GNU_LIBC_VERSION >/dev/null 2>&1 || \
@@ -451,6 +457,10 @@ cleanup() {
         echo "ERROR: wrapper data restore failed; wrapper remains stopped" >&2
       fi
     fi
+    if [ -n "${dsh_backup:-}" ] && [ -f "$dsh_backup/changes.json" ]; then
+      "$target/.venv/bin/python" -IB "$target/deploy/install_dsh_handoff.py" \
+        --wrapper-plist "$service_file" --backup "$dsh_backup" --restore || rollback_ready=0
+    fi
     if [ "$switched" -eq 1 ]; then
       if [ -n "$adopt_root" ]; then
         # The original root/current was never modified. Restore the absent
@@ -657,6 +667,23 @@ if [ "$previous" != "$target" ]; then
 fi
 
 if [ -n "$relay" ]; then
+  if [ "$system" = darwin ] && [ "$dsh_handoff" -eq 0 ] && [ -z "$previous" ] &&
+     [ -z "$pair_code" ] && [ -t 0 ] &&
+     { [ -d "/Applications/DeepSeek Harness.app" ] || [ -d "$target_home/Applications/DeepSeek Harness.app" ] ||
+       command -v dsh >/dev/null 2>&1; }; then
+    echo "检测到 DSH。接入后将配置本机共享插件，启动或在空闲时重载 Web 服务，保留现有账号和会话。"
+    echo "缺少兼容 CLI 时，将从 nodejs.org 和 registry.npmjs.org 下载专用 Node.js 和 DSH CLI，不更改全局安装。"
+    echo "选否将跳过接入，保留现有设置。"
+    while true; do
+      printf '允许 cc-remote 接入 DSH，启用桌面共享与 Web 自动接管？[Y/n] '
+      IFS= read -r answer || die "已取消安装。"
+      case "$answer" in
+        ""|[yY]|[yY][eE][sS]) dsh_handoff=1; break ;;
+        [nN]|[nN][oO]) break ;;
+        *) echo "请输入 y 或 n。" ;;
+      esac
+    done
+  fi
   pair_args=(pair "$relay")
   if [ -n "$pair_code" ]; then
     pair_args+=("$pair_code")
@@ -742,6 +769,16 @@ fi
 
 if [ -n "${linux_profile:-}" ] && [ -n "$service_backup" ]; then
   cmp -s "$service_backup" "$service_file" || die "Supervisor configuration changed during staging; retry after reconciling it"
+fi
+
+# Downloads must finish before the activation barrier. The apply phase only
+# rechecks local dependencies and never fetches packages with the Wrapper down.
+if [ "$dsh_handoff" -eq 1 ]; then
+  if ! "$target/.venv/bin/python" -IB "$target/deploy/install_dsh_handoff.py" \
+      --wrapper-plist "$service_file" --prepare; then
+    echo "WARNING: DSH 准备未完成，保留原设置，继续安装 Wrapper。" >&2
+    dsh_handoff=0
+  fi
 fi
 
 # Mutable Work metadata and private wrapper control state live outside immutable
@@ -881,6 +918,21 @@ PY
   service_changed=1
   chmod 0644 "$service_file"
   plutil -lint "$service_file" >/dev/null
+  # The Wrapper is stopped and its rollback snapshot is durable. Register
+  # sockets before startup so enabling handoff never needs a second restart.
+  if [ "$dsh_handoff" -eq 1 ]; then
+    dsh_backup="$rollback_snapshot/dsh-handoff"
+    if "$target/.venv/bin/python" -IB "$target/deploy/install_dsh_handoff.py" \
+        --wrapper-plist "$service_file" --backup "$dsh_backup"; then
+      :
+    else
+      dsh_result=$?
+      if [ "$dsh_result" -ne 1 ] || [ -f "$dsh_backup/changes.json" ]; then
+        die "DSH 配置事务未完成，正在回退安装。"
+      fi
+      echo "WARNING: 未启用 DSH 自动接管，继续安装 Wrapper，保留原 DSH 设置。" >&2
+    fi
+  fi
 elif [ "$service_manager" = supervisor ]; then
   linux_service render --template "$target/deploy/cc-remote-wrapper.service"
   service_changed=1

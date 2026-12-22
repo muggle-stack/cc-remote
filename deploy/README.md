@@ -56,6 +56,15 @@ from the immutable Wrapper release. A regular Wrapper update keeps the worker's
 registered release. Upgrade the Gemini worker explicitly once its work has
 finished. The installed service definition is a runtime dependency for retention.
 
+On macOS, [DSH Desktop sharing and Web handoff](../docs/dsh-integration.md#installer-managed-handoff)
+are recommended when DSH is detected at first interactive pairing (`Y/n`).
+Automated installs require `--dsh-handoff` to enable this. The preparation step
+reuses a compatible CLI or stages a pinned private runtime before stopping the Wrapper. Check
+Web readiness and any pending Desktop reopen separately. For custom Wrapper
+installations use the documented helper within the existing activation
+transaction. Do not install a second Wrapper job. Regular updates keep the
+private DSH registration and leave the Web service running.
+
 Relay + Web activate as one transaction. Newer product versions can cross chat
 protocol versions through the independent schema-1 maintenance channel. Devices
 can catch up individually, including after their chat link becomes incompatible.

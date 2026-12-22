@@ -457,6 +457,27 @@ async function expectDshReconnectDetail(page: Page, error: string) {
   await expect(details).toContainText(error);
 }
 
+test("DSH desktop distinguishes an occupied session and a stopped Host without resending the draft", async ({ page }) => {
+  const relay = await openDsh(page);
+  const composer = page.locator("textarea[data-chat-composer]");
+  await composer.fill("继续看这里");
+  const control = { type: "session_control", sid, generation: "dsh-generation",
+    control_mode: "remote", write_state: "read_only", terminal_attached: false };
+  relay.emit({ ...control, revision: 1, reason: "该 DSH 会话由另一进程占用，请让两端连接同一个 DSH Host。" });
+  await expect(composer).toBeDisabled();
+  await expect(composer).toHaveAttribute("placeholder", "会话被占用，请连接同一 DSH Host");
+  relay.emit({ ...control, revision: 2, reason: "等待 DSH 桌面端启动，打开后将自动重连。" });
+  await expect(composer).toHaveAttribute("placeholder", "等待 DSH 桌面端启动…");
+  relay.emit({ ...control, revision: 3, reason: "DSH 正在同步会话…" });
+  await expect(composer).toBeDisabled();
+  await expect(composer).toHaveAttribute("placeholder", "DSH 正在同步会话…");
+  await expect(composer).toHaveValue("继续看这里");
+  relay.emit({ ...control, revision: 4, write_state: "writable" });
+  await expect(composer).toBeEnabled();
+  await expect(composer).toHaveValue("继续看这里");
+  expect(relay.commands.some(c => c.type === "query" || c.type === "steer")).toBe(false);
+});
+
 test("DSH reconnect feedback stays out of the composer and brief resyncs stay quiet", async ({ page }) => {
   const relay = await openDsh(page, { running: true });
   await page.clock.install();

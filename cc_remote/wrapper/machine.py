@@ -2180,7 +2180,11 @@ class WrapperMachine:
         self._command_router = CommandRouter(self)
         self._command_scheduler = CommandScheduler(
             self._process_command_safely, self._command_target_identity)
-        self._dsh = DshRuntime(self)
+        if getattr(cfg, "dsh_handoff_socket", ""):
+            from cc_remote.wrapper.dsh_handoff import DshHandoff
+            self._dsh = DshHandoff(self)
+        else:
+            self._dsh = DshRuntime(self)
         self._antigravity = AntigravityRuntime(self)
         self._gemini_controller = None
         if cfg.antigravity_service_socket:
@@ -9778,6 +9782,8 @@ class WrapperMachine:
         await self.transport.start()
         codex_background_watch = None
         try:
+            if getattr(self.cfg, "dsh_handoff_socket", ""):
+                self._dsh.start()
             configured_bootstrap_sid = self.cfg.resume_session_id or None
             persisted_bootstrap_state = (
                 None if configured_bootstrap_sid is not None else

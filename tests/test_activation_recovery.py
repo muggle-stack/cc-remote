@@ -410,6 +410,9 @@ def test_interrupted_switch_restores_actual_database_and_configuration(managed, 
         connection.execute("insert into jobs values ('before')")
     snapshot = root / "rollback-data/original"
     create_snapshot(snapshot, {"claude": work, "codex": home / "codex-work"}, state_dir=home / "state")
+    if platform == "darwin":
+        (snapshot / "dsh-handoff").mkdir()
+        (snapshot / "dsh-handoff/changes.json").write_text("{}")
     with sqlite3.connect(database) as connection:
         connection.execute("update jobs set value='after'")
     config.write_text("new service configuration\n")
@@ -430,6 +433,12 @@ def test_interrupted_switch_restores_actual_database_and_configuration(managed, 
         f"claude-{action}"))
     monkeypatch.setattr(installer.sys, "platform", platform)
     def system_command(argv, **kwargs):
+        if platform == "darwin":
+            assert argv == [str(target / ".venv/bin/python"), "-IB", str(target / "deploy/install_dsh_handoff.py"),
+                            "--wrapper-plist", str(config), "--backup", str(snapshot / "dsh-handoff"), "--restore"]
+            assert kwargs["check"] and kwargs["pass_fds"] == (fd,)
+            calls.append("dsh-restore")
+            return subprocess.CompletedProcess(argv, 0)
         assert argv == ["systemctl", "daemon-reload"]
         assert kwargs["check"] and kwargs["pass_fds"] == (fd,)
         calls.append("daemon-reload")
@@ -447,7 +456,8 @@ def test_interrupted_switch_restores_actual_database_and_configuration(managed, 
             assert calls == ["stop"]
         else:
             assert installer.recover(root, IDENTITY) == "failed"
-            assert calls == ["stop", "claude-restore", *(["daemon-reload"] if platform == "linux" else []), "start"]
+            assert calls == (["stop", "dsh-restore", "claude-restore", "start"] if platform == "darwin"
+                             else ["stop", "claude-restore", "daemon-reload", "start"])
             assert (root / "current").resolve() == previous
             assert config.read_text() == "old service configuration\n"
             assert activation.receipt(root)["phase"] == "rolled_back"

@@ -116,7 +116,7 @@ class ArtifactService:
                     response.history_before = history.oldest_id
                     response.history_more = history.has_more
             if cmd.engine == "dsh":
-                metadata = await machine._dsh.client.metadata(sid)
+                metadata = await machine._dsh.session_client(sid).metadata(sid)
                 await asyncio.to_thread(self.store.native_outputs, scope, metadata["deliverables"], cwd)
             rows, response.next_before, response.has_more = await asyncio.to_thread(self.store.page, scope, cmd.before)
             response.entries = await asyncio.to_thread(lambda: [SessionArtifactInfo(**public_entry(row)) for row in rows])

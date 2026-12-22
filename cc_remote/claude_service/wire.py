@@ -6,10 +6,10 @@ import asyncio
 import dataclasses
 import json
 import os
-import socket
 import struct
-import sys
 from pathlib import Path
+
+from cc_remote.local_peer import same_user as same_user
 
 VERSION = 1
 MAX_FRAME = 32 * 1024 * 1024
@@ -35,16 +35,6 @@ async def write_frame(writer: asyncio.StreamWriter, value: dict) -> None:
         raise ValueError("Claude service frame too large")
     writer.write(struct.pack("!I", len(data)) + data)
     await writer.drain()
-
-
-def same_user(writer: asyncio.StreamWriter) -> bool:
-    sock = writer.get_extra_info("socket")
-    if sys.platform == "darwin":
-        # SOL_LOCAL / LOCAL_PEERCRED: xucred = version, uid, ngroups, groups.
-        cred = sock.getsockopt(0, 1, 80)
-        return struct.unpack_from("=I", cred, 4)[0] == os.getuid()
-    cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    return struct.unpack("3i", cred)[1] == os.getuid()
 
 
 def private_directory(path: Path) -> None:

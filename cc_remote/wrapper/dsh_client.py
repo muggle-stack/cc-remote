@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
@@ -25,6 +25,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from cc_remote.local_peer import same_user
 from cc_remote.log import logger
 
 LEGACY_DSH_VERSION = "0.2.2-rc.1"
@@ -161,11 +162,64 @@ class DshConnection:
                         or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 8192):
                     raise ValueError
                 data = json.loads(stream.read(8193))
-            if not isinstance(data, dict) or set(data) != {"schema", "origin", "token"} or data["schema"] != 1:
-                raise ValueError
-            return cls(data["origin"], data["token"])
+            return cls.from_record(data)
         except (OSError, ValueError, TypeError, KeyError):
             raise DshError("invalid_connection", "请检查 DSH 配对文件及其仅当前用户可读写的权限。") from None
+
+    @classmethod
+    def from_record(cls, data) -> DshConnection:
+        if (not isinstance(data, dict) or set(data) != {"schema", "origin", "token"}
+                or type(data["schema"]) is not int or data["schema"] != 1):
+            raise ValueError
+        return cls(data["origin"], data["token"])
+
+
+@dataclass(frozen=True)
+class DshDesktop:
+    """Opt-in, per-user Desktop profile. Resolve once per API Peer, never per write."""
+    path: Path
+
+    @property
+    def origin(self) -> str:
+        # A restart changes the port and token but must not reset mutation IDs.
+        return "desktop:" + str(self.path)
+
+    @asynccontextmanager
+    async def channel(self, *, limit=1024):
+        """Authenticate a local peer before disclosing any session identity."""
+        writer = None
+        try:
+            try:
+                if not self.path.is_absolute() or len(os.fsencode(self.path)) > 103:
+                    raise ValueError
+                directory, listener = self.path.parent.lstat(), self.path.lstat()
+                if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISSOCK(listener.st_mode)
+                        or directory.st_uid != os.getuid() or listener.st_uid != os.getuid()
+                        or (directory.st_mode | listener.st_mode) & 0o077):
+                    raise ValueError
+                async with asyncio.timeout(2):
+                    reader, writer = await asyncio.open_unix_connection(self.path, limit=limit)
+                    if not same_user(writer):
+                        raise ValueError
+                    connection = DshConnection.from_record(json.loads(await reader.readline()))
+                if not connection.origin.startswith("http://127.0.0.1:"):
+                    raise ValueError
+            except (FileNotFoundError, ConnectionRefusedError):
+                raise DshError("desktop_offline", "等待 DSH 桌面端启动，打开后将自动重连。") from None
+            except TimeoutError:
+                raise DshError("disconnected", "DSH 本机连接超时，正在重试。") from None
+            except (OSError, ValueError, TypeError, RecursionError, DshError, AttributeError):
+                raise DshError("invalid_connection", "请检查 DSH 桌面端共享插件和本机套接字权限。") from None
+            yield connection, reader, writer
+        finally:
+            if writer is not None:
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+
+    async def resolve(self) -> DshConnection:
+        async with self.channel() as (connection, _, _):
+            return connection
 
 
 def _remote_error(value: object) -> DshError:
@@ -174,7 +228,7 @@ def _remote_error(value: object) -> DshError:
         return DshError("invalid_response", "DSH 返回了无效的错误响应。", outcome_unknown=True)
     messages = {
         "session/migration-required": "此 DSH 会话需要先在官方客户端完成格式升级。",
-        "session/writer-held": "该 DSH 会话由其他原生进程持有。",
+        "session/writer-held": "该 DSH 会话由另一进程占用，请让两端连接同一个 DSH Host。",
         "session/model-unavailable": "当前 DSH 模型不可用，请重新选择原生模型。",
         "models/provider-credentials-unavailable": "DSH 无法读取模型提供方凭据，请检查原生登录状态。",
         "models/provider-models-unavailable": "DSH 暂时无法读取提供方模型目录。",
@@ -194,6 +248,7 @@ class _Peer:
     queued_bytes: int = 0
     version: str | None = None
     session_privacy: dict[str, bool] = field(default_factory=dict)
+    local_login: DshConnection | None = field(default=None, repr=False)
     reader: asyncio.Task | None = None
 
 
@@ -203,7 +258,7 @@ async def model_catalog(client):
 
 
 class DshClient:
-    def __init__(self, connection: DshConnection, *, http_transport=None, socket_connect=connect):
+    def __init__(self, connection: DshConnection | DshDesktop, *, http_transport=None, socket_connect=connect):
         self.connection = connection
         self._http_transport = http_transport
         self._socket_connect = socket_connect
@@ -211,14 +266,14 @@ class DshClient:
         self._peer: _Peer | None = None
         self._closed = False
 
-    async def _exchange(self) -> str:
+    async def _exchange(self, connection: DshConnection) -> str:
         # AsyncClient's request logging includes query strings. Use only the
         # low-level transport for this official token exchange and never follow
         # its redirect. Cookies and token-bearing requests must not be logged.
         transport = self._http_transport or httpx.AsyncHTTPTransport(trust_env=False)
-        request = httpx.Request("GET", self.connection.origin + "/connect", params={
-            "token": self.connection.token, "interactions": "answer",
-        }, headers={"Origin": self.connection.origin})
+        request = httpx.Request("GET", connection.origin + "/connect", params={
+            "token": connection.token, "interactions": "answer",
+        }, headers={"Origin": connection.origin})
         try:
             async with asyncio.timeout(8):
                 response = await transport.handle_async_request(request)
@@ -228,7 +283,7 @@ class DshClient:
                             or response.headers.get("location") != "./api/remote.mux"):
                         raise DshError("auth_required", "DSH 配对已失效，请重新配对当前 DSH 进程。")
                     cookies = [c for c in response.cookies.jar if c.name.startswith("dsh-auth-")]
-                    audience = urlsplit(self.connection.origin).netloc
+                    audience = urlsplit(connection.origin).netloc
                     suffix = base64.urlsafe_b64encode(hashlib.sha256(audience.encode()).digest()).decode().rstrip("=")
                     if len(cookies) != 1 or cookies[0].name != "dsh-auth-" + suffix:
                         raise DshError("invalid_connection", "DSH 返回的认证范围不匹配。")
@@ -250,21 +305,37 @@ class DshClient:
                 raise DshError("closed", "DSH 连接已关闭。")
             if self._peer is not None:
                 return self._peer
-            cookie = await self._exchange()
+            connection = self.connection
+            if isinstance(connection, DshDesktop):
+                connection = await connection.resolve()
+            cookie = await self._exchange(connection)
             try:
                 socket = await self._socket_connect(
-                    "ws" + self.connection.origin[4:] + "/api/remote.mux",
-                    additional_headers={"Cookie": cookie}, origin=self.connection.origin,
+                    "ws" + connection.origin[4:] + "/api/remote.mux",
+                    additional_headers={"Cookie": cookie}, origin=connection.origin,
                     proxy=None, open_timeout=8, close_timeout=2,
                     max_size=MAX_RESPONSE_BYTES, max_queue=16,
                 )
             except Exception:
                 raise DshError("disconnected", "无法建立 DSH 实时连接。") from None
             peer = _Peer(socket, httpx.AsyncClient(
-                base_url=self.connection.origin, trust_env=False, follow_redirects=False,
-                headers={"Cookie": cookie, "Origin": self.connection.origin},
+                base_url=connection.origin, trust_env=False, follow_redirects=False,
+                headers={"Cookie": cookie, "Origin": connection.origin},
                 timeout=httpx.Timeout(30, connect=5), transport=self._http_transport,
             ))
+            if isinstance(self.connection, DshDesktop):
+                # Never publish a newly discovered Host to any caller (including
+                # pending writes) until its Desktop plugin contract is verified.
+                try:
+                    info = await self.read_route("/api/cc-remote.catalog", {"cwd": str(Path.cwd())}, peer=peer)
+                    if not info or info.get("contract") != 3 or info.get("version") != TESTED_DSH_VERSION:
+                        raise DshError("metadata_required", "DSH 桌面端共享插件或版本不兼容。")
+                    peer.version = TESTED_DSH_VERSION
+                    peer.local_login = connection
+                except BaseException:
+                    await peer.socket.close()
+                    await peer.http.aclose()
+                    raise
             self._peer = peer
             peer.reader = asyncio.create_task(self._read(peer), name="dsh-api-peer")
             return peer
@@ -602,10 +673,11 @@ class DshClient:
             raise DshError("metadata_required", "DSH 会话元数据不可用，请检查 cc-remote 元数据插件。")
         return self._accept_metadata(value, peer)
 
-    async def read_route(self, route: str, params: dict):
+    async def read_route(self, route: str, params: dict, *, peer: _Peer | None = None):
         if route not in {"/api/changes.summary", "/api/changes.diff", "/api/cc-remote.metadata", "/api/cc-remote.catalog"}:
             raise DshError("unsupported", "DSH 读取路径尚未适配。")
-        peer = await self._connection()
+        if peer is None:
+            peer = await self._connection()
         try:
             async with peer.http.stream("GET", route, params=params) as response:
                 if response.status_code == 404:

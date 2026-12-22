@@ -1,0 +1,206 @@
+"""Writer ownership is transferred only after both local peers agree."""
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from cc_remote.wrapper.dsh_client import DshDesktop, DshError, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_handoff import DshHandoff
+from tests.test_multisession import _mk_machine
+
+
+SID = "dsh@sample"
+IDLE = {"active": True, "running": False, "queue": [], "pendingInput": None, "cursor": 22}
+
+
+@pytest.fixture
+def router(monkeypatch, tmp_path):
+    monkeypatch.setenv("CC_REMOTE_DSH_DESKTOP_SOCKET", str(tmp_path / "desktop"))
+    monkeypatch.setenv("CC_REMOTE_DSH_HANDOFF_SOCKET", str(tmp_path / "web"))
+    machine, _ = _mk_machine()
+    rt = machine._dsh
+    assert isinstance(rt, DshHandoff)
+    rt.desktop.connection = AsyncMock(return_value=rt.desktop.client)
+    rt.web.connection = AsyncMock(return_value=rt.web.client)
+    rt.desktop.client.host_version = AsyncMock(return_value=TESTED_DSH_VERSION)
+    rt.web.client.ownership = AsyncMock(return_value=set())
+    return rt
+
+
+def prepare_return(rt):
+    web, desktop = rt.web.client, rt.desktop.client
+    rt.bind(SID, rt.web)
+    rt.claimed.add(SID)
+    web.ownership.return_value = {SID}
+    web.rpc = AsyncMock(return_value=IDLE)
+    web.control = AsyncMock(return_value={"status": "released"})
+    web.list_subagents = AsyncMock(return_value={"entries": []})
+    desktop.check_session = AsyncMock()
+    desktop.rpc = AsyncMock(return_value=IDLE)
+
+    async def frames(endpoint, args):
+        assert endpoint == "session/follow" and args["request"]["activate"]
+        yield {"type": "snapshot"}
+
+    desktop.stream = Mock(side_effect=frames)
+    return web, desktop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["invalid_connection", "auth_required", "metadata_required", "disconnected"])
+async def test_transient_or_invalid_desktop_is_not_a_quit(router, code):
+    router.desktop.client.host_version.side_effect = DshError(code, "unavailable")
+    with pytest.raises(DshError):
+        await router.reconcile()
+    assert router.primary is router.desktop
+    router.web.client.ownership.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_private_socket_pair_required(router):
+    router.web.client.connection = router.desktop.client.connection
+    with pytest.raises(DshError, match="两个不同"):
+        await router.connection()
+    assert router.monitor is None
+    router.desktop.client.host_version.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_control_on_mismatched_web_peer(router, monkeypatch):
+    web = router.web.client
+    writer = Mock()
+    web._peer = SimpleNamespace(local_login="previous")
+    web._connection = AsyncMock(return_value=web._peer)
+
+    @asynccontextmanager
+    async def changed(*args, **kwargs):
+        yield "new", None, writer
+
+    monkeypatch.setattr(DshDesktop, "channel", changed)
+    with pytest.raises(DshError) as exc:
+        await web.control("release", sid="sample")
+    assert exc.value.code == "handoff"
+    writer.write.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_peer_cannot_receive_release_intended_for_the_old_one(router):
+    web = router.web.client
+    web._connection = AsyncMock(return_value=SimpleNamespace(generation="new"))
+    with pytest.raises(DshError) as exc:
+        await web.control("release", sid="sample", generation="old")
+    assert exc.value.code == "handoff" and not exc.value.outcome_unknown
+
+
+@pytest.mark.asyncio
+async def test_receipt_scope_and_interrupted_input_do_not_cross_hosts(router):
+    cmd = SimpleNamespace(cmd_id="stop", client_id="phone")
+    identity, fresh, _ = await router.desktop.mutation_intent(cmd, "interrupt", {"sid": SID})
+    assert fresh
+    router.desktop.client.host_version.side_effect = DshError("desktop_offline", "quit")
+    with router._using(None):
+        await router.reconcile()
+        assert router.primary is router.desktop
+    await router.reconcile()
+    assert router.primary is router.web
+    again, fresh, _ = await router.web.mutation_intent(cmd, "interrupt", {"sid": SID})
+    assert again == identity and not fresh
+    with pytest.raises(DshError, match="会话已切换"):
+        router.desktop.desktop_write(SimpleNamespace(key=SID))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [
+    {"running": True}, {"queue": ["prompt"]}, {"pendingInput": {"id": "ask"}},
+    {"active": False}, {"queue": None}, {"cursor": None},
+])
+async def test_busy_or_incomplete_web_state_never_disposes(router, status):
+    web, desktop = prepare_return(router)
+    web.rpc.return_value = {**IDLE, **status}
+    assert not await router._return(SID, None)
+    web.control.assert_not_awaited()
+    desktop.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_no_release_during_child_work_or_stale_desktop_snapshot(router):
+    web, desktop = prepare_return(router)
+    web.list_subagents.return_value = {"entries": [{"activity": "running"}]}
+    assert not await router._return(SID, None)
+    web.list_subagents.return_value = {"entries": []}
+    desktop.rpc.return_value = {**IDLE, "cursor": 21}
+    assert not await router._return(SID, None)
+    web.control.assert_not_awaited()
+    desktop.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_release_ack_lost_does_not_steal_a_live_writer(router):
+    web, desktop = prepare_return(router)
+    web.control.side_effect = DshError("handoff_unavailable", "timeout", outcome_unknown=True)
+    web.ownership.return_value = {SID}
+    assert not await router._return(SID, None)
+    desktop.stream.assert_not_called()
+    assert SID in router.claimed and not router.blocked(SID)
+    assert router.owner(SID) is router.web
+
+
+@pytest.mark.asyncio
+async def test_activation_failure_never_releases_twice_or_routes_a_prompt(router):
+    web, desktop = prepare_return(router)
+    desktop.rpc.side_effect = [IDLE, DshError("disconnected", "restarting"), IDLE]
+    with pytest.raises(DshError, match="restarting"):
+        await router._return(SID, None)
+    assert router.blocked(SID)
+    # Web confirmed release, only the downstream activation failed.
+    web.ownership.return_value = set()
+    with pytest.raises(DshError, match="交接"), router._using(SID):
+        pytest.fail("a write reached a moving session")
+    await router.reconcile()
+    assert not router.blocked(SID) and router.owner(SID) is router.desktop
+    web.control.assert_awaited_once_with("release", sid="sample", generation=web.generation)
+    assert desktop.stream.call_count == 2
+    assert all(call.args[0] == "session/state" for call in desktop.rpc.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_pending_desktop_ask_is_dropped_only_on_confirmed_exit(router):
+    blocked = asyncio.Event()
+    task = asyncio.create_task(blocked.wait())
+    router.desktop.questions["event"] = task
+    router.desktop.client.host_version.side_effect = DshError("disconnected", "retry")
+    with pytest.raises(DshError):
+        await router.reconcile()
+    assert not task.done()
+    router.desktop.client.host_version.side_effect = DshError("desktop_offline", "quit")
+    await router.reconcile()
+    assert task.cancelled() and not router.desktop.questions
+
+
+@pytest.mark.asyncio
+async def test_foreign_and_private_web_handles_are_not_released(router):
+    router.primary = router.web
+    web = router.web.client
+    web.control = AsyncMock(return_value={"status": "foreign"})
+    router.sidechats.rows["dsh@private"] = {"owner": "other"}
+    assert await web.claim("private") == "private"
+    web.control.assert_not_called()
+    assert await web.claim("sample") == "sample"
+    assert SID in router.foreign and SID not in router.claimed
+    web.control.assert_awaited_once_with("resume", sid="sample", generation=None)
+
+
+@pytest.mark.asyncio
+async def test_active_command_pins_its_route_and_does_not_block_other_sessions(router):
+    web, desktop = prepare_return(router)
+    web.ownership.return_value = {SID}
+    with router._using(SID) as current:
+        await router.reconcile()
+        assert current is router.web and router.owner(SID) is current
+        assert router.owner("dsh@other") is router.desktop
+        desktop.stream.assert_not_called()
+    await router.reconcile()
+    assert router.owner(SID) is router.desktop
+    web.control.assert_awaited_once_with("release", sid="sample", generation=web.generation)
