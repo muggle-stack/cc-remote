@@ -2,6 +2,16 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.21
+
+- Drag the desktop session sidebar to resize it. The browser remembers the width. Double-click the divider to reset it.
+- Share sessions with DSH Desktop on macOS and optionally let a local Web Host take over when Desktop exits. Fix overlapping text in the DSH working indicator.
+- Keep the draft and error visible when opening a side chat fails. DSH now explains the state of the optional side chat plugin.
+- Upgrade Claude Agent SDK to 0.2.201 and adapt startup for isolated accounts. Claude Code 2.1.354 or later lists Opus 5.6 and Sonnet 5.6 when available to the account.
+- Update DOMPurify to 3.5.2 and skip stale SVG preview requests after switching or closing images.
+
+Relay, Wrapper and Web use product version 6.0.21 and wire protocol v104. If you run a separate Claude service, upgrade it with the Wrapper when sessions are idle. See the [full release notes](docs/releases/v6.0.21.md).
+
 ## v6.0.20
 
 - Support DeepSeek Harness 0.3.0-rc.4 alongside 0.2.2-rc.1. Inspect activity by step, manage workspaces and plugins, answer timed questions and take control of agent terminals. Native side chats require the optional plugin.
