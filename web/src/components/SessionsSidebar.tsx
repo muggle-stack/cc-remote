@@ -30,6 +30,7 @@ import { newWorkProfileForSidebarFilter } from "../work-profile-selection";
 import { manualUnreadKey } from "../manual-unread";
 import { useManualUnread } from "../use-manual-unread";
 import { useMobileSidebar } from "../use-mobile-sidebar";
+import { PanelResizer } from "./PanelResizer";
 import { SessionPathTitle } from "./SessionPathTitle";
 import { SessionCardMenu } from "./SessionCardMenu";
 const TimedTaskIndicator = lazy(() => import("./TimedTaskIndicator").then(module => ({ default: module.TimedTaskIndicator })));
@@ -697,6 +698,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
             )}><Icon name="plus" size={19} />{space === "work" ? "新工作" : "新会话"}</button>
           </div>
         </div>
+        {open && <PanelResizer side="sidebar" ariaLabel="调整会话栏宽度" />}
       </aside>
     </>
   );

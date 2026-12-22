@@ -75,7 +75,6 @@ const ChatView = lazy(() => import("./components/ChatView").then(m => ({ default
 import { useChatReadingMemory } from "./chat-reading-memory";
 import type { QuestionDraft } from "./components/QuestionSheet";
 import { Composer, type SidechatDraft } from "./components/Composer";
-import { usePanelWidthPreference } from "./use-panel-width";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { SidebarShell, SidebarState } from "./components/SidebarLayout";
 import { useSidebarController } from "./sidebar-state";
@@ -423,7 +422,6 @@ function codexComposerState(runtime: SessionRuntime | undefined) {
 }
 
 export default function App() {
-  usePanelWidthPreference();
   const initialEngineRef = useRef(normalizeEngine(localStorage.getItem(ENGINE_KEY)));
   const initialSpacesRef = useRef(readEngineSpaces(localStorage, initialEngineRef.current));
   const [engine, setEngine] = useState<Engine>(initialEngineRef.current);
@@ -7242,7 +7240,7 @@ export default function App() {
       ws={activeDeviceOnline ? wsRef.current : null}>
     <RemoteViewerContext.Provider value={visibleParentSid ? openViewerLink : null}>
     <DshKeepReplies value={appearance.keepReplies}>
-    <SidebarShell controller={sidebar} className={visibleRightPanel !== null && !panelExpanded && !(visibleRightPanel === "btw" && btwExpanded) ? "panel-open" : ""}>
+    <SidebarShell controller={sidebar} panelOpen={visibleRightPanel !== null && !panelExpanded && !(visibleRightPanel === "btw" && btwExpanded)}>
       <SidebarState controller={sidebar}>{sidebarOpen => <Suspense fallback={null}><SessionsSidebar maintenance={appUpdates.maintenance}
         open={sidebarOpen}
         sessionLayout={appearance.sessionLayout}

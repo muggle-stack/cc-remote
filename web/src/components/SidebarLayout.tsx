@@ -1,5 +1,6 @@
 import { useSyncExternalStore, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import type { SidebarController } from "../sidebar-state";
+import { PanelWidthContext, usePanelWidthPreference } from "../use-panel-width";
 
 export function SidebarState({ controller, children }: {
   controller: SidebarController; children: (open: boolean) => ReactNode;
@@ -8,9 +9,13 @@ export function SidebarState({ controller, children }: {
   return children(open);
 }
 
-export function SidebarShell({ controller, className = "", ...props }: {
+export function SidebarShell({ controller, panelOpen = false, className = "", ...props }: {
   controller: SidebarController;
+  panelOpen?: boolean;
 } & ComponentPropsWithoutRef<"div">) {
   const open = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
-  return <div {...props} className={`shell${open ? " sidebar-open" : ""}${className ? ` ${className}` : ""}`} />;
+  const { shell, setWidth } = usePanelWidthPreference(open && panelOpen);
+  return <PanelWidthContext.Provider value={setWidth}>
+    <div {...props} ref={shell} className={`shell${open ? " sidebar-open" : ""}${panelOpen ? " panel-open" : ""}${className ? ` ${className}` : ""}`} />
+  </PanelWidthContext.Provider>;
 }

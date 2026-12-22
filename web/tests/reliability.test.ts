@@ -150,7 +150,7 @@ import type {
   ThreadGoal,
 } from "../src/protocol.ts";
 import type { Block, Turn } from "../src/reducer.ts";
-import { clampPanelWidth } from "../src/responsive-layout.ts";
+import { clampPanelWidth, desktopPanelWidths } from "../src/responsive-layout.ts";
 import {
   classifyTurnNotification,
   turnNotificationBody,
@@ -1100,9 +1100,22 @@ const derivedWorkContext = workContextMetrics({
 assert.equal(derivedWorkContext.sessionTokens, 194);
 assert.ok(Math.abs(derivedWorkContext.sessionPercentage - 194 / 353_400 * 100) < 1e-9);
 
-assert.equal(clampPanelWidth(200, 1440), 360);
-assert.equal(clampPanelWidth(2_000, 1440), 1_020);
-assert.equal(clampPanelWidth(600, 1_000), 580);
+function verifyDesktopPanelWidths() {
+  assert.equal(clampPanelWidth(200, 1440), 360);
+  assert.equal(clampPanelWidth(2_000, 1440), 1_020);
+  assert.equal(clampPanelWidth(600, 1_000), 580);
+  assert.deepEqual(desktopPanelWidths({}, 1280, true), { sidebar: 352, right: 480 });
+  assert.equal(desktopPanelWidths({ sidebar: 90 }, 1280, false).sidebar, 280);
+  assert.equal(desktopPanelWidths({ sidebar: 720 }, 1280, false).sidebar, 540);
+  const preferredPanels = { sidebar: 510, right: 520 };
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 1280, true), { sidebar: 472, right: 360 });
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 1088, true), { sidebar: 280, right: 360 });
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 981, true), { sidebar: 280, right: 360 });
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 980, true), preferredPanels);
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 1280, false), preferredPanels);
+  assert.deepEqual(desktopPanelWidths(preferredPanels, 1600, true), preferredPanels);
+}
+verifyDesktopPanelWidths();
 
 assert.equal(isComposerBusy("idle"), false);
 assert.equal(isComposerBusy("running"), true);
@@ -1574,9 +1587,9 @@ for (const filename of [
 // pane-width interpolation may repeatedly rewrap the reader's paragraphs.
 const layoutCss = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8");
 assert.doesNotMatch(layoutCss, /transition\s*:\s*grid-template-columns/);
-assert.match(layoutCss, /\.shell\.sidebar-open \.pane\s*\{[^}]*margin-left\s*:\s*352px/s);
+assert.match(layoutCss, /\.shell\.sidebar-open \.pane\s*\{[^}]*margin-left\s*:\s*var\(--sidebar-w\)/s);
 assert.doesNotMatch(layoutCss, /\.pane\s*\{[^}]*transition\s*:[^}]*\bwidth/s);
-assert.match(layoutCss, /\.sessions\s*\{[^}]*position\s*:\s*fixed[^}]*width\s*:\s*352px/s);
+assert.match(layoutCss, /\.sessions\s*\{[^}]*position\s*:\s*fixed[^}]*width\s*:\s*var\(--sidebar-w\)/s);
 assert.match(layoutCss,
   /@media \(max-width:980px\)\{\s*\.artifact-panel\{[^}]*top:calc\(var\(--app-offset-top,0px\) \+ 10px\)[^}]*bottom:auto[^}]*height:calc\(var\(--app-height,100dvh\) - 20px\)[^}]*max-height:none/s,
   "mobile artifact previews must fill the visual viewport instead of shrink-wrapping iframe or Markdown content");
