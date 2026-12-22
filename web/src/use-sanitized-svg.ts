@@ -15,38 +15,29 @@ export function useSanitizedSvgUrl(
   mediaType?: string,
 ): { url: string | null; error: string | null; loading: boolean } {
   const [state, setState] = useState<{
-    key: string;
+    source: string;
     url: string | null;
     error: string | null;
-  }>({ key: "", url: null, error: null });
-  const key = mediaType === "image/svg+xml" && data
-    ? `${mediaType}:${data}`
-    : "";
+  } | null>(null);
+  const source = mediaType === "image/svg+xml" ? data : undefined;
 
   useEffect(() => {
+    setState(null);
+    if (!source) return;
     let cancelled = false;
     let objectUrl: string | null = null;
-    if (!key || !data) {
-      setState({ key: "", url: null, error: null });
-      return;
-    }
     const prepare = async () => {
       try {
-        const [{ default: DOMPurify }] = await Promise.all([
-          import("dompurify"),
-        ]);
-        const safe = sanitizeSvgMarkup(decodeBase64Utf8(data), DOMPurify);
+        const { default: DOMPurify } = await import("dompurify");
+        if (cancelled) return;
+        const safe = sanitizeSvgMarkup(decodeBase64Utf8(source), DOMPurify);
         objectUrl = URL.createObjectURL(
           new Blob([safe], { type: "image/svg+xml" }),
         );
-        if (cancelled) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
-        setState({ key, url: objectUrl, error: null });
+        setState({ source, url: objectUrl, error: null });
       } catch {
         if (!cancelled) {
-          setState({ key, url: null, error: "SVG 安全处理失败" });
+          setState({ source, url: null, error: "SVG 安全处理失败" });
         }
       }
     };
@@ -55,11 +46,10 @@ export function useSanitizedSvgUrl(
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [data, key]);
+  }, [source]);
 
-  return {
-    url: state.key === key ? state.url : null,
-    error: state.key === key ? state.error : null,
-    loading: !!key && state.key !== key,
-  };
+  if (!state || state.source !== source) {
+    return { url: null, error: null, loading: !!source };
+  }
+  return { url: state.url, error: state.error, loading: false };
 }
