@@ -22648,11 +22648,35 @@ class WrapperMachine:
             return await self._send_btw_error(
                 cmd, ERR_AUTH, "btw requires an authenticated owner",
                 engine="unknown", stage="routing", reason="missing_owner")
-        parent = self._ctx_for(getattr(cmd, "sid", None))
+        parent_sid = getattr(cmd, "sid", None)
+        parent = self._ctx_for(parent_sid)
+        if parent is None and isinstance(parent_sid, str):
+            try:
+                codex_profile, native_sid = self._codex_target(parent_sid)
+            except (ValueError, TypeError):
+                codex_profile = native_sid = None
+            if codex_profile is not None:
+                try:
+                    native_sid, _work_profile_id = self._work_session_identity("codex", parent_sid)
+                    codex_work = self._work.for_engine("codex")
+                    work_record = await asyncio.to_thread(
+                        codex_work.get_by_session, native_sid,
+                        codex_profile_id=codex_profile.id)
+                    if work_record is None:
+                        legacy_or_other_profile = await asyncio.to_thread(
+                            codex_work.get_by_session, native_sid)
+                        if legacy_or_other_profile is not None:
+                            raise RuntimeError(
+                                "Codex Work ownership is not assigned to this profile")
+                    space = "work" if work_record is not None else "code"
+                    cwd = work_record.cwd if work_record is not None else await asyncio.to_thread(self._codex_resume_cwd_for_wire, parent_sid)
+                    if cwd:
+                        parent = await self._spawn(resume_id=native_sid, cwd=cwd, engine="codex", space=space, work_id=work_record.work_id if work_record else None, codex_profile_id=codex_profile.id, raise_on_failure=True)
+                        self.focused_sid = parent.key
+                except Exception as exc:
+                    log.warning("Codex cold parent resume failed", error_type=type(exc).__name__)
         if parent is None:
-            return await self._send_btw_error(
-                cmd, ERR_NOT_RUNNING, "没有可 fork 的会话",
-                engine="unknown", stage="routing", reason="parent_not_loaded")
+            return await self._send_btw_error(cmd, ERR_NOT_RUNNING, "没有可 fork 的会话，请先打开该 Codex 会话后重试", engine="unknown", stage="routing", reason="parent_not_loaded")
         if parent.btw:  # never fork a fork — fork its parent instead
             parent = self._ctx_by_sid(parent.parent_sid or "") or parent
         try:
