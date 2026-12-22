@@ -1559,6 +1559,9 @@ def _codex_catalog_default_model(models: list[dict]) -> Optional[str]:
 
 
 _CODEX_CATALOG_PRIORITY = "_cc_remote_catalog_priority"
+_BTW_POOL_FULL = "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。"
+_BTW_WORK_UNVERIFIED = "无法确认主会话的工作区归属，未打开侧聊。"
+_BTW_RESUME_FAILED = "主会话恢复失败，请重新打开主会话后重试。"
 
 
 class _BtwSpawnFailure(Exception):
@@ -1570,6 +1573,22 @@ class _BtwSpawnFailure(Exception):
         self.message = message
         self.reason = reason
         self.stage = stage
+
+    @classmethod
+    def from_codex_resume(cls, exc: "_SpawnFailure") -> "_BtwSpawnFailure":
+        # Spawn errors may include native diagnostics. Only expose known categories.
+        if exc.code == ERR_CC_CRASH and exc.message == PROVIDER_MISMATCH_MESSAGE:
+            return cls(exc.code, exc.message, stage="resume", reason="provider_mismatch")
+        code = exc.code
+        failures = {
+            ERR_BUSY: ("session_limit", _BTW_POOL_FULL),
+            ERR_INVALID_CWD: ("invalid_cwd", "主会话的工作目录不可用，请恢复目录后重试。"),
+            ERR_AUTH: ("work_mismatch", _BTW_WORK_UNVERIFIED),
+            ERR_CC_CRASH: ("connect_failed", "无法恢复 Codex 主会话，请检查设备上的 Codex 服务后重试。"),
+            ERR_BAD_PROMPT: ("controls_invalid", "无法恢复主会话的模型设置，请检查模型和账号后重试。"),
+        }
+        reason, message = failures.get(code, ("resume_failed", _BTW_RESUME_FAILED))
+        return cls(code if code in failures else ERR_INTERNAL, message, stage="resume", reason=reason)
 
 
 class _SpawnFailure(Exception):
@@ -22643,29 +22662,81 @@ class WrapperMachine:
             await self.transport.send(error)
         return error
 
+    async def _resume_codex_btw_parent(
+        self, sid: str, owner_id: str,
+    ) -> SessionContext | None:
+        """Restore only a proven Codex parent. OpenBtw has no engine or space."""
+        if self._session_aliases.get(sid, {}).get("engine") == "claude":
+            return None
+        sid = self._resolve_session_alias(sid) or sid
+        try:
+            profile, native_id = self._codex_target(sid)
+        except ValueError:
+            return None
+        if sid in self._released_claude_sessions:
+            return None
+        if (sid in self._private_btw_sessions
+                or (profile.id, native_id) in self._private_codex_btw_threads):
+            raise _BtwSpawnFailure(
+                ERR_AUTH, "临时侧聊不能作为主会话恢复。", reason="private_parent")
+        # A bare UUID can also belong to Claude. Parsing the wire id alone
+        # doesn't prove ownership, and a stale tab may target an archived row.
+        states = await self._codex_exact_archive_states(profile, (native_id,))
+        if states is None or native_id not in states:
+            return None
+        if states[native_id]:
+            raise _BtwSpawnFailure(
+                ERR_AUTH, "主会话已归档，请取消归档后再打开侧聊。", reason="archived_parent")
+        if not self._codex_profile_migration_ok or not self._codex_work_profile_migration_ok:
+            raise _BtwSpawnFailure(ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="profile_migration")
+        self._check_btw_owner_limit(owner_id)
+        # Both the parent and its fork need a resident slot. Don't evict an
+        # unrelated session or start a native client if only one slot is free.
+        available = self.cfg.max_concurrent_sessions - len(self.sessions)
+        if available < 2 and available + sum(
+            self._session_can_evict(key, ctx) for key, ctx in self.sessions.items()
+        ) < 2:
+            raise _BtwSpawnFailure(ERR_BUSY, _BTW_POOL_FULL, reason="session_limit")
+        try:
+            return await self._spawn(
+                resume_id=native_id, engine="codex", resume_for_btw=True,
+                raise_on_failure=True, **self._codex_spawn_profile_kwargs(profile),
+            )
+        except _SpawnFailure as exc:
+            raise _BtwSpawnFailure.from_codex_resume(exc) from exc
+
     async def _handle_open_btw(self, cmd):
         if not getattr(cmd, "client_id", None):
             return await self._send_btw_error(
                 cmd, ERR_AUTH, "btw requires an authenticated owner",
                 engine="unknown", stage="routing", reason="missing_owner")
-        parent = self._ctx_for(getattr(cmd, "sid", None))
+        cid = cmd.client_id
+        owner_id = getattr(cmd, "owner_id", None) or cid
+        target = getattr(cmd, "sid", None)
+        parent = self._ctx_for(target)
+        if parent is not None and parent.btw:
+            # A fork can outlive its evicted parent. Never fork the fork.
+            target = parent.parent_sid if parent.engine == "codex" else None
+            parent = self._ctx_by_sid(parent.parent_sid or "")
+        if parent is None and target:
+            try:
+                parent = await self._resume_codex_btw_parent(target, owner_id)
+            except _BtwSpawnFailure as exc:
+                return await self._send_btw_error(
+                    cmd, exc.code, exc.message, engine="codex", stage=exc.stage, reason=exc.reason)
+            except Exception:
+                return await self._send_btw_error(
+                    cmd, ERR_INTERNAL, _BTW_RESUME_FAILED,
+                    engine="codex", stage="resume", reason="resume_failed")
         if parent is None:
             return await self._send_btw_error(
                 cmd, ERR_NOT_RUNNING, "没有可 fork 的会话",
                 engine="unknown", stage="routing", reason="parent_not_loaded")
-        if parent.btw:  # never fork a fork — fork its parent instead
-            parent = self._ctx_by_sid(parent.parent_sid or "") or parent
         try:
-            btw = await self._spawn_btw(
-                parent,
-                owner_client_id=(getattr(cmd, "owner_id", None)
-                                 or getattr(cmd, "client_id", None)))
+            btw = await self._spawn_btw(parent, owner_client_id=owner_id)
         except _BtwSpawnFailure as exc:
             return await self._send_btw_error(cmd, exc.code, exc.message,
                                               engine=parent.engine, stage=exc.stage, reason=exc.reason)
-        cid = getattr(cmd, "client_id", None)
-        owner_id = (getattr(cmd, "owner_id", None)
-                    or getattr(cmd, "client_id", None))
         async with self._btw_lock:
             # Spawning performs native I/O before the fork can be announced.
             # Parent cleanup may remove that resident context while we await it;
@@ -39293,11 +39364,11 @@ class WrapperMachine:
                 or any(child.get("activity") == "running" for child in ctx.sdk.children))
         return True
 
-    async def _ensure_session_capacity(self) -> bool:
+    async def _ensure_session_capacity(self, *, keep: SessionContext | None = None) -> bool:
         if len(self.sessions) < self.cfg.max_concurrent_sessions:
             return True
         victim = next((key for key, ctx in self.sessions.items()
-                       if self._session_can_evict(key, ctx)), None)
+                       if ctx is not keep and self._session_can_evict(key, ctx)), None)
         if victim is None:
             return False
         try:
@@ -39393,7 +39464,8 @@ class WrapperMachine:
                      preload_history: bool = True,
                      _service_recovering: bool = False,
                      _service_worker_id: str | None = None,
-                     _service_socket: str | None = None) -> Optional[SessionContext]:
+                     _service_socket: str | None = None,
+                     *, resume_for_btw: bool = False) -> Optional[SessionContext]:
         """Create a SessionContext, connect its SDK subprocess, load history.
         Returns the ctx (added to the pool under its real or temp key) or None
         on legacy-route failure (an Error has been emitted). NewSession uses
@@ -39405,6 +39477,10 @@ class WrapperMachine:
         after connect; codex model as a per-turn field. An omitted Claude model
         resolves from current settings, then falls back to the curated default;
         omitted Codex controls retain native defaults."""
+        if resume_for_btw and not (
+            engine == "codex" and resume_id and raise_on_failure and not bootstrap
+        ):
+            raise ValueError("side chat recovery requires an exact, non-bootstrap Codex resume")
         explicit_claude_model = engine == "claude" and model is not None
         explicit_claude_auto_compact = bool(
             engine == "claude" and auto_compact_mode is not None)
@@ -39551,6 +39627,17 @@ class WrapperMachine:
                     route="sid", sid=wire_resume_id, unavailable_cwd=target_cwd,
                 )
                 return None
+            if resume_for_btw:
+                # Use the effective cwd (including migrations) and the account
+                # registry, then subject Work to the normal checks below.
+                try:
+                    space = await asyncio.to_thread(
+                        self._work.classify, "codex", resume_id, target_cwd,
+                        codex_profile_id=codex_profile.id,
+                    )
+                except Exception as exc:
+                    raise _BtwSpawnFailure(
+                        ERR_AUTH, _BTW_WORK_UNVERIFIED, reason="work_lookup") from exc
 
         # Concurrency cap (bootstrap always allowed). When full, evict an idle,
         # non-focused session (tear down its subprocess; the client keeps its
@@ -40226,6 +40313,8 @@ class WrapperMachine:
                 await ctx.sdk.connect(
                     **codex_connect_options,
                 )
+                if resume_for_btw and ctx.sdk.thread_id != resume_id:
+                    raise RuntimeError("Codex resumed a different thread")
                 if resume_id:
                     # A missing/stale rollout tail cannot retire a live choice.
                     # Validate the authoritative resume model before deciding
@@ -40399,7 +40488,8 @@ class WrapperMachine:
                     await reject(ERR_CC_CRASH, "会话连接未完成，请稍后重试。")
                     return None
             else:
-                log.exception("connect failed", error=str(e))
+                if not resume_for_btw:
+                    log.exception("connect failed", error=str(e))
                 try:
                     await ctx.sdk.disconnect()
                 except Exception:
@@ -40426,7 +40516,8 @@ class WrapperMachine:
         except Exception as e:
             # The handle is connected but not resident yet. A failed effort or
             # daemon-epoch probe would otherwise orphan its private child/proxy.
-            log.exception("post-connect spawn initialization failed", error=str(e))
+            if not resume_for_btw:
+                log.exception("post-connect spawn initialization failed", error=str(e))
             try:
                 await ctx.sdk.disconnect()
             except Exception:
@@ -40628,19 +40719,16 @@ class WrapperMachine:
                 await self._publish_claude_auto_compact(ctx, force=True)
         if engine == "claude" and resume_id:
             await self._restore_claude_fallback_notice(ctx)
-        log.info("session spawned", resume=resume_id, cwd=target_cwd, key=key,
-                 resident=len(self.sessions))
+        if resume_for_btw:
+            log.info("side chat parent resumed", engine=engine, space=space)
+        else:
+            log.info("session spawned", resume=resume_id, cwd=target_cwd, key=key,
+                     resident=len(self.sessions))
         if engine == "claude" and broker_handle is None:
             await claude_service.activate(self, ctx)
         return ctx
 
-    async def _spawn_btw(
-        self, parent: SessionContext, owner_client_id: Optional[str] = None,
-    ) -> SessionContext:
-        """Spawn an ephemeral /btw fork of `parent`: a throwaway side-session that
-        inherits the parent's context (codex thread/fork · cc fork_session) and
-        streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
-        discarded on close. Its turns reuse the normal _run_turn path."""
+    def _check_btw_owner_limit(self, owner_client_id: str | None) -> None:
         if not owner_client_id:
             raise _BtwSpawnFailure(ERR_AUTH, "btw requires a bound client", reason="missing_owner")
         max_owner_forks = max(
@@ -40656,6 +40744,15 @@ class WrapperMachine:
                 f"你的侧聊已达到设备设置的上限（{max_owner_forks} 个），请关闭一个后再新建。",
                 reason="owner_limit" if max_owner_forks else "no_side_slots",
             )
+
+    async def _spawn_btw(
+        self, parent: SessionContext, owner_client_id: Optional[str] = None,
+    ) -> SessionContext:
+        """Spawn an ephemeral /btw fork of `parent`: a throwaway side-session that
+        inherits the parent's context (codex thread/fork · cc fork_session) and
+        streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
+        discarded on close. Its turns reuse the normal _run_turn path."""
+        self._check_btw_owner_limit(owner_client_id)
         pending_private_forks = sum(
             1 for resident in self.sessions.values()
             if resident.btw and resident.engine != "codex"
@@ -40749,9 +40846,8 @@ class WrapperMachine:
                     reason="cli_preflight",
                 ) from exc
         # btw counts toward the cap; evict an idle, non-focused, non-btw victim.
-        if not await self._ensure_session_capacity():
-            raise _BtwSpawnFailure(
-                ERR_BUSY, "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。", reason="session_limit")
+        if not await self._ensure_session_capacity(keep=parent):
+            raise _BtwSpawnFailure(ERR_BUSY, _BTW_POOL_FULL, reason="session_limit")
         if engine == "codex":
             codex_handle_kwargs = {
                 "cwd": parent.cwd,
