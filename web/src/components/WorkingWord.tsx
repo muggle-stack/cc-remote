@@ -59,9 +59,7 @@ function RotatingWord({ scope, label }: { scope: string; label: string }) {
 
 export function WorkingWord({ engine, scope, label }: { engine: Engine; scope: string; label: string }) {
   if (engine === "dsh") {
-    const word = "深度求索中…";
-    return <span className="dsh-shimmer">{word}<span className="dsh-shimmer-sweep"
-      data-text={word} aria-hidden="true" /></span>;
+    return <span className="dsh-shimmer">深度求索中…</span>;
   }
   return <RotatingWord key={scope} scope={scope} label={label} />;
 }

@@ -22397,7 +22397,7 @@ for (const [engine, color] of [["codex", "#8590FF"], ["claude", "#DB7C5E"], ["ds
     await expect(page.getByRole("button", { name: "查看 token 用量" })).toHaveCount(0);
     await expect(working).not.toContainText("tokens");
     if (engine === "dsh") {
-      await expect(word.locator(".dsh-shimmer-sweep")).toHaveCSS("animation-duration", "1.5s");
+      await expect(word).toHaveCSS("animation-duration", "1.5s");
       await expect(word).toHaveCSS("--accent-text", color);
     } else {
       await expect(word).toHaveCSS("animation-duration", "3s, 0.25s");
