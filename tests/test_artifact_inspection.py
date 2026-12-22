@@ -5,6 +5,7 @@ import json
 from io import BytesIO
 import os
 from pathlib import Path
+import sqlite3
 from zipfile import ZipFile
 
 import pytest
@@ -68,6 +69,20 @@ async def test_claude_bridge_returns_image_and_keeps_its_workspace(tmp_path: Pat
         assert (moved / "view.png").read_bytes() == original
     finally:
         await bridge.aclose()
+
+
+def test_codex_fork_publishes_only_its_confirmed_workspace(tmp_path: Path):
+    first, second = [preview.prepare_codex_scope(tmp_path, "primary", None, ephemeral_fork=True)
+                     for _ in range(2)]
+    with pytest.raises(ValueError, match="unavailable"):
+        preview._codex_workspace(first)
+    preview.bind_codex_scope(first, "fork-1", str(tmp_path), fork_account="primary")
+    assert preview.prepare_codex_scope(tmp_path, "primary", "fork-1") == first
+    with pytest.raises(sqlite3.IntegrityError):
+        preview.bind_codex_scope(second, "fork-1", str(tmp_path.parent), fork_account="primary")
+    with pytest.raises(ValueError, match="unavailable"):
+        preview._codex_workspace(second)
+    assert preview._codex_workspace(first) == preview._workspace(str(tmp_path))
 
 
 @pytest.mark.asyncio

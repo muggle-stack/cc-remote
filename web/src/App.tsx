@@ -338,7 +338,8 @@ const DshGoalPanel = lazy(() => import("./components/DshGoalPanel"));
 const GoalPanel = lazy(() => import("./components/GoalPanel").then(
   ({ GoalPanel: Panel }) => ({ default: Panel }),
 ));
-const BtwPanel = lazy(() => import("./components/BtwPanel").then(
+const loadBtwPanel = () => import("./components/BtwPanel");
+const BtwPanel = lazy(() => loadBtwPanel().then(
   ({ BtwPanel: Panel }) => ({ default: Panel }),
 ));
 const ArtifactPanel = lazy(() => import("./components/ArtifactPanel").then(
@@ -1299,16 +1300,23 @@ export default function App() {
     state.btwRevision, state.connState === "connected" && state.wrapperOnline);
   const btwPanelKey = visibleParentSid && (!isCodeOnlyEngine(engine) || dshSides)
     ? btwPanelScopeKey(machineId, space, engine, visibleParentSid) : null;
+  const canOpenCodexBtw = !!btwPanelKey && engine === "codex";
+  useEffect(() => {
+    if (canOpenCodexBtw) void loadBtwPanel().catch(() => {});
+  }, [canOpenCodexBtw]);
   const btwPanelVisible = !!btwPanelKey && btwPanelScopes.includes(btwPanelKey);
   const btwPanelVisibleRef = useRef(btwPanelVisible);
   btwPanelVisibleRef.current = btwPanelVisible;
   const activeBtwGroup = visibleParentSid
     ? state.btwByParentSid[visibleParentSid] : undefined;
-  const activeBtw = activeBtwGroup?.chats.find(
+  const selectedBtw = activeBtwGroup?.chats.find(
     (chat) => chat.sid === activeBtwGroup.activeSid);
-  const activeBtwSid = activeBtw?.sid ?? null;
   const btwOpenState = visibleParentSid ? btwOpeningByParentSid[visibleParentSid] : undefined;
   const btwOpening = btwOpenState === true;
+  // A catalog sync can select a sibling before our own open reply arrives.
+  // Keep every action detached from real threads until that reply is matched.
+  const activeBtw = btwOpening && engine === "codex" ? undefined : selectedBtw;
+  const activeBtwSid = activeBtw?.sid ?? null;
   // The rendered slot owns desktop split space, never retained chat data.
   // A hidden BTW can keep running; an empty/opening visible BTW still needs room.
   const btwShowing = btwPanelVisible && !!visibleParentSid;
@@ -1836,7 +1844,7 @@ export default function App() {
   const activeBtwDraftKey = composerDraftKey(
     machineId, space,
     (activeBtw?.engine ?? focusedEngine),
-    `btw:${activeBtwSid ?? visibleParentSid ?? "opening"}`,
+    activeBtwSid ? `btw:${activeBtwSid}` : `btw-opening:${visibleParentSid}`,
   );
   const inlineImageAssets = focusedSid
     ? inlineImageAssetsRef.current.forSession(focusedSid) : {};
@@ -3939,11 +3947,16 @@ export default function App() {
             const pendingRequestId = pending?.requestId ?? null;
             // Only the exact fork requested by this window may receive the
             // selection, even if another tab or session is active by now.
-            if (pending && (pending.quote || pending.input) && pending.requestId === msg.request_id
+            if (pending && pending.requestId === msg.request_id
                 && requestedParent === msg.parent_sid
                 && (knownChat || msg.revision >= stateRef.current.btwRevision)) {
               const key = composerDraftKey(machineId, pending.space, msg.engine, `btw:${msg.btw_sid}`);
               const drafts = btwDraftsRef.current;
+              if (msg.engine === "codex") {
+                drafts.rekey(composerDraftKey(machineId, pending.space, msg.engine,
+                  `btw-opening:${requestedParent}`), key);
+                if (knownChat) dispatch({ type: "select_btw", parentSid: msg.parent_sid, btwSid: msg.btw_sid });
+              }
               if (pending.input && !drafts.get(key).input) {
                 drafts.set(key, { ...drafts.get(key), input: pending.input.text });
                 pending.input.onTransferred();
@@ -4209,6 +4222,10 @@ export default function App() {
             if (pendingBtwRequest) {
               pendingBtwByParentRef.current.delete(msg.old_key);
               if (!pendingBtwByParentRef.current.has(msg.session_id)) {
+                btwDraftsRef.current.rekey(
+                  composerDraftKey(machineId, pendingBtwRequest.space, "codex", `btw-opening:${msg.old_key}`),
+                  composerDraftKey(machineId, pendingBtwRequest.space, "codex", `btw-opening:${msg.session_id}`),
+                );
                 pendingBtwByParentRef.current.set(
                   msg.session_id, pendingBtwRequest);
                 btwRequestParentsRef.current.set(

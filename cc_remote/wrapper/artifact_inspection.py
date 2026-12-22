@@ -75,7 +75,7 @@ def _workspace(cwd: str) -> _Workspace:
 
 
 def prepare_codex_scope(
-    state_dir: Path, codex_home: str, thread_id: str | None,
+    state_dir: Path, codex_home: str, thread_id: str | None, *, ephemeral_fork: bool = False,
 ) -> CodexArtifactScope:
     """Reuse the same key across reconnects to a daemon-resident native thread."""
     directory = state_dir.resolve() / "artifact-inspection"
@@ -98,6 +98,11 @@ def prepare_codex_scope(
             scope TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
             PRIMARY KEY(scope, id)
         )""")
+        if ephemeral_fork:
+            # A fresh fork has no resident scope to reuse. Hand the MCP server
+            # its random key now, but publish it only after thread/fork succeeds.
+            # Until then _codex_workspace rejects it, just like an unbound row.
+            return database, key
         connection.execute(
             "INSERT OR IGNORE INTO scopes (key, account, thread_id) VALUES (?, ?, ?)",
             (key, codex_home, thread_id),
@@ -110,10 +115,19 @@ def prepare_codex_scope(
     return database, key
 
 
-def bind_codex_scope(scope: CodexArtifactScope, thread_id: str, cwd: str) -> None:
+def bind_codex_scope(
+    scope: CodexArtifactScope, thread_id: str, cwd: str, *, fork_account: str | None = None,
+) -> None:
     database, key = scope
     root, (device, inode) = _workspace(cwd)
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as connection, connection:
+        if fork_account is not None:
+            # Never replace an existing key or another thread's binding.
+            connection.execute(
+                "INSERT INTO scopes (key, account, thread_id, cwd, device, inode) VALUES (?, ?, ?, ?, ?, ?)",
+                (key, fork_account, thread_id, root, str(device), str(inode)),
+            )
+            return
         updated = connection.execute(
             "UPDATE scopes SET thread_id = ?, cwd = ?, device = ?, inode = ? "
             "WHERE key = ? AND (thread_id IS NULL OR thread_id = ?)",

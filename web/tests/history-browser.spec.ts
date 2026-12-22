@@ -10264,7 +10264,8 @@ for (const afterOpen of ["wait", "type-main", "close"] as const) {
     await expect(mainInput).toBeEnabled();
     await page.keyboard.press("Control+Shift+k");
     const panel = page.locator(".btw-panel:visible");
-    await expect(panel.getByRole("textbox")).toBeDisabled();
+    await expect(panel.getByRole("textbox")).toBeFocused();
+    await expect(panel.locator(".btw-send")).toBeDisabled();
     await expect.poll(() => relay.commands.filter(c => c.type === "open_btw").length).toBe(1);
     const open = relay.commands.find(c => c.type === "open_btw")!;
     if (afterOpen === "type-main") {
@@ -10678,11 +10679,13 @@ test("side chat scope retains the mounted chat across harness switches and relea
   const input = panel.getByRole("textbox");
   await input.fill("尚未发送的侧聊草稿");
   await input.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(3, 6));
-  await page.keyboard.press("Meta+2");
+  const modifier = await page.evaluate(() => navigator.platform.startsWith("Linux")
+    && !/Android|CrOS/.test(navigator.userAgent) ? "Alt" : "Meta");
+  await page.keyboard.press(modifier + "+2");
   await expect(panel).toHaveCount(0);
   expect(await original.evaluate(node => node.isConnected)).toBe(true);
   relay.emit({ type: "delta", sid: "btw-layout-child", message_id: "retained-answer", text: "，后台继续输出" });
-  await page.keyboard.press("Meta+1");
+  await page.keyboard.press(modifier + "+1");
   await expect(panel).toContainText("后台继续输出");
   await expect(input).toHaveValue("尚未发送的侧聊草稿");
   expect(await input.evaluate(node => [(node as HTMLTextAreaElement).selectionStart,
@@ -10712,10 +10715,12 @@ test("side chat scope keeps its reading position through hidden live output", as
   await page.waitForTimeout(250);
   const position = await thread.evaluate(node => node.scrollTop);
   const original = (await thread.elementHandle())!;
-  await page.keyboard.press("Meta+2");
+  const modifier = await page.evaluate(() => navigator.platform.startsWith("Linux")
+    && !/Android|CrOS/.test(navigator.userAgent) ? "Alt" : "Meta");
+  await page.keyboard.press(modifier + "+2");
   await expect(panel).toHaveCount(0);
   relay.emit({ type: "delta", sid: "btw-layout-child", message_id: "reading-answer", text: "\n\n新的后台内容。" });
-  await page.keyboard.press("Meta+1");
+  await page.keyboard.press(modifier + "+1");
   await expect(panel).toContainText("新的后台内容。");
   await expect.poll(() => thread.evaluate(node => node.scrollTop)).toBeCloseTo(position, 0);
   expect(await original.evaluate(node => node === document.querySelector(".btw-panel .thread"))).toBe(true);
@@ -11216,6 +11221,46 @@ test("side chat scope scrolls an eighth tab into view when opened", async ({ pag
   expect(await strip.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
 });
 
+test("side chat scope accepts a draft before Codex responds without sending to a sibling", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 881 });
+  const relay = await mockRightPanelRelay(page, { visible: true, retained: false });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  const input = panel.locator("[data-btw-composer]");
+  const add = panel.getByRole("button", { name: "新建侧边对话", exact: true });
+  const requests = () => relay.commands.filter(c => c.type === "open_btw");
+  const sent = () => relay.commands.filter(c => c.type === "query" || c.type === "steer");
+  for (const n of [1, 2]) {
+    await add.click();
+    await expect.poll(requests).toHaveLength(n);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("");
+    await input.fill("草稿" + n);
+    await input.press("Enter");
+    await expect(panel.locator(".btw-send")).toBeDisabled();
+    const sid = "btw-new-" + n;
+    if (n === 2) {
+      relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 3,
+        sessions: [1, 2].map(i => ({ btw_sid: "btw-new-" + i, parent_sid: "layout-parent",
+          engine: "codex" as const, created_at: i, state: "idle" as const })) });
+      await expect(panel.getByRole("tab")).toHaveCount(2);
+      await expect(input).toHaveValue("草稿2");
+      await expect(panel.locator(".btw-send")).toBeDisabled();
+    }
+    relay.emit({ type: "btw_opened", sid, btw_sid: sid, parent_sid: "layout-parent",
+      engine: "codex", created_at: n, revision: n + 1, request_id: String(requests()[n - 1].request_id) });
+    await expect(panel.locator(".btw-send")).toBeEnabled();
+    await expect(input).toHaveValue("草稿" + n);
+    await expect(input).toBeFocused();
+    expect(sent()).toHaveLength(0);
+  }
+  await input.press("Enter");
+  await expect.poll(sent).toHaveLength(1);
+  expect(sent()[0].sid).toBe("btw-new-2");
+  await panel.getByRole("tab").first().click();
+  await expect(input).toHaveValue("草稿1");
+});
+
 test("side chat scope retains a safe opening error until dismissed or retried", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 881 });
   const relay = await mockRightPanelRelay(page, { visible: true, retained: false, engine: "codex" });
@@ -11233,6 +11278,8 @@ test("side chat scope retains a safe opening error until dismissed or retried", 
   };
   await expect(panel).toContainText("暂无侧边对话");
   const first = await start(1);
+  const input = panel.locator("[data-btw-composer]");
+  await input.fill("保留到重试成功");
   relay.emit({ type: "error", sid: "layout-parent", code: "busy", request_id: first,
     message: "你的侧聊已达到设备设置的上限（0 个），请关闭一个后再新建。" });
   await expect(alert).toContainText("MAX_CONCURRENT_SESSIONS");
@@ -11250,6 +11297,7 @@ test("side chat scope retains a safe opening error until dismissed or retried", 
     btw_sid: "btw-layout-child", parent_sid: "layout-parent", engine: "codex",
     created_at: 1, revision: 2, request_id: third });
   await expect(panel.locator(".btw-chat-tab")).toHaveCount(1);
+  await expect(input).toHaveValue("保留到重试成功");
   await expect(alert).toHaveCount(0);
 });
 
