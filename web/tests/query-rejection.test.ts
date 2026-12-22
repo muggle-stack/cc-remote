@@ -19,7 +19,7 @@ try {
   assert.match(presentSidechatOpenProblem({ code: "internal", message: "这个会话还没有上下文,先发一条消息再开 btw" }),
     /先在主会话发送一条消息/);
   assert.match(presentSidechatOpenProblem({ code: "busy", message: "你的侧聊已达到设备设置的上限（3 个），请关闭一个后再新建。" }),
-    /已打开 3 个侧聊/);
+    /已打开 3 个侧聊.*收起面板仍占名额.*关闭一个侧聊标签/);
   assert.match(presentSidechatOpenProblem({ code: "dsh_sidechat_limit", message: "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。" }),
     /至少 2/);
   const providerMismatch = "当前模型服务商与此会话保存的服务商不同，本次未发送。"

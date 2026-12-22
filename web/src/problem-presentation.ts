@@ -206,7 +206,7 @@ export function presentSidechatOpenProblem(error: Pick<ErrorMsg, "code" | "messa
     const limit = /^你的侧聊已达到设备设置的上限（([0-8]) 个），请关闭一个后再新建。$/.exec(message);
     if (limit) return limit[1] === "0"
       ? NO_SIDECHAT_SLOTS
-      : `已打开 ${limit[1]} 个侧聊，已达上限。请先关闭一个侧聊。`;
+      : `已打开 ${limit[1]} 个侧聊，已达上限。收起面板仍占名额，请回到对应主会话，关闭一个侧聊标签后再试。`;
     if (message === "设备的会话池已满，请关闭一个侧聊或等一个正在运行的会话结束。")
       return "设备的会话已满，请关闭一个侧聊或等待其他会话结束。";
     if (message === "临时侧边会话已满，请稍后重试。") return message;

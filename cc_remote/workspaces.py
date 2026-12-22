@@ -1737,6 +1737,23 @@ class WorkRegistry:
             )
         return changed
 
+    def matches_codex_scope(
+        self, session_id: str, profile_id: str, work_id: str | None,
+    ) -> bool:
+        """Check an evicted parent without treating unassigned Work as Code."""
+        self.initialize()
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT work_id, codex_profile_id, archived FROM work_sessions "
+                "WHERE engine = 'codex' AND session_id = ? "
+                "AND (codex_profile_id = ? OR codex_profile_id IS NULL) LIMIT 2",
+                (session_id, profile_id),
+            ).fetchall()
+        if work_id is None:
+            return not rows
+        return (len(rows) == 1 and rows[0]["codex_profile_id"] == profile_id
+                and rows[0]["work_id"] == work_id and not rows[0]["archived"])
+
     def get_by_session(
         self,
         session_id: str,
