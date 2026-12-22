@@ -14,8 +14,14 @@
 ### Claude
 
 Wrapper 使用日常 Claude Code，默认 `~/.local/bin/claude`，最低版本 `2.1.263`。
-`CLAUDE_BIN` 留空仍使用该路径；显式覆盖必须是绝对路径。Agent SDK 固定为
-`0.2.174`，不会使用 SDK 自带 CLI 替代你的日常安装。
+`CLAUDE_BIN` 留空仍使用该路径，显式覆盖必须是绝对路径。Agent SDK 固定为
+`0.2.201`。升级 SDK 后，Wrapper 仍使用日常 CLI。
+
+要在模型列表中选择 Opus 5.6 或 Sonnet 5.6，请使用 Claude Code
+[`2.1.354` 或更新版本](https://github.com/anthropics/claude-code/releases/tag/v2.1.354)。
+可用模型由账号和组织策略决定。切换到 5.6 后，如需沿用 5.5 的思考强度或自动压缩阈值，
+请在新模型上重新设置。使用独立 Claude 服务时，Wrapper 与服务的 SDK 版本必须一致，
+请按[服务升级说明](claude-session-service.md#first-migration-and-subsequent-deployments)安排切换。
 
 原生 CLI、Desktop 和 Agent View 拥有的会话先在 Remote 中只读镜像。用户主动接管时，
 Wrapper 仅向核验过的同用户 Claude 进程发送 SIGTERM，确认释放后恢复同一会话；

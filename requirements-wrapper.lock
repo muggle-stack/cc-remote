@@ -230,13 +230,13 @@ cffi==2.1.0 ; platform_python_implementation != 'PyPy' \
     # via
     #   -c requirements.lock
     #   cryptography
-claude-agent-sdk==0.2.174 \
-    --hash=sha256:0d46be4e858418227d1d455c7787335f4bed073899f48b657c01cc210683803f \
-    --hash=sha256:2380f28ad19c9f95d2de01d75ad4eeffa1ec2008cb4e35e5bc569de6279d85f9 \
-    --hash=sha256:368699227f4ccb6fff541f4add983854fdd6e95fed5e509264cb079316ae234b \
-    --hash=sha256:728592effdfe63e96fbad7ba3b2ddf642e3aad344e73692b429898fbfcb33f12 \
-    --hash=sha256:7729458ca2e0031e6d67452dd8fdda4ff07b4fcf40c4bfed867c78ae963bdbdd \
-    --hash=sha256:8be611533b7be210791a39716479d7d692e5e3afe8798529b5262db00f470165
+claude-agent-sdk==0.2.201 \
+    --hash=sha256:2660d959973ae0fcaaee6dfbe37a8e204097c36bd18c5b8420edfa7ac5786f70 \
+    --hash=sha256:38567255395cc1dff92cb2e82a2f804a892e650ba34984e47b4861159c100239 \
+    --hash=sha256:641b807215fa4023b636ff1292f6d122a081af212d371e2d6b2cf7030213e869 \
+    --hash=sha256:ab5bb9e7eb920cf832a5db84bc933d4778f094662ab3cb8e38aea7c9a92afa64 \
+    --hash=sha256:cc565049ec23edb4ed5320fb82f456310ff02242b4b380b50ae0191d59249a32 \
+    --hash=sha256:eee3a27687488bdb16ca7389dd6a0b0d7e8210b82da621275869ebd784bc40bc
     # via
     #   -c requirements.lock
     #   -r requirements-wrapper.txt

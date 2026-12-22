@@ -100,12 +100,14 @@ async def test_handle_model_ceiling_ignores_replaced_context_and_bounds_setting(
     assert handle.auto_compact_threshold_tokens == 150_000
 
 
-def test_native_catalog_keeps_new_models_and_exact_effort_capabilities():
+@pytest.mark.parametrize("version", ["5.5", "5.6"])
+def test_native_catalog_keeps_new_models_and_exact_effort_capabilities(version):
+    opus = "claude-opus-" + version.replace(".", "-")
     raw = [
-        {"value": "default", "resolvedModel": "claude-opus-5-5",
+        {"value": "default", "resolvedModel": opus,
          "displayName": "Default", "supportedEffortLevels": ["high"]},
-        {"value": "opus", "resolvedModel": "claude-opus-5-5",
-         "displayName": "Opus", "description": "Opus 5.5 · Native description",
+        {"value": "opus", "resolvedModel": opus,
+         "displayName": "Opus", "description": f"Opus {version} · Native description",
          "supportsEffort": True, "supportedEffortLevels": ["high", "max", "max"]},
         {"value": "haiku", "resolvedModel": "claude-haiku-future",
          "supportsEffort": False, "supportedEffortLevels": ["high"]},
@@ -114,7 +116,7 @@ def test_native_catalog_keeps_new_models_and_exact_effort_capabilities():
     ]
     result = models._normalize(raw)
     assert [row["id"] for row in result] == [
-        "default", "claude-opus-5-5", "claude-haiku-future", "provider-deployment"]
+        "default", opus, "claude-haiku-future", "provider-deployment"]
     assert result[1]["display_name"] == "Opus"
     assert result[0]["is_default"] is True
     assert result[1]["efforts"] == ["high", "max"]

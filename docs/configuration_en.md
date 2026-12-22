@@ -15,8 +15,16 @@
 
 Wrapper uses daily Claude Code, normally `~/.local/bin/claude`, with a minimum
 version of `2.1.263`. Empty `CLAUDE_BIN` still selects this path; an explicit
-override must be absolute. Agent SDK is pinned to `0.2.174`; its bundled CLI does
-not replace your daily installation.
+override must be absolute. Agent SDK is pinned to `0.2.201`. Wrapper keeps using
+the daily CLI when you upgrade the SDK.
+
+For Opus 5.6 or Sonnet 5.6 in the model picker, use Claude Code
+[`2.1.354` or later](https://github.com/anthropics/claude-code/releases/tag/v2.1.354).
+Availability depends on the account and organization policy. If you want the
+same effort or auto-compact threshold you used on 5.5, set it again on 5.6.
+The persistent Claude service and Wrapper must use the same SDK version.
+Follow the [service upgrade guide](claude-session-service.md#first-migration-and-subsequent-deployments)
+when changing that version.
 
 Native CLI, Desktop and Agent View sessions are mirrored read-only until explicit
 takeover. Wrapper sends SIGTERM only to a verified same-user Claude process,

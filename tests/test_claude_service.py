@@ -134,8 +134,8 @@ def test_stop_task_reaches_only_the_attached_native_child(monkeypatch):
 
 def test_materialized_image_prompt_reaches_real_sdk_transport(tmp_path):
     import json
-    from types import SimpleNamespace
     from claude_agent_sdk import ClaudeSDKClient
+    from claude_agent_sdk._internal.query import Query
     from cc_remote.claude_service.server import Session
 
     async def run():
@@ -147,8 +147,9 @@ def test_materialized_image_prompt_reaches_real_sdk_transport(tmp_path):
 
         session = Session(tmp_path, {})
         client = ClaudeSDKClient()
-        client._query = SimpleNamespace()
         client._transport = Transport()
+        # Exercise the SDK's prompt tracking for both iterable and text inputs.
+        client._query = Query(transport=client._transport, is_streaming_mode=True)
         session.client = client
         message = {"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": "inspect attachment"},
@@ -163,6 +164,7 @@ def test_materialized_image_prompt_reaches_real_sdk_transport(tmp_path):
             await session.mutate("commit", "commit", {"turn_id": "image", "seq": session.terminal_seq})
             await session.mutate("next", "query", {"turn": {"id": "text"}, "prompt": "next"})
             assert len(writes) == 2
+            assert writes[1]["message"] == {"role": "user", "content": "next"}
         finally:
             session.journal.close()
 

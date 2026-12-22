@@ -18,6 +18,7 @@ import sys
 import pytest
 
 from cc_remote.protocol import PROTOCOL_VERSION
+from cc_remote.wrapper.claude_runtime import VERIFIED_SDK_VERSION
 from deploy.caddy_managed_block import (
     BEGIN_MARKER,
     END_MARKER,
@@ -955,7 +956,7 @@ def test_release_docs_and_examples_describe_one_atomic_layout():
     assert "WEB_STATIC_DIR=/opt/cc-remote/current/web/dist" in relay_env
     assert "WorkingDirectory=/opt/cc-remote/current" in unit
     assert "ExecStart=/opt/cc-remote/current/.venv/bin/python" in unit
-    assert "claude-agent-sdk==0.2.174" in claude
+    assert f"claude-agent-sdk=={VERIFIED_SDK_VERSION}" in claude
     assert f"protocol v{PROTOCOL_VERSION}" in claude
     assert "0.2.110" not in claude
     assert not re.search(r"\bprotocol v10\b", claude)
