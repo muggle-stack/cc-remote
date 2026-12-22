@@ -1,8 +1,9 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 import asyncio
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from cc_remote.protocol import (
     ERR_AUTH,
     CodexProfileInfo,
     Error,
+    OpenBtw,
     SessionList,
     SessionListInvalidated,
     WorkArtifacts,
@@ -89,6 +91,170 @@ def _context(
         engine="codex",
         codex_profile_id=profile_id,
     )
+
+
+async def _evict_codex_parent(tmp_path, monkeypatch, *, work=False):
+    machine, transport = _machine(tmp_path)
+    parent = _context("stack@parent", "parent", "stack")
+    parent.sdk = SimpleNamespace(disconnect=AsyncMock())
+    parent.cwd = str(tmp_path)
+    if work:
+        store = machine._work.for_engine("codex")
+        record = store.create_session(codex_profile_id="stack")
+        store.bind_session(record.work_id, "parent", codex_profile_id="stack")
+        parent.space, parent.work_id, parent.cwd = "work", record.work_id, record.cwd
+    else:
+        # No native cwd: the saved override alone must be sufficient.
+        machine._codex_controls.set_cwd_override(parent.key, parent.cwd)
+    home = tmp_path / "stack"
+    rollout = home / "sessions" / "rollout-parent.jsonl"
+    rollout.parent.mkdir(parents=True, exist_ok=True)
+    meta = {"id": "parent"}
+    if work:
+        meta["cwd"] = parent.cwd
+    rollout.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
+        db.execute("INSERT INTO threads VALUES ('parent', ?, 0)", (str(rollout),))
+    machine.sessions[parent.key] = parent
+    focused = _context("primary@parent", "parent", "primary")
+    machine.sessions[focused.key] = focused
+    machine.focused_sid = focused.key
+    machine.cfg.max_concurrent_sessions = 2
+    assert await machine._ensure_session_capacity()
+    assert parent.key not in machine.sessions
+    machine.cfg.max_concurrent_sessions = 3
+    for name in ("_watch_session", "_prime_codex_ownership", "_recover_codex_owned_turn",
+                 "_resolve_codex_session_effort", "_stamp_codex_daemon_epoch"):
+        monkeypatch.setattr(machine, name, AsyncMock())
+    monkeypatch.setattr(machine_module, "codex_catalog", AsyncMock(return_value=[]))
+    monkeypatch.setattr(machine_module, "codex_permission_profiles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(machine_module, "clamp_effort", AsyncMock(return_value="high"))
+    monkeypatch.setattr(machine_module, "codex_session_settings", lambda *a, **k: {})
+    command = OpenBtw(sid=parent.key, request_id="request", client_id="browser",
+                      owner_id="owner", cmd_id="open")
+    return machine, transport, command, parent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", [True, False])
+@pytest.mark.parametrize("from_child", [True, False])
+async def test_open_btw_restores_evicted_codex_parent_once(tmp_path, monkeypatch, work, from_child):
+    machine, transport, command, original = await _evict_codex_parent(
+        tmp_path, monkeypatch, work=work)
+    if from_child:
+        sibling = _context("btw-existing", "private", "stack")
+        sibling.btw, sibling.owner_client_id = True, command.owner_id
+        sibling.parent_sid = original.key
+        machine.sessions[sibling.key] = sibling
+        machine.cfg.max_concurrent_sessions = 4
+        command.sid = sibling.key
+    calls = []
+
+    async def connect(handle, *, resume_id, cwd, fork=False, **kwargs):
+        calls.append((resume_id, cwd, fork))
+        handle.thread_id = "child" if fork else resume_id
+
+    monkeypatch.setattr(machine_module.CodexHandle, "connect", connect)
+    await machine._process_command(command)
+    await machine._process_command(command)
+    assert calls == [("parent", original.cwd, False), ("parent", original.cwd, True)], transport.sent
+    opened = [m for m in transport.sent if m.type == "btw_opened"]
+    assert len(opened) == 2 and opened[0].btw_sid == opened[1].btw_sid
+    assert opened[0].parent_sid == original.key
+    assert machine.focused_sid == "primary@parent"
+    for key in (original.key, opened[0].btw_sid):
+        ctx = machine.sessions[key]
+        assert (ctx.space, ctx.work_id) == (original.space, original.work_id)
+        assert ctx.sdk.codex_home == str(tmp_path / "stack")
+        assert ctx.sdk.work_mode is work
+        if work:
+            assert ctx.sdk.daemon_mode == "off"
+            assert ctx.sdk.permission_profile == "cc_remote_work"
+    if from_child:
+        # The command targets the sibling, so the scheduler cannot pin the
+        # parent. A full pool must reject instead of evicting it for the fork.
+        command.cmd_id = "another"
+        command.request_id = "retry"
+        await machine._process_command(command)
+        assert original.key in machine.sessions and len(calls) == 2
+        assert any(isinstance(m, Error) and m.code == "busy" for m in transport.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "migration", "legacy", "missing_work", "work_directory", "private", "archived",
+    "wrong_rollout", "no_room", "owner_limit", "unknown_parent", "stale_permission",
+])
+async def test_open_btw_refuses_unsafe_codex_resume(tmp_path, monkeypatch, case):
+    machine, transport, command, parent = await _evict_codex_parent(
+        tmp_path, monkeypatch, work=case == "missing_work")
+    store = machine._work.for_engine("codex")
+    if case == "migration":
+        machine._codex_work_profile_migration_ok = False
+    elif case == "legacy":
+        legacy = store.create_session()
+        store.bind_session(legacy.work_id, "parent")
+    elif case == "missing_work":
+        with sqlite3.connect(store.db_path) as db:
+            db.execute("DELETE FROM work_sessions WHERE work_id = ?", (parent.work_id,))
+    elif case == "work_directory":
+        record = store.create_session(codex_profile_id="stack")
+        machine._codex_controls.set_cwd_override(parent.key, record.cwd)
+    elif case == "private":
+        machine._private_codex_btw_threads[("stack", "parent")] = None
+    elif case == "archived":
+        with sqlite3.connect(tmp_path / "stack" / "state_5.sqlite") as db:
+            db.execute("UPDATE threads SET archived = 1")
+    elif case == "wrong_rollout":
+        (tmp_path / "stack/sessions/rollout-parent.jsonl").write_text("{}")
+    elif case == "no_room":
+        machine.cfg.max_concurrent_sessions = 2
+    elif case == "owner_limit":
+        machine.cfg.max_concurrent_sessions = 2
+        other = _context("btw-other", "other", "stack")
+        other.btw, other.owner_client_id = True, command.owner_id
+        machine.sessions[other.key] = other
+    elif case == "unknown_parent":
+        machine._evicted_codex_parents.clear()
+    elif case == "stale_permission":
+        machine._codex_controls.update(
+            parent.key, permission_profile=":removed-profile", approval_policy=None, web_search=None)
+    connect = AsyncMock()
+    monkeypatch.setattr(machine_module.CodexHandle, "connect", connect)
+    await machine._process_command(command)
+    connect.assert_not_awaited()
+    assert parent.key not in machine.sessions
+    errors = [m for m in transport.sent if isinstance(m, Error)]
+    assert len(errors) == 1 and errors[0].to == command.client_id
+    if case == "owner_limit":
+        assert "上限" in errors[0].message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["provider", "wrong_thread"])
+async def test_open_btw_resume_failure_is_redacted(tmp_path, monkeypatch, failure):
+    machine, transport, command, parent = await _evict_codex_parent(tmp_path, monkeypatch)
+    logger = Mock()
+    monkeypatch.setattr(machine_module, "log", logger)
+
+    async def connect(handle, **kwargs):
+        if failure == "provider":
+            raise RuntimeError("private-provider-detail")
+        handle.thread_id = "wrong-thread"
+
+    monkeypatch.setattr(machine_module.CodexHandle, "connect", connect)
+    disconnect = AsyncMock()
+    monkeypatch.setattr(machine_module.CodexHandle, "disconnect", disconnect)
+    await machine._process_command(command)
+    await machine._process_command(command)
+    disconnect.assert_awaited_once()
+    logger.warning.assert_called_once_with(
+        "side chat open failed", engine="codex", stage="resume", reason="parent_unavailable")
+    logger.exception.assert_not_called()
+    assert "private-provider-detail" not in repr(logger.mock_calls) + repr(transport.sent)
+    assert parent.key not in repr(logger.mock_calls)
+    assert parent.key not in machine.sessions
 
 
 def test_cli_thread_catalog_hint_dedupe_is_profile_scoped(tmp_path: Path) -> None:
