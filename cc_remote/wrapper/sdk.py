@@ -491,8 +491,7 @@ class SdkHandle:
             else effort_override
         )
         if auto_compact is not None:
-            # SDK 0.2.174 has no typed option yet, but intentionally forwards
-            # bounded extra_args to the pinned Claude Code runtime.
+            # The SDK forwards the native threshold through extra_args.
             extra_args["autocompact"] = auto_compact
         if self.work_mode:
             # Safe mode suppresses user-installed agents/plugins/MCP and other
@@ -583,10 +582,9 @@ class SdkHandle:
             ),
             skills=[] if self.work_mode else None,
             # The wrapper-owned Work settings file already contains the complete
-            # fail-closed sandbox including its filesystem allowlist. SDK 0.2.174
-            # replaces (rather than deep-merges) that object when `sandbox=` is
-            # also supplied, silently dropping filesystem policy and inlining
-            # provider credentials in argv. Pass only the policy path instead.
+            # fail-closed sandbox including its filesystem allowlist. Supplying
+            # sandbox= too makes the SDK inline the merged settings in argv,
+            # exposing provider credentials. Pass only the policy path.
             sandbox=None,
             # Work deliberately replaces Claude Code's coding-focused preset.
             # Code retains the official preset plus cc-remote's control tools.

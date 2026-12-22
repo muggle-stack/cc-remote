@@ -236,6 +236,7 @@ async def test_account_isolated_transport_scrubs_only_its_child_environment(
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.invalid")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ambient-aws")
     monkeypatch.setenv("WRAPPER_TOKEN", "control-secret")
+    monkeypatch.setenv("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP", "other-app")
     monkeypatch.setenv("CLAUDECODE", "nested")
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     parent = dict(os.environ)
@@ -277,6 +278,7 @@ async def test_account_isolated_transport_scrubs_only_its_child_environment(
     assert child["CLAUDE_CONFIG_DIR"] == "/profiles/company"
     assert child["WRAPPER_TOKEN"] == ""
     assert child["CLAUDE_CODE_ENTRYPOINT"] == "sdk-py"
+    assert "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP" not in child
     assert {
         key: value for key, value in child.items()
         if key.upper() == "CLAUDE_CODE_SDK_READS_SESSION_STATE"
@@ -285,6 +287,35 @@ async def test_account_isolated_transport_scrubs_only_its_child_environment(
     assert "AWS_ACCESS_KEY_ID" not in child
     assert "CLAUDECODE" not in child
     assert dict(os.environ) == parent
+
+
+@pytest.mark.asyncio
+async def test_isolated_transport_checks_running_cli_on_init(monkeypatch):
+    monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
+    frame = {"type": "system", "subtype": "init", "claude_code_version": "2.1.354"}
+    started = []
+    open_process = sdk_subprocess_cli.anyio.open_process
+
+    async def start_cli(command, **kwargs):
+        started.append(command)
+        assert kwargs["env"]["CLAUDE_AGENT_SDK_CLIENT_APP"] == "cc-remote"
+        return await open_process(
+            [sys.executable, "-I", "-c", f"print({json.dumps(frame)!r})"], **kwargs,
+        )
+
+    monkeypatch.setattr(sdk_subprocess_cli.anyio, "open_process", start_cli)
+    transport = account_isolated_transport(ClaudeAgentOptions(
+        cli_path="/fake/claude", model="claude-opus-5-6", client_app="cc-remote",
+    ))
+    await transport.connect()
+    try:
+        assert not transport._version_checked
+        assert [msg async for msg in transport.read_messages()] == [frame]
+        assert transport._version_checked
+        assert len(started) == 1
+        assert "--model=claude-opus-5-6" in started[0]
+    finally:
+        await transport.close()
 
 
 @pytest.mark.asyncio
@@ -407,17 +438,14 @@ def test_claude_work_passes_complete_policy_path_without_sdk_replacement(
     command = transport._build_command()
     settings_index = command.index("--settings")
 
-    # SDK 0.2.174 returns inline JSON here whenever options.sandbox is set,
-    # replacing the policy file's complete sandbox object. Work must pass the
-    # wrapper-owned file path verbatim instead.
+    # Merging sandbox options would put the policy's contents in argv.
     assert command[settings_index + 1] == str(policy)
     assert "secret-must-not-enter-argv" not in "\0".join(command)
     assert json.loads(policy.read_text(encoding="utf-8")) == payload
-    assert command[command.index("--tools") + 1] == ",".join(
-        CLAUDE_WORK_TOOLS)
+    assert "--tools=" + ",".join(CLAUDE_WORK_TOOLS) in command
     assert "--safe-mode" in command
     assert "--strict-mcp-config" in command
-    assert "--mcp-config" not in command
+    assert not any(arg.partition("=")[0] == "--mcp-config" for arg in command)
 
 
 def test_claude_code_profile_loads_only_its_native_user_settings(tmp_path):
@@ -836,7 +864,7 @@ def test_claude_preflight_inspects_effective_bundled_runtime(monkeypatch):
         sdk_module,
         "inspect_claude_runtime",
         lambda configured: seen.append(configured) or SimpleNamespace(
-            sdk_version="0.2.174",
+            sdk_version="0.2.201",
             cli_version="2.1.220",
             cli_source="bundled",
             cli_path="/sdk/_bundled/claude",
@@ -854,7 +882,7 @@ def test_claude_preflight_inspects_configured_runtime(monkeypatch, tmp_path):
         sdk_module,
         "inspect_claude_runtime",
         lambda configured: seen.append(configured) or SimpleNamespace(
-            sdk_version="0.2.174",
+            sdk_version="0.2.201",
             cli_version="2.1.220",
             cli_source="configured",
             cli_path=configured,

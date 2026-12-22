@@ -137,12 +137,8 @@ class AccountIsolatedSubprocessCLITransport(
 
         self._reject_windows_batch_cli(self._cli_path)
 
-        # Older SDKs check the executable before launch. Newer SDKs check
-        # its announced version on the init message instead.
-        check_version = getattr(self, "_check_claude_version", None)
-        if check_version is not None and not _sdk_cli.os.environ.get("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"):
-            await check_version()
-
+        # The pinned SDK checks the running CLI's system/init frame in the
+        # inherited reader. SdkHandle.preflight still enforces our CLI minimum.
         cmd = self._build_command()
         try:
             # Keep the SDK's precedence while starting from an account-clean
@@ -153,6 +149,15 @@ class AccountIsolatedSubprocessCLITransport(
                 **self._options.env,
                 "CLAUDE_AGENT_SDK_VERSION": _sdk_cli.__version__,
             })
+            # Match the SDK's attribution rules without forwarding an outer
+            # session's derived app name to a different account.
+            process_env.pop(_sdk_cli.DERIVED_CLIENT_APP_ENV, None)
+            if self._options.client_app is not None:
+                process_env[_sdk_cli.EXPLICIT_CLIENT_APP_ENV] = self._options.client_app
+            if _sdk_cli.EXPLICIT_CLIENT_APP_ENV not in process_env:
+                derived = await self._derive_client_app()
+                if derived is not None:
+                    process_env[_sdk_cli.DERIVED_CLIENT_APP_ENV] = derived
 
             # Preserve the pinned SDK's best-effort OpenTelemetry propagation.
             try:
