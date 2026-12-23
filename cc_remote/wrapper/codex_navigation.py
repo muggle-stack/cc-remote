@@ -12,7 +12,7 @@ from typing import TypeVar
 
 from cc_remote.task_store import TASK_SERVER, parse_task_receipt
 from cc_remote.wrapper.history_store import (
-    HistorySourceFingerprint, history_source_extends,
+    HistorySourceFingerprint, history_source_extends, public_question_input,
 )
 from cc_remote.wrapper.sanitize import bounded_text
 
@@ -191,6 +191,9 @@ def read_codex_navigation(
                              ('create_thread', 'send_message_to_thread', 'handoff_thread'))
                         OR (json_extract(item_json, '$.namespace')='cc_remote_tasks'
                             AND json_extract(item_json, '$.name')='task_result')
+                    WHEN item_type='mcpToolCall' AND length(CAST(item_json AS BLOB)) <= 131072 THEN
+                        json_extract(item_json, '$.server') IN ('cc_remote_ask', 'cc-remote-ask')
+                        AND json_extract(item_json, '$.tool')='ask_user'
                     ELSE 0 END)
                 ORDER BY rollout_ordinal
                 """
@@ -221,6 +224,9 @@ def read_codex_navigation(
                             "_archive_images": any(p.get("type") in {"image", "localImage"} for p in content)}
                 elif item_type == "agentMessage" and not isinstance(item.get("text"), str):
                     return None
+                elif item_type == "mcpToolCall":
+                    if not public_question_input(item.get("arguments")):
+                        continue
                 elif item_type == "functionCallOutput" and item.get("namespace") == TASK_SERVER:
                     receipt = parse_task_receipt(item)
                     if receipt is None:

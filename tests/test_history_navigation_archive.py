@@ -162,6 +162,40 @@ async def test_native_archive_only_counts_public_process(tmp_path, tool):
 
 
 @pytest.mark.asyncio
+async def test_codex_unopened_questions_survive_archive_cache_and_steer(tmp_path):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    ask = {"type": "mcpToolCall", "id": "call", "tool": "ask_user", "server": "cc_remote_ask",
+           "arguments": {"question": "Format?", "options": ["PDF", "Markdown"]}, "status": "completed",
+           "result": {"content": [{"type": "text", "text": "Markdown"}], "_meta": {"hidden": 1}}}
+    items = [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "export"}]},
+        {**ask, "id": "private", "arguments": {"secret": True, "question": "hidden"}},
+        {**ask, "id": "other", "server": "another-server"},
+        ask,
+        {"id": "message", "type": "agentMessage", "phase": "commentary", "text": "Reading files"},
+        {"id": "two", "type": "userMessage", "content": [{"type": "text", "text": "continue"}]},
+        {"id": "question", "type": "agentMessage", "phase": "final_answer", "text": "Style?",
+         "delivery": "async", "questions": [{"title": "Style?", "options": ["Dark", "Light"]}]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Ready"},
+    ]
+    _write_native_history(rollout, items)
+    store = HistoryIndexStore(tmp_path / "state")
+    for _ in range(2):
+        reader = CodexOfficialHistory(tool_result_max=1024)
+        first, second = await reader.navigation_archive(
+            "wire", "native", tmp_path, str(rollout), store=store, cache_inputs=lambda: ((), {}),
+        )
+        entry, = first.claudeQuestions
+        assert entry.questions == ["Format?"] and entry.reply == "Markdown"
+        assert first.claudeLastCommentary == "Reading files"
+        assert "hidden" not in first.model_dump_json()
+        assert not second.claudeQuestions
+        assert second.blocks[0]["questions"][0]["title"] == "Style?"
+        assert second.blocks[-1]["text"] == "Ready"
+
+
+@pytest.mark.asyncio
 async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
     rollout = tmp_path / "session.jsonl"
     rollout.write_bytes(b'{}\n')

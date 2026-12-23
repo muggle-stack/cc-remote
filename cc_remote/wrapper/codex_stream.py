@@ -4106,6 +4106,18 @@ def _artifact_inspection_text(result: dict) -> str:
     )
 
 
+def _ask_result_text(server, tool, result):
+    # Preserve the ask server's literal answer (including its JSON batch).
+    # bounded_text otherwise flattens the MCP envelope into non-JSON prose.
+    if (server in ("cc_remote_ask", "cc-remote-ask") and tool == "ask_user"
+            and isinstance(result, dict)):
+        parts = result.get("content")
+        if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+                and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)):
+            return parts[0]["text"]
+    return result
+
+
 def _mcp_result_content(item: dict):
     error = item.get("error") if isinstance(item.get("error"), dict) else None
     if error is not None:
@@ -4117,10 +4129,11 @@ def _mcp_result_content(item: dict):
         return _artifact_inspection_text(result)
     # `_meta` is server-private and can contain connector/session data. Never put
     # it in a replayable client ring.
-    return _redact_credentials({
+    public = _redact_credentials({
         key: result.get(key) for key in ("content", "structuredContent")
         if result.get(key) is not None
     })
+    return _ask_result_text(item.get("server"), item.get("tool"), public)
 
 
 def _collab_event(item: dict, turn_id: str | None, completed: bool):
@@ -5245,7 +5258,7 @@ def codex_translate_history(
                         server, tool_input, line_no, raw_ts)
                     content, is_error = _legacy_mcp_result(
                         p.get("result"), artifact_inspection=artifact_inspection)
-                    output, truncated = bounded_text(content, tool_result_max)
+                    output, truncated = bounded_text(_ask_result_text(server, tool, content), tool_result_max)
                     upsert_tool_result(ToolResult(
                         tool_use_id=tool_id,
                         content=output,

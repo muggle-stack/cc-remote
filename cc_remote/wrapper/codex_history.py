@@ -89,8 +89,8 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
-# Rebuild older navigation rows that counted private reasoning as public process.
-CODEX_NAVIGATION_CACHE_KIND = "navigation-v3"
+# Rebuild older navigation rows without public Codex question receipts.
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v4"
 _MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
 
@@ -740,7 +740,8 @@ class CodexOfficialHistory:
                     segment_index=index, segment_count=len(segments), tool_result_max=self.tool_result_max,
                     load_image=load_image,
                 )
-                projected = materialize_history_turns(segment, complete_text=True)
+                projected = materialize_history_turns(
+                    segment, complete_text=True, include_codex_questions=True)
                 if len(projected) != 1:
                     raise CodexHistoryInvalidResponse("invalid archived Codex segment")
                 row = projected[0]
@@ -1507,6 +1508,7 @@ class CodexOfficialHistory:
         turns = materialize_history_turns(
             events,
             include_live_detail=include_live_detail,
+            include_codex_questions=True,
         )
         if len(turns) != len(ordered):
             raise CodexHistoryInvalidResponse(
@@ -1890,7 +1892,7 @@ class CodexOfficialHistory:
             raise CodexHistoryInvalidResponse(
                 "Codex detail segment no longer exists")
         events = tuple(selected)
-        turns = materialize_history_turns(events)
+        turns = materialize_history_turns(events, include_codex_questions=True)
         if len(turns) != 1 or turns[0].get("id") != visible_turn_id:
             raise CodexHistoryInvalidResponse(
                 "Codex detail resolved another visible turn")
