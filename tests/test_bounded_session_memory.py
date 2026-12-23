@@ -1,6 +1,7 @@
 """A working session stays within its memory budget without losing history."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import uuid
 
@@ -274,3 +275,47 @@ def test_half_written_last_record_does_not_hide_a_large_session(tmp_path):
         SID, limit=4, include_uncompacted=True, **_read(path, store))
     assert [m.uuid for m in writing.messages] == [m.uuid for m in complete.messages]
     assert stream.transcript_plan_messages(SID, **_read(path, store))
+
+
+def test_plan_cache_keeps_no_plan_text_and_a_bounded_row_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(stream, "_plan_rows", OrderedDict())
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("plan it")
+    marker = "checklist text "
+    for number in range(16):
+        chat.tool("TodoWrite", {"todos": [
+            {"content": f"{marker}{number} " + "x" * 4000, "status": "pending"}]})
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    cold = stream.transcript_plan_messages(SID, **_read(path, store))
+    warm = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert len(cold) == 32 and warm == cold
+    assert marker not in repr(stream._plan_rows)
+
+    monkeypatch.setattr(stream, "_PLAN_ROW_LIMIT", 10)
+    assert stream.transcript_plan_messages(SID, **_read(path, store)) == cold
+    assert not stream._plan_rows
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_rewritten_transcript_never_serves_the_old_plan(tmp_path, append):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("plan it")
+    chat.tool("ExitPlanMode", {"plan": "# Old"})
+    chat.tool("Bash", {"command": "x"}, "TodoWrite")
+    # Keep the edited rows outside the sampled head and tail of the file.
+    chat.rows[0]["padding"] = chat.rows[-1]["padding"] = "p" * 100_000
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    before = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert "# Old" in repr(before)
+
+    chat.rows[1]["message"]["content"][0]["input"]["plan"] = "# New"
+    if append:
+        chat.say("later")
+    chat.save()
+    after = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert "# New" in repr(after) and "# Old" not in repr(after)
+    cold = HistoryIndexStore(tmp_path / "cold")
+    stream._plan_rows.clear()
+    assert after == stream.transcript_plan_messages(SID, **_read(path, cold))

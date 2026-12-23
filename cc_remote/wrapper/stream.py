@@ -34,7 +34,11 @@ from claude_agent_sdk.types import (
 )
 
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
-from cc_remote.wrapper.history_store import history_prefix_samples
+from cc_remote.wrapper.history_store import (
+    HistorySourceFingerprint,
+    history_prefix_samples,
+    history_source_extends,
+)
 from cc_remote.wrapper.history_metrics import history_stage
 from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 from cc_remote.claude_paths import claude_projects_dir
@@ -3336,8 +3340,11 @@ _PLAN_TOOL_USE = re.compile(
     rb'"(?:enterplanmode|exitplanmode|todowrite|taskcreate|taskupdate)"',
     re.IGNORECASE)
 _PLAN_RESULT_ID = re.compile(rb'"tool_use_id"\s*:\s*"([^"\\]{1,256})"')
-_PLAN_ROW_SOURCES = 8
-_plan_rows: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
+# Offsets and tool ids only, roughly 200 bytes a row; plan text is never kept.
+_PLAN_ROW_LIMIT = 100_000
+_plan_rows: OrderedDict[
+    str, tuple[HistorySourceFingerprint, dict[int, tuple[tuple[str, ...], bool]]]
+] = OrderedDict()
 _plan_rows_lock = Lock()
 
 
@@ -3385,7 +3392,8 @@ def transcript_plan_messages(
 
     A plan refresh runs whenever a session is opened or mirrored. Most of a long
     transcript is image and tool payload the plan projection ignores, so rows are
-    classified one at a time and remembered: a refresh reads only new records.
+    classified one at a time and only that verdict is remembered. A refresh reads
+    the plan rows themselves and records it has not classified yet.
     """
     if not _SAFE_SESSION_ID.fullmatch(session_id):
         return None
@@ -3399,39 +3407,48 @@ def transcript_plan_messages(
     messages: list[SimpleNamespace] = []
     record_limit = max(1024, int(max_record_bytes))
     try:
+        snapshot = HistorySourceFingerprint.capture(path)
+        with _plan_rows_lock:
+            cached = _plan_rows.get(path)
+        # An unchanged file or a verified append keeps earlier verdicts valid. A
+        # rewrite can reuse a row's offset and length, so it starts over.
+        known = {} if cached is None or not (
+            cached[0] == snapshot or (
+                cached[0].size < snapshot.size
+                and history_source_extends(cached[0], snapshot))) else cached[1]
+        fresh: dict[int, tuple[tuple[str, ...], bool]] = {}
         with open(path, "rb") as source:
             info = os.fstat(source.fileno())
-            identity = (info.st_dev, info.st_ino)
-            with _plan_rows_lock:
-                cached = _plan_rows.get(path)
-                known = (dict(cached[1]) if cached is not None
-                         and cached[0] == identity else {})
-            fresh: dict = {}
+            if (info.st_dev, info.st_ino) != (snapshot.device, snapshot.inode):
+                return None
             for uid in ordered_ids:
                 metadata = rows[uid]
                 if metadata[0] not in {"user", "assistant"}:
                     continue
-                key = (uid, metadata[5], metadata[7])
-                entry = known.get(key)
-                # entry: (result ids, retained row or None)
-                if entry is None or (entry[1] is None and calls.intersection(entry[0])):
-                    if metadata[7] > record_limit:
-                        return None
-                    source.seek(metadata[5])
-                    raw = source.read(metadata[7])
+                offset, length = metadata[5], metadata[7]
+                if length > record_limit:
+                    return None
+                raw = None
+                entry = known.get(offset)
+                if entry is None:
+                    source.seek(offset)
+                    raw = source.read(length)
                     ids = tuple({value.decode("ascii", "ignore")
                                  for value in _PLAN_RESULT_ID.findall(raw)}
                                 ) if b"tool_use_id" in raw else ()
-                    message = None
-                    if (metadata[0] == "assistant" and _PLAN_TOOL_USE.search(raw)
-                            or calls.intersection(ids)):
-                        row = json.loads(raw)
-                        if not isinstance(row, dict) or row.get("uuid") != uid:
-                            return None
-                        message = _plan_message(session_id, uid, row, calls)
-                    entry = (ids, message)
-                fresh[key] = entry
-                message = entry[1]
+                    entry = (ids, metadata[0] == "assistant"
+                             and _PLAN_TOOL_USE.search(raw) is not None)
+                if offset + length <= snapshot.size:
+                    fresh[offset] = entry
+                if not entry[1] and not calls.intersection(entry[0]):
+                    continue
+                if raw is None:
+                    source.seek(offset)
+                    raw = source.read(length)
+                row = json.loads(raw)
+                if not isinstance(row, dict) or row.get("uuid") != uid:
+                    return None
+                message = _plan_message(session_id, uid, row, calls)
                 if message is None:
                     continue
                 messages.append(message)
@@ -3442,9 +3459,9 @@ def transcript_plan_messages(
     except (OSError, ValueError):
         return None
     with _plan_rows_lock:
-        _plan_rows[path] = (identity, fresh)
+        _plan_rows[path] = (snapshot, fresh)
         _plan_rows.move_to_end(path)
-        while len(_plan_rows) > _PLAN_ROW_SOURCES:
+        while sum(len(entry[1]) for entry in _plan_rows.values()) > _PLAN_ROW_LIMIT:
             _plan_rows.popitem(last=False)
     return messages
 
