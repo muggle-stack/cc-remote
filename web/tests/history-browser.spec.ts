@@ -2901,9 +2901,15 @@ test("turn regressions keep Codex history and drafts usable during a native writ
   })), APPEARANCE_STORAGE_KEY);
   const sid = "layout-parent";
   const generation = "layout-generation";
+  const previous = { id: "previous-turn", prompt: "核对历史记录", done: true, blocks: [] };
+  // A completed turn triggers a history refresh. Serve the same latest
+  // snapshot on demand as the one pushed by the simulated desktop.
+  let history: PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> = {
+    type: "history", sid, session_id: sid, revision: "layout-history", generation,
+    detail: "summary", events: [], turns: [previous], has_more: false,
+  };
   const relay = await mockRightPanelRelay(page, {
-    retained: false, deferParentState: true,
-    seedTurns: [{ id: "previous-turn", prompt: "核对历史记录", done: true, blocks: [] }],
+    retained: false, deferParentState: true, historyReply: () => history,
   });
   const switches = () => relay.commands.filter(frame => frame.type === "switch_session" && frame.session_id === sid);
   const snapshot = (locked: boolean) => relay.emit({
@@ -2935,11 +2941,11 @@ test("turn regressions keep Codex history and drafts usable during a native writ
   await input.press("Enter");
   const mirror = (step: number) => {
     const done = step === 3;
-    relay.emit({
+    history = {
       type: "history", sid, session_id: sid, revision: "layout-history", generation,
       detail: "summary", authoritative: true, external: true, in_progress: !done,
       events: [], has_more: false, newest_id: "native-turn", build_seq: step, live_seq: null,
-      turns: [{ id: "previous-turn", prompt: "核对历史记录", done: true, blocks: [] },
+      turns: [previous,
         { id: "native-turn", prompt: "检查桌面端同步", done, detailLoaded: false,
           processDetailState: "present", detailEventCount: step + 1, blocks: [
             { kind: "text", message_id: "progress", channel: "commentary", text: "先检查工作目录。", done: true },
@@ -2948,7 +2954,8 @@ test("turn regressions keep Codex history and drafts usable during a native writ
             ...done ? [{ kind: "text" as const, message_id: "answer", channel: "final" as const,
               text: "桌面端执行完毕。", done: true }] : [],
           ] }],
-    });
+    };
+    relay.emit(history);
   };
   mirror(1);
   const native = page.locator('[data-turn-id="native-turn"]');
