@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
@@ -12,6 +13,7 @@ from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint,
     MaterializedHistoryPage,
     MaterializedTurnDetail,
+    _PRUNED_TABLES,
     _SCHEMA_VERSION,
     history_source_extends,
     history_turn_snapshot_hash,
@@ -2063,3 +2065,70 @@ def test_compact_branch_migration_rebuilds_claude_projections(
             engine, engine, source, engine, "image", "thumbnail") == ("image/png", 1, 1, b"image")
     with sqlite3.connect(migrated.path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION
+
+
+def test_cache_size_totals_never_read_cached_payloads(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    # A database written by an earlier release still has the narrow indexes.
+    with sqlite3.connect(store.path) as connection:
+        for table in _PRUNED_TABLES:
+            connection.execute(f"DROP INDEX {table}_usage")
+            connection.execute(f"CREATE INDEX {table}_lru ON {table}(accessed_at)")
+    store.put_page("s", "claude", source, before=None, limit=4, page=_page("kept"))
+
+    reopened = HistoryIndexStore(tmp_path / "state")
+    statements: list[str] = []
+    connect = reopened._connect
+
+    @contextmanager
+    def traced(**kwargs):
+        with connect(**kwargs) as connection:
+            connection.set_trace_callback(statements.append)
+            yield connection
+            connection.set_trace_callback(None)
+
+    reopened._connect = traced
+    assert reopened.get_page("s", "claude", source, before=None, limit=4) is not None
+    reopened.put_page("s", "claude", source, before="kept", limit=4, page=_page("older"))
+    reopened.put_image_asset(
+        "s", "claude", source, "kept", "image", "full", "image/png", 1, 1, b"image")
+    reopened.put_agent_detail("s", source, "run", {"events": []})
+
+    totals = {sql for sql in statements if "SUM(payload_bytes)" in sql}
+    assert len(totals) == len(_PRUNED_TABLES)
+    with sqlite3.connect(reopened.path) as connection:
+        for sql in totals:
+            plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+            assert "USING COVERING INDEX" in plan[0][3], (sql, plan)
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+    assert not names & {f"{table}_lru" for table in _PRUNED_TABLES}
+
+
+def test_page_images_are_cached_in_one_transaction(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    opened = []
+    connect = store._connect
+
+    def counted(**kwargs):
+        opened.append(kwargs)
+        return connect(**kwargs)
+
+    store._connect = counted
+    store.put_image_assets("s", "claude", source, [])
+    assert opened == []
+    store.put_image_assets("s", "claude", source, [
+        ("turn", f"image-{index}", "full", "image/png", 1, 1, bytes([index]))
+        for index in range(5)
+    ])
+    assert len(opened) == 1
+    for index in range(5):
+        asset = store.get_image_asset(
+            "s", "claude", source, "turn", f"image-{index}", "full")
+        assert asset == ("image/png", 1, 1, bytes([index]))

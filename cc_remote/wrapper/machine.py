@@ -17042,22 +17042,19 @@ class WrapperMachine:
                         page=materialized,
                         detail_events=detail_source_events,
                     )
-                    for image in claude_materialized_images:
-                        if image.data is None:
-                            continue
-                        await asyncio.to_thread(
-                            self._history_index.put_image_asset,
-                            sid,
-                            "claude",
-                            source_fingerprint,
-                            image.turn_id,
-                            image.image_id,
-                            "full",
-                            image.media_type,
-                            image.width,
-                            image.height,
-                            image.data,
-                        )
+                    await asyncio.to_thread(
+                        self._history_index.put_image_assets,
+                        sid,
+                        "claude",
+                        source_fingerprint,
+                        [
+                            (image.turn_id, image.image_id, "full",
+                             image.media_type, image.width, image.height,
+                             image.data)
+                            for image in claude_materialized_images
+                            if image.data is not None
+                        ],
+                    )
                 except Exception as exc:
                     # The index is a rebuildable acceleration layer. A failed
                     # write cannot make an otherwise coherent source snapshot

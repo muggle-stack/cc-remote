@@ -134,6 +134,12 @@ json_set(
     )
 )
 """.strip()
+_PRUNED_TABLES = (
+    "history_pages",
+    "history_turn_details",
+    "history_agent_details",
+    "history_image_assets",
+)
 _COMPACT_SOURCE_LIMIT = 16
 _COMPACT_MEMORY_BYTES = 32 * 1024 * 1024
 _COMPACT_MEMORY_ENTRIES = 2
@@ -1892,10 +1898,6 @@ class HistoryIndexStore:
                 """
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_pages_lru "
-                "ON history_pages(accessed_at)"
-            )
-            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS codex_history_readouts (
                     session_id TEXT NOT NULL,
@@ -1928,10 +1930,6 @@ class HistoryIndexStore:
                 "turn_id, created_at DESC)"
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_turn_details_lru "
-                "ON history_turn_details(accessed_at)"
-            )
-            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS history_agent_details (
                     session_id TEXT NOT NULL,
@@ -1949,10 +1947,6 @@ class HistoryIndexStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS history_agent_details_lookup "
                 "ON history_agent_details(session_id, source_path, run_id, created_at DESC)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_agent_details_lru "
-                "ON history_agent_details(accessed_at)"
             )
             connection.execute(
                 """
@@ -1982,10 +1976,6 @@ class HistoryIndexStore:
                 "CREATE INDEX IF NOT EXISTS history_image_assets_lookup "
                 "ON history_image_assets(session_id, engine, source_path, "
                 "turn_id, image_id, variant, created_at DESC)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_image_assets_lru "
-                "ON history_image_assets(accessed_at)"
             )
             connection.execute(
                 """
@@ -2041,6 +2031,15 @@ class HistoryIndexStore:
                 )
                 """
             )
+            # Pruning totals payload_bytes on every cache write. That column is
+            # stored after the payload, so without a covering index each total
+            # walks every cached payload while holding the writer lock.
+            for table in _PRUNED_TABLES:
+                connection.execute(f"DROP INDEX IF EXISTS {table}_lru")
+                connection.execute(
+                    f"CREATE INDEX IF NOT EXISTS {table}_usage "
+                    f"ON {table}(accessed_at, payload_bytes)"
+                )
             if 0 < current < 46:
                 # v46 reads public command lifecycle records and source clocks in
                 # Codex rollouts. Rebuild only the derived Codex projections;
@@ -3131,9 +3130,26 @@ class HistoryIndexStore:
         height: int,
         data: bytes,
     ) -> None:
+        self.put_image_assets(session_id, engine, source, [(
+            turn_id, image_id, variant, media_type, width, height, data)])
+
+    def put_image_assets(
+        self,
+        session_id: str,
+        engine: str,
+        source: HistorySourceFingerprint,
+        images: list[tuple[str, str, str, str, int, int, bytes]],
+    ) -> None:
+        """Cache one page's images in a single transaction.
+
+        Every commit waits for the disk, so an image-heavy page must not pay
+        that once per image.
+        """
+        if not images:
+            return
         now = time.time()
         with self._connect() as connection:
-            connection.execute(
+            connection.executemany(
                 """
                 INSERT INTO history_image_assets (
                     session_id, engine, source_token, source_path,
@@ -3152,9 +3168,13 @@ class HistoryIndexStore:
                     created_at=excluded.created_at,
                     accessed_at=excluded.accessed_at
                 """,
-                (session_id, engine, source.token, source.path, turn_id,
-                 image_id, variant, media_type, width, height, data,
-                 len(data), now, now),
+                [
+                    (session_id, engine, source.token, source.path, turn_id,
+                     image_id, variant, media_type, width, height, data,
+                     len(data), now, now)
+                    for (turn_id, image_id, variant, media_type, width, height,
+                         data) in images
+                ],
             )
             self._prune_image_assets(connection)
 
