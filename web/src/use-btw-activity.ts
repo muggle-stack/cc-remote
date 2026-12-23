@@ -4,6 +4,7 @@ import { encodeNotificationRoute } from "./notification-route";
 import { ENGINE_LABELS, type Engine, type Space, type State } from "./protocol";
 import type { AppState, BtwChat, SessionRuntime } from "./reducer";
 import { safeDisplayName } from "./turn-notification";
+import { uuid } from "./util";
 
 export function btwActivity(chat: BtwChat, runtime?: SessionRuntime): State {
   // BtwSync seeds runtime.state. During a rebuild only the last complete
@@ -70,8 +71,10 @@ export function useBtwActivity(
       sent.add(sid);
       void registration.showNotification(title, {
         body: "侧聊仍在后台运行", icon: "/icon-192.png", badge: "/favicon.svg",
+        // Replace the parent's visible card, but deduplicate clicks only within this reminder.
         tag: route ? `btw-running-${machineId}-${sid}` : undefined,
-        data: { url: route ? encodeNotificationRoute(route) : "/", route },
+        data: route ? { url: encodeNotificationRoute(route), route, notification_id: uuid() }
+          : { url: "/", route: null },
       }).catch(() => sent.delete(sid));
     }
   });

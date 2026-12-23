@@ -10793,6 +10793,42 @@ for (const btwRevision of [1, 0]) {
   });
 }
 
+test("side chat scope opens the parent again on each new background period", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { secondParent: true });
+  const { notices, background } = await mockBtwNotifications(page, true);
+  await page.goto("/");
+  const parent = page.getByText("session layout-p", { exact: true });
+  const other = page.getByText("session layout-o", { exact: true });
+  const badge = page.locator(".scard .btw-running").first();
+  const click = async (index: number) => page.evaluate(message => {
+    navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: {
+      type: "cc-remote-notification", route: message.data.route,
+      notification_id: message.data.notification_id ?? message.tag,
+    } }));
+  }, (await notices())[index]);
+  await expect(badge).toBeVisible();
+  await page.keyboard.press("Control+b");
+  for (const round of [0, 1]) {
+    await page.getByText("Second parent", { exact: true }).click();
+    await expect(other).toBeVisible();
+    await background(true);
+    if (round) relay.emit({ type: "state", sid: "btw-layout-child", state: "running", seq: 2 });
+    await expect.poll(notices).toHaveLength(round + 1);
+    await background(false);
+    if (round) {
+      await click(0);
+      await expect(other).toBeVisible();
+    }
+    await click(round);
+    await expect(parent).toBeVisible();
+    relay.emit({ type: "state", sid: "btw-layout-child", state: "idle", seq: round * 2 + 1 });
+    await expect(badge).toHaveCount(0);
+  }
+  const [first, second] = await notices();
+  expect(second.tag).toBe(first.tag);
+  expect(second.data.notification_id).not.toBe(first.data.notification_id);
+});
+
 test("side chat scope delivers private completion with push bound and opens only the matching tab", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { secondParent: true });
   const { notices, background } = await mockBtwNotifications(page, true);
