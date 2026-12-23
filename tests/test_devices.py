@@ -164,7 +164,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-@pytest.mark.parametrize("legacy_version", [100, 102, 103])
+@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105])
 def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
@@ -223,8 +223,12 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
 
                 browser.send_text(serialize(GetAgentSettings(
                     session_id="session", request_id="labels", run_ids=["agent"])))
-                settings = browser.receive_json()
-                assert settings["items"] == {} and settings["unsupported"] is True
+                if legacy_version < 104:
+                    settings = browser.receive_json()
+                    assert settings["items"] == {} and settings["unsupported"] is True
+                else:
+                    settings = wrapper.receive_json()
+                    assert settings["v"] == legacy_version and settings["type"] == "get_agent_settings"
                 browser.send_text(serialize(GetTurnNavigation(
                     session_id="session", request_id="index", revision="rev", before="head")))
                 unavailable = deserialize(browser.receive_text())
@@ -232,8 +236,12 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert unavailable.status == "unsupported" and unavailable.request_id == "index"
                 browser.send_text(serialize(StopBackgroundAgent(
                     sid="session", run_id="agent", stop_id="binding", cmd_id="stop-child")))
-                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
-                assert browser.receive_json()["cmd_id"] == "stop-child"
+                if legacy_version < 104:
+                    assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                    assert browser.receive_json()["cmd_id"] == "stop-child"
+                else:
+                    stop_child = wrapper.receive_json()
+                    assert stop_child["v"] == legacy_version and stop_child["cmd_id"] == "stop-child"
                 browser.send_text(serialize(SetEffort(sid="session", effort="persistent")))
                 if legacy_version < 103:
                     assert browser.receive_json()["code"] == "wrapper_upgrade_required"
@@ -249,6 +257,12 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                     assert browser.receive_json()["cmd_id"] == "media-command"
                 else:
                     assert wrapper.receive_json()["cmd_id"] == "media-command"
+                browser.send_text(serialize(Query(
+                    sid="session", msg_id="mov-message", prompt="read MOV", cmd_id="mov-command",
+                    files=[{"filename": "clip.MOV", "upload_id": "b" * 32, "media_type": "video/quicktime"}],
+                )))
+                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                assert browser.receive_json()["cmd_id"] == "mov-command"
 
                 browser.send_text(serialize(AnswerQuestion(
                     sid="session", ask_id="question", answer="Yes", cmd_id="answer",

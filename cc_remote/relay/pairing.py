@@ -50,7 +50,7 @@ WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
 # Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
 # rejects commands introduced after each connected Wrapper at dispatch.
-LEGACY_WRAPPER_PROTOCOLS = {104: frozenset({100, 102, 103})}
+LEGACY_WRAPPER_PROTOCOLS = {106: frozenset({100, 102, 103, 104, 105})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -646,10 +646,15 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if (wire_protocol < 104 and msg.type == "stop_background_agent") or (
+            files = (msg.files or ()) if msg.type in {"query", "steer", "new_session"} else ()
+            if (wire_protocol < 106 and any(
+                file.get("media_type") == "video/quicktime"
+                or ("upload_id" in file and file["filename"].lower().endswith(".mov"))
+                for file in files
+            )) or (wire_protocol < 104 and msg.type == "stop_background_agent") or (
                 wire_protocol < 103 and (
                     getattr(msg, "effort", None) == "persistent"
-                    or any("upload_id" in file for file in (getattr(msg, "files", None) or ()))
+                    or any("upload_id" in file for file in files)
                 )
             ):
                 cmd_id = getattr(msg, "cmd_id", None)
