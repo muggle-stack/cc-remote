@@ -2428,6 +2428,7 @@ class CodexHandle:
             raise RuntimeError("unable to start Codex app-server transport")
         bound_thread_id: Optional[str] = None
         artifact_scope = None
+        fork_account = None
         self._artifact_scope = None
         context_config = await self.context_settings.validated_config(self) if not self.work_mode else {}
         try:
@@ -2437,9 +2438,12 @@ class CodexHandle:
             state_dir = getattr(self.cfg, "state_dir", None)
             if not self.work_mode and state_dir is not None:
                 account = os.path.realpath(child_env.get("CODEX_HOME") or Path.home() / ".codex")
+                if fork and resume_id:
+                    fork_account = account
                 try:
                     artifact_scope = await asyncio.to_thread(
                         prepare_codex_scope, Path(state_dir), account, None if fork else resume_id,
+                        ephemeral_fork=fork_account is not None,
                     )
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     log.warning("Codex artifact inspection unavailable", error_type=type(exc).__name__)
@@ -2683,11 +2687,12 @@ class CodexHandle:
                 try:
                     await asyncio.to_thread(
                         bind_codex_scope, artifact_scope, self.thread_id, self._cwd,
+                        fork_account=fork_account,
                     )
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     log.warning("Codex artifact workspace unavailable", error_type=type(exc).__name__)
         except BaseException as exc:
-            if artifact_scope is not None:
+            if artifact_scope is not None and fork_account is None:
                 try:
                     await asyncio.to_thread(discard_pending_codex_scope, artifact_scope)
                 except (OSError, sqlite3.Error) as cleanup_error:

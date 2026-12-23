@@ -221,6 +221,7 @@ export function BtwPanel(props: Props) {
   inputLockedRef.current = inputLocked;
   // Keep an earlier tab's draft out of reach while the native fork is pending.
   const awaitingFirstChat = !!p.opening && (!p.sid || isDsh);
+  const drafting = p.engine === "codex" && !p.sid && !!p.opening && !inputLocked;
   const composerDisabled = inputLocked || awaitingFirstChat || !p.sid;
   const activeTurnCandidates = activeTurnCandidateIds(
     turns,
@@ -251,7 +252,7 @@ export function BtwPanel(props: Props) {
     if (!visible || !focusRequested) return;
     // The first fork (or a new sibling) may arrive after the panel is visible.
     // If the user starts doing something else in that gap, discard the intent.
-    if (opening) {
+    if (opening && !drafting) {
       const cancel = () => onFocusConsumed?.();
       document.addEventListener("pointerdown", cancel);
       document.addEventListener("keydown", cancel);
@@ -265,14 +266,14 @@ export function BtwPanel(props: Props) {
     const otherOverlay = [...document.querySelectorAll<HTMLElement>(
       '[role="dialog"], [aria-modal="true"], dialog[open], [role="menu"]',
     )].some(node => node !== panel && !node.closest("[inert]") && node.getClientRects().length > 0);
-    if (textarea && sid && !inputLocked && !otherOverlay) {
+    if (textarea && (sid || drafting) && !inputLocked && !otherOverlay) {
       // A reopened draft starts at its end; moving the mounted panel preserves
       // the user's existing caret/selection.
       if (!composerWasFocused.current) textarea.setSelectionRange(textarea.value.length, textarea.value.length);
       textarea.focus({ preventScroll: true });
     }
     onFocusConsumed?.();
-  }, [visible, focusRequested, onFocusConsumed, opening, sid, inputLocked]);
+  }, [visible, focusRequested, onFocusConsumed, opening, sid, inputLocked, drafting]);
 
   const updateDraft = useCallback((
     update: (current: ComposerDraft) => ComposerDraft,
@@ -585,7 +586,7 @@ export function BtwPanel(props: Props) {
           <Icon name="close" size={14} />
         </button>
       </div>}
-      {chats.length > 0 && (
+      {(chats.length > 0 || drafting) && (
         <div ref={tabsRef} className="btw-chat-tabs" role="tablist"
           aria-label="侧边对话列表">
           {chats.map((chat) => (
@@ -594,6 +595,7 @@ export function BtwPanel(props: Props) {
               <button className="btw-chat-tab" role="tab"
                 aria-selected={chat.sid === p.sid}
                 title={chat.title}
+                disabled={drafting}
                 onClick={() => { setShowSaved(false); p.onSelect(chat.sid); }}>
                 <span className={"btw-chat-state " + chat.state}
                   aria-hidden="true" />
@@ -606,12 +608,16 @@ export function BtwPanel(props: Props) {
               </button>
               <button className={"btw-chat-close" + (chat.engine === "dsh" ? " btw-chat-release" : "")}
                 aria-label={`关闭 ${chat.title}`}
+                disabled={drafting}
                 title={chat.engine === "dsh" ? "关闭侧聊，聊过的内容可在此重新打开" : "关闭并丢弃这个侧边对话"}
                 onClick={() => p.onCloseChat(chat.sid)}>
                 <Icon name="close" size={12} />
               </button>
             </div>
           ))}
+          {drafting && <div className="btw-chat-tab-wrap active" ref={selectedTabRef}>
+            <span className="btw-chat-tab" role="status">新侧聊</span>
+          </div>}
         </div>
       )}
       <NoticeStack notices={p.rt?.notices ?? []}
@@ -627,7 +633,7 @@ export function BtwPanel(props: Props) {
         {historyView?.truncated && <div className="btw-history-note" role="status">
           较早的部分过程已超出临时对话保留范围
         </div>}
-        {awaitingFirstChat
+        {awaitingFirstChat && !drafting
           ? <div className="btw-empty">
               {isDsh ? <DshWhale size={18} /> : <span className="thinking"><span/><span/><span/></span>}
               {" "}正在打开侧边对话…
@@ -644,7 +650,7 @@ export function BtwPanel(props: Props) {
                   <DshWhale size={28} playing={false} />
                   <strong>{p.sid ? "这里可以接着问" : "新建侧边对话"}</strong>
                   <span>{p.sid ? "已带入主对话的上下文，回复只留在这里。" : "点击上方的加号，沿用主对话的上下文。"}</span>
-                </div> : p.sid
+                </div> : p.sid || drafting
                   ? "问一个基于当前会话的侧边问题 —— 回答不会写进主线。"
                   : "暂无侧边对话。点 + 新建一个基于当前会话上下文的对话。"}
               </div>
@@ -767,12 +773,12 @@ export function BtwPanel(props: Props) {
               data-btw-composer
               onFocus={() => { composerWasFocused.current = true; }}
               value={input}
-              placeholder={lockReason ?? (awaitingFirstChat ? "正在打开…"
+              placeholder={lockReason ?? (drafting ? "先输入问题，侧聊就绪后可发送" : awaitingFirstChat ? "正在打开…"
                 : runtimeBusy
                   ? "补充当前任务…"
                   : isDsh ? "在侧聊中提问" : "问点什么")}
               rows={1}
-              disabled={composerDisabled}
+              disabled={composerDisabled && !drafting}
               onChange={(event) => {
                 setInput(event.target.value);
                 grow(event.target);
@@ -816,7 +822,7 @@ export function BtwPanel(props: Props) {
           </div>
         </div>
         <div className="btw-controls">
-          <span>{isDsh ? "DeepSeek" : "BTW 设置"}{submitState === "running" && <span className="btw-queue-hint"> · Tab 排队</span>}</span>
+          <span>{drafting ? "正在打开侧边对话…" : isDsh ? "DeepSeek" : "BTW 设置"}{submitState === "running" && <span className="btw-queue-hint"> · Tab 排队</span>}</span>
           <button className="hint-ctl" onClick={() => { p.onRequestModels?.(); setSheetKind("models"); }}
             disabled={inputLocked || busy || !p.sid}>{model?.name
               ?? (p.sid && p.rt ? "选择模型" : "模型读取中")}</button>
