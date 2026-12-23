@@ -7980,7 +7980,7 @@ test("Claude compact process collapses thoughts and follows only an unread live 
   const head = turn.locator(".turn-process-head");
   const viewport = turn.locator(".claude-process-viewport");
   await expect(turn.locator(".turn-working .working-word-layer.is-current")).toBeVisible();
-  await expect(turn.locator(".turn-working .dsh-running-time")).toHaveCount(0);
+  await expect(turn.locator(".turn-working")).not.toContainText(/\d+s\b/);
   const thought = { turn_id, message_id: "first", channel: "thinking" as const };
   emit({ ...thought, type: "assistant_msg_start" });
   emit({ ...thought, type: "delta", text: "核对素材" });

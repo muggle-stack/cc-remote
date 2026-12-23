@@ -56,7 +56,6 @@ import { sidebarDragIntent } from "../responsive-layout";
 import {
   GeneratedImagePreview,
   ProcessTimeline,
-  ProcessRunningTime,
 } from "./ProcessTimeline";
 import {
   finalTextBlocks,
@@ -407,7 +406,7 @@ type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
 // A cursor counts as scroll room even on a short page. At a real edge,
 // let the browser scroll the thread and track its reading position.
 function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
-  const selector = ".dsh-command-output, .dsh-activity-body, .claude-process-viewport, "
+  const selector = ".dsh-command-output, .claude-process-viewport, "
     + ".codex-process .codex-patch, .claude-process-viewport .tool-pre";
   let body = target instanceof Element ? target.closest(selector) : null;
   while (body) {
@@ -4421,7 +4420,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               const completeResponse = pages && hasUnreadDetailPages && !pages.older && !pages.newer;
               const processDone = segment ? !continuing : t.done || !!lastContinuation;
               // A live choice survives virtualization, but never pins the completed process.
-              const liveDisclosure = compact && !processDone;
+              const liveDisclosure = grouped && !processDone;
               const outerKey = disclosureKey + (liveDisclosure ? "\u0000live-outer" : "\u0000outer");
               return (
               <ProcessTimeline blocks={blocks}
@@ -4750,8 +4749,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   <EngineWorking engine={engine} size={24} />
                   <span className="turn-working-tx">{t.progress
                     ?? <WorkingWord engine={engine} scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
-                  {engine === "dsh" && t.ts != null
-                    && <ProcessRunningTime startTs={t.ts} />}
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}

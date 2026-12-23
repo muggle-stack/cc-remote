@@ -10,13 +10,14 @@
 .dsh-process .process-timeline { padding:0; margin:0; border:0; gap:12px; }
 .dsh-process .process-commentary { padding:0; }
 .dsh-process .process-commentary .prose { font-size:inherit; line-height:1.75; }
-/* Keep the header and final answer outside the bounded Claude process.
+/* Keep the header and final answer outside the bounded process.
  * The brighter part of the rail tracks the visible portion of long turns. */
 .claude-process-rail {
   position:relative; margin:4px 0 12px 3px; padding-left:19px;
   --rail-color:var(--dim);
 }
-.claude-process-rail[data-live=true],.codex-process .claude-process-rail { --rail-color:var(--accent); }
+.claude-process-rail[data-live=true], .codex-process .claude-process-rail,
+[data-process-engine="dsh"] .claude-process-rail { --rail-color:var(--accent); }
 .claude-process-rail::before,.claude-process-rail[data-overflow]::after {
   content:""; position:absolute; left:0; width:2px; top:0; height:100%; border-radius:2px;
   background:color-mix(in srgb,var(--rail-color) 32%,transparent); pointer-events:none;
@@ -45,7 +46,7 @@
 .claude-process-viewport .process-timeline { padding-block:2px; gap:10px; }
 .claude-process-viewport .process-timeline > * { min-width:0; flex:none; }
 .claude-process-viewport .dsh-activity-body {
-  max-height:none; overflow:visible; scrollbar-gutter:auto; padding-inline-start:7px;
+  margin-top:8px; padding-inline-start:7px;
 }
 .claude-process-viewport .dsh-activity > .process-reasoning-body {
   padding:6px 0 6px 26px; color:var(--dim); font-size:14px; line-height:1.7;
@@ -100,17 +101,6 @@
 .dsh-process details[open] > summary { color:color-mix(in srgb,var(--dim),var(--text) 40%); }
 .dsh-activity-body .process-reasoning[open] > summary .dsh-row-summary { display:none; }
 .dsh-activity-body .process-reasoning-body .prose { font-size:13.5px; line-height:1.65; color:var(--dim); }
-.dsh-activity-body {
-  max-height:min(400px, 50vh); margin-top:8px; overflow-y:auto; overflow-x:hidden;
-  scrollbar-gutter:stable; overscroll-behavior-y:auto; scroll-padding-block:24px;
-}
-.dsh-activity-body:focus-visible { outline:1px solid var(--accent-line); outline-offset:2px; }
-.dsh-activity-body[data-scroll-up] { --steps-top:24px; }
-.dsh-activity-body[data-scroll-down] { --steps-bottom:24px; }
-.dsh-activity-body:is([data-scroll-up],[data-scroll-down]) {
-  mask-image:linear-gradient(to bottom,transparent,black var(--steps-top,0px),
-    black calc(100% - var(--steps-bottom,0px)),transparent);
-}
 .dsh-activity-content, .dsh-activity-body .dsh-tool-tree {
   display:flex; flex-direction:column; gap:4px; min-width:0;
 }

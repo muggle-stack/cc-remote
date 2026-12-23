@@ -78,15 +78,6 @@ function durationLabel(ms: number): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
-export function ProcessRunningTime({ startTs }: { startTs: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return now - startTs >= 500 && <span className="dsh-running-time" aria-hidden="true">{durationLabel(now - startTs)}</span>;
-}
-
 function statusIcon({ status, done, background, processKind }: ProcessBlock) {
   if (!done && (status === "running" || status === "pending" || status === "unknown")) {
     return <span className="process-spin" />;
@@ -839,11 +830,11 @@ function SlowDetailHint() {
   return slow ? <div className="process-detail-loading" role="status">正在读取过程…</div> : null;
 }
 
-function ProcessRows({ compact, live, children, pages, onReadStep }: {
-  compact: boolean; live: boolean; children: ReactNode; pages?: ViewportPages;
+function ProcessRows({ grouped, live, children, pages, onReadStep }: {
+  grouped: boolean; live: boolean; children: ReactNode; pages?: ViewportPages;
   onReadStep?: () => (() => void) | undefined;
 }) {
-  return compact ? <ActivityViewport process live={live} pages={pages} onReadStep={onReadStep}>{children}</ActivityViewport>
+  return grouped ? <ActivityViewport live={live} pages={pages} onReadStep={onReadStep}>{children}</ActivityViewport>
     : <div className="process-timeline">{children}</div>;
 }
 
@@ -930,7 +921,6 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const { grouped, keepReplies } = useProcessAppearance(engine);
   const compact = grouped && supportsProcessStyle(engine);
   const groupedLive = grouped && !done && !foregroundPaused;
-  const hideHeader = groupedLive && !compact;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
   // Codex does not expose its private chain of thought in official clients.
   // Keep actionable commentary, plans, hook failures and tools, but suppress
@@ -981,7 +971,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const compactInterrupted = compact && terminalOutcome === "interrupted";
   const [uncontrolledOpen, setUncontrolledOpen] = useState(!collapseReady);
   const [autoCollapsed, setAutoCollapsed] = useState(false);
-  const open = hideHeader || (openOverride ?? uncontrolledOpen);
+  const open = openOverride ?? uncontrolledOpen;
   const [localDetailError, setLocalDetailError] = useState<string | null>(null);
   const [failedPage, setFailedPage] = useState<string>();
   useEffect(() => {
@@ -998,26 +988,26 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const interaction = useProcessInteraction(onInteractionStart, onInteractionEnd);
 
   useLayoutEffect(() => {
-    // Compact mode closes once at the terminal boundary, even if
+    // Grouped mode closes once at the terminal boundary, even if
     // the user inspected live steps. Never close a reopened history row.
-    const justFinished = compact && done && !wasDone.current;
+    const justFinished = grouped && done && !wasDone.current;
     wasDone.current = done;
     if (!autoCollapseOnDone || (!justFinished && (!collapseReady || manuallyToggled.current))
         || !uncontrolledOpen || openOverride != null) return;
     setAutoCollapsed(true);
     setUncontrolledOpen(false);
     onOpenChange?.(false);
-  }, [autoCollapseOnDone, collapseReady, compact, done, uncontrolledOpen, openOverride, onOpenChange]);
+  }, [autoCollapseOnDone, collapseReady, grouped, done, uncontrolledOpen, openOverride, onOpenChange]);
   useEffect(() => {
     if (detailLoading || !needsAuthoritativeDetail) {
       setLocalDetailError(null);
     }
   }, [detailLoading, needsAuthoritativeDetail]);
   useEffect(() => {
-    if (!processActive || hideHeader) return;
+    if (!processActive) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [processActive, hideHeader]);
+  }, [processActive]);
 
   useEffect(() => {
     // A restored/default-open disclosure needs the same request as a click.
@@ -1221,12 +1211,12 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           onInteractionEnd={onInteractionEnd} />
   );
   return (
-    <section data-process-detail-root data-process-detail-key={detailAnchorKey}
+    <section data-process-detail-root data-process-detail-key={detailAnchorKey} data-process-engine={engine}
       data-process-auto-collapsed={!open && autoCollapsed || undefined}
       className={`turn-process${grouped ? " dsh-process" : ""}${compact && engine === "codex" ? " codex-process" : ""}${open ? " open" : ""}`}>
       <div className={"turn-process-controls" + (classic ? " traditional-head" : "")}>
         {compactInterrupted && !showOuterDisclosure && processLabel}
-        {!hideHeader && showOuterDisclosure && <button type="button" className="turn-process-head"
+        {showOuterDisclosure && <button type="button" className="turn-process-head"
           aria-expanded={open} aria-busy={open && detailLoading && (!compact || !displayRows.length)}
           onPointerDown={pointerDown} onPointerMove={pointerMove}
           onPointerUp={pointerUp} onPointerCancel={pointerCancel}
@@ -1245,7 +1235,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             <span className={separateCount ? "proc-count-a11y" : "turn-process-count"}>{countLabel}</span>}
           {!classic && <Icon name="chev" size={15} />}
         </button>}
-        {!hideHeader && questions.length > 0 && <button type="button" className="qa-badge"
+        {questions.length > 0 && <button type="button" className="qa-badge"
           aria-label="查看本轮提问" onClick={() => setLocalTarget({ key: questions[0].key })}>
           <QuestionIcon /><span>{questions.length} 次提问</span>
         </button>}
@@ -1265,10 +1255,10 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               ? requestDetail : undefined} />
         </Suspense>}
       </div>
-      {keptReplies.length > 0 && <ProcessRows compact={compact} live={false}>
+      {keptReplies.length > 0 && <ProcessRows grouped={grouped} live={false}>
         {keptReplies.map(block => renderRow({ kind: "item", block }))}
       </ProcessRows>}
-      {showOuterDisclosure && open && <ProcessRows compact={compact} live={groupedLive} onReadStep={onReadStep}
+      {showOuterDisclosure && open && <ProcessRows grouped={grouped} live={groupedLive} onReadStep={onReadStep}
         pages={pages && { ...pages, loading: detailLoading, error: !!visibleDetailError, read: readPage }}>
         {visibleDetailError && (
           <div className="process-detail-error" role="alert">
@@ -1355,8 +1345,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
                   done={singleThought.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
                   onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
                   onPreviewImage={onPreviewImage} /></div>
-              : <DshActivityBody rows={row.rows} renderRow={renderRow} inline={compact}
-                  live={groupedLive && row === displayRows.at(-1)} />}
+              : <DshActivityBody rows={row.rows} renderRow={renderRow} />}
           </ProcessDisclosure>;
         })}
         {!compact && canLoadNewer && (
