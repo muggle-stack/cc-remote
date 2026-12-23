@@ -8303,6 +8303,82 @@ test("Claude compact process distinguishes early stops from failed replies", asy
   await expect(failed).not.toContainText("已打断");
 });
 
+test("live append follows mixed tool activity at both scroll limits", async ({ page, browserName, isMobile }) => {
+  test.skip(!isMobile || browserName !== "chromium", "Native touch and pointer sequences require mobile Chromium CDP");
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false,
+    seedTurns: [{ id: "before", prompt: "earlier", done: true, blocks: [
+      { kind: "text", channel: "final", message_id: "old", done: true, text: "Previous output.\n\n".repeat(38) },
+    ] }] });
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="before"]')).toBeVisible();
+  const sid = "layout-parent", turn_id = "scroll-test";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "核对日志" });
+  emit({ type: "turn_binding", msg_id: turn_id, turn_id });
+  emit({ type: "state", state: "running" });
+  const rail = page.locator('[data-turn-id="scroll-test"] .claude-process-viewport');
+  const cdp = await page.context().newCDPSession(page);
+  const swipe = async (distance: number, whileHeld?: () => Promise<void>) => {
+    const box = (await rail.boundingBox())!;
+    const x = box.x + 64, y = box.y + box.height / 2;
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (const dy of [0.25, 0.5, 1]) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + distance * dy }] });
+    }
+    await whileHeld?.();
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  const gap = () => rail.evaluate(el => {
+    const outer = el.closest(".thread")!;
+    return outer.scrollHeight - outer.clientHeight - outer.scrollTop;
+  });
+  for (let i = 0; i < 9; i++) {
+    const message_id = "msg" + i, tool_use_id = "cmd" + i;
+    emit({ type: "assistant_msg_start", turn_id, channel: "commentary", message_id });
+    emit({ type: "delta", turn_id, channel: "commentary", message_id, text: "正在核对输出。" });
+    emit({ type: "assistant_msg_end", turn_id, channel: "commentary", message_id });
+    emit({ type: "tool_use", message_id: tool_use_id, turn_id, tool_use_id, category: "command",
+      tool: "shell", input: { command: "ls" } });
+    emit({ type: "tool_result", turn_id, tool_use_id, content: "ok", is_error: false });
+    if (i !== 0 && i !== 8) continue;
+    await expect(rail.locator(".tool-h")).toHaveCount(i + 1);
+    await waitForScrollIdle(page);
+    await expect.poll(gap).toBeLessThan(2);
+    expect(await rail.evaluate(el => el.scrollHeight > el.clientHeight + 1)).toBe(i > 0);
+    await expect(rail).toHaveCSS("overscroll-behavior-y", "auto");
+    await expect(page.locator(".thread").filter({ has: rail })).toHaveCSS("overscroll-behavior-y", "none");
+    await swipe(-65, async () => {
+      const shifts = await rail.evaluate(async el => {
+        // Simulate an earlier row finishing layout during the swipe. Checking
+        // only after touchend would miss the snap back to the followed tail.
+        const before = el.closest(".thread")!.querySelector<HTMLElement>('[data-turn-id="before"]')!;
+        const start = el.getBoundingClientRect().top;
+        before.style.paddingTop = "12px";
+        const offsets: number[] = [];
+        for (let frame = 0; frame < 5; frame++) {
+          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+          offsets.push(el.getBoundingClientRect().top - start);
+        }
+        before.style.paddingTop = "";
+        return offsets;
+      });
+      expect(Math.max(...shifts.map(Math.abs)), JSON.stringify(shifts)).toBeLessThan(2);
+    });
+  }
+  // Scroll within the process, then hand off at its true top.
+  const atEnd = await rail.evaluate(el => el.scrollTop);
+  await swipe(60);
+  await expect.poll(() => rail.evaluate(el => el.scrollTop)).toBeLessThan(atEnd - 10);
+  expect(await gap()).toBeLessThan(2);
+  await rail.evaluate(el => { el.scrollTop = 0; });
+  await waitForScrollIdle(page);
+  await swipe(70);
+  await expect.poll(gap).toBeGreaterThan(20);
+  await waitForScrollIdle(page);
+  await expect(page.locator(".thread").filter({ has: rail })).toHaveCSS("overscroll-behavior-y", "auto");
+});
+
 for (const engine of ["claude", "codex"] as const) {
 test(`compact live command holds the reader until it closes (${engine})`, async ({ page }) => {
   await page.setViewportSize({ width: 1160, height: 840 });

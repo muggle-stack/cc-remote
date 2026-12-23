@@ -30,6 +30,13 @@
   overflow:auto; overflow-x:hidden; overflow-anchor:none; scroll-padding-block:18px;
   max-height:min(480px,52dvh); scrollbar-width:none;
 }
+@media (pointer:coarse) {
+  /* Stop the native bounce at the chat's live edge, keeping the process
+   * viewport free to hand off to a thread that still has room to scroll. */
+  .thread[data-following-tail]:has(.claude-process-rail[data-live=true]) {
+    overscroll-behavior-y:none;
+  }
+}
 /* Only a page boundary should stop native scroll chaining. A short page
  * can have a cursor on just one side, so its handler checks direction. */
 .claude-process-rail[data-overflow] > .claude-process-viewport:is(
