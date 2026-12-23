@@ -10730,19 +10730,29 @@ for (const engine of ["claude", "codex", "dsh"] as const) {
   });
 }
 
-async function mockBtwNotifications(page: import("@playwright/test").Page) {
+async function mockBtwNotifications(page: import("@playwright/test").Page, remote = false) {
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.addInitScript(() => {
-    localStorage.setItem("cc_remote_notification_mode", "generic");
+  if (remote) {
+    await page.route("**/api/push-config", r => r.fulfill({ json: { enabled: true, public_key: "test" } }));
+    await page.route("**/api/push/subscribe", r => r.fulfill({ json: { ok: true } }));
+  }
+  await page.addInitScript(bound => {
+    if (bound) Object.defineProperty(window, "PushManager", { configurable: true, value: {} });
+    localStorage.setItem("cc_remote_notification_mode", bound ? "session" : "generic");
     Object.defineProperty(window, "Notification", { configurable: true, value: { permission: "granted" } });
-    const ready = Promise.resolve({ showNotification: (title: string, options: NotificationOptions) => {
-      const notices = JSON.parse(sessionStorage.getItem("test-notices") ?? "[]");
-      sessionStorage.setItem("test-notices", JSON.stringify([...notices, { title, ...options }]));
-      return Promise.resolve();
-    } });
+    const ready = Promise.resolve({
+      pushManager: bound ? { getSubscription: async () => ({ toJSON: () => ({
+        endpoint: "https://push.invalid/test", keys: { p256dh: "test", auth: "test" },
+      }) }) } : undefined,
+      showNotification: (title: string, options: NotificationOptions) => {
+        const notices = JSON.parse(sessionStorage.getItem("test-notices") ?? "[]");
+        sessionStorage.setItem("test-notices", JSON.stringify([...notices, { title, ...options }]));
+        return Promise.resolve();
+      },
+    });
     Object.defineProperty(navigator, "serviceWorker", { configurable: true,
-      value: { ready, addEventListener() {}, removeEventListener() {}, register: () => ready } });
-  });
+      value: Object.assign(new EventTarget(), { ready, register: () => ready }) });
+  }, remote);
   const notices = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("test-notices") ?? "[]"));
   const background = (value: boolean) => page.evaluate(hidden => {
     Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
@@ -10782,6 +10792,102 @@ for (const btwRevision of [1, 0]) {
     }
   });
 }
+
+test("side chat scope delivers private completion with push bound and opens only the matching tab", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { secondParent: true });
+  const { notices, background } = await mockBtwNotifications(page, true);
+  const bound = page.waitForResponse("**/api/push/subscribe");
+  await page.goto("/");
+  await bound;
+  const sid = "btw-layout-second";
+  const parent = "layout-parent";
+  const badge = page.locator(".scard .btw-running").first();
+  await expect(badge).toBeVisible();
+  relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2, sessions: [
+    { btw_sid: "btw-layout-child", parent_sid: parent, engine: "codex", created_at: 1, state: "idle" },
+    { btw_sid: sid, parent_sid: parent, engine: "codex", created_at: 2, state: "running" },
+  ] });
+  await page.keyboard.press("Control+b");
+  await page.getByText("Second parent", { exact: true }).click();
+  await expect(page.getByText("session layout-o", { exact: true })).toBeVisible();
+  await background(true);
+  await expect.poll(notices).toHaveLength(1);
+  expect((await notices())[0].body).toBe("侧聊仍在后台运行");
+  const end = { type: "turn_end" as const, sid, seq: 1, turn_id: "finished", owner_id: "owner",
+    result: { subtype: "success", duration_ms: 30, is_error: false },
+    notification_context: { engine: "codex" as const, space: "code" as const,
+      display_name: "Layout parent", parent_session_id: parent } };
+  relay.emit({ ...end, sid: parent, turn_id: "broadcast", owner_id: null,
+    notification_context: { engine: "codex", space: "code" } });
+  relay.emit(end);
+  relay.emit(end);
+  relay.emit({ ...end, seq: 2, turn_id: "history", to: "replay", notification_context: null });
+  relay.emit({ type: "state", sid, state: "idle", seq: 3 });
+  await expect.poll(notices).toHaveLength(2);
+  const notice = (await notices())[1];
+  expect(notice).toMatchObject({ title: "Layout parent", body: "BTW 侧聊已完成",
+    data: { route: { machine_id: "layout-machine", engine: "codex", space: "code",
+      session_id: parent, btw_sid: sid } } });
+  await background(false);
+  await page.evaluate(message => navigator.serviceWorker.dispatchEvent(new MessageEvent("message", {
+    data: { type: "cc-remote-notification", route: message.data.route, notification_id: message.tag },
+  })), notice);
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel.getByRole("tab", { name: "侧聊 2" })).toHaveAttribute("aria-selected", "true");
+  await panel.getByRole("button", { name: "收起侧边对话", exact: true }).click();
+  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
+
+  // A cold click now sees only the original sibling. Don't open it or create anything.
+  const loads = () => relay.commands.filter(command => command.type === "get_history").length;
+  const before = loads();
+  await page.goto("/?cold=1" + new URL(notice.data.url, page.url()).hash);
+  await expect.poll(loads).toBeGreaterThan(before);
+  await expect(page.getByText("session layout-p", { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe("");
+  await expect(panel).toHaveCount(0);
+  expect(relay.commands.filter(command => command.type === "open_btw")).toHaveLength(0);
+});
+
+test("notification click opens an existing Claude side chat after a cold start", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "claude" });
+  const target = { machine_id: "layout-machine", engine: "claude", space: "code",
+    session_id: "layout-parent", btw_sid: "btw-layout-child" };
+  await page.goto("/#notification=" + encodeURIComponent(JSON.stringify(target)));
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel.getByRole("tab", { name: "侧聊 1" })).toHaveAttribute("aria-selected", "true");
+  expect(relay.commands.some(command => command.type === "open_btw")).toBe(false);
+});
+
+test("side chat scope generic completion is private and ignores disabled or visible turns", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page);
+  const { notices, background } = await mockBtwNotifications(page);
+  await page.goto("/");
+  const badge = page.locator(".scard .btw-running");
+  await expect(badge).toBeVisible();
+  const sid = "btw-layout-child";
+  const finish = (n: number) => relay.emit({ type: "turn_end", sid, turn_id: "test-" + n, seq: n, owner_id: "owner",
+    result: { subtype: "success", duration_ms: 80, is_error: false },
+    notification_context: { engine: "codex", space: "code", parent_session_id: "layout-parent",
+      display_name: "Private parent" } });
+  finish(1);
+  relay.emit({ type: "state", sid, state: "idle", seq: 2 });
+  await expect(badge).toHaveCount(0);
+  expect(await notices()).toHaveLength(0);
+  await background(true);
+  finish(3);
+  await expect.poll(notices).toHaveLength(1);
+  expect((await notices())[0]).toMatchObject({ body: "BTW 侧聊已完成", title: "cc-remote", data: { route: null, url: "/" } });
+  expect(JSON.stringify(await notices())).not.toMatch(/layout-|Private parent/);
+  await page.evaluate(() => localStorage.setItem("cc_remote_notification_mode", "off"));
+  finish(4);
+  relay.emit({ type: "state", sid, state: "running", seq: 5 });
+  await expect(badge).toBeVisible();
+  relay.emit({ type: "background_process_sync", sid, items: [{ item_id: "async-task:receipt",
+    kind: "task", status: "failed", title: "旧回执", summary: "通知未送达" }] });
+  relay.emit({ type: "state", sid, state: "idle", seq: 6 });
+  await expect(badge).toHaveCount(0);
+  expect(await notices()).toHaveLength(1);
+});
 
 test("side chat scope notifies once in background and respects privacy, replay and main activity", async ({ page }) => {
   const { notices, background } = await mockBtwNotifications(page);

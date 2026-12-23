@@ -2748,6 +2748,14 @@ export default function App() {
     if (isMobile()) setSidebarOpen(false);
   }, [clearForkFocusLease, machineId, requestHistory, resumeListedSession, setSidebarOpen]);
 
+  const notifiedBtwSid = pendingNotificationTarget?.btw_sid;
+  const revealNotifiedBtw = useEffectEvent((sid: string) => {
+    // Only reveal a chat in the current owner's catalog. A stale click must
+    // never enter the empty-panel path which creates a new side chat.
+    if (btwOpening || archivedBrowse || !activeBtwGroup?.chats.some(
+      chat => chat.sid === sid && chat.engine === engine)) return;
+    if (openBtw()) selectBtw(sid);
+  });
   useEffect(() => {
     const target = sessionNavigationTarget;
     if (!target || !authed) return;
@@ -2852,6 +2860,16 @@ export default function App() {
     if (!alreadyFocused) {
       focusListedSession(navigation.session);
     }
+    if (notifiedBtwSid && navigation.session.tag !== "archived") {
+      if (visibleParentSid !== target.session_id) return;
+      if (!state.btwCatalogReady || (engine === "dsh" && !btwPanelKey && !dshSidechatProblem)) {
+        // The parent is already open. Don't keep navigation pending if an
+        // older Wrapper omits the catalog or a DSH capability read fails.
+        const timer = window.setTimeout(() => cancelPendingNotificationTarget(), 5000);
+        return () => window.clearTimeout(timer);
+      }
+      revealNotifiedBtw(notifiedBtwSid);
+    }
     if (pinNavigationTarget) {
       setPinJump(current => current?.pin.source === target ? { ...current, navigating: false } : current);
     }
@@ -2864,6 +2882,11 @@ export default function App() {
     machineId,
     notificationListRevision,
     notificationDevices,
+    notifiedBtwSid,
+    state.btwCatalogReady,
+    visibleParentSid,
+    btwPanelKey,
+    dshSidechatProblem,
     pinNavigationTarget,
     prepareSurfaceSwitch,
     sessionNavigationTarget,
@@ -4443,13 +4466,13 @@ export default function App() {
               })).catch(() => undefined);
             }
           }
-          if (msg.type === "turn_end" && msg.sid && msg.notification_context
+          if (msg.type === "turn_end" && msg.sid && msg.notification_context && !msg.to
               && freshBtwCompletion
               && document.hidden
               && typeof Notification !== "undefined"
               && Notification.permission === "granted") {
             const mode = readNotificationMode(localStorage);
-            const remoteWillNotify = !msg.to
+            const remoteWillNotify = !msg.owner_id
               && !!pushCoordinatorRef.current?.isRemoteActive(machineId);
             if (mode === "off" || remoteWillNotify) {
               // Web Push owns broadcast completions while /btw's owner-routed
@@ -4461,16 +4484,20 @@ export default function App() {
                 ? {
                     machine_id: machineId,
                     session_id: presentation.sessionId,
+                    ...(msg.notification_context.parent_session_id && msg.sid.startsWith("btw-")
+                      ? { btw_sid: msg.sid } : {}),
                     engine: presentation.engine,
                     space: presentation.space,
                   }
                 : null;
               const url = route ? encodeNotificationRoute(route) : "/";
+              const tag = !route && msg.notification_context.parent_session_id
+                ? "btw-turn-" + msg.ts : turnNotificationTag(msg);
               void navigator.serviceWorker?.ready.then((registration) =>
                 registration.showNotification(presentation.title, {
                   body: presentation.body,
                   icon: "/icon-192.png", badge: "/favicon.svg",
-                  tag: turnNotificationTag(msg), data: { url, route },
+                  tag, data: { url, route },
                 })).catch(() => undefined);
             }
           }

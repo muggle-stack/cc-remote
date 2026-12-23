@@ -22,6 +22,14 @@ export function turnNotificationBody(label: string, result: TurnResult): string 
   }
 }
 
+function btwNotificationBody(result: TurnResult): string {
+  switch (classifyTurnNotification(result)) {
+    case "interrupted": return "BTW 侧聊已中断";
+    case "failed": return "BTW 侧聊执行失败";
+    default: return "BTW 侧聊已完成";
+  }
+}
+
 export function turnNotificationTag(message: TurnEnd): string {
   const boundary = message.turn_id ?? message.seq ?? message.ts;
   return `turn-${message.sid ?? "unknown"}-${boundary}`;
@@ -54,15 +62,16 @@ export function turnNotificationPresentation(
 ): TurnNotificationPresentation {
   const context = message.notification_context;
   const sid = context?.parent_session_id ?? message.sid ?? null;
+  const btwBody = context?.parent_session_id ? btwNotificationBody(message.result) : null;
   if (mode !== "session" || !context || !sid) {
     const outcome = classifyTurnNotification(message.result);
     return {
       title: "cc-remote",
-      body: outcome === "interrupted"
+      body: btwBody ?? (outcome === "interrupted"
         ? "远程会话已中断"
         : outcome === "failed"
           ? "远程会话执行失败"
-          : "远程会话已经完成",
+          : "远程会话已经完成"),
       sessionId: null,
       engine: null,
       space: null,
@@ -71,7 +80,7 @@ export function turnNotificationPresentation(
   const label = ENGINE_LABELS[context.engine];
   return {
     title: safeDisplayName(context.display_name) ?? `${label} 会话`,
-    body: turnNotificationBody(label, message.result),
+    body: btwBody ?? turnNotificationBody(label, message.result),
     sessionId: sid,
     engine: context.engine,
     space: context.space,

@@ -11,7 +11,12 @@ export function btwActivity(chat: BtwChat, runtime?: SessionRuntime): State {
   const view = runtime?.replaying ? runtime.btwReplayView : runtime;
   const state = view?.state ?? chat.state;
   if (state !== "idle") return state;
-  return view?.mirroredRunning || runtime?.backgroundProcesses.length ? "running" : "idle";
+  // A terminal async-task receipt can remain in the dock until reviewed.
+  // Snapshot rows have done=false even when the worker has already exited.
+  const backgroundWork = runtime?.backgroundProcesses.some(item =>
+    item.processKind !== "task" || !item.item_id.startsWith("async-task:")
+    || item.task_notification || item.status === "running" || item.status === "pending" || item.status === "unknown");
+  return view?.mirroredRunning || backgroundWork ? "running" : "idle";
 }
 
 export function useBtwActivity(
