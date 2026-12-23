@@ -40,14 +40,31 @@ const codexSample: Block[] = [
     result: { content: "8 passed, 8 total", is_error: false, exit_code: 0 } },
 ];
 
+const antigravitySample: Block[] = [
+  claudeSample[0],
+  { kind: "tool", category: "file", message_id: "edit", tool_use_id: "edit", tool: "edit", done: true,
+    input: { Path: "src/markdown/export.ts" },
+    result: { content: "", diff: "-return [header(title), body]\n+return [header(title), removeDuplicateTitle(body, title)]", is_error: false } },
+  { kind: "tool", category: "command", message_id: "test", tool_use_id: "test", tool: "execute", done: true,
+    input: { CommandLine: "npm test -- export --fixtures", toolSummary: "验证 8 组 Markdown 导出样例" },
+    result: { content: "8 passed, 8 total", is_error: false, exit_code: 0 } },
+];
+
+const antigravityCompactSample: Block[] = [
+  { kind: "text", channel: "commentary", message_id: "intro", text: "我先检查导出逻辑，再验证样例。", done: true },
+  ...antigravitySample,
+];
+
 export function ClaudeProcessPreview({ appearance, engine }: {
   appearance: AppearanceController;
-  engine: "claude" | "codex";
+  engine: "claude" | "codex" | "antigravity";
 }) {
   const codex = engine === "codex";
-  const sample = codex ? codexSample : claudeSample;
-  const current = codex ? appearance.processAppearance.codexStyle : appearance.processAppearance.claudeStyle;
-  const visible = appearance.questionHeader;
+  const gemini = engine === "antigravity";
+  const current = appearance.processAppearance[`${engine}Style`];
+  const sample = gemini ? current === "grouped" ? antigravityCompactSample : antigravitySample
+    : codex ? codexSample : claudeSample;
+  const visible = !gemini && appearance.questionHeader;
   const ref = useRef<HTMLElement>(null);
   const preview = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(true);
@@ -59,14 +76,14 @@ export function ClaudeProcessPreview({ appearance, engine }: {
     const measure = () => {
       const height = scroll.clientHeight;
       section.dataset.density = height < 345 ? "tight" : height < 420 ? "compact" : "full";
-      const available = height - (height < 345 ? 153 : height < 420 ? 191 : 227);
-      section.style.setProperty("--sample-height", Math.max(87, Math.min(247, available)) + "px");
+      const available = height - (height < 345 ? 153 : height < 420 ? 191 : 227) + (gemini ? 46 : 0);
+      section.style.setProperty("--sample-height", Math.max(87, Math.min(gemini ? 155 : 247, available)) + "px");
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(scroll);
     return () => observer.disconnect();
-  }, []);
+  }, [gemini]);
   useLayoutEffect(() => {
     if (preview.current) preview.current.scrollTop = 0;
   }, [current]);
@@ -102,10 +119,10 @@ export function ClaudeProcessPreview({ appearance, engine }: {
         <p className="proc-result">已修复重复标题，<strong>8 组测试全部通过</strong>。</p>
       </div>
     </div>
-    <button className="header-menu-item proc-pref" type="button" role="switch" aria-label="在顶栏显示提问记录"
+    {!gemini && <button className="header-menu-item proc-pref" type="button" role="switch" aria-label="在顶栏显示提问记录"
       aria-checked={visible} onClick={() => appearance.setQuestionHeader(!visible)}>
       <span><b>在顶栏显示提问记录</b><small>关闭后，仍可在「已处理」旁回看本轮问答。</small></span>
       <span className="header-menu-switch" aria-hidden="true" />
-    </button>
+    </button>}
   </section>;
 }

@@ -106,7 +106,60 @@ function codexAction(tool: ToolBlock) {
   return { title: "终端", icon: "term", summary: firstLine(description) || commandPreview(command ?? cmd) };
 }
 
+// ACP uses the tool kind as its name. The detailed fields retain the
+// provider's casing, and file_paths can contain more than one location.
+export function geminiToolInput(input: ToolBlock["input"]): ToolBlock["input"] {
+  return {
+    ...input,
+    file_path: input.file_path ?? (Array.isArray(input.file_paths) && input.file_paths.length
+      ? undefined : input.Path ?? input.AbsolutePath ?? input.TargetFile),
+    command: input.CommandLine ?? input.command ?? input.cmd,
+    cwd: input.Cwd ?? input.cwd,
+    query: input.Query ?? input.query ?? input.pattern,
+    include: input.SearchPath ?? input.include,
+    url: input.Url ?? input.URL ?? input.url,
+    description: input.Prompt ?? input.description ?? input.Role ?? input.toolSummary,
+  };
+}
+
+function geminiAction(tool: ToolBlock): DshToolPresentation | undefined {
+  const input = geminiToolInput(tool.input);
+  const path = input.file_path ?? (Array.isArray(input.file_paths) ? input.file_paths[0] : input.path);
+  const file = typeof path === "string" ? firstLine(path.split(/[\\/]/).at(-1)) : "";
+  const summary = firstLine(input.toolSummary) || firstLine(input.description);
+  const title = tool.title !== tool.tool ? firstLine(tool.title) : "";
+  const query = firstLine(input.query);
+  switch (tool.tool) {
+    case "execute": case "run_command": {
+      const command = typeof input.command === "string" ? input.command : displayCommand(input.command);
+      return { icon: "term", title: "终端", command,
+        summary: summary || (title === "run_command" ? "" : title) || commandPreview(command) };
+    }
+    case "read": case "view_file":
+      return { icon: "read", title: "读取文件", summary: file || summary || title };
+    case "edit": case "write_to_file": case "replace_file_content":
+      return { icon: "code", title: "修改文件", summary: file || summary || title };
+    case "list_dir": case "find_by_name":
+      return { icon: "folder", title: "查找文件", summary: query || file || summary || title };
+    case "search": case "grep_search":
+      return { icon: "research", title: "搜索内容", summary: query || summary || title };
+    case "fetch": case "search_web":
+      return { icon: "globe", title: input.url ? "读取网页" : "搜索网页",
+        summary: firstLine(input.url) || query || summary || title };
+    case "invoke_subagent":
+      return { icon: "spark", title: "派发子代理", summary: firstLine(input.Role) || summary };
+    case "schedule":
+      return { icon: "clock", title: "定时任务", summary };
+    case "think":
+      return { icon: "analysis", title: "分析", summary: summary || title };
+  }
+}
+
 export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false, engine?: Engine): DshToolPresentation {
+  if (engine === "antigravity") {
+    const action = geminiAction(tool);
+    if (action) return action;
+  }
   if (engine === "codex") {
     const action = codexAction(tool);
     if (action) {
@@ -223,8 +276,8 @@ export function toolSearchQuery(input: ToolBlock["input"], matches?: number) {
 }
 
 function toolAction(tool: ToolBlock, engine: Engine) {
-  if (engine === "codex") {
-    const action = codexAction(tool);
+  if (engine === "codex" || engine === "antigravity") {
+    const action = engine === "codex" ? codexAction(tool) : geminiAction(tool);
     if (action) return { action: action.title === "终端" ? "运行命令" : action.title, icon: action.icon };
   }
   if ((engine !== "dsh" && tool.tool === "ToolSearch") || (engine === "codex" && tool.tool === "tool_search")) return { action: "查找工具", icon: "search" };
@@ -233,7 +286,7 @@ function toolAction(tool: ToolBlock, engine: Engine) {
   if (tool.tool === "WebSearch") return { action: "搜索网页", icon: "globe" };
   if (tool.tool === "read_image") return { action: "读取图片", icon: "read" };
   if (tool.tool === "web_fetch" || tool.tool === "WebFetch") return { action: "读取网页", icon: "globe" };
-  if (isTaskStop(tool)) return { action: "停止后台任务", icon: "term" };
+  if (isTaskStop(tool)) return { action: engine === "dsh" ? "请求停止后台任务" : "停止后台任务", icon: "term" };
   const { group, icon } = presentTool(tool);
   if (group === "命令") return { action: "运行命令", icon: "term" };
   if (group === "搜索") return { action: "搜索代码", icon };
@@ -296,7 +349,7 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
     : !summary ? thoughtCount ? "已完成分析" : "上下文注入" : outcome ? summary : `已${summary}`;
   // A new Claude summary can stream after several finished tool calls.
   // In that case the leading icon belongs to the current step.
-  const icon = running?.icon ?? (thinking && engine === "claude" ? "analysis" : actions.values().next().value)
+  const icon = running?.icon ?? (thinking && (engine === "claude" || engine === "antigravity") ? "analysis" : actions.values().next().value)
     ?? (thoughtCount ? "analysis" : "download");
   return { label, icon, busy: !!running || thinking, outcome, thoughtCount };
 }

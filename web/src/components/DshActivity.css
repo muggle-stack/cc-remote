@@ -17,7 +17,7 @@
   --rail-color:var(--dim);
 }
 .claude-process-rail[data-live=true], .codex-process .claude-process-rail,
-[data-process-engine="dsh"] .claude-process-rail { --rail-color:var(--accent); }
+:is([data-process-engine="dsh"],[data-process-engine="antigravity"]) .claude-process-rail { --rail-color:var(--accent); }
 .claude-process-rail::before,.claude-process-rail[data-overflow]::after {
   content:""; position:absolute; left:0; width:2px; top:0; height:100%; border-radius:2px;
   background:color-mix(in srgb,var(--rail-color) 32%,transparent); pointer-events:none;
@@ -113,6 +113,47 @@
 .dsh-activity-body .process-reasoning { margin:0; }
 .dsh-activity-body .tool-h:focus-visible { outline-offset:-2px; }
 .dsh-activity-body .tool-b, .dsh-activity-body .process-reasoning-body { padding:5px 0 9px 26px; }
+.activity-file {
+  border:1px solid var(--border); border-radius:var(--r-card); overflow:hidden;
+  background:color-mix(in srgb,var(--bg),var(--surface) 62%);
+}
+.activity-file-head, .activity-stop {
+  display:flex; align-items:center; gap:6px 12px; color:var(--dim); font-size:12px;
+}
+.activity-file-head { padding:5px 12px; min-height:38px; background:var(--raised); }
+.activity-file-head bdi {
+  flex:1; min-width:0; font:12px/1.6 var(--mono); overflow-wrap:anywhere; user-select:text;
+}
+.activity-file-head span { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.activity-file-head button, .activity-stop span {
+  display:inline-flex; align-items:center; gap:5px; flex:none; color:var(--accent-ink);
+}
+.activity-file-head button {
+  color:inherit; padding:5px; margin-right:-5px; background:none; border:0; font:inherit; cursor:pointer;
+}
+.activity-file-head button:hover { color:var(--text); }
+.activity-file-source {
+  display:flex; max-height:min(36vh,320px); overflow:auto; border-top:1px solid var(--border);
+}
+.activity-file-source pre {
+  flex:none; margin:0; padding:10px 12px; font:12.5px/1.7 var(--mono); color:var(--text);
+  white-space:pre; tab-size:4; user-select:text;
+}
+.activity-file-source code { font:inherit; }
+.activity-file-source pre[aria-hidden] {
+  color:var(--dim); text-align:right; user-select:none; border-inline-end:1px solid var(--border);
+}
+.activity-file .tool-diff-note { padding:0 12px 8px; }
+.activity-stop { flex-wrap:wrap; padding:4px 0; overflow-wrap:anywhere; }
+.activity-stop code { font:12px/1.6 var(--mono); user-select:text; }
+.activity-stop small { font-size:inherit; }
+.activity-stop > div { flex-basis:100%; color:var(--text); font-size:13px; white-space:pre-wrap; }
+@media (max-width:670px) {
+  .activity-file-head { flex-wrap:wrap; gap:2px 8px; padding:7px 10px; }
+  .activity-file-head bdi { flex-basis:100%; white-space:nowrap; overflow-x:auto; }
+  .activity-file-head button { margin-left:auto; }
+  .activity-file-source pre { padding:8px; }
+}
 .claude-tool-matches {
   display:grid; gap:6px; margin:0; list-style:none; padding:2px 0;
 }
@@ -295,7 +336,7 @@
 .codex-process .plan-progress-ring { color:var(--accent-ink); width:16px; height:16px }
 .codex-process .plan-progress-ring::before { inset:2px }
 .codex-process .plan-progress-ring > svg { display:none }
-.codex-process .dsh-activity-body.solo-tool { padding:0 }
+.dsh-process .dsh-activity-body.solo-tool { padding:0 }
 .codex-task-result:not([open]) > summary .dsh-activity-label { white-space:nowrap }
 .codex-task-result .dsh-command-line { grid-template-columns:minmax(0,1fr) auto; gap:10px }
 .codex-task-result .dsh-command-line[data-status="failed"] {
@@ -304,15 +345,15 @@
 }
 .codex-task-result .dsh-command-output { border:0; padding:0; max-height:min(36vh,260px) }
 .codex-task-result .dsh-command-line button { display:flex; align-items:center; gap:5px; font-size:12px }
-.codex-process .codex-patch { max-height:310px; overflow-y:auto }
-.codex-process .tool-b:has(> .codex-patch) > div:has(> .tool-pre) .tool-lbl { display:none }
-.codex-process .tool-b:has(> .codex-patch) > div > .tool-pre {
+.dsh-process .codex-patch { max-height:310px; overflow-y:auto }
+.dsh-process .tool-b:has(> .codex-patch) > div:has(> .tool-pre) .tool-lbl { display:none }
+.dsh-process .tool-b:has(> .codex-patch) > div > .tool-pre {
   background:var(--raised); border-radius:9px 9px 0 0; border-bottom:0; color:var(--text);
 }
-.codex-process .tool-b > div:has(> .tool-pre) + .codex-patch { border-radius:0 0 9px 9px }
+.dsh-process .tool-b > div:has(> .tool-pre) + .codex-patch { border-radius:0 0 9px 9px }
 .codex-process .session-message-tool-status.sent > svg { display:none }
-.codex-process .solo-tool > .dsh-tool-panel { margin:0 }
-.codex-process .dsh-activity-body.solo-tool .tool-h { margin-left:0 }
+.dsh-process .solo-tool > .dsh-tool-panel { margin:0 }
+.dsh-process .dsh-activity-body.solo-tool .tool-h { margin-left:0 }
 @media (max-width:670px) {
   .codex-process .turn-process-controls { margin-bottom:12px }
   .codex-process .turn-process-controls:is(:has(.qa-badge),:has(.plan-progress-control)) .turn-process-head { padding-right:7px }

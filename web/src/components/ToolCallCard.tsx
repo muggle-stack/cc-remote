@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from "react";
 import type { Engine } from "../protocol";
 import type { ToolBlock } from "../domain/conversation";
+import { supportsProcessStyle } from "../appearance";
+import { dshFileRead, dshStopReceipt, geminiCommandOutput, type ActivityFile } from "../activity-details";
 import { Icon } from "../icons";
 import { buildEditDiffPreview } from "../diff";
 import {
@@ -9,14 +11,14 @@ import {
   releaseDraggedPointer,
 } from "../pointer-tap";
 import { isToolFailure, presentTool } from "../tool-presentation";
-import { readableToolInput, compactSearchResult, codexSearchResult } from "../tool-details";
+import { readableToolInput, compactSearchResult, codexSearchResult, geminiSearchResult } from "../tool-details";
 import { RawToolData, ToolInput, ToolOutput, SearchMatches } from "./ToolDetails";
 import { sessionMessageForTool } from "../session-message-receipts";
 import type { SessionMessageToolContext } from "../session-messages";
 import { SessionMessageToolDetails, SessionMessageToolStatus } from "./SessionMessageToolDetails";
 import { DshActivityLabel } from "./DshActivityLabel";
-import { dshToolPresentation, dshToolStatus, toolSearchQuery } from "../dsh-activity";
-import { DshCommandDetails, DshTodoDetails } from "./DshToolDetails";
+import { dshToolPresentation, dshToolStatus, geminiToolInput, toolSearchQuery } from "../dsh-activity";
+import { ActivityFileDetails, DshCommandDetails, DshStopDetails, DshTodoDetails } from "./DshToolDetails";
 
 function EditDiff({ oldString, newString, serverDiff }: {
   oldString: string; newString: string; serverDiff?: string | null;
@@ -64,7 +66,11 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   block: ToolBlock; active?: boolean; groupedEngine?: Engine; liveTodo?: boolean;
 } & SessionMessageToolContext) {
   const dsh = !!groupedEngine;
-  const compact = groupedEngine === "claude" || groupedEngine === "codex";
+  const compact = supportsProcessStyle(groupedEngine);
+  const gemini = groupedEngine === "antigravity";
+  const input = gemini ? geminiToolInput(block.input) : block.input;
+  const dshRead = groupedEngine === "dsh" && block.tool === "read";
+  const dshStop = groupedEngine === "dsh" && block.tool === "job_kill";
   const [open, setOpen] = useState(false);
   const tapGuard = useRef(new PointerTapGuard());
   const status = !block.done ? "run" : isToolFailure(block) ? "err" : "done";
@@ -81,15 +87,26 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   const hasInput = Object.keys(block.input).length > 0;
   const dshStatus = dsh ? dshToolStatus(block, active) : undefined;
   const codex = groupedEngine === "codex";
+  const nativeOutput = open && block.done && !block.result?.truncated && !dshStatus ? block.result?.content : undefined;
+  const file = useMemo((): ActivityFile | undefined => {
+    if (!nativeOutput) return;
+    if (dshRead) return dshFileRead(nativeOutput.trim());
+    if (!gemini || (block.tool !== "read" && block.tool !== "view_file")) return;
+    const path = input.file_path ?? input.path ?? (Array.isArray(input.file_paths)
+      && input.file_paths.length === 1 ? input.file_paths[0] : undefined);
+    if (typeof path === "string" && path) return { path, code: nativeOutput };
+  }, [nativeOutput, dshRead, gemini, block.tool, input.file_path, input.file_paths, input.path]);
+  const receipt = dshStop && nativeOutput ? dshStopReceipt(nativeOutput.trim(), input.job_id) : undefined;
   const nativeWeb = codex && block.category === "web_search";
   const search = (compact && block.tool === "ToolSearch") || (codex && block.tool === "tool_search");
   const matches = useMemo(() => {
     if (!compact || !open || !block.done || dshStatus) return null;
     if (nativeWeb) return codexSearchResult(block.tool, block.category, block.input, output ?? "");
     if (!output || block.result?.truncated) return null;
+    if (gemini) return geminiSearchResult(block.tool, block.input, output);
     return codex ? codexSearchResult(block.tool, block.category, block.input, output)
       : compactSearchResult(block.tool, block.input, output);
-  }, [compact, codex, nativeWeb, open, block.done, block.tool, block.category, block.input, dshStatus, output, block.result?.truncated]);
+  }, [compact, codex, gemini, nativeWeb, open, block.done, block.tool, block.category, block.input, dshStatus, output, block.result?.truncated]);
   const activity = dsh && !message && !search ? dshToolPresentation(block, presentation, open, groupedEngine) : null;
   const codeSearch = compact && block.tool === "Grep";
   const fileSearch = compact && block.tool === "Glob";
@@ -98,7 +115,7 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
     || (nativeWeb && block.done && !dshStatus && activity?.summary)
     || block.result?.exit_code != null || block.result?.duration_ms != null
     || (hasInput && (!compact || message || isEdit || isWrite || activity?.todos
-      || (!search && readableToolInput(block.input).length)))
+      || (!search && readableToolInput(input).length)))
   );
   const header = search ? (
     <DshActivityLabel icon="search" title="查找工具" showChevron={false} status={dshStatus}
@@ -106,11 +123,11 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   ) : activity ? (
     <DshActivityLabel icon={codeSearch ? "research" : fileSearch ? "folder" : activity.icon}
       title={codeSearch ? "搜索代码" : fileSearch ? "查找文件"
-        : codex && activity.title === "终端" && dshStatus === "running" ? "正在运行命令" : activity.title}
+        : (codex || gemini) && activity.title === "终端" && dshStatus === "running" ? "正在运行命令" : activity.title}
       showChevron={!compact && hasBody}
       status={dshStatus}
-      summary={matches?.kind === "codex-web" && (matches.queries.length === 1 || matches.note === activity.summary) ? undefined
-        : !codex && dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
+      summary={receipt || (matches?.kind === "codex-web" && (matches.queries.length === 1 || matches.note === activity.summary)) ? undefined
+        : !codex && !gemini && dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
   ) : (
     <>
       <span className="tool-ic"><Icon name={presentation.icon} size={15} /></span>
@@ -172,14 +189,19 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
         {resultSummary && resultSummary !== output && !(compact && resultSummary === activity?.summary) && (
           <div className="tool-progress">{resultSummary}</div>
         )}
-        {matches && !activity?.command ? <>
-          {!search && !nativeWeb && <ToolInput input={block.input} omit={["query", "pattern"]} showRaw={false} />}
+        {file ? <ActivityFileDetails file={file} /> : receipt ? <DshStopDetails receipt={receipt}
+          reason={typeof input.reason === "string" ? input.reason : undefined} />
+        : matches && !activity?.command ? <>
+          {!search && !nativeWeb && <ToolInput input={input} omit={["query", "pattern"]} showRaw={false} />}
           <SearchMatches result={matches} truncated={block.result?.truncated} />
         </> : search ? null : activity?.command ? <>
+          {gemini && typeof input.cwd === "string" && input.cwd && <div className="tool-lbl">{input.cwd}</div>}
           <DshCommandDetails command={activity.command} truncated={block.result?.truncated}
             claudeLabel={codex ? "终端" : compact ? activity.title : undefined} exitCode={block.result?.exit_code}
             status={dshStatus ?? (block.result && block.done ? "succeeded" : undefined)}
-            output={matches ? undefined : finalOutput ? block.result?.content : block.output} />
+            output={matches ? undefined : !finalOutput ? block.output
+              : gemini && block.result && !block.result.truncated
+                ? geminiCommandOutput(block.result.content, block.result.exit_code) : block.result?.content} />
           {matches && <SearchMatches result={matches} />}
           {!compact && <RawToolData label="原始参数" value={block.input} />}
         </> : activity?.todos ? <>
@@ -195,22 +217,24 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
             <div className="tool-lbl">{inp.file_path}</div>
             <pre className="tool-pre">{inp.content}</pre>
           </>
+        ) : dshStop && typeof input.job_id === "string" ? (
+          <div className="tool-progress">{input.job_id}</div>
         ) : hasInput ? (
-          <ToolInput input={block.input} showRaw={!compact} />
+          <ToolInput input={input} showRaw={!compact && !dshRead && !dshStop} />
         ) : null}
-        {diff && !isEdit && (codex
+        {diff && !isEdit && (codex || gemini
           ? <CodexPatch diff={diff} truncated={block.result?.truncated} /> : <>
             <div className="tool-lbl">Diff</div>
             <pre className="tool-pre tool-diff">{diff}</pre>
           </>
         )}
-        {output && !matches && !activity?.command && !(codex && diff && output === resultSummary && !dshStatus)
+        {output && !file && !receipt && !matches && !activity?.command && !(codex && diff && output === resultSummary && !dshStatus)
           && (!activity?.todos || dshStatus === "failed") && (
           <ToolOutput output={output} truncated={block.result?.truncated}
             label={(dsh ? dshStatus === "failed" : block.result?.is_error) ? "输出（失败）"
               : presentation.group === "搜索" ? "搜索结果" : "输出"} />
         )}
-        {block.result && !(codex && activity?.command) && (block.result.exit_code != null || block.result.duration_ms != null) && (
+        {block.result && !((codex || gemini) && activity?.command) && (block.result.exit_code != null || block.result.duration_ms != null) && (
           <div className="tool-meta">
             {block.result.exit_code != null && <span>exit {block.result.exit_code}</span>}
             {block.result.duration_ms != null && <span>{Math.max(0, block.result.duration_ms / 1000).toFixed(1)}s</span>}

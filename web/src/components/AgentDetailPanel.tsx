@@ -4,6 +4,8 @@ import type { AgentDetailRun } from "../agent-detail";
 import type { ProcessBlock } from "../domain/conversation";
 import type { Engine } from "../protocol";
 import { finalTextBlocks, presentableProcessBlocks } from "../process-blocks";
+import { compactGeminiNarrative } from "../gemini-narrative";
+import { useProcessAppearance } from "../process-appearance";
 import { EngineDone, EngineWorking, Icon } from "../icons";
 import { MessageBlock } from "./MessageBlock";
 import { ProcessTimeline } from "./ProcessTimeline";
@@ -38,9 +40,12 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
   const quota = run.blocks.find((block): block is ProcessBlock =>
     block.kind === "process" && block.server === "claude"
     && block.tool === "agent_rate_limit");
-  const blocks = quota ? run.blocks.filter(block => block !== quota) : run.blocks;
+  const { grouped } = useProcessAppearance(engine);
+  const source = quota ? run.blocks.filter(block => block !== quota) : run.blocks;
+  const answers = finalTextBlocks(source);
+  const { blocks, answers: final } = engine === "antigravity" && grouped
+    ? compactGeminiNarrative(source, answers) : { blocks: source, answers };
   const process = presentableProcessBlocks(blocks, engine);
-  const final = finalTextBlocks(blocks);
   const done = !["running", "pending"].includes(run.status);
   const quotaNotice = quota && !quota.done
     && (!done || run.status === "failed" || run.status === "unknown") ? quota.summary : null;

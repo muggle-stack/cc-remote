@@ -75,9 +75,11 @@ export function useTheme(engine: ThemeEngine) {
   const questionHeader = preference.questionHeader ?? true;
   const setQuestionHeader = useCallback((questionHeader: boolean) => changeAppearance({ questionHeader }), [changeAppearance]);
   const codexStyle = preferences.codex?.processStyle ?? "grouped";
+  const antigravityStyle = preferences.antigravity?.processStyle ?? "grouped";
   const claudeStyle = preferences.claude?.processStyle ?? "grouped";
   const keepReplies = preferences.dsh?.keepReplies ?? false;
-  const processAppearance = useMemo(() => ({ claudeStyle, codexStyle, keepReplies }), [claudeStyle, codexStyle, keepReplies]);
+  const processAppearance = useMemo(() => ({ claudeStyle, codexStyle, antigravityStyle, keepReplies }),
+    [claudeStyle, codexStyle, antigravityStyle, keepReplies]);
   const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
   return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
     processAppearance, selectProcessStyle, setKeepReplies, questionHeader, setQuestionHeader,

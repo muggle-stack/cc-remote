@@ -3253,3 +3253,75 @@ test("DSH controls confirm an agent terminal handback on the current lease", asy
   await expect.poll(() => commands().filter(c => c.action === "hand_back")).toEqual(
     [false, true].map(confirmed => ({ action: "hand_back", lease, id: "pty", confirmed })));
 });
+
+test("DSH compact file reads and stop requests have native details", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async (value: string) => { (window as Window & { copied?: string }).copied = value; },
+    } });
+  });
+  const relay = await mockDshRelay(page);
+  const path = "/workspace/model-zoo-asr/src/backends/qwen3_asr/qwen3_asr_backend.cpp";
+  const job = "bash-0a3be7b046a84493";
+  const tool = (id: string, name: string, input: object, content: string) => ({
+    kind: "tool", tool: name, tool_use_id: id, message_id: id, done: true, input,
+    result: { content, is_error: false, status: "succeeded" },
+  });
+  relay.setHistory([{ id: "dsh-native-details", prompt: "检查语音识别后端是怎么调用模型的。", done: true,
+    ts: Date.now() - 159000, doneTs: Date.now(), durationMs: 159000, blocks: [
+      { kind: "text", message_id: "intro", channel: "commentary", text: "先核对客户端发出的请求，再看服务端的模型配置。", done: true },
+      tool("file", "read", { file_path: path, offset: 337 },
+        "<path>" + path + "</path>\n<type>file</type>\n<content>\n337: // Core transcription\n338: \n339: auto Qwen3AsrBackend::transcribe(\n340:     const AudioBuffer& audio) {\n341:   return client.post(endpoint, encode(audio));\n342: }\n\n(Showing lines 337-342 of 615. Use offset=343 to continue.)\n</content>"),
+      tool("cmd", "bash", { command: "ls -1 models", description: "检查本地模型文件" }, "README.md"),
+      tool("stop", "job_kill", { job_id: job, reason: "已确认模型在服务端，无需继续搜索" }, "requested cancellation of job " + job),
+      { kind: "text", message_id: "answer", channel: "final", text: "这里是 HTTP 客户端，音频会发送到服务端处理。", done: true },
+    ] }]);
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  relay.emit({ ...nativeState, goal: null });
+  const group = page.locator(".dsh-activity");
+  await group.locator("> summary").click();
+  const rows = group.locator(".tool-h");
+  await rows.last().click();
+  await expect(group.locator(".activity-stop")).toBeVisible();
+  await expect(group.locator(".activity-stop")).toContainText("已确认模型在服务端，无需继续搜索");
+  await page.screenshot({ path: info.outputPath("dsh-stop.png"), animations: "disabled", scale: "css" });
+  await rows.first().click();
+  await expect(group.locator(".tool-b")).toHaveCount(2);
+  await expect(group.locator(".tool-raw")).toHaveCount(0);
+  await expect(group.locator(".tool-b").first()).toContainText(path);
+  await expect(group.locator(".tool-b").first()).toContainText("337–342");
+  await expect(group.locator(".tool-b").first()).toContainText("const AudioBuffer& audio");
+  await expect(group.locator(".tool-b").first()).not.toContainText("<content>");
+  await expect(group.locator(".tool-b").last()).toContainText("已请求停止");
+  await expect(group.locator(".tool-b").last()).toContainText(job);
+  await expect(group.locator(".tool-b").last()).not.toContainText("已停止");
+  await expect(group.getByRole("button", { name: "复制代码" })).toHaveCount(1);
+  expect(await group.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await group.locator(".activity-file").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath("dsh-compact.png"), animations: "disabled", scale: "css" });
+  await group.getByRole("button", { name: "复制代码" }).click();
+  expect(await page.evaluate(() => (window as Window & { copied?: string }).copied)).toBe(
+    "// Core transcription\n\nauto Qwen3AsrBackend::transcribe(\n    const AudioBuffer& audio) {\n  return client.post(endpoint, encode(audio));\n}");
+});
+
+test("DSH compact keeps failed stop and incomplete file diagnostics readable", async ({ page }) => {
+  const relay = await mockDshRelay(page);
+  relay.setHistory([{ id: "failed-native-details", prompt: "检查进行中的任务", done: true, blocks: [
+    { kind: "tool", tool: "read", tool_use_id: "file", message_id: "file", done: true, input: { file_path: "src/a.ts" },
+      result: { content: "partial read", truncated: true, is_error: false } },
+    { kind: "tool", tool: "job_kill", tool_use_id: "stop", message_id: "stop", done: true, input: { job_id: "bash-123" },
+      result: { content: "cannot stop job: permission denied", status: "failed", is_error: true } },
+  ] }]);
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  await page.locator(".dsh-activity > summary").click();
+  const rows = page.locator(".dsh-activity .tool-h");
+  await rows.first().click();
+  await rows.last().click();
+  await expect(page.locator(".tool-b").first()).toContainText("partial read");
+  await expect(page.locator(".tool-b").first()).toContainText("输出已截断");
+  await expect(page.locator(".tool-b").last()).toContainText("permission denied");
+  await expect(page.locator(".activity-file, .activity-stop, .tool-raw")).toHaveCount(0);
+});

@@ -44,7 +44,7 @@ import {
 import type { QueryAcceptanceResult } from "./outbox";
 import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-recovery";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
-import { supportsProcessStyle } from "./appearance";
+import { supportsQuestionHistory } from "./appearance";
 import { compactProcess, ProcessAppearance } from "./process-appearance";
 import { ClaudeQuestionHistory } from "./components/ClaudeQuestionHistory";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
@@ -1595,7 +1595,7 @@ export default function App() {
     || turn.files?.length || turn.detailReasons?.includes("image_deferred")) ?? rt.turns[0];
   // The question browser shares the rail's paged summary archive. Opening
   // it must not enable the rail or read the detail of every turn.
-  const questionScope = focusedSid && supportsProcessStyle(focusedEngine) && !state.newChat && appearance.questionHeader
+  const questionScope = focusedSid && supportsQuestionHistory(focusedEngine) && !state.newChat && appearance.questionHeader
     ? JSON.stringify([pinAccount, activeScopeKey, focusedSid]) : null;
   const [questionArchive, requestQuestionArchive] = useState<string | null>(null);
   const readingQuestions = !!questionScope && questionArchive === questionScope;
