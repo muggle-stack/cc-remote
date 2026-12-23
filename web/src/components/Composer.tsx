@@ -356,6 +356,10 @@ export function Composer(p: Props) {
   // The connection and authoritative write state independently gate input.
   const locked = connectionBlocked || !!controlUi?.locked || p.archived === true
     || p.maintenance === true || !!p.sessionOpenError;
+  // Disabling the textarea blurs it and interrupts IME composition. Keep
+  // editing local while the wrapper rechecks ownership. All writes stay locked.
+  const draftOnly = controlUi?.checkingOwnership === true
+    && !connectionBlocked && !p.archived && !p.maintenance && !p.sessionOpenError;
   const externalClaudeOwner = p.engine === "claude"
     ? (p.control?.control_mode === "external_cli" ? "外部 CLI"
       : p.control?.control_mode === "agent_view" ? "Agent View"
@@ -424,11 +428,12 @@ export function Composer(p: Props) {
   // Command/Skill palette = live suggestions derived from the input. A slash
   // matches cc-remote/native commands; "$" matches the Codex app-server's real
   // enabled Skill catalog. Both stop suggesting once arguments begin.
-  const cmdToken = slashToken(input);
+  const cmdToken = draftOnly ? null : slashToken(input);
   const cmdMatches = cmdToken !== null
     ? [...matchCommands(cmdToken, p.engine, p.surface ?? "code", p.antigravity?.commands), ...(p.engine === "dsh"
       ? dshCommandMatches(cmdToken, p.dsh, !!p.onOpenBtw) : [])] : [];
-  const currentSkillToken = p.engine === "codex" || p.engine === "dsh" ? skillToken(input) : null;
+  const currentSkillToken = !draftOnly && (p.engine === "codex" || p.engine === "dsh")
+    ? skillToken(input) : null;
   const skillMatches = currentSkillToken !== null && p.skills
     ? matchSkills(currentSkillToken, p.skills) : [];
   const skillLoading = currentSkillToken !== null && p.skills === undefined;
@@ -956,11 +961,12 @@ export function Composer(p: Props) {
         : connectionBlocked ? connectionPlaceholder
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
+        : draftOnly ? "正在确认会话状态，可继续写草稿…"
         : (p.sessionOpenError ? "会话恢复失败，草稿已保留…" : controlUi?.placeholder
           ?? (displayedState === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
             : placeholder))}
-      disabled={locked}
+      disabled={locked && !draftOnly}
       readOnly={voiceActive}
       onChange={(e) => { onInput(e.target.value); setReferenceCaret(e.target.selectionStart); }}
       onSelect={(e) => setReferenceCaret(e.currentTarget.selectionStart)}
@@ -1016,6 +1022,10 @@ export function Composer(p: Props) {
           keyCode: e.nativeEvent.keyCode,
         })) return;
         e.preventDefault();
+        if (draftOnly) {
+          flash("会话状态确认中，草稿未发送。恢复后请手动发送。");
+          return;
+        }
         if (cmdMatches.length > 0 && cmdToken) {
           pickCommand(cmdMatches[0].slash); return;
         }
