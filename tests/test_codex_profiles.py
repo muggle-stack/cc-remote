@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -28,6 +30,7 @@ from cc_remote.protocol import (
     serialize,
 )
 from cc_remote.wrapper import machine as machine_module
+from cc_remote.wrapper import codex_external
 from cc_remote.wrapper.codex_external import HolderScan
 from cc_remote.wrapper.codex_controls import CodexControlStore
 from cc_remote.wrapper.codex_forks import CodexForkJournal
@@ -886,7 +889,7 @@ def test_profile_holder_scan_uses_matching_shell_and_tui_stores(
     holder_calls: list[tuple[dict[str, str], str | None]] = []
     tui_calls: list[tuple[str, dict[str, str]]] = []
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         holder_calls.append((dict(paths), shell_snapshot_root))
         return HolderScan(
             holders={sid: set() for sid in paths},
@@ -953,7 +956,7 @@ def test_profile_holder_scan_maps_every_native_bucket_back_to_wire_sid(
     stack_holder = ProcessIdentity(202, 2)
     calls = 0
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         nonlocal calls
         calls += 1
         holder = primary_holder if calls == 1 else stack_holder
@@ -987,6 +990,39 @@ def test_profile_holder_scan_maps_every_native_bucket_back_to_wire_sid(
     assert scan.private_holders == scan.holders
 
 
+def test_darwin_one_file_scan_per_probe_keeps_same_uuid_profiles_separate(
+    tmp_path, monkeypatch,
+):
+    machine, _ = _machine(tmp_path)
+    primary, stack = tmp_path / "primary.jsonl", tmp_path / "stack.jsonl"
+    primary.touch()
+    stack.touch()
+    paths = {"primary@same-native-id": str(primary), "stack@same-native-id": str(stack)}
+    st = stack.stat()
+    holder = ProcessIdentity(225, 17)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[argv.index("--") + 1:])
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=(
+                f"p{holder.pid}\nf4\nau\nD{st.st_dev:#x}\ni{st.st_ino}\nn{stack}\n"
+            ) if len(calls) == 1 else "",
+        )
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(codex_external, "darwin_process_snapshot", lambda: ([], True))
+    monkeypatch.setattr(codex_external, "_darwin_process_info",
+                        lambda pid: (holder, 1, 1, (b"codex",)))
+    first = asyncio.run(machine._probe_codex_holders(paths))
+    assert calls == [list(paths.values())]
+    assert first.complete
+    assert first.holders == {"primary@same-native-id": set(), "stack@same-native-id": {holder}}
+    second = asyncio.run(machine._probe_codex_holders(paths))
+    assert len(calls) == 2 and second.complete and not any(second.holders.values())
+
+
 def test_duplicate_native_uuid_logical_tui_stays_in_its_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1005,7 +1041,8 @@ def test_duplicate_native_uuid_logical_tui_stays_in_its_profile(
     }
     tui = ProcessIdentity(211, 12)
 
-    def holders(paths, _own, *, shell_snapshot_root=None, darwin_snapshot=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_snapshot=None,
+                darwin_files=None):
         return HolderScan(
             holders={"same-native-id": {tui}}, complete=True,
             passive_holders={"same-native-id": set()},
@@ -1223,7 +1260,7 @@ def test_profile_tui_trackers_receive_only_their_daemon_proxy(
     }
     observed: dict[str, set[ProcessIdentity]] = {}
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         return HolderScan(
             holders={sid: set() for sid in paths},
             complete=True,
@@ -1305,7 +1342,7 @@ def test_cold_profile_ignores_sibling_proxy_without_blocking_scan(
     primary_proxy = ProcessIdentity(311, 13)
     observed: dict[str, set[ProcessIdentity]] = {}
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         return HolderScan(
             holders={sid: set() for sid in paths},
             complete=True,
@@ -1365,7 +1402,7 @@ def test_unreadable_client_profile_keeps_owner_scan_incomplete(
     }
     client = ProcessIdentity(315, 13)
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         return HolderScan(
             holders={native_sid: {client} for native_sid in paths},
             complete=True,
@@ -1419,7 +1456,8 @@ def test_unreadable_logical_tui_does_not_freeze_unrelated_profile(
     }
     client = ProcessIdentity(316, 14)
 
-    def holders(paths, _own, *, shell_snapshot_root=None, darwin_snapshot=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_snapshot=None,
+                darwin_files=None):
         logical = {
             native_sid: ({client} if native_sid == "primary-native" else set())
             for native_sid in paths
@@ -1454,8 +1492,8 @@ def test_unreadable_logical_tui_does_not_freeze_unrelated_profile(
 
     assert scan.complete is False
     assert scan.incomplete_sids == {primary_sid}
-    assert machine._codex_scan_complete_for_sid(scan, primary_sid) is False
-    assert machine._codex_scan_complete_for_sid(scan, stack_sid) is True
+    assert machine._owner_scan_complete_for_sid(scan, primary_sid) is False
+    assert machine._owner_scan_complete_for_sid(scan, stack_sid) is True
 
 
 def test_bound_tui_does_not_depend_on_structured_log(
@@ -1472,7 +1510,7 @@ def test_bound_tui_does_not_depend_on_structured_log(
     }
     client = ProcessIdentity(317, 15)
 
-    def holders(paths, _own, *, shell_snapshot_root=None):
+    def holders(paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         return HolderScan(
             holders={native_sid: {client} for native_sid in paths},
             complete=True,
@@ -1540,7 +1578,7 @@ def test_cold_profile_does_not_preserve_sibling_stale_holder(
     })
     primary_proxy = ProcessIdentity(321, 15)
 
-    def holders(profile_paths, _own, *, shell_snapshot_root=None):
+    def holders(profile_paths, _own, *, shell_snapshot_root=None, darwin_files=None):
         return HolderScan(
             holders={sid: set() for sid in profile_paths},
             complete=True,

@@ -20,6 +20,7 @@ from cc_remote.wrapper.codex_handle import (
     CodexTurnStartDisconnected,
 )
 from cc_remote.wrapper.history_store import HistorySourceFingerprint
+from cc_remote.wrapper.process_scan import ProcessIdentity
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 
@@ -58,7 +59,10 @@ def test_query_collision_with_spontaneous_task_callback(outcome, monkeypatch):
         machine, transport = _mk_machine()
         ctx = _mk_ctx("thread-spontaneous", "thread-spontaneous")
         ctx.engine = "codex"
-        handle = CodexHandle(machine.cfg)
+        identity = ProcessIdentity(42, 101)
+        manager = SimpleNamespace(mode="auto", current_process_identity=lambda: identity)
+        handle = CodexHandle(machine.cfg, daemon_manager=manager)
+        handle._daemon_process_identity = identity
         handle.thread_id = ctx.session_id
         handle.proc = SimpleNamespace(returncode=None)
         handle._using_daemon_proxy = True
@@ -105,6 +109,10 @@ def test_query_collision_with_spontaneous_task_callback(outcome, monkeypatch):
         async def request(method, params, *, response_boundary=None):
             assert params["threadId"] == ctx.session_id
             if method == "thread/read":
+                if not preflight_entered.is_set():
+                    assert params == {"threadId": ctx.session_id, "includeTurns": False}
+                    return {"thread": {"id": ctx.session_id, "status": {"type": "idle"},
+                                       "canAcceptDirectInput": True}}
                 return {"thread": {"id": ctx.session_id, "status": {
                     "type": "active" if outcome == "unseen_successor" else "idle",
                 }}}
@@ -181,7 +189,8 @@ def test_query_collision_with_spontaneous_task_callback(outcome, monkeypatch):
             expected_requests = outcome in {"accepted", "rejected_then_ended", "unknown", "invalid_success"}
             reads_idle = outcome in {"ended", "rejected_then_ended", "unseen_successor"}
             assert [call.args[0] for call in request_mock.await_args_list] == (
-                ["turn/steer"] * int(expected_requests) + ["thread/read"] * int(reads_idle))
+                ["thread/read"] + ["turn/steer"] * int(expected_requests)
+                + ["thread/read"] * int(reads_idle))
             if outcome in {"ended", "rejected_then_ended"}:
                 assert result is None
                 await ctx.turn_task

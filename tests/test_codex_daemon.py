@@ -350,6 +350,103 @@ def _standalone_manager(home, path):
     return manager
 
 
+def _loaded_input_handle():
+    class Manager:
+        identity = ProcessIdentity(1, 101)
+
+        def current_process_identity(self):
+            return self.identity
+
+    manager = Manager()
+    handle = CodexHandle(_Cfg(), daemon_manager=manager, daemon_mode="auto")
+    handle.proc = _Process()
+    handle._using_daemon_proxy = True
+    handle._daemon_process_identity = manager.identity
+    handle.thread_id = "native"
+    thread = {"id": "native", "status": {"type": "idle"}, "canAcceptDirectInput": True}
+    handle._observe_direct_input(thread)
+    assert handle.shared_input_ready
+    return handle, manager, thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,expected", [
+    ("idle", True), ("active", True), ("legacy", None), ("denied", False),
+    ("systemError", False), ("wrong-thread", False), ("invalidated", False),
+    ("replaced", False), ("reconnected", False), ("malformed", False),
+])
+async def test_shared_input_is_bound_to_loaded_thread_and_generation(case, expected):
+    handle, manager, thread = _loaded_input_handle()
+    calls = []
+
+    async def request(method, params):
+        calls.append((method, params))
+        if case == "replaced":
+            manager.identity = ProcessIdentity(1, 102)
+        elif case == "reconnected":
+            handle._generation += 1
+        elif case == "wrong-thread":
+            thread["id"] = "other"
+        elif case == "legacy":
+            del thread["canAcceptDirectInput"]
+        elif case == "denied":
+            thread["canAcceptDirectInput"] = False
+        elif case == "malformed":
+            thread["canAcceptDirectInput"] = 1
+        elif case == "invalidated":
+            await handle._dispatch({"method": "thread/status/changed", "params": {
+                "threadId": "native", "status": {"type": "notLoaded"}}})
+        else:
+            thread["status"]["type"] = case
+        return {"thread": thread}
+
+    handle._request = request
+    assert await handle.read_shared_input_ready("other") is False
+    assert await handle.read_shared_input_ready("native") is expected
+    assert calls == [("thread/read", {"threadId": "native", "includeTurns": False})]
+    assert handle.shared_input_ready is (expected is True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["notLoaded", "systemError"])
+async def test_only_matching_thread_notification_invalidates_direct_input(status):
+    handle, _, _ = _loaded_input_handle()
+
+    async def notify(sid, state):
+        await handle._dispatch({"method": "thread/status/changed", "params": {
+            "threadId": sid, "status": {"type": state}}})
+
+    await notify("other", status)
+    assert handle.shared_input_ready
+    await notify("native", status)
+    assert not handle.shared_input_ready
+    await notify("native", "idle")
+    assert not handle.shared_input_ready  # idle alone grants no input capability
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["timeout", "cancel", "notLoaded", "exact-miss"])
+async def test_shared_read_failure_drops_stale_input_capability(case):
+    handle, _, thread = _loaded_input_handle()
+
+    async def request(method, params):
+        if case == "cancel":
+            raise asyncio.CancelledError
+        if case == "timeout":
+            raise TimeoutError
+        if case == "exact-miss":
+            raise handle_module.CodexAppServerError({
+                "code": -32600, "message": "thread not loaded: native"})
+        return {"thread": {**thread, "status": {"type": "notLoaded"}}}
+
+    handle._request = request
+    error = (asyncio.CancelledError if case == "cancel" else TimeoutError if case == "timeout"
+             else handle_module.CodexSharedThreadNotLoaded)
+    with pytest.raises(error):
+        await handle.read_shared_input_ready("native")
+    assert not handle.shared_input_ready
+
+
 def test_standalone_generation_survives_invalidate_and_detects_replacement(
     standalone_listener,
 ):

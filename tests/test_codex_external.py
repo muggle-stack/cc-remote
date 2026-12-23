@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from cc_remote.protocol import (
     Takeover,
 )
 from cc_remote.wrapper import machine as machine_module
+from cc_remote.wrapper import codex_external
 from cc_remote.wrapper.codex_external import (
     CodexTuiLogTracker, HolderScan, ProcessIdentity,
     _darwin_writable_rollout_holders,
@@ -456,6 +458,158 @@ class _CodexSdk:
 
     def remember_owned_turn_id(self, turn_id):
         self._owned.add(turn_id)
+
+
+def _shared_watch(machine, tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    path.touch()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.engine = "codex"
+    ctx.space = "code"
+    ctx.sdk = _CodexSdk()
+    ctx.sdk.using_daemon_proxy = True
+    machine.sessions["sid"] = ctx
+    machine._watch["sid"] = _watch(path)
+    machine._push_mirrored_history = AsyncMock()
+    return ctx
+
+
+def test_darwin_timeout_rechecks_files_without_flashing_cli_or_replaying_query(
+    tmp_path, monkeypatch,
+):
+    async def go():
+        machine, _ = _mk_machine()
+        ctx = _shared_watch(machine, tmp_path)
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(codex_external, "darwin_process_snapshot", lambda: ([], True))
+        attempts = []
+        timeouts = iter([False, True, False, True, True, False])
+
+        def run(argv, **kwargs):
+            assert argv[0] == "/usr/sbin/lsof"
+            assert "-X" in argv
+            attempts.append(kwargs["timeout"])
+            if next(timeouts):
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 1, stdout="")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        assert not await machine._prime_codex_ownership("sid")
+        assert ctx.control_mode == "codex_shared"
+        revision = ctx.control_revision
+        assert not await machine._prime_codex_ownership("sid")
+        assert len(attempts) == 3 and sum(attempts[1:]) <= 3
+        assert ctx.control_revision == revision
+
+        ctx.sdk.query = AsyncMock()
+        monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+        monkeypatch.setattr(machine, "_ensure_codex_daemon_generation", AsyncMock(return_value=True))
+        error = await machine._handle_query(Query(sid="sid", prompt="hello", msg_id="q"))
+        assert error.code == "busy" and error.msg_id == "q"
+        assert "未发送" in error.message and "接管" not in error.message
+        assert len(attempts) == 5
+        assert ctx.write_state == "read_only" and ctx.control_mode == "codex_shared"
+        assert not ctx.terminal_attached and not ctx.control_can_takeover
+        assert machine._is_external("sid")
+        assert not machine._watch["sid"]["external"]
+        await machine._poll_watches_once()
+        assert ctx.write_state == "writable" and not machine._is_external("sid")
+        assert len(attempts) == 6
+        assert ctx.turn_task is None and ctx.state == "idle"
+        ctx.sdk.query.assert_not_called()
+        machine._push_mirrored_history.assert_not_awaited()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("preflight_blocked", [False, True])
+def test_darwin_slow_poll_cannot_delay_or_overwrite_fresh_preflight(
+    tmp_path, monkeypatch, preflight_blocked,
+):
+    async def go():
+        machine, _ = _mk_machine()
+        ctx = _shared_watch(machine, tmp_path)
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(codex_external, "darwin_process_snapshot", lambda: ([], True))
+
+        def run(argv, **kwargs):
+            if not started.is_set():
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+                return subprocess.CompletedProcess(argv, 1 if preflight_blocked else 2, stdout="")
+            if preflight_blocked:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 1, stdout="")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        pending = asyncio.create_task(machine._poll_watches_once())
+        expected = "read_only" if preflight_blocked else "writable"
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            blocked = await asyncio.wait_for(machine._prime_codex_ownership("sid"), timeout=2)
+            assert blocked is preflight_blocked
+            assert ctx.write_state == expected
+        finally:
+            release.set()
+            await pending
+        assert ctx.write_state == expected
+        assert machine._watch["sid"]["scan_complete"] is not preflight_blocked
+
+    asyncio.run(go())
+
+
+def test_darwin_only_replaced_rollout_is_inconclusive(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    changed, stable = tmp_path / "changed", tmp_path / "stable"
+    for path in (changed, stable):
+        path.touch()
+    paths = {"changed": str(changed), "stable": str(stable)}
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(codex_external, "darwin_process_snapshot", lambda: ([], True))
+
+    def replace_during_scan(argv, **kwargs):
+        changed.rename(tmp_path / "previous")
+        changed.touch()
+        return subprocess.CompletedProcess(argv, 1, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", replace_during_scan)
+    scan = asyncio.run(machine._probe_codex_holders(paths))
+    assert not scan.complete
+    assert scan.incomplete_sids == {"changed"}
+    assert machine._owner_scan_complete_for_sid(scan, "stable")
+
+
+def test_darwin_timeout_retry_still_detects_real_terminal(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _shared_watch(machine, tmp_path)
+    ctx.sdk.using_daemon_proxy = False
+    path = tmp_path / "rollout.jsonl"
+    st = path.stat()
+    writer = ProcessIdentity(303, 123)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(codex_external, "darwin_process_snapshot", lambda: ([], True))
+    monkeypatch.setattr(codex_external, "_darwin_process_info",
+                        lambda pid: (writer, 1, 1, (b"codex",)))
+    calls = 0
+
+    def run(argv, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=f"p303\nf7\naw\nD{st.st_dev}\ni{st.st_ino}\nn{path}\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert asyncio.run(machine._prime_codex_ownership("sid"))
+    assert calls == 2 and machine._watch["sid"]["holders"] == {writer}
+    assert ctx.control_mode == "external_cli" and ctx.write_state == "read_only"
+    assert ctx.terminal_attached and ctx.control_can_takeover
 
 
 def test_writable_holder_matches_inode_and_excludes_own_process(tmp_path):

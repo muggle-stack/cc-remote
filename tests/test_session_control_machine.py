@@ -185,10 +185,11 @@ def test_incomplete_shared_codex_scan_recovers_from_temporary_write_barrier():
         machine._watch["codex-sid"] = watch
 
         unknown = await machine._sync_external_control(codex, watch)
-        assert unknown.control_mode == "external_cli"
+        assert unknown.control_mode == "codex_shared"
         assert unknown.write_state == "read_only"
+        assert unknown.terminal_attached is False
         assert unknown.can_takeover is False
-        assert "暂不可确认" in (unknown.reason or "")
+        assert "正在确认会话状态" in (unknown.reason or "")
         assert machine._is_external("codex-sid") is True
 
         watch["scan_complete"] = True
