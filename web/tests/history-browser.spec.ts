@@ -11244,12 +11244,18 @@ test("side chat scope accepts a draft before Codex responds without sending to a
         sessions: [1, 2].map(i => ({ btw_sid: "btw-new-" + i, parent_sid: "layout-parent",
           engine: "codex" as const, created_at: i, state: "idle" as const })) });
       await expect(panel.getByRole("tab")).toHaveCount(2);
+      const close = panel.locator(".btw-chat-close");
+      await expect(close.first()).toBeDisabled();
+      await expect(close.last()).toBeDisabled();
+      await close.first().evaluate((button: HTMLButtonElement) => button.click());
+      expect(relay.commands.filter(c => c.type === "close_btw")).toHaveLength(0);
       await expect(input).toHaveValue("草稿2");
       await expect(panel.locator(".btw-send")).toBeDisabled();
     }
     relay.emit({ type: "btw_opened", sid, btw_sid: sid, parent_sid: "layout-parent",
       engine: "codex", created_at: n, revision: n + 1, request_id: String(requests()[n - 1].request_id) });
     await expect(panel.locator(".btw-send")).toBeEnabled();
+    await expect(panel.locator(".btw-chat-close").first()).toBeEnabled();
     await expect(input).toHaveValue("草稿" + n);
     await expect(input).toBeFocused();
     expect(sent()).toHaveLength(0);

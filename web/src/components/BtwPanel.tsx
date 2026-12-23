@@ -608,6 +608,7 @@ export function BtwPanel(props: Props) {
               </button>
               <button className={"btw-chat-close" + (chat.engine === "dsh" ? " btw-chat-release" : "")}
                 aria-label={`关闭 ${chat.title}`}
+                disabled={drafting}
                 title={chat.engine === "dsh" ? "关闭侧聊，聊过的内容可在此重新打开" : "关闭并丢弃这个侧边对话"}
                 onClick={() => p.onCloseChat(chat.sid)}>
                 <Icon name="close" size={12} />
