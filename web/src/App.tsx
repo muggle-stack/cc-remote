@@ -8,7 +8,7 @@ import { useAppUpdates } from "./use-app-updates";
 import { appUpdateFeedback, newerVersion, UPDATE_TERMINAL } from "./app-updates";
 const AppUpdateSheet = lazy(() => import("./components/AppUpdateSheet"));
 import { useDshSidechats } from "./use-dsh-sidechats";
-import { btwActivity, useBtwActivity } from "./use-btw-activity";
+import { useBtwActivity } from "./use-btw-activity";
 import { lazyDshApi } from "./lazy-dsh-api";
 import type { DshPanelSelection } from "./components/DshPanel";
 import {
@@ -8197,7 +8197,7 @@ export default function App() {
               return {
                 ...chat,
                 title: prompt ? prompt.slice(0, 36) : `侧聊 ${index + 1}`,
-                state: btwActivity(chat, runtime),
+                state: runtime?.state ?? "idle",
                 needsAnswer: !!runtime?.pendingQuestion,
               };
             })}
