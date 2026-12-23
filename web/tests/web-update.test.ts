@@ -69,12 +69,17 @@ assert.equal(reloads, 1, "reload occurs only after an explicit request with no p
 // Exercise the shipped worker: a cached shell must not hide new online assets,
 // while the same shell still opens offline. Build/API probes never enter it.
 const handlers = new Map<string, (event: unknown) => void>();
+const clickIds: string[] = [];
 let online = true;
 let downloads = 0;
 runInNewContext(readFileSync("public/sw.js", "utf8"), {
   URL, Response,
   self: {
     location: { origin: "https://remote.test" },
+    clients: { matchAll: async () => [{
+      postMessage: (message: { notification_id: string }) => clickIds.push(message.notification_id),
+      focus: () => {},
+    }] },
     addEventListener: (name: string, handler: (event: unknown) => void) => handlers.set(name, handler),
   },
   fetch: async () => {
@@ -87,6 +92,16 @@ runInNewContext(readFileSync("public/sw.js", "utf8"), {
     open: async () => ({ put: async () => {} }),
   },
 });
+// Later reminders may reuse the same OS card. Older notifications only have a tag.
+for (const notification_id of ["first", "first", "second", undefined]) {
+  let delivery: Promise<void> | undefined;
+  handlers.get("notificationclick")!({
+    notification: { tag: "btw-running-parent", data: { notification_id }, close: () => {} },
+    waitUntil: (value: Promise<void>) => { delivery = value; },
+  });
+  await delivery;
+}
+assert.deepEqual(clickIds, ["first", "first", "second", "btw-running-parent"]);
 async function workerFetch(path: string, mode = "cors") {
   let response: Promise<Response> | undefined;
   handlers.get("fetch")!({

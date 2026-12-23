@@ -178,6 +178,14 @@ def test_only_live_turn_end_triggers_relay_event_hook():
         await asyncio.sleep(0)
         assert notified == [], "a client replay must not emit a second push"
 
+        await hub._on_wrapper_msg(TurnEnd(
+            result=result, sid="btw-child", owner_id="private-owner",
+            notification_context=TurnNotificationContext(
+                engine="codex", space="code", parent_session_id="parent"),
+        ), "nono")
+        await asyncio.sleep(0)
+        assert notified == [], "owner-only side chats must never trigger machine-wide push"
+
         await hub._on_wrapper_msg(TurnEnd(result=result), "nono")
         await asyncio.sleep(0)
         assert notified == [], "a context-free buffered terminal must not emit push"

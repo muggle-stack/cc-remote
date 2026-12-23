@@ -3,6 +3,8 @@ import type { Engine, Space } from "./protocol";
 export interface NotificationRoute {
   machine_id: string;
   session_id: string;
+  /** An existing, owner-visible side chat of session_id, never a fork request. */
+  btw_sid?: string;
   engine: Engine;
   space: Space;
 }
@@ -19,11 +21,15 @@ export function parseNotificationRoute(value: unknown): NotificationRoute | null
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   const keys = Object.keys(row);
-  if (keys.length !== ROUTE_KEYS.size || keys.some((key) => !ROUTE_KEYS.has(key))) {
+  const child = keys.includes("btw_sid");
+  if (keys.length !== ROUTE_KEYS.size + Number(child)
+      || keys.some(key => key !== "btw_sid" && !ROUTE_KEYS.has(key))) {
     return null;
   }
   if (typeof row.machine_id !== "string" || !WIRE_ID.test(row.machine_id)
       || !safeSessionId(row.session_id)
+      || (child && (!safeSessionId(row.btw_sid) || !row.btw_sid.startsWith("btw-")
+        || row.btw_sid.length <= 4 || row.btw_sid === row.session_id))
       || (row.engine !== "claude" && row.engine !== "codex" && row.engine !== "dsh" && row.engine !== "antigravity")
       || (row.space !== "code" && row.space !== "work")) {
     return null;
@@ -31,6 +37,7 @@ export function parseNotificationRoute(value: unknown): NotificationRoute | null
   return {
     machine_id: row.machine_id,
     session_id: row.session_id,
+    ...(child && typeof row.btw_sid === "string" ? { btw_sid: row.btw_sid } : {}),
     engine: row.engine,
     space: row.space,
   };

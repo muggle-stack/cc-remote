@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { QuestionNotificationGate, questionNotificationPresentation } from "../src/question-notification.ts";
+import { encodeNotificationRoute, parseNotificationFragment } from "../src/notification-route.ts";
 import { turnNotificationPresentation } from "../src/turn-notification.ts";
 import { PROTOCOL_VERSION, type AskUser, type AssistantMsgEnd } from "../src/protocol.ts";
 
@@ -37,6 +38,28 @@ assert.deepEqual(turnNotificationPresentation({
   title: "Gemini 会话", body: "Gemini 会话已经完成", sessionId: "agy@session",
   engine: "antigravity", space: "code",
 });
+const notificationRoute = {
+  machine_id: "machine", session_id: "session-a", engine: "codex" as const, space: "code" as const,
+};
+const sideRoute = { ...notificationRoute, btw_sid: "btw-private" };
+assert.deepEqual(parseNotificationFragment(
+  new URL(encodeNotificationRoute(sideRoute), "https://remote.example").hash), sideRoute);
+for (const btw_sid of ["", "btw-", "main", "btw-../other", "btw-" + "x".repeat(125)]) {
+  assert.equal(encodeNotificationRoute({ ...notificationRoute, btw_sid }), "/");
+}
+
+const sideTurn = {
+  v: PROTOCOL_VERSION, type: "turn_end" as const, ts: 2, sid: "btw-private", owner_id: "owner",
+  result: { subtype: "success", duration_ms: 10, is_error: false },
+  notification_context: { engine: "codex" as const, space: "code" as const, parent_session_id: "session-a" },
+};
+for (const mode of ["generic", "session"] as const) {
+  assert.equal(turnNotificationPresentation(sideTurn, mode).body, "BTW 侧聊已完成");
+  assert.equal(turnNotificationPresentation({ ...sideTurn,
+    result: { ...sideTurn.result, subtype: "failed", is_error: true } }, mode).body, "BTW 侧聊执行失败");
+  assert.equal(turnNotificationPresentation({ ...sideTurn,
+    result: { ...sideTurn.result, subtype: "cancelled", is_error: true } }, mode).body, "BTW 侧聊已中断");
+}
 console.log("question notification checks passed");
 
 const asyncQuestion: AssistantMsgEnd = {

@@ -8,6 +8,7 @@ import { useAppUpdates } from "./use-app-updates";
 import { appUpdateFeedback, newerVersion, UPDATE_TERMINAL } from "./app-updates";
 const AppUpdateSheet = lazy(() => import("./components/AppUpdateSheet"));
 import { useDshSidechats } from "./use-dsh-sidechats";
+import { useBtwActivity } from "./use-btw-activity";
 import { lazyDshApi } from "./lazy-dsh-api";
 import type { DshPanelSelection } from "./components/DshPanel";
 import {
@@ -2782,6 +2783,14 @@ export default function App() {
     if (isMobile()) setSidebarOpen(false);
   }, [clearForkFocusLease, machineId, requestHistory, resumeListedSession, setSidebarOpen]);
 
+  const notifiedBtwSid = pendingNotificationTarget?.btw_sid;
+  const revealNotifiedBtw = useEffectEvent((sid: string) => {
+    // Only reveal a chat in the current owner's catalog. A stale click must
+    // never enter the empty-panel path which creates a new side chat.
+    if (btwOpening || archivedBrowse || !activeBtwGroup?.chats.some(
+      chat => chat.sid === sid && chat.engine === engine)) return;
+    if (openBtw()) selectBtw(sid);
+  });
   useEffect(() => {
     const target = sessionNavigationTarget;
     if (!target || !authed) return;
@@ -2886,6 +2895,16 @@ export default function App() {
     if (!alreadyFocused) {
       focusListedSession(navigation.session);
     }
+    if (notifiedBtwSid && navigation.session.tag !== "archived") {
+      if (visibleParentSid !== target.session_id) return;
+      if (!state.btwCatalogReady || (engine === "dsh" && !btwPanelKey && !dshSidechatProblem)) {
+        // The parent is already open. Don't keep navigation pending if an
+        // older Wrapper omits the catalog or a DSH capability read fails.
+        const timer = window.setTimeout(() => cancelPendingNotificationTarget(), 5000);
+        return () => window.clearTimeout(timer);
+      }
+      revealNotifiedBtw(notifiedBtwSid);
+    }
     if (pinNavigationTarget) {
       setPinJump(current => current?.pin.source === target ? { ...current, navigating: false } : current);
     }
@@ -2898,6 +2917,11 @@ export default function App() {
     machineId,
     notificationListRevision,
     notificationDevices,
+    notifiedBtwSid,
+    state.btwCatalogReady,
+    visibleParentSid,
+    btwPanelKey,
+    dshSidechatProblem,
     pinNavigationTarget,
     prepareSurfaceSwitch,
     sessionNavigationTarget,
@@ -4530,13 +4554,13 @@ export default function App() {
               })).catch(() => undefined);
             }
           }
-          if (msg.type === "turn_end" && msg.sid && msg.notification_context
+          if (msg.type === "turn_end" && msg.sid && msg.notification_context && !msg.to
               && freshBtwCompletion
               && document.hidden
               && typeof Notification !== "undefined"
               && Notification.permission === "granted") {
             const mode = readNotificationMode(localStorage);
-            const remoteWillNotify = !msg.to
+            const remoteWillNotify = !msg.owner_id
               && !!pushCoordinatorRef.current?.isRemoteActive(machineId);
             if (mode === "off" || remoteWillNotify) {
               // Web Push owns broadcast completions while /btw's owner-routed
@@ -4548,16 +4572,20 @@ export default function App() {
                 ? {
                     machine_id: machineId,
                     session_id: presentation.sessionId,
+                    ...(msg.notification_context.parent_session_id && msg.sid.startsWith("btw-")
+                      ? { btw_sid: msg.sid } : {}),
                     engine: presentation.engine,
                     space: presentation.space,
                   }
                 : null;
               const url = route ? encodeNotificationRoute(route) : "/";
+              const tag = !route && msg.notification_context.parent_session_id
+                ? "btw-turn-" + msg.ts : turnNotificationTag(msg);
               void navigator.serviceWorker?.ready.then((registration) =>
                 registration.showNotification(presentation.title, {
                   body: presentation.body,
                   icon: "/icon-192.png", badge: "/favicon.svg",
-                  tag: turnNotificationTag(msg), data: { url, route },
+                  tag, data: { url, route },
                 })).catch(() => undefined);
             }
           }
@@ -5804,6 +5832,23 @@ export default function App() {
     }, turnNavigation.loading ? 66_000 : HISTORY_REQUEST_TIMEOUT_MS + 1000);
     return () => window.clearTimeout(timer);
   }, [pinJump, cancelPendingNotificationTarget, turnNavigation.loading]);
+
+  // Background activity changes presentation only. The foreground state
+  // still owns input, interrupt, archive and migration permissions.
+  const claudeBackgroundCounts: Record<string, number> = Object.create(null);
+  const liveSessionStates = Object.fromEntries(state.sessions.map((session) => {
+    const runtime = state.runtimes[session.session_id];
+    if ((session.engine ?? engine) === "claude" && runtime?.backgroundProcesses.length) {
+      claudeBackgroundCounts[session.session_id] = runtime.backgroundProcesses.length;
+    }
+    return [session.session_id, mergeSessionActivityState(
+      session.state,
+      runtime?.state,
+      runtime?.mirroredRunning,
+    ) ?? "idle"];
+  }));
+  const runningSideChats = useBtwActivity(state, machineId, engine, space, activeDeviceOnline,
+    authed, notificationMode, liveSessionStates, claudeBackgroundCounts);
 
   if (!authReady) {
     return <div className="login" aria-busy="true">正在连接中继…</div>;
@@ -7322,20 +7367,6 @@ export default function App() {
     ? activeTurnCandidates[0] : null;
   const ambiguousActiveTurnIds = activeTurnCandidates.length > 1
     ? activeTurnCandidates : [];
-  // Background activity changes presentation only. The foreground state
-  // still owns input, interrupt, archive and migration permissions.
-  const claudeBackgroundCounts: Record<string, number> = Object.create(null);
-  const liveSessionStates = Object.fromEntries(state.sessions.map((session) => {
-    const runtime = state.runtimes[session.session_id];
-    if ((session.engine ?? engine) === "claude" && runtime?.backgroundProcesses.length) {
-      claudeBackgroundCounts[session.session_id] = runtime.backgroundProcesses.length;
-    }
-    return [session.session_id, mergeSessionActivityState(
-      session.state,
-      runtime?.state,
-      runtime?.mirroredRunning,
-    ) ?? "idle"];
-  }));
   const queuedEditorRuntime = queuedQueryEditor
     ? state.runtimes[queuedQueryEditor.sid] : undefined;
   const queuedEditorItem = queuedQueryEditor &&
@@ -7367,6 +7398,7 @@ export default function App() {
         onSpaceChange={switchSpace}
         sessions={state.sessions}
         liveStates={liveSessionStates}
+        runningSideChats={runningSideChats}
         backgroundCounts={claudeBackgroundCounts}
         completionBadges={completionBadges}
         activeSessionId={focusedSid}

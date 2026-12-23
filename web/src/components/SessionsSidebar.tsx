@@ -57,6 +57,7 @@ interface Props {
   // list_sessions snapshot so a background session's dot updates in real time.
   liveStates?: Record<string, State>;
   backgroundCounts?: Record<string, number>;
+  runningSideChats?: ReadonlySet<string>;
   completionBadges?: Record<string, CompletionBadgeKind>;
   activeSessionId: string | null;
   onSelect: (id: string) => void | boolean;
@@ -164,7 +165,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
 export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, dshApi, dshTurns, onDshSearch,
   profileScopeKey, machineId, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
-  onSpaceChange, sessions, liveStates, backgroundCounts,
+  onSpaceChange, sessions, liveStates, backgroundCounts, runningSideChats,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose, onOpenChange,
   onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate, onDirectoryAction }: Props) {
   const sidebarRef = useMobileSidebar(open, onOpenChange);
@@ -423,6 +424,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
         ? "unread" : completionBadges?.[s.session_id];
     const background = !st || st === "idle" ? backgroundCounts?.[s.session_id] ?? 0 : 0;
     const sessionBusy = st === "running" || st === "interrupting" || background > 0;
+    const btwRunning = !isArchived && runningSideChats?.has(s.session_id);
     // Parent activity hides its own completion, not an unread side-chat result.
     const visibleCompletion = sessionBusy && completion !== "unread"
       ? completion === "btw" || completion === "both" ? "btw" : undefined
@@ -458,7 +460,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
             aria-label={`${engine === "codex" ? "Codex" : "Claude"} 账号：${profilePresentation.fullLabel}`}
           >{comfortable ? profilePresentation.name : null}</span>
         )}
-        <div className={"scard-top" + (sessionBusy && visibleCompletion === "btw" ? " has-btw-completion" : "")}>
+        <div className={"scard-top" + ((sessionBusy && visibleCompletion === "btw") || (btwRunning && visibleCompletion) ? " has-btw-completion" : "")}>
           {open && space === "code" && !isMenu && s.cwd
             ? <SessionPathTitle key={`${profileScopeKey}:${s.cwd}`} path={s.cwd}>{title}</SessionPathTitle>
             : <span className="scard-title" title={s.summary || s.first_prompt || s.session_id}>{title}</span>}
@@ -470,6 +472,9 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           ) : sessionBusy && (
             <span className={"pill " + st}><span className="sd" />{st === "running" ? "运行" : "中断"}</span>
           )}
+          {btwRunning && <span className="pill btw-running" aria-label="侧聊运行中" title="侧聊运行中">
+            <span className="sd" aria-hidden="true" />btw
+          </span>}
           {completionLabel && (
             <span className="pill completed"><span className="sd" />{completionLabel}</span>
           )}
