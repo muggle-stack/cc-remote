@@ -1841,12 +1841,35 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     scrollScope, shouldRetainReadingBoundary, virtualizer,
   ]);
 
+  const readingStepRef = useRef<symbol | null>(null);
   const pauseOutputFollow = useCallback(() => {
+    readingStepRef.current = null;
     const el = scrollRef.current;
     const controller = controllerRef.current;
     if (!el || !controller) return;
     syncScrollState(controller.pause(readScrollMetrics(el)));
   }, [syncScrollState]);
+
+  // Opening an inline step temporarily pauses following, without locking
+  // the thread against scrolling, pagination or a jump to the latest turn.
+  const readProcessStep = useCallback(() => {
+    const el = scrollRef.current;
+    const controller = controllerRef.current;
+    if (!el || !controller?.isFollowing() || shouldRetainReadingBoundary()) return;
+    const token = Symbol();
+    readingStepRef.current = token;
+    explicitLatestRef.current = null;
+    readingPositionRef.current = null;
+    syncScrollState(controller.pause(readScrollMetrics(el)));
+    return () => {
+      if (readingStepRef.current !== token) return;
+      readingStepRef.current = null;
+      if (el !== scrollRef.current || controller !== controllerRef.current
+          || renderedScrollScopeRef.current !== scrollScope || !visibleRef.current) return;
+      syncScrollState(controller.resume(readScrollMetrics(el)));
+      maintainFollowedLiveTail();
+    };
+  }, [maintainFollowedLiveTail, scrollScope, shouldRetainReadingBoundary, syncScrollState]);
 
   const publishTextSelection = useCallback((
     selection: TextSelectionRetention | null,
@@ -3267,6 +3290,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       }
     }
     if (userDrivenScroll && movingTowardHistory) {
+      readingStepRef.current = null;
       manualLatestIntentRef.current = null;
     }
     const scrollbarReachedBrowseTail = browseMode
@@ -3693,6 +3717,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       pauseNativeScroll(el, () => maintainFollowedLiveTail("momentum"));
     }
     rememberLatestTarget(el, "jump");
+    readingStepRef.current = null;
     pendingRailJumpRef.current = null;
     clearScrollGesture();
     scrollbarDragIntentRef.current = null;
@@ -4472,6 +4497,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onOpenAgent={onOpenAgent}
                 onInteractionStart={beginProcessInteraction}
                 onInteractionEnd={endProcessInteraction}
+                onReadStep={readProcessStep}
                 openOverride={
                   processDisclosure(outerKey)
                   ?? (!segment && (!group || group === earlierGeminiGroup)

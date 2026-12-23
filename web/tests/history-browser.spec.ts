@@ -6,6 +6,13 @@ import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
 import { PROTOCOL_VERSION, type ConversationTurn, type ServerEvent, type SessionArtifactInfo } from "../src/protocol";
 import { APPEARANCE_STORAGE_KEY } from "../src/appearance";
 
+// Tests that exercise the classic disclosure controls must select them explicitly.
+function useClassicProcess(page: import("@playwright/test").Page, engine: "claude" | "codex") {
+  return page.addInitScript(({ key, engine }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ [engine]: { processStyle: "classic" } }));
+  }, { key: APPEARANCE_STORAGE_KEY, engine });
+}
+
 test("Claude rewind keeps long prompts bounded and requires explicit capsule confirmation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 740 });
   await page.goto("/tests/history-browser.html?rewind=1");
@@ -3188,6 +3195,7 @@ test("turn regressions keep the Codex side-chat spark on the latest accepted ste
 
 for (const boundary of ["result", "tool", "reasoning"] as const) {
   test(`Claude keeps unclassified text in the reply until ${boundary} arrives`, async ({ page }) => {
+    await useClassicProcess(page, "claude");
     const relay = await mockRightPanelRelay(page, {
       engine: "claude", retained: false, historyReply: () => null,
     });
@@ -7131,6 +7139,7 @@ test("async question compact styling matches the shared dialog on desktop and mo
 });
 
 test("active process text shimmers and readable tool output settles without replaying animation", async ({ page }, info) => {
+  await useClassicProcess(page, "claude");
   const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
   await page.goto("/");
   await expect.poll(() => relay.commands.some((c) => c.type === "get_history")).toBe(true);
@@ -7492,6 +7501,7 @@ test("Codex async question index resolves supplemental answers before expanding 
 });
 
 test("Claude question browser searches real tool replies, keeps the per-turn shortcut and remembers appearance", async ({ page, isMobile }, info) => {
+  await useClassicProcess(page, "claude");
   if (!isMobile) await page.setViewportSize({ width: 1440, height: 900 });
   await page.emulateMedia({ colorScheme: "dark" });
   const sid = "layout-parent", turn_id = "export-guide";
@@ -8099,6 +8109,62 @@ test("Claude compact process distinguishes early stops from failed replies", asy
   await expect(failed).not.toContainText("已打断");
 });
 
+test("compact live command holds the reader until it closes", async ({ page }) => {
+  await page.setViewportSize({ width: 1160, height: 840 });
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
+    seedTurns: [{ id: "before", prompt: "earlier", done: true, blocks: [
+      { kind: "text", channel: "final", message_id: "old", done: true, text: "Previous output.\n\n".repeat(38) },
+    ] }] });
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="before"]')).toBeVisible();
+  const sid = "layout-parent", turn_id = "command";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "核对日志" });
+  emit({ type: "turn_binding", msg_id: turn_id, turn_id });
+  emit({ type: "state", state: "running" });
+  emit({ type: "tool_use", message_id: "cmd", turn_id, tool_use_id: "cmd", category: "command",
+    tool: "Bash", input: { command: "cat test.log", description: "查看日志" } });
+  emit({ type: "tool_result", turn_id, tool_use_id: "cmd", content: "output line\n".repeat(80), is_error: false });
+  emit({ type: "assistant_msg_start", turn_id, channel: "commentary", message_id: "next" });
+  const more = () => emit({ type: "delta", turn_id, channel: "commentary", message_id: "next", text: "正在核对。\n\n" });
+  more();
+  const turn = page.locator('[data-turn-id="command"]');
+  const thread = page.locator(".thread").filter({ has: turn });
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  const top = () => thread.evaluate(el => el.scrollTop);
+  const row = turn.locator("details.tool > .tool-h").first();
+  const group = turn.locator("details.dsh-activity > summary").first();
+  await expect(group).toBeVisible();
+  await expect.poll(gap).toBeLessThan(2);
+  const start = await top();
+  expect(start).toBeGreaterThan(80);
+  await group.click();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(turn.locator(".claude-command-bar")).toBeVisible();
+  more();
+  await expect(turn.locator(".process-commentary")).toContainText(/正在核对。\s*正在核对。/);
+  // Outlast the old delayed scroll-to-bottom on the outer thread.
+  await page.waitForTimeout(420);
+  expect(Math.abs(await top() - start)).toBeLessThan(2);
+  await expect(row).toBeInViewport();
+  await row.click();
+  await group.click();
+  await expect.poll(gap).toBeLessThan(2);
+  await group.click();
+  await row.click();
+  await expect(turn.locator(".claude-command-bar")).toBeVisible();
+  const beforeScroll = await top();
+  await thread.evaluate(el => el.scrollTop -= 64);
+  await expect.poll(top).toBeLessThan(beforeScroll - 20);
+  const manual = await top();
+  await row.click();
+  await group.click();
+  await page.waitForTimeout(380);
+  expect(Math.abs(await top() - manual)).toBeLessThan(2);
+});
+
 test("Claude grouped process keeps replies on the first level and scrolls long steps locally", async ({ page, isMobile }, info) => {
   if (!isMobile) await page.setViewportSize({ width: 1280, height: 880 });
   await page.emulateMedia({ colorScheme: "dark" });
@@ -8130,10 +8196,8 @@ test("Claude grouped process keeps replies on the first level and scrolls long s
   const turn = page.locator(`.turn[data-turn-id="${turn_id}"]`);
   const header = turn.locator(".turn-process-head");
   await expect(header).toContainText("正在处理");
-  await expect(turn.locator(".process-reasoning-body")).toBeVisible();
+  await expect(turn.locator(".dsh-activity")).toHaveCount(1);
   await openAppearance();
-  await expect(choices.getByRole("button", { name: "经典" })).toHaveAttribute("aria-pressed", "true");
-  await choices.getByRole("button", { name: "简洁" }).click();
   await expect(choices.getByRole("button", { name: "简洁" })).toHaveAttribute("aria-pressed", "true");
   await picker.getByRole("button", { name: "完成", exact: true }).click();
   const groups = turn.locator(".dsh-activity");
@@ -8243,6 +8307,9 @@ test("Claude grouped process keeps replies on the first level and scrolls long s
   await expect(classicThoughts.first()).toBeVisible();
   await expect(classicThoughts.last()).toBeVisible();
   await expect(replies).toHaveCount(2);
+  await page.reload();
+  await openAppearance();
+  await expect(choices.getByRole("button", { name: "经典" })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("Claude compact process shows ToolSearch matches without raw inputs or spurious questions", async ({ page }) => {
@@ -8640,6 +8707,7 @@ test("Claude grouped process loads cold replies once without opening other conti
 });
 
 test("Claude resumes a separate live process after an idle background task", async ({ page }, info) => {
+  await useClassicProcess(page, "claude");
   const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
   let seq = 0;
   const emit = (message: PanelRelayEvent) => relay.emit({ ...message, seq: ++seq });
@@ -12019,6 +12087,7 @@ test("side chat scope centered attachments fit a narrow viewport", async ({ page
 });
 
 test("session message tool keeps its receipt in chronology while later work continues", async ({ page }, info) => {
+  await useClassicProcess(page, "claude");
   const message = "请整理当前任务的目标、已完成的改动、验证结果与待办事项，回复一份完整交接说明。";
   const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
     secondParent: true, historyReply: () => null });
@@ -24107,6 +24176,7 @@ for (const scenario of [
   { name: "codex-to-claude", engine: "codex", targetEngine: "claude", account: "stack" },
 ] as const) {
   test(`session message ${scenario.name} links navigate the real conversation`, async ({ page }, testInfo) => {
+    await useClassicProcess(page, scenario.targetEngine);
     const originSid = "iris@receiver";
     const targetSid = `${scenario.account}@source`;
     const native = "native" in scenario;
@@ -25009,6 +25079,7 @@ test("Claude plan completion action fits beside the header on narrow phones", as
 });
 
 test("Claude fresh query waits for live output without flashing a history detail retry", async ({ page }) => {
+  await useClassicProcess(page, "claude");
   const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
     seedTurns: [{ id: "prior", prompt: "previous", done: true,
       detailLoaded: true, detailEventCount: 0, blocks: [{
