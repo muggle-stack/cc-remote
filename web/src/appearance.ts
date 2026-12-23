@@ -2,6 +2,9 @@ import { readThemePreferences, themePalette, type PaletteId, type ThemeEngine, t
 
 export type AppearanceMode = "system" | ThemeMode;
 export type AppearanceFont = "system" | "sans" | "serif";
+export function supportsProcessStyle(engine?: string): engine is "claude" | "codex" {
+  return engine === "claude" || engine === "codex";
+}
 export type ProcessStyle = "classic" | "grouped";
 export type SessionLayout = "comfortable" | "compact";
 export interface AppearanceColors { accent: string; background: string; foreground: string }
@@ -107,8 +110,8 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
     if (raw.sessionLayout === "comfortable" || raw.sessionLayout === "compact") {
       next[engine].sessionLayout = raw.sessionLayout;
     }
-    if (engine === "claude" && typeof raw.questionHeader === "boolean") next[engine].questionHeader = raw.questionHeader;
-    if (engine === "claude" && (raw.processStyle === "classic" || raw.processStyle === "grouped")) {
+    if (supportsProcessStyle(engine) && typeof raw.questionHeader === "boolean") next[engine].questionHeader = raw.questionHeader;
+    if (supportsProcessStyle(engine) && (raw.processStyle === "classic" || raw.processStyle === "grouped")) {
       next[engine].processStyle = raw.processStyle;
     }
     if (engine === "dsh" && typeof raw.keepReplies === "boolean") next[engine].keepReplies = raw.keepReplies;

@@ -43,7 +43,8 @@ import {
 import type { QueryAcceptanceResult } from "./outbox";
 import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-recovery";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
-import { ProcessAppearance } from "./process-appearance";
+import { supportsProcessStyle } from "./appearance";
+import { compactProcess, ProcessAppearance } from "./process-appearance";
 import { ClaudeQuestionHistory } from "./components/ClaudeQuestionHistory";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
 import { MANUAL_UNREAD_STORAGE } from "./manual-unread-storage";
@@ -299,6 +300,7 @@ import {
   type SkillCatalogRequest,
 } from "./skill-catalog-cache";
 import {
+  canShowPlanInline,
   claudePlanProgress,
   completedGoalHasNewerUserTurn,
   latestPlanProgress,
@@ -1567,9 +1569,14 @@ export default function App() {
         || !rt.historyRevision || rt.historyInvalidated) return null;
     const cacheScope = { machineId, space, engine: focusedEngine, sid: visibleParentSid, revision: rt.historyRevision };
     const scopeKey = historyPageCacheScopeKey(cacheScope);
+    // Only an explicit continuity proof permits keeping the visible rail
+    // when Codex attaches a client message id to an existing native turn.
+    const continuity = focusedEngine === "codex" && rt.historyGeneration && rt.historyContinuityRevision;
+    const viewScope = continuity ? historyPageCacheScopeKey({ ...cacheScope, revision: continuity }) : scopeKey;
     return { key: JSON.stringify([pinAccount, scopeKey, rt.historyGeneration]),
+      viewKey: JSON.stringify([pinAccount, viewScope, rt.historyGeneration]),
       scopeKey, cacheScope, generation: rt.historyGeneration };
-  }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
+  }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyContinuityRevision, rt.historyGeneration,
     rt.historyInvalidated, machineId, space, focusedEngine]);
   const navigationDevice = remoteDevices.find(device => device.machine_id === machineId);
   const archiveSupported = navigationDevice?.history_archive === true;
@@ -1579,7 +1586,7 @@ export default function App() {
     || turn.files?.length || turn.detailReasons?.includes("image_deferred")) ?? rt.turns[0];
   // The question browser shares the rail's paged summary archive. Opening
   // it must not enable the rail or read the detail of every turn.
-  const questionScope = focusedSid && focusedEngine === "claude" && !state.newChat && appearance.questionHeader
+  const questionScope = focusedSid && supportsProcessStyle(focusedEngine) && !state.newChat && appearance.questionHeader
     ? JSON.stringify([pinAccount, activeScopeKey, focusedSid]) : null;
   const [questionArchive, requestQuestionArchive] = useState<string | null>(null);
   const readingQuestions = !!questionScope && questionArchive === questionScope;
@@ -1788,6 +1795,8 @@ export default function App() {
     planProgress = null;
   }
   if (focusedEngine === "claude") planProgress = claudePlanProgress(rt.claudePlan);
+  if (planProgress && focusedEngine === "codex" && appearance.processAppearance.codexStyle === "grouped"
+      && canShowPlanInline(chatTurns, planProgress)) planProgress = null;
   const planProgressSource = planProgress?.source ?? null;
   const capabilityCwd = focusedSession?.cwd || currentCwd;
   const requestFocusedModels = () => wsRef.current?.sendGetModels(
@@ -5302,7 +5311,7 @@ export default function App() {
   }, [authed, focusedSid, rt.perm, rt.collaborationMode, rt.control,
     rt.external, rt.dsh?.permissions, rt.antigravity?.options, focusedEngine, setPerm]);
 
-  const compactClaudeHistory = focusedEngine === "claude" && appearance.processAppearance.claudeStyle === "grouped";
+  const compactHistory = compactProcess(focusedEngine, appearance.processAppearance);
   const requestHistoryTurnDetail = useCallback((
     displayTurnId: string, before?: string | null,
     autoLoad = false,
@@ -5372,7 +5381,7 @@ export default function App() {
         archiveTurn,
         // Only the expanded response knows whether it needs more of the
         // native turn. Do not start a second, view-wide read loop.
-        autoLoad: compactClaudeHistory ? autoLoad : undefined,
+        autoLoad: compactHistory ? autoLoad : undefined,
       });
     } else {
       dispatch({
@@ -5381,7 +5390,7 @@ export default function App() {
       });
     }
     return true;
-  }, [compactClaudeHistory, focusedEngine, historyPageScopeFor, space]);
+  }, [compactHistory, focusedEngine, historyPageScopeFor, space]);
   const loadHistoryTurnDetail = useCallback((
     displayTurnId: string, before?: string | null,
     autoLoad = false,
@@ -7474,6 +7483,7 @@ export default function App() {
             }} />
           </div>
           {questionScope && <ClaudeQuestionHistory key={questionScope} turns={chatTurns}
+            codex={focusedEngine === "codex"} pendingReplyId={rt.acceptancePending}
             blocked={!!rightPanelKey}
             pending={readingQuestions && !completeTurns && !!turnNavigationSource && archiveSupported
               && state.connState === "connected" && state.wrapperOnline && !!archiveAnchor && rt.historyHeadKnown}
@@ -7673,7 +7683,7 @@ export default function App() {
               sid={focusedSid} machineId={machineId} turns={chatTurns}
               completeArchive={!!completeTurns && !navigationArchive.restoring}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
-                scopeKey: turnNavigationKey,
+                scopeKey: turnNavigationSource?.viewKey ?? turnNavigationKey,
                 retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {

@@ -14,6 +14,7 @@ import {
 
 export interface TurnNavigationSource {
   key: string;
+  viewKey: string;
   scopeKey: string;
   cacheScope: HistoryPageCacheScope;
   generation: string | null;
@@ -29,7 +30,7 @@ function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean 
 
 function archivePageKey(source: TurnNavigationSource): string {
   // Older Codex archives omitted generated images and recovered Goal prompts.
-  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v4"
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v5-questions"
     : source.cacheScope.engine === "claude" ? "complete-navigation:question-owners" : "complete-navigation";
   return `${prefix}:${source.key}`;
 }
@@ -56,7 +57,7 @@ export function useNavigationArchive(
   request: (source: TurnNavigationSource, before: string) => Promise<Turn[] | "unsupported" | null>,
   connected: boolean,
 ) {
-  const [loaded, setLoaded] = useState<{ key: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; viewKey: string; turns: Turn[] | null; verifyOpenTurns: boolean } | null>(null);
   const [failed, setFailed] = useState<{ key: string; requestKey: string } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [verifiedKey, setVerifiedKey] = useState<string | null>(null);
@@ -65,9 +66,15 @@ export function useNavigationArchive(
   const restored = useMemo(() => {
     if (!source) return null;
     const turns = cache.peekNavigationArchive(source.cacheScope, archivePageKey(source));
-    return turns ? { key: source.key, turns, verifyOpenTurns: true } : null;
+    return turns ? { key: source.key, viewKey: source.viewKey, turns, verifyOpenTurns: true } : null;
   }, [cache, source]);
-  const current = loaded?.key === source?.key ? loaded : restored;
+  // Reuse only a verified in-memory index across additive aliases. Scope
+  // every cache lookup, pending read and detail by the actual revision.
+  const continued = useMemo(() => source && loaded?.turns && source.key !== loaded.key
+      && source.viewKey === loaded.viewKey && source.viewKey === verifiedKey
+    ? { ...loaded, key: source.key, verifyOpenTurns: true } : null,
+  [source, loaded, verifiedKey]);
+  const current = loaded?.key === source?.key ? loaded : continued ?? restored;
   const archive = anchor ? current?.turns ?? null : null;
   const extension = useMemo(() => {
     if (!archive || !anchor) return null;
@@ -90,17 +97,17 @@ export function useNavigationArchive(
 
   useEffect(() => {
     if (!source || !archive || !complete) {
-      setVerifiedKey(key => archive && key === source?.key ? key : null);
+      setVerifiedKey(key => archive && key === source?.viewKey ? key : null);
       return;
     }
-    setVerifiedKey(source.key);
+    setVerifiedKey(source.viewKey);
     cache.rememberNavigationArchive(source.cacheScope, archivePageKey(source), archive);
   }, [source, archive, cache, complete]);
 
   const install = useCallback((authority: TurnNavigationSource, turns: Turn[]) => {
     // Inserting a complete archive can rebase thousands of rows and marks.
     // Leave scrolling and the explicit latest control at input priority.
-    startTransition(() => setLoaded({ key: authority.key, turns, verifyOpenTurns: false }));
+    startTransition(() => setLoaded({ key: authority.key, viewKey: authority.viewKey, turns, verifyOpenTurns: false }));
     void cache.putPage(authority.cacheScope, {
       pageKey: archivePageKey(authority), turns, hasOlder: false, hasNewer: false,
       olderCursor: null, newerPageKey: null, isLatest: false,
@@ -121,7 +128,7 @@ export function useNavigationArchive(
     void (async () => {
       const cached = await cache.getPage(source.cacheScope, archivePageKey(source));
       if (cancelled) return;
-      setLoaded({ key: source.key, turns: cached ? [...cached.turns] : null, verifyOpenTurns: !!cached });
+      setLoaded({ key: source.key, viewKey: source.viewKey, turns: cached ? [...cached.turns] : null, verifyOpenTurns: !!cached });
     })();
     return () => { cancelled = true; };
   }, [source, anchor, cache, current, loaded]);
@@ -179,8 +186,8 @@ export function useNavigationArchive(
     complete,
     // A gap invalidates completeness, not the rows already verified and
     // displayed in this exact account, session, revision and generation.
-    retained: !complete && !!archive && verifiedKey === source?.key,
-    restoring: !!current && current !== loaded,
+    retained: !complete && !!archive && verifiedKey === source?.viewKey,
+    restoring: !!current && current !== loaded && !continued,
     failed: connected && !!source && failed?.key === source.key && failed.requestKey === requestKey,
     retry: () => {
       setFailed(null);

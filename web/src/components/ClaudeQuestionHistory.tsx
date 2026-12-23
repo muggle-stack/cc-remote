@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { presentAsyncQuestionReplies } from "../async-question-presentation";
 import { questionTime, sessionQuestions, type QuestionLink } from "../claude-question-history";
 import type { Turn } from "../domain/conversation";
 import { Icon } from "../icons";
@@ -25,8 +26,10 @@ function Answer({ entry, query, full }: { entry: QuestionLink; query: string; fu
   </span>;
 }
 
-export function ClaudeQuestionHistory({ turns, pending, partial, failed, onRead, onJump, blocked, onLayoutChange }: {
+export function ClaudeQuestionHistory({ turns, codex, pendingReplyId, pending, partial, failed, onRead, onJump, blocked, onLayoutChange }: {
   turns: readonly Turn[];
+  codex?: boolean;
+  pendingReplyId?: string | null;
   pending: boolean;
   partial: boolean;
   failed: boolean;
@@ -35,7 +38,8 @@ export function ClaudeQuestionHistory({ turns, pending, partial, failed, onRead,
   blocked: boolean;
   onLayoutChange: () => void;
 }) {
-  const all = useMemo(() => sessionQuestions(turns), [turns]);
+  const all = useMemo(() => sessionQuestions(turns, codex
+    ? presentAsyncQuestionReplies(turns, pendingReplyId) : undefined), [turns, codex, pendingReplyId]);
   const trigger = useRef<HTMLButtonElement>(null);
   const surface = useRef<HTMLElement>(null);
   const finder = useRef<HTMLInputElement>(null);

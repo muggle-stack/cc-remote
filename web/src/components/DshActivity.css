@@ -10,13 +10,14 @@
 .dsh-process .process-timeline { padding:0; margin:0; border:0; gap:12px; }
 .dsh-process .process-commentary { padding:0; }
 .dsh-process .process-commentary .prose { font-size:inherit; line-height:1.75; }
-/* Keep the header and final answer outside the bounded Claude process.
+/* Keep the header and final answer outside the bounded process.
  * The brighter part of the rail tracks the visible portion of long turns. */
 .claude-process-rail {
   position:relative; margin:4px 0 12px 3px; padding-left:19px;
   --rail-color:var(--dim);
 }
-.claude-process-rail[data-live=true] { --rail-color:var(--accent); }
+.claude-process-rail[data-live=true], .codex-process .claude-process-rail,
+[data-process-engine="dsh"] .claude-process-rail { --rail-color:var(--accent); }
 .claude-process-rail::before,.claude-process-rail[data-overflow]::after {
   content:""; position:absolute; left:0; width:2px; top:0; height:100%; border-radius:2px;
   background:color-mix(in srgb,var(--rail-color) 32%,transparent); pointer-events:none;
@@ -45,14 +46,16 @@
 .claude-process-viewport .process-timeline { padding-block:2px; gap:10px; }
 .claude-process-viewport .process-timeline > * { min-width:0; flex:none; }
 .claude-process-viewport .dsh-activity-body {
-  max-height:none; overflow:visible; scrollbar-gutter:auto; padding-inline-start:7px;
+  margin-top:8px; padding-inline-start:7px;
 }
 .claude-process-viewport .dsh-activity > .process-reasoning-body {
   padding:6px 0 6px 26px; color:var(--dim); font-size:14px; line-height:1.7;
 }
-.claude-process-viewport .dsh-process-row .dsh-activity-label { max-width:100%; flex-shrink:1; }
-.claude-process-viewport .dsh-activity > summary .dsh-activity-label.is-active {
-  white-space:normal; overflow-wrap:anywhere;
+.claude-process-viewport .dsh-process-row :is(.dsh-activity-label,.dsh-row-summary) {
+  white-space:nowrap;
+}
+.claude-process-viewport .dsh-process-row .dsh-activity-label:not(:has(~ .dsh-row-summary)) {
+  max-width:100%; flex-shrink:1;
 }
 @media (max-width:615px) {
   .claude-process-rail { margin-left:1px; padding-left:14px; }
@@ -62,9 +65,6 @@
   }
   .claude-process-viewport .process-timeline { gap:6px; }
   .claude-process-viewport .dsh-activity-body { padding-inline-start:1px; }
-  .claude-process-viewport .dsh-activity > summary .dsh-activity-label {
-    white-space:normal; overflow-wrap:anywhere; line-height:1.55;
-  }
 }
 .dsh-activity, .dsh-activity-body, .dsh-process-row { min-width:0; }
 .dsh-activity > summary, .dsh-process-row > summary, .dsh-process-row:not(details) {
@@ -101,17 +101,6 @@
 .dsh-process details[open] > summary { color:color-mix(in srgb,var(--dim),var(--text) 40%); }
 .dsh-activity-body .process-reasoning[open] > summary .dsh-row-summary { display:none; }
 .dsh-activity-body .process-reasoning-body .prose { font-size:13.5px; line-height:1.65; color:var(--dim); }
-.dsh-activity-body {
-  max-height:min(400px, 50vh); margin-top:8px; overflow-y:auto; overflow-x:hidden;
-  scrollbar-gutter:stable; overscroll-behavior-y:auto; scroll-padding-block:24px;
-}
-.dsh-activity-body:focus-visible { outline:1px solid var(--accent-line); outline-offset:2px; }
-.dsh-activity-body[data-scroll-up] { --steps-top:24px; }
-.dsh-activity-body[data-scroll-down] { --steps-bottom:24px; }
-.dsh-activity-body:is([data-scroll-up],[data-scroll-down]) {
-  mask-image:linear-gradient(to bottom,transparent,black var(--steps-top,0px),
-    black calc(100% - var(--steps-bottom,0px)),transparent);
-}
 .dsh-activity-content, .dsh-activity-body .dsh-tool-tree {
   display:flex; flex-direction:column; gap:4px; min-width:0;
 }
@@ -148,6 +137,22 @@
 .claude-search-web > div { white-space:pre-wrap; }
 .claude-search-web a span, .search-hit-path small, .search-directory { color:var(--dim); }
 .claude-search-web a span, .search-hit-path small { font-size:12px; }
+.codex-web { gap:6px; }
+.codex-web-meta, .codex-web button {
+  display:flex; align-items:center; gap:12px; font-size:12px; color:var(--dim);
+}
+.codex-web button {
+  justify-self:start; gap:4px; min-height:28px; background:none; border:0; padding:0;
+  color:var(--accent); cursor:pointer;
+}
+.codex-web button[aria-expanded="true"] svg { transform:rotate(180deg); }
+.codex-web ol { margin:0 0 4px; padding-inline-start:22px; }
+.codex-web li + li { margin-top:5px; }
+.codex-web li::marker, .codex-web small { color:var(--dim); }
+.codex-web a { padding-block:3px; }
+.codex-web a bdi { text-decoration:underline; text-decoration-color:var(--border-strong); text-underline-offset:3px; }
+.codex-web a:hover bdi { text-decoration-color:currentColor; }
+.codex-web a span { direction:ltr; unicode-bidi:isolate; }
 .search-hit-path small { flex:none; }
 .search-hit-path > span { font-weight:500; }
 .claude-search-code pre {
@@ -266,4 +271,56 @@
   .dsh-tool-panel .tool-raw > summary { padding:6px 12px; }
   .dsh-activity > summary, .dsh-process-row > summary, .dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary,
   .dsh-process .turn-process-head { min-height:40px; width:100%; }
+}
+
+/* Codex can place both a question count and a native plan beside the title.
+   Give the divider to their common header so it remains continuous. */
+.codex-process .turn-process-controls {
+  align-items:center; border-bottom:1px solid var(--divider); padding:0 0 7px;
+  margin:0 0 15px; min-height:37px; gap:0; flex-wrap:wrap;
+}
+.codex-process .turn-process-controls::after { display:none }
+.codex-process .turn-process-controls > :is(.turn-process-head,.qa-badge) {
+  border:0; margin:0; padding-block:0; min-height:32px; height:auto; line-height:1.5;
+}
+.codex-process .turn-process-controls:has(.plan-progress-control) .turn-process-head {
+  width:auto; flex:0 1 auto; padding-right:14px;
+}
+.codex-process .plan-progress-control { margin-left:7px }
+.codex-process .plan-progress-trigger {
+  display:flex; align-items:center; gap:6px; height:31px; width:auto; padding:0 7px; border-radius:8px;
+  font-size:12.5px; white-space:nowrap; color:var(--dim); font-variant-numeric:tabular-nums;
+}
+.codex-process .plan-progress-trigger:is(:hover,[aria-expanded=true]) { color:var(--accent-ink) }
+.codex-process .plan-progress-ring { color:var(--accent-ink); width:16px; height:16px }
+.codex-process .plan-progress-ring::before { inset:2px }
+.codex-process .plan-progress-ring > svg { display:none }
+.codex-process .dsh-activity-body.solo-tool { padding:0 }
+.codex-task-result:not([open]) > summary .dsh-activity-label { white-space:nowrap }
+.codex-task-result .dsh-command-line { grid-template-columns:minmax(0,1fr) auto; gap:10px }
+.codex-task-result .dsh-command-line[data-status="failed"] {
+  background:color-mix(in srgb,var(--bg),var(--danger) 5%);
+  border-color:color-mix(in srgb,var(--border),var(--danger) 24%);
+}
+.codex-task-result .dsh-command-output { border:0; padding:0; max-height:min(36vh,260px) }
+.codex-task-result .dsh-command-line button { display:flex; align-items:center; gap:5px; font-size:12px }
+.codex-process .codex-patch { max-height:310px; overflow-y:auto }
+.codex-process .tool-b:has(> .codex-patch) > div:has(> .tool-pre) .tool-lbl { display:none }
+.codex-process .tool-b:has(> .codex-patch) > div > .tool-pre {
+  background:var(--raised); border-radius:9px 9px 0 0; border-bottom:0; color:var(--text);
+}
+.codex-process .tool-b > div:has(> .tool-pre) + .codex-patch { border-radius:0 0 9px 9px }
+.codex-process .session-message-tool-status.sent > svg { display:none }
+.codex-process .solo-tool > .dsh-tool-panel { margin:0 }
+.codex-process .dsh-activity-body.solo-tool .tool-h { margin-left:0 }
+@media (max-width:670px) {
+  .codex-process .turn-process-controls { margin-bottom:12px }
+  .codex-process .turn-process-controls:is(:has(.qa-badge),:has(.plan-progress-control)) .turn-process-head { padding-right:7px }
+  .codex-process .turn-process-controls > :is(.qa-badge,.turn-process-head) { min-height:37px }
+  .codex-process .plan-progress-control { margin-left:2px }
+  .codex-process .plan-progress-trigger { padding:0 4px; height:37px }
+}
+@media (max-width:370px) {
+  .codex-process .plan-word { display:none }
+  .codex-process .turn-process-controls .turn-process-head { font-size:13px; gap:4px }
 }

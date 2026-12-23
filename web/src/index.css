@@ -233,6 +233,10 @@ body{
   .c-head .titlewrap{ flex:1 1 64px; min-width:64px; }
   .c-head .sub{ display:none; }
   .hstat{ width:54px; height:24px; padding:0 4px; }
+  .c-head .hstat[data-compact="dot"]{
+    flex:0 0 18px; height:18px; grid-template-columns:6px; gap:0; padding:0;
+  }
+  .c-head .hstat[data-compact="dot"] .hstat-label{ display:none; }
   .c-head .iconbtn,.c-head .engine-toggle{ min-height:40px; }
   .c-head .iconbtn{ width:40px; height:40px; }
   .engine-toggle{ padding-left:7px; padding-right:7px; }

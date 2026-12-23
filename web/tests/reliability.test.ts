@@ -19021,8 +19021,10 @@ assert.match(terminalControlSource, /document\.contains\(trigger\).*trigger\.foc
   "dialog close restores focus to its terminal-status trigger");
 assert.doesNotMatch(layoutCss, /\.header-secondary\{ display:none!important; \}/,
   "mobile headers must not blanket-hide Agent and notification controls");
-assert.doesNotMatch(layoutCss, /\.hstat-label\{ display:none; \}/,
-  "mobile headers must retain the runtime state label");
+assert.match(layoutCss, /@media\(max-width:640px\)\{[^@]*\.hstat\[data-compact="dot"\] \.hstat-label\{ display:none; \}/,
+  "mobile headers can compact ordinary idle and running labels to an accessible dot");
+assert.doesNotMatch(layoutCss, /(?:^|\n)\s*(?:\.c-head )?(?:\.hstat )?\.hstat-label\s*\{\s*display:\s*none/,
+  "mobile headers must retain other runtime labels, including read-only and pending states");
 assert.doesNotMatch(layoutCss, /\.c-head \.hstat\{ display:none; \}/,
   "tiny headers must retain runtime state");
 assert.doesNotMatch(appSource, /className="iconbtn header-agent"/,

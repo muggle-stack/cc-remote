@@ -229,6 +229,16 @@ export function latestPlanProgress(
   return null;
 }
 
+/** Keep a cached plan near the composer until its actual timeline can own it. */
+export function canShowPlanInline(turns: readonly Turn[], progress: TurnPlanProgress) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turnOwnsProgress(turns[i], progress.turnId)) {
+      return turnPlanProgress(turns[i])?.block.item_id === progress.block.item_id;
+    }
+  }
+  return false;
+}
+
 function completedGoalAtMs(
   goal: ThreadGoal | null | undefined,
 ): number | null {

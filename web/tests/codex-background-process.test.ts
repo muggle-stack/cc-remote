@@ -2,11 +2,73 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
-import type { Block, ProcessBlock, TextBlock } from "../src/domain/conversation.ts";
+import { presentAsyncQuestionReplies } from "../src/async-question-presentation.ts";
+import { sessionQuestions } from "../src/claude-question-history.ts";
+import type { Block, ProcessBlock, TextBlock, ToolBlock, Turn } from "../src/domain/conversation.ts";
 import { PROTOCOL_VERSION, type ServerEvent } from "../src/protocol.ts";
 import { installAuthoritativeTurnDetailPage, mergeDetailWithLiveTail, mergeInitialHistory } from "../src/history-merge.ts";
 import { sanitizeHistoryPageForCache } from "../src/history-page-cache.ts";
 import { projectAgentEvents } from "../src/agent-detail.ts";
+
+{
+  const tool: ToolBlock = { kind: "tool", message_id: "m", tool_use_id: "native", category: "tool",
+    tool: "request_user_input", input: { questions: [
+      { id: "first", question: "名称？" }, { id: "second", question: "名称？", options: ["导出"] },
+    ] }, result: { content: JSON.stringify({ answers: { second: { answers: ["导出"] } } }), is_error: false },
+    done: true };
+  const asyncBlock: TextBlock = { kind: "text", message_id: "async", delivery: "async", channel: "final",
+    questions: [{ title: "格式？", options: ["Markdown", "PDF"] }], text: "格式？", done: true };
+  const mcp: ToolBlock = { ...tool, tool: "ask_user", tool_use_id: "ask", server: "cc_remote_ask",
+    category: "mcp", input: { question: "打包？" }, result: { content: "一起打包", is_error: false } };
+  const first: Turn = { id: "one", done: true, prompt: "文档", blocks: [
+    tool, asyncBlock, mcp, { ...mcp, server: "elsewhere", tool_use_id: "foreign" },
+    { ...tool, tool_use_id: "private", input: { questions: [{ id: "a", question: "密码", isSecret: true }] } },
+    { ...tool, tool_use_id: "child", parent_id: "agent" }, { ...mcp, tool_use_id: "masked", input: { secret: true } },
+  ], claudeQuestions: [{ toolUseId: "ask", kind: "single", questions: ["打包？"], reply: "一起打包" }] };
+  const reply = { id: "two", prompt: "补充回答：\n\n问题：格式？\n回答：PDF", blocks: [], done: true };
+  const turns = [first, { ...first, id: "alias", blocks: [asyncBlock], claudeQuestions: null }, reply];
+  const links = sessionQuestions(turns, presentAsyncQuestionReplies(turns));
+  assert.equal(links.length, 4);
+  const onlySpill = { ...first, blocks: [], claudeQuestions: null, liveSpillBlocks: [mcp] };
+  assert.equal(sessionQuestions([onlySpill])[0].answers[0], "一起打包");
+  const wrongId = { ...tool, result: { content: JSON.stringify({ answers: { "名称？": ["错误归属"] } }), is_error: false } };
+  assert.deepEqual(sessionQuestions([{ ...onlySpill, liveSpillBlocks: [wrongId] }]).map(q => q.answers), [[], []]);
+  const spoof = { ...mcp, server: "elsewhere", tool: "mcp__cc-remote-ask__ask_user" };
+  assert.equal(sessionQuestions([{ ...onlySpill, liveSpillBlocks: [spoof] }]).length, 0);
+  assert.equal(links.every(link => link.turnId === "one"), true);
+  assert.deepEqual(links.find(link => link.key === "native/0")!.answers, []);
+  assert.deepEqual(links.find(link => link.key === "native/1")!.answers, ["导出"]);
+  assert.deepEqual(links.find(link => link.toolId === "ask")!.answers, ["一起打包"]);
+  assert.deepEqual(links.find(link => link.toolId === "async/async")!.answers, ["PDF"]);
+  assert.equal(presentAsyncQuestionReplies(turns, "two").recordedAnswers.size, 0);
+  assert.equal(presentAsyncQuestionReplies([first, { ...reply, detailReasons: ["prompt_truncated"] }])
+    .recordedAnswers.size, 0);
+
+  const desktopRow = { questionItemId: JSON.stringify(["request_user_input_async", "async", 0]),
+    question: "格式？", answer: '包含 "引号"\n和换行' };
+  const tag = (rows: unknown[]) =>
+    `<send_user_message_question_reply>\n${JSON.stringify(rows)}\n</send_user_message_question_reply>\n`;
+  const desktop = { ...reply, prompt: tag([desktopRow]) };
+  const other = { ...first, id: "other", blocks: [{ ...asyncBlock, message_id: "other-id" }] };
+  const presentation = presentAsyncQuestionReplies([first, other, desktop]);
+  assert.deepEqual([...presentation.answered], ["async"]);
+  assert.equal(presentation.recordedAnswers.get("async")?.get(0), desktopRow.answer);
+  assert.deepEqual(presentAsyncQuestionReplies([desktop]).replies.get("two"),
+    [{ question: desktopRow.question, answer: desktopRow.answer }]);
+  assert.equal(presentAsyncQuestionReplies([other, desktop]).recordedAnswers.size, 0);
+  assert.equal(presentAsyncQuestionReplies([first, desktop], "two").recordedAnswers.size, 0);
+  for (const invalid of [
+    { ...desktop, detailReasons: ["prompt_truncated" as const] }, { ...desktop, prompt: desktop.prompt + "继续" },
+    { ...desktop, prompt: tag([desktopRow, desktopRow]) },
+    { ...desktop, prompt: tag([{ ...desktopRow, questionItemId: "[]" }]) },
+    { ...desktop, prompt: tag([{ ...desktopRow, questionItemId: "{" }]) },
+  ]) {
+    assert.equal(presentAsyncQuestionReplies([first, invalid]).replies.size, 0);
+  }
+  assert.equal(presentAsyncQuestionReplies([first, { ...desktop, interrupted: true }]).answered.size, 0);
+  assert.equal(presentAsyncQuestionReplies([first,
+    { ...desktop, prompt: tag([{ ...desktopRow, question: "同名其他问题" }]) }]).answered.size, 0);
+}
 
 const childText = projectAgentEvents([
   { v: PROTOCOL_VERSION, ts: 1, type: "assistant_msg_start", message_id: "child", channel: "final" },

@@ -17,7 +17,8 @@ export function SessionStatus({ state, awaitingConfirmation = false, waitingForS
     : background ? "后台" : waiting ? "等待" : labels[state];
   const detail = background ? `后台运行，${backgroundCount} 项` : label === "等待" ? "等待子代理" : label;
   return <span className={`hstat ${background ? "running background" : state}`} role="status"
-    aria-label={`会话状态：${detail}`} title={background ? detail : undefined}>
+    data-compact={background || label === labels.idle || label === labels.running ? "dot" : undefined}
+    aria-label={`会话状态：${detail}`} title={detail}>
     <span className="sd" aria-hidden="true" /><span className="hstat-label">{label}</span>
   </span>;
 }

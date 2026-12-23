@@ -63,11 +63,93 @@ export function toolReferences(text: string): string[] | null {
 
 type CodeHit = { line: string; text: string };
 type WebHit = { title: string; url: string; host: string };
+type WebMatches = { kind: "web"; links: WebHit[]; note: string };
+type CodexWeb = { action: "search" | "openPage" | "findInPage" | "other"; queries: string[];
+  page?: WebHit; pattern?: string };
 export type SearchResult =
   | { kind: "tools"; names: string[] }
   | { kind: "code"; files: { path: string; hits: CodeHit[] }[]; query: string }
   | { kind: "files"; paths: string[] }
-  | { kind: "web"; links: WebHit[]; note: string };
+  | WebMatches
+  | (CodexWeb & { kind: "codex-web"; links: WebHit[]; note: string });
+
+function webHit(url: unknown, title?: string): WebHit | undefined {
+  if (typeof url !== "string" || !/^https?:\/\/[^\s\\\p{Cc}]+$/iu.test(url)) return;
+  try {
+    const { host, username, password } = new URL(url);
+    if (host && !username && !password) return { title: title || host, url, host };
+  } catch { /* Leave malformed links inert. */ }
+}
+
+// The outer query is often an abbreviated composite ending in "...".
+export function codexWebInfo(input: Input, legacyOutput?: string): CodexWeb {
+  if (!input.query && input.action == null && legacyOutput?.startsWith("{query: ")
+    && legacyOutput.length <= 64 * 1024) {
+    const late = legacyWebEcho(input, legacyOutput.trim());
+    if (late) return late;
+  }
+  const action = record(input.action) ? input.action : {};
+  if (action.type === "openPage" || action.type === "findInPage") {
+    return { action: action.type, queries: [], page: webHit(action.url),
+      pattern: typeof action.pattern === "string" ? action.pattern.trim() : undefined };
+  }
+  const queries = Array.isArray(action.queries) ? action.queries.slice(0, 64)
+    .flatMap(q => typeof q === "string" && q.trim() ? [q.trim()] : []) : [];
+  const fallback = [action.query, input.query].find((q): q is string => typeof q === "string" && !!q.trim());
+  return { action: action.type === "other" ? "other" : "search",
+    queries: queries.length ? [...new Set(queries)] : fallback ? [fallback.trim()] : [] };
+}
+
+// Older Wrappers echo the action instead of returning links. Only handle a
+// complete echo; diagnostics or unrelated program output must remain visible.
+function legacyWebEcho(input: Input, text: string): CodexWeb | undefined {
+  const { query, action } = input;
+  if (query != null && typeof query !== "string") return;
+  const echo: string[] = [];
+  if (record(action)) {
+    if (action.type != null && (typeof action.type !== "string"
+      || !["search", "openPage", "findInPage", "other"].includes(action.type))) return;
+    for (const [key, value] of Object.entries(action)) {
+      if (key === "queries" && Array.isArray(value)) {
+        if (value.length > 64 || !value.every(v => typeof v === "string")) return;
+      } else if (!["query", "type", "url", "pattern", "queries"].includes(key)
+        || (value != null && typeof value !== "string")) return;
+      echo.push(key + ": " + (Array.isArray(value) ? value.join("\n") : value ?? ""));
+    }
+  }
+  const source = action == null ? "" : "{" + echo.join(", ") + "}";
+  if (text === "{query: " + (query ?? "") + ", action: " + source + "}") return codexWebInfo(input);
+  if (query || action != null) return;
+  // A late completion from a pre-update Wrapper had no matching tool input.
+  const match = /^\{query: [^{}\r\n]*, action: \{type: search, query: [^{}\r\n]*, queries: ([^{}]+)\}\}$/u.exec(text);
+  if (match) return codexWebInfo({ action: { queries: match[1].split("\n") } });
+}
+
+function codexWebResult(input: Input, text: string): SearchResult | null {
+  if (text.length > 64 * 1024) return null;
+  const hits = text ? webHits(text, input.query) : null;
+  const info = !text || hits ? codexWebInfo(input) : legacyWebEcho(input, text);
+  if (!info) return null;
+  const links = [...new Map(hits?.links.map(link => [link.url, link])).values()];
+  if (info.page && !links.some(link => link.url === info.page?.url)) links.unshift(info.page);
+  if (!links.length && !info.queries.length && !info.pattern) return null;
+  return { kind: "codex-web", ...info, links, note: hits?.note || (!links.length && info.pattern) || "" };
+}
+
+/** Interpret a shell result only when its single native action supports
+ * the whole output. Mixed pipelines, failures and truncation stay verbatim. */
+export function codexSearchResult(tool: string, category: string | undefined, input: Input, text: string) {
+  if (category === "command") {
+    const actions = input.actions;
+    if (!Array.isArray(actions) || actions.length !== 1 || !record(actions[0])) return null;
+    const action = actions[0];
+    if (action.type === "search") return compactSearchResult("Grep", { pattern: action.query }, text);
+    if (action.type === "listFiles") return compactSearchResult("Glob", {}, text);
+    return null;
+  }
+  if (category === "web_search") return codexWebResult(input, text);
+  return compactSearchResult(tool === "tool_search" ? "ToolSearch" : tool, input, text);
+}
 
 // The tool identity, not the query (or a match inside a source file),
 // decides the format. Only replace the ordinary output if all rows fit.
@@ -98,7 +180,7 @@ export function compactSearchResult(tool: string, input: Input, text: string): S
   return { kind: "code", files, query: typeof input.pattern === "string" ? input.pattern : "" };
 }
 
-function webHits(text: string, query: unknown): SearchResult | null {
+function webHits(text: string, query: unknown): WebMatches | null {
   const heading = typeof query === "string" ? 'Web search results for query: "' + query + '"' : "";
   const body = heading && text.startsWith(heading) ? text.slice(heading.length).trimStart() : text;
   const prefixed = /^Links:\s*(\[.*\])(?:\r?\n([\s\S]*))?$/.exec(body);
@@ -109,9 +191,9 @@ function webHits(text: string, query: unknown): SearchResult | null {
     for (const row of rows) {
       if (!record(row) || Object.keys(row).length !== 2 || typeof row.title !== "string"
           || !row.title.trim() || typeof row.url !== "string" || !/^https?:\/\/[^\s]+$/i.test(row.url)) return null;
-      const { host, username, password } = new URL(row.url);
-      if (!host || username || password) return null;
-      links.push({ title: row.title, url: row.url, host });
+      const link = webHit(row.url, row.title);
+      if (!link) return null;
+      links.push(link);
     }
     return { kind: "web", links, note: prefixed?.[2]?.trim() ?? "" };
   } catch { return null; }

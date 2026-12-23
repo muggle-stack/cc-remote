@@ -65,6 +65,29 @@ function ClaudeCommandSource({ command, name, status, exitCode, copyButton }: {
   </>;
 }
 
+export function ProcessCopyButton({ text, label, icon }: {
+  text: string; label: string; icon?: boolean;
+}) {
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (copy === "idle") return;
+    const timer = window.setTimeout(() => setCopy("idle"), 2200);
+    return () => window.clearTimeout(timer);
+  }, [copy]);
+  const copyText = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopy("copied");
+    } catch {
+      setCopy("failed");
+    }
+  };
+  return <button type="button" onClick={copyText} aria-label={label} aria-live="polite">
+    {icon && <Icon name={copy === "copied" ? "check" : "copy"} size={14} />}
+    {copy === "copied" ? "已复制" : copy === "failed" ? "复制失败" : "复制"}
+  </button>;
+}
+
 export function DshCommandDetails({ command, output, status, truncated, claudeLabel, exitCode }: {
   command: string;
   output?: string;
@@ -73,24 +96,7 @@ export function DshCommandDetails({ command, output, status, truncated, claudeLa
   claudeLabel?: string;
   exitCode?: number | null;
 }) {
-  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
-  useEffect(() => {
-    if (copy === "idle") return;
-    const timer = window.setTimeout(() => setCopy("idle"), 2200);
-    return () => window.clearTimeout(timer);
-  }, [copy]);
-  const copyCommand = async () => {
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopy("copied");
-    } catch {
-      setCopy("failed");
-    }
-  };
-  const copyButton = <button type="button" onClick={copyCommand} aria-label="复制命令" aria-live="polite">
-    {claudeLabel && <Icon name={copy === "copied" ? "check" : "copy"} size={14} />}
-    {copy === "copied" ? "已复制" : copy === "failed" ? "复制失败" : "复制"}
-  </button>;
+  const copyButton = <ProcessCopyButton text={command} label="复制命令" icon={!!claudeLabel} />;
   return <div className="dsh-command">
     {claudeLabel ? <ClaudeCommandSource command={command} name={claudeLabel}
       status={status} exitCode={exitCode} copyButton={copyButton} /> : <div className="dsh-command-line">

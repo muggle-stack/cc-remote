@@ -161,6 +161,12 @@ assert.equal(processAfterStaleZeroCache.processDoneTs, 14_000,
   "a stale parser-time zero interval cannot stretch source-backed timing");
 
 const sourceBoundedProcess = { ...sourceTimedProcess, ts: 5_000, doneTs: 15_000 };
+const legacySteer = { ...sourceBoundedProcess, done: true, doneTs: 5_000,
+  durationMs: undefined, forkPointId: undefined };
+const reloadedSteer = mergeInitialHistory([legacySteer], [legacySteer])[0];
+assert.equal(reloadedSteer.processStartedTs, 10_000);
+assert.equal(reloadedSteer.processDoneTs, 14_000,
+  "a legacy steer stamped with its start time must retain the witnessed process interval");
 const correctedClock = mergeInitialHistory([sourceBoundedProcess], [{
   ...sourceBoundedProcess, processStartedTs: 10_000, processDoneTs: 99_000,
 }])[0];

@@ -30,6 +30,32 @@ def _page(label: str, *, more: bool = False) -> MaterializedHistoryPage:
     )
 
 
+def test_codex_question_receipts_match_ids_and_exclude_private_calls():
+    call = {"type": "tool_use", "category": "tool", "tool": "request_user_input",
+            "tool_use_id": "ask", "message_id": "a", "input": {"questions": [
+                {"id": "first", "question": "Format?"}, {"id": "other", "question": "Format?"},
+            ]}}
+    events = [
+        {"type": "user_msg", "msg_id": "user", "prompt": "export"}, call,
+        {"type": "tool_result", "tool_use_id": "ask", "content": json.dumps({
+            "answers": {"other": {"answers": ["PDF"]}, "unknown": {"answers": ["hidden"]}}})},
+    ]
+    for index, patch in enumerate([
+        {"parent_id": "child"}, {"tool": "ask_user", "server": "unknown", "category": "mcp"},
+        {"input": {"questions": [{"id": "q", "question": "hidden", "isSecret": True}]}},
+        {"input": {"questions": [{"id": "q", "question": "hidden", "is_secret": True}]}},
+        {"input": {"questions": [{"id": "x", "question": "hidden"}, {"id": "x", "question": "?"}]}},
+    ]):
+        events += [{**call, **patch, "tool_use_id": f"skip-{index}"},
+                   {"type": "tool_result", "tool_use_id": f"skip-{index}", "content": "hidden"}]
+    assert not materialize_history_turns(events, include_claude_questions=True)[0].get("claudeQuestions")
+    row, = materialize_history_turns(events, include_codex_questions=True)
+    question, = ConversationTurn.model_validate(row).claudeQuestions
+    assert question.answers == [[], ["PDF"]]
+    assert question.reply is None and "hidden" not in str(row)
+    assert "_ids" not in row["claudeQuestions"][0]
+
+
 def test_claude_question_receipts_are_bounded_and_join_by_tool_id():
     events = [
         {"type": "user_msg", "msg_id": "parent", "prompt": "export"},
@@ -288,20 +314,50 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     assert not store._compact_memory
 
 
-@pytest.mark.parametrize("old_version", [64, 65, 66])
-def test_question_migration_rebuilds_only_claude_summary_pages(tmp_path, old_version):
+def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    for engine in ("codex", "claude"):
+        for name, event in (
+            ("native", {"type": "turn_end", "ok": True}),
+            ("legacy", {"type": "tool_use", "tool_use_id": "s", "tool": "webSearch", "input": {}}),
+            ("shell", {"type": "tool_use", "tool_use_id": "x", "tool": "shell",
+                       "input": {"command": "await tools.web__run({})"}}),
+        ):
+            events = (*_page(name).events, event)
+            store.put_page(name, engine, source, before=None, limit=4, page=MaterializedHistoryPage(
+                events=events, turns=materialize_history_turns(events), has_more=False,
+                oldest_id=name, newest_id=name,
+            ))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA user_version=68")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    with sqlite3.connect(migrated.path) as connection:
+        for table in ("history_pages", "history_turn_details"):
+            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("claude",)] * 3
+
+
+@pytest.mark.parametrize("old_version", [64, 65, 66, 67])
+def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
     store = HistoryIndexStore(tmp_path / "state")
     for engine in ("codex", "claude", "dsh"):
         store.put_page(engine, engine, source, before=None, limit=4, page=_page(engine))
+    events = (*_page("codex").events, {"type": "tool_use", "tool_use_id": "q", "tool": "ask_user",
+              "server": "cc_remote_ask", "category": "mcp", "input": {"question": "Format?"}})
+    store.put_page("codex", "codex", source, before="older", limit=4, page=MaterializedHistoryPage(
+        events=events, turns=materialize_history_turns(events), has_more=False, oldest_id="codex", newest_id="codex",
+    ))
     with sqlite3.connect(store.path) as connection:
         connection.execute(f"PRAGMA user_version={old_version}")
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
-        assert connection.execute("SELECT engine FROM history_pages ORDER BY engine").fetchall() == [
-            ("codex",), ("dsh",)]
+        expected = [("claude",), ("codex",), ("dsh",)] if old_version == 67 else [("codex",), ("dsh",)]
+        assert connection.execute("SELECT engine FROM history_pages ORDER BY engine").fetchall() == expected
         assert connection.execute("SELECT engine FROM history_turn_details ORDER BY engine").fetchall() == [
             ("claude",), ("codex",), ("dsh",)]
 

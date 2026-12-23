@@ -14,6 +14,9 @@
 .proc-note { margin-top:6px; color:var(--dim); font-size:13px; line-height:1.55 }
 .proc-sample { border-radius:13px; overflow:hidden; margin:15px 0 10px; border:1px solid var(--border); background:var(--demo-bg); color:var(--text); --demo-bg:#fcfbf8; --text:#282622; --dim:#706c64; --faint:#989083; --divider:#eae7e0; --demo-ok:#37775e }
 :root[data-theme=dark] .proc-sample { --demo-bg:#1c1b19; --text:#ebe8e0; --dim:#b1aca0; --faint:#7c776e; --divider:#35332e; --demo-ok:#64bb93 }
+:root[data-engine=codex] .proc-sample {
+  --demo-bg:var(--bg); --text:inherit; --dim:inherit; --faint:inherit; --divider:inherit; --demo-ok:var(--ok);
+}
 .proc-demo-head,.proc-demo-brand,.proc-demo-brand i,.proc-demo-state,.proc-ask { display:flex; align-items:center }
 .proc-demo-head { height:44px; padding:0 16px; gap:14px; border-bottom:1px solid var(--divider); user-select:none }
 .proc-demo-brand { margin-right:auto; font:600 15px var(--serif); gap:7px }

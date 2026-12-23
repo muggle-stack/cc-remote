@@ -9,6 +9,7 @@ import { AppearanceColor } from "./AppearanceColor";
 import { AppearanceFont } from "./AppearanceFont";
 import { AppearancePalette } from "./AppearancePalette";
 import { AppearanceSessionLayout } from "./AppearanceSessionLayout";
+import { supportsProcessStyle } from "../appearance";
 import { ClaudeProcessPreview } from "./ClaudeProcessPreview";
 import "./ThemePicker.css";
 
@@ -32,7 +33,7 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
     className={`theme-picker${engine === "dsh" ? " theme-picker-dsh" : ""}`} returnFocusRef={returnFocusRef}>
     <div className="theme-picker-intro">
       <span><EngineIcon engine={engine} size={17} />{ENGINE_LABELS[engine]}</span>
-      <p>{engine === "claude" ? "配色、字体与处理过程按引擎设置" : "配色与字体按当前引擎保存"}</p>
+      <p>{supportsProcessStyle(engine) ? "配色、字体与处理过程按引擎设置" : "配色与字体按当前引擎保存"}</p>
     </div>
     <div className="sheet-scroll theme-picker-scroll">
       <div className="appearance-mode-section">
@@ -64,7 +65,7 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
       <p className="appearance-help">{custom ? "手动调色后，自动标记为自定义。" : "点击色块选色，也可输入 HEX 色值。调整即时预览。"}</p>
       {lowContrast && <p className="appearance-contrast" role="status">文字与背景较接近，建议拉开明暗差距，便于阅读。</p>}
       <AppearanceSessionLayout value={sessionLayout} onChange={selectSessionLayout} />
-      {engine === "claude" && <ClaudeProcessPreview appearance={appearance} />}
+      {supportsProcessStyle(engine) && <ClaudeProcessPreview key={engine} engine={engine} appearance={appearance} />}
       <section className="appearance-reading-section" aria-label="输入框效果">
         <h3>输入框效果</h3>
         <button type="button" className="header-menu-item" role="switch" aria-label="雪景"

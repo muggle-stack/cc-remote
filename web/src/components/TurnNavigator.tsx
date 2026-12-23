@@ -232,7 +232,7 @@ export function TurnNavigator({ marks, onJump, onPin,
               return <button type="button" key={key} className="turn-navigation-tick"
                 aria-label={mark.question} aria-current={key === activeId}
                 aria-expanded={key === peekId} data-major={(marks.length - from - index) % 5 === 0}
-                onPointerEnter={event => { if (!touchInput && event.pointerType === "mouse") show(mark); }}
+                onPointerMove={event => { if (!touchInput && event.pointerType === "mouse") show(mark); }}
                 onFocus={event => { if (event.currentTarget.matches(":focus-visible")) show(mark); }}
                 onClick={event => activate(event, mark)}><span /></button>;
             })}

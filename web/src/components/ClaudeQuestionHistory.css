@@ -11,6 +11,9 @@
 .c-head:has(.qa-open) .hstat-label { overflow:visible }
 .c-head:has(.qa-open) .surface-head-title { padding:0; flex:none }
 .c-head:has(.qa-open) .titlewrap { min-width:94px }
+@media (max-width:640px) {
+ .c-head:has(.qa-open) { gap:clamp(3px, 4vw - 12px, 6px) }
+}
 @container chat-head (max-width:710px) {
  .c-head .qa-open { position:relative; flex:0 0 40px; justify-content:flex-start; padding:0 0 0 4px; margin:0; gap:0; min-height:40px }
  .c-head .qa-open b { display:none }
@@ -30,16 +33,17 @@
  .c-head:has(.qa-open) .hstat { width:64px; max-width:64px; font-size:11px; padding:0 2px }
 }
 @container chat-head (max-width:456px) {
- .c-head .qa-heading { display:flex; flex:1 1 auto; min-width:74px; justify-content:center; flex-direction:column; align-items:flex-start; height:46px }
- .c-head:has(.qa-open) .qa-heading .titlewrap { flex:none; font-size:16px; min-width:74px }
- .c-head .qa-heading .header-feedback-slot { display:none }
- .c-head .qa-heading .header-feedback-slot:has(button) { display:flex; justify-content:flex-start; flex:none; min-width:0; width:100%; height:22px; align-items:center }
- .c-head .qa-heading .header-feedback { min-width:68px; min-height:22px; padding:0 0 0 2px; justify-content:flex-start; font-size:11px; line-height:16px }
+ .c-head .qa-heading { display:flex; flex:1; min-width:0; align-items:center; gap:4px }
+ .c-head:has(.qa-open) .qa-heading .titlewrap { flex:none; font-size:16px; min-width:68px }
+ .c-head .qa-heading .header-feedback-slot { flex:1; justify-content:flex-end; min-width:0 }
+ /* Keep the notice at the right end of the flexible slot. Give up the
+    extra gap first when the slot narrows to the width of a short status. */
+ .c-head .qa-heading .header-feedback { margin-inline-end:clamp(0px, 100% - 54px, 8px);
+   padding:0; font-size:11px; line-height:16px }
  .c-head .qa-heading .header-feedback-label { gap:4px }
  .c-head .qa-heading .header-feedback-mark { width:5px; height:5px }
  .c-head .qa-heading .header-feedback-mark:has(*) { width:9px }
- .c-head .qa-heading .surface-head-title { min-height:24px }
- .c-head .qa-heading:not(:has(.header-feedback)) .surface-head-title { min-height:40px }
+ .c-head .qa-heading .surface-head-title { min-height:40px }
  .c-head .qa-open { flex-basis:38px }
 }
 @container chat-head (max-width:382px) {

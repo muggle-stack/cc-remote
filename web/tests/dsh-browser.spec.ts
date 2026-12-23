@@ -545,7 +545,8 @@ test("DSH long running narrative stays in the process timeline across history re
     }
   }
   const header = page.locator(".turn-process-head").last();
-  await expect(header).toHaveCount(0);
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
   await expect(page.locator(".process-commentary").getByText("Checking item 63", { exact: true })).toBeVisible();
   await expect(page.locator(".assistant-answer-segment")).not.toContainText("Checking item");
   const row = { id: "native-prompt", clientMsgId: "native-prompt", prompt: "验证图片、引导与原生控件", done: false,
@@ -561,6 +562,7 @@ test("DSH long running narrative stays in the process timeline across history re
   await expect(page.getByText("加载更早的历史", { exact: true })).toHaveCount(0);
   emit({ type: "assistant_msg_start", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary" });
   emit({ type: "delta", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary", text: "Inspection complete" });
+  await expect(header).toContainText("正在处理");
   emit({ type: "assistant_msg_start", turn_id: "dsh-seq-5", message_id: "final-step", channel: "final" });
   emit({ type: "delta", turn_id: "dsh-seq-5", message_id: "final-step", channel: "final", text: "Inspection complete", replace: true });
   emit({ type: "assistant_msg_end", turn_id: "dsh-seq-5", message_id: "final-step", channel: "final" });
@@ -815,13 +817,31 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   await expect(groups).toHaveCount(2);
   await expect(groups.first().locator("> summary")).toContainText("已读取文件并搜索代码");
   await expect(groups.last().locator("> summary")).toContainText("正在运行命令 · 验证手机端的插件更新入口");
-  await expect(page.locator(".dsh-running-time")).toHaveText(/^1m \d+s$/);
+  const header = page.locator(".turn-process-head");
+  await expect(header).toHaveText(/^正在处理 1m \d+s$/);
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
+  const working = page.locator(".turn-working");
+  await expect(working).toHaveText("深度求索中…");
+  await expect(working).toHaveCSS("border-top-width", "0px");
+  const rail = page.locator(".claude-process-rail");
+  const headerBounds = (await header.boundingBox())!;
+  expect(headerBounds.y + headerBounds.height).toBeLessThanOrEqual((await rail.boundingBox())!.y);
   await expect(page.locator(".process-commentary")).toHaveText("两端共用同一个插件面板。");
   await expect(page.locator(".process-reasoning, .tool-h")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("dsh-activity-running.png"), scale: "css" });
+  await header.click();
+  await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(groups).toHaveCount(0);
+  await expect(working).toBeVisible();
+  await header.click();
+  await expect(groups).toHaveCount(2);
   await groups.first().locator("> summary").click();
   const shortGroup = groups.first().locator(".dsh-activity-body");
-  await expect(shortGroup).toHaveAttribute("tabindex", "-1");
+  const viewport = page.getByRole("group", { name: "本轮处理过程" });
+  await expect(viewport).toHaveAttribute("tabindex", "-1");
+  await expect(shortGroup).toHaveCSS("overflow-y", "visible");
+  await expect(page.locator(".claude-process-rail")).toHaveAttribute("data-live", "true");
   await expect(shortGroup).toHaveCSS("mask-image", "none");
   await page.locator(".process-reasoning > summary").click();
   await expect(page.locator(".process-reasoning-body")).toContainText("先检查插件");
@@ -832,8 +852,9 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   text("final", "final", "手机和桌面验证通过。");
   emit({ type: "turn_end", result: { subtype: "success", duration_ms: 88000, is_error: false } });
   emit({ type: "state", state: "idle" });
-  const header = page.locator(".turn-process-head");
+  await expect(header).toHaveText("已处理 1m 28s");
   await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
   await expect(page.locator(".process-commentary")).toHaveCount(0);
   await expect(page.locator(".assistant-answer-segment").last()).toHaveText("手机和桌面验证通过。");
   await page.screenshot({ path: info.outputPath("dsh-activity-finished.png"), scale: "css", animations: "disabled" });
@@ -1013,7 +1034,17 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
   await page.locator(".turn-process-head").click();
   const summary = page.locator(".dsh-activity > summary");
   await summary.click();
-  const body = page.getByRole("group", { name: "处理步骤" });
+  const body = page.getByRole("group", { name: "本轮处理过程" });
+  const rail = page.locator(".claude-process-rail");
+  await expect(rail).toHaveAttribute("data-live", "false");
+  await expect(rail).toHaveAttribute("data-overflow", "");
+  expect(await rail.evaluate(el => {
+    const css = getComputedStyle(el);
+    return getComputedStyle(el, "::before").width === "2px"
+      && css.getPropertyValue("--rail-color").trim() === css.getPropertyValue("--accent").trim();
+  })).toBe(true);
+  await expect(body.locator(".dsh-activity-body")).toHaveCSS("overflow-y", "visible");
+  await expect(body.locator(".assistant-answer-segment")).toHaveCount(0);
   const rows = body.locator(".tool-h, .process-reasoning > summary, .dsh-process-row");
   await expect(rows).toHaveCount(70);
   await expect(summary).toContainText("有错误");
@@ -1024,7 +1055,7 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
   await expect(body).not.toHaveCSS("mask-image", "none");
   const top = () => body.evaluate(el => el.scrollTop);
   expect(await top()).toBe(0);
-  expect(await body.evaluate(el => Math.abs(el.clientHeight - Math.min(400, window.innerHeight / 2)))).toBeLessThan(1);
+  expect(await body.evaluate(el => Math.abs(el.clientHeight - parseFloat(getComputedStyle(el).maxHeight)))).toBeLessThan(1);
   await body.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   const thread = page.locator(".thread");
   const height = await thread.evaluate(el => el.scrollHeight);
@@ -1038,6 +1069,7 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
     await body.evaluate(el => { el.scrollTop = 248; });
   }
   await expect(body).toHaveAttribute("data-scroll-up", "");
+  expect(await rail.evaluate(el => parseFloat(el.style.getPropertyValue("--rail-top")))).toBeGreaterThan(0);
   await expect(body).toHaveAttribute("data-scroll-down", "");
   await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
   await expect(body).not.toHaveAttribute("data-scroll-down", "");
@@ -1049,11 +1081,12 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
   expect(await thread.evaluate(el => el.scrollHeight)).toBe(height);
   if (!isMobile) {
     await page.setViewportSize({ width: 1280, height: 640 });
-    await expect.poll(() => body.evaluate(el => el.clientHeight)).toBe(320);
+    await expect.poll(() => body.evaluate(el => el.clientHeight)).toBe(333);
   }
   await body.evaluate(el => { el.scrollTop = 130; });
   await summary.click();
-  await expect(body).toHaveCount(0);
+  await expect(body.locator(".dsh-activity-body")).toHaveCount(0);
+  await expect(rail).not.toHaveAttribute("data-overflow", "");
   await summary.click();
   await expect(rows).toHaveCount(70);
   expect(await top()).toBe(0);
@@ -1071,10 +1104,13 @@ test("DSH activity follows the live tail until the reader scrolls away", async (
   };
   for (let i = 0; i < 22; i++) add(i);
   await page.locator(".dsh-activity > summary").click();
-  const body = page.locator(".dsh-activity-body");
+  const body = page.getByRole("group", { name: "本轮处理过程" });
   const rows = body.locator(".tool-h");
   const bottom = () => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
   await expect(rows).toHaveCount(22);
+  // Opening a group should hold the clicked row. Scrolling to the end resumes following.
+  await expect(body).toHaveAttribute("data-scroll-down", "");
+  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
   await expect(body).toHaveAttribute("data-scroll-up", "");
   await expect.poll(bottom).toBeLessThanOrEqual(1);
   // WebKit can deliver the previous scroll-to-end event after the next
@@ -2643,6 +2679,8 @@ test("DSH side chat uses native draft, grouped activity and saved tabs", async (
     input: { pattern: "update" } });
   await expect(panel.locator(".turn-working .dsh-whale-motion")).toBeVisible();
   await expect(panel.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
+  await expect(panel.locator(".turn-process-head")).toContainText("正在处理");
+  await expect(panel.locator(".turn-working")).toHaveCSS("border-top-width", "0px");
   await expect(panel.locator(".dsh-activity")).toBeVisible();
   await panel.screenshot({ path: info.outputPath("sidechat-running.png"), scale: "css" });
   emit({ type: "tool_result", turn_id, tool_use_id: "search-1", content: "update", is_error: false });

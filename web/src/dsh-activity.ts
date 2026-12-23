@@ -2,6 +2,7 @@ import type { ProcessBlock, TextBlock, ToolBlock } from "./domain/conversation";
 import type { Engine, ProcessStatus } from "./protocol";
 import { isToolFailure, presentTool } from "./tool-presentation";
 import { displayCommand } from "./tool-command";
+import { codexWebInfo } from "./tool-details";
 
 export function isDshContext(block: ProcessBlock) {
   return block.server === "dsh" && block.tool === "context_injection" && block.processKind === "hook";
@@ -70,7 +71,50 @@ function isTaskStop(tool: ToolBlock) {
   return tool.tool === "job_kill" || tool.tool === "TaskStop" || tool.tool === "KillShell";
 }
 
-export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false): DshToolPresentation {
+// Skip only simple shell setup in the preview. Leave quoting, substitutions
+// and compound commands alone, and always retain the original in the detail.
+function commandPreview(raw: unknown) {
+  const full = displayCommand(raw);
+  const preview = full.trimStart().slice(0, 2048)
+    .replace(/^set -euo pipefail[ \t]*[;\n]\s*/, "")
+    .replace(/^export(?:[ \t]+[A-Za-z_]\w*=[\w./:@+-]+)+[ \t]*[;\n]\s*/, "");
+  return firstLine(preview) || firstLine(full);
+}
+
+// Codex emits semantic actions for some shell commands. Keep the complete
+// command in the disclosure, even when the summary is a path or query.
+function codexAction(tool: ToolBlock) {
+  if (tool.category === "web_search") {
+    const info = codexWebInfo(tool.input, tool.result?.content);
+    const title = info.action === "openPage" ? "查看网页" : info.action === "findInPage" ? "页内查找"
+      : info.action === "other" ? "浏览网页" : "搜索网页";
+    return { title, icon: "globe", summary: firstLine(info.pattern || info.page?.host || info.queries[0] || tool.input.query) };
+  }
+  if (tool.category !== "command" && tool.tool !== "exec_command") return;
+  const { actions, description, command, cmd } = tool.input;
+  const first = Array.isArray(actions) ? actions[0] : undefined;
+  const path = firstLine(first?.path) || firstLine(first?.name);
+  if (tool.tool === "readFile" || first?.type === "read") {
+    return { title: "读取文件", icon: "read", summary: path.split(/[\\/]/).at(-1) || "" };
+  }
+  if (tool.tool === "listFiles" || first?.type === "listFiles") {
+    return { title: "列出文件", icon: "folder", summary: path };
+  }
+  if (tool.tool === "search" || first?.type === "search") {
+    return { title: "搜索代码", icon: "research", summary: firstLine(first?.query) || firstLine(tool.input.query) };
+  }
+  return { title: "终端", icon: "term", summary: firstLine(description) || commandPreview(command ?? cmd) };
+}
+
+export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false, engine?: Engine): DshToolPresentation {
+  if (engine === "codex") {
+    const action = codexAction(tool);
+    if (action) {
+      const raw = tool.input.command ?? tool.input.cmd;
+      const command = tool.category === "web_search" ? undefined : typeof raw === "string" ? raw : displayCommand(raw);
+      return { ...action, command, summary: action.summary || firstLine(command) };
+    }
+  }
   const { input } = tool;
   if (isActivityTodo(tool)) {
     // Use this call's snapshot, never the current turn's latest plan.
@@ -116,12 +160,34 @@ interface DshActivity {
   rows: TimelineRow[];
 }
 
+// A rollout can contain both a successful exec wrapper and its native
+// web.search extension. Only fold a bare forwarding script whose entire
+// query list is present in the adjacent search. Keep mixed scripts visible.
+function forwardsWebSearch(tool: ToolBlock, next?: ToolBlock) {
+  if (tool.tool !== "shell" || tool.category !== "command" || next?.category !== "web_search"
+    || !next.tool_use_id.startsWith("exec-") || !tool.done || !next.done
+    || tool.result?.status !== "succeeded" || next.result?.status !== "succeeded"
+    || tool.result.truncated || next.result.truncated || isToolFailure(tool) || isToolFailure(next)
+    || tool.parent_id !== next.parent_id || !next.result.content) return false;
+  const raw = tool.input.command;
+  if (typeof raw !== "string" || raw.length > 16384) return false;
+  const script = /^const (\w+)\s*=\s*await tools\.web__run\((\{[^;\r\n]+\})\);\s*text\(JSON\.stringify\(\1\)(?:\.slice\(0,\s*\d+\))?\);?$/.exec(raw.trim());
+  if (!script || /tools\.|\$\{|[()]/.test(script[2])) return false;
+  const { queries } = codexWebInfo(next.input);
+  const terms = [...script[2].matchAll(/\bq\s*:\s*(["'`])(.*?)\1/g)].map(match => match[2]);
+  return queries.length > 0 && queries.length === terms.length && queries.every((q, i) => terms[i] === q);
+}
+
 // Commentary stays in source order. Agent cards, plans, tasks and other
 // lifecycle events have their own controls and always break an activity.
 export function groupDshActivity(rows: TimelineRow[], engine: Engine = "dsh"): (TimelineRow | DshActivity)[] {
   const groups: (TimelineRow | DshActivity)[] = [];
-  for (const row of rows) {
+  for (let row of rows) {
     let key: string;
+    if (engine === "codex" && row.kind === "tools" && row.tools.length > 1) {
+      const tools = row.tools.filter((tool, i, all) => !forwardsWebSearch(tool, all[i + 1]));
+      if (tools.length !== row.tools.length) row = { kind: "tools", tools };
+    }
     if (row.kind === "tools") key = `tool:${row.tools[0].tool_use_id}`;
     else if (row.block.kind === "text" && row.block.channel === "thinking") {
       const text = engine === "dsh" ? dshThinkingText(row.block.text) : row.block.text;
@@ -157,8 +223,12 @@ export function toolSearchQuery(input: ToolBlock["input"], matches?: number) {
 }
 
 function toolAction(tool: ToolBlock, engine: Engine) {
-  if (engine === "claude" && tool.tool === "ToolSearch") return { action: "查找工具", icon: "search" };
-  if (engine === "claude" && tool.tool === "Glob") return { action: "查找文件", icon: "folder" };
+  if (engine === "codex") {
+    const action = codexAction(tool);
+    if (action) return { action: action.title === "终端" ? "运行命令" : action.title, icon: action.icon };
+  }
+  if ((engine !== "dsh" && tool.tool === "ToolSearch") || (engine === "codex" && tool.tool === "tool_search")) return { action: "查找工具", icon: "search" };
+  if (engine !== "dsh" && tool.tool === "Glob") return { action: "查找文件", icon: "folder" };
   if (isActivityTodo(tool)) return { action: "更新计划", icon: "plan" };
   if (tool.tool === "WebSearch") return { action: "搜索网页", icon: "globe" };
   if (tool.tool === "read_image") return { action: "读取图片", icon: "read" };
@@ -187,6 +257,7 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
   let running: (ReturnType<typeof toolAction> & { detail: string }) | undefined;
   let thinking = false;
   let thoughtCount = 0;
+  let webSearches = 0;
   let outcome: ProcessStatus | undefined;
   for (const row of rows) {
     if (row.kind === "item") {
@@ -202,13 +273,14 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
     }
     for (const tool of dshToolRoots(row.tools, engine)) {
       const entry = toolAction(tool, engine);
+      if (engine === "codex" && tool.category === "web_search" && entry.action === "搜索网页") webSearches++;
       actions.set(entry.action, entry.icon);
       if (active && !tool.done) {
         // Claude supplies titles such as "读取 · /workspace/src/file.ts".
         // Use the compact detail and avoid repeating the verb or full path.
-        const text = engine === "claude"
-          ? tool.tool === "ToolSearch" ? toolSearchQuery(tool.input)
-            : firstLine(tool.input.description) || dshToolPresentation(tool).summary
+        const text = engine !== "dsh"
+          ? tool.tool === "ToolSearch" || tool.tool === "tool_search" ? toolSearchQuery(tool.input)
+            : firstLine(tool.input.description) || dshToolPresentation(tool, undefined, false, engine).summary
           : firstLine(tool.input.description) || firstLine(tool.title);
         const repeated = task?.parent_id === tool.tool_use_id && task.command
           && task.command === tool.input.command && task.title.trim() === text;
@@ -217,6 +289,7 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
     }
   }
   const labels = [...actions.keys()];
+  if (labels.length === 1 && webSearches > 1) labels[0] += ` · ${webSearches} 次`;
   const summary = labels.length > 3 ? `${labels.slice(0, 3).join("、")}等`
     : labels.join(labels.length === 2 ? "并" : "、");
   const label = running ? `正在${running.action}${running.detail}` : thinking ? "正在思考"

@@ -54,7 +54,38 @@ function highlightMatch(text: string, query: string) {
   return [...parts, text.slice(pos)];
 }
 
-export function SearchMatches({ result }: { result: SearchResult }) {
+function CodexWebMatches({ result, truncated }: {
+  result: Extract<SearchResult, { kind: "codex-web" }>; truncated?: boolean | null;
+}) {
+  const [showQueries, setShowQueries] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const { links, queries, note } = result;
+  const preview = 2;
+  return <div className="claude-search-web codex-web">
+    {queries.length === 1 && <div>{queries[0]}</div>}
+    {queries.length > 1 && <>
+      <div className="codex-web-meta">
+        <button type="button" aria-expanded={showQueries} onClick={() => setShowQueries(!showQueries)}>
+          {queries.length} 个搜索词<Icon name="chev" size={13} />
+        </button>
+        {!!links.length && <span>{links.length} 条结果</span>}
+      </div>
+      {showQueries && <ol>{queries.map(query => <li key={query}>{query}</li>)}</ol>}
+    </>}
+    {(showAll ? links : links.slice(0, preview)).map(({ title, url, host }) =>
+      <a key={url} href={url} target="_blank" rel="noopener noreferrer">
+        <bdi>{title}</bdi><span>{host}</span>
+      </a>)}
+    {links.length > preview && <button type="button" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+      {showAll ? "收起结果" : `查看其余 ${links.length - preview} 条结果`}<Icon name="chev" size={13} />
+    </button>}
+    {truncated && <small>仅显示部分结果</small>}
+    {note && <div>{note}</div>}
+  </div>;
+}
+
+export function SearchMatches({ result, truncated }: { result: SearchResult; truncated?: boolean | null }) {
+  if (result.kind === "codex-web") return <CodexWebMatches result={result} truncated={truncated} />;
   if (result.kind === "tools") return <ToolSearchMatches names={result.names} />;
   if (result.kind === "files") return <ul className="claude-search-files" role="list" aria-label="匹配的文件">
     {result.paths.map((path, i) => {

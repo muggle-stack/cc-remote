@@ -279,7 +279,7 @@ assert.doesNotMatch(JSON.stringify(storage.records.get(cache.pageKey(scope, vide
 // Keep only sanitized summaries and evict by recency as well as byte size.
 {
   const recent = new HistoryPageCache({ storage: null });
-  const pageKey = "complete-navigation:v4:account-a:generation-a";
+  const pageKey = "complete-navigation:v5-questions:account-a:generation-a";
   const peek = (sid: string) => recent.peekNavigationArchive({ ...scope, sid }, pageKey);
   for (const sid of ["a", "b", "c", "d", "e", "f"]) {
     recent.rememberNavigationArchive({ ...scope, sid }, pageKey, [mediaTurn]);

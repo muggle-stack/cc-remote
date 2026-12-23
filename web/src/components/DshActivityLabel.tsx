@@ -35,6 +35,11 @@ export function DshActivityLabel({ icon, title, summary, status, showChevron = t
 export function DshProcessLabel({ block, icon, expandable }: {
   block: ProcessBlock; icon: string; expandable: boolean;
 }) {
+  if (block.processKind === "terminal" && block.title === "终端交互"
+      && block.summary === "已向运行中的终端进程写入输入（内容已隐藏）") {
+    return <DshActivityLabel icon={icon} title="已向终端输入" summary="内容已隐藏"
+      status={block.status} showChevron={expandable} />;
+  }
   if (block.tool === "model_retry") {
     const state = !block.done ? "正在重试模型请求" : block.status === "succeeded" ? "已重试模型请求" : block.title;
     return <DshActivityLabel icon="refresh" title={block.progress ? `${state}（${block.progress}）` : state}
@@ -45,10 +50,9 @@ export function DshProcessLabel({ block, icon, expandable }: {
     summary={summary && summary !== block.title ? summary.split("\n", 1)[0] : undefined} />;
 }
 
-/** Claude shares one viewport across a turn. DSH scrolls each open group. */
-export function ActivityViewport({ live, process = false, children, pages, onReadStep }: {
+/** One scroll position for all groups and commentary in a turn. */
+export function ActivityViewport({ live, children, pages, onReadStep }: {
   live: boolean;
-  process?: boolean;
   pages?: ViewportPages;
   onReadStep?: () => (() => void) | undefined;
   children: ReactNode;
@@ -68,6 +72,7 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
   useLayoutEffect(() => {
     const body = viewport.current;
     if (!body || !content.current) return;
+    const dsh = !!body.closest('[data-process-engine="dsh"]');
     let lastTop = body.scrollTop;
     const update = (resized: boolean) => {
       const end = body.scrollHeight - body.clientHeight;
@@ -81,11 +86,18 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
       const top = body.scrollTop;
       const more = end - top > 1;
       // Only an actual downward scroll back to the tail resumes follow.
-      if (!resized && end > 0 && top > lastTop && !more && !reading.current) following.current = live;
+      if (!resized && live && end > 0 && top > lastTop && !more) {
+        // DSH readers can follow an open group of live commands at its tail.
+        // An individual detail still holds its position until it is closed.
+        const held = reading.current;
+        if (!held || (dsh && [...held.steps].every(step => step.classList.contains("dsh-activity")))) {
+          following.current = true;
+        }
+      }
       lastTop = Math.max(0, Math.min(end, top));
       body.toggleAttribute("data-scroll-up", end > 1 && top > 1);
       body.toggleAttribute("data-scroll-down", end > 1 && more);
-      if (process && body.scrollHeight > 0) {
+      if (body.scrollHeight > 0) {
         const rail = body.parentElement!;
         rail.toggleAttribute("data-overflow", end > 1);
         rail.style.setProperty("--rail-top", `${100 * lastTop / body.scrollHeight}%`);
@@ -104,11 +116,11 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
       resize.disconnect();
       body.removeEventListener("scroll", scroll);
     };
-  }, [live, process, paged]);
-  const view = <div className={process ? "claude-process-viewport" : "dsh-activity-body"}
+  }, [live, paged]);
+  const view = <div className="claude-process-viewport"
     data-page-older={!!pages?.older && !pages.error || undefined}
     data-page-newer={!!pages?.newer && !pages.error || undefined}
-    ref={viewport} role="group" aria-label={process ? "本轮处理过程" : "处理步骤"}
+    ref={viewport} role="group" aria-label="本轮处理过程"
     onClickCapture={event => {
       // Opening a specific step is a request to read it, even at the live tail.
       if (!(event.target instanceof Element)) return;
@@ -116,12 +128,12 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
       const step = trigger?.parentElement;
       if (!trigger || !(step instanceof HTMLDetailsElement)) return;
       const opening = !step.open;
-      if (live && process && opening) {
+      const before = event.currentTarget.scrollTop;
+      if (live && opening) {
         reading.current ??= { steps: new Set(), follow: following.current, resume: onReadStep?.() };
         reading.current.steps.add(step);
       }
       if (live && opening) following.current = false;
-      if (!process) return;
       requestAnimationFrame(() => {
         const el = viewport.current;
         if (!el) return;
@@ -135,7 +147,8 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
             held.resume?.();
           }
         }
-        if (!opening || !step.open || !el.contains(trigger)) return;
+        // A wheel, touch, or keyboard scroll after the click takes precedence.
+        if (!opening || !step.open || !el.contains(trigger) || Math.abs(el.scrollTop - before) > 1) return;
         const view = el.getBoundingClientRect();
         const row = trigger.getBoundingClientRect();
         const bottom = Math.min(view.bottom, el.closest(".thread")?.getBoundingClientRect().bottom ?? view.bottom);
@@ -148,20 +161,18 @@ export function ActivityViewport({ live, process = false, children, pages, onRea
         }
       });
     }}>
-    <div className={process ? "process-timeline" : "dsh-activity-content"} ref={content}>
-      {process ? <ClaudePageContents viewport={viewport} pages={pages}>{children}</ClaudePageContents> : children}
+    <div className="process-timeline" ref={content}>
+      <ClaudePageContents viewport={viewport} pages={pages}>{children}</ClaudePageContents>
     </div>
   </div>;
-  return process ? <div className="claude-process-rail" data-live={live}>{view}</div> : view;
+  return <div className="claude-process-rail" data-live={live}>{view}</div>;
 }
 
-export function DshActivityBody({ rows, live, renderRow, inline }: {
+export function DshActivityBody({ rows, renderRow }: {
   rows: TimelineRow[];
-  live: boolean;
   renderRow: (row: TimelineRow, nested: boolean) => ReactNode;
-  inline?: boolean;
 }) {
-  const items = rows.map(row => renderRow(row, true));
-  if (inline) return <div className="dsh-activity-body"><div className="dsh-activity-content">{items}</div></div>;
-  return <ActivityViewport live={live}>{items}</ActivityViewport>;
+  return <div className="dsh-activity-body"><div className="dsh-activity-content">
+    {rows.map(row => renderRow(row, true))}
+  </div></div>;
 }

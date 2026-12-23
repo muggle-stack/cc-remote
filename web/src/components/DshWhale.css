@@ -14,10 +14,8 @@
 /* Swapping the static SVG and the mask must not generate another pointer entry. */
 .dsh-whale-replay .dsh-whale { pointer-events:none; }
 .dsh-whale-replay:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
-.turn-working:has(> .dsh-whale) { display:flex; border-top:1px solid var(--divider);
-  margin:14px 0 0; padding:14px 0; }
+.turn-working:has(> .dsh-whale) { display:flex; }
 .turn-working .dsh-whale + .turn-working-tx { font-size:14px; line-height:1.56; color:var(--accent-text); }
-.dsh-running-time { font-size:12px; font-variant-numeric:tabular-nums; color:var(--dim); }
 .dsh-shimmer { display:inline-block; white-space:nowrap; color:var(--accent-text); }
 /* Move the highlight across one set of glyphs. Two independently composited
    copies of the text can drift apart when animation frames are dropped. */
