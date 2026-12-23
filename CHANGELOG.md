@@ -2,6 +2,12 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Keep scrolling inside the Claude compact process panel and count questions separately for each response before expansion.
+- The Codex Code main chat now accepts resumable MOV uploads up to 512 MiB.
+- Claude history summaries now include questions and the last progress note for turns without a final answer. Upgrade Relay and Web to protocol v106 before updating Wrappers. The new Relay keeps chat available for Wrappers on v100, v102, v103, v104 and v105.
+
 ## v6.0.21
 
 - Drag the desktop session sidebar to resize it. The browser remembers the width. Double-click the divider to reset it.
