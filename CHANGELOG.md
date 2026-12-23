@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.23
+
+- Antigravity now defaults to compact activity. Progress, reasoning and tool calls appear in order, with the final reply below. DSH shows clearer file reads and cancellation status.
+- Fix a mobile scroll jump when swiping up at the bottom of both the activity pane and the conversation.
+- Preview complete HTML files up to 32 MiB in chat. Larger files offer a download.
+- Refill the video buffer during playback and allow a short recovery after repeated stalls. Preview MOV files and prevent managed Caddy from cutting off long responses after 30 seconds.
+
+Wire protocol v106 is unchanged. See the [release notes](docs/releases/v6.0.23.md) for upgrade order and proxy settings.
+
 ## v6.0.22
 
 - Claude and Codex default to compact activity and respect existing preferences. Scroll long timelines independently, search questions and jump to the original exchange. DSH shows elapsed time and the divider above the steps.
