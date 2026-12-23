@@ -3,7 +3,8 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { isTaskAlert, readReviewedAlerts, reviewAlert, taskAlertKey } from "../background-task-alerts";
+import { isTaskAlert, taskAlertKey, useTaskAlertReviews } from "../background-task-alerts";
+import type { AsyncQuestionSource } from "../use-async-question-dismissals";
 import { PanelVisible } from "../right-panel-presentation";
 import { useAnchoredPopoverGeometry } from "../chat-dialog-geometry";
 import type { ProcessBlock } from "../domain/conversation";
@@ -20,6 +21,7 @@ interface Props {
   /** The runtime's authoritative active list; parent reply completion is unrelated. */
   processes: ProcessBlock[];
   alertScope?: string;
+  alertSource?: AsyncQuestionSource;
   onReviewed?: (key: string) => void;
   onStopAgent?: (runId: string, stopId: string) => boolean;
   onOpenFile?: (path: string, line?: number) => void;
@@ -255,11 +257,12 @@ function ActiveBackgroundTasks(props: Props) {
 export default function BackgroundTaskControl(props: Props) {
   // Unmount open state at the last native terminal/empty snapshot. A later task
   // starts collapsed; finishing the parent's reply alone never clears this list.
-  const [reviewed, setReviewed] = useState(readReviewedAlerts);
+  const { hidden, review } = useTaskAlertReviews(
+    props.alertScope, props.alertSource, props.processes, useContext(PanelVisible));
   const processes = props.processes.filter(process => {
     const key = taskAlertKey(props.alertScope, process);
-    return !key || !reviewed.has(key);
+    return !key || !hidden(key);
   });
   return processes.length ? <ActiveBackgroundTasks {...props} processes={processes}
-    onReviewed={key => setReviewed(reviewAlert(key, reviewed))} /> : null;
+    onReviewed={review} /> : null;
 }

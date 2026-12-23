@@ -8027,6 +8027,8 @@ export default function App() {
             ? <Suspense fallback={null}>
                 <BackgroundTaskControl key={focusedComposerDraftKey}
                   alertScope={JSON.stringify([pinAccount, focusedComposerDraftKey])}
+                  alertSource={focusedEngine === "codex" && focusedSid
+                    ? { account: pinAccount, machineId, space, sessionId: focusedSid } : undefined}
                   processes={rt.backgroundProcesses}
                   onStopAgent={focusedEngine === "claude" && focusedSid && space === "code"
                     && !(rt.control ? sessionControlLocksInput(rt.control) : rt.external)

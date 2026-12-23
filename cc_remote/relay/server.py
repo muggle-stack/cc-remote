@@ -34,8 +34,8 @@ from cc_remote.config import (
 from cc_remote.log import logger
 from cc_remote import __version__
 from cc_remote.protocol import PROTOCOL_VERSION
-from cc_remote.relay.async_question_dismissals import (
-    AsyncQuestionDismissals, async_question_dismissals_router,
+from cc_remote.relay.async_dismissals import (
+    AsyncDismissals, async_dismissals_router,
 )
 from cc_remote.relay.auth import (
     SessionClaims, authenticate_login,
@@ -608,8 +608,8 @@ def create_app(
         _read_json_limited,
         cfg.ws_max_size_bytes,
     ))
-    app.include_router(async_question_dismissals_router(
-        AsyncQuestionDismissals(devices.path.with_suffix(".async-question-dismissals.sqlite3")),
+    app.include_router(async_dismissals_router(
+        AsyncDismissals(devices.path.with_suffix(".async-question-dismissals.sqlite3")),
         lambda req: _active_claims(req, cfg, sessions),
         lambda req: _request_origin_allowed(req, cfg, allow_missing=req.method == "GET"),
         lambda claims, machine: _claims_allow_machine(claims, machine, devices),

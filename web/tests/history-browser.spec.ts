@@ -13908,6 +13908,117 @@ test("Codex background task alerts clear only on explicit review of that exact o
   await expect(trigger).toHaveCount(0);
 });
 
+test("Codex background task reviews reach a second browser and survive fresh login", async ({ page, browser }) => {
+  const sid = "layout-parent";
+  const alert = { kind: "task", item_id: "async-task:build", status: "succeeded",
+    title: "后台构建", summary: "已完成 · 通知未送达", started_at: 100, updated_at: 101 } as const;
+  const running = { kind: "task", item_id: "async-task:other", status: "running", title: "仍在运行" } as const;
+  const reviewed = new Set<string>();
+  const endpoint = "**/api/task-alert-reviews?*";
+  const mock = async (client: import("@playwright/test").Page) => {
+    const relay = await mockRightPanelRelay(client, { engine: "codex", retained: false });
+    await client.route(endpoint, async route => {
+      const request = route.request();
+      expect(request.method()).toBe("POST");
+      expect(request.headers()["x-cc-remote-task-account"]).toBe("null");
+      expect(Object.fromEntries(new URL(request.url()).searchParams)).toEqual({
+        machine_id: "layout-machine", session_id: sid, space: "code",
+      });
+      for (const ref of request.postDataJSON().reviewed) {
+        expect(ref).toEqual({ item_id: alert.item_id, status: alert.status, started_ms: 100000, turn_id: null });
+        reviewed.add(JSON.stringify(ref));
+      }
+      await route.fulfill({ json: { reviewed: [...reviewed].map(key => JSON.parse(key)) } });
+    });
+    await client.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+    return relay;
+  };
+  const desktop = await mock(page);
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    const other = await phone.newPage();
+    const mobile = await mock(other);
+    const trigger = other.locator(".background-task-trigger");
+    for (const relay of [desktop, mobile]) {
+      relay.emit({ type: "background_process_sync", sid, items: [alert] });
+    }
+    await expect(trigger).toHaveText("需查看 · 1");
+    await page.locator(".background-task-trigger").click();
+    const detail = page.getByRole("dialog", { name: "后台任务" }).locator("summary");
+    await detail.click();
+    expect(reviewed.size).toBe(0);
+    await detail.click();
+    await expect(page.locator(".background-task-trigger")).toHaveCount(0);
+    await expect.poll(() => reviewed.size, { timeout: 2500 }).toBe(1);
+    await other.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(trigger).toHaveCount(0);
+
+    await other.evaluate(() => localStorage.clear());
+    const before = mobile.commands.filter(c => c.type === "get_history").length;
+    await other.reload();
+    await expect.poll(() => mobile.commands.filter(c => c.type === "get_history").length).toBeGreaterThan(before);
+    const read = other.waitForResponse(response => response.url().includes("/api/task-alert-reviews?"));
+    mobile.emit({ type: "background_process_sync", sid, items: [{ ...alert, updated_at: 103 }, running] });
+    await read;
+    await expect(trigger).toHaveAccessibleName("后台任务，1 项进行中");
+    mobile.emit({ type: "background_process_sync", sid, items: [{ ...alert, turn_id: "other-callback" }] });
+    await expect(trigger).toHaveText("需查看 · 1");
+  } finally {
+    await phone.close();
+  }
+});
+
+test("Codex background task reviews import matching legacy alerts and retry offline side chat writes", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", visible: true });
+  const sid = "btw-layout-child";
+  const item = { kind: "task", item_id: "async-task:build", status: "failed",
+    title: "任务超时", started_at: 100, updated_at: 101 } as const;
+  const reviewed = { item_id: item.item_id, status: item.status, started_ms: 100000, turn_id: null };
+  await page.addInitScript(() => {
+    const key = (draft: string) => {
+      const local = JSON.stringify(["layout-machine", "code", "codex", draft]);
+      return JSON.stringify([JSON.stringify([null, local]), "async-task:build", "failed", 100000, null]);
+    };
+    localStorage.setItem("cc_remote_reviewed_task_alerts_v1", JSON.stringify([
+      key("btw:btw-layout-child"), key("other-session"), "invalid-entry",
+    ]));
+  });
+  const writes: unknown[][] = [];
+  let available = false;
+  await page.route("**/api/task-alert-reviews?*", async route => {
+    const req = route.request();
+    const session = new URL(req.url()).searchParams.get("session_id");
+    const batch = req.postDataJSON().reviewed;
+    if (session === sid) {
+      if (batch.length) writes.push(batch);
+      if (!available) return route.fulfill({ status: 503 });
+      return route.fulfill({ json: { reviewed: [reviewed] } });
+    }
+    expect(session).toBe("layout-parent");
+    expect(batch).toEqual([]);
+    await route.fulfill({ json: { reviewed: [] } });
+  });
+  await page.goto("/");
+  await expect(page.locator(".btw-panel:visible .btw-chat-tab")).toHaveCount(1);
+  // The failed read must fall back to the one local review. The other
+  // outcome stays visible, so we know the initial read has settled.
+  relay.emit({ type: "background_process_sync", sid, items: [item, { ...item, item_id: "async-task:fresh" }] });
+  const side = page.locator(".btw-panel:visible .background-task-trigger");
+  await expect(side).toHaveText("需查看 · 1");
+  expect(writes[0]).toEqual([reviewed]);
+  available = true;
+  const retry = page.waitForResponse(response =>
+    response.url().includes("/api/task-alert-reviews?") && response.status() === 200);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await retry;
+  expect(writes[1]).toEqual([reviewed]);
+  relay.emit({ type: "background_process_sync", sid, items: [item] });
+  relay.emit({ type: "background_process_sync", sid: "layout-parent", items: [item] });
+  await expect(page.locator(".background-task-trigger")).toHaveText("需查看 · 1");
+  await expect(side).toHaveCount(0);
+});
+
 test("Codex background task count excludes accepted receipts and keeps failures inspectable", async ({ page }) => {
   const sid = "layout-parent";
   const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false });
