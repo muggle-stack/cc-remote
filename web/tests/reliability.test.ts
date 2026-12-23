@@ -16849,6 +16849,19 @@ try {
   assert.equal(externalControl.action, "迁移");
   assert.equal(externalControl.tone, "attention");
   assert.match(externalControl.detail, /只读.*接管/);
+  for (const mode of ["remote", "codex_shared", "external_cli"] as const) {
+    const legacy = mode === "external_cli";
+    const checking = presentSessionControl(control(35, mode, "read_only", {
+      reason: legacy ? "Codex 进程归属暂不可确认；检查恢复后会自动解除"
+        : "Codex 正在确认会话状态，暂时只读。检查完成后会自动更新。",
+      terminal_attached: legacy, can_takeover: false,
+    }));
+    assert.equal(checking.locked, true);
+    assert.equal(checking.action, undefined);
+    assert.equal(checking.terminal, "未确认");
+    assert.match(checking.placeholder, /确认会话状态.*只读/);
+    assert.doesNotMatch(JSON.stringify(checking), /外部 CLI|已确认外部终端|接管/);
+  }
   const desktopControl = presentSessionControl(control(
     36, "desktop", "writable", { can_takeover: true }));
   assert.equal(desktopControl.locked, true,

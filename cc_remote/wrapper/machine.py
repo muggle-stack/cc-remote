@@ -60,6 +60,7 @@ import signal
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -318,7 +319,7 @@ from cc_remote.wrapper.codex_organization import (
 )
 from cc_remote.wrapper.codex_handle import (
     CodexAppServerError, CodexArchiveOutcomeUnknown, CodexEphemeralThreadGone,
-    CodexDaemonProxyClosed, CodexHandle, CodexTurnStartDisconnected,
+    CodexDaemonProxyClosed, CodexHandle, CodexSharedThreadNotLoaded, CodexTurnStartDisconnected,
     CodexManagedOverflow,
     CodexNoActiveTurnError, CodexNoActiveTurnFence,
     CodexSteerOutcomeUnknown,
@@ -452,6 +453,8 @@ from cc_remote.wrapper.codex_external import (
     codex_active_goal_turn,
     CodexTuiLogTracker, HolderScan, RolloutTerminalMarker, TurnMarkers,
     codex_app_server_client_socket,
+    completed_owned_append,
+    DarwinRolloutFiles, darwin_rollout_files,
     parse_turn_markers,
     writable_rollout_holders,
 )
@@ -6705,14 +6708,19 @@ class WrapperMachine:
                 can_takeover=False,
             )
         if (ctx.engine == "codex" and watch is not None
-                and not watch.get("scan_complete", False)):
+                and (not watch.get("file_available", True)
+                     or ("input_recheck_at" in watch and self._codex_shared_live(ctx))
+                     or (not watch.get("scan_complete", False)
+                         and not self._shared_chat_ready(ctx, watch)))):
+            # An inconclusive check restricts writes, but says nothing about
+            # which terminal (if any) is attached. Keep the actual transport.
             return await self._set_session_control(
                 ctx,
-                control_mode="external_cli",
+                control_mode=("codex_shared" if self._codex_shared_affinity(ctx)
+                              else "remote"),
                 write_state="read_only",
-                terminal_attached=bool(
-                    watch.get("holders") or watch.get("private_holders")),
-                reason="Codex 进程归属暂不可确认；检查恢复后会自动解除",
+                terminal_attached=False,
+                reason="Codex 正在确认会话状态，暂时只读。检查完成后会自动更新。",
                 can_takeover=False,
             )
         if ctx.engine == "codex" and bool(
@@ -6747,6 +6755,12 @@ class WrapperMachine:
             # A later ownership poll cannot turn that failure into writable.
             return self._session_control(ctx)
         pending = bool((watch or {}).get("takeover_pending"))
+        if ctx.engine == "claude" and not pending and self._claude_owner_unknown(watch):
+            return await self._set_session_control(
+                ctx, control_mode="remote", write_state="read_only",
+                terminal_attached=False, can_takeover=False,
+                reason="Claude 正在确认会话状态，暂时只读。检查完成后会自动更新。",
+            )
         route_sid = self._ctx_wire_sid(ctx)
         external = bool(route_sid and self._is_external(route_sid))
         if pending or external:
@@ -13511,6 +13525,28 @@ class WrapperMachine:
             )
         ), None)
 
+    def _shared_chat_uncontested(self, ctx: SessionContext, watch: dict) -> bool:
+        """Verify the route and exclude competing writers before a read or resume."""
+        return bool(
+            self._codex_shared_affinity(ctx)
+            and ctx.session_id
+            and watch.get("engine") == "codex"
+            and watch.get("native_session_id", ctx.session_id) == ctx.session_id
+            and watch.get("codex_profile_id") in (
+                None, ctx.codex_profile_id or self._codex_profiles.default.id)
+            and getattr(ctx.sdk, "thread_id", None) == ctx.session_id
+            and not watch.get("desktop_active")
+            and not watch.get("active_external_turns")
+            and not watch.get("takeover_pending")
+            and not watch.get("private_holders")
+            and watch.get("file_available", True)
+        )
+
+    def _shared_chat_ready(self, ctx: SessionContext, watch: dict) -> bool:
+        """A display hint only. Mutations always need a complete owner scan."""
+        return (self._shared_chat_uncontested(ctx, watch)
+                and getattr(ctx.sdk, "shared_input_ready", False) is True)
+
     def _is_external(self, sid: str) -> bool:
         """Whether a stable external owner (or incomplete scan) blocks Remote."""
         ctx = self._ctx_by_sid(sid)
@@ -13522,17 +13558,35 @@ class WrapperMachine:
             # private Codex App turn has no shared-daemon holder, so the watcher
             # marks only that case as desktop-owned/read-only.
             return bool(w and (
-                not w.get("scan_complete", False)
-                or w.get("desktop_active")
+                w.get("desktop_active")
+                or not w.get("file_available", True)
+                or (not w.get("scan_complete", False) and not self._shared_chat_ready(ctx, w))
             ))
         if w and w.get("engine") == "codex":
             return bool(
-                w.get("external") or not w.get("scan_complete", False))
+                w.get("external") or not w.get("scan_complete", False)
+                or not w.get("file_available", True))
         return bool(w) and bool(
             w.get("external")
             or not w.get("scan_complete", False)
             or not w.get("file_available", True)
         )
+
+    @staticmethod
+    def _claude_owner_unknown(watch: dict | None) -> bool:
+        return bool(watch is not None and (
+            not watch.get("scan_complete", False) or not watch.get("file_available", True)
+        ))
+
+    def _codex_block_message(self, sid: str, outcome: str, fallback: str) -> str:
+        """Keep failed ownership checks distinct from confirmed writers."""
+        watch = self._watch.get(sid)
+        if watch is not None and (not watch.get("scan_complete", False)
+                                  or not watch.get("file_available", True)):
+            return f"Codex 正在确认会话状态，{outcome}。请稍后重试。"
+        if watch and watch.get("desktop_active"):
+            return f"Codex App 正在运行此会话，{outcome}。请等待当前回合结束后重试。"
+        return fallback
 
     def _own_write(self, sid: str) -> bool:
         """Whether the managed Claude connection currently owns native work."""
@@ -13618,6 +13672,8 @@ class WrapperMachine:
         w["size"] = st.st_size
         w["file_id"] = (st.st_dev, st.st_ino)
         w["file_available"] = True
+        if w.get("engine") == "codex":
+            w["file_times"] = (st.st_mtime_ns, st.st_ctime_ns)
         if w.get("engine") == "claude":
             # Re-read lifecycle after an owned out-of-turn mutation (notably
             # rewind). It may have advanced beyond the incremental cursor.
@@ -13757,6 +13813,7 @@ class WrapperMachine:
             watch.update({
                 "codex_profile_id": profile.id,
                 "native_session_id": native_sid,
+                "file_times": (st.st_mtime_ns, st.st_ctime_ns),
                 "external": bool(active_turns),
                 "holders": set(),
                 "writers": set(),
@@ -13945,11 +14002,17 @@ class WrapperMachine:
         paths: dict[str, str],
         *,
         extra_handles: tuple[CodexHandle, ...] = (),
+        darwin_files: DarwinRolloutFiles | None = None,
     ):
+        started = darwin_files.started if darwin_files is not None else time.monotonic()
+        failures: set[str] = set()
         initial_own = self._codex_own_processes(extra_handles)
         grouped: dict[str, dict[str, str]] = {}
         for sid, path in paths.items():
             watch = self._watch.get(sid) or {}
+            # Invalidate an older, still-running background file observation
+            # for exactly the sessions covered by this fresh check.
+            watch.pop("darwin_poll", None)
             profile_id = watch.get("codex_profile_id")
             if not isinstance(profile_id, str):
                 try:
@@ -13957,6 +14020,9 @@ class WrapperMachine:
                 except ValueError:
                     continue
             grouped.setdefault(profile_id, {})[sid] = path
+
+        if sys.platform == "darwin" and darwin_files is None and len(grouped) > 1:
+            darwin_files = await asyncio.to_thread(darwin_rollout_files, paths.values())
 
         scans: list[HolderScan] = []
         client_socket_resolutions: dict[
@@ -13987,6 +14053,8 @@ class WrapperMachine:
                     profile.home / "shell_snapshots")
             if shared_darwin_snapshot is not None:
                 scan_kwargs["darwin_snapshot"] = shared_darwin_snapshot
+            if darwin_files is not None:
+                scan_kwargs["darwin_files"] = darwin_files
             scan = await asyncio.to_thread(
                 writable_rollout_holders,
                 native_paths,
@@ -13995,6 +14063,8 @@ class WrapperMachine:
             )
             if shared_darwin_snapshot is None:
                 shared_darwin_snapshot = scan.darwin_snapshot
+            if not scan.complete:
+                failures.add(scan.failure_stage or "process_scan")
             tui_tracker = (
                 self._codex_tui_log_tracker
                 if not self._codex_profiles_explicit
@@ -14003,7 +14073,8 @@ class WrapperMachine:
             )
 
             profile_proxies = scan.client_proxies
-            incomplete_native = set() if scan.complete else set(native_paths)
+            incomplete_native = set() if scan.complete else set(
+                scan.incomplete_sids or native_paths)
             if self._codex_profiles.is_multi_profile and scan.client_proxies:
                 daemon = self._codex_daemon_for_profile(profile)
                 info = daemon.info
@@ -14049,6 +14120,7 @@ class WrapperMachine:
                 for native_sid, holders in scan.logical_holders.items():
                     if set(holders).intersection(unresolved_proxies):
                         incomplete_native.add(native_sid)
+                        failures.add("client_socket")
             else:
                 unresolved_proxies = {}
             # Structured TUI logs are only a fallback for clients that the
@@ -14079,8 +14151,10 @@ class WrapperMachine:
                 scan.holders.setdefault(native_sid, set()).update(accepted)
                 if set(holders).intersection(unresolved_proxies):
                     incomplete_native.add(native_sid)
+                    failures.add("client_socket")
             if tracker_candidates and not log_complete:
                 incomplete_native.update(native_paths)
+                failures.add("tui_log")
 
             def wire_bucket(
                 bucket: dict[str, set[ProcessIdentity]],
@@ -14107,8 +14181,10 @@ class WrapperMachine:
         incomplete_sids = {
             sid for item in scans for sid in item.incomplete_sids
         }
-        if not scans:
-            incomplete_sids.update(paths)
+        unscanned = paths.keys() - {sid for item in scans for sid in item.holders}
+        if unscanned:
+            incomplete_sids.update(unscanned)
+            failures.add("profile")
         scan = HolderScan(
             holders={sid: set() for sid in paths},
             complete=not incomplete_sids,
@@ -14142,7 +14218,12 @@ class WrapperMachine:
             scan.client_proxies.pop(identity, None)
         if not scan.complete:
             if not self._codex_probe_warned:
-                log.warning("codex rollout owner scan incomplete; preserving prior state")
+                log.warning(
+                    "codex rollout owner scan incomplete; preserving prior state",
+                    stages=sorted(failures),
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    affected=len(incomplete_sids), watched=len(paths),
+                )
                 self._codex_probe_warned = True
         elif self._codex_probe_warned:
             log.info("codex rollout owner scan recovered")
@@ -14213,7 +14294,9 @@ class WrapperMachine:
         if not scan.complete:
             if not self._claude_probe_warned:
                 log.warning(
-                    "Claude process owner scan incomplete; failing closed")
+                    "Claude process owner scan incomplete; failing closed",
+                    stage=scan.failure_stage or "process_scan",
+                    affected=len(scan.incomplete_sids or paths), watched=len(paths))
                 self._claude_probe_warned = True
         elif self._claude_probe_warned:
             log.info("Claude process owner scan recovered")
@@ -14278,19 +14361,20 @@ class WrapperMachine:
             paths, cwds = self._claude_watch_inputs()
             scan = await self._probe_claude_holders(paths, cwds)
             holders = set(scan.holders.get(sid, ()))
-            if not scan.complete:
+            scan_complete = self._owner_scan_complete_for_sid(scan, sid)
+            if not scan_complete:
                 holders.update(watch.get("holders", ()))
             await self._poll_claude_watch(
                 sid,
                 watch,
                 holders,
                 time.time(),
-                ownership_scan_complete=scan.complete,
+                ownership_scan_complete=scan_complete,
             )
             return self._is_external(sid)
 
     @staticmethod
-    def _codex_scan_complete_for_sid(scan: HolderScan, sid: str) -> bool:
+    def _owner_scan_complete_for_sid(scan: HolderScan, sid: str) -> bool:
         return scan.complete or (
             bool(scan.incomplete_sids) and sid not in scan.incomplete_sids
         )
@@ -14304,7 +14388,7 @@ class WrapperMachine:
         """Return (interactive owners, writers, private app-server writers)."""
         raw = set(scan.holders.get(sid, ()))
         seeded: set[str] = w.setdefault("seeded_external_turns", set())
-        scan_complete = WrapperMachine._codex_scan_complete_for_sid(scan, sid)
+        scan_complete = WrapperMachine._owner_scan_complete_for_sid(scan, sid)
         if seeded and scan_complete and not w.get("seeded_checked"):
             # A tail marker is only a cold-start candidate. Without any live
             # foreign writer, an unmatched historical task_started is a crashed
@@ -14329,6 +14413,164 @@ class WrapperMachine:
         writers = raw.difference(ignored)
         return writers.difference(passive), writers, private.intersection(writers)
 
+    @classmethod
+    def _check_shared_rollout(
+        cls, source: tuple[str, int, int, int], times: tuple[int, int] | None,
+        owned: frozenset[str],
+    ) -> os.stat_result | None:
+        path, device, inode, size = source
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) != (device, inode):
+            return None
+        growth = st.st_size - size
+        stamp = (st.st_mtime_ns, st.st_ctime_ns)
+        if not growth:
+            return st if stamp == times else None
+        if not owned or not 0 < growth <= cls.WATCH_READ_MAX:
+            return None
+        # Never advance the history cursor here. The watcher still owns
+        # terminal fences, mirrors and attribution of competing appends.
+        with open(path, "rb") as stream:
+            current = os.fstat(stream.fileno())
+            if (current.st_dev, current.st_ino) != (device, inode):
+                return None
+            stream.seek(size)
+            data = stream.read(growth)
+        if len(data) != growth or not completed_owned_append(data, owned):
+            return None
+        after = os.stat(path)
+        if ((after.st_dev, after.st_ino, after.st_size) != (device, inode, st.st_size)
+                or (after.st_mtime_ns, after.st_ctime_ns) != stamp):
+            return None
+        return after
+
+    async def _shared_rollout_safe(self, ctx: SessionContext, watch: dict) -> bool:
+        """Accept a stable snapshot or a bounded, completed append by this SDK."""
+        source = self._codex_watch_source_identity(watch)
+        if (not source or watch.get("packed_disk") or watch.get("partial")
+                or watch.get("pending_wrapper_turns")
+                or not self._shared_chat_uncontested(ctx, watch)):
+            return False
+        times = watch.get("file_times")
+        owned = frozenset(getattr(ctx.sdk, "owned_turn_ids", ()))
+        try:
+            checked = await asyncio.to_thread(self._check_shared_rollout, source, times, owned)
+        except OSError:
+            return False
+        if checked is None:
+            return False
+        # The watcher may have consumed exactly the suffix we just verified.
+        # Neither an intermediate cursor nor a newer snapshot is covered.
+        end = (*source[:3], checked.st_size)
+        end_times = (checked.st_mtime_ns, checked.st_ctime_ns)
+        current = self._codex_watch_source_identity(watch), watch.get("file_times")
+        return bool(
+            current in ((source, times), (end, end_times))
+            and not watch.get("partial") and not watch.get("pending_wrapper_turns")
+            and self._shared_chat_uncontested(ctx, watch)
+        )
+
+    async def _recheck_shared_input(self, sid: str, watch: dict) -> None:
+        """Recover a failed read without loading a thread or replaying a prompt."""
+        ctx = self._ctx_by_sid(sid)
+        if (ctx is None or not self._codex_shared_live(ctx)
+                or not self._shared_chat_uncontested(ctx, watch)):
+            watch.pop("input_recheck_at", None)
+            return
+        retry_at = watch["input_recheck_at"] = time.monotonic() + 3
+        if ctx.query_lock.locked() or ctx.state != "idle":
+            return
+        sdk, native_sid = ctx.sdk, ctx.session_id
+        try:
+            ready = await asyncio.wait_for(sdk.read_shared_input_ready(native_sid), timeout=1.0)
+        except CodexSharedThreadNotLoaded:
+            # The daemon is reachable again. Only an explicit send may resume.
+            ready = None
+        except Exception:
+            return
+        if (ready is not False and self._ctx_by_sid(sid) is ctx and ctx.sdk is sdk
+                and ctx.session_id == native_sid and self._watch.get(sid) is watch
+                and watch.get("input_recheck_at") == retry_at):
+            watch.pop("input_recheck_at", None)
+            await self._sync_external_control(ctx, watch)
+
+    async def _codex_chat_preflight(self, ctx: SessionContext, sid: str) -> str | None:
+        """Ask the live shared daemon first. Never reuse this result for mutations."""
+        sdk = ctx.sdk
+        read_input = getattr(sdk, "read_shared_input_ready", None)
+        watch = self._watch.get(sid)
+        if self._codex_shared_affinity(ctx) and callable(read_input) and ctx.session_id:
+            unavailable = "Codex 暂时无法确认共享会话状态，本次未发送。请稍后重试。"
+            try:
+                profile, native_sid = self._codex_target(sid)
+            except ValueError:
+                return unavailable
+
+            def current() -> bool:
+                return bool(
+                    ctx.sdk is sdk and self._ctx_by_sid(sid) is ctx
+                    and self._watch.get(sid) is watch and ctx.session_id == native_sid
+                    and (ctx.codex_profile_id or self._codex_profiles.default.id) == profile.id
+                    and (watch or {}).get("codex_profile_id", profile.id) == profile.id
+                    and (watch or {}).get("native_session_id", native_sid) == native_sid
+                    and self._codex_shared_live(ctx)
+                    and getattr(sdk, "thread_id", None) == native_sid)
+
+            if not current():
+                return unavailable
+            try:
+                try:
+                    ready = await asyncio.wait_for(read_input(native_sid), timeout=1.0)
+                except TimeoutError:
+                    # Only repeat the idempotent read, never turn/start.
+                    if not current() or ctx.interrupt_event.is_set():
+                        return unavailable
+                    ready = await asyncio.wait_for(read_input(native_sid), timeout=1.0)
+                except CodexSharedThreadNotLoaded:
+                    # An alive daemon may have dropped this one thread. Resume
+                    # at most once and never recreate an ephemeral side chat.
+                    if (not current() or ctx.btw or watch is None
+                            or not await self._shared_rollout_safe(ctx, watch)
+                            or not current() or ctx.interrupt_event.is_set()
+                            or getattr(sdk, "turn_active", False)
+                            or getattr(sdk, "turn_attribution_pending", False)
+                            or (ctx.codex_spontaneous_task and not ctx.codex_spontaneous_task.done())):
+                        return unavailable
+                    if (not await self._ensure_codex_daemon_generation(
+                            ctx, reason="shared input thread unloaded", force=True)
+                            or not current() or ctx.interrupt_event.is_set()):
+                        return unavailable
+                    ready = await asyncio.wait_for(read_input(native_sid), timeout=1.0)
+            except Exception as exc:
+                log.warning("Codex shared input check unavailable", error_type=type(exc).__name__)
+                ready = False
+            else:
+                if ready is False:
+                    unavailable = "Codex 共享会话暂不接受输入，本次未发送。请稍后重试。"
+            if not current():
+                return unavailable
+            if ready is False:
+                if watch is not None and self._shared_chat_uncontested(ctx, watch):
+                    watch["input_recheck_at"] = 0.0
+                    await self._sync_external_control(ctx, watch)
+                return unavailable
+            if watch is not None:
+                watch.pop("input_recheck_at", None)
+            safe = (ready is True and watch is not None
+                    and await self._shared_rollout_safe(ctx, watch))
+            if (not current()
+                    or (ready is True and getattr(sdk, "shared_input_ready", False) is not True)):
+                return unavailable
+            if safe:
+                await self._sync_external_control(ctx, watch)
+                return None
+        if await self._prime_codex_ownership(sid):
+            return self._codex_block_message(
+                sid, "本次未发送",
+                "该 Codex 会话正在被本机终端使用；请退出终端或点击『接管』",
+            )
+        return None
+
     async def _prime_codex_ownership(
         self,
         sid: str,
@@ -14349,7 +14591,7 @@ class WrapperMachine:
                 scan = await self._probe_codex_holders({sid: w["path"]})
             holders, writers, private_holders = self._codex_holder_sets(
                 w, scan, sid)
-            scan_complete = self._codex_scan_complete_for_sid(scan, sid)
+            scan_complete = self._owner_scan_complete_for_sid(scan, sid)
             if not scan_complete:
                 holders.update(w.get("holders", ()))
                 writers.update(w.get("writers", ()))
@@ -14358,7 +14600,9 @@ class WrapperMachine:
                 sid, w, holders, time.time(), writers=writers,
                 private_holders=private_holders,
                 ownership_scan_complete=scan_complete, cold_control=cold_control)
-            return self._is_external(sid)
+            # Delete, migrate, rewind and private servers require a complete
+            # observation even when the live shared chat can still accept input.
+            return not scan_complete or self._is_external(sid)
 
     @classmethod
     def _read_codex_watch_snapshot(cls, path: str):
@@ -14656,9 +14900,12 @@ class WrapperMachine:
                 if packed_disk is not None and verified_rollout_stat(path, packed_disk, st.st_size) is None:
                     return
         except OSError:
+            w["file_available"] = False
             return
         if path != w["path"]:
             self._note_codex_rollout_path(sid, w, path)
+        w["file_available"] = True
+        w["file_times"] = (st.st_mtime_ns, st.st_ctime_ns)
         w["path"] = path
         if packed_disk is None:
             w.pop("packed_disk", None)
@@ -15066,9 +15313,13 @@ class WrapperMachine:
         *,
         ownership_scan_complete: bool,
     ) -> None:
-        initial_scan_pending = not bool(w.get("scan_complete", False))
-        previous_holders = set(w.get("holders", ()))
-        was_external = self._is_external(sid)
+        first_scan = not w.get("scan_complete") and not w.get("claude_owner_observed")
+        if ownership_scan_complete or w.get("scan_complete"):
+            w["claude_owner_observed"] = True
+        # A transient write barrier is a SessionControl change. Do not replay
+        # History or report a CLI attaching/detaching over an unchanged file.
+        was_external = bool(w.get("external"))
+        previous_size = w["size"]
         was_file_available = w.get("file_available", True)
         was_running = self._claude_external_running(w)
         ctx = self._ctx_by_sid(sid)
@@ -15255,40 +15506,29 @@ class WrapperMachine:
             if growth_origin == "external":
                 ctx.claude_native_controls_dirty = True
 
-        is_external = self._is_external(sid)
+        is_external = bool(w.get("external"))
         if ownership_scan_complete and not holders:
             # A killed/exited CLI may leave no terminal row. Never animate it
             # indefinitely or revive that turn when another CLI opens later.
             w["claude_active"] = False
         if ctx is not None:
             await self._sync_external_control(ctx, w)
+        # Publish the initial idle unlock, but never replay a half-written
+        # managed turn solely because its first ownership scan settled.
+        initial_idle_unlock = (
+            first_scan and ownership_scan_complete
+            and not (ctx is not None and ctx.claude_write_active)
+        )
         mirror_changed = (
             external_growth
             or is_external != was_external
+            or initial_idle_unlock
+            or (not ownership_scan_complete and previous_size != w["size"])
             or takeover_cleared
             or w["file_available"] != was_file_available
             or self._claude_external_running(w) != was_running
         )
-        # A brand-new managed Claude session starts fail-closed until its first
-        # ownership scan completes. That control transition is real and is
-        # emitted above, but it is not a transcript change. Replaying the
-        # half-written History here races the same live SDK stream and briefly
-        # renders a synthetic completed process beside the active one.
-        initial_managed_unlock = bool(
-            mirror_changed
-            and initial_scan_pending
-            and ownership_scan_complete
-            and ctx is not None
-            and ctx.claude_write_active
-            and not previous_holders
-            and not holders
-            and not external_growth
-            and not takeover_cleared
-            and w["file_available"] == was_file_available
-            and was_external
-            and not is_external
-        )
-        if mirror_changed and not initial_managed_unlock:
+        if mirror_changed:
             log.info(
                 "Claude external ownership changed"
                 if is_external != was_external
@@ -15299,11 +15539,6 @@ class WrapperMachine:
                 scan_complete=ownership_scan_complete,
             )
             await self._push_mirrored_history(sid)
-        elif initial_managed_unlock:
-            log.debug(
-                "Claude initial managed ownership scan settled",
-                session_id=sid,
-            )
         if takeover_cleared and ctx is not None:
             await self._emit(ctx, TakeoverState(
                 pending=False,
@@ -15318,28 +15553,65 @@ class WrapperMachine:
                     and watch.get("file_available", True)
                     and watch.get("claude_active"))
 
-    async def _poll_watches_once(self) -> None:
+    async def _poll_codex_watches(self) -> None:
         paths = self._codex_watch_paths()
-        if paths:
+        if not paths:
+            return
+        # Keep status retries outside the ownership lock. Limit each pass
+        # to one RPC even if a daemon outage affected many sessions.
+        now = time.monotonic()
+        due = min(
+            ((self._watch[sid]["input_recheck_at"], sid) for sid in paths
+             if "input_recheck_at" in self._watch[sid]),
+            default=None,
+        )
+        if due and due[0] <= now:
+            await self._recheck_shared_input(due[1], self._watch[due[1]])
+            paths = self._codex_watch_paths()
+            if not paths:
+                return
+        files = None
+        if sys.platform == "darwin":
+            # lsof can wait on macOS background scheduling. Do not hold the
+            # state lock while waiting: sends must perform their own fresh scan.
+            ticket = object()
             async with self._codex_watch_lock:
-                scan = await self._probe_codex_holders(paths)
-                now = time.time()
-                for sid, path in paths.items():
-                    w = self._watch.get(sid)
-                    if w is None or w.get("path") != path:
-                        continue
-                    holders, writers, private_holders = self._codex_holder_sets(
-                        w, scan, sid)
-                    scan_complete = self._codex_scan_complete_for_sid(scan, sid)
-                    if not scan_complete:
-                        holders.update(w.get("holders", ()))
-                        writers.update(w.get("writers", ()))
-                        private_holders.update(w.get("private_holders", ()))
-                    await self._poll_codex_watch(
-                        sid, w, holders, now, writers=writers,
-                        private_holders=private_holders,
-                        ownership_scan_complete=scan_complete)
+                paths = self._codex_watch_paths()
+                for sid in paths:
+                    self._watch[sid]["darwin_poll"] = ticket
+            files = await asyncio.to_thread(darwin_rollout_files, paths.values())
 
+        async with self._codex_watch_lock:
+            if files is not None:
+                paths = {
+                    sid: path for sid, path in paths.items()
+                    if (watch := self._watch.get(sid)) is not None
+                    and watch.get("darwin_poll") is ticket and watch.get("path") == path
+                }
+                if not paths:
+                    return
+                scan = await self._probe_codex_holders(paths, darwin_files=files)
+            else:
+                scan = await self._probe_codex_holders(paths)
+            now = time.time()
+            for sid, path in paths.items():
+                w = self._watch.get(sid)
+                if w is None or w.get("path") != path:
+                    continue
+                holders, writers, private_holders = self._codex_holder_sets(
+                    w, scan, sid)
+                scan_complete = self._owner_scan_complete_for_sid(scan, sid)
+                if not scan_complete:
+                    holders.update(w.get("holders", ()))
+                    writers.update(w.get("writers", ()))
+                    private_holders.update(w.get("private_holders", ()))
+                await self._poll_codex_watch(
+                    sid, w, holders, now, writers=writers,
+                    private_holders=private_holders,
+                    ownership_scan_complete=scan_complete)
+
+    async def _poll_watches_once(self) -> None:
+        await self._poll_codex_watches()
         claude_paths, claude_cwds = self._claude_watch_inputs()
         if claude_paths:
             async with self._codex_watch_lock:
@@ -15351,14 +15623,15 @@ class WrapperMachine:
                     if watch is None or watch.get("path") != path:
                         continue
                     holders = set(scan.holders.get(sid, ()))
-                    if not scan.complete:
+                    scan_complete = self._owner_scan_complete_for_sid(scan, sid)
+                    if not scan_complete:
                         holders.update(watch.get("holders", ()))
                     await self._poll_claude_watch(
                         sid,
                         watch,
                         holders,
                         now,
-                        ownership_scan_complete=scan.complete,
+                        ownership_scan_complete=scan_complete,
                     )
 
     async def _watch_loop(self) -> None:
@@ -20066,7 +20339,7 @@ class WrapperMachine:
         if ctx.engine == "codex":
             async with self._codex_watch_lock:
                 scan = await self._probe_codex_holders({resolved_sid: w["path"]})
-                scan_complete = self._codex_scan_complete_for_sid(
+                scan_complete = self._owner_scan_complete_for_sid(
                     scan, resolved_sid)
                 if not scan_complete:
                     error = Error(
@@ -20112,16 +20385,17 @@ class WrapperMachine:
                 paths, cwds = self._claude_watch_inputs()
                 scan = await self._probe_claude_holders(paths, cwds)
                 holders = set(scan.holders.get(resolved_sid, ()))
-                if not scan.complete:
+                scan_complete = self._owner_scan_complete_for_sid(scan, resolved_sid)
+                if not scan_complete:
                     holders.update(w.get("holders", ()))
                 await self._poll_claude_watch(
                     resolved_sid,
                     w,
                     holders,
                     time.time(),
-                    ownership_scan_complete=scan.complete,
+                    ownership_scan_complete=scan_complete,
                 )
-                if not scan.complete or not w.get("file_available", False):
+                if not scan_complete or not w.get("file_available", False):
                     error = Error(
                         code=ERR_BUSY,
                         message="终端状态或会话文件暂不可确认，未执行接管，请重试",
@@ -20390,26 +20664,15 @@ class WrapperMachine:
         route_sid = self._ctx_wire_sid(ctx)
         if route_sid:
             await self._watch_session(route_sid)
-            external = (
-                await self._prime_codex_ownership(route_sid)
-                if ctx.engine == "codex"
-                else (False if is_claude_broker
-                      else await self._prime_claude_ownership(route_sid))
-            )
-            if external:
-                engine_name = "Codex" if ctx.engine == "codex" else "Claude"
-                watch = self._watch.get(route_sid) or {}
-                if (ctx.engine == "codex"
-                        and watch.get("desktop_active")):
-                    message = (
-                        "Codex App 正在运行此会话，本次未发送；"
-                        "请等待当前回合结束后重试"
-                    )
+            message = None
+            if ctx.engine == "codex":
+                message = await self._codex_chat_preflight(ctx, route_sid)
+            elif not is_claude_broker and await self._prime_claude_ownership(route_sid):
+                if self._claude_owner_unknown(self._watch.get(route_sid)):
+                    message = "Claude 正在确认会话状态，本次未发送。请稍后重试。"
                 else:
-                    message = (
-                        f"该 {engine_name} 会话正在被本机终端使用，或终端状态"
-                        "暂不可确认；请退出终端或点击『接管』"
-                    )
+                    message = "该 Claude 会话正在被本机终端使用，请退出终端或点击『接管』"
+            if message:
                 error = Error(
                     code=ERR_BUSY,
                     message=message,
@@ -21877,16 +22140,18 @@ class WrapperMachine:
 
         await self._sync_external_control(
             ctx, self._watch.get(route_sid))
-        engine_name = "Codex" if ctx.engine == "codex" else "Claude"
-        guidance = (
-            "请先点击『接管』，或退出 CLI 后再操作"
-            if ctx.engine == "claude"
-            else "请先退出终端或点击『接管』"
+        message = (
+            self._codex_block_message(
+                route_sid, f"{action}未生效",
+                f"该会话正由本机原生 Codex CLI 控制，{action}未生效；请先退出终端或点击『接管』",
+            ) if ctx.engine == "codex" else
+            f"Claude 正在确认会话状态，{action}未生效。请稍后重试。"
+            if self._claude_owner_unknown(self._watch.get(route_sid)) else
+            f"该会话正由本机原生 Claude CLI 控制，{action}未生效；请先点击『接管』，或退出 CLI 后再操作"
         )
         error = Error(
             code=ERR_BUSY,
-            message=(f"该会话正由本机原生 {engine_name} CLI 控制，{action}未生效；"
-                     f"{guidance}"),
+            message=message,
             request_id=request_id,
             to=client_id,
         )
@@ -32918,7 +33183,7 @@ class WrapperMachine:
                     candidate_sid,
                 )
                 if (
-                    not self._codex_scan_complete_for_sid(
+                    not self._owner_scan_complete_for_sid(
                         scan,
                         candidate_sid,
                     )
@@ -33524,7 +33789,7 @@ class WrapperMachine:
                     scan,
                     sid,
                 )
-                scan_complete = self._codex_scan_complete_for_sid(
+                scan_complete = self._owner_scan_complete_for_sid(
                     scan,
                     sid,
                 )
@@ -33718,7 +33983,8 @@ class WrapperMachine:
                 if external_owner:
                     return await reject(
                         ERR_BUSY,
-                        "会话正由 Codex App 使用，无法删除",
+                        self._codex_block_message(
+                            sid, "无法删除", "会话可能仍在使用，暂时无法删除，请稍后重试。"),
                     )
             if self._session_delete_busy(ctx):
                 return await reject(
@@ -35414,7 +35680,8 @@ class WrapperMachine:
         if await self._prime_codex_ownership(sid):
             error = Error(
                 code=ERR_BUSY,
-                message=f"会话正由 Codex App 使用，无法{action}",
+                message=self._codex_block_message(
+                    sid, f"无法{action}", f"会话正由 Codex App 使用，无法{action}"),
                 sid=sid,
                 to=getattr(cmd, "client_id", None),
             )
@@ -35511,7 +35778,9 @@ class WrapperMachine:
         if await self._prime_claude_ownership(sid):
             error = Error(
                 code=ERR_BUSY,
-                message=f"会话正由本机终端使用，无法{action}",
+                message=(f"Claude 正在确认会话状态，无法{action}。请稍后重试。"
+                         if self._claude_owner_unknown(self._watch.get(sid))
+                         else f"会话正由本机终端使用，无法{action}"),
                 sid=sid,
                 to=getattr(cmd, "client_id", None),
             )
@@ -35556,6 +35825,8 @@ class WrapperMachine:
             external = await self._prime_claude_ownership(sid)
             if external or ctx.needs_reload:
                 message = (
+                    f"Claude 正在确认会话状态，无法{action}。请稍后重试。"
+                    if self._claude_owner_unknown(self._watch.get(sid)) else
                     f"Claude 会话在重载期间又被本机终端更新，无法{action}；"
                     "请退出终端后重试"
                     if external else
@@ -39089,7 +39360,8 @@ class WrapperMachine:
                 return await self._send_session_migration_error(
                     cmd,
                     ERR_BUSY,
-                    "会话正由 Codex App 使用，无法迁移工作目录",
+                    self._codex_block_message(
+                        sid, "无法迁移工作目录", "会话正由 Codex App 使用，无法迁移工作目录"),
                     sid=sid,
                 )
             active = any(
@@ -41940,6 +42212,8 @@ class WrapperMachine:
                 launch_receipt.set_result(outcome)
 
         async def reject_claude_preflight(reason: str, retry: str) -> None:
+            if self._claude_owner_unknown(self._watch.get(self._ctx_wire_sid(ctx) or "")):
+                reason, retry = "Claude 正在确认会话状态", "请稍后重试。"
             detail = retry if launch_receipt is None else "消息仍在队列中。"
             error = Error(
                 code=ERR_BUSY,
@@ -42622,7 +42896,8 @@ class WrapperMachine:
                         # A terminal can append after _handle_query's probe but before
                         # this task reaches sdk.query(). Consume both process state and
                         # transcript growth again at the final launch boundary.
-                        external = await self._prime_claude_ownership(ctx.session_id)
+                        claude_route = self._ctx_wire_sid(ctx) or ctx.session_id
+                        external = await self._prime_claude_ownership(claude_route)
                         if (ctx.interrupt_event.is_set()
                                 or ctx.state == "interrupting"):
                             await close_unsubmitted_turn()
@@ -42646,8 +42921,7 @@ class WrapperMachine:
                                     or ctx.state == "interrupting"):
                                 await close_unsubmitted_turn()
                                 return
-                            external = await self._prime_claude_ownership(
-                                ctx.session_id)
+                            external = await self._prime_claude_ownership(claude_route)
                             if (ctx.interrupt_event.is_set()
                                     or ctx.state == "interrupting"):
                                 await close_unsubmitted_turn()
@@ -42687,6 +42961,22 @@ class WrapperMachine:
                             await self._set_idle_after_managed_turn(ctx)
                             return
                         route_sid = self._ctx_wire_sid(ctx)
+                        if (route_sid and is_codex_shared
+                                and callable(getattr(ctx.sdk, "read_shared_input_ready", None))):
+                            # Attachment staging can take seconds. A private App
+                            # may have opened a turn since query acceptance.
+                            message = await self._codex_chat_preflight(ctx, route_sid)
+                            if ctx.interrupt_event.is_set() or ctx.state == "interrupting":
+                                await close_unsubmitted_turn()
+                                return
+                            if message:
+                                error = Error(code=ERR_BUSY, message=message, msg_id=ctx.active_msg_id)
+                                if launch_receipt is None:
+                                    await self._emit(ctx, error)
+                                else:
+                                    settle_launch(error)
+                                await self._set_idle_after_managed_turn(ctx)
+                                return
                         if route_sid and not is_codex_shared:
                             external = await self._prime_codex_ownership(route_sid)
                             if (ctx.interrupt_event.is_set()
@@ -42696,8 +42986,10 @@ class WrapperMachine:
                             if external:
                                 await self._emit(ctx, Error(
                                     code=ERR_BUSY,
-                                    message=("该 Codex 会话刚被本机终端打开，本次发送已取消；"
-                                             "请退出终端或点击『接管』后重试"),
+                                    message=self._codex_block_message(
+                                        route_sid, "本次未发送",
+                                        "该 Codex 会话刚被本机终端打开，本次发送已取消；"
+                                        "请退出终端或点击『接管』后重试"),
                                     msg_id=ctx.active_msg_id,
                                 ))
                                 await self._set_idle_after_managed_turn(ctx)
@@ -42735,8 +43027,10 @@ class WrapperMachine:
                                 if external or ctx.needs_reload:
                                     await self._emit(ctx, Error(
                                         code=ERR_BUSY,
-                                        message=("该 Codex 会话在重载期间又被本机终端更新，"
-                                                 "本次发送已取消；请退出终端或点击『接管』后重试"),
+                                        message=self._codex_block_message(
+                                            route_sid, "本次未发送",
+                                            "该 Codex 会话在重载期间又被本机终端更新，"
+                                            "本次发送已取消；请退出终端或点击『接管』后重试"),
                                         msg_id=ctx.active_msg_id,
                                     ))
                                     await self._set_idle_after_managed_turn(ctx)

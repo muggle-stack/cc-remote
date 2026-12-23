@@ -125,7 +125,8 @@ def test_darwin_registry_takes_precedence_over_argv(registry, monkeypatch, versi
     monkeypatch.setattr(claude_external, "darwin_process_snapshot", lambda: (
         [(identity, 1, 1, () if version_named_binary else command)], True))
     monkeypatch.setattr(claude_external, "process_command", lambda _identity: command)
-    monkeypatch.setattr(claude_external, "_darwin_process_cwds", lambda _pids: ({}, True))
+    monkeypatch.setattr(claude_external, "darwin_process_cwd", lambda _identity: pytest.fail(
+        "registered session should not need a cwd lookup"))
     monkeypatch.setattr(claude_registry, "process_identity", lambda *_a, **_k: identity)
     monkeypatch.setattr(claude_registry, "process_owner_uid", lambda *_a, **_k: os.getuid())
     result = claude_external._darwin_claude_session_holders(

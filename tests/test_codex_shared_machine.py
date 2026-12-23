@@ -22,6 +22,7 @@ from cc_remote.protocol import (
 from cc_remote.wrapper.codex_external import HolderScan, ProcessIdentity
 from cc_remote.wrapper.codex_handle import (
     CodexDaemonProxyClosed,
+    CodexSharedThreadNotLoaded,
     CodexTurnStartDisconnected,
     CodexTurnStartReconciliation,
 )
@@ -2097,6 +2098,334 @@ def test_shared_terminal_exit_clears_attachment_on_next_complete_scan(tmp_path):
     asyncio.run(go())
 
 
+async def _shared_before_next_send(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.engine, ctx.space, ctx.codex_checkpoint = "codex", "code", False
+    ctx.sdk = _SharedSdk()
+    ctx.sdk.thread_id = "sid"
+    ctx.sdk.shared_input_ready = True
+    ctx.sdk.read_shared_input_ready = AsyncMock(return_value=True)
+    ctx.sdk.remember_owned_turn_id("own")
+    machine.sessions[ctx.key] = ctx
+    path = tmp_path / "rollout.jsonl"
+    path.touch()
+    watch = machine._watch["sid"] = _watch(path)
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    monkeypatch.setattr(machine, "_probe_codex_holders", AsyncMock(
+        return_value=HolderScan({"sid": set()}, False, failure_stage="lsof_timeout")))
+    await machine._poll_codex_watch("sid", watch, set(), 1000.0, ownership_scan_complete=False)
+    return machine, ctx, path, watch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["immediate", "queued", "polled", "terminal-only", "rollback"])
+async def test_shared_next_turn_does_not_wait_for_own_rollout_poll(tmp_path, monkeypatch, case):
+    machine, ctx, path, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    started = _event("task_started", "own")
+    completed = _event("task_complete", "own")
+    if case == "terminal-only":
+        path.write_bytes(started)
+        await machine._poll_codex_watch("sid", watch, set(), 1001.0)
+
+    async def finish():
+        path.write_bytes(started + _user_event("previous") + completed)
+        if case == "polled":
+            await machine._poll_codex_watch("sid", watch, set(), 1002.0)
+        if case == "rollback":
+            path.write_bytes(_event("thread_rolled_back", "own"))
+            machine._resync_watch("sid")
+            assert watch["file_times"] == (path.stat().st_mtime_ns, path.stat().st_ctime_ns)
+        await machine._set_state(ctx, "idle")
+
+    if case in {"queued", "polled"}:
+        release = asyncio.Event()
+
+        async def active():
+            await release.wait()
+            await finish()
+
+        ctx.state = "running"
+        ctx.turn_task = asyncio.create_task(active())
+        await machine._process_command(Query(
+            sid="sid", delivery="queue", cmd_id="c", client_id="device",
+            prompt="next", msg_id="m"))
+        assert len(ctx.queued_queries) == 1
+        release.set()
+        await asyncio.wait_for(ctx.queued_query_drain_task, timeout=1)
+        assert not ctx.queued_queries
+    else:
+        await finish()
+        assert await machine._handle_query(Query(sid="sid", prompt="next", msg_id="m")) is None
+    if ctx.turn_task:
+        await ctx.turn_task
+    assert ctx.sdk.queries == [("next", [])]
+    machine._probe_codex_holders.assert_not_awaited()
+    # Preflight must not hide the terminal event from the normal history reader.
+    if case not in {"polled", "rollback"}:
+        assert watch["size"] < path.stat().st_size
+        await machine._poll_codex_watch("sid", watch, set(), 1003.0)
+        assert watch["size"] == path.stat().st_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    _event("task_started", "private"),
+    _event("task_started", "private") + _event("task_complete", "private"),
+    _event("task_complete", "unknown"),
+    _event("task_started", "private") + _event("task_complete", "own"),
+    _event("task_complete", "private") + _event("task_complete", "own"),
+    b'invalid\n' + _event("task_complete", "own"),
+    b'{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    b'{"type":"event_msg"', b'invalid\n',
+])
+async def test_own_completion_cannot_hide_ambiguous_or_private_append(
+    tmp_path, monkeypatch, extra,
+):
+    machine, ctx, path, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    path.write_bytes(_event("task_complete", "own") + extra)
+    assert await machine._codex_chat_preflight(ctx, "sid") is not None
+    machine._probe_codex_holders.assert_awaited_once()
+    assert not ctx.sdk.queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["consumed", "replaced", "oversized", "foreign"])
+async def test_preflight_racing_the_watcher_preserves_the_verified_boundary(
+    tmp_path, monkeypatch, case,
+):
+    machine, ctx, path, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    path.write_bytes(_event("task_complete", "own"))
+    if case == "oversized":
+        monkeypatch.setattr(type(machine), "WATCH_READ_MAX", path.stat().st_size - 1)
+    original = asyncio.to_thread
+
+    async def race(func, *args, **kwargs):
+        result = await original(func, *args, **kwargs)
+        if func == machine._check_shared_rollout and case != "oversized":
+            if case == "replaced":
+                path.rename(tmp_path / "old.jsonl")
+                path.write_bytes(_event("task_complete", "own"))
+            if case == "foreign":
+                with path.open("ab") as f:
+                    f.write(_event("task_started", "desktop"))
+            await machine._poll_codex_watch("sid", watch, set(), 1002.0)
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", race)
+    error = await machine._codex_chat_preflight(ctx, "sid")
+    if case == "consumed":
+        assert error is None
+        machine._probe_codex_holders.assert_not_awaited()
+    else:
+        assert error is not None
+        machine._probe_codex_holders.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [TimeoutError, CodexSharedThreadNotLoaded])
+async def test_shared_probe_recovers_before_starting_exactly_one_turn(
+    tmp_path, monkeypatch, first,
+):
+    machine, ctx, _, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    ctx.sdk.read_shared_input_ready.side_effect = [first(), True, True]
+    result = await machine._handle_query(Query(sid="sid", prompt="once", msg_id="m"))
+    assert result is None
+    await ctx.turn_task
+    assert ctx.sdk.queries == [("once", [])]
+    assert ctx.sdk.reconnects == (1 if first is CodexSharedThreadNotLoaded else 0)
+    assert ctx.sdk.read_shared_input_ready.await_count == 3
+    assert ctx.write_state == "writable"
+    machine._probe_codex_holders.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["always", "denied", "private", "busy", "btw", "changed"])
+async def test_shared_resume_is_bounded_and_never_overrules_other_owners(
+    tmp_path, monkeypatch, case,
+):
+    machine, ctx, path, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    sdk = ctx.sdk
+    sdk.read_shared_input_ready.side_effect = [
+        CodexSharedThreadNotLoaded(),
+        CodexSharedThreadNotLoaded() if case == "always" else case != "denied",
+    ]
+    if case == "private":
+        path.write_bytes(_event("task_started", "foreign"))
+    if case == "busy":
+        sdk.turn_active = True
+    if case == "btw":
+        ctx.btw = True
+    if case == "changed":
+        async def swap(*args, **kwargs):
+            sdk.reconnects += 1
+            ctx.sdk = _SharedSdk()
+
+        sdk.force_reconnect = swap
+    assert await machine._codex_chat_preflight(ctx, "sid") is not None
+    assert sdk.reconnects == (1 if case in {"always", "denied", "changed"} else 0)
+    assert not sdk.queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [[TimeoutError(), TimeoutError()], [False]])
+async def test_shared_failure_rechecks_only_status_and_never_replays_query(
+    tmp_path, monkeypatch, failures,
+):
+    machine, ctx, _, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    watch["scan_complete"] = True
+    ctx.sdk.read_shared_input_ready.side_effect = [*failures, True]
+    error = await machine._handle_query(Query(sid="sid", prompt="once", msg_id="m"))
+    assert isinstance(error, Error) and "未发送" in error.message
+    assert ctx.write_state == "read_only" and "确认会话状态" in ctx.control_reason
+    assert not ctx.terminal_attached and not ctx.control_can_takeover
+    assert ctx.sdk.read_shared_input_ready.await_count == len(failures)
+    monkeypatch.setattr(machine_module, "darwin_rollout_files", lambda paths: None)
+    await machine._poll_codex_watches()
+    assert ctx.write_state == "writable"
+    assert ctx.sdk.read_shared_input_ready.await_count == len(failures) + 1
+    assert not ctx.sdk.queries
+
+
+@pytest.mark.asyncio
+async def test_shared_rechecks_not_starved_by_a_busy_session(tmp_path, monkeypatch):
+    machine, ctx, _, watch = await _shared_before_next_send(tmp_path, monkeypatch)
+    peer = _mk_ctx("peer", "peer")
+    peer.engine, peer.space = "codex", "code"
+    peer.sdk = _SharedSdk()
+    peer.sdk.thread_id = "peer"
+    peer.sdk.shared_input_ready = True
+    peer.sdk.read_shared_input_ready = AsyncMock(return_value=True)
+    machine.sessions["peer"] = peer
+    path = tmp_path / "peer.jsonl"
+    path.touch()
+    other = machine._watch["peer"] = _watch(path)
+    watch["input_recheck_at"] = 0.0
+    other["input_recheck_at"] = 0.1
+    monkeypatch.setattr(machine_module, "darwin_rollout_files", lambda paths: None)
+    async with ctx.query_lock:
+        await machine._poll_codex_watches()
+        await machine._poll_codex_watches()
+    ctx.sdk.read_shared_input_ready.assert_not_awaited()
+    peer.sdk.read_shared_input_ready.assert_awaited_once_with("peer")
+    assert "input_recheck_at" in watch and "input_recheck_at" not in other
+
+
+@pytest.mark.asyncio
+async def test_shared_final_check_cannot_be_skipped_by_lost_capability(tmp_path, monkeypatch):
+    machine, ctx, _, _ = await _shared_before_next_send(tmp_path, monkeypatch)
+    ctx.sdk.shared_input_ready = False
+    ctx.sdk.read_shared_input_ready.return_value = False
+    ctx.state, ctx.active_msg_id = "running", "staging"
+    await machine._run_turn(ctx, "must not send")
+    assert not ctx.sdk.queries
+    ctx.sdk.read_shared_input_ready.assert_awaited_once_with("sid")
+
+
+@pytest.mark.asyncio
+async def test_native_shared_input_survives_incomplete_file_scan_without_retry(
+    tmp_path, monkeypatch,
+):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.engine, ctx.space = "codex", "code"
+    ctx.sdk = _SharedSdk()
+    ctx.sdk.thread_id = "sid"
+    ctx.sdk.shared_input_ready = True
+    ctx.sdk.read_shared_input_ready = AsyncMock(return_value=True)
+    machine.sessions["sid"] = ctx
+    path = tmp_path / "rollout.jsonl"
+    path.touch()
+    watch = _watch(path)
+    machine._watch["sid"] = watch
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    probe = AsyncMock(return_value=HolderScan({"sid": set()}, False, failure_stage="lsof_timeout"))
+    monkeypatch.setattr(machine, "_probe_codex_holders", probe)
+    monkeypatch.setattr(machine, "_run_turn", AsyncMock())
+    await machine._poll_codex_watch("sid", watch, set(), 1000.0, ownership_scan_complete=False)
+    assert ctx.write_state == "writable" and not machine._is_external("sid")
+    assert not watch["scan_complete"]
+    assert await machine._handle_query(Query(sid="sid", prompt="hello", msg_id="q")) is None
+    await ctx.turn_task
+    ctx.sdk.read_shared_input_ready.assert_awaited_once_with("sid")
+    probe.assert_not_awaited()
+    machine._run_turn.assert_awaited_once()
+    # A chat capability must never substitute for a mutation's writer scan.
+    assert await machine._prime_codex_ownership("sid")
+    probe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "legacy", "denied", "rpc-error", "stale-profile", "replaced-binding", "lost-watch",
+    "private-start", "private-running", "private-writer", "pending-turn", "missing-file",
+])
+async def test_shared_input_does_not_authorize_another_writer(tmp_path, monkeypatch, case):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.engine, ctx.space = "codex", "code"
+    ctx.sdk = _SharedSdk()
+    ctx.sdk.thread_id = "sid"
+    ctx.sdk.shared_input_ready = True
+    machine.sessions["sid"] = ctx
+    path = tmp_path / "rollout.jsonl"
+    path.touch()
+    watch = _watch(path)
+    machine._watch["sid"] = watch
+    monkeypatch.setattr(machine, "_watch_session", AsyncMock())
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    monkeypatch.setattr(machine, "_run_turn", AsyncMock())
+    await machine._poll_codex_watch("sid", watch, set(), 1000.0)
+    private = ProcessIdentity(724, 973)
+    if case == "private-running":
+        watch["active_external_turns"] = {"desktop": 1000.0}
+        watch["observed_external_turns"] = {"desktop"}
+        watch["desktop_active"] = True
+    if case == "private-writer":
+        watch["private_holders"] = {private}
+    if case == "pending-turn":
+        watch["pending_wrapper_turns"] = {"unknown": {"seen_at": 1000.0}}
+    if case == "stale-profile":
+        watch["codex_profile_id"] = "other"
+
+    async def read_input(_thread_id):
+        if case == "rpc-error":
+            raise TimeoutError
+        if case == "replaced-binding":
+            ctx.sdk = _SharedSdk()
+        if case == "lost-watch":
+            machine._watch.pop("sid")
+        if case == "private-start":
+            path.write_bytes(_event("task_started", "desktop"))
+        if case == "missing-file":
+            path.unlink()
+            monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _sid: None)
+        return None if case == "legacy" else case != "denied"
+
+    ctx.sdk.read_shared_input_ready = read_input
+    if case in ("private-start", "private-running"):
+        scan = HolderScan({"sid": {private}}, True, passive_holders={"sid": {private}},
+                          private_holders={"sid": {private}})
+    elif case == "missing-file":
+        scan = HolderScan({"sid": set()}, True)
+    else:
+        scan = HolderScan({"sid": set()}, False, failure_stage="lsof_timeout")
+    probe = AsyncMock(return_value=scan)
+    monkeypatch.setattr(machine, "_probe_codex_holders", probe)
+    error = await machine._handle_query(Query(sid="sid", prompt="hello", msg_id="q"))
+    assert isinstance(error, Error) and error.code == "busy" and error.msg_id == "q"
+    assert "未发送" in error.message
+    machine._run_turn.assert_not_awaited()
+    if case in ("denied", "rpc-error", "stale-profile", "replaced-binding", "lost-watch"):
+        probe.assert_not_awaited()
+    else:
+        probe.assert_awaited_once()
+    if case in ("private-start", "private-running"):
+        assert ctx.control_mode == "desktop" and ctx.write_state == "read_only"
+
+
 def test_shared_code_query_refreshes_activity_without_locking_cli(
     tmp_path, monkeypatch,
 ):
@@ -3544,6 +3873,49 @@ def test_interrupt_during_spontaneous_account_handoff_never_starts_fallback():
         assert terminal[0].result.subtype == "error_during_execution"
 
     asyncio.run(asyncio.wait_for(go(), timeout=15.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_app", [False, True])
+async def test_shared_final_launch_rechecks_rollout_after_staging(
+    tmp_path, monkeypatch, private_app,
+):
+    machine, transport = _mk_machine()
+    ctx = _mk_ctx("sid", "sid")
+    ctx.engine, ctx.space = "codex", "code"
+    ctx.sdk = _SharedSdk()
+    ctx.sdk.thread_id = "sid"
+    ctx.sdk.shared_input_ready = True
+    ctx.sdk.read_shared_input_ready = AsyncMock(return_value=True)
+    ctx.codex_checkpoint = False
+    machine.sessions[ctx.key] = ctx
+    path = tmp_path / "rollout.jsonl"
+    path.touch()
+    watch = machine._watch["sid"] = _watch(path)
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    private = ProcessIdentity(724, 973)
+    scan = HolderScan({"sid": {private}}, True, passive_holders={"sid": {private}},
+                      private_holders={"sid": {private}})
+    probe = AsyncMock(return_value=scan)
+    monkeypatch.setattr(machine, "_probe_codex_holders", probe)
+    await machine._poll_codex_watch("sid", watch, set(), 1000.0)
+    assert await machine._codex_chat_preflight(ctx, "sid") is None
+    probe.assert_not_awaited()
+
+    ctx.state, ctx.active_msg_id = "running", "staging"
+    if not private_app:
+        await machine._run_turn(ctx, "ordinary turn")
+        assert ctx.sdk.queries == [("ordinary turn", [])]
+        assert ctx.state == "idle"
+        probe.assert_not_awaited()
+        return
+    path.write_bytes(_event("task_started", "desktop"))
+    await machine._run_turn(ctx, "must not send")
+    assert not ctx.sdk.queries
+    probe.assert_awaited_once()
+    assert ctx.state == "idle" and ctx.control_mode == "desktop"
+    assert any(isinstance(event, Error) and event.code == "busy"
+               and event.msg_id == "staging" for event in transport.sent)
 
 
 def test_shared_code_final_launch_never_calls_legacy_ownership_probe(

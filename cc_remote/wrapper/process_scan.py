@@ -17,6 +17,7 @@ _CTL_KERN = 1
 _KERN_PROCARGS2 = 49
 _PROC_ALL_PIDS = 1
 _PROC_PIDTBSDINFO = 3
+_PROC_PIDVNODEPATHINFO = 9
 _PROC_PIDPATHINFO_MAXSIZE = 4096
 _MAXCOMLEN = 16
 
@@ -255,6 +256,27 @@ def _darwin_process_info(pid: int) -> DarwinProcessInfo | None:
         return None
     metadata, args, _environment = payload
     return metadata[0], metadata[1], metadata[2], args
+
+
+def darwin_process_cwd(identity: ProcessIdentity) -> str | None:
+    """Read only this process's cwd, without a machine-wide open-file scan."""
+    libraries = _darwin_libraries()
+    if libraries is None:
+        return None
+    # <sys/proc_info.h>: proc_vnodepathinfo has two vnode_info_path records
+    # (cwd, root). Each contains a 152-byte vnode_info followed by MAXPATHLEN.
+    vnode_size, path_size = 152, 1024
+    data = ctypes.create_string_buffer(2 * (vnode_size + path_size))
+    _, libproc = libraries
+    read = libproc.proc_pidinfo(
+        identity.pid, _PROC_PIDVNODEPATHINFO, 0, ctypes.byref(data), len(data))
+    if read != len(data):
+        return None
+    raw, nul, _ = data.raw[vnode_size:vnode_size + path_size].partition(b"\0")
+    current = _darwin_bsd_snapshot(identity.pid)
+    if not raw.startswith(b"/") or not nul or current is None or current[0] != identity:
+        return None
+    return os.path.realpath(os.fsdecode(raw))
 
 
 def _darwin_all_pids() -> tuple[tuple[int, ...], bool]:

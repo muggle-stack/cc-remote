@@ -8685,6 +8685,49 @@ test("async question dialog switches sessions with independently retained drafts
   await expect(dialog.getByRole("textbox")).toHaveValue("只属于当前会话的草稿");
   expect(relay.commands.filter(c => ["query", "steer", "interrupt"].includes(String(c.type)))).toHaveLength(0);
 });
+
+for (const [engine, title, mode] of [
+  ["codex", "Codex", "codex_shared"], ["claude", "Claude", "remote"],
+] as const) {
+  test(`${title} ownership check preserves typing and never submits a blocked draft`, async ({ page }) => {
+    const relay = await mockRightPanelRelay(page, { engine, retained: false });
+    await page.goto("/");
+    const input = page.locator(".composer textarea");
+    const send = page.locator(".composer .sendbtn");
+    const control = {
+      type: "session_control" as const, sid: "layout-parent", generation: "layout-generation",
+      control_mode: mode, terminal_attached: false, can_takeover: false,
+    };
+    await expect(page.getByText("session layout-p", { exact: true })).toBeAttached();
+    await expect(input).toBeEditable();
+    await input.fill("继续");
+    await expect(send).toBeEnabled();
+    await input.dispatchEvent("compositionstart");
+    relay.emit({ ...control, revision: 1, write_state: "read_only",
+      reason: `${title} 正在确认会话状态，暂时只读。检查完成后会自动更新。` });
+    await expect(send).toBeDisabled();
+    await expect(input).toBeFocused();
+    await page.keyboard.insertText("写草稿");
+    await input.dispatchEvent("compositionend", { data: "写草稿" });
+    await expect(input).toHaveValue("继续写草稿");
+    await input.press("Enter");
+    relay.emit({ ...control, revision: 2, write_state: "writable" });
+    await expect(send).toBeEnabled();
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("继续写草稿");
+    const writes = () => relay.commands.filter(c => ["query", "steer", "takeover"].includes(String(c.type)));
+    expect(writes()).toHaveLength(0);
+    relay.emit({ ...control, revision: 3,
+      control_mode: engine === "codex" ? "desktop" : "external_cli", write_state: "read_only",
+      terminal_attached: true, reason: engine === "codex" ? "Codex App 正在运行此会话" : "会话正由本机原生 CLI 驱动" });
+    await expect(input).toBeDisabled();
+    await expect(input).toHaveValue("继续写草稿");
+    relay.emit({ ...control, revision: 4, write_state: "writable" });
+    await send.click();
+    await expect.poll(() => writes().map(c => c.type)).toEqual(["query"]);
+  });
+}
+
 test("async question dialog retains an IME draft when control becomes read-only", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { seedTurns: [ASYNC_HISTORY_TURN] });
   await page.goto("/");

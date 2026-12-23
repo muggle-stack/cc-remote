@@ -16,10 +16,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from cc_remote.log import logger
 from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
@@ -41,6 +43,7 @@ from cc_remote.wrapper.process_scan import (
     process_command_environment_value,
 )
 
+log = logger(__name__)
 MAX_FDS_PER_PROCESS = 8192
 MAX_PARTIAL_RECORD_BYTES = 16 * 1024 * 1024
 _TUI_SNAPSHOT_START_SLOP_NS = 2_000_000_000
@@ -130,14 +133,14 @@ class HolderScan:
     # rollout FD.  Keep that weaker evidence separate so multi-profile callers
     # can attribute the process to its CODEX_HOME/socket before accepting it.
     logical_holders: dict[str, set[ProcessIdentity]] = field(default_factory=dict)
-    # Machine-level multi-profile aggregation may fail closed for only the
-    # sessions touched by ambiguous weak evidence. Low-level scans leave this
-    # empty and continue to use ``complete`` for their whole input set.
+    # Local evidence (e.g. a replaced file) can invalidate just one session.
+    # An incomplete scan without specific IDs fails closed for its whole input.
     incomplete_sids: set[str] = field(default_factory=set)
     # Transient, probe-local Darwin snapshot. The machine reuses it across
     # profile buckets so 12 accounts do not perform 12 kernel-wide PID scans.
     darwin_snapshot: tuple[list[DarwinProcessInfo], bool] | None = field(
         default=None, repr=False, compare=False)
+    failure_stage: str | None = None
 
 
 class CodexTuiLogTracker:
@@ -620,83 +623,23 @@ def _fd_is_writable(proc_dir: Path, fd_name: str) -> bool | None:
     return None
 
 
-def _darwin_writable_rollout_holders(
-    paths: Mapping[str, str],
-    own_processes: Iterable[ProcessIdentity],
-    *,
-    process_snapshot: tuple[list[DarwinProcessInfo], bool] | None = None,
-) -> HolderScan:
-    """Use lsof to detect exact rollout writers on macOS.
+@dataclass(frozen=True)
+class DarwinRolloutFiles:
+    """One lsof observation. Never reuse across polls or as write permission."""
 
-    Codex App and cc-remote can otherwise keep independent app-servers open on
-    the same inode.  This scan is intentionally inode-based and fail-closed.
-    """
-    by_inode: dict[tuple[int, int], set[str]] = {}
-    result = {sid: set() for sid in paths}
-    passive = {sid: set() for sid in paths}
-    private = {sid: set() for sid in paths}
-    logical = {sid: set() for sid in paths}
-    client_proxies: dict[ProcessIdentity, int] = {}
-    sid_by_arg = {sid.encode(): sid for sid in paths}
-    filenames: list[str] = []
-    for sid, path in paths.items():
-        try:
-            stat = os.stat(path)
-        except OSError:
-            continue
-        by_inode.setdefault((stat.st_dev, stat.st_ino), set()).add(sid)
-        filenames.append(path)
-    if not filenames:
-        return HolderScan(result, True, passive, client_proxies, private,
-                          logical_holders=logical)
-    try:
-        completed = subprocess.run(
-            [
-                "/usr/sbin/lsof", "-n", "-P", "-w", "-FpcfnaDi",
-                "--", *filenames,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return HolderScan(result, False, passive, client_proxies, private)
-    # lsof returns 1 when no matching descriptor exists.
-    if completed.returncode not in (0, 1):
-        return HolderScan(result, False, passive, client_proxies, private)
+    inodes: dict[str, tuple[int, int] | None]
+    writers: dict[tuple[int, int], set[int]]
+    started: float
+    failure_stage: str | None = None
 
-    own = set(own_processes)
-    # Shared-daemon TUIs do not open the rollout. Include both their local
-    # interactive process and remote/headless proxies in the structured log
-    # binding pool; the caller then filters each identity to its CODEX_HOME.
-    snapshot = process_snapshot or darwin_process_snapshot()
-    processes, process_scan_complete = snapshot
-    complete = process_scan_complete
-    own_roots = {identity.pid: identity for identity in own}
-    for row in processes:
-        if row[0] not in own and _is_owned_npm_app_server_child(
-            row, own_roots, read_process=_darwin_process_info,
-        ):
-            own.add(row[0])
-    for identity, _ppid, tty_nr, args in processes:
-        if identity in own:
-            continue
-        interactive_tui = _is_interactive_codex_tui(args, tty_nr)
-        if _is_app_server_proxy(args, tty_nr) or interactive_tui:
-            client_proxies[identity] = (
-                identity.start_ticks)
-        if interactive_tui:
-            for sid in _codex_resume_sids(args, sid_by_arg):
-                result[sid].add(identity)
-                logical[sid].add(identity)
 
+def _darwin_writers(output: str) -> dict[tuple[int, int], set[int]]:
     pid: int | None = None
     access = ""
     device: int | None = None
     inode: int | None = None
-    matches: dict[int, set[str]] = {}
-    for line in completed.stdout.splitlines():
+    writers: dict[tuple[int, int], set[int]] = {}
+    for line in output.splitlines():
         if not line:
             continue
         tag, value = line[0], line[1:]
@@ -723,20 +666,136 @@ def _darwin_writable_rollout_holders(
                 inode = None
         elif tag == "n" and pid is not None and access in {"w", "u"}:
             if device is not None and inode is not None:
-                matches.setdefault(pid, set()).update(
-                    by_inode.get((device, inode), ()))
+                writers.setdefault((device, inode), set()).add(pid)
+    return writers
+
+
+def _rollout_inode(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def darwin_rollout_files(paths: Iterable[str]) -> DarwinRolloutFiles:
+    """Share only file identities across accounts, never session IDs or owners."""
+    started = time.monotonic()
+    inodes = {}
+    for path in dict.fromkeys(paths):
+        try:
+            inodes[path] = _rollout_inode(path)
+        except OSError:
+            # An inaccessible path (absent from the map) fails only its profile.
+            continue
+    filenames = [path for path, inode in inodes.items() if inode is not None]
+    if not filenames:
+        return DarwinRolloutFiles(inodes, {}, started)
+
+    # A background lsof may miss its scheduling window. Retry only that
+    # observation, discarding all partial output, within the original 3s budget.
+    for timeout in (1.0, 2.0):
+        remaining = 3.0 - (time.monotonic() - started)
+        if remaining <= 0:
+            break
+        try:
+            completed = subprocess.run(
+                # Only writable file descriptors matter here. Darwin's -X
+                # skips mapped libraries and executable text.
+                ["/usr/sbin/lsof", "-X", "-n", "-P", "-w", "-FpcfnaDi", "--", *filenames],
+                check=False, capture_output=True, text=True,
+                timeout=min(timeout, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            log.debug("codex lsof timed out", files=len(filenames),
+                      elapsed_ms=round((time.monotonic() - started) * 1000))
+            continue
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return DarwinRolloutFiles(inodes, {}, started, "lsof_run")
+        # lsof returns 1 when at least one requested file has no matching FD.
+        if completed.returncode not in (0, 1):
+            return DarwinRolloutFiles(inodes, {}, started, "lsof_exit")
+        return DarwinRolloutFiles(inodes, _darwin_writers(completed.stdout), started)
+    return DarwinRolloutFiles(inodes, {}, started, "lsof_timeout")
+
+
+def _darwin_writable_rollout_holders(
+    paths: Mapping[str, str],
+    own_processes: Iterable[ProcessIdentity],
+    *,
+    process_snapshot: tuple[list[DarwinProcessInfo], bool] | None = None,
+    darwin_files: DarwinRolloutFiles | None = None,
+) -> HolderScan:
+    """Resolve exact rollout writers and logical TUI clients for one profile."""
+    result = {sid: set() for sid in paths}
+    passive = {sid: set() for sid in paths}
+    private = {sid: set() for sid in paths}
+    logical = {sid: set() for sid in paths}
+    client_proxies: dict[ProcessIdentity, int] = {}
+    sid_by_arg = {sid.encode(): sid for sid in paths}
+    files = darwin_files or darwin_rollout_files(paths.values())
+    matches: dict[int, set[str]] = {}
+    incomplete: set[str] = set()
+    failure = None
+    for sid, path in paths.items():
+        # A replacement while the batch was in flight invalidates the sample.
+        try:
+            inode = _rollout_inode(path)
+        except OSError:
+            incomplete.add(sid)
+            failure = "rollout_stat"
+            continue
+        if path not in files.inodes or inode != files.inodes[path]:
+            incomplete.add(sid)
+            failure = "rollout_changed"
+            continue
+        if inode is not None:
+            if files.failure_stage:
+                incomplete.add(sid)
+                failure = files.failure_stage
+            for pid in files.writers.get(inode, ()):
+                matches.setdefault(pid, set()).add(sid)
+
+    own = set(own_processes)
+    # Shared-daemon TUIs do not open the rollout. Include both their local
+    # interactive process and remote/headless proxies in the structured log
+    # binding pool; the caller then filters each identity to its CODEX_HOME.
+    snapshot = process_snapshot or darwin_process_snapshot()
+    processes, process_scan_complete = snapshot
+    if not process_scan_complete:
+        incomplete.update(paths)
+        failure = failure or "process_snapshot"
+    own_roots = {identity.pid: identity for identity in own}
+    for row in processes:
+        if row[0] not in own and _is_owned_npm_app_server_child(
+            row, own_roots, read_process=_darwin_process_info,
+        ):
+            own.add(row[0])
+    for identity, _ppid, tty_nr, args in processes:
+        if identity in own:
+            continue
+        interactive_tui = _is_interactive_codex_tui(args, tty_nr)
+        if _is_app_server_proxy(args, tty_nr) or interactive_tui:
+            client_proxies[identity] = (
+                identity.start_ticks)
+        if interactive_tui:
+            for sid in _codex_resume_sids(args, sid_by_arg):
+                result[sid].add(identity)
+                logical[sid].add(identity)
 
     for holder_pid, sids in matches.items():
         before = _darwin_process_info(holder_pid)
         if before is None:
-            complete = False
+            incomplete.update(sids)
+            failure = failure or "writer_identity"
             continue
         identity, _ppid, tty_nr, args = before
         if identity in own:
             continue
         after = _darwin_process_info(holder_pid)
         if after is None or after[0] != identity:
-            complete = False
+            incomplete.update(sids)
+            failure = failure or "writer_identity"
             continue
         for sid in sids:
             result[sid].add(identity)
@@ -748,9 +807,9 @@ def _darwin_writable_rollout_holders(
                 if not _is_managed_shared_app_server(args):
                     private[sid].add(identity)
     scan = HolderScan(
-        result, complete, passive, client_proxies, private,
-        logical_holders=logical,
-        darwin_snapshot=snapshot,
+        result, not incomplete, passive, client_proxies, private,
+        logical_holders=logical, incomplete_sids=incomplete,
+        darwin_snapshot=snapshot, failure_stage=failure,
     )
     _fold_npm_tui_launchers(
         scan, (row for row in processes if row[0] not in own),
@@ -766,6 +825,7 @@ def writable_rollout_holders(
     proc_root: str = "/proc",
     shell_snapshot_root: str | None = None,
     darwin_snapshot: tuple[list[DarwinProcessInfo], bool] | None = None,
+    darwin_files: DarwinRolloutFiles | None = None,
 ) -> HolderScan:
     """Return writable holders of each rollout, excluding exact wrapper children.
 
@@ -775,7 +835,8 @@ def writable_rollout_holders(
     """
     if sys.platform == "darwin" and proc_root == "/proc":
         return _darwin_writable_rollout_holders(
-            paths, own_processes, process_snapshot=darwin_snapshot)
+            paths, own_processes, process_snapshot=darwin_snapshot,
+            darwin_files=darwin_files)
 
     by_inode: dict[tuple[int, int], set[str]] = {}
     result = {sid: set() for sid in paths}
@@ -924,6 +985,49 @@ def writable_rollout_holders(
     ).items():
         result[sid].add(identity)
     return scan
+
+
+def completed_owned_append(data: bytes, owned: frozenset[str]) -> bool:
+    """Accept only a complete suffix ending at a proven local turn boundary.
+
+    The normal watcher tolerates malformed records for history display. A
+    writer check cannot ignore those, or a foreign turn mixed into the tail.
+    A start may already be behind the watch cursor, so a terminal alone counts.
+    """
+    if not owned or not data.endswith(b"\n"):
+        return False
+    started = None
+    completed = False
+    for line in data.splitlines():
+        try:
+            row = json.loads(line)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return False
+        if not isinstance(row, dict) or row.get("type") not in (
+                "event_msg", "response_item", "turn_context", "compacted", "session_meta"):
+            return False
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        turn = payload.get("turn_id")
+        if turn is not None and (not isinstance(turn, str) or turn not in owned):
+            return False
+        completed = False
+        if row["type"] != "event_msg":
+            continue
+        kind = payload.get("type")
+        if not isinstance(kind, str):
+            return False
+        if kind == "task_started":
+            if not turn or started is not None:
+                return False
+            started = turn
+        elif kind in _TERMINAL_EVENTS:
+            if not turn or (started is not None and started != turn):
+                return False
+            started = None
+            completed = True
+    return completed
 
 
 def parse_turn_markers(data: bytes, partial: bytes = b"") -> TurnMarkers:

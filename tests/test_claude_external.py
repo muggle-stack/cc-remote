@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock
 
 import asyncio
 import json
+import os
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,6 +199,55 @@ def test_claude_profile_scan_fails_closed_when_environment_is_unreadable(
 
     assert scan.complete is False
     assert scan.holders[sid] == set()
+
+
+@pytest.mark.parametrize("failure", ["cwd", "catalog", "registry", "global"])
+def test_proc_scan_isolates_failures_only_after_account_is_known(tmp_path, failure):
+    root = tmp_path / "proc"
+    a, b = tmp_path / "a", tmp_path / "b"
+    _fake_process(
+        root, 111, 1111, cmdline=("claude", "-c"),
+        cwd=None if failure in {"cwd", "global"} else tmp_path,
+        environ=(f"CLAUDE_CONFIG_DIR={a}",))
+    if failure == "registry":
+        (a / "sessions").mkdir(parents=True)
+        (a / "sessions/111.json").write_text("bad")
+    if failure == "global":
+        _fake_process(root, 113, 1113, cmdline=("claude",))
+    # An explicit resume on the other account needs no cwd. Neither account
+    # may inherit ownership from the other's identical native UUID.
+    _fake_process(
+        root, 112, 1112, cmdline=("claude", "--resume", "same"),
+        environ=(f"CLAUDE_CONFIG_DIR={b}",))
+    scan = claude_session_holders(
+        {"a": "a", "b": "b", "sibling": "c"},
+        {sid: str(tmp_path) for sid in ("a", "b", "sibling")},
+        wrapper_pid=900, proc_root=str(root),
+        config_dirs={"a": str(a), "b": str(b), "sibling": str(b)},
+        native_session_ids={"a": "same", "b": "same", "sibling": "other"},
+        continue_resolver=lambda *_: None if failure == "catalog" else "a")
+    assert not scan.complete
+    assert scan.holders == {"a": set(), "b": {ProcessIdentity(112, 1112)}, "sibling": set()}
+    assert scan.incomplete_sids == ({"a", "b", "sibling"} if failure == "global" else {"a"})
+
+
+def test_proc_scan_relative_config_needs_cwd_to_identify_account(tmp_path):
+    root = tmp_path / "proc"
+    proc = _fake_process(
+        root, 114, 1114, cmdline=("claude", "--resume", "same"),
+        environ=("CLAUDE_CONFIG_DIR=personal",))
+
+    def scan():
+        return claude_session_holders(
+            {"a": "one", "b": "two"}, {}, wrapper_pid=900, proc_root=str(root),
+            config_dirs={"a": str(tmp_path / "personal"), "b": str(tmp_path / "other")},
+            native_session_ids={"a": "same", "b": "same"})
+
+    unknown = scan()
+    assert not unknown.complete and unknown.incomplete_sids == {"a", "b"}
+    (proc / "cwd").symlink_to(tmp_path)
+    known = scan()
+    assert known.complete and known.holders == {"a": {ProcessIdentity(114, 1114)}, "b": set()}
 
 
 def test_claude_process_scan_tracks_explicit_owner_only(tmp_path):
@@ -577,8 +628,8 @@ def _darwin_scan(monkeypatch, processes, cwds, identities=None,
         lambda: (processes, True),
     )
     monkeypatch.setattr(
-        claude_external_module, "_darwin_process_cwds",
-        lambda _pids: (cwds, cwd_complete),
+        claude_external_module, "darwin_process_cwd",
+        lambda identity: cwds.get(identity.pid) if cwd_complete else None,
     )
     stable = identities or {info[0].pid: info[0] for info in processes}
     monkeypatch.setattr(
@@ -650,7 +701,7 @@ def test_claude_scan_on_darwin_excludes_sdk_grandchild_and_background_role(
     assert scan.holders == {sid: set()}
 
 
-def test_claude_scan_on_darwin_fails_closed_when_ps_or_lsof_is_unavailable(
+def test_claude_scan_on_darwin_fails_closed_when_snapshot_or_cwd_is_unavailable(
         monkeypatch):
     monkeypatch.setattr(claude_external_module.sys, "platform", "darwin")
     monkeypatch.setattr(
@@ -667,11 +718,11 @@ def test_claude_scan_on_darwin_fails_closed_when_ps_or_lsof_is_unavailable(
     _darwin_scan(monkeypatch, [
         (identity, 1, 1, (b"claude",)),
     ], {}, cwd_complete=False)
-    unavailable_lsof = claude_session_holders(
+    unavailable_cwd = claude_session_holders(
         {"sid": "unused"}, {"sid": "/tmp/project"},
         wrapper_pid=900, proc_root="/proc",
     )
-    assert unavailable_lsof.complete is False
+    assert unavailable_cwd.complete is False
 
 
 def test_claude_scan_on_darwin_rejects_reused_pid(monkeypatch):
@@ -686,6 +737,34 @@ def test_claude_scan_on_darwin_rejects_reused_pid(monkeypatch):
     )
     assert scan.complete is False
     assert scan.holders == {"sid": set()}
+
+
+def test_unresolved_claude_cwd_only_blocks_the_owning_profile(monkeypatch):
+    identity = ProcessIdentity(220, 2020)
+    _darwin_scan(monkeypatch, [(identity, 1, 1, (b"claude",))], {}, cwd_complete=False)
+    monkeypatch.setattr(claude_external_module, "process_command_environment_value",
+                        lambda *args, **kwargs: (True, (b"claude",), "/profile-a"))
+    monkeypatch.setattr(claude_external_module, "registered_session",
+                        lambda *_args: (True, None))
+    scan = claude_session_holders(
+        {"a": "one", "b": "two"}, {"a": "/work", "b": "/work"},
+        wrapper_pid=900, config_dirs={"a": "/profile-a", "b": "/profile-b"},
+        native_session_ids={"a": "same-id", "b": "same-id"},
+    )
+    assert not scan.complete
+    assert scan.incomplete_sids == {"a"}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS proc_pidinfo")
+def test_native_claude_cwd_respects_pid_reuse_and_path_boundaries(tmp_path, monkeypatch):
+    cwd = tmp_path / "working dir 中文"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    identity = claude_external_module.process_identity(os.getpid())
+    assert identity is not None
+    assert claude_external_module.darwin_process_cwd(identity) == os.path.realpath(cwd)
+    reused = ProcessIdentity(identity.pid, identity.start_ticks - 1)
+    assert claude_external_module.darwin_process_cwd(reused) is None
 
 
 def test_claude_takeover_signals_only_same_identity_and_uid(monkeypatch):
@@ -1806,6 +1885,39 @@ def test_incomplete_claude_scan_is_fail_closed(tmp_path, monkeypatch):
         assert machine._watch["sid"]["scan_complete"] is False
 
     asyncio.run(go())
+
+
+@pytest.mark.asyncio
+async def test_claude_partial_scan_is_not_a_cli_and_does_not_lock_siblings(
+    tmp_path, monkeypatch,
+):
+    machine, _ = _mk_machine()
+    for sid in ("a", "b"):
+        ctx = _mk_ctx(sid, sid)
+        ctx.engine = "claude"
+        machine.sessions[sid] = ctx
+        path = tmp_path / f"{sid}.jsonl"
+        path.touch()
+        machine._watch[sid] = _watch(path)
+    scan = HolderScan({"a": set(), "b": set()}, False, incomplete_sids={"a"})
+    monkeypatch.setattr(machine, "_probe_claude_holders", AsyncMock(return_value=scan))
+    monkeypatch.setattr(machine, "_push_mirrored_history", AsyncMock())
+    await machine._poll_watches_once()
+    a, b = machine.sessions["a"], machine.sessions["b"]
+    assert not await machine._prime_claude_ownership("b")
+    assert b.write_state == "writable"
+    assert await machine._prime_claude_ownership("a")
+    assert a.control_mode == "remote" and a.write_state == "read_only"
+    assert not a.terminal_attached and not a.control_can_takeover
+    assert "正在确认会话状态" in a.control_reason
+    error = await machine._handle_query(Query(sid="a", prompt="hi", msg_id="q"))
+    assert "未发送" in error.message and "接管" not in error.message
+    assert a.turn_task is None
+    monkeypatch.setattr(machine, "_probe_claude_holders", AsyncMock(
+        return_value=HolderScan({"a": set(), "b": set()}, True)))
+    await machine._poll_watches_once()
+    assert a.write_state == "writable" and a.turn_task is None
+    machine._push_mirrored_history.assert_not_awaited()
 
 
 def test_missing_claude_transcript_is_fail_closed(tmp_path, monkeypatch):

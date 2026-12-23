@@ -343,6 +343,10 @@ class _CodexDaemonGenerationChanged(RuntimeError):
     """The managed daemon child changed while a proxy was initializing."""
 
 
+class CodexSharedThreadNotLoaded(RuntimeError):
+    """Only an exact thread/read miss can request a fresh shared resume."""
+
+
 class CodexEphemeralThreadGone(RuntimeError):
     """The exact in-memory fork no longer exists; never silently re-fork it."""
 
@@ -1552,6 +1556,9 @@ class CodexHandle:
         )
         self.proc: Optional[asyncio.subprocess.Process] = None
         self.thread_id: Optional[str] = None
+        # SessionControl may display this binding. A send always reads it anew.
+        self._direct_input_binding: tuple[int, str] | None = None
+        self._direct_input_revision = 0
         self._artifact_scope: CodexArtifactScope | None = None
         self.model_provider: Optional[str] = None
         # Separate native fork lifetime from this disposable transport. A proxy
@@ -1898,6 +1905,71 @@ class CodexHandle:
             # Fail closed so a later preflight reconnects and binds it.
             return False
         return current == expected
+
+    @property
+    def shared_input_ready(self) -> bool:
+        return bool(
+            self.thread_id and self.shared_daemon_affinity
+            and self._direct_input_binding == (self._generation, self.thread_id)
+            and self.daemon_process_generation_current
+        )
+
+    def _invalidate_direct_input(self) -> None:
+        self._direct_input_binding = None
+        self._direct_input_revision += 1
+
+    def _observe_direct_input(self, thread: object) -> bool | None:
+        """Record only an exact loaded thread on this connection, never a catalog row."""
+        self._invalidate_direct_input()
+        if not isinstance(thread, dict) or thread.get("id") != self.thread_id:
+            return False
+        status = thread.get("status")
+        if not isinstance(status, dict) or status.get("type") not in ("idle", "active"):
+            return False
+        available = thread.get("canAcceptDirectInput")
+        if available is None:
+            return None  # Older daemons still require the full writer check.
+        if available is not True or not self.thread_id:
+            return False
+        self._direct_input_binding = (self._generation, self.thread_id)
+        return True
+
+    async def read_shared_input_ready(self, thread_id: str) -> bool | None:
+        """Check the existing binding, without resuming, loading turns or sending input."""
+        if self.thread_id != thread_id:
+            return False
+        if not self.daemon_process_generation_current:
+            self._invalidate_direct_input()
+            return False
+        generation = self._generation
+        revision = self._direct_input_revision
+        try:
+            response = await self._request("thread/read", {
+                "threadId": thread_id, "includeTurns": False,
+            })
+        except (Exception, asyncio.CancelledError) as exc:
+            if (self._generation == generation and self.thread_id == thread_id
+                    and revision == self._direct_input_revision):
+                self._invalidate_direct_input()
+                if (isinstance(exc, CodexAppServerError) and exc.code == -32600
+                        and isinstance(exc.error, dict)
+                        and exc.error.get("message") == f"thread not loaded: {thread_id}"
+                        and self.daemon_process_generation_current):
+                    raise CodexSharedThreadNotLoaded from exc
+            raise
+        if (self._generation != generation or self.thread_id != thread_id
+                or revision != self._direct_input_revision):
+            return False
+        if not self.daemon_process_generation_current:
+            self._invalidate_direct_input()
+            return False
+        thread = response.get("thread") if isinstance(response, dict) else None
+        ready = self._observe_direct_input(thread)
+        if (isinstance(thread, dict) and thread.get("id") == thread_id
+                and isinstance(thread.get("status"), dict)
+                and thread["status"].get("type") == "notLoaded"):
+            raise CodexSharedThreadNotLoaded
+        return ready
 
     @property
     def shared_daemon_affinity(self) -> bool:
@@ -2553,6 +2625,8 @@ class CodexHandle:
                 bound_thread_id = self.thread_id
             if not self.thread_id:
                 raise RuntimeError("codex app-server did not return a thread id")
+            if self.using_daemon_proxy and isinstance(res, dict):
+                self._observe_direct_input(res.get("thread"))
             if http_only_fork:
                 await self._restore_http_provider_state(strict=True)
             if isinstance(res, dict):
@@ -7654,6 +7728,8 @@ class CodexHandle:
             status = params.get("status")
             if params.get("threadId") == self.thread_id and isinstance(status, dict):
                 self.last_thread_status = _copy_thread_status(status)
+                if self.last_thread_status["type"] in {"notLoaded", "systemError"}:
+                    self._invalidate_direct_input()
         elif method == "account/rateLimits/updated":
             snapshot = (m.get("params") or {}).get("rateLimits")
             if isinstance(snapshot, dict):

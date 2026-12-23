@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Collection, Literal, Mapping
@@ -25,6 +24,7 @@ from cc_remote.wrapper.process_scan import (
     _process_cmdline,
     _process_start_ticks,
     _process_stat,
+    darwin_process_cwd,
     darwin_process_snapshot,
     process_command_environment_value,
     process_command,
@@ -71,6 +71,19 @@ _FORK_COPY_TASK_NOTICE = re.compile(
 _MAX_DARWIN_CLAUDE_CANDIDATES = 256
 
 
+def _process_cwd(identity: ProcessIdentity, proc_root: str) -> str | None:
+    if sys.platform == "darwin" and proc_root == "/proc":
+        return darwin_process_cwd(identity)
+    proc = Path(proc_root) / str(identity.pid)
+    try:
+        cwd = os.readlink(proc / "cwd")
+    except OSError:
+        return None
+    if not os.path.isabs(cwd) or _process_start_ticks(proc) != identity.start_ticks:
+        return None
+    return os.path.realpath(cwd)
+
+
 def _profile_scoped_process(
     identity: ProcessIdentity,
     args: tuple[bytes, ...],
@@ -78,7 +91,6 @@ def _profile_scoped_process(
     *,
     config_dirs: Mapping[str, str] | None,
     default_config_dir: str | None,
-    process_cwd: str | None,
     proc_root: str = "/proc",
 ) -> tuple[bool, tuple[bytes, ...], set[str], str | None]:
     """Bind one exact Claude CLI process to one config-root namespace.
@@ -106,6 +118,7 @@ def _profile_scoped_process(
     ):
         return False, exact_args, set(), None
     if not os.path.isabs(raw_root):
+        process_cwd = _process_cwd(identity, proc_root)
         if not process_cwd:
             return False, exact_args, set(), None
         raw_root = os.path.join(process_cwd, raw_root)
@@ -369,42 +382,6 @@ def _is_descendant(
     return False
 
 
-def _darwin_process_cwds(
-    pids: Collection[int],
-) -> tuple[dict[int, str], bool]:
-    if not pids:
-        return {}, True
-    try:
-        completed = subprocess.run(
-            [
-                "/usr/sbin/lsof", "-n", "-P", "-w", "-a",
-                "-p", ",".join(str(pid) for pid in sorted(pids)),
-                "-d", "cwd", "-Fpn",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}, False
-    if completed.returncode not in (0, 1):
-        return {}, False
-    result: dict[int, str] = {}
-    pid: int | None = None
-    for line in completed.stdout.splitlines():
-        if not line:
-            continue
-        if line[0] == "p":
-            try:
-                pid = int(line[1:])
-            except ValueError:
-                return {}, False
-        elif line[0] == "n" and pid is not None:
-            result[pid] = os.path.realpath(line[1:])
-    return result, True
-
-
 def _darwin_claude_session_holders(
     paths: Mapping[str, str],
     cwds: Mapping[str, str],
@@ -421,7 +398,7 @@ def _darwin_claude_session_holders(
     holders = {sid: set() for sid in paths}
     snapshot, complete = darwin_process_snapshot()
     if not complete:
-        return HolderScan(holders, False)
+        return HolderScan(holders, False, failure_stage="process_snapshot")
     roots = set(config_dirs.values()) if config_dirs is not None else set()
     if default_config_dir:
         roots.add(default_config_dir)
@@ -452,8 +429,9 @@ def _darwin_claude_session_holders(
     if len(candidates) > _MAX_DARWIN_CLAUDE_CANDIDATES:
         return HolderScan(holders, False)
 
-    process_cwds, cwd_scan_complete = _darwin_process_cwds(
-        [info[0].pid for info in candidates])
+    # Unknown profile or incomplete PID inventory affects every account. Once
+    # a CLI's config root is known, restrict uncertainty to that namespace.
+    incomplete: set[str] = set()
     cwd_sids: dict[str, set[str]] = {}
     for sid in paths:
         cwd = cwds.get(sid)
@@ -464,7 +442,6 @@ def _darwin_claude_session_holders(
     seen_continue: set[ProcessIdentity] = set()
 
     for identity, _parent_pid, _tty_nr, snapshot_args in candidates:
-        process_cwd = process_cwds.get(identity.pid)
         account_complete, args, account_sids, config_root = (
             _profile_scoped_process(
                 identity,
@@ -472,7 +449,6 @@ def _darwin_claude_session_holders(
                 paths,
                 config_dirs=config_dirs,
                 default_config_dir=default_config_dir,
-                process_cwd=process_cwd,
             )
         )
         if not account_complete:
@@ -484,7 +460,7 @@ def _darwin_claude_session_holders(
             account_sids, native_session_ids)
         registered, native_sid = registered_session(identity, config_root)
         if not registered:
-            complete = False
+            incomplete.update(account_sids)
             continue
         if native_sid is not None:
             # The CLI can /resume a different session without changing argv.
@@ -503,11 +479,9 @@ def _darwin_claude_session_holders(
             if bound_sid is None:
                 bound_sid = continue_candidates.get(identity)
             if bound_sid is None:
-                if process_cwd is None or not cwd_scan_complete:
-                    complete = False
-                    continue
-                if continue_resolver is None:
-                    complete = False
+                process_cwd = darwin_process_cwd(identity)
+                if process_cwd is None or continue_resolver is None:
+                    incomplete.update(account_sids)
                     continue
                 try:
                     bound_sid = _resolve_continue_target(
@@ -517,19 +491,19 @@ def _darwin_claude_session_holders(
                         profile_scoped=config_dirs is not None,
                     )
                 except Exception:
-                    complete = False
+                    incomplete.update(account_sids)
                     continue
                 if bound_sid is None:
-                    complete = False
+                    incomplete.update(account_sids)
                     continue
                 continue_candidates[identity] = bound_sid
             if bound_sid in account_sids:
                 continue_bindings[identity] = bound_sid
                 matched.add(bound_sid)
         elif not matched and not has_explicit_session:
+            process_cwd = darwin_process_cwd(identity)
             if process_cwd is None:
-                if not cwd_scan_complete or process_identity(identity.pid) == identity:
-                    complete = False
+                incomplete.update(account_sids)
                 continue
             cwd_matches = set(cwd_sids.get(process_cwd, ())).intersection(
                 account_sids)
@@ -539,22 +513,27 @@ def _darwin_claude_session_holders(
         if not matched:
             if (missing_cwds.intersection(account_sids)
                     and not has_explicit_session):
-                complete = False
+                incomplete.update(missing_cwds.intersection(account_sids))
             continue
         if process_identity(identity.pid) != identity:
             continue_bindings.pop(identity, None)
             continue_candidates.pop(identity, None)
-            complete = False
+            incomplete.update(account_sids)
             continue
         for sid in matched:
             holders[sid].add(identity)
 
-    if complete:
+    if complete and not incomplete:
         for identity in set(continue_bindings).difference(seen_continue):
             continue_bindings.pop(identity, None)
         for identity in set(continue_candidates).difference(seen_continue):
             continue_candidates.pop(identity, None)
-    return HolderScan(holders, complete)
+    return HolderScan(
+        holders, complete and not incomplete,
+        incomplete_sids=incomplete if complete else set(paths),
+        failure_stage="process_profile" if not complete else (
+            "session_binding" if incomplete else None),
+    )
 
 
 def claude_session_holders(
@@ -618,6 +597,9 @@ def claude_session_holders(
         sid for sids in cwd_sids.values() for sid in sids)
     seen_continue: set[ProcessIdentity] = set()
 
+    # Unknown identity/account affects the entire inventory. Once an absolute
+    # config root is known, a missing session binding affects only that root.
+    incomplete: set[str] = set()
     complete = True
     try:
         processes = (entry for entry in root.iterdir() if entry.name.isdigit())
@@ -643,15 +625,6 @@ def claude_session_holders(
                     proc_root=root, owned_roots=owned_roots):
                 continue
             identity = ProcessIdentity(int(proc_dir.name), start_ticks)
-            process_cwd: str | None = None
-            if config_dirs is not None:
-                try:
-                    process_cwd = os.path.realpath(
-                        os.readlink(proc_dir / "cwd"))
-                except OSError:
-                    if _process_start_ticks(proc_dir) == start_ticks:
-                        complete = False
-                    continue
             account_complete, args, account_sids, config_root = (
                 _profile_scoped_process(
                     identity,
@@ -659,7 +632,6 @@ def claude_session_holders(
                     paths,
                     config_dirs=config_dirs,
                     default_config_dir=default_config_dir,
-                    process_cwd=process_cwd,
                     proc_root=proc_root,
                 )
             )
@@ -673,7 +645,7 @@ def claude_session_holders(
             registered, native_sid = registered_session(
                 identity, config_root, proc_root=proc_root)
             if not registered:
-                complete = False
+                incomplete.update(account_sids)
                 continue
             if native_sid is not None:
                 sid = sid_by_arg.get(native_sid.encode())
@@ -695,19 +667,12 @@ def claude_session_holders(
                     if identity in candidates:
                         bound_sid = candidates[identity]
                     else:
-                        if process_cwd is None:
-                            try:
-                                process_cwd = os.path.realpath(
-                                    os.readlink(proc_dir / "cwd"))
-                            except OSError:
-                                if _process_start_ticks(proc_dir) == start_ticks:
-                                    complete = False
-                                continue
-                        if continue_resolver is None:
+                        process_cwd = _process_cwd(identity, proc_root)
+                        if process_cwd is None or continue_resolver is None:
                             # The watched subset cannot prove Claude's cwd-global
                             # "latest" target. Treat missing catalog authority as
                             # incomplete, never as the sole watched sid.
-                            complete = False
+                            incomplete.update(account_sids)
                             continue
                         try:
                             bound_sid = _resolve_continue_target(
@@ -717,14 +682,14 @@ def claude_session_holders(
                                 profile_scoped=config_dirs is not None,
                             )
                         except Exception:
-                            complete = False
+                            incomplete.update(account_sids)
                             continue
                         if bound_sid is None:
                             # A live `-c` process should have selected a native
                             # session. An empty/racing catalog is not proof that
                             # it owns none of the watched sessions; retry on the
                             # next scan while remaining fail-closed now.
-                            complete = False
+                            incomplete.update(account_sids)
                             continue
                         # Cache the native startup selection even before Remote
                         # watches it, but do not call that an ownership binding.
@@ -735,21 +700,17 @@ def claude_session_holders(
                     matched.add(bound_sid)
             if (not matched and not has_explicit_session
                     and not continue_command):
+                process_cwd = _process_cwd(identity, proc_root)
                 if process_cwd is None:
-                    try:
-                        process_cwd = os.path.realpath(
-                            os.readlink(proc_dir / "cwd"))
-                    except OSError:
-                        if _process_start_ticks(proc_dir) == start_ticks:
-                            complete = False
-                        continue
+                    incomplete.update(account_sids)
+                    continue
                 cwd_matches = set(cwd_sids.get(
                     process_cwd, ())).intersection(account_sids)
                 if len(cwd_matches) == 1:
                     matched.update(cwd_matches)
             if not matched:
-                if missing_cwds.intersection(account_sids):
-                    complete = False
+                if not has_explicit_session and not continue_command:
+                    incomplete.update(missing_cwds.intersection(account_sids))
                 continue
             if _process_start_ticks(proc_dir) != start_ticks:
                 bindings.pop(identity, None)
@@ -759,9 +720,14 @@ def claude_session_holders(
                 holders[sid].add(identity)
     except OSError:
         return HolderScan(holders, False)
-    if complete:
+    if complete and not incomplete:
         for identity in set(bindings).difference(seen_continue):
             bindings.pop(identity, None)
         for identity in set(candidates).difference(seen_continue):
             candidates.pop(identity, None)
-    return HolderScan(holders, complete)
+    return HolderScan(
+        holders, complete and not incomplete,
+        incomplete_sids=incomplete if complete else set(paths),
+        failure_stage="process_profile" if not complete else (
+            "session_binding" if incomplete else None),
+    )

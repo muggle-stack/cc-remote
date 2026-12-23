@@ -9,6 +9,7 @@ export type TerminalControlTone =
 
 export interface ControlPresentation {
   locked: boolean;
+  checkingOwnership?: boolean;
   pending: boolean;
   disconnected: boolean;
   title: string;
@@ -77,6 +78,24 @@ export function presentSessionControl(control: SessionControl): ControlPresentat
     tone: toneFor(control, disconnected),
     remote: writeLabel(control, disconnected),
   } as const;
+
+  // Older wrappers also used external_cli for an inconclusive Codex scan.
+  // Neither that mode nor a previously seen holder proves a terminal is live.
+  if (control.write_state === "read_only" && !control.can_takeover
+      && (control.control_mode === "codex_shared" || control.control_mode === "remote"
+        || control.control_mode === "external_cli")
+      && (reason?.startsWith("Claude 正在确认会话状态")
+        || reason?.startsWith("Codex 正在确认会话状态")
+        || reason?.startsWith("Codex 进程归属暂不可确认"))) {
+    return {
+      ...base, checkingOwnership: true,
+      title: "正在确认会话状态",
+      detail: "暂时无法确认哪些程序在使用这个会话。系统会自动复查，恢复后请手动发送。",
+      placeholder: "正在确认会话状态，暂时只读…",
+      connection: reason.startsWith("Claude") ? "Claude 会话" : "Codex 会话",
+      backend: "检查中", terminal: "未确认",
+    };
+  }
 
   if (disconnected) {
     return {
