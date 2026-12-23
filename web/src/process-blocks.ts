@@ -64,7 +64,7 @@ export function displayActiveTurnOwnerId(
   return acceptancePending ?? liveOwnerTurnId ?? null;
 }
 
-export function processBlocks(blocks: Block[]): Block[] {
+export function processBlocks(blocks: Block[], includeQuestion?: (id: string) => boolean): Block[] {
   const dedicatedAgents = new Set(blocks.flatMap((block) => (
     block.kind === "process" && block.processKind === "agent" && block.parent_id
       ? [block.parent_id] : []
@@ -76,7 +76,7 @@ export function processBlocks(blocks: Block[]): Block[] {
       // Native async notices can carry phase=final_answer while the task keeps
       // running. Only structured questions need a separate response card.
       return block.text.length > 0
-        && (block.delivery === "async" ? !block.questions?.length
+        && (block.delivery === "async" ? !block.questions?.length || includeQuestion?.(block.message_id)
           : block.channel === "thinking" || block.channel === "commentary");
     }
     // Keep ToolUse in reducer state for result correlation and older peers,
@@ -135,8 +135,9 @@ function presentBrowserCompletion(block: TextBlock): TextBlock | ProcessBlock | 
 export function presentableProcessBlocks(
   blocks: Block[],
   engine: Engine,
+  includeQuestion?: (id: string) => boolean,
 ): Block[] {
-  const items = processBlocks(blocks);
+  const items = processBlocks(blocks, includeQuestion);
   if (engine !== "codex") return items;
   const visible: Block[] = [];
   for (const block of items) {

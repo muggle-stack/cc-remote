@@ -1,4 +1,5 @@
 import type { ClaudeQuestionSummary, Engine } from "../protocol";
+import { supportsProcessStyle } from "../appearance";
 import { claudeQuestions, type QuestionRecord } from "../claude-question-history";
 import { QuestionIcon, QuestionRow, type QuestionTarget } from "./ClaudeQuestion";
 import {
@@ -34,7 +35,8 @@ import { HistoryUserImage } from "./HistoryUserImage";
 import { ToolGroup } from "./ToolGroup";
 import type { SessionMessageToolContext } from "../session-messages";
 import { ToolInput, ToolOutput } from "./LazyToolDetails";
-import { DshCommandDetails } from "./DshToolDetails";
+import { DshCommandDetails, ProcessCopyButton } from "./DshToolDetails";
+import { isCodexTaskReceipt } from "../process-blocks";
 import { displayCommand } from "../tool-command";
 import { readableToolInput } from "../tool-details";
 import {
@@ -454,7 +456,29 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
 }) {
-  const compact = groupedEngine === "claude";
+  const compact = supportsProcessStyle(groupedEngine);
+  if (groupedEngine === "codex" && isCodexTaskReceipt(block)) {
+    // Task callbacks contain a status label and plain output, not command parameters.
+    const timeout = block.status === "failed" && block.summary === "任务超时";
+    const label = <>
+      <DshActivityLabel icon="layers" title={block.title} showChevron={false}
+        status={timeout ? undefined : block.status} />
+      {timeout && <span className="dsh-activity-error">超时</span>}
+      {block.status === "succeeded" && <span className="dsh-activity-outcome">已完成</span>}
+    </>;
+    const output = block.detail || block.output;
+    if (!output) return <div className="dsh-process-row">{label}</div>;
+    return <ProcessDisclosure className="dsh-process-row codex-task-result" summary={label} unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
+      <div className="dsh-row-body">
+        <div className="dsh-command dsh-command-line" data-status={block.status}>
+          <pre className="dsh-command-output">{output}{block.truncated && "\n…（输出已截断）"}</pre>
+          <ProcessCopyButton text={output} label="复制任务输出" icon />
+        </div>
+      </div>
+    </ProcessDisclosure>;
+  }
   if (!groupedEngine && block.processKind === "compaction" && !block.done && block.status === "running") {
     return (
       <div className="process-activity process-compaction-running" role="status">
@@ -519,7 +543,8 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   const icon = compactCommand ? "term" : semanticIcon ?? PROCESS_IC[block.processKind];
   const inlineSummary = groupedEngine && block.processKind === "command" && !block.summary?.includes("\n");
   const omitInput = [...(block.command ? ["command", "cmd"] : []), ...(block.cwd ? ["cwd", "workdir"] : [])];
-  const hasBody = !!((!inlineSummary && block.summary) || block.detail || block.output || block.diff
+  const summaryInLabel = groupedEngine === "codex" && (inlineAgent || block.processKind === "compaction");
+  const hasBody = !!((!inlineSummary && !summaryInLabel && block.summary) || block.detail || block.output || block.diff
     || block.progress || block.explanation || block.command || block.cwd
     || block.plan?.length || block.exit_code != null || block.duration_ms != null
     || (compact && !filePaths.length && !imageView
@@ -541,12 +566,14 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
       {block.command && (compactCommand
         ? <DshCommandDetails command={block.command} status={block.status}
           output={block.output ?? undefined} truncated={block.truncated} exitCode={block.exit_code}
-          claudeLabel={block.tool && block.tool.toLowerCase() !== "bash" ? "命令" : "Bash"} />
+          claudeLabel={groupedEngine === "codex" ? "终端" : block.tool && block.tool.toLowerCase() !== "bash" ? "命令" : "Bash"} />
         : <pre className="tool-pre process-command">$ {displayCommand(block.command)}</pre>)}
       {block.cwd && <div className="process-meta">{block.cwd}</div>}
-      {block.summary && !imageView && !(compactCommand && block.summary.trim() === block.title.trim())
+      {block.summary && !summaryInLabel && !imageView && !(compactCommand && block.summary.trim() === block.title.trim())
         && <div className="process-copy">{block.summary}</div>}
-      {block.detail && <ToolOutput output={block.detail} label={inlineAgent ? "消息" : "详情"} />}
+      {block.detail && (groupedEngine === "codex" && inlineAgent
+        ? <div className="process-copy">{block.detail}</div>
+        : <ToolOutput output={block.detail} label={inlineAgent ? "消息" : "详情"} />)}
       {onOpenFile && filePaths.map((filePath) => (
         <button key={filePath} type="button" className="process-file-link"
           onClick={() => onOpenFile(filePath)}>
@@ -569,7 +596,7 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
       )}
       {block.output && !compactCommand && <ToolOutput output={block.output} truncated={block.truncated} />}
       {block.diff && <pre className="tool-pre tool-diff">{block.diff}</pre>}
-      {(block.exit_code != null || block.duration_ms != null) && (
+      {!(groupedEngine === "codex" && compactCommand) && (block.exit_code != null || block.duration_ms != null) && (
         <div className="tool-meta">
           {block.exit_code != null && <span>exit {block.exit_code}</span>}
           {block.duration_ms != null && <span>{durationLabel(block.duration_ms)}</span>}
@@ -685,7 +712,7 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
         onOpenChange={(open) => onItemOpenChange?.(key, open)}
         onInteractionStart={onInteractionStart}
         onInteractionEnd={onInteractionEnd}
-        summary={grouped ? <DshActivityLabel icon="analysis" title="思考" showChevron={engine !== "claude"}
+        summary={grouped ? <DshActivityLabel icon="analysis" title="思考" showChevron={engine === "dsh"}
           summary={engine === "dsh" ? dshThinkingPreview(content, text.done) : undefined} /> : <><Icon name="spark" size={14} />
           <span className="process-item-title">思考</span>
           <Icon name="chev" size={13} /></>}>
@@ -718,13 +745,15 @@ function displayTimelineRows(items: Block[], engine: Engine, grouped: boolean, c
     chunk = [];
   };
   for (const block of items) {
-    if (block.kind !== "tool" || !calls.has(block.tool_use_id)) {
+    const id = block.kind === "tool" ? block.tool_use_id
+      : block.kind === "text" && block.delivery === "async" ? "async/" + block.message_id : undefined;
+    if (!id || !calls.has(id)) {
       chunk.push(block);
       continue;
     }
     flush();
-    for (const entry of remaining.get(block.tool_use_id) ?? []) result.push({ kind: "question", entry });
-    remaining.delete(block.tool_use_id);
+    for (const entry of remaining.get(id) ?? []) result.push({ kind: "question", entry });
+    remaining.delete(id);
   }
   flush();
   // A paged process can exclude a call from the current detail window.
@@ -828,13 +857,14 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onPreviewHistoryImage,
   externalPlanItemId,
   sessionMessages, sessionLink, onOpenSession,
-  lastCommentary, questionSummaries, questionTarget, onQuestionReveal,
+  lastCommentary, questionSummaries, asyncCalls, questionTarget, onQuestionReveal,
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
   autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onOpenAgent }: {
   blocks: Block[];
   lastCommentary?: string | null;
   questionSummaries?: ClaudeQuestionSummary[] | null;
+  asyncCalls?: Map<string, QuestionRecord[]>;
   questionTarget?: QuestionTarget;
   onQuestionReveal?: (element: HTMLElement) => void;
   done: boolean;
@@ -896,7 +926,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
   const { grouped, keepReplies } = useProcessAppearance(engine);
-  const compact = grouped && engine === "claude";
+  const compact = grouped && supportsProcessStyle(engine);
   const groupedLive = grouped && !done && !foregroundPaused;
   const hideHeader = groupedLive && !compact;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
@@ -904,7 +934,10 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // Keep actionable commentary, plans, hook failures and tools, but suppress
   // synthetic reasoning and successful hook plumbing so consecutive tool calls
   // collapse into one useful group.
-  const projectedItems = presentableProcessBlocks(blocks, engine);
+  // Keep answering in the native dialog. Show its read-only receipt at
+  // the same position as the original message in the process.
+  const projectedItems = presentableProcessBlocks(blocks, engine,
+    asyncCalls?.size ? id => asyncCalls.has("async/" + id) : undefined);
   const needsAuthoritativeDetail = deferredCount > 0 || detailPending;
   // Summary History may include bounded lifecycle/tool shells so the header can
   // report that work exists, but their inputs and outputs are intentionally
@@ -963,7 +996,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const interaction = useProcessInteraction(onInteractionStart, onInteractionEnd);
 
   useLayoutEffect(() => {
-    // Claude compact mode closes once at the terminal boundary, even if
+    // Compact mode closes once at the terminal boundary, even if
     // the user inspected live steps. Never close a reopened history row.
     const justFinished = compact && done && !wasDone.current;
     wasDone.current = done;
@@ -1005,7 +1038,10 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   }, [open, needsAuthoritativeDetail, detailLoading, detailError, localDetailError,
     onLoadDetail, detailKey, detailRevision]);
 
-  const questionCalls = engine === "claude" ? claudeQuestions(timelineItems, questionSummaries, done) : undefined;
+  const questionCalls = supportsProcessStyle(engine) ? claudeQuestions(timelineItems, questionSummaries, done) : undefined;
+  if (questionCalls && asyncCalls) {
+    for (const [id, entries] of asyncCalls) questionCalls.set(id, entries);
+  }
   const questions = questionCalls ? [...questionCalls.values()].flat() : [];
   const [localTarget, setLocalTarget] = useState<QuestionTarget>();
   const reveal = questionTarget ?? localTarget;
@@ -1032,7 +1068,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
   const displayRows = open ? displayTimelineRows(timelineItems, engine, grouped, questionCalls) : [];
-  const classic = engine === "claude" && !grouped;
+  const classic = supportsProcessStyle(engine) && !grouped;
   const separateCount = classic && !!questions.length;
   // Virtual remounts restore the reader's choice. Finishing a live turn and
   // explicitly folding the process both start a fresh summary view.
@@ -1185,7 +1221,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   return (
     <section data-process-detail-root data-process-detail-key={detailAnchorKey}
       data-process-auto-collapsed={!open && autoCollapsed || undefined}
-      className={`turn-process${grouped ? " dsh-process" : ""}${open ? " open" : ""}`}>
+      className={`turn-process${grouped ? " dsh-process" : ""}${compact && engine === "codex" ? " codex-process" : ""}${open ? " open" : ""}`}>
       <div className={"turn-process-controls" + (classic ? " traditional-head" : "")}>
         {compactInterrupted && !showOuterDisclosure && processLabel}
         {!hideHeader && showOuterDisclosure && <button type="button" className="turn-process-head"
@@ -1218,7 +1254,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             <span className="plan-progress-trigger" aria-hidden="true" />
           </span>
         }>
-          <PlanProgressPopover block={inlinePlanBlock}
+          <PlanProgressPopover block={inlinePlanBlock} showProgress={compact && engine === "codex"}
             openOverride={itemOpen?.(`plan:${inlinePlanBlock.item_id}`)}
             onOpenChange={(next) => onItemOpenChange?.(
               `plan:${inlinePlanBlock.item_id}`, next)}
@@ -1269,7 +1305,9 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
         {displayRows.map((row, rowIndex) => {
           if (row.kind === "question") {
             const key = "question:" + row.entry.key;
-            const loading = needsAuthoritativeDetail && !visibleDetailError && !!onLoadDetail;
+            // Native async messages already contain the complete options.
+            const loading = !asyncCalls?.has(row.entry.toolId)
+              && needsAuthoritativeDetail && !visibleDetailError && !!onLoadDetail;
             return <QuestionRow entry={row.entry} key={key}
               openOverride={itemOpen?.(key)}
               onOpenChange={value => onItemOpenChange?.(key, value)}
@@ -1286,12 +1324,15 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               }} />;
           }
           if (row.kind !== "activity") return renderRow(row);
+          const only = compact && row.rows.length === 1 ? row.rows[0] : undefined;
+          if (engine === "codex" && only?.kind === "tools" && only.tools.length === 1) {
+            return <div key={row.key} className="dsh-activity-body solo-tool">{renderRow(only)}</div>;
+          }
           const next = displayRows[rowIndex + 1];
           const task = compact && next?.kind === "item" && next.block.kind === "process"
             && next.block.processKind === "task" ? next.block : undefined;
           const { label, icon, busy, outcome, thoughtCount } = dshActivitySummary(row.rows, processActive, engine, task);
           const key = activityKey(row);
-          const only = compact && row.rows.length === 1 ? row.rows[0] : undefined;
           const singleThought = only?.kind === "item" && only.block.kind === "text"
             && only.block.channel === "thinking" ? only.block : null;
           return <ProcessDisclosure key={key} className="dsh-activity" unmountOnClose
@@ -1299,7 +1340,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             onOpenChange={next => onItemOpenChange?.(key, next)}
             onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
             summary={<>
-              <DshActivityLabel icon={icon} title={label} showChevron={engine !== "claude"}
+              <DshActivityLabel icon={icon} title={label} showChevron={engine === "dsh"}
                 status={busy ? "running" : undefined} />
               {outcome === "failed" ? <span className="dsh-activity-error">有错误</span> : <DshOutcome status={outcome} />}
               {engine === "claude" && icon !== "analysis" && thoughtCount > 0 &&

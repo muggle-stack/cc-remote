@@ -41,7 +41,7 @@ import {
   TOUCH_RAIL, TurnNavigator, type TurnNavigatorHandle, type TurnNavigatorProps,
 } from "./TurnNavigator";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
-import { questionsByResponse } from "../claude-question-history";
+import { asyncQuestionRows, questionsByResponse } from "../claude-question-history";
 import { claudeProcessPages } from "../claude-process-pages";
 import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
@@ -116,6 +116,7 @@ import { mergeDetailWithLiveTail } from "../history-merge";
 import { presentAsyncQuestionReplies } from "../async-question-presentation";
 import { bookmarkedReadingNode, captureReadingBookmark, captureReadingPosition, readingPositionDelta, type ReadingPosition } from "../reading-position";
 import type { ChatReadingState } from "../chat-reading-memory";
+import { supportsProcessStyle } from "../appearance";
 import { useProcessAppearance } from "../process-appearance";
 import type { DshApiClient } from "../dsh-api";
 import { DshRecommendation } from "./DshRecommendations";
@@ -404,7 +405,8 @@ type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
 // A cursor counts as scroll room even on a short page. At a real edge,
 // let the browser scroll the thread and track its reading position.
 function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
-  const selector = ".dsh-command-output, .dsh-activity-body, .claude-process-viewport";
+  const selector = ".dsh-command-output, .dsh-activity-body, .claude-process-viewport, "
+    + ".codex-process .codex-patch, .claude-process-viewport .tool-pre";
   let body = target instanceof Element ? target.closest(selector) : null;
   while (body) {
     const end = body.scrollHeight - body.clientHeight;
@@ -4198,14 +4200,16 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               </div>
             );
             const lastContinuation = narrative.continuations.at(-1);
-            const questionGroups = engine === "claude" && lastContinuation && t.claudeQuestions?.length
+            const questionGroups = supportsProcessStyle(engine) && lastContinuation && t.claudeQuestions?.length
               ? questionsByResponse(t, narrative.original, narrative.continuations) : undefined;
+            const compact = grouped && supportsProcessStyle(engine);
             const terminalContinuation = engine === "claude"
-              ? continuationTerminalOwner(t, narrative.continuations) : undefined;
-            // The compact Claude timeline owns the interruption, even if the
+              ? continuationTerminalOwner(t, narrative.continuations)
+              : compact && engine === "codex" ? lastContinuation : undefined;
+            // The compact timeline owns the interruption, even if the
             // user stopped before the first process event arrived.
             const interrupted = t.done && t.interrupted && !t.error;
-            const compactInterrupted = interrupted && engine === "claude" && grouped;
+            const compactInterrupted = interrupted && compact;
             const originalProcessItems = presentableProcessBlocks(
               narrative.original, engine);
             const enclosingTaskActive = activeTurnId === t.id;
@@ -4254,7 +4258,12 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 : finalBlocks.length > 0 ? "answering" : "waiting";
             const originalProcessSummary = engine === "claude"
               ? t.responseProcesses?.find(row => !row.background) : undefined;
-            const showProcessTimeline = originalProcessItems.length > 0
+            // A background callback can ask a new question in the same turn.
+            // Use the same message boundaries as its visible answer.
+            const originalAsync = engine === "codex" ? asyncQuestionRows(t, supplemental, narrative.original) : undefined;
+            const hasOriginalQuestions = !!originalAsync?.size || !!(questionGroups
+              ? questionGroups.get(undefined)?.length : t.claudeQuestions?.length);
+            const showProcessTimeline = originalProcessItems.length > 0 || hasOriginalQuestions
               || (originalProcessSummary ? originalProcessSummary.itemCount > 0
                 : processDetailState === "present");
             // Unknown native summaries don't prove that there is anything to
@@ -4330,10 +4339,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 : !hasDeferredContent && canReadNewerDetail
                   ? [t.detailNewerCursor, "newer"] as const
                   : [undefined, "initial"] as const;
-            // A bounded Claude read keeps detailLoaded false until the oldest
+            // A bounded detail read keeps detailLoaded false until the oldest
             // page arrives. Reopening/remounting must use its cursor instead of
             // requesting page one again. Cached previews have no segments.
-            const hasProcessPage = t.detailLoaded || (engine === "claude" && t.done
+            const hasProcessPage = t.detailLoaded || (supportsProcessStyle(engine) && t.done
               && t.detailRestoreIncomplete && !t.detailRestorePending
               && canReadOlderDetail && !!t.detailProjection?.segments.length);
             const deferredProcessCount = (!hasProcessPage || !!t.detailLoading)
@@ -4344,17 +4353,19 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               : 0;
             const renderProcess = (segment?: AssistantContinuation, group?: GeminiProcessGroup) => {
               if (!segment && engine === "codex" && lastContinuation
-                  && originalProcessItems.length === 0) return null;
+                  && originalProcessItems.length === 0 && !hasOriginalQuestions) return null;
               // Deferred counts describe the whole native turn. A continuation
               // containing only an answer has no process disclosure of its own;
               // borrowing the parent's count creates an empty "1 item" row.
               const processSummary = segment?.processSummary ?? (!segment ? originalProcessSummary : undefined);
               const blocks = group?.blocks ?? segment?.blocks ?? narrative.original;
               const segmentProcessItems = presentableProcessBlocks(blocks, engine);
+              const asyncCalls = segment && engine === "codex" ? asyncQuestionRows(t, supplemental, blocks) : originalAsync;
+              const summaries = questionGroups ? questionGroups.get(segment) : t.claudeQuestions;
               const ownsTerminal = group ? group === geminiGroups.at(-1)
-                : engine !== "claude" || segment === terminalContinuation;
+                : (engine !== "claude" && !compact) || segment === terminalContinuation;
               if (segment && segmentProcessItems.length === 0 && !processSummary?.itemCount
-                  && !(compactInterrupted && ownsTerminal)) {
+                  && !asyncCalls?.size && !summaries?.length && !(compactInterrupted && ownsTerminal)) {
                 return null;
               }
               const segmentDetailError = processDetailError ?? (
@@ -4372,7 +4383,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 return stamp == null ? latest : Math.max(latest ?? 0, stamp);
               }, undefined) : undefined;
               const allowsPagination = !segment || engine === "codex" || !!processSummary;
-              const compact = engine === "claude" && grouped;
               const anchorKey = compact ? processSummary?.id : group?.id;
               const hasWindow = !t.detailRestorePending && !!t.detailProjection?.segments.length;
               const pages = compact && allowsPagination && (hasProcessPage || hasWindow) && onLoadDetail
@@ -4380,13 +4390,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               const completeResponse = pages && hasUnreadDetailPages && !pages.older && !pages.newer;
               const processDone = segment ? !continuing : t.done || !!lastContinuation;
               // A live choice survives virtualization, but never pins the completed process.
-              const liveDisclosure = grouped && engine === "claude" && !processDone;
+              const liveDisclosure = compact && !processDone;
               const outerKey = disclosureKey + (liveDisclosure ? "\u0000live-outer" : "\u0000outer");
               return (
               <ProcessTimeline blocks={blocks}
                 hasAnswer={segment ? segment.answers.length > 0 : narrative.answers.length > 0 || generatedImages.length > 0}
                 lastCommentary={!segment ? t.claudeLastCommentary : undefined}
-                questionSummaries={questionGroups ? questionGroups.get(segment) : t.claudeQuestions}
+                asyncCalls={asyncCalls}
+                questionSummaries={summaries}
                 questionTarget={questionTarget?.turnId === t.id ? questionTarget : undefined}
                 onQuestionReveal={revealQuestion}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}

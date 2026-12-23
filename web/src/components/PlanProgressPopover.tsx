@@ -72,7 +72,7 @@ export function PlanProgressContent({ block, detailLoading = false, onDismiss, d
 }
 
 export function PlanProgressFloatingCard({ anchorRef, block, open,
-  onOpenChange, id, detailLoading = false, compact = false, onDismiss, disabled }: {
+  onOpenChange, id, detailLoading = false, compact = false, onDismiss, disabled, minimumHeight }: {
   onDismiss?: () => void;
   disabled?: boolean;
   anchorRef: RefObject<HTMLElement | null>;
@@ -82,6 +82,7 @@ export function PlanProgressFloatingCard({ anchorRef, block, open,
   id: string;
   detailLoading?: boolean;
   compact?: boolean;
+  minimumHeight?: number;
 }) {
   const cardRef = useRef<HTMLElement>(null);
   const visible = useContext(PanelVisible);
@@ -90,6 +91,7 @@ export function PlanProgressFloatingCard({ anchorRef, block, open,
     open,
     anchorRef,
     maxWidth: block.claudePlan ? 520 : compact ? 360 : 400,
+    minimumHeight,
     maxHeight: block.claudePlan ? 560 : compact ? 440 : 500,
   });
 
@@ -128,7 +130,8 @@ export function PlanProgressFloatingCard({ anchorRef, block, open,
 }
 
 export function PlanProgressPopover({ block, openOverride, onOpenChange,
-  detailLoading = false, onNeedDetail }: {
+  detailLoading = false, onNeedDetail, showProgress }: {
+  showProgress?: boolean;
   block: ProcessBlock;
   openOverride?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -190,8 +193,9 @@ export function PlanProgressPopover({ block, openOverride, onOpenChange,
         style={{ "--plan-progress": `${presentation.progress * 3.6}deg` } as CSSProperties}>
         <Icon name={presentation.complete ? "verify" : "plan"} size={12} />
       </span>
+      {showProgress && <span><span className="plan-word">计划 </span>{presentation.progressLabel.replaceAll(" ", "")}</span>}
     </button>
-    <PlanProgressFloatingCard anchorRef={rootRef} block={block} open={open}
+    <PlanProgressFloatingCard anchorRef={rootRef} minimumHeight={showProgress ? 220 : undefined} block={block} open={open}
       onOpenChange={setOpen} id={labelId} detailLoading={detailLoading} />
   </div>;
 }

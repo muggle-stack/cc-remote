@@ -16,7 +16,7 @@
   position:relative; margin:4px 0 12px 3px; padding-left:19px;
   --rail-color:var(--dim);
 }
-.claude-process-rail[data-live=true] { --rail-color:var(--accent); }
+.claude-process-rail[data-live=true],.codex-process .claude-process-rail { --rail-color:var(--accent); }
 .claude-process-rail::before,.claude-process-rail[data-overflow]::after {
   content:""; position:absolute; left:0; width:2px; top:0; height:100%; border-radius:2px;
   background:color-mix(in srgb,var(--rail-color) 32%,transparent); pointer-events:none;
@@ -266,4 +266,56 @@
   .dsh-tool-panel .tool-raw > summary { padding:6px 12px; }
   .dsh-activity > summary, .dsh-process-row > summary, .dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary,
   .dsh-process .turn-process-head { min-height:40px; width:100%; }
+}
+
+/* Codex can place both a question count and a native plan beside the title.
+   Give the divider to their common header so it remains continuous. */
+.codex-process .turn-process-controls {
+  align-items:center; border-bottom:1px solid var(--divider); padding:0 0 7px;
+  margin:0 0 15px; min-height:37px; gap:0; flex-wrap:wrap;
+}
+.codex-process .turn-process-controls::after { display:none }
+.codex-process .turn-process-controls > :is(.turn-process-head,.qa-badge) {
+  border:0; margin:0; padding-block:0; min-height:32px; height:auto; line-height:1.5;
+}
+.codex-process .turn-process-controls:has(.plan-progress-control) .turn-process-head {
+  width:auto; flex:0 1 auto; padding-right:14px;
+}
+.codex-process .plan-progress-control { margin-left:7px }
+.codex-process .plan-progress-trigger {
+  display:flex; align-items:center; gap:6px; height:31px; width:auto; padding:0 7px; border-radius:8px;
+  font-size:12.5px; white-space:nowrap; color:var(--dim); font-variant-numeric:tabular-nums;
+}
+.codex-process .plan-progress-trigger:is(:hover,[aria-expanded=true]) { color:var(--accent-ink) }
+.codex-process .plan-progress-ring { color:var(--accent-ink); width:16px; height:16px }
+.codex-process .plan-progress-ring::before { inset:2px }
+.codex-process .plan-progress-ring > svg { display:none }
+.codex-process .dsh-activity-body.solo-tool { padding:0 }
+.codex-task-result:not([open]) > summary .dsh-activity-label { white-space:nowrap }
+.codex-task-result .dsh-command-line { grid-template-columns:minmax(0,1fr) auto; gap:10px }
+.codex-task-result .dsh-command-line[data-status="failed"] {
+  background:color-mix(in srgb,var(--bg),var(--danger) 5%);
+  border-color:color-mix(in srgb,var(--border),var(--danger) 24%);
+}
+.codex-task-result .dsh-command-output { border:0; padding:0; max-height:min(36vh,260px) }
+.codex-task-result .dsh-command-line button { display:flex; align-items:center; gap:5px; font-size:12px }
+.codex-process .codex-patch { max-height:310px; overflow-y:auto }
+.codex-process .tool-b:has(> .codex-patch) > div:has(> .tool-pre) .tool-lbl { display:none }
+.codex-process .tool-b:has(> .codex-patch) > div > .tool-pre {
+  background:var(--raised); border-radius:9px 9px 0 0; border-bottom:0; color:var(--text);
+}
+.codex-process .tool-b > div:has(> .tool-pre) + .codex-patch { border-radius:0 0 9px 9px }
+.codex-process .session-message-tool-status.sent > svg { display:none }
+.codex-process .solo-tool > .dsh-tool-panel { margin:0 }
+.codex-process .dsh-activity-body.solo-tool .tool-h { margin-left:0 }
+@media (max-width:670px) {
+  .codex-process .turn-process-controls { margin-bottom:12px }
+  .codex-process .turn-process-controls:is(:has(.qa-badge),:has(.plan-progress-control)) .turn-process-head { padding-right:7px }
+  .codex-process .turn-process-controls > :is(.qa-badge,.turn-process-head) { min-height:37px }
+  .codex-process .plan-progress-control { margin-left:2px }
+  .codex-process .plan-progress-trigger { padding:0 4px; height:37px }
+}
+@media (max-width:370px) {
+  .codex-process .plan-word { display:none }
+  .codex-process .turn-process-controls .turn-process-head { font-size:13px; gap:4px }
 }

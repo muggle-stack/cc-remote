@@ -6,7 +6,7 @@ import { QuestionIcon, type QuestionTarget } from "./ClaudeQuestion";
 import { ProcessTimeline } from "./ProcessTimeline";
 import "./ClaudeProcessPreview.css";
 
-const sample: Block[] = [
+const claudeSample: Block[] = [
   { kind: "text", channel: "thinking", message_id: "check", text: "核对模板和正文。", done: true },
   { kind: "tool", category: "file", message_id: "read", tool_use_id: "read", tool: "Read", done: true,
     input: { file_path: "src/markdown/export.ts" },
@@ -24,8 +24,29 @@ const sample: Block[] = [
     result: { content: "PASS  markdown/export.test.ts\n\nTests:  8 passed, 8 total\nTime:   0.51 s", is_error: false } },
 ];
 
-export function ClaudeProcessPreview({ appearance }: { appearance: AppearanceController }) {
-  const current = appearance.processAppearance.claudeStyle;
+const codexSample: Block[] = [
+  { kind: "tool", category: "command", message_id: "read", tool_use_id: "read", tool: "shell", done: true,
+    input: { command: "cat src/markdown/export.ts", actions: [{ type: "read", path: "src/markdown/export.ts" }] },
+    result: { content: "return [header(title), body]", is_error: false } },
+  { kind: "text", channel: "commentary", message_id: "update", text: "模板和正文各写了一次标题。", done: true },
+  { kind: "tool", category: "tool", message_id: "ask", tool_use_id: "ask", tool: "request_user_input", done: true,
+    input: { questions: [{ id: "title", question: "标题不同时，都保留吗？",
+      options: [{ label: "两个都保留" }, { label: "只保留正文首行" }] }] },
+    result: { content: JSON.stringify({ answers: { title: { answers: ["两个都保留"] } } }), is_error: false } },
+  { kind: "tool", category: "file", message_id: "edit", tool_use_id: "edit", tool: "apply_patch", done: true,
+    input: { file_paths: ["src/markdown/export.ts"] }, result: { content: "已更新导出逻辑", is_error: false } },
+  { kind: "tool", category: "command", message_id: "test", tool_use_id: "test", tool: "shell", done: true,
+    input: { command: "npm test -- export --fixtures" },
+    result: { content: "8 passed, 8 total", is_error: false, exit_code: 0 } },
+];
+
+export function ClaudeProcessPreview({ appearance, engine }: {
+  appearance: AppearanceController;
+  engine: "claude" | "codex";
+}) {
+  const codex = engine === "codex";
+  const sample = codex ? codexSample : claudeSample;
+  const current = codex ? appearance.processAppearance.codexStyle : appearance.processAppearance.claudeStyle;
   const visible = appearance.questionHeader;
   const ref = useRef<HTMLElement>(null);
   const preview = useRef<HTMLDivElement>(null);
@@ -59,7 +80,8 @@ export function ClaudeProcessPreview({ appearance }: { appearance: AppearanceCon
       </div>
     </div>
     <div className="proc-note" aria-live="polite">{current === "grouped"
-      ? "完成后只显示最终回复，展开可看进度和工具。" : "展开思考，连续的工具调用合并显示。"}</div>
+      ? "完成后只显示最终回复，展开可看进度和工具。"
+      : codex ? "按条展示进度，合并连续工具调用。" : "展开思考，连续的工具调用合并显示。"}</div>
     <div className="proc-sample" aria-label="会话效果预览" role="group">
       <div className="proc-demo-head">
         <span className="proc-demo-brand"><i><Icon name="code" size={14} /></i>Code</span>
@@ -70,7 +92,7 @@ export function ClaudeProcessPreview({ appearance }: { appearance: AppearanceCon
         <span className="proc-demo-state"><i />空闲</span>
       </div>
       <div ref={preview} className="proc-inside" tabIndex={0} aria-label="示例处理过程">
-        <ProcessTimeline key={current} blocks={sample} engine="claude" durationMs={56000} done hasAnswer totalCount={sample.length}
+        <ProcessTimeline key={current} blocks={sample} engine={engine} durationMs={56000} done hasAnswer totalCount={sample.length}
           openOverride={expanded} onOpenChange={setExpanded} questionTarget={question}
           onQuestionReveal={row => {
             setQuestion(undefined);

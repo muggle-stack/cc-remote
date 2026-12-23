@@ -1,5 +1,24 @@
 import assert from "node:assert/strict";
-import { compactSearchResult, displayCommand, readableToolInput, readableToolOutput, toolReferences } from "../src/tool-details.ts";
+import { codexSearchResult, compactSearchResult, displayCommand, readableToolInput, readableToolOutput, toolReferences } from "../src/tool-details.ts";
+
+const webAction = { query: "Markdown", action: { type: "search", queries: ["Markdown", "CommonMark"] } };
+const echo = "{query: Markdown, action: {type: search, queries: Markdown\nCommonMark}}";
+assert.deepEqual(codexSearchResult("webSearch", "web_search", webAction, echo),
+  { kind: "web", links: [], note: "Markdown\nCommonMark" });
+assert.equal(codexSearchResult("webSearch", "web_search", webAction, echo + "\nTimeout"), null);
+assert.equal(codexSearchResult("webSearch", "web_search", { query: "Markdown" }, echo), null);
+const searchAction = { type: "search", query: "renderMarkdown" };
+const sourceHit = "src/export.ts:18:renderMarkdown(title, body)";
+assert.deepEqual(codexSearchResult("search", "command", { actions: [searchAction] }, sourceHit),
+  { kind: "code", query: "renderMarkdown", files: [{ path: "src/export.ts", hits: [{ line: "18", text: "renderMarkdown(title, body)" }] }] });
+assert.deepEqual(codexSearchResult("listFiles", "command", { actions: [{ type: "listFiles" }] }, "src/export.ts"),
+  { kind: "files", paths: ["src/export.ts"] });
+for (const actions of [undefined, [null], [{ type: "read" }], [searchAction, { type: "read" }]]) {
+  assert.equal(codexSearchResult("shell", "command", { actions }, sourceHit), null);
+}
+assert.equal(codexSearchResult("search", "command", { actions: [searchAction] }, sourceHit + "\nwarning"), null);
+assert.equal(codexSearchResult("search", "mcp", { query: "renderMarkdown" }, sourceHit), null);
+assert.equal(codexSearchResult("tool_search", "tool", {}, sourceHit), null);
 
 assert.equal(displayCommand("/bin/zsh -lc 'rg -n needle src'"), "rg -n needle src");
 assert.equal(displayCommand(["/bin/bash", "-lc", "printf '%s' hello"]), "printf '%s' hello");

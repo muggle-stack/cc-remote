@@ -69,6 +69,46 @@ export type SearchResult =
   | { kind: "files"; paths: string[] }
   | { kind: "web"; links: WebHit[]; note: string };
 
+// Native webSearch reports the action itself as "output". Only simplify
+// a complete echo of those fields. Preserve real results and diagnostics.
+function codexWebAction(input: Input, text: string): SearchResult | null {
+  const { query, action } = input;
+  if (text.length > 64 * 1024 || (query != null && typeof query !== "string")) return null;
+  const fields = record(action) ? Object.entries(action) : [];
+  const rows = new Set<string>();
+  if (query) rows.add(query);
+  const echo: string[] = [];
+  for (const [key, value] of fields) {
+    if (key === "type") {
+      if (value !== "search" && value !== "openPage" && value !== "findInPage") return null;
+    } else if (key === "queries" && Array.isArray(value)) {
+      if (value.length > 64 || !value.every(v => typeof v === "string")) return null;
+      for (const v of value) rows.add(v);
+    } else if (["query", "url", "pattern"].includes(key) && typeof value === "string") {
+      rows.add(value);
+    } else if (value != null) return null;
+    echo.push(key + ": " + (Array.isArray(value) ? value.join("\n") : value ?? ""));
+  }
+  const source = action == null ? "" : "{" + echo.join(", ") + "}";
+  if (!rows.size || text !== "{query: " + (query ?? "") + ", action: " + source + "}") return null;
+  return { kind: "web", links: [], note: [...rows].join("\n") };
+}
+
+/** Interpret a shell result only when its single native action supports
+ * the whole output. Mixed pipelines, failures and truncation stay verbatim. */
+export function codexSearchResult(tool: string, category: string | undefined, input: Input, text: string) {
+  if (category === "command") {
+    const actions = input.actions;
+    if (!Array.isArray(actions) || actions.length !== 1 || !record(actions[0])) return null;
+    const action = actions[0];
+    if (action.type === "search") return compactSearchResult("Grep", { pattern: action.query }, text);
+    if (action.type === "listFiles") return compactSearchResult("Glob", {}, text);
+    return null;
+  }
+  if (category === "web_search") return codexWebAction(input, text) ?? compactSearchResult("WebSearch", input, text);
+  return compactSearchResult(tool === "tool_search" ? "ToolSearch" : tool, input, text);
+}
+
 // The tool identity, not the query (or a match inside a source file),
 // decides the format. Only replace the ordinary output if all rows fit.
 export function compactSearchResult(tool: string, input: Input, text: string): SearchResult | null {

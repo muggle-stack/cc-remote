@@ -3,6 +3,37 @@ import type { Turn } from "./domain/conversation";
 
 export interface SupplementalAnswer { question: string; answer: string }
 
+interface DesktopAnswer extends SupplementalAnswer { messageId: string; index: number }
+
+/** Desktop stores the reply as a tagged user message. Decode only a complete
+ * payload. Quoted examples, malformed rows and mixed prompts stay verbatim. */
+function desktopAnswers(prompt: string): DesktopAnswer[] | null {
+  const start = "<send_user_message_question_reply>";
+  const end = "</send_user_message_question_reply>";
+  if (!prompt.startsWith(start)) return null;
+  const value = prompt.trimEnd();
+  if (!value.endsWith(end)) return null;
+  try {
+    const rows: unknown = JSON.parse(value.slice(start.length, -end.length));
+    if (!Array.isArray(rows) || !rows.length || rows.length > 16) return null;
+    const answers: DesktopAnswer[] = [];
+    for (const row of rows) {
+      if (typeof row?.questionItemId !== "string" || typeof row.question !== "string"
+          || !row.question.trim() || typeof row.answer !== "string" || !row.answer.trim()) return null;
+      const key: unknown = JSON.parse(row.questionItemId);
+      if (!Array.isArray(key) || key.length !== 3 || key[0] !== "request_user_input_async") return null;
+      const [, messageId, index] = key;
+      if (typeof messageId !== "string" || !messageId.trim()
+          || !Number.isInteger(index) || index < 0 || index >= 16
+          || answers.some(item => item.messageId === messageId && item.index === index)) return null;
+      answers.push({ messageId, index, question: row.question, answer: row.answer });
+    }
+    return answers;
+  } catch {
+    return null;
+  }
+}
+
 export function supplementalAnswerPrompt(answers: SupplementalAnswer[]): string {
   return `补充回答：\n\n${answers.map(({ question, answer }) =>
     `问题：${question}\n回答：${answer}`).join("\n\n")}`;
@@ -59,30 +90,50 @@ export function presentAsyncQuestionReplies(turns: readonly Turn[], pendingReply
   const questionOwners = new Map<string, string>();
   const replies = new Map<string, SupplementalAnswer[]>();
   const answered = new Set<string>();
+  const recordedAnswers = new Map<string, Map<number, string>>();
   const answeredQuestions = new Map<string, Set<number>>();
   for (const turn of turns) {
-    const envelope = !turn.detailReasons?.includes("prompt_truncated")
-      ? replyEnvelope(turn.prompt) : null;
+    const complete = !turn.detailReasons?.includes("prompt_truncated");
+    const confirmed = !turn.error && !turn.interrupted && (!pendingReplyId
+      || (turn.id !== pendingReplyId && turn.clientMsgId !== pendingReplyId));
+    const desktop = complete ? desktopAnswers(turn.prompt) : null;
+    const envelope = desktop?.map(({ question, answer }) => ({ question, answer }))
+      ?? (complete ? replyEnvelope(turn.prompt) : null);
     if (envelope) replies.set(turn.id, envelope);
-    if (turn.prompt.startsWith("补充回答：\n\n")) {
+    if (desktop && confirmed) {
+      for (const { messageId, index, question, answer } of desktop) {
+        if (candidates.get(messageId)?.[index]?.title !== question) continue;
+        answered.add(messageId);
+        const indices = answeredQuestions.get(messageId) ?? new Set<number>();
+        const receipts = recordedAnswers.get(messageId) ?? new Map<number, string>();
+        answeredQuestions.set(messageId, indices.add(index));
+        recordedAnswers.set(messageId, receipts.set(index, answer));
+      }
+    }
+    if (complete && turn.prompt.startsWith("补充回答：\n\n")) {
       const matches = [...candidates].flatMap(([messageId, questions]) => {
         const answers = matchReply(turn.prompt, questions);
         return answers ? [{ messageId, answers }] : [];
       });
       if (matches.length === 1) {
-        if (!turn.error && !turn.interrupted && (!pendingReplyId
-            || (turn.id !== pendingReplyId && turn.clientMsgId !== pendingReplyId))) {
+        if (confirmed) {
           answered.add(matches[0].messageId);
           const { messageId, answers } = matches[0];
+          const receipts = recordedAnswers.get(messageId) ?? new Map<number, string>();
           const indices = answeredQuestions.get(messageId) ?? new Set<number>();
           candidates.get(messageId)!.forEach((question, index, questions) => {
             const matching = answers.filter(answer => answer.question === question.title);
             // Equal titles cannot identify one selected occurrence after a
             // reload. Retire them only when the whole group was answered.
             if (matching.length > 0 && matching.length === questions.filter(
-              candidate => candidate.title === question.title).length) indices.add(index);
+              candidate => candidate.title === question.title).length) {
+              indices.add(index);
+              const occurrence = questions.slice(0, index).filter(q => q.title === question.title).length;
+              receipts.set(index, matching[occurrence].answer);
+            }
           });
           answeredQuestions.set(messageId, indices);
+          recordedAnswers.set(messageId, receipts);
         }
       }
     }
@@ -94,5 +145,5 @@ export function presentAsyncQuestionReplies(turns: readonly Turn[], pendingReply
       }
     }
   }
-  return { replies, answered, answeredQuestions, questionOwners };
+  return { replies, answered, answeredQuestions, questionOwners, recordedAnswers };
 }

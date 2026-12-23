@@ -1,4 +1,5 @@
 import type { Block, ToolBlock, Turn } from "./domain/conversation";
+import type { presentAsyncQuestionReplies } from "./async-question-presentation.ts";
 import type { AssistantContinuation } from "./assistant-continuations";
 import type { ClaudeQuestionSummary } from "./protocol";
 
@@ -98,20 +99,69 @@ function records(call: ClaudeQuestionSummary, done: boolean, inputs?: Record<str
   });
 }
 
+function privateQuestion(value: Record<string, unknown>) {
+  return value.secret || value.isSecret || value.is_secret;
+}
+
+// A Codex request uses stable question ids. The reply may contain only a
+// subset, and two questions in the same request may have identical titles.
+function codexAnswers(inputs: Record<string, unknown>[], values: unknown, reply?: string) {
+  if (!values && reply?.trimStart().startsWith("{")) {
+    try { values = object(JSON.parse(reply))?.answers; } catch { return; }
+  }
+  const byId = object(values);
+  if (!byId) return;
+  const rows = inputs.map(q => {
+    if (typeof q.id !== "string" || !Object.hasOwn(byId, q.id)) return [];
+    const answer = byId[q.id];
+    return textList(object(answer)?.answers ?? answer);
+  });
+  return rows.some(row => row.length) ? rows : undefined;
+}
+
 function toolQuestions(tool: ToolBlock, settled: boolean): QuestionRecord[] {
-  if (!askTools.has(tool.tool) || tool.parent_id || !tool.input || tool.input.secret) return [];
+  const native = tool.tool === "request_user_input" && !tool.server && tool.category !== "mcp";
+  const ownServer = tool.server === "cc_remote_ask" || tool.server === "cc-remote-ask";
+  const mcp = tool.tool === "ask_user" && tool.category === "mcp" && ownServer;
+  if ((tool.server && !ownServer) || (!askTools.has(tool.tool) && !native && !mcp) || tool.parent_id || !tool.input
+      || privateQuestion(tool.input)) return [];
   const batch = tool.input.questions !== undefined;
   const inputs = batch ? tool.input.questions : [tool.input];
-  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 4
-      || inputs.some(q => !object(q) || q.secret || typeof q.question !== "string" || !q.question.trim())) return [];
+  if ((native && !batch) || !Array.isArray(inputs) || !inputs.length || inputs.length > 4
+      || inputs.some(q => !object(q) || privateQuestion(q) || typeof q.question !== "string" || !q.question.trim())) return [];
+  if (native && (inputs.some(q => typeof q.id !== "string" || !q.id)
+      || new Set(inputs.map(q => q.id)).size !== inputs.length)) return [];
+  const reply = tool.result?.content;
+  const failed = tool.result?.is_error || ["failed", "interrupted", "declined", "cancelled"].includes(tool.result?.status ?? "");
   return records({
     toolUseId: tool.tool_use_id,
     questions: inputs.map(q => q.question),
-    kind: tool.tool === "AskUserQuestion" ? "native" : batch ? "batch" : "single",
-    startedTs: tool.startedTs, reply: tool.result?.content,
-    failed: tool.result?.is_error || ["failed", "interrupted", "declined", "cancelled"].includes(tool.result?.status ?? ""),
+    kind: native || tool.tool === "AskUserQuestion" ? "native" : batch ? "batch" : "single",
+    startedTs: tool.startedTs, reply, failed,
+    answers: native && !failed && !tool.result?.truncated ? codexAnswers(inputs, tool.input.answers, reply) : undefined,
     truncated: !!tool.result?.truncated,
-  }, tool.done || settled, inputs, tool.tool === "AskUserQuestion" ? tool.input.answers : undefined);
+  }, tool.done || settled, inputs, native ? {} : tool.tool === "AskUserQuestion" ? tool.input.answers : undefined);
+}
+
+export type AsyncReceipts = ReturnType<typeof presentAsyncQuestionReplies>;
+
+// Async questions are native message metadata, not tool calls. Reuse the
+// dialog's ownership and exact reply matching. Never index free-form prose.
+export function asyncQuestionRows(turn: Turn, receipts: AsyncReceipts, blocks: readonly Block[] = turn.blocks) {
+  const calls = new Map<string, QuestionRecord[]>();
+  for (const block of blocks) {
+    if (block.kind !== "text" || block.delivery !== "async" || !block.questions?.length
+        || receipts.questionOwners.get(block.message_id) !== turn.id) continue;
+    const toolId = "async/" + block.message_id;
+    const answers = receipts.recordedAnswers.get(block.message_id);
+    calls.set(toolId, block.questions.map((q, i) => {
+      const answer = answers?.get(i);
+      return { key: toolId + "/" + i, toolId, question: q.title, options: parseOptions(q.options),
+        answers: answer ? [answer] : [], startedTs: block.startedTs ?? turn.ts,
+        status: answer ? undefined : turn.done ? "未记录回答" : "等待回答" };
+    }));
+  }
+  return calls;
 }
 
 // The same tool can exist in an archive receipt, live replay and a partial
@@ -187,18 +237,31 @@ export interface QuestionLink extends QuestionRecord { turnId: string }
 // historic tool payloads on each delta, or keep evicted turns alive.
 const questionCache = new WeakMap<Turn, QuestionLink[]>();
 
-export function sessionQuestions(turns: readonly Turn[]): QuestionLink[] {
+export function sessionQuestions(turns: readonly Turn[], receipts?: AsyncReceipts): QuestionLink[] {
   const list: QuestionLink[] = [];
   for (let i = turns.length - 1; i >= 0; i--) {
     const turn = turns[i];
     let links = questionCache.get(turn);
     if (!links) {
-      const calls = claudeQuestions(turn.blocks, turn.claudeQuestions, turn.done);
+      // Detail pages and the live spill may hold the only copy of a tool
+      // on older Wrappers. The tool id deduplicates overlaps with the tail.
+      const blocks = turn.detailProjection?.blocks.length || turn.liveSpillBlocks?.length
+        ? [...turn.detailProjection?.blocks ?? [], ...turn.liveSpillBlocks ?? [], ...turn.blocks]
+        : turn.blocks;
+      const calls = claudeQuestions(blocks, turn.claudeQuestions, turn.done);
       // Latest call first. Keep the order of questions in one batch.
       links = [...calls.values()].reverse().flat().map(entry => ({
         ...entry, turnId: turn.id, startedTs: entry.startedTs ?? turn.ts,
       }));
       questionCache.set(turn, links);
+    }
+    if (receipts) {
+      const messages = asyncQuestionRows(turn, receipts);
+      if (messages.size) {
+        const entries = [...messages.values()].reverse().flat().map(q => ({ ...q, turnId: turn.id }));
+        list.push(...entries.concat(links).sort((a, b) => (b.startedTs ?? 0) - (a.startedTs ?? 0)));
+        continue;
+      }
     }
     for (const link of links) list.push(link);
   }

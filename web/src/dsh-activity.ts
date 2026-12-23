@@ -70,7 +70,42 @@ function isTaskStop(tool: ToolBlock) {
   return tool.tool === "job_kill" || tool.tool === "TaskStop" || tool.tool === "KillShell";
 }
 
-export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false): DshToolPresentation {
+// Codex emits semantic actions for some shell commands. Keep the complete
+// command in the disclosure, even when the summary is a path or query.
+function codexAction(tool: ToolBlock) {
+  if (tool.category === "web_search") {
+    const action = tool.input.action;
+    if (action && typeof action === "object" && "type" in action) {
+      if (action.type === "openPage") return { title: "查看网页", icon: "globe", summary: firstLine("url" in action && action.url) };
+      if (action.type === "findInPage") return { title: "页内查找", icon: "globe", summary: firstLine("pattern" in action && action.pattern) };
+    }
+    return { title: "搜索网页", icon: "globe", summary: firstLine(tool.input.query) };
+  }
+  if (tool.category !== "command" && tool.tool !== "exec_command") return;
+  const { actions, description, command, cmd } = tool.input;
+  const first = Array.isArray(actions) ? actions[0] : undefined;
+  const path = firstLine(first?.path) || firstLine(first?.name);
+  if (tool.tool === "readFile" || first?.type === "read") {
+    return { title: "读取文件", icon: "read", summary: path.split(/[\\/]/).at(-1) || "" };
+  }
+  if (tool.tool === "listFiles" || first?.type === "listFiles") {
+    return { title: "列出文件", icon: "folder", summary: path };
+  }
+  if (tool.tool === "search" || first?.type === "search") {
+    return { title: "搜索代码", icon: "research", summary: firstLine(first?.query) || firstLine(tool.input.query) };
+  }
+  return { title: "终端", icon: "term", summary: firstLine(description) || firstLine(displayCommand(command ?? cmd)) };
+}
+
+export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false, engine?: Engine): DshToolPresentation {
+  if (engine === "codex") {
+    const action = codexAction(tool);
+    if (action) {
+      const raw = tool.input.command ?? tool.input.cmd;
+      const command = tool.category === "web_search" ? undefined : typeof raw === "string" ? raw : displayCommand(raw);
+      return { ...action, command, summary: action.summary || firstLine(command) };
+    }
+  }
   const { input } = tool;
   if (isActivityTodo(tool)) {
     // Use this call's snapshot, never the current turn's latest plan.
@@ -157,8 +192,12 @@ export function toolSearchQuery(input: ToolBlock["input"], matches?: number) {
 }
 
 function toolAction(tool: ToolBlock, engine: Engine) {
-  if (engine === "claude" && tool.tool === "ToolSearch") return { action: "查找工具", icon: "search" };
-  if (engine === "claude" && tool.tool === "Glob") return { action: "查找文件", icon: "folder" };
+  if (engine === "codex") {
+    const action = codexAction(tool);
+    if (action) return { action: action.title === "终端" ? "运行命令" : action.title, icon: action.icon };
+  }
+  if ((engine !== "dsh" && tool.tool === "ToolSearch") || (engine === "codex" && tool.tool === "tool_search")) return { action: "查找工具", icon: "search" };
+  if (engine !== "dsh" && tool.tool === "Glob") return { action: "查找文件", icon: "folder" };
   if (isActivityTodo(tool)) return { action: "更新计划", icon: "plan" };
   if (tool.tool === "WebSearch") return { action: "搜索网页", icon: "globe" };
   if (tool.tool === "read_image") return { action: "读取图片", icon: "read" };
@@ -206,9 +245,9 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
       if (active && !tool.done) {
         // Claude supplies titles such as "读取 · /workspace/src/file.ts".
         // Use the compact detail and avoid repeating the verb or full path.
-        const text = engine === "claude"
-          ? tool.tool === "ToolSearch" ? toolSearchQuery(tool.input)
-            : firstLine(tool.input.description) || dshToolPresentation(tool).summary
+        const text = engine !== "dsh"
+          ? tool.tool === "ToolSearch" || tool.tool === "tool_search" ? toolSearchQuery(tool.input)
+            : firstLine(tool.input.description) || dshToolPresentation(tool, undefined, false, engine).summary
           : firstLine(tool.input.description) || firstLine(tool.title);
         const repeated = task?.parent_id === tool.tool_use_id && task.command
           && task.command === tool.input.command && task.title.trim() === text;

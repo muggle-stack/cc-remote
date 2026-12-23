@@ -72,11 +72,12 @@ export function useTheme(engine: ThemeEngine) {
   const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
   const setTurnNavigation = useCallback((turnNavigation: boolean) => changeAppearance({ turnNavigation }), [changeAppearance]);
   const selectProcessStyle = useCallback((processStyle: ProcessStyle) => changeAppearance({ processStyle }), [changeAppearance]);
-  const questionHeader = preferences.claude?.questionHeader ?? true;
+  const questionHeader = preference.questionHeader ?? true;
   const setQuestionHeader = useCallback((questionHeader: boolean) => changeAppearance({ questionHeader }), [changeAppearance]);
+  const codexStyle = preferences.codex?.processStyle ?? "classic";
   const claudeStyle = preferences.claude?.processStyle ?? "classic";
   const keepReplies = preferences.dsh?.keepReplies ?? false;
-  const processAppearance = useMemo(() => ({ claudeStyle, keepReplies }), [claudeStyle, keepReplies]);
+  const processAppearance = useMemo(() => ({ claudeStyle, codexStyle, keepReplies }), [claudeStyle, codexStyle, keepReplies]);
   const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
   return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
     processAppearance, selectProcessStyle, setKeepReplies, questionHeader, setQuestionHeader,
