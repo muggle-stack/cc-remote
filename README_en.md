@@ -257,7 +257,7 @@ Symlinks and special files are not opened.
 | XLSX and UTF-8 CSV/TSV | Paged cell previews. XLSX includes worksheet tabs and common date, time and percentage formats. Formulas use saved results. The preview indicates truncation |
 | PPTX and DOCX | Browser rendering for PPTX. DOCX uses sandboxed PDF conversion when available and falls back to browser rendering |
 | DOC/ODT/RTF, XLS/ODS, PPT/ODP | Temporary PDF conversion with LibreOffice and bubblewrap on a Linux Wrapper |
-| HTML | Fit to width, inline scripts in an opaque sandbox and authorized local images. A source excerpt appears above 2 MiB. Use [Remote Viewer](docs/remote-viewer.md) for pages with multiple scripts or stylesheets |
+| HTML | Automatically preview files up to 32 MiB. For larger files, the panel prompts you to download the original. Previews fit the panel width, run inline scripts in an opaque sandbox and display authorized local images. Use [Remote Viewer](docs/remote-viewer.md) for pages with multiple scripts or stylesheets |
 
 Parsing/conversion happens on the Wrapper host or in the browser. Files return to
 the requester through an authenticated connection. The relay does not persist

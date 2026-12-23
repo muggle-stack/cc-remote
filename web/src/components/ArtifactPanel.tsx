@@ -16,6 +16,7 @@ import { LocalFileLink, WebLink } from "./LinkPreview";
 import { PanelTabs, type RightPanelView } from "./PanelTabs";
 import { GIT_DIFF_PAGE_LINES, pageGitDiff, type GitDiffSection } from "../diff";
 import { artifactMediaUrl, classifyPreviewTarget } from "../preview-path";
+import { MAX_PREVIEW_SOURCE_BYTES, readPreviewSource } from "../preview-source";
 import { parseLocalFileTarget } from "../file-link";
 import {
   buildInteractiveSandboxDocument,
@@ -169,13 +170,16 @@ function prepareHtml(content: string, file: string) {
   // attributes in a tree with no browsing context or resource loading.
   let attributes: HtmlPreviewRootAttributes | undefined;
   if (/<(?:html|body)[\s/>]/i.test(content)) {
-    const doc = parseHtml(content);
+    // Only the wrapper attributes need a second parser. A full parse5 tree
+    // for a page with multi-MiB data URLs can consume hundreds of MiB.
+    const prologue = content.slice(0, 128 * 1024);
+    const doc = parseHtml(prologue);
     const html = doc.childNodes.find(defaultTreeAdapter.isElementNode);
     const body = html?.childNodes.find((node): node is DefaultTreeAdapterTypes.Element =>
       "tagName" in node && node.tagName === "body");
-    const collect = (element?: DefaultTreeAdapterTypes.Element): Record<string, string> => {
+    const collect = (attrs?: Iterable<{ name: string; value: string }>): Record<string, string> => {
       const result: Record<string, string> = {};
-      for (const { name, value } of element?.attrs ?? []) {
+      for (const { name, value } of attrs ?? []) {
         if (name === "style") {
           const css = prunePreviewCss(value, "declarationList");
           blocked ||= css !== value;
@@ -186,7 +190,14 @@ function prepareHtml(content: string, file: string) {
       }
       return result;
     };
-    attributes = { html: collect(html), body: collect(body) };
+    attributes = { html: collect(html?.attrs), body: collect(body?.attrs) };
+    // A large inline stylesheet or script can push <body> past the prologue.
+    // Recover its attributes in the same inert template document.
+    if (prologue.length < content.length && !body?.attrs.length && /<body\s/i.test(content)) {
+      const wrapper = root.ownerDocument.createElement("html");
+      wrapper.innerHTML = content;
+      attributes.body = collect(wrapper.querySelector(":scope > body")?.attributes);
+    }
   }
   root.querySelectorAll("iframe,object,embed,form,base,link,meta[http-equiv],script[src]")
     .forEach(element => element.remove());
@@ -310,6 +321,60 @@ function HtmlArtifactPreview({ content, artifact, machineId, theme, requestAsset
           referrerPolicy="no-referrer" src="/html-preview-runner.html"
           onLoad={loadInteractiveDocument} />
   </div>;
+}
+
+// The wrapper sends an excerpt and an owner-bound original for large HTML.
+// Never execute the excerpt, including when a stream stops partway through.
+function HtmlFile({ original, mode, artifactKey, ...preview }: Omit<ComponentProps<typeof HtmlArtifactPreview>, "content"> & {
+  original?: string;
+  mode: "preview" | "source";
+  artifactKey: string;
+}) {
+  const { artifact } = preview;
+  const visible = useContext(PanelVisible);
+  // undefined while pending, null on failure. Keep the complete text across
+  // preview/source toggles, scoped by the parent's request and media ID.
+  const [streamed, setStreamed] = useState<string | null>();
+  const { truncated, size, content, data } = artifact;
+  useEffect(() => {
+    if (!visible || !truncated || !original || !size || streamed !== undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    readPreviewSource(original, size, signal).then(bytes => {
+      if (signal.aborted) return;
+      if (bytes.includes(0)) throw new Error("Invalid HTML text");
+      setStreamed(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    }).catch(() => {
+      if (!signal.aborted) setStreamed(null);
+    });
+    return () => controller.abort();
+  }, [visible, truncated, original, size, streamed]);
+
+  const htmlContent = useMemo(() => {
+    if (truncated) return streamed ?? content ?? "";
+    if (data && !content) {
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(
+          Uint8Array.from(atob(data), value => value.charCodeAt(0)));
+      } catch { return ""; }
+    }
+    return content || "";
+  }, [truncated, streamed, content, data]);
+
+  if (mode === "source") return <>
+    {truncated && streamed == null && <div className="preview-truncated">
+      {streamed === null ? "仅显示开头源码，可下载原文件查看全部内容。" : "正在读取完整 HTML，先显示开头源码。"}
+    </div>}
+    <SourceFile content={htmlContent} artifactKey={artifactKey} />
+  </>;
+  if (truncated && streamed === undefined) {
+    return <div className="diff-empty" role="status">正在读取完整 HTML…</div>;
+  }
+  if (streamed === null) return <div className="preview-error artifact-file-error" role="alert">
+    未能读取完整 HTML，请重试或下载原文件。
+    <button type="button" className="markdown-save" onClick={() => setStreamed(undefined)}>重试</button>
+  </div>;
+  return <HtmlArtifactPreview {...preview} content={htmlContent} />;
 }
 
 function ImageArtifactPreview({ data, mediaType, title }: {
@@ -817,19 +882,12 @@ function ArtifactContent({ artifact, active, hasBtw, dshSidechat, onTab, onClose
   const isFile = artifact.kind !== "diff" && artifact.kind !== "gitdiff";
   const title = displayName || artifact.file.split("/").pop() || (isFile ? "文件预览" : "改动");
   const mermaidFile = artifact.kind === "file" && /\.(?:mmd|mermaid)$/i.test(artifact.file);
-  const renderedArtifact = ["image", "pdf", "audio", "video", "presentation", "document", "stl"].includes(artifact.kind)
-    || (artifact.kind === "html" && mode === "preview" && !artifact.truncated);
-  const htmlContent = useMemo(() => {
-    if (artifact.kind === "html" && artifact.data && !artifact.content) {
-      try {
-        return new TextDecoder("utf-8", { fatal: true }).decode(
-          Uint8Array.from(atob(artifact.data), value => value.charCodeAt(0)));
-      } catch { return ""; }
-    }
-    return artifact.content || "";
-  }, [artifact.kind, artifact.content, artifact.data]);
   const previewMachineId = artifact.fileSource?.device?.id ?? machineId;
   const original = artifactMediaUrl(previewMachineId, artifact.mediaId);
+  const htmlOverLimit = (artifact.size ?? 0) > MAX_PREVIEW_SOURCE_BYTES;
+  const canPreviewHtml = !htmlOverLimit && (!artifact.truncated || !!(original && artifact.size));
+  const renderedArtifact = ["image", "pdf", "audio", "video", "presentation", "document", "stl"].includes(artifact.kind)
+    || (artifact.kind === "html" && mode === "preview" && canPreviewHtml);
   const downloadUnavailable = artifact.truncated || !!artifact.convertedFrom;
   const tabs = hasBtw ? <PanelTabs active={active}
     artifactKind={artifact.kind} hasArtifact hasBtw={hasBtw} dsh={dshSidechat} onTab={switchPanelTab} /> : null;
@@ -838,7 +896,7 @@ function ArtifactContent({ artifact, active, hasBtw, dshSidechat, onTab, onClose
   // Reserve HTML controls before the device confirms the preview format.
   const htmlFile = artifact.kind === "html" || (controlsUnavailable
     && artifact.kind === "file" && /\.html?$/i.test(artifact.file));
-  const modes = (artifact.kind === "md" || (htmlFile && !artifact.truncated) || mermaidFile)
+  const modes = (artifact.kind === "md" || (htmlFile && canPreviewHtml) || mermaidFile)
     ? <div className="preview-modes" role="group"
         aria-label={`${mermaidFile ? "Mermaid" : htmlFile ? "HTML" : "Markdown"} 显示模式`}>
         <button className={mode === "preview" ? "on" : ""} aria-pressed={mode === "preview"}
@@ -952,13 +1010,17 @@ function ArtifactContent({ artifact, active, hasBtw, dshSidechat, onTab, onClose
             ))}
           </pre>
         ) : artifact.kind === "html" ? (
-          artifact.truncated ? <>
-            <div className="preview-truncated" role="status">HTML 超过 2 MiB，显示开头源码。可下载原文件或使用远程预览。</div>
-            <SourceFile content={htmlContent} artifactKey={artifactKey} />
-          </> : mode === "source"
-            ? <SourceFile content={htmlContent} artifactKey={artifactKey} />
-            : <HtmlArtifactPreview key={artifactKey} content={htmlContent} artifact={artifact} machineId={machineId}
-                theme={theme} requestAsset={requestAsset} onAuthorizePreview={onAuthorizePreview} />
+          canPreviewHtml ? <HtmlFile key={`${artifactKey}:${original ?? ""}:${artifact.size}`}
+            artifactKey={artifactKey} mode={mode} original={original} artifact={artifact} machineId={machineId}
+            theme={theme} requestAsset={requestAsset} onAuthorizePreview={onAuthorizePreview} />
+          : <>
+            <div className="preview-truncated" role="status">
+              {htmlOverLimit
+                ? <>HTML 超过 {MAX_PREVIEW_SOURCE_BYTES / (1024 * 1024)} MiB，{original ? "请下载原文件查看。" : "请在源设备上打开。"}</>
+                : "无法获取完整的原文件，仅显示开头源码。请重新读取文件。"}
+            </div>
+            {!htmlOverLimit && <SourceFile content={artifact.content || ""} artifactKey={artifactKey} />}
+          </>
         ) : artifact.kind === "spreadsheet" ? (
           <Suspense fallback={<div className="diff-empty">读取表格…</div>}><SpreadsheetPreview key={artifactKey} content={artifact.content || ""} /></Suspense>
         ) : artifact.kind === "presentation" ? (

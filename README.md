@@ -201,7 +201,7 @@ Code 的 `/open` 从会话目录开始，可以进入上级目录、输入绝对
 | XLSX、UTF-8 CSV/TSV | 分页查看单元格。XLSX 支持切换工作表及常见日期、时间、百分比格式。公式使用已保存的结果。达到预览上限时会提示 |
 | PPTX、DOCX | PPTX 在浏览器渲染。DOCX 优先使用沙箱 PDF 转换，转换不可用时由浏览器渲染 |
 | DOC/ODT/RTF、XLS/ODS、PPT/ODP | Linux Wrapper 使用 LibreOffice + bubblewrap 临时转换成 PDF |
-| HTML | 普通预览会适应宽度，在沙箱中运行内联脚本并显示经授权的本地图片。超过 2 MiB 时提示并显示源码开头。依赖多个脚本或样式的页面可用 [远程 Viewer](docs/remote-viewer.md) |
+| HTML | 最大可自动预览 32 MiB，超过后提示下载原文件。页面适应面板宽度，在沙箱中运行内联脚本并显示经授权的本地图片。依赖多个脚本或样式的页面可用 [远程 Viewer](docs/remote-viewer.md) |
 
 预览解析／转换发生在 Wrapper 主机或浏览器，文件通过鉴权连接返回给请求者。
 Relay 不落盘原文件或预览结果。Viewer 默认复用主站地址，不需要额外预览域名，
