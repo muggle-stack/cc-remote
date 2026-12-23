@@ -13,6 +13,17 @@ try {
   const { initialState, reduce, createRuntime } = await harness.ssrLoadModule("/src/reducer.ts");
   const { BtwPanel } = await harness.ssrLoadModule("/src/components/BtwPanel.tsx");
   const { ComposerDraftStore } = await harness.ssrLoadModule("/src/composer-drafts.ts");
+  const { btwActivity } = await harness.ssrLoadModule("/src/use-btw-activity.ts");
+  for (const engine of ["claude", "codex", "dsh"]) {
+    const chat = { sid: "child", engine, createdAt: 1, state: "running" };
+    assert.equal(btwActivity(chat), "running");
+    const idle = createRuntime();
+    assert.equal(btwActivity(chat, idle), "idle", "live idle supersedes an old running catalog");
+    assert.equal(btwActivity(chat, { ...idle, state: "draining" }), "draining");
+    assert.equal(btwActivity(chat, { ...idle, mirroredRunning: true }), "running");
+    assert.equal(btwActivity(chat, { ...idle, replaying: true, btwReplayView: { state: "running" } }), "running");
+    assert.equal(btwActivity(chat, { ...idle, replaying: true, state: "running", btwReplayView: idle }), "idle");
+  }
   const sid = "btw-history";
   let state: AppState = initialState;
   const event = (body: Record<string, unknown>) => {

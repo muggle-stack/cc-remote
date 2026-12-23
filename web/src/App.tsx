@@ -8,6 +8,7 @@ import { useAppUpdates } from "./use-app-updates";
 import { appUpdateFeedback, newerVersion, UPDATE_TERMINAL } from "./app-updates";
 const AppUpdateSheet = lazy(() => import("./components/AppUpdateSheet"));
 import { useDshSidechats } from "./use-dsh-sidechats";
+import { btwActivity, useBtwActivity } from "./use-btw-activity";
 import { lazyDshApi } from "./lazy-dsh-api";
 import type { DshPanelSelection } from "./components/DshPanel";
 import {
@@ -5698,6 +5699,23 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [pinJump, cancelPendingNotificationTarget, turnNavigation.loading]);
 
+  // Background activity changes presentation only. The foreground state
+  // still owns input, interrupt, archive and migration permissions.
+  const claudeBackgroundCounts: Record<string, number> = Object.create(null);
+  const liveSessionStates = Object.fromEntries(state.sessions.map((session) => {
+    const runtime = state.runtimes[session.session_id];
+    if ((session.engine ?? engine) === "claude" && runtime?.backgroundProcesses.length) {
+      claudeBackgroundCounts[session.session_id] = runtime.backgroundProcesses.length;
+    }
+    return [session.session_id, mergeSessionActivityState(
+      session.state,
+      runtime?.state,
+      runtime?.mirroredRunning,
+    ) ?? "idle"];
+  }));
+  const runningSideChats = useBtwActivity(state, machineId, engine, space, activeDeviceOnline,
+    authed, notificationMode, liveSessionStates, claudeBackgroundCounts);
+
   if (!authReady) {
     return <div className="login" aria-busy="true">正在连接中继…</div>;
   }
@@ -7207,20 +7225,6 @@ export default function App() {
     ? activeTurnCandidates[0] : null;
   const ambiguousActiveTurnIds = activeTurnCandidates.length > 1
     ? activeTurnCandidates : [];
-  // Background activity changes presentation only. The foreground state
-  // still owns input, interrupt, archive and migration permissions.
-  const claudeBackgroundCounts: Record<string, number> = Object.create(null);
-  const liveSessionStates = Object.fromEntries(state.sessions.map((session) => {
-    const runtime = state.runtimes[session.session_id];
-    if ((session.engine ?? engine) === "claude" && runtime?.backgroundProcesses.length) {
-      claudeBackgroundCounts[session.session_id] = runtime.backgroundProcesses.length;
-    }
-    return [session.session_id, mergeSessionActivityState(
-      session.state,
-      runtime?.state,
-      runtime?.mirroredRunning,
-    ) ?? "idle"];
-  }));
   const queuedEditorRuntime = queuedQueryEditor
     ? state.runtimes[queuedQueryEditor.sid] : undefined;
   const queuedEditorItem = queuedQueryEditor &&
@@ -7252,6 +7256,7 @@ export default function App() {
         onSpaceChange={switchSpace}
         sessions={state.sessions}
         liveStates={liveSessionStates}
+        runningSideChats={runningSideChats}
         backgroundCounts={claudeBackgroundCounts}
         completionBadges={completionBadges}
         activeSessionId={focusedSid}
@@ -8192,7 +8197,7 @@ export default function App() {
               return {
                 ...chat,
                 title: prompt ? prompt.slice(0, 36) : `侧聊 ${index + 1}`,
-                state: runtime?.state ?? "idle",
+                state: btwActivity(chat, runtime),
                 needsAnswer: !!runtime?.pendingQuestion,
               };
             })}

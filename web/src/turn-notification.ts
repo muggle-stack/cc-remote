@@ -35,7 +35,7 @@ export interface TurnNotificationPresentation {
   space: "code" | "work" | null;
 }
 
-function safeDisplayName(value: string | null | undefined): string | null {
+export function safeDisplayName(value: string | null | undefined): string | null {
   if (!value) return null;
   const normalized = Array.from(value.slice(0, 320))
     .map((character) => /\s/u.test(character)

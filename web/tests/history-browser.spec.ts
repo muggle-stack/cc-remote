@@ -10692,6 +10692,108 @@ test("side chat scope retains the mounted chat across harness switches and relea
   expect(await original.evaluate(node => node.isConnected)).toBe(false);
 });
 
+for (const engine of ["claude", "codex", "dsh"] as const) {
+  test(`side chat scope shows one btw pulse on the idle parent for ${engine}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const relay = await mockRightPanelRelay(page, { engine, secondParent: true });
+    await page.goto("/");
+    const parent = page.locator(".scard").filter({ hasText: "Layout parent" }).first();
+    const other = page.locator(".scard").filter({ hasText: "Second parent" }).first();
+    const badge = parent.locator(".btw-running");
+    await expect(badge).toHaveText("btw");
+    const sidebar = page.getByRole("button", { name: "显示会话侧栏", exact: true });
+    if (await sidebar.isVisible()) await sidebar.click();
+    await expect(badge).toBeInViewport();
+    await expect(badge.locator(".sd")).toBeVisible();
+    await expect(other.locator(".btw-running")).toHaveCount(0);
+    await other.getByText("Second parent", { exact: true }).click();
+    await expect(other).toHaveAttribute("aria-current", "true");
+    await expect(badge).toBeVisible();
+    relay.emit({ type: "state", sid: "layout-parent", state: "running", seq: 1 });
+    await expect(parent.locator(".pill.running")).toHaveText("运行");
+    await expect(badge).toHaveCount(0);
+    relay.emit({ type: "state", sid: "layout-parent", state: "idle", seq: 2 });
+    await expect(badge).toBeVisible();
+    const sid = "btw-layout-child";
+    relay.emit({ type: "snapshot", sid, generation: "layout-generation", state: "idle", tail_text: "" });
+    await expect(badge).toHaveCount(0);
+    relay.emit({ type: "background_process_sync", sid, generation: "layout-generation",
+      items: [{ item_id: "work", kind: "agent", status: "running", title: "复查" }] });
+    await expect(badge).toBeVisible();
+    relay.emit({ type: "background_process_sync", sid, generation: "layout-generation", items: [] });
+    await expect(badge).toHaveCount(0);
+    relay.emit({ type: "state", sid, state: "running", seq: 3 });
+    await expect(badge).toBeVisible();
+    relay.emit({ type: "btw_closed", btw_sid: sid, parent_sid: "layout-parent", revision: 3 });
+    await expect(badge).toHaveCount(0);
+  });
+}
+
+test("side chat scope notifies once in background and respects privacy, replay and main activity", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => {
+    localStorage.setItem("cc_remote_notification_mode", "generic");
+    Object.defineProperty(window, "Notification", { configurable: true, value: { permission: "granted" } });
+    const ready = Promise.resolve({ showNotification: (title: string, options: NotificationOptions) => {
+      const notices = JSON.parse(sessionStorage.getItem("test-notices") ?? "[]");
+      sessionStorage.setItem("test-notices", JSON.stringify([...notices, { title, ...options }]));
+      return Promise.resolve();
+    } });
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+      value: { ready, addEventListener() {}, removeEventListener() {}, register: () => ready } });
+  });
+  const relay = await mockRightPanelRelay(page, { engine: "codex", parentState: "running" });
+  const notices = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("test-notices") ?? "[]"));
+  const background = (value: boolean) => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, value);
+  await page.goto("/");
+  const parent = page.locator(".scard").filter({ hasText: "Layout parent" }).first();
+  const badge = parent.locator(".btw-running");
+  await expect(parent.locator(".pill.running")).toBeVisible();
+  await background(true);
+  expect(await notices()).toHaveLength(0);
+  relay.emit({ type: "state", sid: "layout-parent", state: "idle", seq: 1 });
+  await expect(badge).toBeVisible();
+  await expect.poll(notices).toHaveLength(1);
+  expect((await notices())[0]).toMatchObject({ title: "cc-remote", data: { route: null, url: "/" } });
+  expect(JSON.stringify(await notices())).not.toContain("Layout parent");
+  expect(JSON.stringify(await notices())).not.toContain("layout-parent");
+  const sid = "btw-layout-child";
+  relay.emit({ type: "replay_start", sid, from_seq: 1, to_seq: 2, generation: "layout-generation",
+    truncated: false, rebuild: true });
+  relay.emit({ type: "state", sid, state: "idle", seq: 1 });
+  await expect(badge).toBeVisible();
+  relay.emit({ type: "state", sid, state: "running", seq: 2 });
+  relay.emit({ type: "replay_end", sid, to_seq: 2, truncated: false });
+  await background(false);
+  await background(true);
+  await expect(badge).toBeVisible();
+  expect(await notices()).toHaveLength(1);
+  relay.emit({ type: "state", sid, state: "idle", seq: 3 });
+  await expect(badge).toHaveCount(0);
+  await page.evaluate(() => localStorage.setItem("cc_remote_notification_mode", "off"));
+  relay.emit({ type: "state", sid, state: "running", seq: 4 });
+  await expect(badge).toBeVisible();
+  expect(await notices()).toHaveLength(1);
+  relay.emit({ type: "state", sid, state: "idle", seq: 5 });
+  await expect(badge).toHaveCount(0);
+  await page.evaluate(() => localStorage.setItem("cc_remote_notification_mode", "session"));
+  relay.emit({ type: "state", sid, state: "running", seq: 6 });
+  await expect.poll(notices).toHaveLength(2);
+  expect((await notices())[1]).toMatchObject({ title: "Layout parent",
+    data: { route: { machine_id: "layout-machine", engine: "codex", session_id: "layout-parent", space: "code" } } });
+  relay.emit({ type: "state", sid, state: "idle", seq: 7 });
+  await expect(badge).toHaveCount(0);
+  await page.evaluate(() => Object.defineProperty(Notification, "permission", { value: "denied" }));
+  relay.emit({ type: "state", sid, state: "running", seq: 8 });
+  await expect(badge).toBeVisible();
+  await background(false);
+  await background(true);
+  expect(await notices()).toHaveLength(2);
+});
+
 test("side chat scope keeps its reading position through hidden live output", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 1000 });
   const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude", listReply: otherHarnessList });
