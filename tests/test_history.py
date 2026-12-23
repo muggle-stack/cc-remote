@@ -1118,6 +1118,46 @@ def test_claude_delayed_retry_recovery_fails_closed(
     ]
 
 
+def test_claude_history_indexes_mcp_question_before_detail_load(monkeypatch, tmp_path):
+    sid = "claude-delayed-retry"
+    rows = []
+    for i, (role, content) in enumerate([
+        ("user", "Export"),
+        ("assistant", [{"type": "tool_use", "id": "ask-format",
+                        "name": "mcp__cc-remote-ask__ask_user",
+                        "input": {"question": "Which format?", "options": [
+                            {"label": "Markdown"}, {"label": "PDF"}]}}]),
+        ("user", [{"type": "tool_result", "tool_use_id": "ask-format",
+                   "content": [{"type": "text", "text": "Markdown"}]}]),
+        ("assistant", [{"type": "text", "text": "Exported"}]),
+    ], 1):
+        rows.append({"type": role, "uuid": f"77777777-7777-4777-8777-{i:012d}",
+                     "timestamp": f"2026-08-02T09:09:1{i}.000Z",
+                     "message": {"role": role, "content": content}})
+    transcript = tmp_path / f"{sid}.jsonl"
+    _write_transcript(transcript, rows)
+    monkeypatch.setattr(mm, "transcript_path", lambda _sid: str(transcript))
+    monkeypatch.setattr("cc_remote.wrapper.stream.transcript_path", lambda _sid: str(transcript))
+    monkeypatch.setattr(mm, "get_session_info", lambda _sid: None)
+    monkeypatch.setattr(mm, "get_session_messages", lambda *_args, **_kwargs: [
+        _session_message(row) for row in rows])
+    monkeypatch.setattr(mm, "translate_subagent_history", lambda *_args: [])
+
+    async def go():
+        machine, _ = _mk_machine()
+        machine._history_index = HistoryIndexStore(tmp_path / "history-state")
+        for _ in range(2):
+            history = await machine._build_history(sid, limit=4, detail="summary")
+            turn, = history.turns
+            assert not turn.detailLoaded and not any(b["kind"] == "tool" for b in turn.blocks)
+            receipt, = turn.claudeQuestions
+            assert receipt.toolUseId == "ask-format"
+            assert receipt.questions == ["Which format?"]
+            assert receipt.reply == "Markdown"
+
+    asyncio.run(go())
+
+
 def test_claude_history_materializes_recovered_answer_once(
     monkeypatch, tmp_path,
 ):
