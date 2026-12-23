@@ -2065,6 +2065,54 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
   expect(reads).toBe(2);
 });
 
+test("turn navigation keeps its marks and open label through Codex steer aliases", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop navigation rail fixture");
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const turns = Array.from({ length: 12 }, (_, i) => ({
+    id: `native-${i}`, prompt: `历史问题 ${i}`, done: true, blocks: [],
+  }));
+  const head = (revision: string, end: number, continuity_revision = "layout-history") => ({
+    type: "history" as const, sid, session_id: sid, revision, continuity_revision, generation: "layout-generation",
+    detail: "summary" as const, authoritative: true, events: [], turns: turns.slice(end - 3, end),
+    has_more: true, oldest_id: turns[end - 3].id, newest_id: turns[end - 1].id,
+  });
+  const reads: unknown[] = [];
+  const relay = await mockRightPanelRelay(page, { retained: false, engine: "codex",
+    devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+    historyReply: command => command.before ? null : head("layout-history", 10),
+    navigationReply: command => {
+      if (command.archive !== true || command.archive_ack != null) return [];
+      reads.push(command.revision);
+      if (reads.length > 1) return [];
+      const base = { type: "turn_navigation" as const, session_id: sid, request_id: String(command.request_id),
+        revision: "layout-history", generation: "layout-generation" };
+      return [{ ...base, status: "archive", archive_turns: turns.slice(0, 10) },
+        { ...base, status: "complete", archive_total: 10 }];
+    },
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "会话导航", exact: true });
+  const first = nav.getByRole("button", { name: "历史问题 0", exact: true });
+  await first.hover();
+  const label = nav.locator(".turn-navigation-card");
+  await expect(label).toContainText("历史问题 0");
+  for (const index of [10, 11]) {
+    relay.emit({ type: "turn_steered", sid, msg_id: turns[index].id, turn_id: "native-9", prompt: turns[index].prompt });
+    relay.emit(head(`alias-${index}`, index + 1));
+    await expect(page.getByText(turns[index].prompt, { exact: true }).first()).toBeVisible();
+    await expect(first).toBeVisible({ timeout: 1500 });
+    await expect(label).toContainText("历史问题 0");
+    await expect(nav.locator(".turn-navigation-tick")).toHaveCount(index + 1);
+  }
+  expect(reads).toEqual(["layout-history"]);
+  relay.emit(head("replacement", 12, "replacement"));
+  await expect.poll(() => reads.length).toBe(2);
+  await expect(first).toHaveCount(0);
+});
+
 test("complete turn navigation keeps known marks and retries a gap after a disjoint head", async ({ page, isMobile }) => {
   test.skip(isMobile, "Desktop navigation rail fixture");
   await page.addInitScript(key => {
@@ -7221,6 +7269,8 @@ test("Codex compact process follows the live turn and keeps the answer separate"
   await page.getByRole("button", { name: "外观", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "外观", exact: true });
   const choices = picker.getByRole("region", { name: "处理过程样式" });
+  await expect(choices.getByRole("button", { name: "简洁" })).toHaveAttribute("aria-pressed", "true");
+  await choices.getByRole("button", { name: "经典" }).click();
   await expect(choices.getByRole("button", { name: "经典" })).toHaveAttribute("aria-pressed", "true");
   await choices.getByRole("button", { name: "简洁" }).click();
   await expect(choices.locator(".codex-process .qa-badge")).toHaveText("1 次提问");
@@ -8109,9 +8159,10 @@ test("Claude compact process distinguishes early stops from failed replies", asy
   await expect(failed).not.toContainText("已打断");
 });
 
-test("compact live command holds the reader until it closes", async ({ page }) => {
+for (const engine of ["claude", "codex"] as const) {
+test(`compact live command holds the reader until it closes (${engine})`, async ({ page }) => {
   await page.setViewportSize({ width: 1160, height: 840 });
-  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
+  const relay = await mockRightPanelRelay(page, { engine, retained: false,
     seedTurns: [{ id: "before", prompt: "earlier", done: true, blocks: [
       { kind: "text", channel: "final", message_id: "old", done: true, text: "Previous output.\n\n".repeat(38) },
     ] }] });
@@ -8124,7 +8175,7 @@ test("compact live command holds the reader until it closes", async ({ page }) =
   emit({ type: "turn_binding", msg_id: turn_id, turn_id });
   emit({ type: "state", state: "running" });
   emit({ type: "tool_use", message_id: "cmd", turn_id, tool_use_id: "cmd", category: "command",
-    tool: "Bash", input: { command: "cat test.log", description: "查看日志" } });
+    tool: engine === "codex" ? "shell" : "Bash", input: { command: "cat test.log", description: "查看日志" } });
   emit({ type: "tool_result", turn_id, tool_use_id: "cmd", content: "output line\n".repeat(80), is_error: false });
   emit({ type: "assistant_msg_start", turn_id, channel: "commentary", message_id: "next" });
   const more = () => emit({ type: "delta", turn_id, channel: "commentary", message_id: "next", text: "正在核对。\n\n" });
@@ -8135,12 +8186,17 @@ test("compact live command holds the reader until it closes", async ({ page }) =
   const top = () => thread.evaluate(el => el.scrollTop);
   const row = turn.locator("details.tool > .tool-h").first();
   const group = turn.locator("details.dsh-activity > summary").first();
-  await expect(group).toBeVisible();
+  if (engine === "claude") await expect(group).toBeVisible();
   await expect.poll(gap).toBeLessThan(2);
-  const start = await top();
-  expect(start).toBeGreaterThan(80);
-  await group.click();
+  if (engine === "claude") await group.click();
   await expect(row).toBeVisible();
+  await row.click({ trial: true });
+  const start = await top();
+  const innerTop = () => turn.locator(".claude-process-viewport").evaluate(el => el.scrollTop);
+  const rowY = () => row.evaluate(el => el.getBoundingClientRect().top);
+  const offset = await innerTop();
+  const y = await rowY();
+  expect(start).toBeGreaterThan(80);
   await row.click();
   await expect(turn.locator(".claude-command-bar")).toBeVisible();
   more();
@@ -8148,11 +8204,15 @@ test("compact live command holds the reader until it closes", async ({ page }) =
   // Outlast the old delayed scroll-to-bottom on the outer thread.
   await page.waitForTimeout(420);
   expect(Math.abs(await top() - start)).toBeLessThan(2);
+  const reveal = await innerTop() - offset;
+  expect(reveal).toBeGreaterThanOrEqual(0);
+  expect(reveal).toBeLessThanOrEqual(96);
+  expect(Math.abs(await rowY() - y + reveal)).toBeLessThan(2);
   await expect(row).toBeInViewport();
   await row.click();
-  await group.click();
+  if (engine === "claude") await group.click();
   await expect.poll(gap).toBeLessThan(2);
-  await group.click();
+  if (engine === "claude") await group.click();
   await row.click();
   await expect(turn.locator(".claude-command-bar")).toBeVisible();
   const beforeScroll = await top();
@@ -8160,10 +8220,11 @@ test("compact live command holds the reader until it closes", async ({ page }) =
   await expect.poll(top).toBeLessThan(beforeScroll - 20);
   const manual = await top();
   await row.click();
-  await group.click();
+  if (engine === "claude") await group.click();
   await page.waitForTimeout(380);
   expect(Math.abs(await top() - manual)).toBeLessThan(2);
 });
+}
 
 test("Claude grouped process keeps replies on the first level and scrolls long steps locally", async ({ page, isMobile }, info) => {
   if (!isMobile) await page.setViewportSize({ width: 1280, height: 880 });
@@ -8993,6 +9054,7 @@ test("Claude return link survives refresh and a later detail window", async ({ p
 });
 
 test("Codex agent detail expands parent reports and still opens nested children", async ({ page }) => {
+  await useClassicProcess(page, "codex");
   const relay = await mockRightPanelRelay(page, { engine: "codex" });
   await page.goto("/");
   await expect.poll(() => relay.commands.some((c) => c.type === "get_history")).toBe(true);
@@ -9401,6 +9463,7 @@ test("Claude agent detail stops waiting on a lost response and retries", async (
 });
 
 test("viewed image previews remain clickable after completion and history reload", async ({ page }) => {
+  await useClassicProcess(page, "codex");
   const sid = "layout-parent";
   const turns: NonNullable<Extract<ServerEvent, { type: "history" }>["turns"]> = [];
   const relay = await mockRightPanelRelay(page, { imageAssets: true, seedTurns: turns });
@@ -22244,6 +22307,9 @@ test("Claude background children keep an idle parent visible and compact queued"
   relay.emit({ type: "state", sid, seq: 3, state: "idle" });
   const status = page.locator(".hstat.background");
   await expect(status).toHaveAccessibleName("会话状态：后台运行，2 项");
+  await expect(status.locator(".sd")).toBeVisible();
+  if (desktop) await expect(status.locator(".hstat-label")).toBeVisible();
+  else await expect(status.locator(".hstat-label")).toBeHidden();
   if (desktop) {
     await expect(parent.locator(".pill.background")).toHaveText("后台 · 2");
     await expect(parent.locator(".pill.completed")).toHaveCount(0);

@@ -1569,9 +1569,14 @@ export default function App() {
         || !rt.historyRevision || rt.historyInvalidated) return null;
     const cacheScope = { machineId, space, engine: focusedEngine, sid: visibleParentSid, revision: rt.historyRevision };
     const scopeKey = historyPageCacheScopeKey(cacheScope);
+    // Only an explicit continuity proof permits keeping the visible rail
+    // when Codex attaches a client message id to an existing native turn.
+    const continuity = focusedEngine === "codex" && rt.historyGeneration && rt.historyContinuityRevision;
+    const viewScope = continuity ? historyPageCacheScopeKey({ ...cacheScope, revision: continuity }) : scopeKey;
     return { key: JSON.stringify([pinAccount, scopeKey, rt.historyGeneration]),
+      viewKey: JSON.stringify([pinAccount, viewScope, rt.historyGeneration]),
       scopeKey, cacheScope, generation: rt.historyGeneration };
-  }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyGeneration,
+  }, [authed, pinAccount, visibleParentSid, rt.historyRevision, rt.historyContinuityRevision, rt.historyGeneration,
     rt.historyInvalidated, machineId, space, focusedEngine]);
   const navigationDevice = remoteDevices.find(device => device.machine_id === machineId);
   const archiveSupported = navigationDevice?.history_archive === true;
@@ -7678,7 +7683,7 @@ export default function App() {
               sid={focusedSid} machineId={machineId} turns={chatTurns}
               completeArchive={!!completeTurns && !navigationArchive.restoring}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
-                scopeKey: turnNavigationKey,
+                scopeKey: turnNavigationSource?.viewKey ?? turnNavigationKey,
                 retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {

@@ -194,6 +194,7 @@ interface HistoryPageReveal {
 
 interface HistoryViewportPresentation {
   sid: string | null;
+  navigationScope?: string;
   sessionScope: string;
   scope: string;
   authorityScope: string;
@@ -269,6 +270,7 @@ function sameHistoryViewportPresentation(
   right: HistoryViewportPresentation,
 ): boolean {
   return left.scope === right.scope
+    && left.navigationScope === right.navigationScope
     && left.authorityScope === right.authorityScope
     && left.turns === right.turns
     && left.hasMore === right.hasMore
@@ -751,6 +753,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     : `${sessionScope}\u0000${historyViewRevision ?? historyRevision ?? ""}\u0000${resolvedHistoryViewId}`;
   const incomingHistoryPresentation: HistoryViewportPresentation = {
     sid,
+    navigationScope: turnNavigator?.scopeKey,
     sessionScope,
     scope: incomingScrollScope,
     authorityScope: [sessionScope, historyRevision ?? "", historyGeneration ?? ""].join("\u0000"),
@@ -3002,7 +3005,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   // horizontal space, which would reflow the thread during a gesture.
   const navigationRowsReady = scopedPresentedHistory.completeArchive || turnNavigator?.retained;
   const presentedNavigator = turnNavigator
-    && (stageFirstHistory || scopedPresentedHistory.authorityScope === incomingHistoryPresentation.authorityScope)
+    // Keep the track and open preview mounted during the one-render handoff
+    // between a verified alias revision and the rows already on screen.
+    && (stageFirstHistory || scopedPresentedHistory.authorityScope === incomingHistoryPresentation.authorityScope
+      || scopedPresentedHistory.navigationScope === turnNavigator.scopeKey)
     && (navigationRowsReady
       || (typeof window !== "undefined" && window.matchMedia(TOUCH_RAIL).matches)) ? turnNavigator : undefined;
 
