@@ -148,6 +148,22 @@
 .claude-search-web > div { white-space:pre-wrap; }
 .claude-search-web a span, .search-hit-path small, .search-directory { color:var(--dim); }
 .claude-search-web a span, .search-hit-path small { font-size:12px; }
+.codex-web { gap:6px; }
+.codex-web-meta, .codex-web button {
+  display:flex; align-items:center; gap:12px; font-size:12px; color:var(--dim);
+}
+.codex-web button {
+  justify-self:start; gap:4px; min-height:28px; background:none; border:0; padding:0;
+  color:var(--accent); cursor:pointer;
+}
+.codex-web button[aria-expanded="true"] svg { transform:rotate(180deg); }
+.codex-web ol { margin:0 0 4px; padding-inline-start:22px; }
+.codex-web li + li { margin-top:5px; }
+.codex-web li::marker, .codex-web small { color:var(--dim); }
+.codex-web a { padding-block:3px; }
+.codex-web a bdi { text-decoration:underline; text-decoration-color:var(--border-strong); text-underline-offset:3px; }
+.codex-web a:hover bdi { text-decoration-color:currentColor; }
+.codex-web a span { direction:ltr; unicode-bidi:isolate; }
 .search-hit-path small { flex:none; }
 .search-hit-path > span { font-weight:500; }
 .claude-search-code pre {

@@ -4,7 +4,24 @@ import { codexSearchResult, compactSearchResult, displayCommand, readableToolInp
 const webAction = { query: "Markdown", action: { type: "search", queries: ["Markdown", "CommonMark"] } };
 const echo = "{query: Markdown, action: {type: search, queries: Markdown\nCommonMark}}";
 assert.deepEqual(codexSearchResult("webSearch", "web_search", webAction, echo),
-  { kind: "web", links: [], note: "Markdown\nCommonMark" });
+  { kind: "codex-web", action: "search", queries: ["Markdown", "CommonMark"], links: [], note: "" });
+const lateEcho = "{query: truncated ..., action: {type: search, query: , queries: first\nsecond}}";
+assert.deepEqual(codexSearchResult("webSearch", "web_search", {}, lateEcho),
+  { kind: "codex-web", action: "search", queries: ["first", "second"], links: [], note: "" });
+assert.equal(codexSearchResult("webSearch", "web_search", {}, lateEcho + " Timeout"), null);
+const source = { title: "Manual", url: "https://docs.example.com/intro" };
+const sources = JSON.stringify([source, source]);
+assert.deepEqual(codexSearchResult("webSearch", "web_search", { query: "first ...",
+  action: { type: "search", query: null, queries: ["first", "first", "second"] } }, sources),
+  { kind: "codex-web", action: "search", queries: ["first", "second"],
+    links: [{ ...source, host: "docs.example.com" }], note: "" });
+assert.deepEqual(codexSearchResult("webSearch", "web_search", { action: { type: "search", query: "words" } }, ""),
+  { kind: "codex-web", action: "search", queries: ["words"], links: [], note: "" });
+for (const url of ["javascript:alert(1)", "file:///tmp/q", "https://user:pass@test.org", "http://bad:99999"]) {
+  assert.equal(codexSearchResult("webSearch", "web_search", { action: { type: "openPage", url } }, ""), null);
+  assert.equal(codexSearchResult("webSearch", "web_search", webAction, JSON.stringify([{ title: "bad", url }])), null);
+}
+assert.equal(codexSearchResult("webSearch", "web_search", webAction, sources + "\nwarning"), null);
 assert.equal(codexSearchResult("webSearch", "web_search", webAction, echo + "\nTimeout"), null);
 assert.equal(codexSearchResult("webSearch", "web_search", { query: "Markdown" }, echo), null);
 const searchAction = { type: "search", query: "renderMarkdown" };

@@ -81,17 +81,21 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   const hasInput = Object.keys(block.input).length > 0;
   const dshStatus = dsh ? dshToolStatus(block, active) : undefined;
   const codex = groupedEngine === "codex";
+  const nativeWeb = codex && block.category === "web_search";
   const search = (compact && block.tool === "ToolSearch") || (codex && block.tool === "tool_search");
   const matches = useMemo(() => {
-    if (!compact || !open || !block.done || dshStatus || !output || block.result?.truncated) return null;
+    if (!compact || !open || !block.done || dshStatus) return null;
+    if (nativeWeb) return codexSearchResult(block.tool, block.category, block.input, output ?? "");
+    if (!output || block.result?.truncated) return null;
     return codex ? codexSearchResult(block.tool, block.category, block.input, output)
       : compactSearchResult(block.tool, block.input, output);
-  }, [compact, codex, open, block.done, block.tool, block.category, block.input, dshStatus, output, block.result?.truncated]);
+  }, [compact, codex, nativeWeb, open, block.done, block.tool, block.category, block.input, dshStatus, output, block.result?.truncated]);
   const activity = dsh && !message && !search ? dshToolPresentation(block, presentation, open, groupedEngine) : null;
   const codeSearch = compact && block.tool === "Grep";
   const fileSearch = compact && block.tool === "Glob";
   const hasBody = !!(
     block.progress || resultSummary || diff || output
+    || (nativeWeb && block.done && !dshStatus && activity?.summary)
     || block.result?.exit_code != null || block.result?.duration_ms != null
     || (hasInput && (!compact || message || isEdit || isWrite || activity?.todos
       || (!search && readableToolInput(block.input).length)))
@@ -105,7 +109,8 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
         : codex && activity.title === "终端" && dshStatus === "running" ? "正在运行命令" : activity.title}
       showChevron={!compact && hasBody}
       status={dshStatus}
-      summary={!codex && dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
+      summary={matches?.kind === "codex-web" && (matches.queries.length === 1 || matches.note === activity.summary) ? undefined
+        : !codex && dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
   ) : (
     <>
       <span className="tool-ic"><Icon name={presentation.icon} size={15} /></span>
@@ -168,8 +173,8 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
           <div className="tool-progress">{resultSummary}</div>
         )}
         {matches && !activity?.command ? <>
-          {!search && <ToolInput input={block.input} omit={["query", "pattern"]} showRaw={false} />}
-          <SearchMatches result={matches} />
+          {!search && !nativeWeb && <ToolInput input={block.input} omit={["query", "pattern"]} showRaw={false} />}
+          <SearchMatches result={matches} truncated={block.result?.truncated} />
         </> : search ? null : activity?.command ? <>
           <DshCommandDetails command={activity.command} truncated={block.result?.truncated}
             claudeLabel={codex ? "终端" : compact ? activity.title : undefined} exitCode={block.result?.exit_code}

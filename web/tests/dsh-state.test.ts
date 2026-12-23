@@ -40,6 +40,23 @@ try {
   const thoughtRow = (id: string, done: boolean, text = "核对结果") => ({ kind: "item",
     block: { kind: "text", channel: "thinking", message_id: id, done, text } });
   const claudeRun = { kind: "tools", tools: [{ ...command, tool: "Bash" }] };
+  const script = 'const r=await tools.web__run({search_query:[{q:"docs"}]});text(JSON.stringify(r).slice(0,3000))';
+  const shell = { ...command, tool: "shell", category: "command", input: { command: script },
+    result: { status: "succeeded", content: "Script completed" } };
+  const web = { ...shell, tool: "webSearch", category: "web_search", tool_use_id: "exec-1", input: { query: "docs" },
+    result: { status: "succeeded", content: '[{"title":"Docs","url":"https://example.org"}]' } };
+  const pair = (first = shell, second = web, engine = "codex") =>
+    groupDshActivity([{ kind: "tools", tools: [first, second] }], engine)[0].rows[0].tools;
+  assert.deepEqual(pair(), [web]);
+  assert.equal(pair(shell, web, "claude").length, 2);
+  assert.equal(pair({ ...shell, result: { status: "failed", content: "timeout" } }).length, 2);
+  assert.equal(pair({ ...shell, input: { command: script + "; other()" } }).length, 2);
+  assert.equal(pair(shell, { ...web, input: { query: "other" } }).length, 2);
+  assert.equal(pair(shell, { ...web, input: { query: "doc" } }).length, 2);
+  assert.equal(pair(shell, { ...web, tool_use_id: "unrelated" }).length, 2);
+  const legacy = { ...web, input: {}, result: {
+    content: "{query: docs ..., action: {type: search, query: , queries: docs guide\nexamples}}" } };
+  assert.equal(dshToolPresentation(legacy, undefined, false, "codex").summary, "docs guide");
   const steps = groupDshActivity([thoughtRow("a", true), claudeRun, thoughtRow("b", true, "  "),
     thoughtRow("c", false)], "claude");
   assert.equal(steps.length, 1);

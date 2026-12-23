@@ -7282,6 +7282,73 @@ test("Codex compact process follows the live turn and keeps the answer separate"
     .toBe(false);
 });
 
+test("Codex compact process shows late web queries and expandable sources", async ({ page, isMobile }, info) => {
+  if (!isMobile) await page.setViewportSize({ width: 1280, height: 820 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    codex: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent", turn_id = "codex-web";
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false, historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, turn_id, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "帮我查一下两台设备可以怎么互联。" });
+  emit({ type: "turn_binding", msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  const search = (id: string, input: object) => emit({ type: "tool_use", message_id: id,
+    tool_use_id: id, tool: "webSearch", category: "web_search", input });
+  const queries = ["NVIDIA DGX Spark ConnectX-7", "RTX 3090 NVLink", "RTX A6000", "H100 NVL", "分布式推理"];
+  const links = Array.from({ length: 21 }, (_, i) => ({
+    title: ["Connect Multiple DGX Sparks", "DGX Spark User Guide"][i] ?? "参考资料 " + (i + 1),
+    url: "https://" + (i ? "docs" : "build") + ".example.org/spark/" + i,
+  }));
+  for (const index of [0, 1, 2]) {
+    const id = "web-" + index;
+    search(id, { query: "", action: null });
+    search(id, { query: "omitted ...", action: { type: "search", query: null, queries: queries.slice(index) } });
+    emit({ type: "tool_result", tool_use_id: id, content: JSON.stringify(links), is_error: false });
+  }
+  const rail = page.locator(".codex-process .claude-process-viewport");
+  const summary = rail.locator(".dsh-activity > summary");
+  await expect(summary).toContainText("已搜索网页 · 3 次");
+  await summary.click();
+  const tools = rail.locator(".tool-h");
+  await expect(tools).toHaveCount(3);
+  await expect(tools.first()).toContainText(queries[0]);
+  await tools.first().click();
+  const result = rail.locator(".codex-web").first();
+  await expect(result.locator("a")).toHaveCount(2);
+  await expect(result.locator("a").first()).toHaveAttribute("href", links[0].url);
+  await expect(result.locator("a").first()).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(result).toContainText("build.example.org");
+  await expect(result).toContainText("21 条结果");
+  await expect(rail).not.toContainText("omitted");
+  await expect(rail).not.toContainText("原始参数");
+  await page.screenshot({ path: info.outputPath("codex-web.png"), scale: "css", animations: "disabled" });
+  const toggle = result.getByRole("button", { name: "5 个搜索词" });
+  await toggle.click();
+  await expect(result.locator("li")).toHaveText(queries);
+  await toggle.click();
+  await result.getByRole("button", { name: "查看其余 19 条结果" }).click();
+  await expect(result.locator("a")).toHaveCount(21);
+  await result.getByRole("button", { name: "收起结果" }).click();
+  await expect(result.locator("a")).toHaveCount(2);
+  for (const [action, title] of [["openPage", "查看网页"], ["findInPage", "页内查找"]]) {
+    search(action, { action: { type: action, url: links[0].url, pattern: action === "findInPage" ? "NVLink" : undefined } });
+    emit({ type: "tool_result", tool_use_id: action, content: "", is_error: false });
+    await expect(tools.last()).toContainText(title);
+    await tools.last().click();
+    await expect(rail.locator(".codex-web").last().locator("a")).toHaveAttribute("href", links[0].url);
+  }
+  search("error", { query: "retry" });
+  emit({ type: "tool_result", tool_use_id: "error", content: "search timed out", is_error: true, status: "failed" });
+  await expect(tools.last()).toContainText("失败");
+  await tools.last().click();
+  await expect(rail).toContainText("search timed out");
+});
+
 test("Codex compact process renders native searches, patches and failed commands", async ({ page, isMobile }, info) => {
   if (!isMobile) await page.setViewportSize({ width: 1440, height: 900 });
   await page.emulateMedia({ colorScheme: "dark" });

@@ -25,6 +25,7 @@ from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
 from cc_remote.wrapper.codex_tasks import task_receipt_event
+from cc_remote.wrapper.codex_web import web_input, web_item, web_results
 
 from cc_remote.attachments import (
     ALLOWED_IMAGE_TYPES,
@@ -864,6 +865,7 @@ def _history_terminal_marker(line: bytes) -> bool:
 
 _HISTORY_VISIBLE_PROCESS_RESPONSE_TYPES = (
     frozenset({
+        "web_search_call",
         "function_call",
         "custom_tool_call",
         "function_call_output",
@@ -965,6 +967,7 @@ def _history_visible_process_stamp(line: bytes) -> tuple[bool, int | None]:
                 isinstance(item, dict)
                 and (
                     item.get("type") in _TOOL_TYPES
+                    or web_item(item)
                     or item.get("type") == "FileChange"
                     or item.get("type") in (
                         _PROCESS_ITEM_TYPES - {"reasoning"}
@@ -2659,7 +2662,8 @@ class CodexStreamTranslator:
                     return out
                 if iid not in self._tools_started:
                     out.extend(self._tool_use(item))
-                elif t == "fileChange":
+                elif t == "fileChange" or (t == "webSearch" and (item.get("query") or item.get("action"))):
+                    # Codex can start a search before it knows the queries or destination.
                     out.append(self._tool_update(item))
                 out.append(self._tool_result(item))
             elif t in _PROCESS_ITEM_TYPES:
@@ -3312,13 +3316,12 @@ class CodexStreamTranslator:
                 status = "failed"
             elif success is True:
                 status = "succeeded"
-        elif item_type == "webSearch":
-            raw_content = {
-                "query": item.get("query"),
-                "action": item.get("action"),
-            }
-            status = "succeeded"
-        text, was_truncated = bounded_text(raw_content, self.tool_result_max)
+        if item_type == "webSearch":
+            text, was_truncated = web_results(item, self.tool_result_max)
+            if status == "unknown":
+                status = "succeeded"
+        else:
+            text, was_truncated = bounded_text(raw_content, self.tool_result_max)
         truncated = True if was_truncated else None
         if item_type == "fileChange" and diff_truncated:
             truncated = True
@@ -3849,10 +3852,7 @@ def _tool_input(item: dict) -> dict:
             out["namespace"] = item.get("namespace")
         return out
     if item_type == "webSearch":
-        return {
-            key: item.get(key) for key in ("query", "action")
-            if item.get(key) is not None
-        }
+        return web_input(item)
     return {}
 
 
@@ -5314,6 +5314,29 @@ def codex_translate_history(
                         result.truncated = True
                         result.diff = None
                     upsert_tool_result(result)
+            elif (t == "event_msg" and (
+                payload_type == "web_search_end" or (
+                    payload_type == "item_completed" and isinstance(p.get("item"), dict)
+                    and web_item(p["item"])
+                )
+            )) or (t == "response_item" and payload_type in ("webSearch", "web_search_call")):
+                item = p["item"] if payload_type == "item_completed" else p
+                tool_id = _history_id(item.get("call_id") or item.get("id"), "tool", line_no, raw_ts)
+                # The same search may also have a terse response record.
+                # It must not erase titles/URLs from an earlier completion.
+                if tool_id in seen_tool_results and not item.get("results"):
+                    continue
+                open_assistant_only_turn()
+                data = bounded_tool_input(web_input(item), 64 * 1024)
+                title = _hist_tool_presentation("webSearch", data)[2]
+                upsert_tool_use(tool_id, "webSearch", "web_search", title, None, data, line_no, raw_ts)
+                links, clipped = web_results(item, tool_result_max)
+                status = _process_status(item.get("status"))
+                upsert_tool_result(ToolResult(
+                    tool_use_id=tool_id, content=links, truncated=clipped or None,
+                    is_error=status in {"failed", "declined", "cancelled", "interrupted"},
+                    status="succeeded" if status == "unknown" else status,
+                ))
             elif t == "event_msg" and payload_type == "item_completed":
                 item = p.get("item") if isinstance(p.get("item"), dict) else {}
                 item_type = str(item.get("type") or "").replace("_", "").lower()
@@ -5468,33 +5491,6 @@ def codex_translate_history(
                         diff_truncated=diff_truncated,
                     ))
                     _attach_change_source(events[-1], p.get("changes"))
-            elif t == "event_msg" and payload_type == "web_search_end":
-                open_assistant_only_turn()
-                ensure_assistant(line_no, raw_ts)
-                tool_id = _history_id(
-                    p.get("call_id"), "tool", line_no, raw_ts)
-                query, _ = bounded_text(p.get("query"), 16 * 1024)
-                if tool_id not in seen_tool_uses:
-                    seen_tool_uses.add(tool_id)
-                    turn_visible = True
-                    append_event(ToolUse(
-                        message_id=cur_mid or "",
-                        tool_use_id=tool_id,
-                        tool="webSearch",
-                        input=bounded_tool_input({
-                            "query": query, "action": p.get("action"),
-                        }, 64 * 1024),
-                        category="web_search",
-                        title=(f"搜索 {query}" if query else "搜索网页")[:1024],
-                    ))
-                if tool_id not in seen_tool_results:
-                    seen_tool_results.add(tool_id)
-                    append_event(ToolResult(
-                        tool_use_id=tool_id,
-                        content="",
-                        is_error=False,
-                        status="succeeded",
-                    ))
             elif t == "event_msg" and payload_type == "sub_agent_activity":
                 open_assistant_only_turn()
                 item = {

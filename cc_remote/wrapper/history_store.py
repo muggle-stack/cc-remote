@@ -105,7 +105,8 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v67 assigns public question receipts to their respective Claude responses.
 # v68 adds Codex question receipts to derived summaries, reusing the
 # existing bounded wire fields so older readers can still accept the page.
-_SCHEMA_VERSION = 68
+# v69 includes native web.search results previously omitted from Codex history.
+_SCHEMA_VERSION = 69
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -1624,6 +1625,15 @@ class HistoryIndexStore:
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
             current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current in range(60, 69):
+                # Older translators could discard the entire Extension, so
+                # even a completed turn without a tool name can be stale.
+                for table in ("history_pages", "history_turn_details"):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE engine='codex' AND "
+                        "(instr(payload_json, ?) OR instr(payload_json, ?) OR instr(payload_json, ?))",
+                        (b'"type":"turn_end"', b'"tool":"webSearch"', b'tools.web__run('),
+                    )
             if current in range(61, 68):
                 # Direct-answer pages cannot acquire a process receipt. Keep
                 # them and all source-bound details across the migration.

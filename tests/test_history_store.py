@@ -314,6 +314,31 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     assert not store._compact_memory
 
 
+def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    for engine in ("codex", "claude"):
+        for name, event in (
+            ("native", {"type": "turn_end", "ok": True}),
+            ("legacy", {"type": "tool_use", "tool_use_id": "s", "tool": "webSearch", "input": {}}),
+            ("shell", {"type": "tool_use", "tool_use_id": "x", "tool": "shell",
+                       "input": {"command": "await tools.web__run({})"}}),
+        ):
+            events = (*_page(name).events, event)
+            store.put_page(name, engine, source, before=None, limit=4, page=MaterializedHistoryPage(
+                events=events, turns=materialize_history_turns(events), has_more=False,
+                oldest_id=name, newest_id=name,
+            ))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA user_version=68")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    with sqlite3.connect(migrated.path) as connection:
+        for table in ("history_pages", "history_turn_details"):
+            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("claude",)] * 3
+
+
 @pytest.mark.parametrize("old_version", [64, 65, 66, 67])
 def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
