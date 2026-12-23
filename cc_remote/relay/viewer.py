@@ -142,6 +142,7 @@ class PendingRead:
     expected: int = 0
     received: int = 0
     head: bool = False
+    video: bool = False
     max_bytes: int = MAX_FILE_BYTES
 
 
@@ -258,6 +259,10 @@ class ViewerPeer:
             await self.send({**payload, "request_id": request_id,
                              "method": method, "headers": headers})
             status, response_headers = await asyncio.wait_for(pending.metadata, 15)
+            pending.video = (
+                payload["type"] == "media_request"
+                and response_headers.get("content-type", "").startswith("video/")
+            )
             return request_id, status, response_headers
         except BaseException:
             await self.cancel(request_id)
@@ -266,14 +271,25 @@ class ViewerPeer:
     async def stream(self, request_id: str, authorize):
         try:
             pending = self.pending[request_id]
+            # Replenish a video stream every two consumed blocks. The window
+            # counts both queued and in-flight blocks, even with a slow browser.
+            refill_at = PULL_WINDOW - 2 if pending.video else 0
             window = 0
             delivered = 0
             while True:
                 await authorize()
-                if not window:
-                    pending.credit += PULL_WINDOW
-                    await self.send({"type": "pull", "request_id": request_id, "credits": PULL_WINDOW})
-                    window = PULL_WINDOW
+                if window <= refill_at:
+                    target = PULL_WINDOW
+                    if pending.video:
+                        left = pending.expected - delivered
+                        if not left:
+                            break
+                        target = min(target, (left + CHUNK_SIZE - 1) // CHUNK_SIZE)
+                    if target > window:
+                        credits = target - window
+                        pending.credit += credits
+                        await self.send({"type": "pull", "request_id": request_id, "credits": credits})
+                        window = target
                 chunk = await asyncio.wait_for(pending.chunks.get(), 30)
                 if isinstance(chunk, Exception):
                     raise chunk

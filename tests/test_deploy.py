@@ -25,6 +25,7 @@ from deploy.caddy_managed_block import (
     GLOBAL_BEGIN_MARKER,
     GLOBAL_END_MARKER,
     CaddyMergeError,
+    _supports_write_idle,
     render_managed_caddyfile,
 )
 from deploy.validate_protocol_bundle import (
@@ -985,11 +986,37 @@ def test_caddy_managed_block_preserves_other_sites_and_is_idempotent():
     assert merged.count(GLOBAL_END_MARKER) == 1
     assert "read_header 10s" in merged
     assert "read_body 15s" in merged
-    assert "write 30s" in merged
+    assert "write_idle 30s" in merged
+    assert "write 30s" not in merged
     assert "idle 2m" in merged
     assert "max_header_size 64KB" in merged
     assert site.rstrip() in merged
     assert render_managed_caddyfile(merged, site, "cc.example.com") == merged
+
+
+def test_caddy_migrates_total_write_timeout_and_supports_older_proxies():
+    site = "cc.example.com {\n\treverse_proxy 127.0.0.1:8765\n}\n"
+    old = render_managed_caddyfile("", site, "cc.example.com").replace("write_idle 30s", "write 30s")
+    merged = render_managed_caddyfile(old, site, "cc.example.com")
+    assert merged == old.replace("write 30s", "write_idle 30s")
+    legacy = render_managed_caddyfile(old, site, "cc.example.com", write_idle=False)
+    assert legacy == old.replace("write 30s", "write 1h")
+    assert render_managed_caddyfile(legacy, site, "cc.example.com") == merged
+
+
+def test_caddy_write_idle_probe_only_falls_back_for_unsupported_directive(monkeypatch):
+    def probe(cmd, **kwargs):
+        assert cmd[:2] == ["caddy", "adapt"] and "write_idle" in kwargs["input"]
+        return subprocess.CompletedProcess(cmd, int(bool(error)), stderr=error)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    error = ""
+    assert _supports_write_idle()
+    error = "unrecognized timeouts option 'write_idle', at -:4"
+    assert not _supports_write_idle()
+    error = "could not load config"
+    with pytest.raises(subprocess.CalledProcessError):
+        _supports_write_idle()
 
 
 def test_caddy_managed_block_updates_only_its_marked_region():

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Icon } from "../icons";
 import "./VideoDownload.css";
 
@@ -52,8 +52,8 @@ function SaveVideo({ file }: { file: File }) {
 
 // Mounted under a player keyed by machine and media ID. Only iOS uses this
 // path. Desktop and other devices keep their native, streaming download link.
-export function VideoDownload({ src, title, size }: {
-  src: string; title: string; size?: number;
+export function VideoDownload({ src, title, size, info }: {
+  src: string; title: string; size?: number; info: ReactNode;
 }) {
   const [state, setState] = useState<Download>({ phase: "idle" });
   const active = useRef<XMLHttpRequest | null>(null);
@@ -116,12 +116,13 @@ export function VideoDownload({ src, title, size }: {
       const length = Number(request.getResponseHeader("Content-Length"));
       if (request.status !== 200 || !blob?.size
           || (expected && expected !== blob.size) || (length && length !== blob.size)
-          || !["video/mp4", "video/webm", "application/octet-stream"].includes(blob.type)) {
+          || !["video/mp4", "video/webm", "video/quicktime", "application/octet-stream"].includes(blob.type)) {
         finish({ phase: "error" });
         return;
       }
-      const type = blob.type === "application/octet-stream"
-        ? (/\.webm$/i.test(title) ? "video/webm" : "video/mp4") : blob.type;
+      const fallback = /\.webm$/i.test(title) ? "video/webm"
+        : /\.mov$/i.test(title) ? "video/quicktime" : "video/mp4";
+      const type = blob.type === "application/octet-stream" ? fallback : blob.type;
       finish({ phase: "ready", file: new File([blob], title, { type }) });
     };
     watch();
@@ -132,7 +133,7 @@ export function VideoDownload({ src, title, size }: {
     ? Math.min(99, Math.floor(state.loaded / state.total * 100)) : undefined;
   return <div className="artifact-video-footer video-download">
     {state.phase === "idle" && <>
-      <span>{size != null ? mib(size) : "视频"}</span>
+      {info}
       <a href={href} download={title} onClick={e => {
         e.preventDefault();
         start();

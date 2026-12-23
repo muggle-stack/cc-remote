@@ -250,9 +250,10 @@ CSS url／import 和 srcset。脚本通过 `img.src` 或 `img.setAttribute("src"
   静态资源 ETag，传输中检查文件变化。不能保证正在修改的目录是原子快照。
 - 新聊天消息不会重建当前 iframe。短暂断线保留画面并提示重连；权限撤销清理
   iframe。重连创建新实例，不承诺保留原页面内部状态。
-- Isolated 代理应为长资源响应设置**有界且经过评估**的写入超时。现有部署的全局 30 秒写
-  超时可能截断慢网络的大模型传输；不要关闭所有超时。保持 header/body 读取
-  超时，必要时使用隔离的预览监听配置或缩小模型后，再做外网验收。
+- Isolated 代理应为长资源响应设置**有界且经过评估**的写入超时。旧配置的全局
+  `write 30s` 会截断超过 30 秒的传输。托管配置优先使用 `write_idle 30s`，
+  旧版 Caddy 不支持时会提示并设置 `write 1h`。保留 header/body 读取超时，
+  更新配置后再做外网验收。
   Bridge 二进制走 WebSocket，不受这个 HTTP 响应总时长影响，但仍有单块空闲、
   连接、资源总时长和实例有效期限制。
 
@@ -290,7 +291,7 @@ npm --prefix web run test:viewer
 
 ## Native video file previews (protocol v86)
 
-Explicitly opening an MP4/M4V file uses the existing file authorization boundary
+Explicitly opening an MP4, M4V, MOV or WebM video uses the existing file authorization boundary
 and returns only a short-lived opaque media ID in `FilePreview`. It is not a
 publication, does not appear in the page catalog, and cannot open a private URL.
 The main application renders a native `<video controls playsinline>` player;
@@ -309,6 +310,19 @@ the file permission checks; each chunk verifies descriptor validity and file
 identity. Modified files must be reopened. The initial limit is 256 MiB, matching
 the Viewer transport limit. Browser codec support still applies (H.264/AAC MP4 is
 recommended); unsupported media offers download rather than server transcoding.
+
+For native video the Relay replenishes two 64 KiB blocks at a time, keeping
+at most eight blocks queued or in flight per request. Other resources retain
+their original pull schedule. The panel leaves startup and seeks to the native
+player. After two stalls lasting at least 120 ms each within ten seconds it waits for up to
+three seconds of playable data, with a four-second wait limit. The user can
+resume immediately or keep the player paused.
+
+The managed Caddy configuration uses a 30-second idle write timeout so an
+active range or download can continue past 30 seconds. Caddy versions without
+`write_idle` receive a one-hour total write limit and an installer warning.
+The timeout is a shared server setting. An independently managed proxy should
+also allow long, progressing responses.
 
 Static HTML previews also accept MP3/M4A/AAC/WAV/OGG/Opus/FLAC and
 MP4/M4V/WebM/OGV resources within their existing publication boundaries.

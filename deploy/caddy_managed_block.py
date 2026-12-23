@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import subprocess
+import sys
 
 
 BEGIN_MARKER = "# BEGIN cc-remote managed site"
@@ -18,7 +20,7 @@ _MANAGED_SERVER_LIMITS = """\
 \t\ttimeouts {
 \t\t\tread_header 10s
 \t\t\tread_body 15s
-\t\t\twrite 30s
+\t\t\twrite_idle 30s
 \t\t\tidle 2m
 \t\t}
 \t\tmax_header_size 64KB
@@ -163,7 +165,7 @@ def _has_top_level_servers(text: str, opening: int, closing: int) -> bool:
     return depth == 1 and at_directive_start and token == "servers"
 
 
-def _render_global_limits(current_text: str) -> str:
+def _render_global_limits(current_text: str, *, write_idle: bool) -> str:
     """Add or update the one managed catch-all Caddy ``servers`` block.
 
     Existing global options are preserved byte-for-byte.  An unmanaged
@@ -172,6 +174,11 @@ def _render_global_limits(current_text: str) -> str:
     ambiguous, so that case needs an administrator to reconcile it explicitly.
     """
 
+    # A total response deadline cuts off healthy downloads and long video ranges.
+    # Keep a finite fallback on older Caddy releases without idle write deadlines.
+    limits = _MANAGED_SERVER_LIMITS
+    if not write_idle:
+        limits = limits.replace("write_idle 30s", "write 1h")
     begins = _marker_line_spans(current_text, GLOBAL_BEGIN_MARKER)
     ends = _marker_line_spans(current_text, GLOBAL_END_MARKER)
     if begins or ends:
@@ -204,13 +211,13 @@ def _render_global_limits(current_text: str) -> str:
             )
         return (
             current_text[:begin_start]
-            + _MANAGED_SERVER_LIMITS
+            + limits
             + current_text[end_end:]
         )
 
     global_span = _global_block_span(current_text)
     if global_span is None:
-        managed_global = "{\n" + _MANAGED_SERVER_LIMITS + "}\n\n"
+        managed_global = "{\n" + limits + "}\n\n"
         return managed_global + current_text
 
     opening, closing = global_span
@@ -221,11 +228,11 @@ def _render_global_limits(current_text: str) -> str:
         )
     prefix = current_text[:closing]
     separator = "" if prefix.endswith(("\n", "\r")) else "\n"
-    return prefix + separator + _MANAGED_SERVER_LIMITS + current_text[closing:]
+    return prefix + separator + limits + current_text[closing:]
 
 
 def render_managed_caddyfile(
-    current_text: str, site_text: str, domain: str
+    current_text: str, site_text: str, domain: str, *, write_idle: bool = True,
 ) -> str:
     """Return a full Caddyfile with exactly one managed cc-remote block.
 
@@ -270,12 +277,12 @@ def render_managed_caddyfile(
             raise CaddyMergeError(
                 f"{domain} also appears outside the cc-remote managed block"
             )
-        return _render_global_limits(prefix + managed + suffix)
+        return _render_global_limits(prefix + managed + suffix, write_idle=write_idle)
 
     # setup-vps.sh historically replaced the entire Caddyfile with this exact
     # rendered template. Wrap that known legacy layout without duplicating it.
     if current_text.rstrip("\r\n") == site.rstrip("\r\n"):
-        return _render_global_limits(managed)
+        return _render_global_limits(managed, write_idle=write_idle)
 
     if domain in current_text:
         raise CaddyMergeError(
@@ -289,7 +296,22 @@ def render_managed_caddyfile(
             base += "\n"
         if not base.endswith(("\n\n", "\r\n\r\n")):
             base += "\n"
-    return _render_global_limits(base + managed)
+    return _render_global_limits(base + managed, write_idle=write_idle)
+
+
+def _supports_write_idle() -> bool:
+    # Probe only the directive. Never treat errors in the operator's config as
+    # a reason to fall back. setup-vps.sh validates the full merged candidate.
+    probe = subprocess.run(
+        ["caddy", "adapt", "--config", "-", "--adapter", "caddyfile"],
+        input="{\n" + _MANAGED_SERVER_LIMITS + "}\n:8080 {\n\trespond 200\n}\n",
+        text=True, capture_output=True, timeout=10,
+    )
+    if probe.returncode and "unrecognized timeouts option 'write_idle'" in probe.stderr:
+        print("Caddy lacks write_idle. Using a 1h total response deadline.", file=sys.stderr)
+        return False
+    probe.check_returncode()
+    return True
 
 
 def main() -> int:
@@ -303,7 +325,7 @@ def main() -> int:
     current = args.current.read_text() if args.current.exists() else ""
     site = args.site.read_text()
     try:
-        merged = render_managed_caddyfile(current, site, args.domain)
+        merged = render_managed_caddyfile(current, site, args.domain, write_idle=_supports_write_idle())
     except CaddyMergeError as exc:
         parser.error(str(exc))
     args.output.write_text(merged)
