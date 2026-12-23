@@ -728,13 +728,14 @@ type PanelRelayEvent<T = ServerEvent> = T extends ServerEvent
 // traffic terminates in this in-memory relay; no real session is touched.
 async function mockRightPanelRelay(
   page: import("@playwright/test").Page,
-  { visible = false, retained = true, engine = "codex", seedTurns = [], parentSid = "layout-parent",
+  { visible = false, retained = true, btwRevision = 1, engine = "codex", seedTurns = [], parentSid = "layout-parent",
     secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
     imageAssets = false, imageData, externalPreview, historyReply, navigationReply, listReply, capabilityReply,
     holdSnapshot,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
+    btwRevision?: number;
     engine?: "codex" | "claude" | "dsh" | "antigravity";
     devices?: { machine_id: string; label: string; online: boolean;
       file_preview?: boolean; history_archive?: boolean }[];
@@ -811,7 +812,7 @@ async function mockRightPanelRelay(
       commands.push(command);
       if (command.type === "hello") {
         if (engine === "antigravity") emit({ type: "antigravity_availability", enabled: true });
-        emit({ type: "btw_sync", generation: "layout-generation", revision: 1,
+        emit({ type: "btw_sync", generation: "layout-generation", revision: btwRevision,
           sessions: retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
             engine, created_at: 1, state: "running" }] : [] });
         snapshot(deferParentState ? "layout-other" : machineParentSid);
@@ -10729,7 +10730,7 @@ for (const engine of ["claude", "codex", "dsh"] as const) {
   });
 }
 
-test("side chat scope notifies once in background and respects privacy, replay and main activity", async ({ page }) => {
+async function mockBtwNotifications(page: import("@playwright/test").Page) {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.addInitScript(() => {
     localStorage.setItem("cc_remote_notification_mode", "generic");
@@ -10742,12 +10743,49 @@ test("side chat scope notifies once in background and respects privacy, replay a
     Object.defineProperty(navigator, "serviceWorker", { configurable: true,
       value: { ready, addEventListener() {}, removeEventListener() {}, register: () => ready } });
   });
-  const relay = await mockRightPanelRelay(page, { engine: "codex", parentState: "running" });
   const notices = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("test-notices") ?? "[]"));
   const background = (value: boolean) => page.evaluate(hidden => {
     Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
     document.dispatchEvent(new Event("visibilitychange"));
   }, value);
+  return { notices, background };
+}
+
+for (const btwRevision of [1, 0]) {
+  test(`side chat scope re-arms DSH reminders after idle at revision ${btwRevision}`, async ({ page }) => {
+    const { notices, background } = await mockBtwNotifications(page);
+    const relay = await mockRightPanelRelay(page, { engine: "dsh", btwRevision });
+    await page.goto("/");
+    const badge = page.locator(".scard").filter({ hasText: "Layout parent" }).first().locator(".btw-running");
+    const sid = "btw-layout-child";
+    await expect(badge).toBeVisible();
+    relay.emit({ type: "state", sid, state: "idle", seq: 1 });
+    await expect(badge).toHaveCount(0);
+    await background(true);
+    for (const round of [1, 2]) {
+      relay.emit({ type: "state", sid, state: "running", seq: round * 2 });
+      await expect(badge).toBeVisible();
+      await expect.poll(notices).toHaveLength(round);
+      if (round === 1) {
+        const hellos = () => relay.commands.filter(c => c.type === "hello").length;
+        const before = hellos();
+        relay.emit({ type: "wrapper_disconnected" });
+        relay.emit({ type: "wrapper_reconnected", generation: "layout-generation", state: "idle" });
+        await expect.poll(hellos).toBeGreaterThan(before);
+        await expect(badge).toBeVisible();
+      }
+      await background(false);
+      await background(true);
+      expect(await notices()).toHaveLength(round);
+      relay.emit({ type: "state", sid, state: "idle", seq: round * 2 + 1 });
+      await expect(badge).toHaveCount(0);
+    }
+  });
+}
+
+test("side chat scope notifies once in background and respects privacy, replay and main activity", async ({ page }) => {
+  const { notices, background } = await mockBtwNotifications(page);
+  const relay = await mockRightPanelRelay(page, { engine: "codex", parentState: "running" });
   await page.goto("/");
   const parent = page.locator(".scard").filter({ hasText: "Layout parent" }).first();
   const badge = parent.locator(".btw-running");

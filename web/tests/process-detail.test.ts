@@ -445,6 +445,21 @@ try {
   assert.equal(joinedSeam[0].kind === "tool" && joinedSeam[0].result?.content, "files");
   assert.equal(joinedSeam[0].done, true);
 
+  const zeroCatalog = reduce(initialState, {
+    type: "event", event: event({
+      type: "btw_sync", generation: "wrapper-one", revision: 0, sessions: [],
+    }),
+  });
+  assert.equal(initialState.btwCatalogReady, false);
+  assert.equal(zeroCatalog.btwCatalogReady, true, "even an empty revision-zero catalog is authoritative");
+  assert.equal(reduce(zeroCatalog, { type: "clear_all_btw" }).btwCatalogReady, false);
+  for (const change of [
+    { type: "wrapper_disconnected" }, { type: "wrapper_reconnected", state: "idle" },
+    { type: "error", code: "wrapper_offline", message: "offline" },
+  ]) {
+    assert.equal(reduce(zeroCatalog, { type: "event", event: event(change) }).btwCatalogReady, false);
+  }
+
   let multiBtwState = reduce(initialState, {
     type: "event", event: event({
       type: "btw_opened", sid: "btw-one", request_id: "open-one",
@@ -516,6 +531,10 @@ try {
   multiBtwState = reduce(multiBtwState, {
     type: "conn", connState: "reconnecting",
   });
+  assert.equal(multiBtwState.btwCatalogReady, false);
+  assert.equal(reduce(multiBtwState, {
+    type: "event", event: event({ type: "btw_sync", generation: "wrapper-one", revision: 2, sessions: [] }),
+  }).btwCatalogReady, false, "out-of-order catalogs cannot establish readiness");
   multiBtwState = reduce(multiBtwState, {
     type: "event", event: event({
       type: "btw_sync", generation: "wrapper-one", revision: 4,

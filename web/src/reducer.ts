@@ -508,6 +508,9 @@ export interface AppState {
   // Orders the authoritative reconnect catalog and subsequent open/close
   // mutations. It is scoped to one Wrapper generation (which resets state).
   btwRevision: number;
+  // A restarted Wrapper can restore DSH chats at revision zero. Only a
+  // current BtwSync establishes which side chats exist on this connection.
+  btwCatalogReady: boolean;
   // Native model catalogs scoped by account and, for Claude Code, directory.
   catalog: Catalog;
   // engine -> the model a NEW no-override session starts on.
@@ -681,6 +684,7 @@ export const initialState: AppState = {
   retainedHistoryBrowse: null,
   btwByParentSid: {},
   btwRevision: 0,
+  btwCatalogReady: false,
   catalog: {},
   catalogDefault: {},
   catalogDefaultEffort: {},
@@ -2696,6 +2700,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         // A reconnect may land on a restarted relay with no wrapper. Wait for
         // replay/snapshot proof before allowing background queue removal.
         wrapperOnline: action.connState === "connected" ? state.wrapperOnline : false,
+        btwCatalogReady: action.connState === "connected" && state.btwCatalogReady,
         antigravityAvailable: action.connState === "connected" ? state.antigravityAvailable : undefined,
         engineSetupErrors: action.connState === "connected" ? state.engineSetupErrors : undefined,
         wrapperConnection: action.connState === "connected" ? "syncing" : undefined,
@@ -3070,14 +3075,14 @@ function reduceCurrent(state: AppState, action: Action): AppState {
     case "clear_all_btw": {
       const groups = Object.values(state.btwByParentSid);
       if (groups.length === 0) {
-        return state.btwRevision === 0
-          ? state : { ...state, btwRevision: 0 };
+        return state.btwRevision === 0 && !state.btwCatalogReady
+          ? state : { ...state, btwRevision: 0, btwCatalogReady: false };
       }
       const runtimes = { ...state.runtimes };
       for (const group of groups) {
         for (const chat of group.chats) delete runtimes[chat.sid];
       }
-      return { ...state, btwByParentSid: {}, btwRevision: 0, runtimes };
+      return { ...state, btwByParentSid: {}, btwRevision: 0, btwCatalogReady: false, runtimes };
     }
     case "clear_session_list":
       return {
@@ -3850,6 +3855,7 @@ function reduceEvent(
         ...state,
         btwByParentSid,
         btwRevision: e.revision,
+        btwCatalogReady: true,
         runtimes,
       };
     }
@@ -5637,6 +5643,7 @@ function reduceEvent(
       return {
         ...state,
         runtimes: resetRuntimeSync(state.runtimes),
+        btwCatalogReady: false,
         wrapperOnline: false,
         antigravityAvailable: undefined,
         engineSetupErrors: undefined,
@@ -5650,7 +5657,7 @@ function reduceEvent(
       // The event only proves a process connected to the relay. Wait for this
       // client's Hello replay/snapshot before draining any queued turns.
       return { ...state, runtimes: resetRuntimeSync(state.runtimes),
-        wrapperOnline: false, wrapperConnection: "syncing",
+        wrapperOnline: false, wrapperConnection: "syncing", btwCatalogReady: false,
         antigravityAvailable: undefined, engineSetupErrors: undefined,
         banner: "machine reconnected — syncing…" };
     case "diff_report":
@@ -6487,6 +6494,7 @@ function reduceEvent(
         return {
           ...state,
           runtimes: resetRuntimeSync(state.runtimes),
+          btwCatalogReady: false,
           wrapperOnline: false,
           antigravityAvailable: undefined,
           engineSetupErrors: undefined,

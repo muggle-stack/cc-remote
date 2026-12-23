@@ -45,15 +45,13 @@ export function useBtwActivity(
   const refresh = useEffectEvent(() => {
     const sent = shown.current.get(machineId) ?? new Set<string>();
     shown.current.set(machineId, sent);
-    if (state.btwRevision > 0) {
-      for (const sid of sent) if (!busy.has(sid) && !replaying.has(sid)) sent.delete(sid);
-    }
+    for (const sid of sent) if (!busy.has(sid) && !replaying.has(sid)) sent.delete(sid);
     return [...eligible].some(sid => !sent.has(sid));
   });
   const deliver = useEffectEvent((registration: ServiceWorkerRegistration) => {
     const current = readNotificationMode(localStorage);
     const sent = shown.current.get(machineId);
-    if (!sent || !document.hidden || !online || !authed || current === "off"
+    if (!sent || !document.hidden || !online || !authed || !state.btwCatalogReady || current === "off"
         || Notification.permission !== "granted") return;
     for (const sid of eligible) {
       if (sent.has(sid)) continue;
@@ -74,7 +72,8 @@ export function useBtwActivity(
   });
   useEffect(() => {
     if (!authed) { shown.current.clear(); return; }
-    if (!online || !refresh() || mode === "off" || typeof Notification === "undefined") return;
+    // An empty local reset during reconnect is not proof the work finished.
+    if (!online || !state.btwCatalogReady || !refresh() || mode === "off" || typeof Notification === "undefined") return;
     let cancelled = false;
     const notify = () => {
       if (!document.hidden || Notification.permission !== "granted") return;
@@ -88,6 +87,6 @@ export function useBtwActivity(
       cancelled = true;
       document.removeEventListener("visibilitychange", notify);
     };
-  }, [authed, online, machineId, mode, signature, state.btwRevision]);
+  }, [authed, online, machineId, mode, signature, state.btwCatalogReady]);
   return visible;
 }
