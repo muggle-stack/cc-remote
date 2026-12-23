@@ -14873,6 +14873,129 @@ test("HTML preview fits local resources in the frame and downloads the original 
   expect(readFileSync((await (await download).path())!)).toEqual(original);
 });
 
+async function openTruncatedHtml(page: import("@playwright/test").Page, size: number,
+  handle: (route: import("@playwright/test").Route) => Promise<void>, mediaId?: string) {
+  const path = "/tmp/layout/screens.html";
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "screens", prompt: "查看截图", done: true,
+    blocks: [{ kind: "text", message_id: "screens-answer", channel: "final", done: true,
+      text: `[截图](<${path}>)` }],
+  }] });
+  await page.route("**/api/media/**", handle);
+  await page.goto("/");
+  await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
+  const request = () => relay.commands.find(command => command.type === "get_file_preview");
+  await expect.poll(request).toBeDefined();
+  relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(request()!.request_id),
+    path, format: "html", content: "<p>仅有开头</p>", truncated: true, size, media_id: mediaId });
+  return { panel: page.locator(".artifact-panel:visible"), relay };
+}
+
+test("HTML preview streams a large original into the isolated frame and keeps the download", async ({ page }) => {
+  const mediaId = "b".repeat(32);
+  const bytes = Buffer.from('\ufeff<html lang="zh"><head><!--' + "x".repeat(2 * 1024 * 1024)
+    + '--></head><body class="deck"><button onclick="this.textContent=\'已切换\'">最后一张图</button>'
+    + '<img src="https://cc-remote-preview-test.invalid/tracker.png"></body></html>');
+  const reads: string[] = [];
+  const outbound: string[] = [];
+  await page.route("https://cc-remote-preview-test.invalid/**", async route => {
+    outbound.push(route.request().url());
+    await route.abort();
+  });
+  const { panel } = await openTruncatedHtml(page, bytes.length, async route => {
+    reads.push(new URL(route.request().url()).pathname);
+    await route.fulfill({ contentType: "application/octet-stream", body: bytes });
+  }, mediaId);
+  const frame = panel.frameLocator('iframe[title="HTML 交互预览"]');
+  await expect(frame.locator("body.deck")).toBeVisible();
+  await frame.getByRole("button", { name: "最后一张图" }).click();
+  await expect(frame.getByRole("button", { name: "已切换" })).toBeVisible();
+  await expect(panel.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(panel.getByRole("link", { name: "下载原文件" })).toHaveAttribute(
+    "href", `/api/media/layout-machine/${mediaId}?download=1`);
+  await panel.getByRole("button", { name: "源码", exact: true }).click();
+  await expect(panel.locator("iframe")).toHaveCount(0);
+  await panel.getByRole("button", { name: "预览", exact: true }).click();
+  await expect(frame.locator("body.deck")).toBeVisible();
+  expect(reads).toEqual([`/api/media/layout-machine/${mediaId}`]);
+  expect(outbound).toEqual([]);
+});
+
+test("HTML preview never runs partial bytes and can retry a failed original", async ({ page }) => {
+  const bytes = Buffer.from("<p>完整内容</p>");
+  const failures = [bytes.subarray(0, -1), Buffer.concat([bytes, bytes]), Buffer.alloc(bytes.length, 0xff),
+    Buffer.alloc(bytes.length, 0)];
+  let reads = 0;
+  const { panel } = await openTruncatedHtml(page, bytes.length, async route => {
+    await route.fulfill({ contentType: "application/octet-stream", body: failures[reads++] ?? bytes });
+  }, "c".repeat(32));
+  for (let i = 0; i < failures.length; i++) {
+    await expect(panel.getByRole("alert")).toContainText("完整");
+    await expect(panel.locator("iframe")).toHaveCount(0);
+    await panel.getByRole("button", { name: "重试", exact: true }).click();
+  }
+  await expect(panel.frameLocator("iframe").locator("p")).toHaveText("完整内容");
+  expect(reads).toBe(failures.length + 1);
+});
+
+test("HTML preview aborts a 32 MiB request on reload and shows only the replacement", async ({ page }) => {
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (input, init) => {
+      if (String(input).startsWith("/api/media/")) {
+        init?.signal?.addEventListener("abort", () => { document.body.dataset.previewAborted = "yes"; });
+      }
+      return fetch(input, init);
+    };
+  });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const started = page.waitForRequest("**/api/media/**");
+  const { panel, relay } = await openTruncatedHtml(page, 32 * 1024 * 1024, async route => {
+    await pending;
+    await route.abort().catch(() => {});
+  }, "f".repeat(32));
+  try {
+    await started;
+    await panel.getByRole("button", { name: "文件信息：screens.html" }).click();
+    await panel.getByRole("button", { name: "重新读取" }).click();
+    const requests = () => relay.commands.filter(command => command.type === "get_file_preview");
+    await expect.poll(requests).toHaveLength(2);
+    const next = requests()[1];
+    relay.emit({ type: "file_preview", sid: "layout-parent", request_id: String(next.request_id),
+      path: String(next.path), format: "html", content: "<p>新版</p>", size: 13 });
+    await expect(page.locator("body")).toHaveAttribute("data-preview-aborted", "yes");
+    await expect(panel.frameLocator("iframe").locator("p")).toHaveText("新版");
+  } finally {
+    release();
+  }
+});
+
+test("HTML preview offers a download above 32 MiB without fetching or executing the excerpt", async ({ page }) => {
+  let reads = 0;
+  const { panel } = await openTruncatedHtml(page, 32 * 1024 * 1024 + 1, async route => {
+    reads++;
+    await route.abort();
+  }, "d".repeat(32));
+  await expect(panel.getByRole("status")).toContainText("超过 32 MiB");
+  await expect(panel.getByRole("link", { name: "下载原文件" })).toBeVisible();
+  await expect(panel.locator("iframe")).toHaveCount(0);
+  expect(reads).toBe(0);
+});
+
+test("HTML preview keeps a safe source excerpt if the original is unavailable", async ({ page }) => {
+  let reads = 0;
+  const { panel } = await openTruncatedHtml(page, 3 * 1024 * 1024, async route => {
+    reads++;
+    await route.abort();
+  });
+  await expect(panel.getByRole("status")).toContainText("原文件");
+  await expect(panel.locator(".source-file")).toContainText("<p>仅有开头</p>");
+  await expect(panel.locator("iframe")).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "下载原文件" })).toBeDisabled();
+  expect(reads).toBe(0);
+});
+
 test("HTML preview retains inline CSS images and adjacent layout declarations", async ({ page }) => {
   const outbound: string[] = [];
   await page.route("https://cc-remote-preview-test.invalid/**", (route) => {

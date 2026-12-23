@@ -12,37 +12,12 @@ import {
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
+import { MAX_PREVIEW_SOURCE_BYTES, readPreviewSource } from "../preview-source";
 import "./StlArtifactPreview.css";
 
-// Bound the browser's source buffer independently of the authenticated download.
 // At 500k faces, positions and normals alone consume about 34 MiB before upload.
-const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_TRIANGLES = 500_000;
 class MeshTooLarge extends Error {}
-
-async function readSource(src: string, size: number, signal: AbortSignal) {
-  const response = await fetch(src, { signal });
-  if (!response.ok || !response.body) throw new Error("STL read failed");
-  const bytes = new Uint8Array(size);
-  const reader = response.body.getReader();
-  let offset = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (offset + value.length > bytes.length) throw new Error("STL size changed");
-      bytes.set(value, offset);
-      offset += value.length;
-    }
-    if (offset !== size) throw new Error("STL read incomplete");
-    return bytes;
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-}
 
 function readGeometry(bytes: Uint8Array<ArrayBuffer>) {
   const triangles = bytes.length >= 84 ? new DataView(bytes.buffer).getUint32(80, true) : 0;
@@ -180,14 +155,14 @@ export default function StlArtifactPreview({ src, size, title }: { src?: string;
       setStatus("invalid");
       return;
     }
-    if (size > MAX_SOURCE_BYTES) {
+    if (size > MAX_PREVIEW_SOURCE_BYTES) {
       setStatus("too-large");
       return;
     }
     const controller = new AbortController();
     const { signal } = controller;
     setStatus("loading");
-    readSource(src, size, signal).then((bytes) => {
+    readPreviewSource(src, size, signal).then((bytes) => {
       if (signal.aborted) return;
       try {
         model.current = mountModel(surface, readGeometry(bytes), setStatus);
