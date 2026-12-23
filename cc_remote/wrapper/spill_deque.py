@@ -6,8 +6,9 @@ is free, and the session simply keeps growing. Reads (reconnect replay, tail
 text) walk disk and memory as one sequence, so callers see an ordinary deque.
 
 Files are unlinked at creation: they are private to this process and the kernel
-reclaims them on exit or crash. Every spill is one segment, closed as soon as the
-ring drops its last event.
+reclaims them on exit or crash. A ring holds at most two: the older one drains
+and is closed with its last event while the newer one takes every further spill.
+So neither open files nor disk use grow with the number of spills.
 """
 from __future__ import annotations
 
@@ -23,12 +24,20 @@ log = logger("cc_remote.wrapper.spill_deque")
 
 # Python object overhead of one small event beyond its serialized text.
 _EVENT_OVERHEAD = 1024
+_MAX_SEGMENTS = 2
 
 
 class _Segment:
     def __init__(self, directory: str | None):
         self.file = tempfile.TemporaryFile(prefix="cc-remote-spill-", dir=directory)
         self.rows: deque[tuple[int, int, int, int]] = deque()
+        self.end = 0
+
+    def write(self, raw: bytes, offset: int) -> None:
+        view = memoryview(raw)
+        while view:
+            written = os.pwrite(self.file.fileno(), view, offset)
+            view, offset = view[written:], offset + written
 
     def load(self, row):
         seq, _size, offset, length = row
@@ -58,44 +67,48 @@ class SpillDeque:
     def _spill(self) -> None:
         """Move the oldest events to disk until half the budget is free."""
         target = self.max_memory // 2
-        segment = None
-        before, offset = self._memory_bytes, 0
+        before = remaining = self._memory_bytes
+        reuse = len(self._segments) >= _MAX_SEGMENTS
+        segment = self._segments[-1] if reuse else None
+        rows: list[tuple[int, int, int, int]] = []
         try:
-            if self.directory:
-                Path(self.directory).mkdir(parents=True, exist_ok=True, mode=0o700)
-            segment = _Segment(self.directory)
-            remaining = before
+            if segment is None:
+                if self.directory:
+                    Path(self.directory).mkdir(parents=True, exist_ok=True, mode=0o700)
+                segment = _Segment(self.directory)
+            start = offset = segment.end
             for seq, message, size in self._memory:
-                if remaining <= target or len(segment.rows) >= len(self._memory) - 1:
+                if remaining <= target or len(rows) >= len(self._memory) - 1:
                     break
                 raw = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
-                segment.file.write(raw)
-                segment.rows.append((seq, size, offset, len(raw)))
+                segment.write(raw, offset)
+                rows.append((seq, size, offset, len(raw)))
                 offset += len(raw)
                 remaining -= size + _EVENT_OVERHEAD
-            segment.file.flush()
         except Exception as exc:
             # A full disk must not lose events or stop the session. Stay in RAM
             # (the ring's own limits still apply) and retry after more growth.
-            if segment is not None:
-                try:
-                    segment.file.close()
-                except OSError:
-                    pass
+            # A shared file keeps its rows: the next spill overwrites this tail.
+            if segment is not None and not reuse:
+                segment.file.close()
             self.max_memory = before * 2
             log.warning("session events could not be spilled",
                         error_type=type(exc).__name__)
             return
-        if not segment.rows:
-            segment.file.close()
+        if not rows:
+            if not reuse:
+                segment.file.close()
             return
-        for _ in segment.rows:
+        for _ in rows:
             _seq, _message, size = self._memory.popleft()
             self._memory_bytes -= size + _EVENT_OVERHEAD
-        self._segments.append(segment)
-        self._disk_count += len(segment.rows)
-        log.info("session events spilled to disk", events=len(segment.rows),
-                 disk_bytes=offset, memory_before=before,
+        segment.rows.extend(rows)
+        segment.end = offset
+        if not reuse:
+            self._segments.append(segment)
+        self._disk_count += len(rows)
+        log.info("session events spilled to disk", events=len(rows),
+                 disk_bytes=offset - start, memory_before=before,
                  memory_after=self._memory_bytes)
 
     def popleft(self) -> tuple[int, int]:

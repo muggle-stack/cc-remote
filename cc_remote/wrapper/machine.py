@@ -16204,6 +16204,8 @@ class WrapperMachine:
                     if before is not None
                     else "历史文件超过安全读取上限；请调大 "
                          "HISTORY_SOURCE_MAX_BYTES 或在终端中查看"
+                    if source_too_large
+                    else "历史暂时不可用，请稍后重试"
                 )
                 notice = Error(
                     code=ERR_INTERNAL,
@@ -16216,6 +16218,9 @@ class WrapperMachine:
                     generation=self.instance_id,
                     build_seq=build_seq,
                     live_seq=live_seq,
+                    # Not an empty conversation: the browser keeps its turns.
+                    authoritative=False,
+                    error=message,
                     events=[notice.model_dump(mode="json")],
                     has_more=False,
                     before=before,

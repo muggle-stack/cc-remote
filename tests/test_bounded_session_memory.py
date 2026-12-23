@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import os
 import json
 import uuid
 
@@ -319,3 +320,61 @@ def test_rewritten_transcript_never_serves_the_old_plan(tmp_path, append):
     cold = HistoryIndexStore(tmp_path / "cold")
     stream._plan_rows.clear()
     assert after == stream.transcript_plan_messages(SID, **_read(path, cold))
+
+
+def test_many_spills_share_two_files_and_bounded_disk(tmp_path):
+    plain, spilling = _rings(tmp_path, max_events=300)
+    disk = 0
+    for seq in range(1, 6_000):
+        event = _delta(seq, "x" * (seq % 700))
+        plain.append(event)
+        spilling.append(event)
+        segments = spilling._buf._segments
+        assert len(segments) <= 2
+        disk = max(disk, sum(os.fstat(s.file.fileno()).st_size for s in segments))
+    assert _wire([m for _, m in spilling._buf]) == _wire([m for _, m in plain._buf])
+    # Retained events are about 0.1 MB; every event ever written is over 2 MB.
+    assert 0 < disk < 600_000
+
+
+def test_failed_write_to_a_shared_file_loses_nothing(tmp_path, monkeypatch):
+    plain, spilling = _rings(tmp_path)
+    real, shared, failures = os.pwrite, [], []
+
+    def flaky(fd, data, offset):
+        if len(spilling._buf._segments) == 2:
+            shared.append(offset)
+            # Break three spills part way, after they wrote a few events.
+            if len(failures) < 3 and len(shared) == 20 * (len(failures) + 1):
+                failures.append(offset)
+                raise OSError("disk full")
+        return real(fd, bytes(data)[:97], offset)  # and force short writes
+
+    monkeypatch.setattr(os, "pwrite", flaky)
+    for seq in range(1, 390):
+        event = _delta(seq, f"{seq}-" + "y" * 200)
+        plain.append(event)
+        spilling.append(event)
+        spilling._buf.max_memory = 40_000
+    assert len(failures) == 3 and shared[-1] > failures[-1]
+    assert len(spilling._buf._segments) == 2 and spilling._buf._disk_count > 200
+    assert _wire([m for _, m in spilling._buf]) == _wire([m for _, m in plain._buf])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [None, "older-turn"])
+async def test_failed_large_page_never_replaces_the_browser_turns(tmp_path, monkeypatch, before):
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("{}\n" * 100)
+    machine, _ = _mk_machine()
+    monkeypatch.setattr(machine, "HISTORY_DIRECT_READ_BYTES", 10)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: str(path))
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: str(path))
+    monkeypatch.setattr(machine_module, "transcript_compact_history_page", lambda *_a, **_kw: None)
+    history = await machine._build_history(SID, limit=4, before=before, detail="summary")
+    assert history.authoritative is False and history.error
+    assert "HISTORY_SOURCE_MAX_BYTES" not in history.error
+    assert not history.turns
