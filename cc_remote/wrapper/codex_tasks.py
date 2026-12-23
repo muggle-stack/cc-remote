@@ -71,9 +71,12 @@ def read_task_activity(home: Path) -> dict[str, list[BackgroundProcessItem]]:
             notification = "accepted"
             summary = "Codex 已接收结果，等待处理完成"
         elif terminal and delivery in {"failed", "rejected", "unknown"}:
-            status = "failed"
-            summary = ("Codex 处理结果未确认，任务结果已保留" if delivery == "unknown"
-                       else "Codex 未能处理通知，任务结果已保留")
+            # Execution and result delivery have independent outcomes.
+            status = TASK_STATES[state]
+            outcome = "已完成" if state == "completed" else TASK_LABELS[state]
+            warning = {"failed": "通知处理失败", "rejected": "通知未送达",
+                       "unknown": "通知结果未确认"}[delivery]
+            summary = f"{outcome} · {warning}"
         callback_turn = None
         if terminal and delivery in {"accepted", "failed", "unknown"} and row.get("delivery_turn_id"):
             try:

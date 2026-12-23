@@ -715,7 +715,9 @@ def test_inactive_ephemeral_callback_releases_update_wait(
             assert task["state"] == "completed" and task["exit_code"] == 0
             assert task["output"] == b"original result"
             assert task["delivery"] == "unknown" and task["delivery_turn_id"] == "native-turn"
-            assert read_task_activity(reopened.home)[sid][0].status == "failed"
+            warning, = read_task_activity(reopened.home)[sid]
+            assert warning.status == "succeeded"
+            assert warning.summary == "已完成 · 通知结果未确认"
             assert not reopened.has_pending()
             assert not native.receipts and not native.commands
             assert "thread/resume" not in native.calls

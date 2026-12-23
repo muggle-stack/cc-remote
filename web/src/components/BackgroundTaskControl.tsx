@@ -1,8 +1,9 @@
 import {
-  useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore,
+  useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { isTaskAlert, readReviewedAlerts, reviewAlert, taskAlertKey } from "../background-task-alerts";
 import { PanelVisible } from "../right-panel-presentation";
 import { useAnchoredPopoverGeometry } from "../chat-dialog-geometry";
 import type { ProcessBlock } from "../domain/conversation";
@@ -18,6 +19,8 @@ export type RequestTaskParameters = (itemId: string, receive: (event: ProcessEve
 interface Props {
   /** The runtime's authoritative active list; parent reply completion is unrelated. */
   processes: ProcessBlock[];
+  alertScope?: string;
+  onReviewed?: (key: string) => void;
   onStopAgent?: (runId: string, stopId: string) => boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenAgent?: (runId: string, title?: string) => void;
@@ -38,6 +41,8 @@ function isActive(process: ProcessBlock): boolean {
 
 function taskStatus(process: ProcessBlock, now: number): string {
   if (process.task_notification === "pending") return "等待通知";
+  if (isTaskAlert(process) && process.status === "succeeded") return process.summary || "已完成 · 通知异常";
+  if (process.status === "cancelled") return "已取消";
   if (process.status === "failed" || process.status === "interrupted"
       || process.status === "declined") return "需要查看";
   const status = process.status === "pending" ? "等待中"
@@ -50,7 +55,7 @@ function taskStatus(process: ProcessBlock, now: number): string {
   return `${status} · ${duration}`;
 }
 
-function TaskActivity({ process, onOpenFile, onOpenAgent, onRequestParameters }: Omit<Props, "processes"> & {
+function TaskActivity({ process, onOpenFile, onOpenAgent, onRequestParameters, alertScope, onReviewed }: Omit<Props, "processes"> & {
   process: ProcessBlock;
 }) {
   const [parameters, setParameters] = useState<ProcessEvent | "loading" | "unavailable" | null>(null);
@@ -58,28 +63,36 @@ function TaskActivity({ process, onOpenFile, onOpenAgent, onRequestParameters }:
   useEffect(() => () => cancelRequest.current?.(), []);
 
   const request = process.item_id.startsWith("async-task:") ? onRequestParameters : undefined;
+  const alert = taskAlertKey(alertScope, process);
+  const openedAlert = useRef<string | null>(null);
+  // Opening a running task doesn't acknowledge a later failure, even if
+  // the detail panel stayed open across the transition.
+  useLayoutEffect(() => { openedAlert.current = null; }, [alert]);
   const openChanged = (open: boolean) => {
+    if (!open && alert && openedAlert.current === alert) onReviewed?.(alert);
+    openedAlert.current = open ? alert : null;
     cancelRequest.current?.();
     cancelRequest.current = null;
-    setParameters(open ? "loading" : null);
+    setParameters(open && request ? "loading" : null);
     if (open && request) {
       cancelRequest.current = request(process.item_id, detail => setParameters(detail ?? "unavailable"));
     }
   };
 
-  let block = process;
+  const base = alert && process.status === "succeeded" ? { ...process, summary: "任务结果已保留" } : process;
+  let block = base;
   if (parameters === "loading" || parameters === "unavailable") {
-    block = { ...process, detail: parameters === "loading" ? "正在读取任务参数…" : "任务参数暂不可用" };
+    block = { ...base, detail: parameters === "loading" ? "正在读取任务参数…" : "任务参数暂不可用" };
   } else if (parameters) {
     const timeout = parameters.input?.timeout_seconds;
     const summary = typeof timeout === "number"
-      ? [process.summary, `超时 ${timeout} 秒`].filter(Boolean).join(" · ")
-      : process.summary;
-    block = { ...process, command: parameters.command, cwd: parameters.cwd, summary,
+      ? [base.summary, `超时 ${timeout} 秒`].filter(Boolean).join(" · ")
+      : base.summary;
+    block = { ...base, command: parameters.command, cwd: parameters.cwd, summary,
       detail: parameters.truncated ? "命令预览已截断" : process.detail };
   }
   return <ProcessActivity block={block} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent}
-    onOpenChange={request ? openChanged : undefined} />;
+    onOpenChange={request || alert ? openChanged : undefined} />;
 }
 
 function StopAgent({ runId, stopId, onStop }: {
@@ -114,7 +127,8 @@ function TaskList({ processes, preview = false, ...actions }: Props & {
   }, [active]);
   const visible = preview ? processes.slice(0, 3) : processes;
   return <ul className={`background-task-list${preview ? " preview" : ""}`}>
-    {visible.map(process => <li key={process.item_id}>
+    {visible.map(process => <li key={process.item_id}
+      className={isTaskAlert(process) && process.status === "succeeded" ? "delivery-warning" : undefined}>
       {(preview || !actions.onOpenAgent) && process.processKind === "agent" &&
         <AgentSettingsLabel runId={process.item_id} running={!process.done} />}
       {preview ? <strong>{process.title}</strong>
@@ -189,6 +203,8 @@ function ActiveBackgroundTasks(props: Props) {
   const active = props.processes.filter(isActive).length;
   const waiting = props.processes.filter(process => process.task_notification === "pending").length;
   const needsAttention = props.processes.length - active - waiting;
+  const onlyDeliveryWarnings = needsAttention > 0 && props.processes.every(process =>
+    isActive(process) || process.task_notification === "pending" || (isTaskAlert(process) && process.status === "succeeded"));
   const label = ["后台任务", active && `${active} 项进行中`,
     needsAttention && `${needsAttention} 项需要查看`, waiting && `${waiting} 项等待通知`].filter(Boolean).join("，");
   const showPreview = visible && preview && !open && !mobile;
@@ -218,7 +234,7 @@ function ActiveBackgroundTasks(props: Props) {
       onPointerLeave={() => setPreview(false)}
       onBlur={() => setPreview(false)}
       onClick={() => { setPreview(false); setOpen(value => !value); }}>
-      <span className={`background-task-indicator${needsAttention ? " attention" : ""}`} aria-hidden="true" />
+      <span className={`background-task-indicator${onlyDeliveryWarnings ? " warning" : needsAttention ? " attention" : ""}`} aria-hidden="true" />
       <span>{active ? "后台任务" : needsAttention ? "需查看" : "待通知"} · {active || needsAttention || waiting}</span>
       <Icon name="chev" size={13} />
     </button>
@@ -239,5 +255,11 @@ function ActiveBackgroundTasks(props: Props) {
 export default function BackgroundTaskControl(props: Props) {
   // Unmount open state at the last native terminal/empty snapshot. A later task
   // starts collapsed; finishing the parent's reply alone never clears this list.
-  return props.processes.length ? <ActiveBackgroundTasks {...props} /> : null;
+  const [reviewed, setReviewed] = useState(readReviewedAlerts);
+  const processes = props.processes.filter(process => {
+    const key = taskAlertKey(props.alertScope, process);
+    return !key || !reviewed.has(key);
+  });
+  return processes.length ? <ActiveBackgroundTasks {...props} processes={processes}
+    onReviewed={key => setReviewed(reviewAlert(key, reviewed))} /> : null;
 }
