@@ -36,6 +36,8 @@ MAX_GRANTS = 256
 MAX_PENDING = 512
 GRANT_TTL = 3600
 LEASE_TTL = 90
+_MEDIA_UPLOAD_VERSIONS = frozenset({104, 105, PROTOCOL_VERSION})
+_VIEWER_VERSIONS = _MEDIA_UPLOAD_VERSIONS | {102}
 
 # Isolated pages navigate away from the bootstrap document. Install this before
 # the page's meta CSP, without removing or relaxing that policy. The parent
@@ -157,6 +159,7 @@ class ViewerPeer:
         self.media_previews = False
         self.file_previews = False
         self.media_uploads = False
+        self.mov_uploads = False
         self.upload_slots = asyncio.Semaphore(4)
         self.metadata_pending: dict[str, asyncio.Future] = {}
 
@@ -480,7 +483,7 @@ class ViewerRelay:
                 raise ValueError("catalog too large")
             hello = json.loads(first)
             if (not isinstance(hello, dict) or hello.get("type") != "hello"
-                    or hello.get("v") not in {102, PROTOCOL_VERSION}):
+                    or hello.get("v") not in _VIEWER_VERSIONS):
                 raise ValueError("Viewer protocol mismatch")
             machine_id = hello.get("machine_id")
             from cc_remote.config import valid_machine_id
@@ -494,7 +497,8 @@ class ViewerRelay:
             peer.session_pages = hello.get("session_pages") is True
             peer.media_previews = hello.get("media_previews") is True
             peer.file_previews = hello.get("file_previews") is True
-            peer.media_uploads = hello.get("v") == PROTOCOL_VERSION and hello.get("media_uploads") is True
+            peer.media_uploads = hello.get("v") in _MEDIA_UPLOAD_VERSIONS and hello.get("media_uploads") is True
+            peer.mov_uploads = peer.media_uploads and hello.get("v") == PROTOCOL_VERSION
             self.peers[machine_id] = peer
             async def check_credential():
                 while True:

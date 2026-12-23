@@ -261,11 +261,18 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
         listener.close()
 
 
-def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, publication):
+@pytest.mark.parametrize(("version", "suffix", "mime"), [
+    (104, "mp4", "video/mp4"), (105, "mp4", "video/mp4"),
+    (PROTOCOL_VERSION, "mp4", "video/mp4"), (PROTOCOL_VERSION, "MOV", "video/quicktime"),
+])
+def test_chat_media_resumes_and_plays_over_the_real_resource_channel(
+    tmp_path, publication, monkeypatch, version, suffix, mime,
+):
     from cc_remote.media_upload import MEDIA_UPLOAD_CHUNK_BYTES
     from cc_remote.wrapper.media_uploads import MediaUploads
     from cc_remote.wrapper.session_artifacts import SessionArtifactStore
 
+    monkeypatch.setattr("cc_remote.wrapper.viewer_transport.PROTOCOL_VERSION", version)
     store = SessionArtifactStore(tmp_path / "wrapper")
     uploads = MediaUploads(SimpleNamespace(store=store))
 
@@ -275,17 +282,30 @@ def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, p
         ):
             chunk = MEDIA_UPLOAD_CHUNK_BYTES
             body = b"\x00\x00\x00\x18ftypisom" + bytes(range(256)) * (7 * chunk // 256)
+            if suffix == "MOV":
+                body = (b"\0\0\0\x14ftypqt  \0\0\0\0qt  " + b"\0\0\0\x08wide"
+                        + (len(body) + 8).to_bytes(4, "big") + b"mdat" + body + b"\0\0\0\x0cmoovtest")
             identifier = "a" * 32
             begin = "/api/chat-uploads/device"
             endpoint = f"{begin}/{identifier}"
             origin = {"Origin": cfg.public_origin}
-            spec = {"upload_id": identifier, "filename": "clip.mp4", "size": len(body), "sid": "session"}
+            spec = {"upload_id": identifier, "filename": f"clip.{suffix}", "size": len(body), "sid": "session"}
             assert (await client.post(begin, json=spec)).status_code == 403
+            if version in (104, 105):
+                assert not app.state.viewers.peers["device"].mov_uploads
+                mov = {**spec, "filename": "clip.MOV"}
+                assert (await client.post(begin, json=mov, headers=origin)).status_code == 501
+            if suffix == "MOV":
+                peer = app.state.viewers.peers["device"]
+                assert peer.mov_uploads
+                peer.mov_uploads = False
+                assert (await client.post(begin, json=spec, headers=origin)).status_code == 501
+                peer.mov_uploads = True
             assert (await client.post(begin, json=spec, headers=origin)).json()["offset"] == 0
             assert (await client.get(f"/api/media/device/{identifier}")).status_code == 404
             # Simulate a hard-stop after a short write, before any application
             # cleanup or acknowledgement could run.
-            (store.root / f"media-{identifier}.mp4").write_bytes(body[:1237])
+            (store.root / f"media-{identifier}.{suffix.lower()}").write_bytes(body[:1237])
             checkpoint = (await client.get(endpoint)).json()
             assert checkpoint["offset"] == 1237
             assert checkpoint["prefix_digest"] == hashlib.sha256(
@@ -306,11 +326,11 @@ def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, p
             for offset in range(chunk, len(body), chunk):
                 response = await client.put(f"{endpoint}?offset={offset}", content=body[offset:offset + chunk], headers=origin)
                 assert response.status_code == 200, response.text
-            assert response.json()["media_type"] == "video/mp4"
+            assert response.json()["media_type"] == mime
             media = f"/api/media/device/{identifier}"
             tail = await client.get(media, headers={"Range": "bytes=-64"})
             assert tail.status_code == 206 and tail.content == body[-64:]
-            assert tail.headers["content-type"] == "video/mp4"
+            assert tail.headers["content-type"] == mime
             assert (await client.get(media)).content == body
             assert (await client.delete(endpoint, headers=origin)).status_code == 200
             assert (await client.get(media)).status_code == 404

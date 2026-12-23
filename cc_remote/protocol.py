@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 104
+PROTOCOL_VERSION = 106
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -242,6 +242,7 @@ class QueryFile(TypedDict):
 
 ChatMediaType = Literal[
     "audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm", "video/mp4", "video/webm",
+    "video/quicktime",
 ]
 ChatMediaId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 ChatMediaSize = Annotated[int, Field(ge=1, le=512 * 1024 * 1024)]
@@ -3054,12 +3055,35 @@ class SessionMessageReceipt(BaseModel):
     status: Literal["sending", "queued", "sent", "failed"]
 
 
+class ClaudeQuestionSummary(BaseModel):
+    """Searchable question text and bounded answer, never the full tool input."""
+    model_config = ConfigDict(extra="forbid")
+    toolUseId: WireId
+    kind: Literal["single", "batch", "native"]
+    questions: list[AskQuestionText] = Field(min_length=1, max_length=4)
+    # Aligned by the Wrapper using exact, unabridged question text.
+    answers: Optional[list[list[str]]] = Field(default=None, max_length=4)
+    startedTs: Optional[int] = Field(default=None, ge=0)
+    reply: Optional[str] = Field(default=None, max_length=8192)
+    failed: bool = False
+    truncated: bool = False
+
+    @model_validator(mode="after")
+    def _check_answers(self):
+        if self.answers is not None and (
+                len(self.answers) != len(self.questions)
+                or sum(len(value) + 1 for row in self.answers for value in row) > 8192):
+            raise ValueError("invalid question answers")
+        return self
+
+
 class ResponseProcessSummary(BaseModel):
     """Source-bound process header; its payload remains in GetTurnDetail."""
     model_config = ConfigDict(extra="forbid")
     id: WireId
     background: bool
     answerId: Optional[WireId] = None
+    questionToolIds: Optional[list[WireId]] = Field(default=None, max_length=16)
     itemCount: int = Field(ge=0)
     startedTs: Optional[int] = Field(default=None, ge=0)
     doneTs: Optional[int] = Field(default=None, ge=0)
@@ -3073,6 +3097,8 @@ class ConversationTurn(BaseModel):
     timedTask: Optional[TimedMessage] = None
     sourceThreadId: Optional[WireId] = None
     sessionMessages: Optional[list[SessionMessageReceipt]] = Field(default=None, max_length=16)
+    claudeQuestions: Optional[list[ClaudeQuestionSummary]] = Field(default=None, max_length=16)
+    claudeLastCommentary: Optional[str] = Field(default=None, max_length=2048)
     prompt: str = Field(default="", max_length=128 * 1024)
     blocks: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
     done: bool = False

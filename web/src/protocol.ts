@@ -64,7 +64,7 @@ export interface Hello extends Base {
 }
 export interface QueryImg { media_type: "image/png" | "image/jpeg" | "image/jpg" | "image/webp"; data: string }
 export type ChatMediaType = "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/webm"
-  | "video/mp4" | "video/webm";
+  | "video/mp4" | "video/webm" | "video/quicktime";
 export interface UserFileMeta { filename: string; media_id?: string; media_type?: ChatMediaType; size?: number }
 export interface QueryFile extends UserFileMeta { data?: string; upload_id?: string }
 export interface Query extends Base { type: "query"; prompt: string; msg_id: string; images?: QueryImg[] | null; files?: QueryFile[] | null; delivery?: "immediate" | "queue" | "replace" }
@@ -563,8 +563,18 @@ export interface ConversationImageRef { image_id: string; media_type: QueryImg["
 export type ProcessDetailState = "none" | "present" | "unknown";
 export type TurnDetailReason = "process" | "prompt_truncated" | "answer_truncated" | "image_deferred";
 export interface SessionMessageReceipt { itemId: string; threadId: string; status: "sending" | "queued" | "sent" | "failed" }
-export interface ResponseProcessSummary { id: string; background: boolean; answerId?: string | null; itemCount: number; startedTs?: number | null; doneTs?: number | null }
-export interface ConversationTurn { dshTurn?: number; tokenUsage?: TokenUsage | null; responseProcesses?: ResponseProcessSummary[] | null; continuation?: TurnContinuation | null; sessionMessages?: SessionMessageReceipt[] | null; id: string; sourceThreadId?: string | null; timedTask?: TimedMessage | null; clientMsgId?: string | null; prompt: string; blocks: unknown[]; done: boolean; forkPointId?: string | null; checkpointId?: string | null; interrupted?: boolean | null; error?: string | null; images?: QueryImg[] | null; imageRefs?: ConversationImageRef[] | null; files?: QueryFile[] | null; ts?: number | null; doneTs?: number | null; durationMs?: number | null; processDetailState?: ProcessDetailState; detailReasons?: TurnDetailReason[]; processStartedTs?: number | null; processDoneTs?: number | null; detailEventCount: number; detailLoaded: boolean; fileChanges?: TurnChangeSummary | null }
+export interface ResponseProcessSummary { id: string; background: boolean; answerId?: string | null; questionToolIds?: string[] | null; itemCount: number; startedTs?: number | null; doneTs?: number | null }
+export interface ClaudeQuestionSummary {
+  toolUseId: string;
+  kind: "single" | "batch" | "native";
+  questions: string[];
+  answers?: string[][] | null;
+  startedTs?: number | null;
+  reply?: string | null;
+  failed?: boolean;
+  truncated?: boolean;
+}
+export interface ConversationTurn { claudeLastCommentary?: string | null; claudeQuestions?: ClaudeQuestionSummary[] | null; dshTurn?: number; tokenUsage?: TokenUsage | null; responseProcesses?: ResponseProcessSummary[] | null; continuation?: TurnContinuation | null; sessionMessages?: SessionMessageReceipt[] | null; id: string; sourceThreadId?: string | null; timedTask?: TimedMessage | null; clientMsgId?: string | null; prompt: string; blocks: unknown[]; done: boolean; forkPointId?: string | null; checkpointId?: string | null; interrupted?: boolean | null; error?: string | null; images?: QueryImg[] | null; imageRefs?: ConversationImageRef[] | null; files?: QueryFile[] | null; ts?: number | null; doneTs?: number | null; durationMs?: number | null; processDetailState?: ProcessDetailState; detailReasons?: TurnDetailReason[]; processStartedTs?: number | null; processDoneTs?: number | null; detailEventCount: number; detailLoaded: boolean; fileChanges?: TurnChangeSummary | null }
 export interface CodexTerminalFence { turn_id: string; status: "completed" | "interrupted" | "failed"; duration_ms?: number | null; completed_at?: number | null }
 export interface History extends Base { type: "history"; session_id: string; revision: string; generation?: string | null; continuity_revision?: string | null; build_seq?: number; live_seq?: number | null; authoritative?: boolean; error?: string | null; events: ServerEvent[]; turns?: ConversationTurn[]; detail?: "summary" | "full"; has_more: boolean; oldest_id?: string | null; newest_id?: string | null; before?: string | null; control?: SessionControl | null; external?: boolean; takeover_pending?: boolean; in_progress?: boolean; compaction_continuation_turn_ids?: string[]; terminal_fences?: CodexTerminalFence[]; reset?: boolean }
 export interface GetTurnNavigation extends Base {
@@ -929,7 +939,7 @@ export type ServerEvent = AgentSettings | SessionArtifacts | FilesListed | Codex
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 104;
+export const PROTOCOL_VERSION = 106;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

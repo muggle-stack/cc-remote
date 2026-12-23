@@ -357,14 +357,36 @@ def test_video_tool_passes_only_absolute_wrapper_binaries(tmp_path, monkeypatch)
     assert not codex_mcp_config((tmp_path / "db", "fixture"))["env"]
 
 
+def test_mov_upload_rejects_invalid_atoms_and_excess_size(tmp_path):
+    uploads = MediaUploads(SimpleNamespace(store=SessionArtifactStore(tmp_path)))
+    owner = "owner-" + "b" * 32
+    args = dict(upload_id="a" * 32, filename="录屏.MOV", sid="s1")
+    with pytest.raises(ValueError):
+        BeginMediaUpload(**args, size=512 * 1024 * 1024 + 1)
+    # The movie header claims to extend beyond the attachment.
+    bad = b"\0\0\0\x09mdatx\0\0\0\x20moovshort"
+    spec = BeginMediaUpload(**args, size=len(bad))
+    uploads.begin(owner, spec)
+    with pytest.raises(ValueError, match="QuickTime"):
+        uploads.append(MediaUploadChunk(upload_id=spec.upload_id, owner=owner, offset=0), bad)
+    assert uploads.status(owner, spec.upload_id)["offset"] == 0
+
+
+@pytest.mark.parametrize("suffix,mime", [("mp4", "video/mp4"), ("mov", "video/quicktime")])
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg is optional")
-def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path, monkeypatch):
-    target = tmp_path / "clip.mp4"
+def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path, monkeypatch, suffix, mime):
+    target = tmp_path / f"clip.{suffix}"
     subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=2",
         "-f", "lavfi", "-i", "sine=f=880:d=2", "-c:v", "mpeg4", "-c:a", "aac", "-y", str(target),
     ], check=True, timeout=10)
     target.chmod(0o600)
+    uploads = MediaUploads(SimpleNamespace(store=SessionArtifactStore(tmp_path)))
+    owner = "owner-" + "b" * 32
+    spec = BeginMediaUpload(upload_id="f" * 32, filename=target.name, size=target.stat().st_size, sid="s1")
+    uploads.begin(owner, spec)
+    chunk = MediaUploadChunk(upload_id=spec.upload_id, owner=owner, offset=0)
+    assert uploads.append(chunk, target.read_bytes())["media_type"] == mime
     # The native Codex daemon can launch the MCP child with a minimal PATH.
     config = codex_mcp_config((tmp_path / "db", "fixture"))
     with monkeypatch.context() as child:
@@ -384,7 +406,7 @@ def test_video_inspection_produces_timestamped_frames_and_valid_wav(tmp_path, mo
     handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=model_list,
                              _artifact_scope=None, thread_id=None)
     inputs = asyncio.run(CodexHandle._media_input(handle, "看看这段视频", ["user-photo.png"], [(
-        str(target), {"media_id": "f" * 32, "media_type": "video/mp4", "filename": "clip.mp4"},
+        str(target), {"media_id": spec.upload_id, "media_type": mime, "filename": target.name},
     )]))
     assert inputs[1] == {"type": "localImage", "path": "user-photo.png"}
     assert sum(item["type"] == "image" for item in inputs) == 2
@@ -426,10 +448,11 @@ async def test_video_omits_only_silent_pcm_in_each_sample(tmp_path, monkeypatch)
         assert wav.readframes(wav.getnframes()) == audible
 
 
-def _video_file(tmp_path, digit="a"):
+def _video_file(tmp_path, digit="a", *, mov=False):
     identifier = digit * 32
-    path = tmp_path / "session-artifacts" / f"media-{identifier}.mp4"
-    return str(path), {"media_id": identifier, "media_type": "video/mp4", "filename": '录屏 "1".mp4'}
+    suffix, mime = ("mov", "video/quicktime") if mov else ("mp4", "video/mp4")
+    path = tmp_path / "session-artifacts" / f"media-{identifier}.{suffix}"
+    return str(path), {"media_id": identifier, "media_type": mime, "filename": f'录屏 "1".{suffix}'}
 
 
 @pytest.mark.parametrize(("prompt", "restriction"), [
@@ -500,7 +523,7 @@ async def test_codex_video_prefers_official_and_keeps_scoped_local_tool(tmp_path
     monkeypatch.setattr("cc_remote.wrapper.codex_handle.inspect_video", unexpected_sample)
     handle = SimpleNamespace(app_server_version="0.177.3", model=None, _request=request,
                              thread_id="session-a", _artifact_scope=scope)
-    videos = [_video_file(tmp_path), _video_file(tmp_path, "b")]
+    videos = [_video_file(tmp_path), _video_file(tmp_path, "b", mov=True)]
     inputs = await CodexHandle._media_input(handle, prompt, ["photo.png"], videos)
     assert calls == ["model/list", "mcpServerStatus/list"]
     assert [item["type"] for item in inputs] == ["text", "localImage"]

@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.21** · Current source uses wire protocol v104
+**Product version: v6.0.21** · Current source uses wire protocol v106
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -253,7 +253,7 @@ Symlinks and special files are not opened.
 | Source, text, Markdown | Line navigation and rendered previews; Markdown successfully written by this session supports conflict-safe editing |
 | Images | Lightbox and zoom. The device renders HEIC/HEIF, TIFF and BMP previews, with original-file downloads |
 | PDF | Fit to width, pagination, zoom, text selection and search. Search needs a text layer in the document |
-| Audio and video | Codex Code chat uploads and plays WAV, MP3, M4A, OGG and audio WebM up to 50 MiB, and MP4 or video WebM up to 512 MiB. Existing file previews support audio up to 8 MiB and stream video up to 256 MiB. Codec support depends on the browser |
+| Audio and video | The Codex Code main chat accepts WAV, MP3, M4A, OGG and audio WebM up to 50 MiB, and MP4, MOV or video WebM up to 512 MiB. Existing file previews support audio up to 8 MiB and stream video up to 256 MiB. Codec support depends on the browser |
 | XLSX and UTF-8 CSV/TSV | Paged cell previews. XLSX includes worksheet tabs and common date, time and percentage formats. Formulas use saved results. The preview indicates truncation |
 | PPTX and DOCX | Browser rendering for PPTX. DOCX uses sandboxed PDF conversion when available and falls back to browser rendering |
 | DOC/ODT/RTF, XLS/ODS, PPT/ODP | Temporary PDF conversion with LibreOffice and bubblewrap on a Linux Wrapper |

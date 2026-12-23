@@ -20,6 +20,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from PIL import Image, ImageOps
 
+from cc_remote.media_upload import MEDIA_VIDEO_SUFFIXES
 from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.wrapper.artifact_rendering import (
     VIEWPORT,
@@ -142,7 +143,7 @@ def _validate_video_path(database: Path, identifier: str, filename: str) -> Path
     path = Path(filename)
     if (len(identifier) != 32 or any(c not in "0123456789abcdef" for c in identifier)
             or path.parent != database.parent.parent / "session-artifacts"
-            or path.suffix not in {".mp4", ".webm"} or path.stem != "media-" + identifier):
+            or path.suffix not in MEDIA_VIDEO_SUFFIXES or path.stem != "media-" + identifier):
         raise ValueError("This video is unavailable to the current conversation.")
     return path
 
