@@ -3105,11 +3105,16 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     completeHistoryLoadGates, completeHistoryPageActivity, onReturnLatest,
   ]);
 
+  const inProcessViewport = (target: EventTarget | null) =>
+    grouped && target instanceof Element && target.closest(".claude-process-viewport");
+
   const onThreadPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     // Touchstart takes over the uncommitted archive shift. Pointerdown can
     // precede it on iOS and must not clear the only visible tail first.
     if (event.pointerType === "touch" && clearArchiveOffsetRef.current && isIOS()) return;
-    markUserScrollIntent("unknown");
+    // Pointer events run before touchstart. Let the process gesture decide
+    // whether the thread will actually scroll before suspending follow.
+    if (event.pointerType !== "touch" || !inProcessViewport(event.target)) markUserScrollIntent("unknown");
     scrollbarDragIntentRef.current = null;
     if (event.pointerType !== "mouse" || event.button !== 0
         || !event.isPrimary) {
@@ -3534,13 +3539,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
 
   const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
     processTouchRef.current = null;
-    if (grouped && scrollsWithinActivity(event.target, 0)) {
-      // Wait for the direction before taking a thread lease. Scrolling
-      // inside the process must not pause live output or move the thread.
-      if (event.touches.length === 1 && event.target instanceof Element
-          && event.target.closest(".claude-process-viewport")) processTouchRef.current = event.touches[0];
+    if (event.touches.length === 1 && inProcessViewport(event.target)) {
+      // Even a short process may already sit at the very end of the chat.
+      // Wait for the direction before taking ownership of the outer scroll.
+      processTouchRef.current = event.touches[0];
       return;
     }
+    if (grouped && scrollsWithinActivity(event.target, 0)) return;
     beginThreadTouch(event);
   };
 
@@ -3552,7 +3557,16 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         ? sidebarDragIntent(touch.clientX - start.clientX, touch.clientY - start.clientY) : null;
       if (intent === "pending") return;
       processTouchRef.current = null;
-      if (intent !== "vertical" || scrollsWithinActivity(event.target, start.clientY - touch.clientY)) return;
+      if (intent !== "vertical") return;
+      const delta = start.clientY - touch.clientY;
+      if (scrollsWithinActivity(event.target, delta)) return;
+      // Pushing past both tails has nowhere to scroll. A thread touch here
+      // would freeze live measurements and snap back on momentum settle.
+      if (delta > 0 && !hasNewer && canFollowLiveTail()
+          && isAtLatestEdge(readScrollMetrics(event.currentTarget))) {
+        processTouchRef.current = touch; // A reversal can still scroll back.
+        return;
+      }
       beginThreadTouch(event, start);
     }
     const origin = touchOriginRef.current;
@@ -4120,6 +4134,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         {/* Native keyboard scrolling must target this surface, not document.body. */}
         <div className="thread" ref={scrollRef} tabIndex={0}
         role="region" aria-label="对话记录"
+        data-following-tail={grouped && scrollState.followOutput && !browseMode && !hasNewer || undefined}
         data-detail-anchor-active={activeDetailAnchor ? "true" : "false"}
         data-text-selection-dragging={
           activeTextSelection?.dragging ? "true" : "false"
