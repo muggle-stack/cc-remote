@@ -8698,6 +8698,8 @@ for (const [engine, title, mode] of [
       type: "session_control" as const, sid: "layout-parent", generation: "layout-generation",
       control_mode: mode, terminal_attached: false, can_takeover: false,
     };
+    await expect(page.getByText("session layout-p", { exact: true })).toBeAttached();
+    await expect(input).toBeEditable();
     await input.fill("继续");
     await expect(send).toBeEnabled();
     await input.dispatchEvent("compositionstart");
