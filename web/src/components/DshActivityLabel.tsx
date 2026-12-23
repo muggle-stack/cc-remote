@@ -46,15 +46,23 @@ export function DshProcessLabel({ block, icon, expandable }: {
 }
 
 /** Claude shares one viewport across a turn. DSH scrolls each open group. */
-export function ActivityViewport({ live, process = false, children, pages }: {
+export function ActivityViewport({ live, process = false, children, pages, onReadStep }: {
   live: boolean;
   process?: boolean;
   pages?: ViewportPages;
+  onReadStep?: () => (() => void) | undefined;
   children: ReactNode;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const following = useRef(live);
+  const reading = useRef<{
+    steps: Set<HTMLDetailsElement>; follow: boolean; resume?: () => void;
+  } | null>(null);
+  useLayoutEffect(() => () => {
+    reading.current?.resume?.();
+    reading.current = null;
+  }, [live]);
   useClaudeProcessPages(viewport, pages);
   const paged = !!(pages?.older || pages?.newer);
   useLayoutEffect(() => {
@@ -73,7 +81,7 @@ export function ActivityViewport({ live, process = false, children, pages }: {
       const top = body.scrollTop;
       const more = end - top > 1;
       // Only an actual downward scroll back to the tail resumes follow.
-      if (!resized && end > 0 && top > lastTop && !more) following.current = live;
+      if (!resized && end > 0 && top > lastTop && !more && !reading.current) following.current = live;
       lastTop = Math.max(0, Math.min(end, top));
       body.toggleAttribute("data-scroll-up", end > 1 && top > 1);
       body.toggleAttribute("data-scroll-down", end > 1 && more);
@@ -104,23 +112,38 @@ export function ActivityViewport({ live, process = false, children, pages }: {
     onClickCapture={event => {
       // Opening a specific step is a request to read it, even at the live tail.
       if (!(event.target instanceof Element)) return;
-      const trigger = event.target.closest(process
-        ? "details:not([open]) > summary, .tool-h" : "details:not([open]) > summary");
-      if (!trigger) return;
-      if (live) following.current = false;
+      const trigger = event.target.closest("details > summary");
+      const step = trigger?.parentElement;
+      if (!trigger || !(step instanceof HTMLDetailsElement)) return;
+      const opening = !step.open;
+      if (live && process && opening) {
+        reading.current ??= { steps: new Set(), follow: following.current, resume: onReadStep?.() };
+        reading.current.steps.add(step);
+      }
+      if (live && opening) following.current = false;
       if (!process) return;
       requestAnimationFrame(() => {
         const el = viewport.current;
-        if (!el?.contains(trigger)) return;
+        if (!el) return;
+        const held = reading.current;
+        if (held) {
+          for (const item of held.steps) if (!el.contains(item) || !item.open) held.steps.delete(item);
+          if (!held.steps.size) {
+            reading.current = null;
+            following.current = held.follow;
+            if (held.follow) el.scrollTop = el.scrollHeight;
+            held.resume?.();
+          }
+        }
+        if (!opening || !step.open || !el.contains(trigger)) return;
         const view = el.getBoundingClientRect();
         const row = trigger.getBoundingClientRect();
-        const card = trigger.parentElement?.querySelector(".claude-command-bar")?.parentElement;
-        const clipped = card && card.getBoundingClientRect().bottom - view.bottom + 8;
-        if (clipped && clipped > 0) {
-          // Reveal a short command preview, but keep its title in view even
-          // when a long output follows. Only scroll this process viewport.
+        const bottom = Math.min(view.bottom, el.closest(".thread")?.getBoundingClientRect().bottom ?? view.bottom);
+        const clipped = Math.min(step.getBoundingClientRect().bottom + 8, row.bottom + 96) - bottom;
+        if (clipped > 0) {
+          // Reveal just the start of the detail, keeping the clicked row in place if it fits.
           el.scrollTop += Math.min(clipped, Math.max(0, row.top - view.top - 6));
-        } else if (row.top < view.top + 8 || row.bottom > view.bottom - 80) {
+        } else if (row.top < view.top) {
           el.scrollTop += row.top - view.top - 16;
         }
       });

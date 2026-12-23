@@ -810,10 +810,11 @@ function SlowDetailHint() {
   return slow ? <div className="process-detail-loading" role="status">正在读取过程…</div> : null;
 }
 
-function ProcessRows({ compact, live, children, pages }: {
+function ProcessRows({ compact, live, children, pages, onReadStep }: {
   compact: boolean; live: boolean; children: ReactNode; pages?: ViewportPages;
+  onReadStep?: () => (() => void) | undefined;
 }) {
-  return compact ? <ActivityViewport process live={live} pages={pages}>{children}</ActivityViewport>
+  return compact ? <ActivityViewport process live={live} pages={pages} onReadStep={onReadStep}>{children}</ActivityViewport>
     : <div className="process-timeline">{children}</div>;
 }
 
@@ -831,7 +832,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   lastCommentary, questionSummaries, questionTarget, onQuestionReveal,
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
   autoCollapseOnDone = true, detailAnchorKey,
-  onInteractionStart, onInteractionEnd, onOpenAgent }: {
+  onInteractionStart, onInteractionEnd, onReadStep, onOpenAgent }: {
   blocks: Block[];
   lastCommentary?: string | null;
   questionSummaries?: ClaudeQuestionSummary[] | null;
@@ -893,6 +894,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onItemOpenChange?: (key: string, open: boolean) => void;
   onInteractionStart?: () => number;
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
+  onReadStep?: () => (() => void) | undefined;
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
   const { grouped, keepReplies } = useProcessAppearance(engine);
@@ -1230,7 +1232,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
       {keptReplies.length > 0 && <ProcessRows compact={compact} live={false}>
         {keptReplies.map(block => renderRow({ kind: "item", block }))}
       </ProcessRows>}
-      {showOuterDisclosure && open && <ProcessRows compact={compact} live={groupedLive}
+      {showOuterDisclosure && open && <ProcessRows compact={compact} live={groupedLive} onReadStep={onReadStep}
         pages={pages && { ...pages, loading: detailLoading, error: !!visibleDetailError, read: readPage }}>
         {visibleDetailError && (
           <div className="process-detail-error" role="alert">

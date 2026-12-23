@@ -74,7 +74,7 @@ export function useTheme(engine: ThemeEngine) {
   const selectProcessStyle = useCallback((processStyle: ProcessStyle) => changeAppearance({ processStyle }), [changeAppearance]);
   const questionHeader = preferences.claude?.questionHeader ?? true;
   const setQuestionHeader = useCallback((questionHeader: boolean) => changeAppearance({ questionHeader }), [changeAppearance]);
-  const claudeStyle = preferences.claude?.processStyle ?? "classic";
+  const claudeStyle = preferences.claude?.processStyle ?? "grouped";
   const keepReplies = preferences.dsh?.keepReplies ?? false;
   const processAppearance = useMemo(() => ({ claudeStyle, keepReplies }), [claudeStyle, keepReplies]);
   const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
