@@ -29597,8 +29597,10 @@ class WrapperMachine:
 
     @classmethod
     def _preview_format(cls, path: str) -> str:
+        from cc_remote.wrapper.media_preview import VIDEO_SUFFIXES
+
         suffix = os.path.splitext(path)[1].lower()
-        if suffix in {".mp4", ".m4v"}:
+        if suffix in VIDEO_SUFFIXES:
             return "video"
         if suffix == ".stl":
             return "stl"

@@ -11,11 +11,11 @@ import pytest
 
 from cc_remote.relay.auth import session_token_claims
 from cc_remote.relay.server import _btw_owner_id
-from cc_remote.relay.viewer import main_cookie_name
+from cc_remote.relay.viewer import ViewerError, main_cookie_name
 from cc_remote.protocol import (
     FILE_PREVIEW_MAX_BYTES, FilePreview, GetFilePreview, GetSessionArtifactPreview, deserialize, is_downstream, serialize,
 )
-from cc_remote.viewer import MAX_FILE_BYTES, MAX_REQUESTS
+from cc_remote.viewer import CHUNK_SIZE, MAX_FILE_BYTES, MAX_REQUESTS, PULL_WINDOW
 from cc_remote.wrapper.machine import WrapperMachine
 from cc_remote.wrapper.media_preview import MEDIA_TTL, MAX_OWNER_PREVIEWS, MediaPreviews
 from tests.test_viewer import live_viewer
@@ -192,7 +192,7 @@ def webm_header(*track_types):
 
 
 @pytest.mark.asyncio
-async def test_webm_and_original_download_use_the_correct_transport(tmp_path, publication):
+async def test_webm_mov_and_original_download_use_the_correct_transport(tmp_path, publication):
     machine, _ = _mk_machine()
     ctx = _mk_ctx("session", session_id="session")
     machine.sessions[ctx.key] = ctx
@@ -202,7 +202,10 @@ async def test_webm_and_original_download_use_the_correct_transport(tmp_path, pu
         root = Path(site.root)
         ctx.cwd = str(root)
         original = b"\xef\xbb\xbf" + b"hello\r\n" * (FILE_PREVIEW_MAX_BYTES // 4)
-        files = {"recording.webm": webm_header(2), "movie.webm": webm_header(2, 1), "source.txt": original}
+        # A QuickTime recording with a trailing index and no leading ftyp.
+        quicktime = b"\0\0\0\x0cmdatdata\0\0\0\x0cmoovinfo"
+        files = {"recording.webm": webm_header(2), "movie.webm": webm_header(2, 1),
+                 "clip.MOV": quicktime, "source.txt": original}
         previews = {}
         for name, data in files.items():
             (root / name).write_bytes(data)
@@ -214,12 +217,23 @@ async def test_webm_and_original_download_use_the_correct_transport(tmp_path, pu
         assert base64.b64decode(audio.data) == files["recording.webm"] and audio.media_id is None
         movie = previews["movie.webm"]
         assert movie.format == "video" and movie.media_type == "video/webm"
+        mov = previews["clip.MOV"]
+        assert mov.format == "video" and mov.media_id and mov.data is None
+        assert deserialize(serialize(mov)) == mov
+        (root / "invalid.mov").write_bytes(b"\0\0\0\x0cmdatdata")
+        invalid = await machine._handle_get_file_preview(GetFilePreview(
+            path="invalid.mov", request_id="invalid", client_id="browser", sid=ctx.key,
+            owner_id=owner_for(client, cfg)))
+        assert invalid.error and not invalid.media_id
         text = previews["source.txt"]
         assert text.truncated and text.data is None
         async with httpx.AsyncClient(base_url=cfg.public_origin, cookies=client.cookies) as http:
             response = await http.get(f"/api/media/device/{movie.media_id}", headers={"range": "bytes=0-7"})
             assert response.status_code == 206 and response.headers["content-type"] == "video/webm"
             assert response.content == files["movie.webm"][:8]
+            response = await http.get(f"/api/media/device/{mov.media_id}", headers={"range": "bytes=-12"})
+            assert response.status_code == 206 and response.headers["content-type"] == "video/quicktime"
+            assert response.content == quicktime[-12:]
             path = f"/api/media/device/{text.media_id}"
             response = await http.get(path)
             assert response.status_code == 200 and response.content == original
@@ -227,6 +241,75 @@ async def test_webm_and_original_download_use_the_correct_transport(tmp_path, pu
             assert response.headers["content-disposition"] == "attachment"
             (root / "source.txt").write_text("Replacement", encoding="utf-8")
             assert (await http.get(path)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_video_refills_while_streaming_and_stops_at_range_end(tmp_path, publication, monkeypatch):
+    store = MediaPreviews()
+    async with live_viewer(tmp_path, publication, mode="bridge", media_previews=store) as (client, app, cfg, site):
+        root = Path(site.root)
+        path = video_file(root, size=16)
+        with path.open("ab") as f:
+            for i in range(3 * PULL_WINDOW):
+                f.write(bytes([i]) * CHUNK_SIZE)
+        owner = owner_for(client, cfg)
+        key = register(store, root, path, owner)
+        peer = app.state.viewers.peers["device"]
+        send = peer.send
+        pulls = []
+
+        async def observe(message):
+            if message["type"] == "pull":
+                pulls.append(message["credits"])
+            await send(message)
+
+        async def authorized():
+            pass
+
+        monkeypatch.setattr(peer, "send", observe)
+        for length in (2 * PULL_WINDOW * CHUNK_SIZE + 9, CHUNK_SIZE, 2):
+            pulls.clear()
+            rid, status, _ = await peer.read_media(key, owner, "GET", {"range": f"bytes=11-{10 + length}"})
+            assert status == 206
+            received = bytearray()
+            async for block in peer.stream(rid, authorized):
+                # Outstanding credits include both queued and in-flight chunks.
+                consumed = len(received) // CHUNK_SIZE
+                assert 0 < sum(pulls) - consumed <= PULL_WINDOW
+                if consumed == 2:
+                    assert pulls == [PULL_WINDOW, 2]
+                received.extend(block)
+            assert sum(pulls) == (length + CHUNK_SIZE - 1) // CHUNK_SIZE
+            assert received == path.read_bytes()[11:11 + length]
+            assert not peer.pending and peer.read_slots._value == MAX_REQUESTS
+
+
+@pytest.mark.asyncio
+async def test_video_revocation_stops_already_prefetched_bytes(tmp_path, publication):
+    store = MediaPreviews()
+    async with live_viewer(tmp_path, publication, mode="bridge", media_previews=store) as (client, app, cfg, site):
+        root = Path(site.root)
+        owner = owner_for(client, cfg)
+        key = register(store, root, video_file(root), owner)
+        peer = app.state.viewers.peers["device"]
+        rid, _, _ = await peer.read_media(key, owner, "GET", {})
+        revoked = False
+
+        async def authorize():
+            if revoked:
+                raise ViewerError(403, "device_denied")
+
+        stream = peer.stream(rid, authorize)
+        for _ in range(3):
+            assert len(await anext(stream)) == CHUNK_SIZE
+        async with asyncio.timeout(3):
+            while peer.pending[rid].chunks.empty():
+                await asyncio.sleep(0.01)
+        revoked = True
+        with pytest.raises(ViewerError) as error:
+            await anext(stream)
+        assert error.value.status == 403
+        assert not peer.pending and peer.read_slots._value == MAX_REQUESTS
 
 
 @pytest.mark.asyncio

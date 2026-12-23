@@ -16,7 +16,7 @@ from cc_remote.config import RelayConfig
 from cc_remote.relay.server import _active_claims, _btw_owner_id, _login_limiter, create_app
 from fastapi import Request, HTTPException
 from cc_remote.wrapper.machine import WrapperMachine
-from cc_remote.wrapper.media_preview import MediaPreviews
+from cc_remote.wrapper.media_preview import VIDEO_SUFFIXES, MediaPreviews
 from cc_remote.viewer import MAX_FILE_BYTES
 from cc_remote.viewer import ViewerSite
 from cc_remote.viewer_home import HomePages
@@ -227,7 +227,7 @@ document.getElementById('embedded-rotate').onclick=()=>{
                 raise HTTPException(401)
             def opener():
                 return WrapperMachine._open_session_file(str(video.parent), video.name,
-                    allowed_suffixes=frozenset({".mp4"}), max_bytes=MAX_FILE_BYTES,
+                    allowed_suffixes=VIDEO_SUFFIXES, max_bytes=MAX_FILE_BYTES,
                     allow_truncate=False)
             return await asyncio.to_thread(media.create,
                 _btw_owner_id(claims, cfg.session_secret), "claude", "video-session", opener)

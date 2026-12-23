@@ -23,7 +23,7 @@ _UPLOAD_ID = re.compile(r"[0-9a-f]{32}\Z")
 _DRAFT_LIFETIME = 24 * 60 * 60
 
 
-def _validate_mov(stream, size: int) -> None:
+def validate_mov(stream, size: int) -> None:
     # QuickTime recordings can put the movie index after hundreds of MiB of
     # media. Inspect bounded top-level atom headers and seek over the payload.
     offset = 0
@@ -238,7 +238,7 @@ class MediaUploads:
     def _media_type(self, row, stream):
         suffix = Path(row["filename"]).suffix.lower()
         if suffix == ".mov":
-            _validate_mov(stream, row["size"])
+            validate_mov(stream, row["size"])
             return "video/quicktime"
         stream.seek(0)
         header = stream.read(64)

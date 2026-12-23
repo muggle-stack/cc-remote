@@ -1,4 +1,5 @@
 /* Reserve one stable footer in every state, including compact landscape. */
+.artifact-video-footer > span > button { padding:0 4px; min-height:32px; color:var(--accent-ink); font:inherit; }
 .artifact-video-stage:has(.video-download) video { max-height:calc(100% - 100px); }
 .artifact-video-footer.video-download { height:84px; align-items:flex-start; font-variant-numeric:tabular-nums; }
 .video-download > :is(a,span) { min-height:42px; display:inline-flex; align-items:center; }

@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 from cc_remote.audio_preview import webm_media_type
 from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.viewer import MAX_FILE_BYTES
+from cc_remote.wrapper.media_uploads import validate_mov
 
-VIDEO_SUFFIXES = frozenset({".mp4", ".m4v"})
+VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov"})
 STREAMED_MEDIA_SUFFIXES = VIDEO_SUFFIXES | {".webm", ".stl"}
 MEDIA_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
 MEDIA_TTL = 3600
@@ -52,7 +53,7 @@ class MediaRegistration(BaseModel):
     sid: str = Field(min_length=1, max_length=512)
     expires: float = Field(allow_inf_nan=False)
     identity: tuple[int, int, int, int, int, int, int]
-    mime: Literal["video/mp4", "video/webm", "model/stl", "application/octet-stream"]
+    mime: Literal["video/mp4", "video/webm", "video/quicktime", "model/stl", "application/octet-stream"]
     path: str = Field(min_length=1, max_length=4096)
 
 
@@ -84,6 +85,12 @@ class MediaPreviews:
                 mime = "application/octet-stream"
             elif path.lower().endswith(".stl"):
                 mime = "model/stl"
+            elif path.lower().endswith(".mov"):
+                try:
+                    validate_mov(stream, info.st_size)
+                except ValueError as exc:
+                    raise ValueError("该文件不是有效的 MOV 视频") from exc
+                mime = "video/quicktime"
             elif path.lower().endswith(".webm"):
                 mime = webm_media_type(stream, info.st_size)
                 if mime == "audio/webm":
@@ -109,6 +116,10 @@ class MediaPreviews:
                 owner, engine, sid, self.clock() + MEDIA_TTL, identity, mime, resolved_path or path, opener, authorize))
         if download_identity is not None:
             return {"media_id": media_id}
+        # FilePreview's optional MIME enum predates MOV. The native player
+        # uses the authenticated HTTP Content-Type from the descriptor above.
+        if mime == "video/quicktime":
+            return {**preview, "format": "video", "media_id": media_id}
         return {**preview, "format": "stl" if mime == "model/stl" else "video",
                 "media_type": mime, "media_id": media_id}
 
