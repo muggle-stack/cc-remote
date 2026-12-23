@@ -50,9 +50,11 @@
 .claude-process-viewport .dsh-activity > .process-reasoning-body {
   padding:6px 0 6px 26px; color:var(--dim); font-size:14px; line-height:1.7;
 }
-.claude-process-viewport .dsh-process-row .dsh-activity-label { max-width:100%; flex-shrink:1; }
-.claude-process-viewport .dsh-activity > summary .dsh-activity-label.is-active {
-  white-space:normal; overflow-wrap:anywhere;
+.claude-process-viewport .dsh-process-row :is(.dsh-activity-label,.dsh-row-summary) {
+  white-space:nowrap;
+}
+.claude-process-viewport .dsh-process-row .dsh-activity-label:not(:has(~ .dsh-row-summary)) {
+  max-width:100%; flex-shrink:1;
 }
 @media (max-width:615px) {
   .claude-process-rail { margin-left:1px; padding-left:14px; }
@@ -62,9 +64,6 @@
   }
   .claude-process-viewport .process-timeline { gap:6px; }
   .claude-process-viewport .dsh-activity-body { padding-inline-start:1px; }
-  .claude-process-viewport .dsh-activity > summary .dsh-activity-label {
-    white-space:normal; overflow-wrap:anywhere; line-height:1.55;
-  }
 }
 .dsh-activity, .dsh-activity-body, .dsh-process-row { min-width:0; }
 .dsh-activity > summary, .dsh-process-row > summary, .dsh-process-row:not(details) {

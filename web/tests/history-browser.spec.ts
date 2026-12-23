@@ -7408,6 +7408,53 @@ test("Codex compact process shows late web queries and expandable sources", asyn
   await expect(rail).toContainText("search timed out");
 });
 
+test("Codex compact process keeps terminal input and busy commands on one line", async ({ page }, info) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+  await expect(page.locator(".composer textarea")).toBeEditable();
+  const sid = "layout-parent", turn_id = "terminal-example";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "检查前端测试" });
+  emit({ type: "turn_binding", msg_id: turn_id, turn_id });
+  emit({ type: "state", state: "running" });
+  emit({ type: "process", turn_id, item_id: "stdin", kind: "terminal", phase: "snapshot",
+    status: "succeeded", title: "终端交互", summary: "已向运行中的终端进程写入输入（内容已隐藏）" });
+  emit({ type: "tool_use", turn_id, message_id: "bad", tool_use_id: "bad", category: "command",
+    tool: "shell", input: { command: "npm test" } });
+  emit({ type: "tool_result", turn_id, tool_use_id: "bad", content: "failed", is_error: true });
+  const command = "set -euo pipefail; export J=/tmp/checkout W=/tmp/review; npm test -- " + "history-browser.spec.ts ".repeat(10);
+  emit({ type: "tool_use", turn_id, message_id: "retry", tool_use_id: "retry", category: "command",
+    tool: "shell", input: { command } });
+  const rail = page.locator('[data-turn-id="terminal-example"] .claude-process-viewport');
+  const group = rail.locator("details.dsh-activity > summary").last();
+  const terminal = rail.locator(".dsh-process-row").first();
+  const label = group.locator(".dsh-activity-label");
+  await expect(group).toBeVisible();
+  for (const width of [360, 320, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    for (const row of [group, terminal]) {
+      // Coarse pointers retain a 40px hit target even for a single line.
+      await expect.poll(() => row.evaluate(el => el.getBoundingClientRect().height)).toBeLessThanOrEqual(40);
+      await expect(row.locator(".dsh-activity-label")).toHaveCSS("white-space", "nowrap");
+    }
+    await expect(terminal.locator(".dsh-row-summary")).toHaveCSS("white-space", "nowrap");
+    expect(await rail.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    await expect(group.locator(".dsh-activity-error")).toBeInViewport();
+    await expect(label).toHaveCSS("text-overflow", "ellipsis");
+    await expect(terminal).toContainText("已向终端输入");
+    await expect(terminal).toContainText("内容已隐藏");
+    await expect(label).toContainText("正在运行命令 · npm test");
+    await expect(rail).toBeVisible();
+    await rail.screenshot({ path: info.outputPath(`compact-terminal-${width}.png`), animations: "disabled" });
+  }
+  await group.click();
+  await rail.locator("details.tool > .tool-h").last().click();
+  await expect(rail.locator(".claude-command-code code").last()).toHaveText(command);
+});
+
 test("Codex compact process renders native searches, patches and failed commands", async ({ page, isMobile }, info) => {
   if (!isMobile) await page.setViewportSize({ width: 1440, height: 900 });
   await page.emulateMedia({ colorScheme: "dark" });

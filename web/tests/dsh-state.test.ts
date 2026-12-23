@@ -43,6 +43,14 @@ try {
   const script = 'const r=await tools.web__run({search_query:[{q:"docs"}]});text(JSON.stringify(r).slice(0,3000))';
   const shell = { ...command, tool: "shell", category: "command", input: { command: script },
     result: { status: "succeeded", content: "Script completed" } };
+  const preview = (command: string, description?: string) =>
+    dshToolPresentation({ ...shell, input: { command, description } }, undefined, false, "codex");
+  const setup = "set -euo pipefail; export J=/tmp/src W=/tmp/test; npm test";
+  assert.equal(preview(setup).summary, "npm test");
+  assert.equal(preview(setup).command, setup);
+  assert.equal(preview(setup, "验证前端").summary, "验证前端");
+  assert.equal(preview("set -euo pipefail;").summary, "set -euo pipefail;");
+  assert.equal(preview("export A='a;b'; check").summary, "export A='a;b'; check");
   const web = { ...shell, tool: "webSearch", category: "web_search", tool_use_id: "exec-1", input: { query: "docs" },
     result: { status: "succeeded", content: '[{"title":"Docs","url":"https://example.org"}]' } };
   const pair = (first = shell, second = web, engine = "codex") =>

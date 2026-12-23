@@ -71,6 +71,16 @@ function isTaskStop(tool: ToolBlock) {
   return tool.tool === "job_kill" || tool.tool === "TaskStop" || tool.tool === "KillShell";
 }
 
+// Skip only simple shell setup in the preview. Leave quoting, substitutions
+// and compound commands alone, and always retain the original in the detail.
+function commandPreview(raw: unknown) {
+  const full = displayCommand(raw);
+  const preview = full.trimStart().slice(0, 2048)
+    .replace(/^set -euo pipefail[ \t]*[;\n]\s*/, "")
+    .replace(/^export(?:[ \t]+[A-Za-z_]\w*=[\w./:@+-]+)+[ \t]*[;\n]\s*/, "");
+  return firstLine(preview) || firstLine(full);
+}
+
 // Codex emits semantic actions for some shell commands. Keep the complete
 // command in the disclosure, even when the summary is a path or query.
 function codexAction(tool: ToolBlock) {
@@ -93,7 +103,7 @@ function codexAction(tool: ToolBlock) {
   if (tool.tool === "search" || first?.type === "search") {
     return { title: "搜索代码", icon: "research", summary: firstLine(first?.query) || firstLine(tool.input.query) };
   }
-  return { title: "终端", icon: "term", summary: firstLine(description) || firstLine(displayCommand(command ?? cmd)) };
+  return { title: "终端", icon: "term", summary: firstLine(description) || commandPreview(command ?? cmd) };
 }
 
 export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false, engine?: Engine): DshToolPresentation {

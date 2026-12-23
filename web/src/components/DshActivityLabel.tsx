@@ -35,6 +35,11 @@ export function DshActivityLabel({ icon, title, summary, status, showChevron = t
 export function DshProcessLabel({ block, icon, expandable }: {
   block: ProcessBlock; icon: string; expandable: boolean;
 }) {
+  if (block.processKind === "terminal" && block.title === "终端交互"
+      && block.summary === "已向运行中的终端进程写入输入（内容已隐藏）") {
+    return <DshActivityLabel icon={icon} title="已向终端输入" summary="内容已隐藏"
+      status={block.status} showChevron={expandable} />;
+  }
   if (block.tool === "model_retry") {
     const state = !block.done ? "正在重试模型请求" : block.status === "succeeded" ? "已重试模型请求" : block.title;
     return <DshActivityLabel icon="refresh" title={block.progress ? `${state}（${block.progress}）` : state}
