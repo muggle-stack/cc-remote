@@ -261,12 +261,18 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
         listener.close()
 
 
-@pytest.mark.parametrize(("suffix", "mime"), [("mp4", "video/mp4"), ("MOV", "video/quicktime")])
-def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, publication, suffix, mime):
+@pytest.mark.parametrize(("version", "suffix", "mime"), [
+    (104, "mp4", "video/mp4"), (105, "mp4", "video/mp4"),
+    (PROTOCOL_VERSION, "mp4", "video/mp4"), (PROTOCOL_VERSION, "MOV", "video/quicktime"),
+])
+def test_chat_media_resumes_and_plays_over_the_real_resource_channel(
+    tmp_path, publication, monkeypatch, version, suffix, mime,
+):
     from cc_remote.media_upload import MEDIA_UPLOAD_CHUNK_BYTES
     from cc_remote.wrapper.media_uploads import MediaUploads
     from cc_remote.wrapper.session_artifacts import SessionArtifactStore
 
+    monkeypatch.setattr("cc_remote.wrapper.viewer_transport.PROTOCOL_VERSION", version)
     store = SessionArtifactStore(tmp_path / "wrapper")
     uploads = MediaUploads(SimpleNamespace(store=store))
 
@@ -285,6 +291,10 @@ def test_chat_media_resumes_and_plays_over_the_real_resource_channel(tmp_path, p
             origin = {"Origin": cfg.public_origin}
             spec = {"upload_id": identifier, "filename": f"clip.{suffix}", "size": len(body), "sid": "session"}
             assert (await client.post(begin, json=spec)).status_code == 403
+            if version in (104, 105):
+                assert not app.state.viewers.peers["device"].mov_uploads
+                mov = {**spec, "filename": "clip.MOV"}
+                assert (await client.post(begin, json=mov, headers=origin)).status_code == 501
             if suffix == "MOV":
                 peer = app.state.viewers.peers["device"]
                 assert peer.mov_uploads
