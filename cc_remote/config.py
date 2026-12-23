@@ -369,6 +369,11 @@ class WrapperConfig:
     resume_session_id: str = field(default_factory=lambda: _env("CC_RESUME_SESSION_ID", ""))
     ring_max_events: int = field(default_factory=lambda: _int("RING_MAX_EVENTS", 10000))
     ring_max_bytes: int = field(default_factory=lambda: _int("RING_MAX_BYTES", 24 * 1024 * 1024))
+    # In-memory budget of one session's replay ring. Past it the oldest half
+    # moves to a private temporary file and the session keeps growing. 0 = off.
+    ring_memory_max_bytes: int = field(
+        default_factory=lambda: _int("RING_MEMORY_MAX_BYTES", 16 * 1024 * 1024)
+    )
     tool_result_max: int = field(default_factory=lambda: _int("TOOL_RESULT_MAX", 65536))
     history_source_max_bytes: int = field(
         default_factory=lambda: _int("HISTORY_SOURCE_MAX_BYTES", 64 * 1024 * 1024)
@@ -786,6 +791,10 @@ def validate_wrapper_config(cfg: WrapperConfig) -> None:
         errors.append("MAX_CONCURRENT_SESSIONS must be between 1 and 64")
     if not (4 <= cfg.ring_max_events <= 1_000_000):
         errors.append("RING_MAX_EVENTS must be between 4 and 1000000")
+    if (cfg.ring_memory_max_bytes != 0
+            and not 1024 * 1024 <= cfg.ring_memory_max_bytes <= 1024 * 1024 * 1024):
+        errors.append(
+            "RING_MEMORY_MAX_BYTES must be 0 or between 1048576 and 1073741824")
     if not (cfg.ws_max_size_bytes <= cfg.ring_max_bytes <= 1024 * 1024 * 1024):
         errors.append(
             "RING_MAX_BYTES must be at least WS_MAX_SIZE_BYTES and at most 1073741824")

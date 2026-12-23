@@ -18,8 +18,10 @@ import sqlite3
 import stat
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Callable, Literal, Mapping
 
@@ -34,6 +36,7 @@ from claude_agent_sdk.types import (
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
 from cc_remote.wrapper.history_store import history_prefix_samples
 from cc_remote.wrapper.history_metrics import history_stage
+from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 from cc_remote.claude_paths import claude_projects_dir
 from cc_remote.claude_steering import is_interrupted_user_content
 from cc_remote.protocol import (
@@ -2159,8 +2162,14 @@ def _transcript_graph_index(
 def _ordered_graph_chain(
     leaf: str,
     rows: dict[str, tuple[object, ...]],
+    *,
+    allow_gap: bool = False,
 ) -> list[str] | None:
-    """Follow the engine's active ancestry, honoring compact logical parents."""
+    """Follow the engine's active ancestry, honoring compact logical parents.
+
+    Claude sometimes never writes an old parent row. ``allow_gap`` starts the
+    readable history after it, as the SDK does, instead of rejecting the chain.
+    """
     chain_ids: list[str] = []
     seen: set[str] = set()
     cursor: str | None = leaf
@@ -2168,7 +2177,10 @@ def _ordered_graph_chain(
         seen.add(cursor)
         metadata = rows.get(cursor)
         if metadata is None:
-            return None
+            if not allow_gap or not chain_ids:
+                return None
+            cursor = None
+            break
         chain_ids.append(cursor)
         row_type, subtype, parent_uuid, logical_parent_uuid = metadata[:4]
         parent = (
@@ -2202,7 +2214,7 @@ def _compact_chain_index(
     if graph is None:
         return None
     leaf, rows, queued = graph
-    chain_ids = _ordered_graph_chain(leaf, rows)
+    chain_ids = _ordered_graph_chain(leaf, rows, allow_gap=include_uncompacted)
     if chain_ids is None:
         return None
 
@@ -3185,6 +3197,47 @@ def transcript_next_turn_cursor(
     return None
 
 
+def _paged_chain_index(
+    path: str,
+    *,
+    index_store,
+    snapshot_size: int | None,
+    max_record_bytes: int,
+    include_uncompacted: bool,
+):
+    """Index one page source, stepping back from a record still being written.
+
+    A working session can be captured halfway through its last row. Callers of a
+    large source must not mistake that for a missing index and load everything.
+    """
+    indexed = _compact_chain_index(
+        path, index_store=index_store, snapshot_size=snapshot_size,
+        max_record_bytes=max_record_bytes,
+        include_uncompacted=include_uncompacted)
+    if indexed is not None or not include_uncompacted:
+        return indexed
+    try:
+        with open(path, "rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            end = size if snapshot_size is None else min(size, snapshot_size)
+            position = end
+            while position > 0:
+                start = max(0, position - 1024 * 1024)
+                source.seek(start)
+                newline = source.read(position - start).rfind(b"\n")
+                if newline >= 0:
+                    position = start + newline + 1
+                    break
+                position = start
+    except OSError:
+        return None
+    if not 0 < position < end:
+        return None
+    return _compact_chain_index(
+        path, index_store=index_store, snapshot_size=position,
+        max_record_bytes=max_record_bytes, include_uncompacted=True)
+
+
 def transcript_compact_history_page(
     session_id: str,
     *,
@@ -3196,6 +3249,7 @@ def transcript_compact_history_page(
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
     include_uncompacted: bool = False,
+    soft_payload_bytes: int | None = None,
 ) -> CompactTranscriptPage | None:
     """Load one visible Claude turn page within the configured payload budget.
 
@@ -3208,7 +3262,7 @@ def transcript_compact_history_page(
     source_path = path or transcript_path(session_id)
     if not source_path:
         return None
-    indexed = _compact_chain_index(
+    indexed = _paged_chain_index(
         source_path,
         index_store=index_store,
         snapshot_size=snapshot_size,
@@ -3255,6 +3309,13 @@ def transcript_compact_history_page(
         if end - start <= 1:
             return None
         start += 1
+    # A page may shrink below the requested turns to stay small in memory. The
+    # newest turn is always kept; older ones remain reachable by pagination.
+    while (soft_payload_bytes is not None and end - start > 1
+           and payload_prefix[chain_end] - payload_prefix[chain_start]
+           > soft_payload_bytes):
+        start += 1
+        chain_start = visible[start][0]
     selected_ids = ordered_ids[chain_start:chain_end]
     loaded = _load_compact_chain_messages(
         session_id, source_path, selected_ids, rows, queued,
@@ -3269,6 +3330,123 @@ def transcript_compact_history_page(
         has_more=start > 0,
         oldest_cursor=visible[start][1] if start < end else None,
     )
+
+
+_PLAN_TOOL_USE = re.compile(
+    rb'"(?:enterplanmode|exitplanmode|todowrite|taskcreate|taskupdate)"',
+    re.IGNORECASE)
+_PLAN_RESULT_ID = re.compile(rb'"tool_use_id"\s*:\s*"([^"\\]{1,256})"')
+_PLAN_ROW_SOURCES = 8
+_plan_rows: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
+_plan_rows_lock = Lock()
+
+
+def _plan_message(session_id: str, uid: str, row: dict[str, Any],
+                  calls: set[str]) -> SimpleNamespace | None:
+    """Keep only checklist/plan calls and their receipts from one native row."""
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if row.get("type") not in {"user", "assistant"} or not isinstance(content, list):
+        return None
+    results = [block for block in content if _claude_history_tool_result_block(block)]
+    kept = [
+        block for block in content if isinstance(block, dict) and (
+            (block.get("type") in {"tool_use", "server_tool_use"}
+             and str(block.get("name") or "").lower() in PLAN_TOOLS)
+            or (_claude_history_tool_result_block(block)
+                and block.get("tool_use_id") in calls))
+    ]
+    if not kept:
+        return None
+    # A receipt has no tool id of its own, so only a single-result row owns it.
+    native = row.get("toolUseResult") if len(results) == 1 else None
+    task = native.get("task") if isinstance(native, dict) else None
+    return SimpleNamespace(
+        type=row["type"], uuid=uid, session_id=session_id,
+        message={**{key: message[key] for key in ("role", "id", "model", "stop_reason")
+                    if key in message}, "content": kept},
+        is_meta=bool(row.get("isMeta")), is_queued_prompt=False,
+        parent_tool_use_id=(row.get("parentToolUseID")
+                            or row.get("parent_tool_use_id")),
+        tool_use_result=({"task": {"id": task.get("id")}}
+                         if isinstance(task, dict) else None),
+    )
+
+
+def transcript_plan_messages(
+    session_id: str,
+    *,
+    path: str,
+    index_store=None,
+    snapshot_size: int | None = None,
+    max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
+) -> list[SimpleNamespace] | None:
+    """Read only the active chain's plan rows, never the whole conversation.
+
+    A plan refresh runs whenever a session is opened or mirrored. Most of a long
+    transcript is image and tool payload the plan projection ignores, so rows are
+    classified one at a time and remembered: a refresh reads only new records.
+    """
+    if not _SAFE_SESSION_ID.fullmatch(session_id):
+        return None
+    indexed = _paged_chain_index(
+        path, index_store=index_store, snapshot_size=snapshot_size,
+        max_record_bytes=max_record_bytes, include_uncompacted=True)
+    if indexed is None:
+        return None
+    ordered_ids, rows, _ = indexed
+    calls: set[str] = set()
+    messages: list[SimpleNamespace] = []
+    record_limit = max(1024, int(max_record_bytes))
+    try:
+        with open(path, "rb") as source:
+            info = os.fstat(source.fileno())
+            identity = (info.st_dev, info.st_ino)
+            with _plan_rows_lock:
+                cached = _plan_rows.get(path)
+                known = (dict(cached[1]) if cached is not None
+                         and cached[0] == identity else {})
+            fresh: dict = {}
+            for uid in ordered_ids:
+                metadata = rows[uid]
+                if metadata[0] not in {"user", "assistant"}:
+                    continue
+                key = (uid, metadata[5], metadata[7])
+                entry = known.get(key)
+                # entry: (result ids, retained row or None)
+                if entry is None or (entry[1] is None and calls.intersection(entry[0])):
+                    if metadata[7] > record_limit:
+                        return None
+                    source.seek(metadata[5])
+                    raw = source.read(metadata[7])
+                    ids = tuple({value.decode("ascii", "ignore")
+                                 for value in _PLAN_RESULT_ID.findall(raw)}
+                                ) if b"tool_use_id" in raw else ()
+                    message = None
+                    if (metadata[0] == "assistant" and _PLAN_TOOL_USE.search(raw)
+                            or calls.intersection(ids)):
+                        row = json.loads(raw)
+                        if not isinstance(row, dict) or row.get("uuid") != uid:
+                            return None
+                        message = _plan_message(session_id, uid, row, calls)
+                    entry = (ids, message)
+                fresh[key] = entry
+                message = entry[1]
+                if message is None:
+                    continue
+                messages.append(message)
+                for block in message.message["content"]:
+                    if (block.get("type") in {"tool_use", "server_tool_use"}
+                            and isinstance(block.get("id"), str)):
+                        calls.add(block["id"])
+    except (OSError, ValueError):
+        return None
+    with _plan_rows_lock:
+        _plan_rows[path] = (identity, fresh)
+        _plan_rows.move_to_end(path)
+        while len(_plan_rows) > _PLAN_ROW_SOURCES:
+            _plan_rows.popitem(last=False)
+    return messages
 
 
 def _notification_tag(text: str, name: str, limit: int) -> str | None:

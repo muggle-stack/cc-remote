@@ -200,6 +200,7 @@ Common settings below; [config.py](../cc_remote/config.py) and the deployment en
 | `CODEX_WORK_ROOT` | `~/.codex/cc-remote/work` | Private Codex Work root for the registry, knowledge sources, sessions, and generated policy files. |
 | `MAX_CONCURRENT_SESSIONS` | `20` | Maximum Wrapper-resident sessions (memory varies by engine/version). Over the cap, an idle process is evicted; client history remains available. |
 | `DRAIN_TIMEOUT` | `15` | Seconds to wait for the terminal ResultMessage after interrupt before forcing a reconnect (drain safety net). |
+| `RING_MEMORY_MAX_BYTES` | `16777216` | RAM one session's live buffer may use. Past it, the oldest half moves to a temporary file, the session keeps running, and reconnects read it back on demand. `0` keeps everything in RAM. |
 | `RING_MAX_EVENTS` / `RING_MAX_BYTES` / `TOOL_RESULT_MAX` | see [`.env.example`](../.env.example) | Live-tail buffer / tool-output truncation tuning. |
 | `HISTORY_SOURCE_MAX_BYTES` | `67108864` | Safe source limit for one Claude transcript; larger SDK transcripts return an explicit error instead of exhausting memory. Codex rollouts are not subject to this whole-file cap. |
 | `CODEX_HISTORY_WINDOW_MAX_BYTES` | `33554432` | Maximum Codex rollout source window parsed per page. Long histories stream backwards by turn; an oversized single turn keeps its recent tail plus a stable cursor for loading older history. |

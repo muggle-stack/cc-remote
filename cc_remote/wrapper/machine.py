@@ -301,6 +301,7 @@ from cc_remote.wrapper.stream import (
     extract_claude_history_image_assets,
     read_claude_history_image_asset,
     translate_history, last_assistant_model, transcript_compact_snapshot,
+    transcript_plan_messages,
     transcript_compact_history_page,
     transcript_next_turn_cursor,
     recover_claude_delayed_retry_tail,
@@ -13493,6 +13494,9 @@ class WrapperMachine:
     CLAUDE_SILENCE_WARNING_SECONDS = 10 * 60.0
     WATCH_READ_MAX = 4 * 1024 * 1024
     CODEX_TAIL_READ_MAX = 16 * 1024 * 1024
+    HISTORY_DIRECT_READ_BYTES = 8 * 1024 * 1024
+    HISTORY_PAGE_SOFT_BYTES = 16 * 1024 * 1024
+    HISTORY_PRELOAD_SOFT_BYTES = 4 * 1024 * 1024
     MIRROR_LIMIT = 4        # lightweight moving head; older turns stay paged
     WATCH_MAX = 32          # cap on simultaneously watched transcripts
 
@@ -16160,9 +16164,17 @@ class WrapperMachine:
                         detail=detail,
                     )
             return cached_history
+        # A bounded request never needs the conversation outside its page. Small
+        # uncompacted files keep the SDK projection; larger ones are paged too.
+        page_uncompacted = bool(
+            source_fingerprint is not None
+            and source_fingerprint.size > self.HISTORY_DIRECT_READ_BYTES)
         if source_too_large or (
-            not is_codex_hist and before is not None and detail == "summary"
-            and source_path is not None
+            not is_codex_hist and source_path is not None
+            and (
+                (before is not None and detail == "summary")
+                or (isinstance(limit, int) and limit > 0)
+            )
         ):
             claude_source_page = await asyncio.to_thread(
                 transcript_compact_history_page,
@@ -16173,7 +16185,9 @@ class WrapperMachine:
                        else self.MIRROR_LIMIT),
                 max_payload_bytes=self.cfg.history_source_max_bytes,
                 index_store=self._history_index,
-                include_uncompacted=source_too_large and allow_uncompacted_page,
+                include_uncompacted=page_uncompacted or (
+                    source_too_large and allow_uncompacted_page),
+                soft_payload_bytes=self.HISTORY_PAGE_SOFT_BYTES,
                 snapshot_size=(source_fingerprint.size
                                if source_fingerprint is not None else None),
                 max_record_bytes=min(
@@ -16182,7 +16196,9 @@ class WrapperMachine:
                         self.cfg.history_source_max_bytes),
                 ),
             )
-            if claude_source_page is None and source_too_large:
+            # Never load a large conversation whole because its page failed.
+            if claude_source_page is None and (
+                    source_too_large or page_uncompacted):
                 message = (
                     "历史页游标已失效，请刷新会话后重试"
                     if before is not None
@@ -18374,8 +18390,16 @@ class WrapperMachine:
         if known and not rollback and await asyncio.to_thread(store.source, sid) == source:
             return
         def read():
-            # Reuse the native active-chain reader (including compaction and
-            # UUID aliases), rather than guessing from the newest four turns.
+            # Reuse the native active-chain graph, but load only plan rows: this
+            # runs on every open and mirror, and the whole chain can be huge.
+            messages = transcript_plan_messages(
+                native_sid, path=path, index_store=self._history_index,
+                snapshot_size=source_stat.st_size,
+                max_record_bytes=256 * 1024 * 1024)
+            if messages is not None:
+                return translate_history(messages, self.cfg.tool_result_max)
+            if source_stat.st_size > self.HISTORY_DIRECT_READ_BYTES:
+                raise ValueError("plan source exceeds safe history read limit")
             compact = transcript_compact_snapshot(native_sid, path=path, index_store=self._history_index)
             if compact is not None:
                 messages, timestamps, internal = compact
@@ -40621,7 +40645,9 @@ class WrapperMachine:
         ctx = SessionContext(
             session_id=resume_id,
             sdk=sdk,
-            buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes),
+            buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes,
+                              max_memory=self.cfg.ring_memory_max_bytes,
+                              spill_dir=str(self.cfg.state_dir / "session-spill")),
             cwd=target_cwd,
             engine=engine,
             claude_profile_id=(
@@ -41314,7 +41340,9 @@ class WrapperMachine:
             sdk.effort = CLAUDE_BTW_DEFAULT_EFFORT
         ctx = SessionContext(
             session_id=None, sdk=sdk,
-            buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes),
+            buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes,
+                              max_memory=self.cfg.ring_memory_max_bytes,
+                              spill_dir=str(self.cfg.state_dir / "session-spill")),
             cwd=parent.cwd, engine=engine,
             claude_profile_id=(
                 claude_profile.id if claude_profile else None),
@@ -41463,18 +41491,32 @@ class WrapperMachine:
         except OSError:
             pass
         try:
-            compact_snapshot = await asyncio.to_thread(
-                transcript_compact_snapshot,
+            # The replay ring only keeps a bounded tail; older turns are paged.
+            source_size = os.path.getsize(path) if path else 0
+            recent = await asyncio.to_thread(
+                transcript_compact_history_page,
                 session_id,
                 path=path,
+                limit=200,
+                max_payload_bytes=self.cfg.history_source_max_bytes,
+                soft_payload_bytes=self.HISTORY_PRELOAD_SOFT_BYTES,
                 index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
+                include_uncompacted=source_size > self.HISTORY_DIRECT_READ_BYTES,
+                snapshot_size=source_size,
                 max_record_bytes=min(
                     256 * 1024 * 1024,
                     max(64 * 1024 * 1024,
                         self.cfg.history_source_max_bytes),
                 ),
-            )
+            ) if path else None
+            compact_snapshot = (
+                (recent.messages, recent.timestamps, recent.internal_events)
+                if recent is not None else None)
+            if (compact_snapshot is None
+                    and source_size > self.HISTORY_DIRECT_READ_BYTES):
+                log.warning("history preload skipped: page unavailable",
+                            session_id=session_id)
+                return
             if compact_snapshot is not None:
                 msgs, timestamps, internal_events = compact_snapshot
             else:

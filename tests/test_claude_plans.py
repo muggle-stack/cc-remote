@@ -56,7 +56,7 @@ def native_plan_source(tmp_path, monkeypatch):
                                             message={"role": kind, "content": [content]}))
         path.write_text("".join(json.dumps(vars(message)) + "\n" for message in messages))
         monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_: str(path))
-        monkeypatch.setattr(machine_module, "transcript_compact_snapshot", lambda *a, **kw: (messages, {}, {}))
+        monkeypatch.setattr(machine_module, "transcript_plan_messages", lambda *a, **kw: messages)
         monkeypatch.setattr(machine_module, "recover_claude_native_metadata", lambda sid, rows, **kw: rows)
         return path
 
@@ -1056,7 +1056,7 @@ async def test_conversation_rollback_restores_plan_for_connected_clients(tmp_pat
         messages.append(SimpleNamespace(uuid=f"message-{index}", type=kind,
                                         message={"role": kind, "content": [content]}))
     monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_: str(path))
-    monkeypatch.setattr(machine_module, "transcript_compact_snapshot", lambda *a, **kw: (messages, {}, {}))
+    monkeypatch.setattr(machine_module, "transcript_plan_messages", lambda *a, **kw: messages)
     monkeypatch.setattr(machine_module, "recover_claude_native_metadata", lambda sid, rows, **kw: rows)
     monkeypatch.setattr(machine, "_resync_watch", lambda _: None)
     machine._build_history = AsyncMock(return_value=History(
