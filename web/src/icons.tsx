@@ -1,6 +1,6 @@
 // Icon paths lifted verbatim from design/prototype.html (the I dictionary).
 // One <Icon name="..."/> component renders the SVG; sizes via prop.
-import { useEffect, useId, useState } from "react";
+import { memo, useEffect, useId, useState } from "react";
 import type { Engine } from "./protocol";
 import { DshWhale, DshWhaleReplay } from "./components/DshWhale";
 import geminiMark from "./assets/gemini-mark.svg?no-inline";
@@ -148,13 +148,14 @@ const PATHS: Record<string, string> = {
   book: '<path d="M3 5.5c3-1 6-1 9 .5 3-1.5 6-1.5 9-.5v13c-3-1-6-1-9 .5-3-1.5-6-1.5-9-.5z"/><path d="M12 6v13"/>',
 };
 
-export function Icon({ name, size = 20, sw = 1.75 }: { name: string; size?: number; sw?: number }) {
+// Avoid replacing identical SVG paths whenever a session update re-renders the shell.
+export const Icon = memo(function Icon({ name, size = 20, sw = 1.75 }: { name: string; size?: number; sw?: number }) {
   return (
     <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor"
       strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round"
       dangerouslySetInnerHTML={{ __html: PATHS[name] || "" }} />
   );
-}
+});
 
 // A 4-point spark (concave star), the base of the Claude mark. `s` scales it
 // about the centre; `rot` rotates it. Original shape, drawn to read as an
