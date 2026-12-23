@@ -171,11 +171,22 @@ function latestTimestamp(
   return Math.max(first, second);
 }
 
+function exceedsProcessBoundary(turn: Turn, stamp: number): boolean {
+  if (turn.doneTs == null || stamp <= turn.doneTs) return false;
+  // Older Codex wrappers stamped a steer fence with the native turn's start.
+  // Keep a complete source interval, never an unpaired reconstruction stamp.
+  const syntheticFence = turn.done && turn.doneTs === turn.ts && turn.durationMs == null
+    && !turn.forkPointId && !turn.terminalSource && !turn.error && !turn.interrupted
+    && turn.processStartedTs != null && turn.processStartedTs >= turn.doneTs
+    && turn.processDoneTs != null && turn.processDoneTs - turn.processStartedTs >= 500;
+  return !syntheticFence;
+}
+
 function trustworthyProcessStartedTs(turn: Turn): number | undefined {
   const started = turn.processStartedTs;
   const done = turn.processDoneTs;
   if (started == null) return undefined;
-  if (turn.doneTs != null && started > turn.doneTs) return undefined;
+  if (exceedsProcessBoundary(turn, started)) return undefined;
   // Older projections assigned every hydrated native item the same parser
   // timestamp. Do not let that invalid zero interval combine with a newer
   // source witness and manufacture a duration stretching to refresh time.
@@ -189,7 +200,7 @@ function trustworthyProcessDoneTs(turn: Turn): number | undefined {
   if (started == null || done == null || done - started < 500) {
     return undefined;
   }
-  if (turn.doneTs != null && done > turn.doneTs) return undefined;
+  if (exceedsProcessBoundary(turn, done)) return undefined;
   return done;
 }
 

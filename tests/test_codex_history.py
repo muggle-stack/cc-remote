@@ -1119,6 +1119,8 @@ def test_summary_supports_assistant_only_and_multiple_steer_segments():
         assert auto["forkPointId"] == "native-auto"
         assert first["done"] is True
         assert "forkPointId" not in first
+        assert "doneTs" not in first
+        assert steer["doneTs"] == 102_000
         assert steer["forkPointId"] == "native-multi"
         assert steer["clientMsgId"] == "client-steer"
         assert page.native_segment_by_visible_id == {

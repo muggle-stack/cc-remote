@@ -512,7 +512,9 @@ def _translate_segment(
             ),
             sid=thread_id,
         )
-        events.append(serialized(terminal, started_ts))
+        # A steer ends a visible segment, but the app server only dates the
+        # whole native turn. Its start would invalidate later rollout timings.
+        events.append(serialized(terminal, None))
 
     return events
 
