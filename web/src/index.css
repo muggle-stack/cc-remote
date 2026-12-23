@@ -178,8 +178,8 @@ body{
 .hstat.idle .sd{ background:var(--ok); }
 .hstat.reconnecting{ color:var(--dim); background:var(--raised); }
 .hstat.reconnecting .sd{ background:var(--dim); animation:pulse 1.4s ease-in-out infinite; }
-.hstat.resume-failed{ color:var(--warn); background:var(--warn-weak); }
-.hstat.resume-failed .sd{ background:var(--warn); }
+.hstat:is(.resume-failed,.read-only){ color:var(--warn); background:var(--warn-weak); }
+.hstat:is(.resume-failed,.read-only) .sd{ background:var(--warn); }
 @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.25} }
 @media(prefers-reduced-motion:reduce){ .hstat .sd{ animation:none; } }
 

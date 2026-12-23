@@ -84,7 +84,7 @@ import type { QueuedQueryEditor } from "./components/QueuedQueryDialog";
 import { HeaderFeedback } from "./components/HeaderFeedback";
 import { headerConnectionPhase, isHeaderNotice } from "./header-feedback";
 import { presentCommandProblem, presentSidechatOpenProblem } from "./problem-presentation";
-import { sessionControlNeedsCwd } from "./session-control-ui";
+import { sessionControlHasOtherWriter, sessionControlNeedsCwd } from "./session-control-ui";
 const LoginForm = lazy(() => import("./components/LoginForm").then(m => ({ default: m.LoginForm })));
 import {
   compatibleNewChatEffort,
@@ -1783,6 +1783,8 @@ export default function App() {
     machineId, space, focusedEngine, focusedSid ?? "",
   );
   const sessionOpenError = activeDeviceOnline && !archivedBrowse ? rt.sessionOpenError : null;
+  const otherCodexWriter = activeDeviceOnline && !archivedBrowse && focusedEngine === "codex"
+    && sessionControlHasOtherWriter(rt.control);
   const rewindDisabledReason = state.connState !== "connected" || !state.wrapperOnline
     ? "请等待连接恢复后回退"
     : historyView.recovering || rt.loading || !rt.syncReady
@@ -1899,7 +1901,7 @@ export default function App() {
 
   useEffect(() => {
     if (isCodeOnlyEngine(focusedEngine) || !authed || !focusedSid || !focusedGoalScopeKey || state.newChat
-        || archivedBrowse
+        || archivedBrowse || otherCodexWriter
         || state.connState !== "connected" || !state.wrapperOnline) {
       return;
     }
@@ -1939,6 +1941,7 @@ export default function App() {
     focusedEngine,
     focusedGoalScopeKey,
     focusedSid,
+    otherCodexWriter,
     state.connState,
     state.newChat,
     state.wrapperOnline,
@@ -3251,6 +3254,7 @@ export default function App() {
               recoverableReads.retry(["goal", key].join("\u0000"), () => {
                 const current = stateRef.current;
                 if (cancelled || current.focusedSid !== sid
+                    || sessionControlHasOtherWriter(current.runtimes[sid]?.control)
                     || current.sessions.find(
                       (session) => session.session_id === sid,
                     )?.tag === "archived") return;
@@ -5393,7 +5397,7 @@ export default function App() {
   // wrapperOnline deliberately gates reconnects until snapshot/replay proves
   // that the replacement wrapper has finished restoring resident sessions.
   useEffect(() => {
-    if (!authed || !focusedSid || state.newChat
+    if (!authed || !focusedSid || state.newChat || otherCodexWriter
         || focusedSession?.tag === "archived"
         || state.connState !== "connected" || !state.wrapperOnline) return;
     const contextRuntime = stateRef.current.runtimes[focusedSid];
@@ -5423,6 +5427,7 @@ export default function App() {
     focusedEngine,
     focusedSession?.tag,
     focusedSid,
+    otherCodexWriter,
     sendContextRequestTo,
     state.connState,
     state.newChat,
@@ -7191,7 +7196,15 @@ export default function App() {
   // Fail closed when a migrated cache contains colliding display aliases. A
   // session-level running bit alone must never animate the wrong historical
   // row, another account, or a read-only browse projection.
-  const runtimeActiveOwnerId = displayActiveTurnOwnerId(
+  // A desktop-owned thread has no resident turn_binding or live_seq. Use
+  // only the active head of the accepted history for display, never to
+  // grant input or turn-control rights.
+  const mirroringCodex = focusedEngine === "codex" && activeDeviceOnline
+    && !archivedBrowse && rt.mirroredRunning;
+  const mirrorHead = mirroringCodex && rt.historyHeadTurns.some(
+    turn => !turn.done && turn.id === rt.historyNewestId)
+    ? rt.historyNewestId : null;
+  const runtimeActiveOwnerId = mirroringCodex ? mirrorHead : displayActiveTurnOwnerId(
     rt.liveOwner?.turnId, rt.acceptancePending);
   const displayActiveOwnerId = historyView.recovering
     ? historyView.activeOwnerId : runtimeActiveOwnerId;
@@ -7396,6 +7409,7 @@ export default function App() {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
           <SessionStatus state={sessionOpenError ? "resume-failed"
+            : otherCodexWriter && !mirroringCodex ? "read-only"
             : dshConnectionError ? "reconnecting" : effectiveState}
             backgroundCount={focusedEngine === "claude" ? rt.backgroundProcesses.length : 0}
             waitingForSubagents={waitingForSubagents}
@@ -7693,7 +7707,7 @@ export default function App() {
               waitingForSubagents={waitingForSubagents}
               ambiguousActiveTurnIds={ambiguousActiveTurnIds}
               sessionRunning={focusedEngine === "codex" && activeDeviceOnline
-                && !archivedBrowse && rt.state === "running"}
+                && !archivedBrowse && (rt.state === "running" || mirroringCodex)}
               onOpenAgent={space === "code"
                 ? openAgentDetail : undefined}
               onFork={!historyView.recovering && !archivedBrowse
@@ -7876,7 +7890,7 @@ export default function App() {
           surface={space}
           state={focusedEngine === "codex" ? codexComposerState(rt) : rt.state}
           sessionOpenError={sessionOpenError}
-          onRetryOpen={sessionOpenError && focusedSession
+          onRetryOpen={(sessionOpenError || otherCodexWriter) && focusedSession
             ? () => focusListedSession(focusedSession) : undefined}
           retainedState={focusedEngine === "codex" && rt.awaitingFocusState
             ? retainedCodexComposerState(rt) : undefined}

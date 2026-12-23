@@ -23,7 +23,7 @@ import type {
   CollaborationModeName, SessionControl, EngineCapabilityKind,
   EngineCapabilityItem, PermissionProfileInfo, AutoCompact, CodexContext,
 } from "../protocol";
-import { presentLegacyExternalControl, presentSessionControl } from "../session-control-ui";
+import { presentLegacyExternalControl, presentSessionControl, sessionControlHasOtherWriter } from "../session-control-ui";
 import type { ConnState } from "../ws";
 import type { ConnectionPhase } from "../header-feedback";
 import { Icon } from "../icons";
@@ -356,9 +356,9 @@ export function Composer(p: Props) {
   // The connection and authoritative write state independently gate input.
   const locked = connectionBlocked || !!controlUi?.locked || p.archived === true
     || p.maintenance === true || !!p.sessionOpenError;
-  // Disabling the textarea blurs it and interrupts IME composition. Keep
-  // editing local while the wrapper rechecks ownership. All writes stay locked.
-  const draftOnly = controlUi?.checkingOwnership === true
+  const otherWriter = p.engine === "codex" && sessionControlHasOtherWriter(p.control);
+  // Preserve local editing and IME composition without enabling any writes.
+  const draftOnly = (controlUi?.checkingOwnership === true || otherWriter)
     && !connectionBlocked && !p.archived && !p.maintenance && !p.sessionOpenError;
   const externalClaudeOwner = p.engine === "claude"
     ? (p.control?.control_mode === "external_cli" ? "外部 CLI"
@@ -961,7 +961,7 @@ export function Composer(p: Props) {
         : connectionBlocked ? connectionPlaceholder
         : p.archived ? p.engine === "antigravity"
           ? "会话已隐藏，恢复显示后可继续对话" : "会话已归档 — 取消归档后可继续对话"
-        : draftOnly ? "正在确认会话状态，可继续写草稿…"
+        : draftOnly && !otherWriter ? "正在确认会话状态，可继续写草稿…"
         : (p.sessionOpenError ? "会话恢复失败，草稿已保留…" : controlUi?.placeholder
           ?? (displayedState === null ? "正在同步会话状态…" : busy
             ? "补充当前任务…"
@@ -1023,7 +1023,8 @@ export function Composer(p: Props) {
         })) return;
         e.preventDefault();
         if (draftOnly) {
-          flash("会话状态确认中，草稿未发送。恢复后请手动发送。");
+          flash(otherWriter ? "会话只读，草稿未发送。重新连接后请手动发送。"
+            : "会话状态确认中，草稿未发送。恢复后请手动发送。");
           return;
         }
         if (cmdMatches.length > 0 && cmdToken) {
@@ -1131,11 +1132,12 @@ export function Composer(p: Props) {
           </div>
         )}
 
-        {p.sessionOpenError && (
+        {(p.sessionOpenError || (otherWriter && p.onRetryOpen)) && (
           <div className="runbar show composer-open-error">
-            <span role="alert">{p.sessionOpenError}</span>
+            {p.sessionOpenError ? <span role="alert">{p.sessionOpenError}</span>
+              : <span role="status">{controlUi?.detail}</span>}
             {p.onRetryOpen && <button type="button" className="hint-ctl"
-              disabled={p.maintenance || connectionBlocked}
+              disabled={p.maintenance || connectionBlocked || stateSyncing}
               onClick={p.onRetryOpen}>重试连接</button>}
           </div>
         )}
@@ -1239,7 +1241,7 @@ export function Composer(p: Props) {
               : "输入 / 命令")}
             {sendControl}
           </div>
-          {!p.sessionOpenError && <div className="hint">
+          {!p.sessionOpenError && !otherWriter && <div className="hint">
           {(canPickPermission || shownPerm) && <button
             type="button"
             className={"hint-mode" + modeCls}
