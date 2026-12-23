@@ -110,6 +110,7 @@ interface Props {
   artifactKind?: Artifact["kind"];
   catalog: Catalog;
   draftKey: string;
+  taskAlertScope?: string;
   draftStore: ComposerDraftStore;
   questionDrafts?: Map<string, QuestionDraft>;
   asyncQuestions?: AsyncQuestionStore;
@@ -720,7 +721,7 @@ export function BtwPanel(props: Props) {
         {notice && <div className="btw-composer-notice">{notice}</div>}
         {!!p.rt?.backgroundProcesses.length && (
           <div className="runbar show">
-            <BackgroundTaskControl key={p.draftKey}
+            <BackgroundTaskControl key={p.draftKey} alertScope={p.taskAlertScope}
               processes={p.rt.backgroundProcesses}
               onOpenFile={p.onOpenFile} onRequestParameters={p.onRequestTaskParameters} />
           </div>

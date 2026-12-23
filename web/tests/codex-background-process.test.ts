@@ -9,6 +9,7 @@ import { PROTOCOL_VERSION, type ServerEvent } from "../src/protocol.ts";
 import { installAuthoritativeTurnDetailPage, mergeDetailWithLiveTail, mergeInitialHistory } from "../src/history-merge.ts";
 import { sanitizeHistoryPageForCache } from "../src/history-page-cache.ts";
 import { projectAgentEvents } from "../src/agent-detail.ts";
+import { taskAlertKey } from "../src/background-task-alerts.ts";
 
 {
   const tool: ToolBlock = { kind: "tool", message_id: "m", tool_use_id: "native", category: "tool",
@@ -363,6 +364,17 @@ try {
   assert.match(failedDock, /background-task-indicator attention/);
   assert.doesNotMatch(failedDock, /进行中/);
   assert.match(failedDock, /需查看 · 1/);
+  const alert: ProcessBlock = state.runtimes[sid].backgroundProcesses[0];
+  const reviewedKey = taskAlertKey(sid, alert);
+  assert.ok(reviewedKey);
+  assert.doesNotMatch(reviewedKey, /Background verification|任务结果|通知/);
+  assert.notEqual(taskAlertKey(otherSid, alert), reviewedKey);
+  assert.equal(taskAlertKey(sid, { ...alert, updatedTs: 99999 }), reviewedKey);
+  assert.equal(taskAlertKey(sid, { ...alert, task_notification: "pending" }), null);
+  assert.equal(taskAlertKey(sid, { ...alert, status: "running" }), null);
+  assert.equal(taskAlertKey(sid, { ...alert, status: "unknown" }), null);
+  assert.equal(taskAlertKey(sid, { ...alert, processKind: "agent" }), null);
+  assert.equal(taskAlertKey(sid, { ...alert, item_id: "dsh-job-1" }), null);
   const queued = { ...items[0], item_id: "async-task:queued", status: "pending" };
   const delivery = { ...queued, item_id: "async-task:waiting", task_notification: "pending" };
   const accepted = { ...queued, item_id: "async-task:accepted", turn_id: "callback" };

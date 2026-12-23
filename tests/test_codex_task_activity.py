@@ -183,9 +183,9 @@ def test_unreadable_task_state_is_not_an_empty_snapshot(tmp_path):
 
 @pytest.mark.parametrize("delivery,expected_status,summary", [
     ("accepted", "pending", "等待处理完成"),
-    ("failed", "failed", "未能处理通知"),
-    ("rejected", "failed", "未能处理通知"),
-    ("unknown", "failed", "处理结果未确认"),
+    ("failed", "succeeded", "已完成 · 通知处理失败"),
+    ("rejected", "succeeded", "已完成 · 通知未送达"),
+    ("unknown", "succeeded", "已完成 · 通知结果未确认"),
 ])
 def test_callback_outcomes_remain_visible_without_exposing_output(tmp_path, delivery, expected_status, summary):
     sid = str(uuid4())
@@ -196,6 +196,17 @@ def test_callback_outcomes_remain_visible_without_exposing_output(tmp_path, deli
     assert item.status == expected_status and summary in item.summary
     assert "PRIVATE" not in item.model_dump_json()
     assert store.get(key)["state"] == "completed", "callback failure is not command failure"
+
+
+@pytest.mark.parametrize("state", ["failed", "timed_out"])
+def test_failed_commands_only_warn_when_the_callback_also_needs_attention(tmp_path, state):
+    sid = str(uuid4())
+    store, key = task(tmp_path, sid)
+    store.update(key, state=state, delivery="rejected")
+    item, = read_task_activity(tmp_path)[sid]
+    assert item.status == "failed" and "通知未送达" in item.summary
+    store.update(key, delivery="delivered")
+    assert sid not in read_task_activity(tmp_path)
 
 
 @pytest.mark.asyncio
@@ -224,7 +235,8 @@ async def test_accepted_results_stay_recoverable_without_inflating_the_dock(tmp_
     store.update(active, delivery="failed")
     await machine._refresh_codex_background_processes()
     warning, = transport.sent[-1].items
-    assert warning.item_id == f"async-task:{active}" and warning.status == "failed"
+    assert warning.item_id == f"async-task:{active}" and warning.status == "succeeded"
+    assert warning.summary == "已完成 · 通知处理失败"
 
 
 @pytest.mark.asyncio

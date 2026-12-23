@@ -8026,6 +8026,7 @@ export default function App() {
           backgroundTasks={rt.backgroundProcesses.length > 0
             ? <Suspense fallback={null}>
                 <BackgroundTaskControl key={focusedComposerDraftKey}
+                  alertScope={JSON.stringify([pinAccount, focusedComposerDraftKey])}
                   processes={rt.backgroundProcesses}
                   onStopAgent={focusedEngine === "claude" && focusedSid && space === "code"
                     && !(rt.control ? sessionControlLocksInput(rt.control) : rt.external)
@@ -8382,6 +8383,7 @@ export default function App() {
             onCloseChat={closeBtw}
             catalog={focusedCatalog}
             onRequestModels={requestFocusedModels}
+            taskAlertScope={JSON.stringify([pinAccount, activeBtwDraftKey])}
             draftKey={activeBtwDraftKey} draftStore={btwDraftsRef.current}
             questionDrafts={questionDraftsRef.current}
             asyncQuestions={asyncQuestions}

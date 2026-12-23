@@ -13768,6 +13768,70 @@ test("right panel layout shares the diff slot and keeps mobile as an overlay", a
   await expectRightPanelSpace(page, false);
 });
 
+test("Codex background task alerts clear only on explicit review of that exact outcome", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  const sid = "layout-parent";
+  type Item = import("../src/protocol").BackgroundProcessItem;
+  const running: Item = { kind: "task", item_id: "async-task:build", status: "running", title: "持续构建",
+    summary: "后台执行中", started_at: 100, updated_at: 101 };
+  const failed: Item = { ...running, status: "failed", updated_at: 102, summary: "任务超时 · 通知未送达" };
+  const warning: Item = { ...running, item_id: "async-task:lint", status: "succeeded",
+    title: "静态检查", summary: "已完成 · 通知未送达" };
+  const pending: Item = { ...running, item_id: "async-task:pending", status: "pending",
+    task_notification: "pending", title: "收集报告", summary: "等待通知" };
+  const sync = (...items: Item[]) => relay.emit({ type: "background_process_sync", sid, items });
+  await page.goto("/");
+  const loads = () => relay.commands.filter(c => c.type === "get_history").length;
+  await expect.poll(loads).toBeGreaterThan(0);
+  const trigger = page.locator(".background-task-trigger");
+  const dialog = page.getByRole("dialog", { name: "后台任务", exact: true });
+  const build = dialog.locator("summary").filter({ hasText: running.title });
+  const lint = dialog.locator("summary").filter({ hasText: warning.title });
+  sync(running, warning, pending);
+  await trigger.click();
+  await expect(dialog.locator(".background-task-meta").filter({ hasText: warning.summary })).toBeVisible();
+  await build.click();
+  await build.click();
+  await expect(build).toBeVisible();
+  await build.click();
+  sync(failed, warning, pending);
+  await expect(dialog.getByText("需要查看", { exact: true })).toBeVisible();
+  await build.click(); // Opened during execution. The new failure hasn't been reviewed.
+  await expect(build).toBeVisible();
+  await lint.click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await trigger.click();
+  await expect(lint).toBeVisible();
+  await lint.click();
+  await lint.click();
+  await expect(lint).toHaveCount(0);
+  await expect(build).toBeVisible();
+  await expect(dialog.locator("li")).toHaveCount(2);
+  await build.click();
+  await build.click();
+  await expect(build).toHaveCount(0);
+  await expect(dialog.locator("li")).toHaveCount(1);
+  await expect(dialog.getByText("收集报告", { exact: true })).toBeVisible();
+  sync(failed, warning);
+  await expect(trigger).toHaveCount(0);
+  const before = loads();
+  await page.reload();
+  await expect.poll(loads).toBeGreaterThan(before);
+  // A read-only callback reconciliation advances updated_at even for an unchanged warning.
+  sync({ ...failed, updated_at: 108 }, { ...warning, updated_at: 109 }, pending);
+  await expect(trigger).toHaveText("待通知 · 1");
+  sync(failed, { ...warning, turn_id: "new-callback", updated_at: 110, summary: "已完成 · 通知处理失败" });
+  await expect(trigger).toHaveText("需查看 · 1");
+  await trigger.click();
+  await expect(lint).toBeVisible();
+  await expect(build).toHaveCount(0);
+  await lint.click();
+  await lint.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toHaveCount(0);
+});
+
 test("Codex background task count excludes accepted receipts and keeps failures inspectable", async ({ page }) => {
   const sid = "layout-parent";
   const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false });
@@ -13795,6 +13859,13 @@ test("Codex background task count excludes accepted receipts and keeps failures 
   sync([]);
 
   relay.emit({ type: "user_msg", sid, msg_id: "parent", prompt: "查看后台验证" });
+  // Receipts arriving before the first answer stay in the foreground process.
+  // Here the assistant has already handed off the work to the background.
+  const answer = { sid, turn_id: "parent", message_id: "initial", channel: "final" as const };
+  relay.emit({ ...answer, type: "assistant_msg_start" });
+  relay.emit({ ...answer, type: "delta", text: "已启动后台验证。" });
+  relay.emit({ ...answer, type: "assistant_msg_end" });
+  await expect(page.getByText("已启动后台验证。", { exact: true })).toBeVisible();
   for (let i = 0; i < 3; i++) {
     relay.emit({ type: "process", sid, turn_id: "parent", item_id: "receipt-" + i, kind: "task",
       phase: "end", server: "cc_remote_tasks", tool: "task_result",
