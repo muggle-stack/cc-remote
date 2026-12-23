@@ -1,5 +1,5 @@
 import type { ProcessBlock, TextBlock, ToolBlock } from "./domain/conversation";
-import type { ProcessStatus } from "./protocol";
+import type { Engine, ProcessStatus } from "./protocol";
 import { isToolFailure, presentTool } from "./tool-presentation";
 import { displayCommand } from "./tool-command";
 
@@ -62,9 +62,17 @@ interface DshToolPresentation {
   todos?: DshTodo[];
 }
 
+export function isActivityTodo(tool: ToolBlock) {
+  return tool.tool === "todo_write" || tool.tool === "TodoWrite";
+}
+
+function isTaskStop(tool: ToolBlock) {
+  return tool.tool === "job_kill" || tool.tool === "TaskStop" || tool.tool === "KillShell";
+}
+
 export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), expanded = false): DshToolPresentation {
   const { input } = tool;
-  if (tool.tool === "todo_write") {
+  if (isActivityTodo(tool)) {
     // Use this call's snapshot, never the current turn's latest plan.
     const todos = todoList(input.todos);
     const current = !expanded && todos?.find(item => item.status === "in_progress");
@@ -72,11 +80,13 @@ export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), e
     return { icon: "plan", title: "更新待办", todos,
       summary: current ? `${progress} · ${firstLine(current.text)}` : progress || (todos ? "清空清单" : "") };
   }
+  if (isTaskStop(tool)) return { icon: "term", title: "停止后台任务", summary: firstLine(input.reason) };
   if (base.group === "命令") {
     const raw = input.command ?? input.cmd;
     const command = typeof raw === "string" ? raw : displayCommand(raw);
-    return { icon: "term", title: tool.tool === "bash" ? "Bash" : "运行命令", command,
-      summary: firstLine(input.description) || firstLine(tool.title) || firstLine(command) };
+    const title = firstLine(tool.title);
+    return { icon: "term", title: tool.tool.toLowerCase() === "bash" ? "Bash" : "运行命令", command,
+      summary: firstLine(input.description) || (tool.tool === "Bash" ? title.replace(/^运行 · /, "") : title) || firstLine(command) };
   }
   if (base.group.endsWith("文件") || base.group === "文件变更") {
     const file = base.subtitle.split(/[\\/]/).at(-1);
@@ -86,12 +96,11 @@ export function dshToolPresentation(tool: ToolBlock, base = presentTool(tool), e
   if (tool.tool === "read_image") {
     return { icon: "read", title: "读取图片", summary: base.subtitle.split(/[\\/]/).at(-1) || "" };
   }
-  if (tool.tool === "web_search") {
+  if (tool.tool === "web_search" || tool.tool === "WebSearch") {
     const query = Array.isArray(input.queries) ? input.queries[0] : input.query;
     return { icon: "globe", title: "搜索网页", summary: firstLine(query) || base.subtitle };
   }
-  if (tool.tool === "web_fetch") return { icon: "globe", title: "读取网页", summary: firstLine(input.url) };
-  if (tool.tool === "job_kill") return { icon: "term", title: "停止后台任务", summary: firstLine(input.reason) };
+  if (tool.tool === "web_fetch" || tool.tool === "WebFetch") return { icon: "globe", title: "读取网页", summary: firstLine(input.url) };
   if (base.group === "搜索") return { icon: base.icon, title: "搜索",
     summary: firstLine(input.pattern) || firstLine(input.query) || base.subtitle };
   return { icon: base.icon, title: base.title, summary: base.subtitle };
@@ -109,16 +118,17 @@ interface DshActivity {
 
 // Commentary stays in source order. Agent cards, plans, tasks and other
 // lifecycle events have their own controls and always break an activity.
-export function groupDshActivity(rows: TimelineRow[]): (TimelineRow | DshActivity)[] {
+export function groupDshActivity(rows: TimelineRow[], engine: Engine = "dsh"): (TimelineRow | DshActivity)[] {
   const groups: (TimelineRow | DshActivity)[] = [];
   for (const row of rows) {
     let key: string;
     if (row.kind === "tools") key = `tool:${row.tools[0].tool_use_id}`;
     else if (row.block.kind === "text" && row.block.channel === "thinking") {
-      if (!dshThinkingText(row.block.text).trim()) continue;
+      const text = engine === "dsh" ? dshThinkingText(row.block.text) : row.block.text;
+      if (!text.trim()) continue;
       key = `thought:${row.block.message_id}`;
     }
-    else if (row.block.kind === "process" && isDshContext(row.block)) key = `context:${row.block.item_id}`;
+    else if (engine === "dsh" && row.block.kind === "process" && isDshContext(row.block)) key = `context:${row.block.item_id}`;
     else {
       groups.push(row);
       continue;
@@ -130,19 +140,30 @@ export function groupDshActivity(rows: TimelineRow[]): (TimelineRow | DshActivit
   return groups;
 }
 
-export function dshToolRoots(tools: ToolBlock[]) {
-  if (!tools.some(tool => tool.parent_id)) return tools;
+export function dshToolRoots(tools: ToolBlock[], engine: Engine = "dsh") {
+  // Only DSH uses parent_id for PTC enclosure. Claude links to agent runs.
+  if (engine !== "dsh" || !tools.some(tool => tool.parent_id)) return tools;
   const ids = new Set(tools.map(tool => tool.tool_use_id));
   const roots = tools.filter(tool => !tool.parent_id || !ids.has(tool.parent_id));
   // Keep malformed all-cyclic history readable without recursing into it.
   return roots.length ? roots : tools;
 }
 
-function toolAction(tool: ToolBlock) {
-  if (tool.tool === "todo_write") return { action: "更新计划", icon: "plan" };
+export function toolSearchQuery(input: ToolBlock["input"], matches?: number) {
+  const query = firstLine(input.query);
+  if (!query.startsWith("select:")) return query;
+  if (matches) return `${matches} 个结果`;
+  return query.slice(7).split(",").map(name => name.trim().replace(/^mcp__.+?__/, "")).join("、");
+}
+
+function toolAction(tool: ToolBlock, engine: Engine) {
+  if (engine === "claude" && tool.tool === "ToolSearch") return { action: "查找工具", icon: "search" };
+  if (engine === "claude" && tool.tool === "Glob") return { action: "查找文件", icon: "folder" };
+  if (isActivityTodo(tool)) return { action: "更新计划", icon: "plan" };
+  if (tool.tool === "WebSearch") return { action: "搜索网页", icon: "globe" };
   if (tool.tool === "read_image") return { action: "读取图片", icon: "read" };
-  if (tool.tool === "web_fetch") return { action: "读取网页", icon: "globe" };
-  if (tool.tool === "job_kill") return { action: "停止后台任务", icon: "term" };
+  if (tool.tool === "web_fetch" || tool.tool === "WebFetch") return { action: "读取网页", icon: "globe" };
+  if (isTaskStop(tool)) return { action: "停止后台任务", icon: "term" };
   const { group, icon } = presentTool(tool);
   if (group === "命令") return { action: "运行命令", icon: "term" };
   if (group === "搜索") return { action: "搜索代码", icon };
@@ -161,16 +182,16 @@ export function dshToolStatus(tool: ToolBlock, active: boolean): ProcessStatus |
   return status === "unknown" ? status : undefined;
 }
 
-export function dshActivitySummary(rows: TimelineRow[], active: boolean) {
+export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine: Engine = "dsh", task?: ProcessBlock) {
   const actions = new Map<string, string>();
   let running: (ReturnType<typeof toolAction> & { detail: string }) | undefined;
   let thinking = false;
-  let hasThought = false;
+  let thoughtCount = 0;
   let outcome: ProcessStatus | undefined;
   for (const row of rows) {
     if (row.kind === "item") {
-      if (row.block.kind === "text") {
-        hasThought = true;
+      if (row.block.kind === "text" && row.block.channel === "thinking") {
+        thoughtCount++;
         thinking ||= active && !row.block.done;
       }
       continue;
@@ -179,12 +200,19 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean) {
       const status = dshToolStatus(tool, active);
       if (status && status !== "running" && outcome !== "failed") outcome = status;
     }
-    for (const tool of dshToolRoots(row.tools)) {
-      const entry = toolAction(tool);
+    for (const tool of dshToolRoots(row.tools, engine)) {
+      const entry = toolAction(tool, engine);
       actions.set(entry.action, entry.icon);
       if (active && !tool.done) {
-        const text = firstLine(tool.input.description) || firstLine(tool.title);
-        running = { ...entry, detail: text && text !== entry.action ? ` · ${text.slice(0, 120)}` : "" };
+        // Claude supplies titles such as "读取 · /workspace/src/file.ts".
+        // Use the compact detail and avoid repeating the verb or full path.
+        const text = engine === "claude"
+          ? tool.tool === "ToolSearch" ? toolSearchQuery(tool.input)
+            : firstLine(tool.input.description) || dshToolPresentation(tool).summary
+          : firstLine(tool.input.description) || firstLine(tool.title);
+        const repeated = task?.parent_id === tool.tool_use_id && task.command
+          && task.command === tool.input.command && task.title.trim() === text;
+        running = { ...entry, detail: !repeated && text && text !== entry.action ? ` · ${text.slice(0, 120)}` : "" };
       }
     }
   }
@@ -192,7 +220,10 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean) {
   const summary = labels.length > 3 ? `${labels.slice(0, 3).join("、")}等`
     : labels.join(labels.length === 2 ? "并" : "、");
   const label = running ? `正在${running.action}${running.detail}` : thinking ? "正在思考"
-    : !summary ? hasThought ? "已完成分析" : "上下文注入" : outcome ? summary : `已${summary}`;
-  return { label, icon: running?.icon ?? actions.values().next().value ?? (hasThought ? "analysis" : "download"),
-    busy: !!running || thinking, outcome };
+    : !summary ? thoughtCount ? "已完成分析" : "上下文注入" : outcome ? summary : `已${summary}`;
+  // A new Claude summary can stream after several finished tool calls.
+  // In that case the leading icon belongs to the current step.
+  const icon = running?.icon ?? (thinking && engine === "claude" ? "analysis" : actions.values().next().value)
+    ?? (thoughtCount ? "analysis" : "download");
+  return { label, icon, busy: !!running || thinking, outcome, thoughtCount };
 }

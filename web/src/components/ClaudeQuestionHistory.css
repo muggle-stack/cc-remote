@@ -1,0 +1,109 @@
+.qa-open { display:flex; align-items:center; cursor:pointer; white-space:nowrap; font-size:13px;
+  gap:6px; padding:5px 7px; min-height:40px; border-radius:10px; color:var(--dim); flex-shrink:0 }
+.qa-open span { font-size:12px; font-weight:550; letter-spacing:0; background:var(--accent-weak);
+  color:var(--accent-ink); padding:1px 3px; border-radius:7px; font-variant-numeric:tabular-nums;
+  min-width:33px; text-align:center }
+.qa-open b { font-weight:500 }
+.qa-open:hover { background:var(--raised); color:var(--text) }
+.qa-heading,.header-primary { display:contents }
+.c-head:has(.qa-open) { container:chat-head / inline-size }
+.c-head:has(.qa-open) .hstat { width:64px; max-width:64px }
+.c-head:has(.qa-open) .hstat-label { overflow:visible }
+.c-head:has(.qa-open) .surface-head-title { padding:0; flex:none }
+.c-head:has(.qa-open) .titlewrap { min-width:94px }
+@container chat-head (max-width:710px) {
+ .c-head .qa-open { position:relative; flex:0 0 40px; justify-content:flex-start; padding:0 0 0 4px; margin:0; gap:0; min-height:40px }
+ .c-head .qa-open b { display:none }
+ .c-head .qa-open span { position:absolute; top:1px; right:1px; background:transparent; color:var(--accent-ink); font-size:11px; line-height:13px; font-weight:600; min-width:20px; padding:0 1px }
+ .qa-open svg { margin-top:4px }
+ .c-head .device-trigger span { display:none }
+ .c-head .device-trigger { width:38px; padding:0; justify-content:center; flex:0 0 38px }
+}
+@container chat-head (max-width:528px) {
+ .c-head:has(.qa-open) .qa-heading .titlewrap { min-width:76px }
+ .c-head .qa-heading .sub { display:none }
+ .c-head .qa-heading .surface-head-title { font-size:16px; gap:5px; line-height:22px }
+ .c-head .qa-heading .surface-head-mark { width:22px; height:22px; flex:none; border-radius:7px }
+ .c-head .qa-heading .header-feedback-slot { width:84px; flex:0 0 84px }
+ .c-head .qa-heading .header-feedback { font-size:11px }
+ .c-head:has(.qa-open) :is(.device-trigger,.terminal-control-trigger,.iconbtn) { width:32px; flex:0 0 32px; min-height:40px; padding:0 }
+ .c-head:has(.qa-open) .hstat { width:64px; max-width:64px; font-size:11px; padding:0 2px }
+}
+@container chat-head (max-width:456px) {
+ .c-head .qa-heading { display:flex; flex:1 1 auto; min-width:74px; justify-content:center; flex-direction:column; align-items:flex-start; height:46px }
+ .c-head:has(.qa-open) .qa-heading .titlewrap { flex:none; font-size:16px; min-width:74px }
+ .c-head .qa-heading .header-feedback-slot { display:none }
+ .c-head .qa-heading .header-feedback-slot:has(button) { display:flex; justify-content:flex-start; flex:none; min-width:0; width:100%; height:22px; align-items:center }
+ .c-head .qa-heading .header-feedback { min-width:68px; min-height:22px; padding:0 0 0 2px; justify-content:flex-start; font-size:11px; line-height:16px }
+ .c-head .qa-heading .header-feedback-label { gap:4px }
+ .c-head .qa-heading .header-feedback-mark { width:5px; height:5px }
+ .c-head .qa-heading .header-feedback-mark:has(*) { width:9px }
+ .c-head .qa-heading .surface-head-title { min-height:24px }
+ .c-head .qa-heading:not(:has(.header-feedback)) .surface-head-title { min-height:40px }
+ .c-head .qa-open { flex-basis:38px }
+}
+@container chat-head (max-width:382px) {
+ .c-head .engine-selector .engine-toggle { padding-inline:5px }
+ .c-head .engine-selector .engine-label { gap:3px }
+ .c-head .qa-open { flex-basis:36px; padding-left:3px }
+ .c-head:has(.qa-open) .hstat { width:60px; max-width:60px; font-size:10.5px }
+ .c-head:has(.qa-open) :is(.device-trigger,.terminal-control-trigger,.iconbtn) { width:30px; flex-basis:30px }
+}
+@container chat-head (max-width:352px) {
+ .c-head .engine-name { display:none }
+ .c-head .engine-selector .engine-toggle { width:34px; justify-content:center }
+}
+
+.qa-open[aria-expanded=true] { color:var(--accent-ink); background:color-mix(in srgb,var(--accent-weak) 55%,transparent) }
+.qa-open[aria-expanded=true] span { background:none }
+body:has(.qfind-fixed) { --qa-pane:clamp(340px,26vw,390px) }
+body:has(.qfind-fixed) .shell { width:calc(100% - var(--qa-pane)) }
+.qfind { position:fixed; z-index:44; display:flex; flex-direction:column; color:var(--text); overflow:hidden; isolation:isolate; text-align:left; font-size:14px; letter-spacing:normal; --qa-muted:color-mix(in srgb,var(--dim) 78%,var(--text)); --qa-tint:color-mix(in srgb,var(--text) 5%,transparent); --qa-line:color-mix(in srgb,var(--text) 10%,transparent) }
+.qfind button { border-radius:8px; cursor:pointer; transition:background-color .12s ease,color .12s ease }
+.qfind svg { flex:none }
+.qfind-popup { width:min(390px,100vw - 32px); max-height:min(440px,100dvh - var(--qa-top) - 16px); border-radius:16px; box-shadow:var(--shadow),0 4px 15px rgb(0 0 0 / .08); border:1px solid var(--border-strong); background:var(--surface) }
+.qfind-search,.qfind-head,.qfind-search label,.qfind-meta { display:flex; align-items:center }
+.qfind-search { min-height:48px; flex-shrink:0; margin:0 12px; padding:0 0 0 5px; gap:2px; border-bottom:1px solid var(--qa-line); color:var(--dim) }
+.qfind-search label { min-width:0; flex:1; gap:10px }
+.qfind-search input { flex:1; width:0; min-width:0; padding:0; line-height:24px; font:inherit; color:var(--text); border:none; background:none; box-shadow:none; outline:none; appearance:none }
+.qfind-search input::placeholder { color:var(--dim); opacity:1 }
+.qfind-search label:focus-within>svg { color:var(--accent-ink) }
+.qfind-icon { display:grid; place-items:center; width:30px; height:30px; color:var(--dim); padding:0; flex-shrink:0 }
+.qfind .qfind-clear { color:var(--accent-ink); font-size:12px; margin-right:5px; padding:5px }
+.qfind-list { padding:6px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; min-height:0 }
+.qfind .qfind-entry { width:100%; display:flex; flex-direction:column; gap:4px; text-align:left; min-width:0; padding:11px 12px; border-radius:10px }
+.qfind-question { font-weight:500; line-height:1.55; font-size:14px; overflow-wrap:anywhere; text-wrap:pretty }
+.qfind-meta { color:var(--qa-muted); width:100%; gap:7px; line-height:20px; font-size:13px }
+.qfind-meta svg { color:var(--dim) }
+.qfind-meta span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.qfind-meta time { flex:none; color:var(--dim); font-size:11.5px; font-weight:400; font-variant-numeric:tabular-nums }
+.qfind mark { background:color-mix(in srgb,var(--accent) 19%,transparent); color:var(--accent-ink); border-radius:3px }
+.qfind-none { color:var(--dim); font-size:13px; text-align:center; padding:16px 10px; width:100% }
+.qfind .qfind-entry[aria-current=true] { background:color-mix(in srgb,var(--accent-weak) 62%,transparent) }
+.qfind button:focus-visible { outline:1px solid var(--accent); outline-offset:-1px }
+.qfind .qfind-entry[data-armed=true] { background:var(--qa-tint) }
+@media (hover:hover) {
+ .qfind button:hover { color:var(--text); background:var(--qa-tint) }
+}
+.qfind-fixed { z-index:10; right:0; inset-block:0; width:var(--qa-pane); background:color-mix(in srgb,var(--surface) 32%,var(--bg)); border-left:1px solid var(--divider) }
+.qfind-head { gap:8px; min-height:62px; padding:0 14px 0 22px }
+.qfind-head>svg { color:var(--accent-ink) }
+.qfind-head h2 { font-size:15px; font-weight:600; margin:0 }
+.qfind-head span { font-size:13px; color:var(--dim); margin-right:auto }
+.qfind-icon[aria-pressed=true] { color:var(--accent-ink) }
+.qfind-fixed .qfind-search { margin:0 16px; min-height:37px; padding:0 11px; background:var(--qa-tint); border:0; border-radius:10px; font-size:13px }
+.qfind-fixed .qfind-list { padding:12px 10px }
+.qfind-fixed .qfind-entry { padding:14px; gap:7px }
+.qfind-fixed .qfind-entry+.qfind-entry { margin-top:3px }
+.qfind-fixed .qfind-meta span { white-space:normal; overflow-wrap:anywhere }
+@media(max-width:519px) {
+ .qfind-popup { width:min(390px,100vw - 20px); max-height:min(66dvh,100dvh - var(--qa-top) - 20px) }
+ .qfind-search { min-height:48px; margin-inline:11px }
+ .qfind-search input { font-size:16px }
+ .qfind-search input::placeholder { font-size:14px }
+ .qfind-icon { height:40px; width:36px }
+ .qfind .qfind-entry { padding:12px 10px; gap:5px }
+ .qfind-question { font-size:14.5px }
+}
+
+.qfind-popup .qfind-question:not(:has(mark)) { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden }

@@ -1,13 +1,77 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DshTodo } from "../dsh-activity";
 import type { ProcessStatus } from "../protocol";
 import { Icon } from "../icons";
 
-export function DshCommandDetails({ command, output, status, truncated }: {
+const commandStatus: Record<ProcessStatus, string> = {
+  pending: "等待运行", running: "运行中", succeeded: "已完成", failed: "失败",
+  declined: "已拒绝", cancelled: "已取消", interrupted: "已打断", unknown: "",
+};
+
+// Cosmetic accents only. Keep every byte of the original command for copy,
+// and avoid generating a large number of nodes for pasted scripts.
+function commandTokens(source: string) {
+  if (source.length > 16384) return source;
+  const parts = source.match(/'[^']*'|"(?:[^"\\]|\\.)*"|[^\s'"|&;]+|[ \t]+|[\s\S]/g);
+  if (!parts || parts.length > 1200) return source;
+  let program = true;
+  return parts.map((part, index) => {
+    if (/^[\n|&;]$/.test(part)) { program = true; return part; }
+    if (!part.trim()) return part;
+    const kind = program ? "program" : /^--?\w/.test(part) ? "flag"
+      : /^['"]/.test(part) ? "string" : null;
+    program = false;
+    return kind ? <span key={index} data-token={kind}>{part}</span> : part;
+  });
+}
+
+function ClaudeCommandSource({ command, name, status, exitCode, copyButton }: {
+  command: string; name: string; status?: ProcessStatus; exitCode?: number | null;
+  copyButton: React.ReactNode;
+}) {
+  const [wrapped, setWrapped] = useState(true);
+  const [long, setLong] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const source = useRef<HTMLElement>(null);
+  const tokens = useMemo(() => commandTokens(command), [command]);
+  useLayoutEffect(() => {
+    const el = source.current;
+    if (!el) return;
+    const measure = () => setLong(el.offsetHeight > parseFloat(getComputedStyle(el).lineHeight) * 3 + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return <>
+    <div className="claude-command-bar">
+      <span className="dsh-command-dot" data-status={status} aria-hidden="true" />
+      <span className="claude-command-kind">{name}</span>
+      <span className="claude-command-state" data-status={status}>
+        {exitCode != null && exitCode !== 0 ? "退出码 " + exitCode : status && commandStatus[status]}
+      </span>
+      <button type="button" title="自动换行" aria-label="自动换行" aria-pressed={wrapped}
+        onClick={() => setWrapped(!wrapped)}>
+        <Icon name="wrap" size={16} />
+      </button>
+      {copyButton}
+    </div>
+    <div className="claude-command-scroll">
+      <pre className="claude-command-code" data-folded={long && !expanded || undefined}
+        data-nowrap={!wrapped || undefined}><code ref={source}>{tokens}</code></pre>
+    </div>
+    {long && <button type="button" className="claude-command-more" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>{expanded ? "收起命令" : "查看完整命令"}</button>}
+  </>;
+}
+
+export function DshCommandDetails({ command, output, status, truncated, claudeLabel, exitCode }: {
   command: string;
   output?: string;
   status?: ProcessStatus;
   truncated?: boolean | null;
+  claudeLabel?: string;
+  exitCode?: number | null;
 }) {
   const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
@@ -23,14 +87,17 @@ export function DshCommandDetails({ command, output, status, truncated }: {
       setCopy("failed");
     }
   };
+  const copyButton = <button type="button" onClick={copyCommand} aria-label="复制命令" aria-live="polite">
+    {claudeLabel && <Icon name={copy === "copied" ? "check" : "copy"} size={14} />}
+    {copy === "copied" ? "已复制" : copy === "failed" ? "复制失败" : "复制"}
+  </button>;
   return <div className="dsh-command">
-    <div className="dsh-command-line">
+    {claudeLabel ? <ClaudeCommandSource command={command} name={claudeLabel}
+      status={status} exitCode={exitCode} copyButton={copyButton} /> : <div className="dsh-command-line">
       <span className="dsh-command-dot" data-status={status} aria-hidden="true" />
       <pre>{command}</pre>
-      <button type="button" onClick={copyCommand} aria-label="复制命令" aria-live="polite">
-        {copy === "copied" ? "已复制" : copy === "failed" ? "复制失败" : "复制"}
-      </button>
-    </div>
+      {copyButton}
+    </div>}
     {output && <pre className="dsh-command-output">{output}{truncated && "\n…（输出已截断）"}</pre>}
   </div>;
 }

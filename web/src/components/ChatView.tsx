@@ -41,6 +41,8 @@ import {
   TOUCH_RAIL, TurnNavigator, type TurnNavigatorHandle, type TurnNavigatorProps,
 } from "./TurnNavigator";
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
+import { questionsByResponse } from "../claude-question-history";
+import { claudeProcessPages } from "../claude-process-pages";
 import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
 import { TimedMessageTag } from "./TimedMessageTag";
@@ -54,7 +56,7 @@ import { sidebarDragIntent } from "../responsive-layout";
 import {
   GeneratedImagePreview,
   ProcessTimeline,
-  DshRunningTime,
+  ProcessRunningTime,
 } from "./ProcessTimeline";
 import {
   finalTextBlocks,
@@ -114,6 +116,7 @@ import { mergeDetailWithLiveTail } from "../history-merge";
 import { presentAsyncQuestionReplies } from "../async-question-presentation";
 import { bookmarkedReadingNode, captureReadingBookmark, captureReadingPosition, readingPositionDelta, type ReadingPosition } from "../reading-position";
 import type { ChatReadingState } from "../chat-reading-memory";
+import { useProcessAppearance } from "../process-appearance";
 import type { DshApiClient } from "../dsh-api";
 import { DshRecommendation } from "./DshRecommendations";
 import { recommendationTurn, useDshRecommendations } from "../dsh-recommendations";
@@ -231,7 +234,7 @@ interface HistoryViewportScopeTransition {
 type ReadingBookmark = NonNullable<ReturnType<typeof captureReadingBookmark>>;
 type PendingReadingRestore =
   | { position: ReadingBookmark; browsing: boolean; source: "navigation" }
-  | { position: ReadingBookmark; scope: string; source: "archive" | "initial" };
+  | { position: ReadingBookmark; scope: string; source: "archive" | "initial" | "detail" };
 
 // Live/replayed turns can be readable before the first History supplies a
 // revision. Stage that handoff like an in-place prepend, even during a fling.
@@ -244,6 +247,20 @@ function isFirstLiveHistory(
     && (current.generation === null || current.generation === incoming.generation)
     && !current.browseMode && !incoming.browseMode
     && current.turns.length > 0 && incoming.turns.length > 0;
+}
+
+// A replacement summary normally resets the viewport. Preserve the reader's
+// position only while the same, explicitly requested process still owns it.
+function restoresDetail(
+  current: HistoryViewportPresentation,
+  incoming: HistoryViewportPresentation,
+  anchor: DetailAnchorTransaction | null,
+): boolean {
+  // The browse scope embeds the old revision. ChatView itself is keyed by
+  // device and session, so verify the stable session and generation here.
+  return !!anchor && anchor.scope === current.scope && current.revision !== incoming.revision
+    && !!current.sid && current.sid === incoming.sid && current.generation === incoming.generation
+    && incoming.turns.some(turn => turn.id === anchor.turnId && turn.detailRestoreOpen);
 }
 
 function sameHistoryViewportPresentation(
@@ -384,14 +401,18 @@ interface HistoryPageLoadAcceptance {
 
 type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
 
-// The browser chains scrolling to the transcript at an activity's edges.
-// Inside the group, leave history paging and the transcript's follow state alone.
+// A cursor counts as scroll room even on a short page. At a real edge,
+// let the browser scroll the thread and track its reading position.
 function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
-  const selector = ".dsh-command-output, .dsh-activity-body";
+  const selector = ".dsh-command-output, .dsh-activity-body, .claude-process-viewport";
   let body = target instanceof Element ? target.closest(selector) : null;
   while (body) {
     const end = body.scrollHeight - body.clientHeight;
-    if (end > 0 && (!deltaY || (deltaY < 0 ? body.scrollTop > 0 : body.scrollTop < end))) return true;
+    if ((deltaY <= 0 && body.hasAttribute("data-page-older"))
+        || (deltaY >= 0 && body.hasAttribute("data-page-newer"))) return true;
+    const tolerance = body.classList.contains("claude-process-viewport") ? 1 : 0;
+    if (end > tolerance && (!deltaY || (deltaY < 0
+        ? body.scrollTop > tolerance : body.scrollTop < end - tolerance))) return true;
     body = body.parentElement?.closest(selector) ?? null;
   }
   return false;
@@ -409,6 +430,19 @@ function formatTime(ts: number): string {
   const d = new Date(ts);
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// composePastePrompt prefixes selected lines before sending. Render only that
+// leading quote as plain text, without interpreting the user's own Markdown.
+function renderPrompt(prompt: string) {
+  if (!prompt.startsWith("> ")) return prompt;
+  const split = prompt.indexOf("\n\n");
+  const quoted = split < 0 ? prompt : prompt.slice(0, split);
+  if (/\n(?!> |>(?:\n|$))/.test(quoted)) return prompt;
+  const text = quoted.replace(/^> ?/gm, "");
+  if (!text.trim()) return prompt;
+  return <><blockquote className="user-quote">{text}</blockquote>
+    {split < 0 ? null : <div>{prompt.slice(split + 2)}</div>}</>;
 }
 
 function detailTurnFingerprint(turn: Turn): string {
@@ -429,7 +463,7 @@ function detailTurnFingerprint(turn: Turn): string {
 
 export interface ChatViewHandle {
   prepareLayoutChange: () => void;
-  revealTurn: (turnId: string) => boolean;
+  revealTurn: (turnId: string, questionKey?: string) => boolean;
 }
 
 export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "claude", loading,
@@ -536,6 +570,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ambiguousActiveTurnIds?: readonly string[];
   sessionRunning?: boolean;
 }) {
+  const { grouped } = useProcessAppearance(engine);
   const visible = useContext(PanelVisible);
   const voicePlayback = useVoicePlayback(voiceSpeech === true && visible && typeof AudioContext !== "undefined");
   const visibleRef = useRef(visible);
@@ -634,6 +669,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const lastScrollTopRef = useRef(0);
   const renderedScrollScopeRef = useRef<string | null>(null);
   const touchYRef = useRef<number | null>(null);
+  const processTouchRef = useRef<TouchEvent<HTMLDivElement>["touches"][number] | null>(null);
   const navigationVerticalTouchRef = useRef(false);
   const touchOriginRef = useRef<{
     x: number;
@@ -671,6 +707,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const imeTailUntilRef = useRef(0);
   const clearScrollGesture = useCallback(() => {
     clearTouchEndListener();
+    processTouchRef.current = null;
     touchYRef.current = null;
     touchOriginRef.current = null;
     touchTransactionBoundaryRef.current = null;
@@ -781,10 +818,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const firstHistory = isFirstLiveHistory(current, incoming);
     const installingArchive = !current.completeArchive && incoming.completeArchive
       && current.scope === incoming.scope && current.authorityScope === incoming.authorityScope;
-    if ((firstHistory || installingArchive)
+    const refreshingDetail = restoresDetail(current, incoming, detailAnchorRef.current);
+    if ((firstHistory || installingArchive || refreshingDetail)
         && !pendingReadingRestoreRef.current && !controllerRef.current?.isFollowing()
-        && !detailAnchorRef.current
-        && !scrollCoordinatorRef.current.isInteractionLocked()) {
+        && (refreshingDetail || (!detailAnchorRef.current
+          && !scrollCoordinatorRef.current.isInteractionLocked()))) {
       // Capture the last visible block even if an older page still owns an
       // anchor. Its old virtual index may be thousands of rows away.
       const viewport = scrollRef.current;
@@ -798,7 +836,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         }
         if (target) pendingReadingRestoreRef.current = {
           position: { ...position, turnId: target.id }, scope: incoming.scope,
-          source: firstHistory ? "initial" : "archive",
+          source: refreshingDetail ? "detail" : firstHistory ? "initial" : "archive",
         };
       }
     }
@@ -821,7 +859,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     && presentedHistory.authorityScope
       !== incomingHistoryPresentation.authorityScope;
   const stageFirstHistory = isFirstLiveHistory(presentedHistory, incomingHistoryPresentation);
-  const scopedPresentedHistory = retainPendingHistory || stageFirstHistory
+  const stageReadingHandoff = stageFirstHistory
+    || restoresDetail(presentedHistory, incomingHistoryPresentation, detailAnchorRef.current);
+  const scopedPresentedHistory = retainPendingHistory || stageReadingHandoff
     ? presentedHistory
     : (presentedHistory.scope === incomingScrollScope
       ? presentedHistory
@@ -887,7 +927,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       pendingHistoryPresentationRef.current = incoming;
       return;
     }
-    if (presentedHistory.scope !== incoming.scope && !stageFirstHistory) {
+    if (presentedHistory.scope !== incoming.scope && !stageReadingHandoff) {
       cancelSidebarPresentation();
       const retained = acceptedHistoryViewportTransition(
         historyViewportLeaseRef.current,
@@ -929,7 +969,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     incomingHistoryPresentation.completeArchive,
     incomingHistoryPresentation.authorityScope,
     incomingScrollScope, presentAutomaticPrepend, presentHistory, presentedHistory, retainPendingHistory,
-    stageFirstHistory,
+    stageReadingHandoff,
   ]);
 
   const beginHistoryViewportLease = useCallback(() => {
@@ -1025,9 +1065,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     enabled: !!hasMore,
   });
   if (historyInsetRef.current.scope !== scrollScope) {
+    // At scrollTop 0 the old pagination inset cannot be recovered by
+    // scrolling up. Keep it through this in-place refresh, as for a prepend.
+    const restore = pendingReadingRestoreRef.current;
     historyInsetRef.current = {
       scope: scrollScope,
-      enabled: !!hasMore,
+      enabled: !!hasMore || (restore?.source === "detail" && restore.scope === scrollScope
+        && historyInsetRef.current.enabled),
     };
   } else if (hasMore) {
     historyInsetRef.current.enabled = true;
@@ -1763,7 +1807,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const mutationObserver = typeof MutationObserver === "undefined"
       ? null
       : new MutationObserver((records) => {
-        if (records.every(record => record.target === shell)
+        if (records.every(record => record.target === shell
+            || (record.attributeName === "style" && record.target instanceof Element
+              && record.target.classList.contains("claude-process-rail")))
             && el.clientWidth === measuredWidth) return;
         followMeasuredTail();
       });
@@ -1793,12 +1839,35 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     scrollScope, shouldRetainReadingBoundary, virtualizer,
   ]);
 
+  const readingStepRef = useRef<symbol | null>(null);
   const pauseOutputFollow = useCallback(() => {
+    readingStepRef.current = null;
     const el = scrollRef.current;
     const controller = controllerRef.current;
     if (!el || !controller) return;
     syncScrollState(controller.pause(readScrollMetrics(el)));
   }, [syncScrollState]);
+
+  // Opening an inline step temporarily pauses following, without locking
+  // the thread against scrolling, pagination or a jump to the latest turn.
+  const readProcessStep = useCallback(() => {
+    const el = scrollRef.current;
+    const controller = controllerRef.current;
+    if (!el || !controller?.isFollowing() || shouldRetainReadingBoundary()) return;
+    const token = Symbol();
+    readingStepRef.current = token;
+    explicitLatestRef.current = null;
+    readingPositionRef.current = null;
+    syncScrollState(controller.pause(readScrollMetrics(el)));
+    return () => {
+      if (readingStepRef.current !== token) return;
+      readingStepRef.current = null;
+      if (el !== scrollRef.current || controller !== controllerRef.current
+          || renderedScrollScopeRef.current !== scrollScope || !visibleRef.current) return;
+      syncScrollState(controller.resume(readScrollMetrics(el)));
+      maintainFollowedLiveTail();
+    };
+  }, [maintainFollowedLiveTail, scrollScope, shouldRetainReadingBoundary, syncScrollState]);
 
   const publishTextSelection = useCallback((
     selection: TextSelectionRetention | null,
@@ -2851,6 +2920,31 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
   };
 
+  const [questionTarget, setQuestionTarget] = useState<{ turnId: string; key: string }>();
+  const revealQuestion = (row: HTMLElement) => {
+    setQuestionTarget(undefined);
+    // First reveal the virtualized turn, then position the actual question
+    // after its disclosure/detail has mounted. Never scroll an outer document.
+    const el = scrollRef.current;
+    if (!el || !el.contains(row)) return;
+    pauseOutputFollow();
+    navigationBoundaryRef.current = null;
+    readingPositionRef.current = null;
+    const bounds = row.getBoundingClientRect();
+    const inset = Math.max(contentTopInset, (el.clientHeight - bounds.height) / 2);
+    el.scrollTop += bounds.top - el.getBoundingClientRect().top - inset;
+    virtualizer.scrollOffset = el.scrollTop;
+    lastScrollTopRef.current = el.scrollTop;
+    const turnId = row.closest<HTMLElement>("[data-turn-id]")?.dataset.turnId;
+    const anchorOffset = turnId ? measureTurnOffset(turnId) : null;
+    if (turnId && anchorOffset != null) {
+      setMeasurementBoundary({ scope: scrollScope, sid, revision: historyRevision,
+        viewId: resolvedHistoryViewId, turnId, anchorOffset });
+    }
+    if (controllerRef.current) syncScrollState(controllerRef.current.recordProgrammaticScroll(readScrollMetrics(el)));
+    rememberReadingPosition();
+    row.querySelector("summary")?.focus({ preventScroll: true });
+  };
   useImperativeHandle(ref, () => ({
     prepareLayoutChange: () => {
       // An explicit dock/expand action ends a completed wheel gesture. Capture
@@ -2867,7 +2961,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       wheelHistoryLoadGateRef.current.endGesture();
       settleUserScrollIntent();
     },
-    revealTurn: (turnId) => {
+    revealTurn: (turnId, questionKey) => {
       const index = turns.findIndex(turn => turn.id === turnId);
       const el = scrollRef.current;
       if (index < 0 || !el || !controllerRef.current) return false;
@@ -2895,6 +2989,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       virtualizer.scrollOffset = el.scrollTop;
       lastScrollTopRef.current = el.scrollTop;
       syncScrollState(controllerRef.current.recordProgrammaticScroll(readScrollMetrics(el)));
+      setQuestionTarget(questionKey ? { turnId, key: questionKey } : undefined);
       setPinnedTurnHighlight({ scope: scrollScope, id: turnId });
       return true;
     },
@@ -3193,6 +3288,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       }
     }
     if (userDrivenScroll && movingTowardHistory) {
+      readingStepRef.current = null;
       manualLatestIntentRef.current = null;
     }
     const scrollbarReachedBrowseTail = browseMode
@@ -3278,7 +3374,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
 
   const onWheel = (event: WheelEvent<HTMLDivElement>) => {
     if (Math.abs(event.deltaY) <= 0.5) return;
-    if (engine === "dsh" && scrollsWithinActivity(event.target, event.deltaY)) return;
+    if (grouped && scrollsWithinActivity(event.target, event.deltaY)) return;
     // A wheel gesture can select the browser's native scroll target while
     // keyboard events still go to body. Establish the same explicit target,
     // but never steal focus from the composer or another active control.
@@ -3344,7 +3440,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       || (event.key === " " && event.shiftKey);
     const towardLatest = ["ArrowDown", "PageDown", "End", " "].includes(event.key);
     if (!towardHistory && !towardLatest) return;
-    if (engine === "dsh" && scrollsWithinActivity(target, towardHistory ? -1 : 1)) return;
+    if (grouped && scrollsWithinActivity(target, towardHistory ? -1 : 1)) return;
     // As with wheel/touch, keep incoming rows pending until native scrolling
     // settles. Otherwise End/ArrowDown can chase a bottom that moves each delta.
     beginHistoryViewportLease();
@@ -3368,8 +3464,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
   };
 
-  const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    if (engine === "dsh" && scrollsWithinActivity(event.target, 0)) return;
+  const beginThreadTouch = (event: TouchEvent<HTMLDivElement>, touch = event.touches[0]) => {
     clearTouchEndListener();
     navigationVerticalTouchRef.current = false;
     const interruptedPage = touchMomentumActiveRef.current && isIOS()
@@ -3409,8 +3504,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     touchTransactionBoundaryRef.current = null;
     touchEventClockOffsetRef.current =
       window.performance.now() - event.timeStamp;
-    touchYRef.current = event.touches[0]?.clientY ?? null;
-    const touch = event.touches[0];
+    touchYRef.current = touch?.clientY ?? null;
     touchOriginRef.current = touch
       ? { x: touch.clientX, y: touch.clientY, intent: "pending" } : null;
     const target = touch?.target;
@@ -3431,7 +3525,29 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
   };
 
+  const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    processTouchRef.current = null;
+    if (grouped && scrollsWithinActivity(event.target, 0)) {
+      // Wait for the direction before taking a thread lease. Scrolling
+      // inside the process must not pause live output or move the thread.
+      if (event.touches.length === 1 && event.target instanceof Element
+          && event.target.closest(".claude-process-viewport")) processTouchRef.current = event.touches[0];
+      return;
+    }
+    beginThreadTouch(event);
+  };
+
   const onTouchMove = (event: TouchEvent<HTMLDivElement>) => {
+    const start = processTouchRef.current;
+    if (start) {
+      const touch = event.touches[0];
+      const intent = event.touches.length === 1 && !event.defaultPrevented
+        ? sidebarDragIntent(touch.clientX - start.clientX, touch.clientY - start.clientY) : null;
+      if (intent === "pending") return;
+      processTouchRef.current = null;
+      if (intent !== "vertical" || scrollsWithinActivity(event.target, start.clientY - touch.clientY)) return;
+      beginThreadTouch(event, start);
+    }
     const origin = touchOriginRef.current;
     if (event.touches.length !== 1 || origin?.intent === "sidebar") return;
     const touch = event.touches[0];
@@ -3468,7 +3584,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     // Publish the newest finger position before a paging request can
     // synchronously capture its transaction boundary.
     touchYRef.current = currentY;
-    if (engine === "dsh" && scrollsWithinActivity(event.target, previousY - currentY)) return;
+    if (grouped && scrollsWithinActivity(event.target, previousY - currentY)) return;
     // Movement after the request captured its boundary means the reader has
     // left that row, in EITHER direction. Continuing toward history is the
     // ordinary way a reader walks back through a long conversation; testing
@@ -3539,6 +3655,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     changedTouches: ArrayLike<Pick<globalThis.Touch, "clientX" | "clientY">>;
     defaultPrevented: boolean;
   }) => {
+    processTouchRef.current = null;
     clearTouchEndListener();
     const origin = touchOriginRef.current;
     if (!origin && touchYRef.current === null) return;
@@ -3598,6 +3715,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       pauseNativeScroll(el, () => maintainFollowedLiveTail("momentum"));
     }
     rememberLatestTarget(el, "jump");
+    readingStepRef.current = null;
     pendingRailJumpRef.current = null;
     clearScrollGesture();
     scrollbarDragIntentRef.current = null;
@@ -4105,8 +4223,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               </div>
             );
             const lastContinuation = narrative.continuations.at(-1);
+            const questionGroups = engine === "claude" && lastContinuation && t.claudeQuestions?.length
+              ? questionsByResponse(t, narrative.original, narrative.continuations) : undefined;
             const terminalContinuation = engine === "claude"
               ? continuationTerminalOwner(t, narrative.continuations) : undefined;
+            // The compact Claude timeline owns the interruption, even if the
+            // user stopped before the first process event arrived.
+            const interrupted = t.done && t.interrupted && !t.error;
+            const compactInterrupted = interrupted && engine === "claude" && grouped;
             const originalProcessItems = presentableProcessBlocks(
               narrative.original, engine);
             const enclosingTaskActive = activeTurnId === t.id;
@@ -4231,7 +4355,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 : !hasDeferredContent && canReadNewerDetail
                   ? [t.detailNewerCursor, "newer"] as const
                   : [undefined, "initial"] as const;
-            const deferredProcessCount = (!t.detailLoaded || !!t.detailLoading)
+            // A bounded Claude read keeps detailLoaded false until the oldest
+            // page arrives. Reopening/remounting must use its cursor instead of
+            // requesting page one again. Cached previews have no segments.
+            const hasProcessPage = t.detailLoaded || (engine === "claude" && t.done
+              && t.detailRestoreIncomplete && !t.detailRestorePending
+              && canReadOlderDetail && !!t.detailProjection?.segments.length);
+            const deferredProcessCount = (!hasProcessPage || !!t.detailLoading)
                 && processDetailState === "present"
               ? processItems.length === 0
                 ? Math.max(1, t.detailEventCount ?? 0)
@@ -4246,7 +4376,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               const processSummary = segment?.processSummary ?? (!segment ? originalProcessSummary : undefined);
               const blocks = group?.blocks ?? segment?.blocks ?? narrative.original;
               const segmentProcessItems = presentableProcessBlocks(blocks, engine);
-              if (segment && segmentProcessItems.length === 0 && !processSummary?.itemCount) {
+              const ownsTerminal = group ? group === geminiGroups.at(-1)
+                : engine !== "claude" || segment === terminalContinuation;
+              if (segment && segmentProcessItems.length === 0 && !processSummary?.itemCount
+                  && !(compactInterrupted && ownsTerminal)) {
                 return null;
               }
               const segmentDetailError = processDetailError ?? (
@@ -4257,8 +4390,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 && enclosingTaskActive && !terminalProblem;
               const disclosureKey = group ? geminiDisclosureKey(group) : segment
                 ? `${processOpenKey}\u0000continuation:${segment.renderKey}` : processOpenKey;
-              const ownsTerminal = group ? group === geminiGroups.at(-1)
-                : engine !== "claude" || segment === terminalContinuation;
               // A completed Gemini turn shows its turn timing once, on the last process group.
               const useGroupTiming = group != null && (!ownsTerminal || !t.done);
               const groupDoneTs = useGroupTiming ? blocks.reduce<number | undefined>((latest, block) => {
@@ -4266,17 +4397,32 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 return stamp == null ? latest : Math.max(latest ?? 0, stamp);
               }, undefined) : undefined;
               const allowsPagination = !segment || engine === "codex" || !!processSummary;
+              const compact = engine === "claude" && grouped;
+              const anchorKey = compact ? processSummary?.id : group?.id;
+              const hasWindow = !t.detailRestorePending && !!t.detailProjection?.segments.length;
+              const pages = compact && allowsPagination && (hasProcessPage || hasWindow) && onLoadDetail
+                ? claudeProcessPages(t, processSummary, segmentProcessItems) : undefined;
+              const completeResponse = pages && hasUnreadDetailPages && !pages.older && !pages.newer;
+              const processDone = segment ? !continuing : t.done || !!lastContinuation;
+              // A live choice survives virtualization, but never pins the completed process.
+              const liveDisclosure = grouped && engine === "claude" && !processDone;
+              const outerKey = disclosureKey + (liveDisclosure ? "\u0000live-outer" : "\u0000outer");
               return (
               <ProcessTimeline blocks={blocks}
+                hasAnswer={segment ? segment.answers.length > 0 : narrative.answers.length > 0 || generatedImages.length > 0}
+                lastCommentary={!segment ? t.claudeLastCommentary : undefined}
+                questionSummaries={questionGroups ? questionGroups.get(segment) : t.claudeQuestions}
+                questionTarget={questionTarget?.turnId === t.id ? questionTarget : undefined}
+                onQuestionReveal={revealQuestion}
                 sessionMessages={t.sessionMessages} sessionLink={sessionLink}
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
-                done={segment ? !continuing : t.done || !!lastContinuation}
+                done={processDone}
                 foregroundPaused={foregroundWaiting}
                 active={activePhase === "process" && (group
                   ? geminiRows?.at(-1) === group || hasActiveProcess(blocks)
                   : segment ? continuing : !lastContinuation)} engine={engine}
                 autoCollapseOnDone={!group || foregroundWaiting || showCompletionFooter}
-                detailAnchorKey={group?.id}
+                detailAnchorKey={anchorKey}
                 outcome={ownsTerminal ? t.error ? "failed" : t.interrupted ? "interrupted" : undefined : undefined}
                 problem={ownsTerminal ? t.error : undefined}
                 durationMs={useGroupTiming || processSummary || segment || engine === "codex" || (lastContinuation
@@ -4290,20 +4436,20 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                     && lastContinuation.startedTs != null
                     && t.doneTs > lastContinuation.startedTs ? undefined : t.doneTs}
                 totalCount={processSummary?.itemCount}
-                deferredCount={group ? deferredProcessCount > 0 ? blocks.length : 0 : processSummary
-                  ? !t.detailLoaded || t.detailLoading ? processSummary.itemCount : 0
+                deferredCount={pages ? 0 : group ? deferredProcessCount > 0 ? blocks.length : 0 : processSummary
+                  ? !hasProcessPage || t.detailLoading ? processSummary.itemCount : 0
                   : segment ? 0 : deferredProcessCount}
                 detailPending={!!segment && engine === "codex" && deferredProcessCount > 0}
-                detailLoading={t.detailLoading}
-                detailRevision={engine === "codex" ? historyRevision : undefined}
+                detailLoading={!completeResponse && t.detailLoading}
+                detailRevision={engine === "codex" || engine === "claude" ? historyRevision : undefined}
                 quietDetailLoading={activeDetailAnchor?.turnId !== t.id
-                  || activeDetailAnchor?.processKey !== group?.id}
-                detailError={segmentDetailError}
+                  || activeDetailAnchor?.processKey !== anchorKey}
+                detailError={completeResponse && detailRetryBefore ? undefined : segmentDetailError}
                 externalPlanItemId={externalPlanItemId}
                 onLoadDetail={onLoadDetail
                   ? (automatic) => automatic
                     ? onLoadDetail(t.id)
-                    : requestProcessDetail(t.id, undefined, "initial", false, group?.id)
+                    : requestProcessDetail(t.id, undefined, "initial", false, anchorKey)
                   : undefined}
                 onRetryDetail={onLoadDetail && detailRetryDirection
                   ? () => requestProcessDetail(
@@ -4311,8 +4457,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                       detailRetryBefore,
                       detailRetryDirection,
                       false,
-                      group?.id)
+                      anchorKey)
                   : undefined}
+                pages={processDone ? pages : pages && { ...pages, automatic: undefined }}
+                onReadPage={pages && onLoadDetail ? cursor => onLoadDetail(t.id, cursor, false) : undefined}
                 canLoadEarlier={allowsPagination && canReadOlderDetail && (!group || group === earlierGeminiGroup)}
                 canLoadNewer={allowsPagination && canReadNewerDetail && (!group || group === newerGeminiGroup)}
                 onLoadEarlier={onLoadDetail && canReadOlderDetail
@@ -4338,14 +4486,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onOpenAgent={onOpenAgent}
                 onInteractionStart={beginProcessInteraction}
                 onInteractionEnd={endProcessInteraction}
+                onReadStep={readProcessStep}
                 openOverride={
-                  processDisclosure(`${disclosureKey}\u0000outer`)
+                  processDisclosure(outerKey)
                   ?? (!segment && (!group || group === earlierGeminiGroup)
                     && t.detailRestoreOpen ? true : undefined)
                 }
-                onOpenChange={(open) => rememberProcessDisclosure(
-                  `${disclosureKey}\u0000outer`, open,
-                )}
+                onOpenChange={(open) => rememberProcessDisclosure(outerKey, open)}
                 itemOpen={(key) =>
                   processDisclosure(`${disclosureKey}\u0000${key}`)}
                 onItemOpenChange={(key, open) => rememberProcessDisclosure(
@@ -4423,7 +4570,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                       {supplemental.replies.get(t.id)!.map((answer, index) =>
                         <p key={index}>{answer.answer}</p>)}
                     </div>
-                  : t.prompt}</div>}
+                  : renderPrompt(t.prompt)}</div>}
                 {t.images && t.images.length > 0 && (
                   <div className="ubub-imgs">
                     {t.images.map((img, i) => {
@@ -4485,7 +4632,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 </div>
               </div>
             )}
-            {showProcessTimeline && geminiGroups.length === 0 && renderProcess()}
+            {geminiGroups.length === 0 && (showProcessTimeline
+              || (compactInterrupted && !terminalContinuation)) && renderProcess()}
             {generatedImages.length > 0 && <div className="generated-image-gallery">
               {generatedImages.map((block) => <GeneratedImagePreview key={generatedImageIdentity(block)}
                 block={block} imageAssets={imageAssets} onLoadImage={onLoadImage}
@@ -4585,14 +4733,15 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   <EngineWorking engine={engine} size={24} />
                   <span className="turn-working-tx">{t.progress
                     ?? <WorkingWord engine={engine} scope={`${engine}:${processOpenKey}`} label={workingLabel} />}</span>
-                  {engine === "dsh" && t.ts != null && <DshRunningTime startTs={t.ts} />}
+                  {engine === "dsh" && t.ts != null
+                    && <ProcessRunningTime startTs={t.ts} />}
                   {!showCompletionFooter && <Suspense fallback={null}>
                     <PagePreviewLinks turn={t} sid={sid} />
                   </Suspense>}
                 </div>
               )}
               {renderTurnChanges(t)}
-              {t.done && t.interrupted && !t.error
+              {interrupted && !compactInterrupted
                 && <div className="note interrupted">— 已打断 —</div>}
             </div>
             );

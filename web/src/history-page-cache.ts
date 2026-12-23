@@ -199,6 +199,7 @@ function sanitizeTurn(turn: Turn): Turn {
     detailHasNewer: undefined,
     detailNewerCursor: undefined,
     detailAutoLoad: false,
+    detailRestoreOpen: false,
   };
 }
 

@@ -4,9 +4,68 @@
   background:none; padding:0 0 9px; margin:0 0 12px; font-size:14px; font-weight:400;
 }
 .dsh-process .turn-process-head:hover { background:none; color:var(--text); }
+.claude-interrupted-title { color:color-mix(in srgb,var(--dim) 37%,var(--accent-ink)); }
+.claude-interrupted-sep { display:inline-block; color:var(--faint); margin-inline:8px 3px; }
+.dsh-process .turn-process-controls > .turn-process-label { font-size:14px; }
 .dsh-process .process-timeline { padding:0; margin:0; border:0; gap:12px; }
 .dsh-process .process-commentary { padding:0; }
 .dsh-process .process-commentary .prose { font-size:inherit; line-height:1.75; }
+/* Keep the header and final answer outside the bounded Claude process.
+ * The brighter part of the rail tracks the visible portion of long turns. */
+.claude-process-rail {
+  position:relative; margin:4px 0 12px 3px; padding-left:19px;
+  --rail-color:var(--dim);
+}
+.claude-process-rail[data-live=true] { --rail-color:var(--accent); }
+.claude-process-rail::before,.claude-process-rail[data-overflow]::after {
+  content:""; position:absolute; left:0; width:2px; top:0; height:100%; border-radius:2px;
+  background:color-mix(in srgb,var(--rail-color) 32%,transparent); pointer-events:none;
+}
+.claude-process-rail[data-overflow]::after {
+  top:var(--rail-top); height:var(--rail-length);
+  background:color-mix(in srgb,var(--rail-color) 75%,transparent);
+}
+.claude-process-viewport {
+  overflow:auto; overflow-x:hidden; overflow-anchor:none; scroll-padding-block:18px;
+  max-height:min(480px,52dvh); scrollbar-width:none;
+}
+/* Only a page boundary should stop native scroll chaining. A short page
+ * can have a cursor on just one side, so its handler checks direction. */
+.claude-process-rail[data-overflow] > .claude-process-viewport:is(
+  [data-page-older]:not([data-scroll-up]), [data-page-newer]:not([data-scroll-down])
+) { overscroll-behavior-y:contain; }
+.claude-process-viewport::-webkit-scrollbar { display:none; }
+.claude-process-viewport:focus-visible { outline:1px solid var(--accent-line); outline-offset:2px; }
+.claude-process-viewport[data-scroll-up] { --fade-top:16px; }
+.claude-process-viewport[data-scroll-down] { --fade-bottom:16px; }
+.claude-process-viewport:is([data-scroll-up],[data-scroll-down]) {
+  mask-image:linear-gradient(to bottom,transparent,black var(--fade-top,0px),
+    black calc(100% - var(--fade-bottom,0px)),transparent);
+}
+.claude-process-viewport .process-timeline { padding-block:2px; gap:10px; }
+.claude-process-viewport .process-timeline > * { min-width:0; flex:none; }
+.claude-process-viewport .dsh-activity-body {
+  max-height:none; overflow:visible; scrollbar-gutter:auto; padding-inline-start:7px;
+}
+.claude-process-viewport .dsh-activity > .process-reasoning-body {
+  padding:6px 0 6px 26px; color:var(--dim); font-size:14px; line-height:1.7;
+}
+.claude-process-viewport .dsh-process-row .dsh-activity-label { max-width:100%; flex-shrink:1; }
+.claude-process-viewport .dsh-activity > summary .dsh-activity-label.is-active {
+  white-space:normal; overflow-wrap:anywhere;
+}
+@media (max-width:615px) {
+  .claude-process-rail { margin-left:1px; padding-left:14px; }
+  .claude-process-viewport { max-height:min(360px,43dvh); }
+  .claude-process-rail[data-live=false] .claude-process-viewport {
+    max-height:clamp(142px,calc(100dvh - 400px),360px);
+  }
+  .claude-process-viewport .process-timeline { gap:6px; }
+  .claude-process-viewport .dsh-activity-body { padding-inline-start:1px; }
+  .claude-process-viewport .dsh-activity > summary .dsh-activity-label {
+    white-space:normal; overflow-wrap:anywhere; line-height:1.55;
+  }
+}
 .dsh-activity, .dsh-activity-body, .dsh-process-row { min-width:0; }
 .dsh-activity > summary, .dsh-process-row > summary, .dsh-process-row:not(details) {
   display:flex; align-items:center; gap:7px; width:fit-content; max-width:100%;
@@ -32,8 +91,12 @@
 .dsh-activity-icon { display:grid; width:19px; height:19px; flex:none; place-items:center; }
 .dsh-process .dsh-activity-icon svg { grid-area:1/1; margin:0; color:inherit; }
 .dsh-activity-icon svg + svg { opacity:0; }
+.claude-thought-count {
+  display:inline-flex; align-items:center; flex:none; gap:5px; margin-inline-start:4px;
+  font-size:12px; line-height:inherit; white-space:nowrap; color:var(--dim);
+}
 .dsh-process details[open] > summary > .dsh-activity-icon svg + svg { transform:rotate(180deg); }
-.dsh-process details[open] > summary > .dsh-activity-icon svg:first-child { opacity:0; }
+.dsh-process details[open] > summary > .dsh-activity-icon svg:first-child:not(:only-child) { opacity:0; }
 .dsh-process details[open] > summary > .dsh-activity-icon svg + svg { opacity:1; }
 .dsh-process details[open] > summary { color:color-mix(in srgb,var(--dim),var(--text) 40%); }
 .dsh-activity-body .process-reasoning[open] > summary .dsh-row-summary { display:none; }
@@ -61,6 +124,40 @@
 .dsh-activity-body .process-reasoning { margin:0; }
 .dsh-activity-body .tool-h:focus-visible { outline-offset:-2px; }
 .dsh-activity-body .tool-b, .dsh-activity-body .process-reasoning-body { padding:5px 0 9px 26px; }
+.claude-tool-matches {
+  display:grid; gap:6px; margin:0; list-style:none; padding:2px 0;
+}
+.claude-tool-matches li {
+  display:flex; align-items:center; gap:8px; min-width:0; color:var(--dim);
+  font-size:12px; line-height:1.6; overflow-wrap:anywhere;
+}
+.claude-tool-matches svg { flex:none; color:var(--accent); }
+.claude-tool-matches code { font:13px/1.55 var(--mono); color:var(--text); }
+.claude-tool-matches span { padding-inline-start:9px; border-inline-start:1px solid var(--border-strong); }
+.claude-search-files, .claude-search-web, .claude-search-code {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:7px; list-style:none;
+  margin:0; padding:2px 0; font-size:13px; line-height:1.6; color:var(--text); overflow-wrap:anywhere;
+}
+.claude-search-files li, .claude-search-web a, .search-hit-path {
+  display:flex; gap:8px; align-items:baseline; color:inherit;
+}
+.claude-search-files li { align-items:flex-start; font-family:var(--mono); }
+.claude-search-files svg { flex:none; color:var(--dim); margin-top:3px; }
+.claude-search-web a { flex-wrap:wrap; gap:0 10px; text-decoration:none; }
+.claude-search-web a:hover { color:var(--accent); }
+.claude-search-web > div { white-space:pre-wrap; }
+.claude-search-web a span, .search-hit-path small, .search-directory { color:var(--dim); }
+.claude-search-web a span, .search-hit-path small { font-size:12px; }
+.search-hit-path small { flex:none; }
+.search-hit-path > span { font-weight:500; }
+.claude-search-code pre {
+  margin:5px 0 0; padding:8px 10px; font:12px/1.75 var(--mono); border-radius:9px;
+  border:1px solid var(--border); background:color-mix(in srgb,var(--text) 3%,transparent);
+}
+.search-hit { display:flex; gap:12px; }
+.search-hit > span { flex:none; min-width:3ch; color:var(--dim); text-align:right; user-select:none; }
+.search-hit code { font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
+.search-hit mark { color:var(--accent); border-radius:3px; background:color-mix(in srgb,var(--accent) 14%,transparent); }
 .dsh-activity-body .dsh-tool-panel > .tool-b { padding:2px 0 9px 4px; }
 .dsh-tool-panel .tool-raw { margin:6px 0 0; color:var(--dim); }
 .dsh-tool-panel .tool-raw > summary {
@@ -80,6 +177,43 @@
 .dsh-command pre { margin:0; font:12.5px/1.6 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
 .dsh-command-line button { color:var(--dim); padding:4px; margin:-4px; line-height:20px; font-size:13px; }
 .dsh-command-output { border-top:1px solid var(--border); padding:12px 14px; max-height:min(55vh,480px); overflow:auto; }
+.claude-command-bar {
+  display:flex; align-items:center; gap:9px; min-height:39px; padding:0 10px 0 15px;
+  background:var(--surface); border-bottom:1px solid var(--border); font-size:12.5px;
+}
+.claude-command-bar .dsh-command-dot { margin:0; flex:none; }
+.claude-command-kind { font-family:var(--mono); color:var(--text); }
+.claude-command-state { margin-right:auto; color:var(--dim); white-space:nowrap; }
+.claude-command-state[data-status="failed"] { color:var(--danger); }
+.claude-command-bar button,.claude-command-more {
+  display:flex; align-items:center; gap:5px; color:var(--dim); min-height:35px;
+  font-size:12.5px; padding:0 5px; white-space:nowrap;
+}
+.claude-command-bar button[aria-pressed=true] { color:var(--text); }
+.claude-command-scroll {
+  padding:11px 15px; overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin;
+}
+.dsh-command pre.claude-command-code { font:13px/21px var(--mono); word-break:normal; padding:0; }
+.claude-command-code code { display:block; white-space:inherit; font:inherit; color:inherit; }
+.dsh-command pre.claude-command-code[data-nowrap] { white-space:pre; width:max-content; min-width:100%; }
+.claude-command-code[data-folded] {
+  max-height:3lh; overflow:clip; mask-image:linear-gradient(#000 75%,#0005);
+}
+.claude-command-code [data-token=program] { color:var(--accent-ink); }
+.claude-command-code [data-token=flag] { color:color-mix(in srgb,var(--text) 45%,#6d9ce8); }
+.claude-command-code [data-token=string] { color:color-mix(in srgb,var(--text) 45%,var(--ok)); }
+.claude-command-more { margin-top:-7px; padding:0 15px 6px; }
+@media (hover:hover) {
+  .claude-command-bar button:hover,.claude-command-more:hover { color:var(--text); }
+}
+@media (max-width:600px) {
+  .claude-command-bar { padding:0 6px 0 10px; gap:6px; }
+  .claude-command-scroll { padding:10px; }
+  .claude-command-more { padding-left:10px; }
+  .claude-command-bar button { min-height:40px; min-width:32px; justify-content:center; }
+  .dsh-command pre.claude-command-code { font-size:12px; line-height:19px; }
+  .claude-process-viewport .dsh-process-row .dsh-row-body { padding-left:0; }
+}
 .dsh-todo-panel { position:relative; }
 .dsh-todo-panel[open] > .tool-h { padding-right:40px; }
 .dsh-todo-panel .tool-raw[data-icon-only] { margin:0; }

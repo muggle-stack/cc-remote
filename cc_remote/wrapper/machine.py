@@ -16735,6 +16735,7 @@ class WrapperMachine:
                 materialize_history_turns(
                     source_events,
                     include_live_detail=include_live_summary,
+                    include_claude_questions=not is_codex_hist,
                 )
             )
             projected.turns = [
@@ -16859,6 +16860,7 @@ class WrapperMachine:
                 materialize_history_turns(
                     detail_source_events,
                     include_live_detail=include_live_summary,
+                    include_claude_questions=not is_codex_hist,
                 )
             )
             detail_source_turns = tuple({

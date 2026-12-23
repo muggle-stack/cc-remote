@@ -29,7 +29,8 @@ function containsArchiveAnchor(turns: readonly Turn[], anchor: string): boolean 
 
 function archivePageKey(source: TurnNavigationSource): string {
   // Older Codex archives omitted generated images and recovered Goal prompts.
-  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v4" : "complete-navigation";
+  const prefix = source.cacheScope.engine === "codex" ? "complete-navigation:v4"
+    : source.cacheScope.engine === "claude" ? "complete-navigation:question-owners" : "complete-navigation";
   return `${prefix}:${source.key}`;
 }
 

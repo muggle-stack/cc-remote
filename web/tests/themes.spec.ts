@@ -22,6 +22,7 @@ test("session layout compact hides repeated paths in every engine including sing
     await expect(page.locator(".scard-location, .scard-prev")).toHaveCount(0);
     if (engine === "dsh") await expect(page.locator(".scard-profile-dot")).toHaveCount(0);
     await openPicker(page);
+    await expect(picker(page).getByRole("region", { name: "处理过程样式" })).toHaveCount(engine === "claude" ? 1 : 0);
     await picker(page).getByRole("button", { name: "舒展", exact: true }).click();
     await expect(page.locator(".scard-location")).toHaveCount(engine === "dsh" ? 5 : 3);
     await picker(page).getByRole("button", { name: "完成", exact: true }).click();

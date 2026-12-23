@@ -1,18 +1,19 @@
+import type { Engine } from "../protocol";
 import type { ToolBlock } from "../domain/conversation";
 import { dshToolRoots } from "../dsh-activity";
 import type { SessionMessageToolContext } from "../session-messages";
 import { ToolCallCard } from "./ToolCallCard";
 
 /** Native PTC enclosure, never guessed from tool names or completion order. */
-export default function DshToolTree({ tools, active, liveTodoId, ...session }: {
-  tools: ToolBlock[]; active: boolean; liveTodoId?: string;
+export default function DshToolTree({ tools, engine, active, liveTodoId, ...session }: {
+  tools: ToolBlock[]; engine?: Engine; active: boolean; liveTodoId?: string;
 } & SessionMessageToolContext) {
   // The enclosing activity already summarizes these tools.
   const card = (tool: ToolBlock) => (
-    <ToolCallCard key={tool.tool_use_id} block={tool} active={active} dsh
+    <ToolCallCard key={tool.tool_use_id} block={tool} active={active} groupedEngine={engine ?? "dsh"}
       liveTodo={tool.tool_use_id === liveTodoId} {...session} />
   );
-  const roots = dshToolRoots(tools);
+  const roots = dshToolRoots(tools, engine);
   if (roots.length === tools.length) return <>{tools.map(card)}</>;
   const rendered = new Set<string>();
   const byParent = new Map<string, ToolBlock[]>();

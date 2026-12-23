@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from cc_remote.protocol import ConversationTurn
 from cc_remote.wrapper.history_store import (
     HistoryIndexStore,
     HistorySourceFingerprint,
@@ -27,6 +28,135 @@ def _page(label: str, *, more: bool = False) -> MaterializedHistoryPage:
         newest_id=label,
         turns=materialize_history_turns(events),
     )
+
+
+def test_claude_question_receipts_are_bounded_and_join_by_tool_id():
+    events = [
+        {"type": "user_msg", "msg_id": "parent", "prompt": "export"},
+        {"type": "tool_use", "tool_use_id": "first", "message_id": "a",
+         "tool": "mcp__cc-remote-ask__ask_user",
+         "input": {"question": "Format?", "options": [{"label": "hidden-option"}]}},
+        {"type": "tool_use", "tool_use_id": "second", "message_id": "b",
+         "tool": "AskUserQuestion", "input": {"questions": [{"question": "Name?"}]}},
+        {"type": "tool_result", "tool_use_id": "second", "content": "private-error", "is_error": True},
+        {"type": "tool_result", "tool_use_id": "first", "content": "Markdown", "is_error": False},
+    ]
+    for n, patch in enumerate([
+        {"tool": "mcp__some_server__ask_user"}, {"parent_id": "agent"},
+        {"input": {"question": "password", "secret": True}}, {"input": {"questions": 1}},
+    ]):
+        events.extend([{**events[1], "tool_use_id": f"skip-{n}", **patch},
+                       {**events[-1], "tool_use_id": f"skip-{n}", "content": "private-reply"}])
+    events += [{**events[1], "tool_use_id": "large", "input": {"question": "?" * 5000}},
+               {"type": "tool_result", "tool_use_id": "large", "content": "A" * 9000}]
+    assert not materialize_history_turns(events)[0].get("claudeQuestions")
+    row, = materialize_history_turns(events, include_claude_questions=True)
+    turn = ConversationTurn.model_validate(row)
+    assert not turn.blocks
+    first, second, large = turn.claudeQuestions
+    assert first.reply == "Markdown" and first.questions == ["Format?"]
+    assert second.failed and second.reply is None and second.kind == "native"
+    assert large.truncated and len(large.reply) == 8192 and len(large.questions[0]) == 1024
+    assert "private-" not in turn.model_dump_json() and "hidden-option" not in turn.model_dump_json()
+
+
+def test_claude_questions_keep_their_response_before_detail_even_with_identical_clocks():
+    def ask(identity, *, background=False, **fields):
+        return {"type": "tool_use", "tool_use_id": identity, "message_id": identity, "ts": 1,
+                "tool": "mcp__cc-remote-ask__ask_user", "input": {"question": identity},
+                "background": background, **fields}
+
+    def answer(identity, background=False):
+        return {"type": "delta", "message_id": identity, "ts": 1, "channel": "final",
+                "text": "answer", "background": background}
+
+    row, = materialize_history_turns([
+        {"type": "user_msg", "msg_id": "parent", "prompt": "check", "ts": 1},
+        ask("first", input={"questions": [{"question": "Q1"}, {"question": "Q2"}]}),
+        answer("one"), ask("second", background=True),
+        ask("hidden", background=True, input={"question": "secret", "secret": True}),
+        ask("child", background=True, parent_id="agent"),
+        ask("third", background=True), answer("two", True),
+        {"type": "tool_result", "tool_use_id": "second", "content": "OK", "ts": 9},
+        {"type": "turn_end", "ts": 10, "result": {"subtype": "success"}},
+    ], include_claude_questions=True)
+    turn = ConversationTurn.model_validate(row)
+    assert [s.questionToolIds for s in turn.responseProcesses] == [["first"], ["second", "third"]]
+    assert [len(q.questions) for q in turn.claudeQuestions] == [2, 1, 1]
+    assert all(b["kind"] == "text" for b in turn.blocks)
+
+
+def test_claude_index_joins_before_clipping_and_ignores_private_or_failed_answers():
+    prefix = "文" * 1050
+    one, two = prefix + "A", prefix + "B"
+    batch = {"type": "tool_use", "tool_use_id": "batch", "tool": "mcp__cc_remote_ask__ask_user",
+             "input": {"questions": [{"question": one}, {"question": two}]}}
+    native = {"type": "tool_use", "tool_use_id": "native", "tool": "AskUserQuestion",
+              "input": {"questions": [{"question": one}], "answers": {
+                  one: '选择 "测试" 版本', "other": "private-extra"}}}
+    events = [
+        {"type": "user_msg", "msg_id": "request", "prompt": "test"},
+        batch, native,
+        {"type": "tool_result", "tool_use_id": "batch", "content": json.dumps({"answers": [
+            {"question": two, "answer": ["2", "3"]}, {"question": one, "answer": "1"}]})},
+        {"type": "tool_result", "tool_use_id": "native", "content": "unstructured"},
+        {**native, "tool_use_id": "rejected"},
+        {"type": "tool_result", "tool_use_id": "rejected", "is_error": True, "content": "private-error"},
+        {**native, "tool_use_id": "private", "input": {
+            "questions": [{"question": one}, {"question": "secret", "secret": True}],
+            "answers": {one: "private-secret"}}},
+    ]
+    row, = materialize_history_turns(events, include_claude_questions=True)
+    turn = ConversationTurn.model_validate(row)
+    first, second, failed = turn.claudeQuestions
+    assert first.questions == [prefix[:1023] + "…"] * 2
+    assert first.answers == [["1"], ["2", "3"]]
+    assert second.answers == [['选择 "测试" 版本']] and second.reply is None
+    assert failed.failed and failed.answers is None
+    assert "private-" not in turn.model_dump_json()
+
+
+def test_native_text_only_receipt_matches_full_questions_before_shortening():
+    first, second = "a" * 1040 + "A?", "a" * 1040 + "B?"
+    events = [
+        {"type": "user_msg", "msg_id": "request", "prompt": "name"},
+        {"type": "tool_use", "tool_use_id": "legacy", "tool": "AskUserQuestion",
+         "input": {"questions": [{"question": first}, {"question": second}]}},
+        {"type": "tool_result", "tool_use_id": "legacy", "content":
+            f'User has answered your questions: "{second}"="file "A", copy", "{first}"="OK". '
+            "You can now continue."},
+    ]
+    row, = materialize_history_turns(events, include_claude_questions=True)
+    native, = ConversationTurn.model_validate(row).claudeQuestions
+    assert native.answers == [["OK"], ['file "A", copy']]
+    assert native.reply is None
+
+
+@pytest.mark.parametrize("bad", [-1, float("inf"), float("nan"), 1e305, 10**100])
+def test_claude_summary_without_answer_carries_only_last_foreground_progress(bad):
+    events = [
+        {"type": "user_msg", "msg_id": "request", "prompt": "test", "ts": bad},
+        {"type": "tool_use", "tool_use_id": "native", "tool": "AskUserQuestion", "ts": bad,
+         "input": {"questions": [{"question": "Format?"}]}},
+        {"type": "delta", "message_id": "old", "channel": "commentary", "text": "earlier"},
+        {"type": "delta", "message_id": "note", "channel": "commentary", "text": "X" * 3000},
+        {"type": "delta", "message_id": "other", "channel": "commentary", "text": "child", "background": True},
+        {"type": "delta", "message_id": "thought", "channel": "thinking", "text": "thinking"},
+        {"type": "delta", "message_id": "empty", "channel": "commentary", "text": "  "},
+    ]
+    end = {"type": "turn_end", "ts": bad, "result": {"is_error": False, "duration_ms": 500}}
+    row, = materialize_history_turns([*events, end], include_claude_questions=True)
+    turn = ConversationTurn.model_validate(row)
+    assert turn.claudeLastCommentary == "X" * 2047 + "…"
+    assert not turn.blocks and turn.claudeQuestions[0].startedTs is None
+    steered = {**end, "result": {"subtype": "steered", "is_error": False}}
+    guided, = materialize_history_turns([*events, steered], include_claude_questions=True)
+    assert guided["claudeLastCommentary"] == turn.claudeLastCommentary
+    assert "claudeLastCommentary" not in materialize_history_turns([*events, end])[0]
+    assert "claudeLastCommentary" not in materialize_history_turns(events, include_claude_questions=True)[0]
+    events.append({"type": "delta", "message_id": "answer", "channel": "final", "text": "done"})
+    row, = materialize_history_turns([*events, end], include_claude_questions=True)
+    assert "claudeLastCommentary" not in row
 
 
 def _compact_visible(row):
@@ -156,6 +286,24 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     monkeypatch.setattr(history_store, "_COMPACT_MEMORY_BYTES", 1)
     assert _compact_index(store, path).leaf == "user-1"
     assert not store._compact_memory
+
+
+@pytest.mark.parametrize("old_version", [64, 65, 66])
+def test_question_migration_rebuilds_only_claude_summary_pages(tmp_path, old_version):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    for engine in ("codex", "claude", "dsh"):
+        store.put_page(engine, engine, source, before=None, limit=4, page=_page(engine))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(f"PRAGMA user_version={old_version}")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    with sqlite3.connect(migrated.path) as connection:
+        assert connection.execute("SELECT engine FROM history_pages ORDER BY engine").fetchall() == [
+            ("codex",), ("dsh",)]
+        assert connection.execute("SELECT engine FROM history_turn_details ORDER BY engine").fetchall() == [
+            ("claude",), ("codex",), ("dsh",)]
 
 
 @pytest.mark.parametrize("old_version", [44, 45, 46, 47, 48, 49])

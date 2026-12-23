@@ -75,6 +75,7 @@ const PATHS: Record<string, string> = {
   bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>',
   queue: '<path d="M4 7h16M4 12h16M4 17h10"/>',
   term: '<path d="M5 8l4 4-4 4M12 16h7"/>',
+  wrap: '<path d="M3 5h18M3 11h14a4 4 0 0 1 0 8h-4m2.5-2.7L13 19l2.5 2.5M3 17h5"/>',
   analysis: '<ellipse cx="12" cy="12" rx="5" ry="11" transform="rotate(-45 12 12)"/><ellipse cx="12" cy="12" rx="5" ry="11" transform="rotate(45 12 12)"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/>',
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M5 9h1m3 0h1m3 0h1m3 0h1M5 12h1m3 0h1m3 0h1m3 0h1M7 15h10"/>',
   logout: '<path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/>',

@@ -30,6 +30,43 @@ try {
   assert.equal(dshToolPresentation(todo).summary, "1/2 已完成 · 核对参数");
   assert.equal(dshToolPresentation({ ...todo, input: { todos: [null] } }).todos, undefined);
   assert.equal(dshActivitySummary([{ kind: "tools", tools: [todo, command] }], false).label, "已更新计划并运行命令");
+  const read = { ...command, tool: "Read", input: { file_path: "/workspace/src/export.ts" },
+    title: "读取 · /workspace/src/export.ts", category: "file", done: false, parent_id: "b" };
+  const claudeTools = [{ kind: "tools", tools: [{ ...todo, tool: "TodoWrite" }, read] }];
+  assert.equal(dshActivitySummary(claudeTools, true, "claude").label, "正在读取文件 · export.ts");
+  assert.equal(dshActivitySummary(claudeTools, false, "claude").label, "已更新计划并读取文件");
+  assert.equal(dshActivitySummary(claudeTools, false, "dsh").label, "已更新计划");
+  assert.equal(dshToolPresentation({ ...command, tool: "Bash", title: "运行 · ls", input: { command: "ls" } }).summary, "ls");
+  const thoughtRow = (id: string, done: boolean, text = "核对结果") => ({ kind: "item",
+    block: { kind: "text", channel: "thinking", message_id: id, done, text } });
+  const claudeRun = { kind: "tools", tools: [{ ...command, tool: "Bash" }] };
+  const steps = groupDshActivity([thoughtRow("a", true), claudeRun, thoughtRow("b", true, "  "),
+    thoughtRow("c", false)], "claude");
+  assert.equal(steps.length, 1);
+  const analyzing = dshActivitySummary(steps[0].rows, true, "claude");
+  assert.equal(analyzing.label, "正在思考");
+  assert.equal(analyzing.icon, "analysis");
+  assert.equal(analyzing.thoughtCount, 2);
+  const ran = dshActivitySummary(steps[0].rows, false, "claude");
+  assert.equal(ran.label, "已运行命令");
+  assert.equal(ran.icon, "term");
+  assert.equal(ran.thoughtCount, 2);
+  const searchFailed = dshActivitySummary([{ kind: "tools", tools: [
+    { ...command, tool: "WebSearch", result: { is_error: true } }, claudeRun.tools[0],
+  ] }], false, "claude");
+  assert.equal(searchFailed.label, "搜索网页并运行命令");
+  assert.equal(searchFailed.icon, "globe");
+  assert.equal(searchFailed.outcome, "failed");
+  assert.equal(searchFailed.thoughtCount, 0);
+  for (const tool of ["TaskStop", "KillShell"]) {
+    const stop = { ...command, tool, input: { task_id: "job" } };
+    const stopped = dshActivitySummary([{ kind: "tools", tools: [
+      { ...read, done: true }, claudeRun.tools[0], stop,
+    ] }], false, "claude");
+    assert.equal(stopped.label, "已读取文件、运行命令、停止后台任务");
+    assert.equal(stopped.icon, "read");
+    assert.equal(dshToolPresentation(stop).title, "停止后台任务");
+  }
   const context = { kind: "item", block: { kind: "process", item_id: "i", processKind: "hook",
     tool: "context_injection", server: "dsh", done: true, title: "上下文注入" } };
   const groups = groupDshActivity([context, { kind: "tools", tools: [command] },

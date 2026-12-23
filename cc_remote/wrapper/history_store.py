@@ -37,7 +37,7 @@ from cc_remote.attachments import (
 )
 from cc_remote.protocol import ConversationTurn, TimedMessage
 from cc_remote.wrapper.usage_limit import is_usage_limit_failure
-from cc_remote.wrapper.history_responses import response_process_summaries
+from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_process_summaries
 
 
 # v17 also discards Codex pages whose legacy rollout user rows were materialized
@@ -100,7 +100,10 @@ from cc_remote.wrapper.history_responses import response_process_summaries
 # v62 reconnects Claude manual compactions and parallel tool results in history.
 # v63 invalidates persisted Codex navigation after adding native task receipts.
 # v64 rebuilds Codex errors that lost the audio input failure reason.
-_SCHEMA_VERSION = 64
+# v65 adds Claude question receipts to the lightweight turn projection.
+# v66 rebuilds Claude pages with keyed answers and a bounded last progress note.
+# v67 assigns public question receipts to their respective Claude responses.
+_SCHEMA_VERSION = 67
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -434,12 +437,6 @@ class MaterializedTurnDetail:
     source_token: str | None = None
 
 
-def _event_ms(value: Any) -> int | None:
-    if not isinstance(value, (int, float)):
-        return None
-    return round(float(value) * 1000)
-
-
 def group_history_events(
     events: list[dict[str, Any]] | tuple[dict[str, Any], ...],
 ) -> list[list[dict[str, Any]]]:
@@ -575,10 +572,118 @@ def history_image_from_events(
     return None
 
 
+_CLAUDE_ASK_TOOLS = {
+    "mcp__cc-remote-ask__ask_user", "mcp__cc_remote_ask__ask_user", "AskUserQuestion",
+}
+
+
+def _question_summary(event: dict[str, Any]) -> dict[str, Any] | None:
+    payload = event.get("input")
+    if not isinstance(payload, dict) or payload.get("secret") or event.get("parent_id"):
+        return None
+    batch = "questions" in payload
+    raw = payload.get("questions") if batch else [payload]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+        return None
+    questions = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("secret"):
+            return None
+        text = item.get("question")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        questions.append(text)
+    summary = {
+        "toolUseId": event["tool_use_id"], "questions": questions,
+        "kind": "native" if event["tool"] == "AskUserQuestion" else "batch" if batch else "single",
+        "startedTs": _event_ms(event.get("ts")),
+    }
+    if summary["kind"] == "native":
+        _index_answers(summary, payload.get("answers"))
+    return summary
+
+
+def _index_answers(summary: dict[str, Any], values: Any) -> None:
+    """Match exact original questions before shortening them for the search index."""
+    if isinstance(values, list):
+        values = {pair["question"]: pair.get("answer") for pair in values
+                  if isinstance(pair, dict) and isinstance(pair.get("question"), str)}
+    if not isinstance(values, dict):
+        return
+    rows = []
+    budget = 8192
+    for question in summary["questions"]:
+        value = values.get(question)
+        row = []
+        for part in value if isinstance(value, list) else [value]:
+            if isinstance(part, str) and part.strip():
+                budget -= len(part) + 1
+                if budget < 0:
+                    summary["truncated"] = True
+                    return
+                row.append(part)
+        rows.append(row)
+    if any(rows):
+        summary["answers"] = rows
+
+
+def _native_text_answers(questions: list[str], reply: str) -> dict[str, str]:
+    """Older Claude logs only store prose. Embedded quotes are not separators."""
+    prefix = "User has answered your questions: "
+    if not reply.startswith(prefix):
+        return {}
+    text = reply[len(prefix):].rstrip()
+    end = len(text) - 1 if text.endswith('"') else text.rfind('".')
+    if end < 0:
+        return {}
+    answers = {}
+    markers = {f'"{question}"="': question for question in questions}
+    start = 0
+    while start < end and markers:
+        key = next((m for m in markers if text.startswith(m, start)), None)
+        if key is None:
+            return {}
+        question = markers.pop(key)
+        start += len(key)
+        splits = (text.find('", ' + m, start, end) for m in markers)
+        stop = min((i for i in splits if i >= 0), default=end)
+        answers[question] = text[start:stop]
+        start = stop + 3
+    return answers
+
+
+def _finish_question(summary: dict[str, Any], event: dict[str, Any]) -> None:
+    reply = event.get("content")
+    if event.get("is_error") or event.get("status") in (
+            "failed", "cancelled", "declined", "interrupted") or (
+            isinstance(reply, str) and reply.startswith("ask_user rejected:")):
+        summary.pop("answers", None)
+        summary.pop("reply", None)
+        summary["failed"] = True
+        return
+    if not isinstance(reply, str) or summary.get("failed"):
+        return
+    if (summary["kind"] != "single" and not event.get("truncated")
+            and "answers" not in summary and reply.lstrip().startswith("{")):
+        try:
+            result = json.loads(reply)
+        except (ValueError, RecursionError):
+            result = None
+        if isinstance(result, dict):
+            _index_answers(summary, result.get("answers"))
+    if summary["kind"] == "native" and not event.get("truncated") and "answers" not in summary:
+        _index_answers(summary, _native_text_answers(summary["questions"], reply))
+    if "answers" not in summary:
+        summary["reply"] = reply[:8192]
+        if len(reply) > 8192 or event.get("truncated"):
+            summary["truncated"] = True
+
+
 def materialize_history_turns(
     events: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     *,
     include_live_detail: bool = False,
+    include_claude_questions: bool = False,
     preserve_steered_tools: bool = False,
     preserve_block_order: bool = False,
     complete_text: bool = False,
@@ -588,6 +693,7 @@ def materialize_history_turns(
     Tool/process/commentary bodies deliberately stay in ``events`` for an
     explicit detail request.  The initial projection contains only the prompt,
     final answer, terminal state and a count advertising expandable detail.
+    Claude may also include a bounded question index for in-session search.
     Native Codex App activity has no live app-server stream, so its current
     moving head may additionally carry bounded commentary and lifecycle
     summaries. Large inputs, outputs, diffs and reasoning remain deferred.
@@ -604,6 +710,7 @@ def materialize_history_turns(
         source_thread_id = None
         timed_task = None
         session_messages: dict[str, dict] = {}
+        claude_questions: dict[str, dict] = {}
         prompt_truncated = False
         image_refs: list[dict[str, Any]] = []
         deferred_image_count = 0
@@ -900,6 +1007,18 @@ def materialize_history_turns(
             elif event_type == "error":
                 if isinstance(event.get("message"), str):
                     error = _historical_turn_failure(event["message"])
+            if include_claude_questions and event_type == "tool_use" and len(claude_questions) < 16:
+                tool_id = event.get("tool_use_id")
+                if (isinstance(event.get("tool"), str) and event["tool"] in _CLAUDE_ASK_TOOLS
+                        and isinstance(tool_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}", tool_id)):
+                    question = _question_summary(event)
+                    if question:
+                        claude_questions.setdefault(tool_id, question)
+            elif event_type == "tool_result" and claude_questions:
+                tool_id = event.get("tool_use_id")
+                question = claude_questions.get(tool_id) if isinstance(tool_id, str) else None
+                if question is not None:
+                    _finish_question(question, event)
             if event_type == "tool_use" and len(session_messages) < 16:
                 target = codex_message_target(event.get("tool"), event.get("input"), event.get("server"))
                 item_id = event.get("tool_use_id")
@@ -1348,11 +1467,28 @@ def materialize_history_turns(
             ),
             "detailLoaded": False,
         }
+        for receipt in claude_questions.values():
+            receipt["questions"] = [
+                text if len(text) <= 1024 else text[:1023] + "…" for text in receipt["questions"]
+            ]
+        # A steer can end a response before it has a final answer. Keep only
+        # the last foreground progress message, never thinking or child text.
+        if (include_claude_questions and done and has_user
+                and not any(mid not in text_background and mid not in async_messages for mid in final_ids)):
+            for mid in reversed(text_order):
+                if (channels.get(mid) != "commentary" or mid in text_background
+                        or mid in async_messages):
+                    continue
+                note = "".join(texts[mid]).strip()
+                if note:
+                    turn["claudeLastCommentary"] = note if len(note) <= 2048 else note[:2047] + "…"
+                    break
         optional = {
             "clientMsgId": client_msg_id,
             "sourceThreadId": source_thread_id,
             "timedTask": timed_task,
             "sessionMessages": list(session_messages.values()) or None,
+            "claudeQuestions": list(claude_questions.values()) or None,
             "continuation": continuation if not has_user else None,
             "forkPointId": fork_point,
             "checkpointId": checkpoint_id,
@@ -1368,7 +1504,7 @@ def materialize_history_turns(
             "error": error,
             "responseProcesses": response_process_summaries(group, turn_id, {
                 b["message_id"] for b in blocks if b.get("kind") == "text"
-            }),
+            }, question_ids=claude_questions.keys()),
         }
         turn.update({key: value for key, value in optional.items() if value is not None})
         if interrupted:
@@ -1455,6 +1591,10 @@ class HistoryIndexStore:
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
             current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if current in range(62, 67):
+                # Only the derived Claude summary changed. Retain source-bound
+                # detail, the compact graph and all other engines.
+                connection.execute("DELETE FROM history_pages WHERE engine='claude'")
             if current in range(60, 64):
                 # The old translation lost the cause. Only rebuild Codex pages
                 # and details with a generic failure, never the native history.

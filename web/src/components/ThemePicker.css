@@ -150,7 +150,8 @@
   color:color-mix(in srgb,var(--profile-color) 70%,var(--text)); font:7px/1.1 var(--mono); }
 .appearance-layout-row > small { display:block; margin-top:2px; font-size:8px; line-height:10px;
   color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.appearance-layout-name { margin-top:10px; font-size:13px; font-weight:var(--font-weight-600); }
+.appearance-layout-preview + .appearance-layout-name { margin-top:10px; }
+.appearance-layout-name { font-size:13px; font-weight:var(--font-weight-600); }
 .appearance-layout-description { margin-top:3px; color:var(--dim); font-size:11px; line-height:1.5; }
 .theme-picker-footer { display:flex; align-items:center; gap:10px; flex:none; padding:14px 24px; border-top:1px solid var(--border); }
 .theme-picker-footer button { font-size:13px; font-weight:var(--font-weight-600); min-height:40px; border-radius:999px; }

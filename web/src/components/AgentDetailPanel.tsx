@@ -87,6 +87,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
         {engine === "dsh" ? <Suspense fallback={null}><DshAgentConversation events={run.events} done={done} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} /></Suspense> : <>
         {process.length > 0 && (
           <ProcessTimeline key={run.runId} blocks={blocks} done={done}
+            hasAnswer={final.length > 0}
             active={!done && !waitingForQuota} engine={engine}
             openOverride={processOpen[run.runId] ?? true}
             onOpenChange={(open) => setProcessOpen((current) => ({

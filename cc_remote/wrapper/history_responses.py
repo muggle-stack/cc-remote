@@ -1,11 +1,20 @@
 """Payload-free response boundaries for lazy Claude history disclosures."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
+
+
+def event_ms(value: Any) -> int | None:
+    # Reject malformed clocks before rounding or creating a browser Date.
+    if type(value) not in (int, float) or not 0 <= value <= 8_640_000_000_000:
+        return None
+    return round(value * 1000)
 
 
 def response_process_summaries(
     events: list[dict[str, Any]], turn_id: str, answer_ids: set[str],
+    *, question_ids: Collection[str] = (),
 ) -> list[dict[str, Any]] | None:
     # Match the native block order used by assistantContinuations. Updates to
     # an existing tool/child never create a new response, even if they arrive
@@ -44,9 +53,8 @@ def response_process_summaries(
         if kind == "delta" and isinstance(event.get("text"), str):
             item["has_text"] = bool(event["text"]) or (
                 not event.get("replace") and item["has_text"])
-        stamp = event.get("ts")
-        if isinstance(stamp, (int, float)) and stamp >= 0:
-            stamp = round(stamp * 1000)
+        stamp = event_ms(event.get("ts"))
+        if stamp is not None:
             item.setdefault("startedTs", stamp)
             if kind in {"assistant_msg_end", "tool_result"} or (
                 kind == "process" and event.get("phase") == "end"
@@ -78,6 +86,10 @@ def response_process_summaries(
                 responses.append(current)
                 answered = False
             target = current
+        # Only include tool IDs already admitted to the public question index.
+        # One call can contain several questions, all owned by this response.
+        if category == "tool" and item["id"] in question_ids:
+            target.setdefault("questionToolIds", []).append(item["id"])
         if "startedTs" in item:
             target.setdefault("startedTs", item["startedTs"])
         # Child bookkeeping can finish long after the main response. Its

@@ -17,6 +17,7 @@ import { Icon } from "../src/icons";
 import { createRuntime, initialState, reduce, type AppState } from "../src/reducer";
 import { normalizeEngine, PROTOCOL_VERSION, type Engine, type ServerEvent, type SessionInfo } from "../src/protocol";
 import { isThemeChoice } from "../src/themes";
+import { ProcessAppearance } from "../src/process-appearance";
 import { useTheme } from "../src/use-theme";
 import { useBoldText } from "../src/use-bold-text";
 import { useMobileViewport } from "../src/use-mobile-viewport";
@@ -109,7 +110,9 @@ export function ThemePreview() {
         category: "runtime", title: "本轮仅支持对话回滚",
         message: "本轮文件状态无法安全记录；对话仍可正常回滚。",
       }]} onDismiss={noop} />}
-      <ChatView sid="preview" turns={runtime.turns} engine={engine} historyScopeKey={engine} />
+      <ProcessAppearance value={appearance.processAppearance}>
+        <ChatView sid="preview" turns={runtime.turns} engine={engine} historyScopeKey={engine} />
+      </ProcessAppearance>
       <Composer draftKey={engine} draftStore={drafts.current} state="idle"
         backgroundTasks={<BackgroundTaskControl processes={runtime.backgroundProcesses} />}
         connState="connected" wrapperOnline

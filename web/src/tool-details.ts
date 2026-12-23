@@ -35,6 +35,88 @@ export function readableToolInput(input: Input, omit: string[] = []): ToolInputF
 const record = (value: unknown): value is Input =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
+// Claude history can contain JSON or the wrapper's bounded_text rendering
+// (one unquoted dictionary per line). Never extract names from mixed output.
+export function toolReferences(text: string): string[] | null {
+  if (!text || text.length > 64 * 1024) return null;
+  const names = new Set<string>();
+  const rows = text.trim().split(/\r?\n/, 65);
+  if (rows.length <= 64 && rows.every(line => {
+    const match = /^\{type: tool_reference, tool_name: ([\w.-]+)\}$/.exec(line.trim());
+    if (!match) return false;
+    names.add(match[1]);
+    return true;
+  })) return [...names];
+  try {
+    const data: unknown = JSON.parse(text);
+    const items = Array.isArray(data) ? data : [data];
+    if (items.length > 64) return null;
+    names.clear();
+    for (const item of items) {
+      if (!record(item) || item.type !== "tool_reference" || Object.keys(item).length !== 2
+        || typeof item.tool_name !== "string" || !/^[\w.-]+$/.test(item.tool_name)) return null;
+      names.add(item.tool_name);
+    }
+    return [...names];
+  } catch { return null; }
+}
+
+type CodeHit = { line: string; text: string };
+type WebHit = { title: string; url: string; host: string };
+export type SearchResult =
+  | { kind: "tools"; names: string[] }
+  | { kind: "code"; files: { path: string; hits: CodeHit[] }[]; query: string }
+  | { kind: "files"; paths: string[] }
+  | { kind: "web"; links: WebHit[]; note: string };
+
+// The tool identity, not the query (or a match inside a source file),
+// decides the format. Only replace the ordinary output if all rows fit.
+export function compactSearchResult(tool: string, input: Input, text: string): SearchResult | null {
+  if (!text || text.length > 64 * 1024) return null;
+  if (tool === "ToolSearch") {
+    const names = toolReferences(text);
+    return names ? { kind: "tools", names } : null;
+  }
+  if (tool === "WebSearch") return webHits(text, input.query);
+  if (tool !== "Glob" && tool !== "Grep") return null;
+  const rows = text.split(/\r?\n/, 129);
+  if (rows.length > 128) return null;
+  if (tool === "Glob") {
+    const path = /^(?:[A-Za-z]:)?[^<>:"|?*\p{Cc}{}[\]]+$/u;
+    return rows.every(row => path.test(row) && !/[\\/]$/.test(row)
+      && (/[\\/]/.test(row) || /\.\w+$/.test(row))) ? { kind: "files", paths: rows } : null;
+  }
+  if (input.output_mode != null && input.output_mode !== "content") return null;
+  const files: { path: string; hits: CodeHit[] }[] = [];
+  for (const row of rows) {
+    const hit = /^((?:[A-Za-z]:)?[^:\r\n]+):([1-9]\d*):(.*)$/.exec(row);
+    if (!hit) return null;
+    const [, path, line, content] = hit;
+    if (files.at(-1)?.path !== path) files.push({ path, hits: [] });
+    files.at(-1)!.hits.push({ line, text: content });
+  }
+  return { kind: "code", files, query: typeof input.pattern === "string" ? input.pattern : "" };
+}
+
+function webHits(text: string, query: unknown): SearchResult | null {
+  const heading = typeof query === "string" ? 'Web search results for query: "' + query + '"' : "";
+  const body = heading && text.startsWith(heading) ? text.slice(heading.length).trimStart() : text;
+  const prefixed = /^Links:\s*(\[.*\])(?:\r?\n([\s\S]*))?$/.exec(body);
+  try {
+    const rows: unknown = JSON.parse(prefixed?.[1] ?? body);
+    if (!Array.isArray(rows) || !rows.length || rows.length > 64) return null;
+    const links: WebHit[] = [];
+    for (const row of rows) {
+      if (!record(row) || Object.keys(row).length !== 2 || typeof row.title !== "string"
+          || !row.title.trim() || typeof row.url !== "string" || !/^https?:\/\/[^\s]+$/i.test(row.url)) return null;
+      const { host, username, password } = new URL(row.url);
+      if (!host || username || password) return null;
+      links.push({ title: row.title, url: row.url, host });
+    }
+    return { kind: "web", links, note: prefixed?.[2]?.trim() ?? "" };
+  } catch { return null; }
+}
+
 /** Unwrap known transport envelopes only. Arbitrary program JSON stays data. */
 function unwrap(value: unknown, depth = 0): string | null {
   if (depth > 6) return null;
