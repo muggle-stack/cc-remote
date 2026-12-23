@@ -2,11 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.22
 
-- Keep scrolling inside the Claude compact process panel and count questions separately for each response before expansion.
-- The Codex Code main chat now accepts resumable MOV uploads up to 512 MiB.
-- Claude history summaries now include questions and the last progress note for turns without a final answer. Upgrade Relay and Web to protocol v106 before updating Wrappers. The new Relay keeps chat available for Wrappers on v100, v102, v103, v104 and v105.
+- Claude and Codex default to compact activity and respect existing preferences. Scroll long timelines independently, search questions and jump to the original exchange. DSH shows elapsed time and the divider above the steps.
+- Follow Codex Desktop work in read-only mode. Keep drafts and focus during ownership checks and recover shared input after consecutive turns, queued messages and thread unloads.
+- Open Codex side chats from evicted parents and draft while they open. A pulsing `btw` indicator marks active side chats on idle parents. Background and completion alerts follow notification settings.
+- Distinguish failed tasks from undelivered notifications. Expanding and closing a finished task dismisses only its alert.
+- Codex main chats in Code support resumable MOV uploads up to 512 MiB per file. Keep previews and existing chunked media uploads working on v104 devices.
+
+Wire protocol v106 requires updating Relay and Web before Wrappers. Wrappers on v100, v102, v103, v104 and v105 can still chat during the upgrade. See the [full release notes](docs/releases/v6.0.22.md).
 
 ## v6.0.21
 
