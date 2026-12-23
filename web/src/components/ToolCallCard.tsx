@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import type { Engine } from "../protocol";
 import type { ToolBlock } from "../domain/conversation";
 import { Icon } from "../icons";
 import { buildEditDiffPreview } from "../diff";
@@ -8,12 +9,13 @@ import {
   releaseDraggedPointer,
 } from "../pointer-tap";
 import { isToolFailure, presentTool } from "../tool-presentation";
-import { RawToolData, ToolInput, ToolOutput } from "./ToolDetails";
+import { readableToolInput, compactSearchResult } from "../tool-details";
+import { RawToolData, ToolInput, ToolOutput, SearchMatches } from "./ToolDetails";
 import { sessionMessageForTool } from "../session-message-receipts";
 import type { SessionMessageToolContext } from "../session-messages";
 import { SessionMessageToolDetails, SessionMessageToolStatus } from "./SessionMessageToolDetails";
 import { DshActivityLabel } from "./DshActivityLabel";
-import { dshToolPresentation, dshToolStatus } from "../dsh-activity";
+import { dshToolPresentation, dshToolStatus, toolSearchQuery } from "../dsh-activity";
 import { DshCommandDetails, DshTodoDetails } from "./DshToolDetails";
 
 function EditDiff({ oldString, newString, serverDiff }: {
@@ -42,9 +44,11 @@ function EditDiff({ oldString, newString, serverDiff }: {
   );
 }
 
-export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessages, sessionLink, onOpenSession }: {
-  block: ToolBlock; active?: boolean; dsh?: boolean; liveTodo?: boolean;
+export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, sessionMessages, sessionLink, onOpenSession }: {
+  block: ToolBlock; active?: boolean; groupedEngine?: Engine; liveTodo?: boolean;
 } & SessionMessageToolContext) {
+  const dsh = !!groupedEngine;
+  const compact = groupedEngine === "claude";
   const [open, setOpen] = useState(false);
   const tapGuard = useRef(new PointerTapGuard());
   const status = !block.done ? "run" : isToolFailure(block) ? "err" : "done";
@@ -59,15 +63,26 @@ export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessa
   const resultSummary = block.result?.summary?.trim();
   const diff = block.result?.diff || block.diff;
   const hasInput = Object.keys(block.input).length > 0;
-  const hasBody = !!(
-    block.progress || resultSummary || diff || output || hasInput
-    || block.result?.exit_code != null
-    || block.result?.duration_ms != null
-  );
   const dshStatus = dsh ? dshToolStatus(block, active) : undefined;
-  const activity = dsh && !message ? dshToolPresentation(block, presentation, open) : null;
-  const header = activity ? (
-    <DshActivityLabel icon={activity.icon} title={activity.title} expandable={hasBody}
+  const search = compact && block.tool === "ToolSearch";
+  const matches = useMemo(() => compact && open && block.done && !dshStatus && output
+    && !block.result?.truncated ? compactSearchResult(block.tool, block.input, output) : null,
+  [compact, open, block.done, block.tool, block.input, dshStatus, output, block.result?.truncated]);
+  const activity = dsh && !message && !search ? dshToolPresentation(block, presentation, open) : null;
+  const codeSearch = compact && block.tool === "Grep";
+  const fileSearch = compact && block.tool === "Glob";
+  const hasBody = !!(
+    block.progress || resultSummary || diff || output
+    || block.result?.exit_code != null || block.result?.duration_ms != null
+    || (hasInput && (!compact || message || isEdit || isWrite || activity?.todos
+      || (!search && readableToolInput(block.input).length)))
+  );
+  const header = search ? (
+    <DshActivityLabel icon="search" title="查找工具" showChevron={false} status={dshStatus}
+      summary={toolSearchQuery(block.input, matches?.kind === "tools" ? matches.names.length : undefined)} />
+  ) : activity ? (
+    <DshActivityLabel icon={codeSearch ? "research" : fileSearch ? "folder" : activity.icon}
+      title={codeSearch ? "搜索代码" : fileSearch ? "查找文件" : activity.title} showChevron={!compact && hasBody}
       status={dshStatus}
       summary={dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
   ) : (
@@ -125,17 +140,21 @@ export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessa
           setOpen(!open);
         }}>{header}</summary>
       {open && <div className="tool-b">
-        {message ? <SessionMessageToolDetails block={block} message={message}
+        {message ? <SessionMessageToolDetails block={block} message={message} showRaw={!compact}
           sessionLink={sessionLink} onOpenSession={onOpenSession} /> : <>
         {block.progress && <div className="tool-progress">{block.progress}</div>}
-        {resultSummary && resultSummary !== output && (
+        {resultSummary && resultSummary !== output && !(compact && resultSummary === activity?.summary) && (
           <div className="tool-progress">{resultSummary}</div>
         )}
-        {activity?.command ? <>
+        {matches ? <>
+          {!search && <ToolInput input={block.input} omit={["query", "pattern"]} showRaw={false} />}
+          <SearchMatches result={matches} />
+        </> : search ? null : activity?.command ? <>
           <DshCommandDetails command={activity.command} truncated={block.result?.truncated}
+            claudeLabel={compact ? activity.title : undefined} exitCode={block.result?.exit_code}
             status={dshStatus ?? (block.result && block.done ? "succeeded" : undefined)}
             output={finalOutput ? block.result?.content : block.output} />
-          <RawToolData label="原始参数" value={block.input} />
+          {!compact && <RawToolData label="原始参数" value={block.input} />}
         </> : activity?.todos ? <>
           <DshTodoDetails todos={activity.todos} live={!!liveTodo && (!dshStatus || dshStatus === "running")} />
           <RawToolData label="原始记录" iconOnly value={{ input: block.input, result: block.result ?? block.output }} />
@@ -150,7 +169,7 @@ export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessa
             <pre className="tool-pre">{inp.content}</pre>
           </>
         ) : hasInput ? (
-          <ToolInput input={block.input} />
+          <ToolInput input={block.input} showRaw={!compact} />
         ) : null}
         {diff && !isEdit && (
           <>
@@ -158,7 +177,7 @@ export function ToolCallCard({ block, active = true, dsh, liveTodo, sessionMessa
             <pre className="tool-pre tool-diff">{diff}</pre>
           </>
         )}
-        {output && !activity?.command && (!activity?.todos || dshStatus === "failed") && (
+        {output && !matches && !activity?.command && (!activity?.todos || dshStatus === "failed") && (
           <ToolOutput output={output} truncated={block.result?.truncated}
             label={(dsh ? dshStatus === "failed" : block.result?.is_error) ? "输出（失败）"
               : presentation.group === "搜索" ? "搜索结果" : "输出"} />

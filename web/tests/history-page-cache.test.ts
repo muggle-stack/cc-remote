@@ -126,6 +126,7 @@ const heavyPage: HistoryBrowsePage = {
     detailEventCount: 8,
     detailLoaded: true,
     detailLoading: true,
+    detailRestoreOpen: true,
     blocks: [{
       kind: "tool",
       message_id: "tool-message",
@@ -211,6 +212,7 @@ assert.equal(sanitized.turns[0].imageRefs?.[0].image_id, "image-1");
 assert.equal(sanitized.turns[0].detailEventCount, 8);
 assert.equal(sanitized.turns[0].detailLoaded, false);
 assert.equal(sanitized.turns[0].detailLoading, false);
+assert.equal(sanitized.turns[0].detailRestoreOpen, false);
 assert.equal(sanitized.turns[0].blocks.at(-1)?.kind, "text");
 assert.deepEqual(
   sanitized.turns[0].blocks.map((block) => block.kind),

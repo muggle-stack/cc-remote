@@ -439,6 +439,10 @@ body{
 .ubub{ background:var(--accent-weak); color:var(--text); border:1px solid var(--accent-line);
   padding:10px 14px; border-radius:16px 16px 5px 16px; max-width:100%;
   width:fit-content; white-space:pre-wrap; word-break:break-word; font-size:14.5px; box-shadow:var(--shadow-sm); }
+.ubub .user-quote + div{ margin-top:10px; }
+.ubub .user-quote{ margin:0; padding:1px 0 1px 11px; border-left:2px solid var(--accent);
+  color:color-mix(in srgb,var(--text) 70%,var(--dim)); font-size:.93em; line-height:1.6; white-space:pre-wrap; }
+
 .ubub-meta{ display:flex; align-items:center; gap:6px; padding:0 2px; }
 .ubub-time{ font-family:var(--mono); font-size:10.5px; color:var(--faint); }
 .ubub-act{ display:grid; place-items:center; width:22px; height:22px; border-radius:6px; color:var(--faint); }
@@ -850,8 +854,8 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 .process-reasoning > summary,.process-activity > summary{
   user-select:none; -webkit-user-select:none; }
 .process-reasoning > summary::-webkit-details-marker,.process-activity > summary::-webkit-details-marker{ display:none; }
-.process-reasoning > summary svg:last-child,.process-item-chev{ margin-left:auto; color:var(--faint); transition:transform .18s; }
-.process-reasoning[open] > summary svg:last-child,.process-activity[open] .process-item-chev{ transform:rotate(180deg); }
+.process-reasoning > summary > svg:last-child,.process-item-chev{ margin-left:auto; color:var(--faint); transition:transform .18s; }
+.process-reasoning[open] > summary > svg:last-child,.process-activity[open] .process-item-chev{ transform:rotate(180deg); }
 .process-reasoning-body{ padding:4px 10px 7px 29px; color:var(--dim); }
 .process-reasoning-body .prose{ font-size:12.5px; line-height:1.55; }
 .process-item-ic{ width:23px; height:23px; display:grid; place-items:center; flex:none; color:var(--faint); }

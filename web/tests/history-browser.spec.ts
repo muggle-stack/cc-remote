@@ -400,6 +400,36 @@ test("turn regressions completion keeps a followed answer at the bottom", async 
   await expect(page.locator(".scroll-bottom-btn")).toHaveCount(0);
 });
 
+test("Claude compact process keeps the transcript anchored outside independently scrolling paragraphs", async ({ page }) => {
+  await page.goto("/tests/history-browser.html?completion-reading=1");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/reading-position.ts";
+    const { captureReadingPosition, readingPositionDelta, captureReadingBookmark, bookmarkedReadingNode } =
+      await import(modulePath);
+    const thread = document.createElement("div");
+    thread.style.cssText = "position:fixed;inset:0 auto auto 0;width:300px;height:200px;overflow:auto;overflow-anchor:none";
+    thread.innerHTML = '<div data-turn-id="turn"><div class="turn-process-head" style="height:80px">已处理</div>'
+      + '<div class="claude-process-viewport" style="height:260px;max-height:none;overflow:auto">'
+      + '<div class="prose"><p style="height:700px;margin:0">过程说明</p></div></div>'
+      + '<div class="prose"><p style="height:300px">最终答复</p></div></div>';
+    document.body.append(thread);
+    const body = thread.querySelector<HTMLElement>(".claude-process-viewport")!;
+    thread.scrollTop = 130;
+    body.scrollTop = 240;
+    const position = captureReadingPosition(thread, "scope");
+    const bookmark = captureReadingBookmark(thread);
+    body.scrollTop -= 92;
+    const delta = readingPositionDelta(thread, position);
+    const restored = bookmarkedReadingNode(thread.firstElementChild, bookmark.blockIndex) === body;
+    const head = thread.querySelector<HTMLElement>(".turn-process-head")!;
+    head.style.height = "100px";
+    const resized = readingPositionDelta(thread, position);
+    thread.remove();
+    return { delta, restored, resized };
+  });
+  expect(result).toEqual({ delta: 0, restored: true, resized: 20 });
+});
+
 test("turn regressions reading anchor survives message DOM replacement without confusing repeated prose", async ({ page }) => {
   await page.goto("/tests/history-browser.html?completion-reading=1");
   const results = await page.evaluate(async () => {
@@ -7086,6 +7116,1123 @@ test("active process text shimmers and readable tool output settles without repl
   relay.emit({ type: "state", sid, state: "idle" });
   await expect(label).toContainText("已处理");
   await expect(turn.locator(".status-shimmer.is-active")).toHaveCount(0);
+});
+
+test("Claude question browser searches real tool replies, keeps the per-turn shortcut and remembers appearance", async ({ page, isMobile }, info) => {
+  if (!isMobile) await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  const sid = "layout-parent", turn_id = "export-guide";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  const ask = "mcp__cc-remote-ask__ask_user";
+  const one = { question: "导出哪种格式？", options: [{ label: "Markdown", ds: "保留源文件" }, { label: "PDF" }] };
+  const two = { question: "哪些内容需要打包？", options: [{ label: "插图" }, { label: "示例" }], multiSelect: true };
+  const three = { question: "标题不同时，都保留吗？", options: [{ label: "都保留" }, { label: "只保留正文首行" }] };
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "整理导出的安装指南。" });
+  emit({ turn_id, type: "turn_binding", msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  emit({ type: "tool_use", turn_id, tool_use_id: "first", message_id: "first", tool: ask, input: one });
+  emit({ type: "tool_result", turn_id, tool_use_id: "first", content: "Markdown", is_error: false });
+  emit({ type: "tool_use", turn_id, tool_use_id: "second", message_id: "second", tool: ask, input: { questions: [two, three] } });
+  const button = page.locator(".qa-open");
+  if (isMobile) {
+    const original = page.viewportSize()!;
+    for (const width of [320, 375, 393]) {
+      await page.setViewportSize({ ...original, width });
+      const layout = await page.locator(".c-head").evaluate(async el => {
+        await document.fonts.ready;
+        await Promise.all(el.getAnimations({ subtree: true })
+          .filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))
+          .map(a => a.finished.catch(() => {})));
+        const title = el.querySelector<HTMLElement>(".surface-head-title")!;
+        const wrap = el.querySelector<HTMLElement>(".titlewrap")!;
+        const edge = el.querySelector<HTMLElement>(".qa-open")!.getBoundingClientRect().left;
+        return { head: el.scrollWidth - el.clientWidth, title: title.scrollWidth - wrap.clientWidth,
+          overlap: title.getBoundingClientRect().right - edge,
+          offset: Math.abs(title.getBoundingClientRect().top + title.clientHeight / 2
+            - el.getBoundingClientRect().top - el.clientHeight / 2) };
+      });
+      expect(Math.max(layout.head, layout.title, layout.overlap, layout.offset), JSON.stringify({ width, layout })).toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize(original);
+  }
+  const before = await button.boundingBox();
+  emit({ type: "notice", notice_id: "model-fallback:qa", category: "runtime",
+    severity: "warning", title: "模型已回退", message: "已切换备用模型。" });
+  const warning = page.locator(".header-feedback");
+  await expect(warning).toContainText("模型已回退");
+  expect((await button.boundingBox())!.x).toBeCloseTo(before!.x, 0);
+  const title = (await page.locator(".c-head .surface-head-title").boundingBox())!;
+  const notice = (await warning.boundingBox())!;
+  expect(title.x + title.width <= notice.x + 1 || title.y + title.height <= notice.y + 1).toBe(true);
+  expect(notice.x + notice.width).toBeLessThanOrEqual(before!.x + 1);
+  await warning.click();
+  await page.getByRole("button", { name: "知道了", exact: true }).click();
+  await expect(warning).toHaveCount(0);
+  await button.click();
+  const entries = page.locator(".qfind-entry");
+  await expect(entries).toHaveCount(3);
+  await expect(entries.first()).toContainText("等待回答");
+  emit({ type: "tool_result", turn_id, tool_use_id: "second", is_error: false, content: JSON.stringify({
+    answers: [{ question: three.question, answer: "都保留" }, { question: two.question, answer: ["插图", "示例"] }],
+  }) });
+  emit({ type: "assistant_msg_start", turn_id, message_id: "final", channel: "final" });
+  emit({ type: "delta", turn_id, message_id: "final", channel: "final", text: "已整理好导出内容。" });
+  emit({ type: "assistant_msg_end", turn_id, message_id: "final", channel: "final" });
+  emit({ type: "turn_end", turn_id, result: { subtype: "success", duration_ms: 12000, is_error: false } });
+  emit({ type: "state", state: "idle" });
+  await expect(entries.first()).toContainText("插图、示例");
+  const turn = page.locator('[data-turn-id="export-guide"]');
+  await expect(turn.locator(".qa-badge")).toHaveText("3 次提问");
+  await expect(turn.locator(".turn-process-head > svg")).toHaveCount(0);
+  await expect(turn.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await page.screenshot({ path: info.outputPath("questions.png"), animations: "disabled", scale: "css" });
+  const search = page.getByRole("textbox", { name: "搜索问题或回答" });
+  if (isMobile) {
+    await expect(search).not.toBeFocused();
+    await expect(page.locator(".c-head")).toBeInViewport();
+    await expect(page.getByLabel("固定到右侧")).toHaveCount(0);
+  } else {
+    await page.getByLabel("固定到右侧").click();
+    await expect(page.locator(".qfind-fixed")).toBeVisible();
+    await page.getByLabel("关闭提问记录").click();
+    await expect(page.locator(".qfind-fixed")).toHaveCount(0);
+    await button.click();
+    await expect(page.locator(".qfind-fixed")).toBeVisible();
+    expect(await page.locator(".pane").evaluate(el =>
+      el.getBoundingClientRect().right <= document.querySelector(".qfind-fixed")!.getBoundingClientRect().left + 1)).toBe(true);
+  }
+  await search.fill("示例");
+  await expect(entries).toHaveCount(1);
+  await entries.first().click();
+  const expanded = turn.locator(".qa-step[open]");
+  await expect(expanded).toHaveCount(1);
+  await expect(expanded).toContainText(two.question);
+  await expanded.getByText("查看当时的选项").click();
+  await expect(expanded.locator("li[data-selected=true]")).toHaveCount(2);
+  if (!isMobile) {
+    await page.locator(".qfind-clear").click();
+    await page.screenshot({ path: info.outputPath("questions-fixed.png"), scale: "css" });
+    await page.getByLabel("切回浮窗").click();
+  } else await button.click();
+  await search.fill("markdown");
+  await search.press("Enter");
+  await expect(entries).toHaveCount(0);
+  await expect(turn.locator('[data-question-key="first/0"][open]')).toBeInViewport();
+  await turn.locator('[data-question-key="first/0"]').getByText("查看当时的选项").click();
+  await expect(turn.locator('[data-question-key="first/0"] small')).toHaveText("保留源文件");
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "外观", exact: true }).click();
+  const preview = page.getByRole("region", { name: "处理过程样式" });
+  await preview.getByRole("button", { name: "简洁" }).click();
+  await preview.getByRole("button", { name: "查看示例提问" }).click();
+  await expect(preview.locator(".qa-excerpt")).toContainText("两个都保留");
+  await expect(preview.locator(".turn-process")).toHaveCSS("border-bottom-width", "0px");
+  await expect(preview.locator(".qa-badge")).toHaveCSS("border-bottom-width", "1px");
+  await preview.getByRole("switch", { name: "在顶栏显示提问记录" }).click();
+  await expect(preview.locator(".proc-ask")).toHaveCount(0);
+  await page.getByRole("dialog", { name: "外观" }).getByRole("button", { name: "完成", exact: true }).click();
+  await expect(button).toHaveCount(0);
+  await expect(turn.locator(".qa-badge")).toBeVisible();
+  await expect(turn.locator(".turn-process-count")).toHaveCount(0);
+  await turn.locator(".turn-process-head").click();
+  await turn.locator(".qa-badge").click();
+  await expect(turn.locator('[data-question-key="first/0"]')).toHaveAttribute("open", "");
+  await expect(turn.locator(".qa-badge")).toHaveCSS("border-bottom-width", "1px");
+  await expect(turn.locator('[data-question-key="first/0"]')).toBeInViewport();
+  await page.reload();
+  await expect(page.locator(".c-head")).toBeVisible();
+  await expect(button).toHaveCount(0);
+});
+
+test("Claude question browser distinguishes no matches from a partial archive", async ({ page }) => {
+  const sid = "layout-parent";
+  const turn = { id: "latest", prompt: "格式确认", done: true, blocks: [], detailLoaded: false,
+    claudeQuestions: [{ toolUseId: "format", questions: ["中文名？"], kind: "native" as const,
+      answers: [['文件 "A"']] }] };
+  await mockRightPanelRelay(page, { engine: "claude", retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Mac", online: true, history_archive: false }],
+    historyReply: cmd => cmd.before ? null : { type: "history", sid, session_id: sid, revision: "layout-history",
+      generation: "layout-generation", detail: "summary", authoritative: true, events: [], turns: [turn],
+      oldest_id: turn.id, has_more: true },
+  });
+  await page.goto("/");
+  await page.locator(".qa-open").click();
+  await expect(page.locator(".qfind-entry")).toContainText('文件 "A"');
+  await page.getByRole("textbox", { name: "搜索问题或回答" }).fill("没有这个提问");
+  await expect(page.locator(".qfind-entry")).toHaveCount(0);
+  await expect(page.locator(".qfind-list")).toContainText("已加载的历史中没有找到相关问答");
+});
+
+test("Claude question browser jumps to an unmounted archive question with one detail read", async ({ page }) => {
+  const sid = "layout-parent";
+  const question = "插图跟文档一起打包，还是改成外部链接？";
+  const reply = "跟文档一起打包";
+  const turns = Array.from({ length: 75 }, (_, index) => ({
+    id: "report-" + index, prompt: "整理安装指南第 " + index + " 页", done: true, detailLoaded: false,
+    detailEventCount: index === 1 ? 1 : 0,
+    ...(index === 1 ? { processDetailState: "present" as const, detailReasons: ["process" as const],
+      claudeQuestions: [{ toolUseId: "ask-images", questions: [question], reply, kind: "single" as const }] } : {}),
+    blocks: [{ kind: "text", channel: "final", message_id: "answer-" + index, done: true, text: "本页已整理。".repeat(25) }],
+  }));
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Mac", online: true, history_archive: true }],
+    historyReply: cmd => cmd.before ? null : { type: "history", sid, session_id: sid, revision: "layout-history",
+      generation: "layout-generation", detail: "summary", authoritative: true, events: [], turns: turns.slice(-4),
+      oldest_id: turns.at(-4)!.id, has_more: true },
+    navigationReply: cmd => {
+      if (!cmd.archive || cmd.archive_ack != null) return [];
+      const envelope = { type: "turn_navigation" as const, session_id: sid,
+        request_id: String(cmd.request_id), revision: "layout-history", generation: "layout-generation" };
+      return [{ ...envelope, status: "archive", archive_turns: turns },
+        { ...envelope, status: "complete", archive_total: turns.length }];
+    },
+  });
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail");
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="report-74"]')).toBeVisible();
+  await page.locator(".qa-open").click();
+  const item = page.locator(".qfind-entry");
+  await expect(item).toHaveCount(1);
+  await expect(item).toContainText(reply);
+  const target = page.locator('[data-turn-id="report-1"]');
+  await expect(target).toHaveCount(0);
+  expect(reads()).toHaveLength(0);
+  await item.click();
+  await expect.poll(() => reads().map(r => r.turn_id)).toEqual(["report-1"]);
+  const base = { sid, v: PROTOCOL_VERSION, turn_id: "report-1", ts: 1700000000 };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: "report-1", revision: "layout-history",
+    authoritative: true, has_more: false, has_newer: false, events: [
+      { ...base, type: "user_msg", msg_id: "report-1", prompt: turns[1].prompt },
+      { ...base, type: "tool_use", message_id: "tool", tool_use_id: "ask-images",
+        tool: "mcp__cc-remote-ask__ask_user", input: { question, options: [{ label: reply }, { label: "外部链接" }] } },
+      { ...base, type: "tool_result", tool_use_id: "ask-images", content: reply, is_error: false },
+      { ...base, type: "assistant_msg_start", message_id: "answer-1", channel: "final" },
+      { ...base, type: "delta", message_id: "answer-1", channel: "final", text: turns[1].blocks[0].text },
+      { ...base, type: "assistant_msg_end", message_id: "answer-1", channel: "final" },
+      { ...base, type: "turn_end", result: { subtype: "success", is_error: false, duration_ms: 12000 } },
+    ] });
+  const original = target.locator(".qa-step[open]");
+  await expect(original).toHaveCount(1);
+  await expect(original.getByText("查看当时的选项")).toBeInViewport();
+  await expect(original).toContainText(reply);
+  await page.locator(".qa-open").click();
+  await expect(item).toHaveCount(1);
+  expect(reads()).toHaveLength(1);
+  await expect(page.locator(".thread-frame.has-turn-navigation")).toHaveCount(0);
+});
+
+test("Claude expired detail refreshes the summary before retrying exactly once", async ({ page }) => {
+  const sid = "layout-parent", id = "review", generation = "layout-generation";
+  let revision = "first";
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false, parentState: "running",
+    historyReply: () => ({ type: "history", sid, session_id: sid, revision, generation,
+      detail: "summary", events: [], authoritative: true, has_more: false, newest_id: id,
+      turns: [{ id, prompt: "检查交付情况", done: true, durationMs: 3202552,
+        detailLoaded: false, detailEventCount: 133, processDetailState: "present",
+        detailReasons: ["process"], blocks: [{ kind: "text", channel: "final",
+          message_id: "answer", text: "结论仍然可读。", done: true }] }] }),
+  });
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  await page.goto("/");
+  const turn = page.locator(`[data-turn-id="${id}"]`);
+  const header = turn.locator(".turn-process-head");
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail");
+  const summaries = () => relay.commands.filter(c => c.type === "get_history").length;
+  await expect(header).toBeVisible();
+  const before = summaries();
+  await header.click();
+  await expect.poll(() => reads().length).toBe(1);
+  const stale = (rev: string) => relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id,
+    revision: rev, authoritative: false, error: "会话历史已更新，请重新展开该轮", events: [] });
+  revision = "second";
+  stale("first");
+  await expect.poll(() => reads().map(c => c.revision)).toEqual(["first", "second"]);
+  expect(summaries()).toBe(before + 1);
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(turn.locator(".process-detail-error")).toHaveCount(0);
+  await expect(turn).toContainText("结论仍然可读");
+  revision = "third";
+  stale("second");
+  await expect(turn.getByRole("button", { name: "重试", exact: true })).toBeVisible();
+  expect(summaries()).toBe(before + 1);
+  await turn.getByRole("button", { name: "重试", exact: true }).click();
+  await expect.poll(() => reads().length).toBe(3);
+  stale("second");
+  await expect.poll(() => reads().at(-1)?.revision).toBe("third");
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision,
+    authoritative: true, has_more: false, events: [
+      { v: PROTOCOL_VERSION, ts: 1, sid, type: "user_msg", msg_id: id, prompt: "检查交付情况" },
+      { v: PROTOCOL_VERSION, ts: 2, sid, type: "tool_use", message_id: "read", tool_use_id: "read", tool: "Read", input: {} },
+      { v: PROTOCOL_VERSION, ts: 3, sid, type: "tool_result", tool_use_id: "read", content: "ok", is_error: false },
+    ] });
+  await expect(turn.locator(".dsh-activity")).toHaveCount(1);
+  await expect(turn.locator(".process-detail-error")).toHaveCount(0);
+});
+
+for (const archive of [false, true]) {
+test(`Claude expired detail keeps an older process in view while refreshing (${archive ? "archive" : "paging"})`, async ({ page, isMobile }, info) => {
+  const sid = "layout-parent", id = "earlier", generation = "layout-generation";
+  const answer = (message_id: string, text: string) => ({
+    kind: "text" as const, channel: "final" as const, message_id, done: true, text,
+  });
+  const latest = Array.from({ length: archive ? 24 : 4 }, (_, i) => ({
+    id: "recent-" + i, prompt: "后续任务 " + i, done: true, ts: 2000 + i * 1000,
+    detailLoaded: true, detailEventCount: 0,
+    blocks: [answer("answer-" + i, "后续的回复内容。".repeat(archive ? 16 : 220))],
+  }));
+  const old = { id, prompt: "检查原始任务", done: true, ts: 1000, detailLoaded: false,
+    processDetailState: "present" as const, detailEventCount: 133, blocks: [answer("final", "原始结论")] };
+  let revision = "old-revision";
+  const all = [old, ...latest];
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
+    devices: [{ machine_id: "layout-machine", label: "Mac", online: true, history_archive: archive }],
+    navigationReply: cmd => {
+      if (!archive || !cmd.archive || cmd.archive_ack != null) return [];
+      const envelope = { type: "turn_navigation" as const, session_id: sid,
+        request_id: String(cmd.request_id), revision, generation };
+      return [{ ...envelope, status: "archive", archive_turns: all },
+        { ...envelope, status: "complete", archive_total: all.length }];
+    },
+    historyReply: cmd => {
+      if (archive && cmd.before) return null;
+      const turns = cmd.before ? [old] : all.slice(-Number(cmd.limit));
+      return { type: "history", sid, session_id: sid, generation, revision, detail: "summary",
+        before: cmd.before ? String(cmd.before) : undefined, turns, events: [],
+        oldest_id: turns[0].id, newest_id: turns.at(-1)!.id, has_more: turns[0].id !== id };
+    } });
+  await page.addInitScript(({ key, turnNavigation }) => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" }, turnNavigation,
+  })), { key: APPEARANCE_STORAGE_KEY, turnNavigation: archive });
+  await page.goto("/");
+  await expect(page.locator(`[data-turn-id="${latest.at(-1)!.id}"]`)).toBeAttached();
+  const header = page.locator('[data-turn-id="earlier"] .turn-process-head');
+  if (archive) {
+    const rail = page.locator(".turn-navigation");
+    const mark = rail.locator('[aria-label="检查原始任务"]');
+    await expect(mark).toBeAttached();
+    if (isMobile) await swipeForTurnNavigation(page);
+    await rail.locator(".turn-navigation-track").evaluate(el => { el.scrollTop = 0; });
+    if (isMobile) {
+      await mark.tap();
+      await rail.locator(".turn-navigation-copy").tap();
+    } else await mark.click();
+    await expect(header).toBeInViewport();
+    await waitForScrollIdle(page);
+  } else {
+    await scrollThreadToEdge(page, "start", info.project.name);
+    await expect(header).toBeAttached();
+    await scrollThreadToEdge(page, "start", info.project.name);
+  }
+  await header.click();
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail" && c.turn_id === id);
+  await expect.poll(() => reads().length).toBe(1);
+  const top = (await header.boundingBox())!.y;
+  revision = "next-revision";
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision: "old-revision",
+    authoritative: false, error: "会话历史已更新，请重新展开该轮", events: [] });
+  await expect.poll(() => reads().map(c => c.revision)).toEqual(["old-revision", "next-revision"]);
+  await expect(header).toBeInViewport();
+  const process = page.locator('[data-turn-id="earlier"] .turn-process');
+  // Reproduce the long turn's two page sizes with synthetic content. Each
+  // window carries the same user and terminal envelope for isolated decoding.
+  const event = { v: PROTOCOL_VERSION, sid, ts: 2, turn_id: id };
+  const start = { ...event, type: "user_msg" as const, msg_id: id, prompt: old.prompt };
+  const end = { ...event, type: "turn_end" as const, result: { subtype: "success" as const, duration_ms: 1000, is_error: false } };
+  const note = (message_id: string, text: string) => [
+    { ...event, type: "assistant_msg_start" as const, message_id, channel: "commentary" as const },
+    { ...event, type: "delta" as const, message_id, channel: "commentary" as const, text },
+    { ...event, type: "assistant_msg_end" as const, message_id, channel: "commentary" as const },
+  ];
+  const steps = (first: number, count: number) => Array.from({ length: count }, (_, i) => {
+    const key = String(first + i);
+    const tool = { ...event, message_id: "tool-" + key, tool_use_id: "read-" + key };
+    return [...note("note-" + key, "核对片段 " + key),
+      { ...tool, type: "assistant_msg_start" as const },
+      { ...tool, type: "tool_use" as const, tool: "Read", input: {} },
+      { ...tool, type: "assistant_msg_end" as const },
+      { ...tool, type: "tool_result" as const, content: "ok", is_error: false }];
+  }).flat();
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision,
+    authoritative: true, has_more: true, oldest_cursor: "next-page",
+    events: [start, ...steps(3, 64), end] });
+  await expect.poll(() => reads().at(-1)?.before).toBe("next-page");
+  await expect(process.locator(".process-page-control,.process-detail-loading")).toHaveCount(0);
+  expect(reads()).toHaveLength(3);
+  expect(reads().at(-1)?.revision).toBe(revision);
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision, before: "next-page",
+    authoritative: true, has_more: false, events: [
+      start, { ...event, type: "process", item_id: "intro", kind: "task", phase: "end", status: "succeeded", title: "就绪" },
+      ...note("intro-note", "开始核对"), ...steps(1, 2), end,
+    ] });
+  await expect(process.locator(".process-page-control,.process-detail-error,.process-detail-loading")).toHaveCount(0);
+  await expect(process.locator(".dsh-activity")).toHaveCount(66);
+  await expect(process.locator(".process-commentary").first()).toContainText("开始核对");
+  await expect(process.locator(".process-commentary").last()).toContainText("核对片段 66");
+  expect(Math.abs((await header.boundingBox())!.y - top)).toBeLessThan(5);
+  await header.click();
+  await header.click();
+  await expect(process.locator(".dsh-activity")).toHaveCount(66);
+  expect(reads()).toHaveLength(3);
+});
+}
+
+test("Claude compact process collapses thoughts and follows only an unread live tail", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", turn_id = "steps";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent & { ts?: number }) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "核对录像。", ts: Date.now() / 1000 - 19 });
+  emit({ type: "turn_binding", turn_id, msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  const turn = page.locator('[data-turn-id="steps"]');
+  const head = turn.locator(".turn-process-head");
+  const viewport = turn.locator(".claude-process-viewport");
+  await expect(turn.locator(".turn-working .working-word-layer.is-current")).toBeVisible();
+  await expect(turn.locator(".turn-working .dsh-running-time")).toHaveCount(0);
+  const thought = { turn_id, message_id: "first", channel: "thinking" as const };
+  emit({ ...thought, type: "assistant_msg_start" });
+  emit({ ...thought, type: "delta", text: "核对素材" });
+  await expect(head).toContainText(/正在处理 \d+s/);
+  await expect(viewport).toContainText("正在思考");
+  await expect(viewport).not.toContainText("核对素材");
+  // A short process still hugs its contents, even on a tall screen.
+  expect(await viewport.evaluate(el => el.clientHeight)).toBeLessThan(80);
+  await viewport.locator(".dsh-activity > summary").click();
+  await expect(viewport).toContainText("核对素材");
+  await head.click();
+  await expect(viewport).toHaveCount(0);
+  emit({ ...thought, type: "assistant_msg_end" });
+  const task = (i: number) => emit({ type: "process", item_id: "step-" + i, turn_id,
+    kind: "task", phase: "end", status: "succeeded", title: "核对片段 " + i, summary: "已匹配时间戳" });
+  for (let i = 0; i < 22; i++) task(i);
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await head.click();
+  const rows = viewport.locator(".dsh-process-row");
+  await expect(rows).toHaveCount(22);
+  await expect(rows.locator(".process-item-status,.process-item-chev,.dsh-activity-icon svg + svg")).toHaveCount(0);
+  await expect(viewport).toHaveAttribute("data-scroll-up", "");
+  const gap = () => viewport.evaluate(el => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop));
+  await expect.poll(gap).toBe(0);
+  task(22);
+  await expect(rows).toHaveCount(23);
+  await expect.poll(gap).toBe(0);
+  await viewport.evaluate(el => { el.scrollTop = 20; });
+  await expect(viewport).toHaveAttribute("data-scroll-down", "");
+  task(23);
+  await expect(rows).toHaveCount(24);
+  expect(await viewport.evaluate(el => el.scrollTop)).toBe(20);
+  await rows.first().locator("summary").click();
+  await expect(rows.first()).toContainText("已匹配时间戳");
+  // Toggling the running process is not a request to pin it after completion.
+  emit({ turn_id, type: "turn_end", result: { subtype: "success", duration_ms: 22000, is_error: false } });
+  emit({ type: "state", state: "idle" });
+  await expect(head).toHaveAttribute("aria-expanded", "false", { timeout: 2500 });
+  await head.click();
+  await expect(rows).toHaveCount(24);
+  emit({ type: "state", state: "idle" });
+  await expect(head).toHaveAttribute("aria-expanded", "true");
+});
+
+test("Claude compact process shows the last note on initial cold history and after folding again", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent", id = "progress-only", prompt = "整理时间点", text = "先查三个时间点。";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [
+    { id, prompt, done: true, blocks: [], detailLoaded: false, detailEventCount: 3,
+      processDetailState: "present", claudeLastCommentary: text },
+  ] });
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="progress-only"]');
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail");
+  const note = turn.locator(".process-commentary");
+  const head = turn.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(note).toHaveText(text);
+  expect(reads()).toHaveLength(0);
+  await head.click();
+  await expect.poll(reads).toHaveLength(1);
+  const event = { v: PROTOCOL_VERSION, sid, ts: 2, turn_id: id, channel: "commentary" as const, message_id: "intro" };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision: "layout-history",
+    authoritative: true, has_more: false, events: [
+      { v: PROTOCOL_VERSION, sid, ts: 1, type: "user_msg", msg_id: id, prompt },
+      { ...event, type: "assistant_msg_start" }, { ...event, type: "delta", text },
+      { ...event, type: "assistant_msg_end" },
+      { v: PROTOCOL_VERSION, sid, ts: 3, type: "turn_end", turn_id: id,
+        result: { subtype: "success", duration_ms: 2000, is_error: false } },
+    ] });
+  await expect(note).toHaveText(text);
+  await head.click();
+  await expect(note).toHaveText(text);
+  expect(reads()).toHaveLength(1);
+});
+
+test("Claude compact process keeps a long Bash task readable and copies the exact command", async ({ page }, info) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({ claude: { processStyle: "grouped" } }));
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (text: string) => { document.body.dataset.testClipboard = text; },
+    } });
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  await page.emulateMedia({ colorScheme: "dark" });
+  const sid = "layout-parent", turn_id = "render";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  const title = "Brighten the walls and render both clean map videos on snode5";
+  const command = "python map_prep.py --scene indoor --wall-brightness 2.8 --preview\npython render.py --labels entrance,lab,hall,meeting --dry-run\npython render.py --no-labels --layers walls,route,track --dry-run\npython compare.py --left map_labels.mp4 --right map_clean.mp4 --reference first_person.mp4 --align timestamp --sample-every 25 --check duration,resolution,first_frame,last_frame --fps 30 --size 1920x1080 --report table --dry-run" + "\nprintf '%s' '<test>'";
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "把墙面调亮一些，再导出两版纯净地图。" });
+  emit({ type: "turn_binding", turn_id, msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  emit({ turn_id, type: "tool_use", message_id: "cmd", tool_use_id: "shell", tool: "Bash", category: "command",
+    title, input: { command, description: title } });
+  const task = { turn_id, item_id: "map", kind: "task" as const, title, command, parent_id: "shell", background: true };
+  emit({ ...task, type: "process", phase: "start", status: "running", summary: title });
+  const turn = page.locator('[data-turn-id="render"]');
+  const row = turn.locator("details.dsh-process-row");
+  await row.locator("summary").first().click();
+  const card = row.locator(".dsh-command");
+  await expect(card).toContainText("运行中");
+  await expect(turn.getByText(title, { exact: true })).toHaveCount(1);
+  await expect(turn.locator(".dsh-activity > summary")).not.toContainText(title);
+  const code = card.locator("pre.claude-command-code");
+  const more = card.getByRole("button", { name: "查看完整命令" });
+  await expect(more).toBeVisible();
+  expect(await code.textContent()).toBe(command);
+  expect(await code.evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeCloseTo(3, 1);
+  await expect.poll(() => more.evaluate(el => el.getBoundingClientRect().bottom
+    <= el.closest(".claude-process-viewport")!.getBoundingClientRect().bottom + 1)).toBe(true);
+  await turn.screenshot({ path: info.outputPath("claude-command.png"), animations: "disabled", scale: "css" });
+  await card.getByRole("button", { name: "复制命令" }).click();
+  await expect.poll(() => page.evaluate(() => document.body.dataset.testClipboard)).toBe(command);
+  await more.click();
+  await expect.poll(() => code.evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeGreaterThan(4);
+  await card.getByRole("button", { name: "自动换行" }).click();
+  await expect(code).toHaveCSS("white-space", "pre");
+  await card.getByRole("button", { name: "收起命令" }).click();
+  emit({ ...task, type: "process", phase: "end", status: "failed", output: "render failed",
+    summary: "文件缺失", exit_code: 1 });
+  await expect(card.locator(".dsh-command-output")).toHaveText("render failed");
+  await expect(card).toContainText("退出码 1");
+  await expect(row).toContainText("文件缺失");
+  await expect(row.locator(".process-command, .tool-output")).toHaveCount(0);
+  expect(await turn.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});
+
+test("Claude compact process keeps just the last progress note without a final reply", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const notes = ["已读取素材。", "已整理第 3 段。", "   "];
+  await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [
+    { id: "paused", prompt: "整理录像", done: true, interrupted: true, durationMs: 147000, detailLoaded: true,
+      blocks: notes.map((text, i) => ({ kind: "text", channel: "commentary",
+        text, message_id: String(i), done: true })) },
+  ] });
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="paused"]');
+  const head = turn.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(head).toHaveText("已打断 · 2m 27s");
+  await expect(turn.locator(".turn-process-state, .note.interrupted")).toHaveCount(0);
+  await expect(turn.locator(".process-commentary")).toHaveText(["已整理第 3 段。"]);
+  await head.click();
+  await expect(turn).toContainText("已读取素材。");
+  await expect(turn.getByText(/已打断/)).toHaveCount(1);
+  await head.click();
+  await expect(turn.locator(".process-commentary")).toHaveText(["已整理第 3 段。"]);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "外观", exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  await picker.getByRole("region", { name: "处理过程样式" }).getByRole("button", { name: "经典" }).click();
+  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await expect(head.locator(".turn-process-state.interrupted")).toBeVisible();
+  await expect(turn.locator(".note.interrupted")).toBeVisible();
+});
+
+test("Claude compact process distinguishes early stops from failed replies", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [
+    { id: "early", prompt: "立即停止", done: true, interrupted: true, durationMs: 200,
+      detailLoaded: true, blocks: [] },
+    { id: "continued", prompt: "后台核对", done: true, interrupted: true, detailLoaded: true,
+      forkPointId: "partial", blocks: [
+        { kind: "text", channel: "commentary", text: "先核对目录。", message_id: "first", done: true },
+        { kind: "text", channel: "final", text: "已核对目录。", message_id: "done", done: true },
+        { kind: "text", channel: "final", text: "剩下两段", message_id: "partial", background: true, done: true },
+      ] },
+    { id: "failed", prompt: "检查部署", done: true, interrupted: true, detailLoaded: true,
+      error: "当前模型繁忙，请稍后重试或切换模型。",
+      blocks: [{ kind: "text", channel: "commentary", text: "正在检查。", message_id: "check", done: true }] },
+  ] });
+  await page.goto("/");
+  const early = page.locator('[data-turn-id="early"]');
+  await expect(early.locator(".turn-process-label")).toHaveText("已打断");
+  await expect(early.locator(".turn-process-head, .note.interrupted")).toHaveCount(0);
+  const continued = page.locator('[data-turn-id="continued"]');
+  await expect(continued.locator(".turn-process-head")).toContainText("已处理");
+  await expect(continued.locator(".background-followup .turn-process-label")).toHaveText("已打断");
+  await expect(continued.getByText(/已打断/)).toHaveCount(1);
+  await expect(continued).toContainText("剩下两段");
+  const failed = page.locator('[data-turn-id="failed"]');
+  await expect(failed.locator(".turn-process-state.failed")).toBeVisible();
+  await expect(failed.locator(".turn-problem")).toContainText("当前模型繁忙");
+  await expect(failed).not.toContainText("已打断");
+});
+
+test("Claude grouped process keeps replies on the first level and scrolls long steps locally", async ({ page, isMobile }, info) => {
+  if (!isMobile) await page.setViewportSize({ width: 1280, height: 880 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  const choices = picker.getByRole("region", { name: "处理过程样式" });
+  const openAppearance = async () => {
+    await page.getByRole("button", { name: "更多设置", exact: true }).click();
+    await page.getByRole("button", { name: "外观", exact: true }).click();
+  };
+  const sid = "layout-parent", turn_id = "claude-export";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  const text = (message_id: string, channel: "thinking" | "commentary" | "final", value: string) => {
+    emit({ turn_id, type: "assistant_msg_start", channel, message_id });
+    emit({ turn_id, type: "delta", channel, message_id, text: value });
+    emit({ turn_id, type: "assistant_msg_end", channel, message_id });
+  };
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "帮我看看，为什么导出的文档有两个标题？" });
+  emit({ turn_id, type: "turn_binding", msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  text("thought", "thinking", "核对文档标题和正文首行\n\n" +
+    Array.from({ length: 24 }, (_, i) => `样例 ${i + 1} · 检查导出时是否保留原始标题。`).join("\n\n"));
+  emit({ turn_id, type: "tool_use", message_id: "read", tool_use_id: "read", tool: "Read", category: "file",
+    input: { file_path: "/workspace/src/export.ts" }, title: "读取 · /workspace/src/export.ts" });
+  emit({ turn_id, type: "tool_result", tool_use_id: "read", content: "export function render()", is_error: false });
+  const turn = page.locator(`.turn[data-turn-id="${turn_id}"]`);
+  const header = turn.locator(".turn-process-head");
+  await expect(header).toContainText("正在处理");
+  await expect(turn.locator(".process-reasoning-body")).toBeVisible();
+  await openAppearance();
+  await expect(choices.getByRole("button", { name: "经典" })).toHaveAttribute("aria-pressed", "true");
+  await choices.getByRole("button", { name: "简洁" }).click();
+  await expect(choices.getByRole("button", { name: "简洁" })).toHaveAttribute("aria-pressed", "true");
+  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  const groups = turn.locator(".dsh-activity");
+  const replies = turn.locator(".process-timeline > .process-commentary");
+  await expect(header).toContainText("正在处理");
+  await expect(groups).toHaveCount(1);
+  await expect(turn.locator(".process-reasoning-body")).toHaveCount(0);
+  const firstSummary = groups.first().locator("> summary");
+  const firstIcon = firstSummary.locator(".dsh-activity-icon svg").first();
+  const thinkingCount = firstSummary.locator(".claude-thought-count");
+  await expect(thinkingCount).toHaveText("1 段思考");
+  await expect(thinkingCount.locator("ellipse")).toHaveCount(2);
+  const nextThought = { turn_id, channel: "thinking", message_id: "check-again" };
+  emit({ ...nextThought, type: "assistant_msg_start" });
+  emit({ ...nextThought, type: "delta", text: "复查标题来源" });
+  await expect(firstSummary).toHaveText("正在思考");
+  await expect(groups.first().locator(".process-reasoning-body")).toHaveCount(0);
+  await expect(groups.first()).not.toContainText("复查标题来源");
+  await expect(firstSummary.locator(".dsh-activity-label")).toHaveClass(/is-active/);
+  await expect(firstIcon.locator("ellipse")).toHaveCount(2);
+  await expect(thinkingCount).toHaveCount(0);
+  emit({ ...nextThought, type: "assistant_msg_end" });
+  await expect(thinkingCount).toHaveText("2 段思考");
+  await expect(firstIcon.locator("ellipse")).toHaveCount(0);
+  text("update", "commentary", "导出器会自动加标题，正文第一行也保留了同名标题。");
+  emit({ turn_id, type: "tool_use", message_id: "cmd", tool_use_id: "cmd", tool: "Bash", category: "command",
+    input: { command: "npm test -- export", description: "验证标题去重规则" } });
+  await expect(groups.last()).toContainText("正在运行命令");
+  await expect(replies).toHaveCount(1);
+  await expect(turn.locator(".turn-working")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("claude-running.png"), scale: "css" });
+  emit({ turn_id, type: "tool_result", tool_use_id: "cmd", content: "8 tests passed", is_error: false });
+  text("verification", "commentary", "验证了 8 组样例，正文里的二级标题都保留了。");
+  text("answer", "final", "重复的标题来自**导出模板和正文首行**。两者相同时，只保留一份就可以了。");
+  emit({ turn_id, type: "turn_end", result: { subtype: "success", duration_ms: 94000, is_error: false } });
+  emit({ type: "state", state: "idle" });
+  await expect(header).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".claude-process-rail")).toHaveCount(0);
+  await expect(replies).toHaveCount(0);
+  await expect(turn.locator(".assistant-answer-segment")).toContainText("重复的标题");
+  const process = turn.locator(".turn-process");
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
+  await expect(process).toHaveCSS("border-bottom-width", "0px");
+  await header.click();
+  await expect(replies).toHaveText([/导出器/, /8 组样例/]);
+  await expect(turn.locator(".process-timeline > *")).toHaveText([/已读取文件/, /导出器/, /已运行命令/, /8 组样例/]);
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
+  await expect(process).toHaveCSS("border-bottom-width", "0px");
+  expect(await turn.evaluate(el => {
+    const rail = el.querySelector(".claude-process-rail")!.getBoundingClientRect();
+    return el.querySelector(".turn-process-head")!.getBoundingClientRect().bottom < rail.top
+      && rail.bottom < el.querySelector(".assistant-answer-segment .prose")!.getBoundingClientRect().top;
+  })).toBe(true);
+  await expect(turn.locator(".dsh-activity-body")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("claude-replies.png"), scale: "css", animations: "disabled" });
+  await expect(groups.last().locator(".claude-thought-count")).toHaveCount(0);
+  await expect(thinkingCount).toHaveText("2 段思考");
+  await thinkingCount.click();
+  await expect(firstIcon).toHaveCSS("opacity", "1");
+  const body = groups.first().locator(".dsh-activity-body");
+  await expect(body.locator(".tool-h")).toContainText("export.ts");
+  await expect(body.locator(".tool-h")).not.toContainText("/workspace");
+  await expect(body.locator(".process-reasoning-body")).toHaveCount(0);
+  const thought = body.locator(".process-reasoning > summary").first();
+  const atom = thought.locator(".dsh-activity-icon svg").first();
+  await expect(atom.locator("ellipse")).toHaveCount(2);
+  await expect(atom).toHaveCSS("opacity", "1");
+  await thought.click();
+  await expect(atom).toHaveCSS("opacity", "1");
+  await expect(atom).toHaveCSS("transform", "none");
+  await expect.poll(() => atom.evaluate(el =>
+    getComputedStyle(el).color === getComputedStyle(el.closest("summary")!).color)).toBe(true);
+  await expect(body.locator(".process-reasoning-body")).toContainText("样例 24");
+  const viewport = turn.locator(".claude-process-viewport");
+  await expect(viewport).toHaveAttribute("data-scroll-down", "");
+  await expect(viewport).toHaveCSS("overscroll-behavior-y", "auto");
+  const height = await viewport.evaluate(el => el.clientHeight);
+  // Leave room for the answer while showing a useful slice of a long process.
+  expect(height).toBeGreaterThanOrEqual(isMobile ? 250 : 440);
+  expect(height).toBeLessThanOrEqual(isMobile ? 360 : 480);
+  expect(await body.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  const positions = () => turn.evaluate(el => [".turn-process-head", ".assistant-answer-segment .prose"]
+    .map(selector => Math.round(el.querySelector(selector)!.getBoundingClientRect().top)));
+  const before = await positions();
+  await viewport.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(viewport).toHaveAttribute("data-scroll-up", "");
+  await expect(viewport).not.toHaveAttribute("data-scroll-down", "");
+  expect(await positions()).toEqual(before);
+  await expect(replies).toHaveCount(2);
+  await header.click();
+  await expect(header).toHaveCSS("border-bottom-width", "1px");
+  await expect(process).toHaveCSS("border-bottom-width", "0px");
+  await header.click();
+  await expect(groups).toHaveCount(2);
+  await expect(turn.locator(".dsh-activity[open]")).toHaveCount(0);
+  await groups.last().locator("> summary").click();
+  await groups.last().locator(".tool-h").click();
+  await expect(groups.last().locator(".dsh-command-output")).toContainText("8 tests passed");
+  await expect(groups.last().getByText("原始参数", { exact: true })).toHaveCount(0);
+  await openAppearance();
+  await choices.getByRole("button", { name: "经典" }).click();
+  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await expect(groups).toHaveCount(0);
+  await expect(process).toHaveCSS("border-bottom-width", "0px");
+  const classicThoughts = turn.locator(".process-reasoning-body");
+  await expect(classicThoughts).toHaveText([/样例 24/, /复查标题来源/]);
+  await expect(classicThoughts.first()).toBeVisible();
+  await expect(classicThoughts.last()).toBeVisible();
+  await expect(replies).toHaveCount(2);
+});
+
+test("Claude compact process shows ToolSearch matches without raw inputs or spurious questions", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", turn_id = "search-tools";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "先确认一下导出格式，再开始整理。" });
+  emit({ type: "turn_binding", turn_id, msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  const name = "mcp__cc-remote-ask__ask_user";
+  const search = (id: string, query: string) => emit({ turn_id, type: "tool_use",
+    message_id: id, tool_use_id: id, tool: "ToolSearch", input: { query, max_results: 5 } });
+  search("ask", "select:" + name);
+  const turn = page.locator('[data-turn-id="search-tools"]');
+  const group = turn.locator(".dsh-activity");
+  await expect(group.locator("> summary")).toContainText("正在查找工具");
+  await expect(group.locator("> summary")).not.toContainText("select:");
+  emit({ turn_id, type: "tool_result", tool_use_id: "ask", is_error: false,
+    content: "{type: tool_reference, tool_name: " + name + "}" });
+  search("docs", "搜索文档");
+  emit({ turn_id, type: "tool_result", tool_use_id: "docs", is_error: false,
+    content: JSON.stringify(["mcp__docs__search", "mcp__notes__search"].map(tool_name =>
+      ({ type: "tool_reference", tool_name }))) });
+  search("error", "查询日历");
+  emit({ turn_id, type: "tool_result", tool_use_id: "error", is_error: true, content: "暂时无法访问工具目录" });
+  emit({ turn_id, type: "tool_use", message_id: "read", tool_use_id: "read", tool: "Read",
+    input: { file_path: "/project/README.md" } });
+  emit({ turn_id, type: "tool_result", tool_use_id: "read", is_error: false, content: "文档示例" });
+  await group.locator("> summary").click();
+  const tools = group.locator(".tool");
+  await expect(tools.first().locator(".tool-h")).toContainText("ask_user");
+  await tools.first().locator(".tool-h").click();
+  await expect(tools.first().getByRole("listitem")).toContainText("cc-remote-ask");
+  await expect(tools.first().getByText("ask_user", { exact: true })).toHaveCount(1);
+  await expect(turn.locator(".qa-badge")).toHaveCount(0);
+  await tools.nth(1).locator(".tool-h").click();
+  await expect(tools.nth(1).getByRole("listitem")).toHaveText([/search.*docs/, /search.*notes/]);
+  await expect(tools.nth(1)).toContainText("搜索文档");
+  await expect(tools.nth(2).locator(".tool-h")).toContainText("失败");
+  await tools.nth(2).locator(".tool-h").click();
+  await expect(tools.nth(2).locator(".tool-b")).toContainText("暂时无法访问工具目录");
+  await tools.last().locator(".tool-h").click();
+  await expect(tools.last().locator(".tool-b")).toContainText("/project/README.md");
+  await expect(group).not.toContainText(/原始参数|tool_reference|select:mcp__|max_results/);
+  expect(await group.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThan(2);
+});
+
+test("Claude compact process fills only the missing part of a shared history window", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  // The 14m33 + 40m19 case. The latest page covers only 38 of the first
+  // response's 91 steps, but all 97 steps of the second one.
+  const f = JSON.parse(readFileSync("tests/fixtures/claude-responses.json", "utf8"));
+  const sid = "response-history", turn_id = f.summary.id;
+  const summary = { ...f.summary, blocks: f.summary.blocks.slice(0, 2),
+    responseProcesses: f.summary.responseProcesses.slice(0, 2), detailEventCount: 650 };
+  summary.responseProcesses[0].itemCount = 91;
+  summary.responseProcesses[1].itemCount = 97;
+  const relay = await mockRightPanelRelay(page, { engine: "claude", parentSid: sid, retained: false, seedTurns: [summary] });
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.before ?? null);
+  const notes = (start: number, length: number, background = false) =>
+    Array.from({ length }, (_, i) => {
+      const message_id = background ? "thinking-" + i : "note-" + (start + i);
+      const props = { sid, ts: (background ? 600 : 2) + (start + i) / 100,
+        message_id, background, channel: "commentary" };
+      return [{ ...props, type: "assistant_msg_start" },
+        { ...props, type: "delta", text: "核对 " + message_id }, { ...props, type: "assistant_msg_end" }];
+    }).flat();
+  const detail = { type: "turn_detail" as const, sid, session_id: sid, turn_id,
+    revision: "layout-history", authoritative: true };
+  const events = (...items: unknown[]) => [f.events[0], ...items, { ...f.events.at(-1), turn_id: "answer-0" }]
+    .map(e => ({ v: PROTOCOL_VERSION, ...e }));
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="human-response"]');
+  const heads = turn.locator(".turn-process-head");
+  await expect(heads).toHaveCount(2);
+  expect(reads()).toEqual([]);
+  await heads.last().click();
+  await expect.poll(reads).toEqual([null]);
+  const controls = turn.locator(".process-page-control,.process-detail-loading,.process-spin");
+  await expect(controls).toHaveCount(0);
+  relay.emit({ ...detail, has_more: true, oldest_cursor: "older", events: events(
+    ...notes(53, 38), ...f.events.slice(6, 10), ...notes(0, 97, true), ...f.events.slice(15, 18)) });
+  await expect(turn.locator(".background-followup .process-commentary")).toHaveCount(97);
+  await expect(controls).toHaveCount(0);
+  expect(reads()).toEqual([null]);
+  await heads.last().click();
+  await heads.first().click();
+  await expect.poll(reads).toEqual([null, "older"]);
+  await expect(turn.locator(".process-commentary")).toHaveCount(38);
+  await expect(controls).toHaveCount(0);
+  const viewport = turn.locator(".claude-process-viewport");
+  await viewport.evaluate(el => { el.scrollTop = 185; });
+  const marker = turn.getByText("核对 note-59", { exact: true });
+  const top = (await marker.boundingBox())!.y;
+  relay.emit({ ...detail, before: "older", has_more: false, events: events(...notes(0, 53)) });
+  await expect(turn.locator(".process-commentary")).toHaveCount(91);
+  expect(Math.abs((await marker.boundingBox())!.y - top)).toBeLessThan(5);
+  await heads.first().click();
+  await heads.first().click();
+  await expect(turn.locator(".process-commentary")).toHaveCount(91);
+  expect(reads()).toEqual([null, "older"]);
+});
+
+test("Claude compact process stops on fold, retries one cursor and pages long work at the edge", async ({ page, isMobile }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent", turn_id = "paged";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [{
+    id: turn_id, prompt: "核对全部记录", done: true, detailLoaded: false,
+    processDetailState: "present", detailEventCount: 2000,
+    blocks: [{ kind: "text", message_id: "final", text: "已全部核对。\n\n".repeat(24), done: true, channel: "final" }],
+  }] });
+  const cursors = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.before ?? null);
+  const detail = { type: "turn_detail" as const, sid, session_id: sid, turn_id, revision: "layout-history" };
+  const event = { sid, turn_id, v: PROTOCOL_VERSION, ts: 1 };
+  const send = (n: number) => relay.emit({ ...detail, before: n ? "p" + n : undefined, authoritative: true,
+    has_more: n < 9, oldest_cursor: n < 9 ? "p" + (n + 1) : undefined,
+    events: [
+      { ...event, type: "user_msg", msg_id: turn_id, prompt: "核对全部记录" },
+      ...Array.from({ length: 4 }, (_, i) => {
+        const row = { ...event, channel: "commentary" as const, message_id: n + "-" + i };
+        return [{ ...row, type: "assistant_msg_start" as const },
+          { ...row, type: "delta" as const, text: "核对步骤 " + row.message_id },
+          { ...row, type: "assistant_msg_end" as const }];
+      }).flat(),
+      { ...event, type: "turn_end", result: { subtype: "success", duration_ms: 3000, is_error: false } },
+    ] });
+  await page.goto("/");
+  const head = page.locator(".turn-process-head");
+  const body = page.locator(".claude-process-viewport");
+  await head.click();
+  await expect(body.getByText("正在读取过程…")).toBeVisible();
+  await expect(body.locator(".process-spin")).toHaveCount(0);
+  send(0);
+  await expect.poll(cursors).toEqual([null, "p1"]);
+  await expect(body.getByText("核对步骤 0-0")).toBeVisible();
+  relay.emit({ ...detail, before: "p1", authoritative: false, has_more: false, events: [], error: "过程暂不可用" });
+  await expect(body.getByRole("alert")).toContainText("过程暂不可用");
+  await expect(body.getByText("核对步骤 0-0")).toBeVisible();
+  await body.getByRole("button", { name: "重试" }).click();
+  await expect.poll(cursors).toEqual([null, "p1", "p1"]);
+  await head.click();
+  await expect(body).toHaveCount(0);
+  send(1);
+  await page.waitForTimeout(150);
+  expect(cursors()).toHaveLength(3);
+  await head.click();
+  for (let i = 2; i <= 7; i++) {
+    await expect.poll(() => cursors().at(-1)).toBe("p" + i);
+    send(i);
+  }
+  await expect(body.locator(".process-commentary")).toHaveCount(32);
+  await expect(body.locator(".process-page-control,.process-detail-loading")).toHaveCount(0);
+  expect(cursors()).toHaveLength(9);
+  await body.focus();
+  await body.press("Home");
+  await expect.poll(() => cursors().at(-1)).toBe("p8");
+  send(8);
+  await expect(body.locator(".process-commentary")).toHaveCount(36);
+  await expect.poll(() => body.evaluate(el => el.scrollTop)).toBeGreaterThan(80);
+  await body.evaluate(el => { el.scrollTop = 0; });
+  await expect.poll(() => cursors().at(-1)).toBe("p9");
+  await expect(body).toHaveCSS("overscroll-behavior-y", "contain");
+  const wheelAccepted = (deltaY: number) => body.evaluate((el, dy) =>
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true })), deltaY);
+  expect(await wheelAccepted(-60)).toBe(false);
+  send(9);
+  await expect(body.locator(".process-commentary")).toHaveCount(40);
+  await expect(body.locator(".process-page-control,.process-detail-loading,.process-detail-error")).toHaveCount(0);
+  expect(cursors()).toHaveLength(11);
+  await body.evaluate(el => { el.scrollTop = 0; });
+  await expect(body).toHaveCSS("overscroll-behavior-y", "auto");
+  expect(await wheelAccepted(-60)).toBe(true);
+  if (!isMobile) {
+    await body.hover();
+    const thread = page.locator(".thread").first();
+    const outerTop = () => thread.evaluate(el => el.scrollTop);
+    const before = await outerTop();
+    await body.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 30; });
+    await expect(body).toHaveAttribute("data-scroll-down", "");
+    await page.mouse.wheel(0, 64);
+    await expect(body).not.toHaveAttribute("data-scroll-down", "");
+    expect(await outerTop()).toBe(before);
+    await page.mouse.wheel(0, 64);
+    await expect.poll(outerTop).toBeGreaterThan(before);
+    await body.evaluate(el => { el.scrollTop = 0; });
+    await expect(body).not.toHaveAttribute("data-scroll-up", "");
+    const atTop = await outerTop();
+    await page.mouse.wheel(0, -64);
+    await expect.poll(outerTop).toBeLessThan(atTop);
+  }
+});
+
+test("Claude compact process can leave a short middle window in both directions", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent", turn_id = "short-middle";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [{
+    id: turn_id, prompt: "检查目录", done: true, detailLoaded: false, processDetailState: "present",
+    detailEventCount: 99, blocks: [{ kind: "text", message_id: "answer",
+      text: "检查完成。", done: true, channel: "final" }],
+  }] });
+  const cursors = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.before ?? null);
+  const send = (before?: string) => {
+    const id = before ?? "middle";
+    const event = { sid, turn_id, v: PROTOCOL_VERSION, ts: 1 };
+    relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id, revision: "layout-history",
+      before, authoritative: true, has_more: !before, oldest_cursor: before ? undefined : "earlier",
+      has_newer: !before, newer_cursor: before ? undefined : "later", events: [
+        { ...event, type: "user_msg", msg_id: turn_id, prompt: "检查目录" },
+        { ...event, type: "tool_use", tool_use_id: id, message_id: id, tool: "Bash",
+          input: { command: "echo " + id, description: "检查 " + id } },
+        { ...event, type: "tool_result", tool_use_id: id, content: id, is_error: false },
+        { ...event, type: "turn_end", result: { subtype: "success", duration_ms: 4000, is_error: false } },
+      ] });
+  };
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  await expect.poll(cursors).toEqual([null]);
+  send();
+  const body = page.locator(".claude-process-viewport");
+  await body.locator(".dsh-activity > summary").click();
+  await body.locator(".tool-h").click();
+  await expect(body.locator(".tool-b")).toContainText("echo middle");
+  expect(await body.evaluate(el => el.scrollHeight <= el.clientHeight)).toBe(true);
+  const wheelAccepted = (deltaY: number) => body.evaluate((el, dy) =>
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true })), deltaY);
+  expect(await wheelAccepted(-50)).toBe(false);
+  await expect.poll(cursors).toEqual([null, "earlier"]);
+  expect(await wheelAccepted(-50)).toBe(false);
+  send("earlier");
+  await expect(body.locator(".tool-h")).toHaveCount(2);
+  expect(await wheelAccepted(-50)).toBe(true);
+  await expect(body.locator(".tool-b")).toContainText("echo middle");
+  const cancelled = await body.evaluate(el => {
+    // The expanded command may have added a little overflow on phones.
+    el.scrollTop = el.scrollHeight;
+    for (const [name, y] of [["touchstart", 140], ["touchmove", 100]] as const) {
+      const event = new Event(name, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "touches", { value: [{ clientY: y, clientX: 10 }] });
+      if (!el.dispatchEvent(event)) return name;
+    }
+  });
+  expect(cancelled).toBe("touchmove");
+  await expect.poll(cursors).toEqual([null, "earlier", "later"]);
+  send("later");
+  await expect(body.locator(".tool-h")).toHaveCount(3);
+  await expect(body.locator(".tool-b")).toContainText("echo middle");
+  await expect(body.locator(".process-page-control,.process-detail-loading,.process-detail-error")).toHaveCount(0);
+});
+
+test("Claude compact process distinguishes code, paths, web and unstructured searches", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", turn_id = "other-searches";
+  let seq = 0;
+  const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+  emit({ type: "user_msg", msg_id: turn_id, prompt: "核对地图图层。" });
+  emit({ type: "turn_binding", turn_id, msg_id: turn_id });
+  emit({ type: "state", state: "running" });
+  const search = (tool: string, input: Record<string, string>, content: string) => {
+    const id = "call-" + seq;
+    emit({ type: "tool_use", turn_id, tool, input, tool_use_id: id, message_id: id });
+    emit({ type: "tool_result", turn_id, tool_use_id: id, content, is_error: false });
+  };
+  search("Grep", { pattern: "showLabels", output_mode: "content" },
+    "src/map/layers.ts:42:const showLabels = true\nsrc/map/layers.ts:43:return showLabels");
+  search("Glob", { pattern: "**/*.geojson" }, "maps/a.geojson\nmaps/b.geojson");
+  search("WebSearch", { query: "地图标签避让" }, 'Links: [{"title":"地图图层","url":"https://example.org/docs"}]');
+  const raw = "{type: tool_reference, tool_name: mcp__docs__read}";
+  search("mcp__docs__search", { query: "tool_reference" }, raw);
+  search("ToolSearch", { query: "地图" }, "目录格式已变化");
+  const turn = page.locator('[data-turn-id="other-searches"]');
+  await turn.locator(".dsh-activity > summary").click();
+  const tools = turn.locator(".tool");
+  await expect(tools).toHaveCount(5);
+  for (const tool of await tools.all()) await tool.locator(".tool-h").click();
+  await expect(tools.first().locator("mark")).toHaveText(["showLabels", "showLabels"]);
+  await expect(tools.first()).toContainText("2 处匹配");
+  await expect(tools.nth(1).getByRole("listitem")).toHaveCount(2);
+  await expect(tools.nth(2).getByRole("link", { name: /地图图层/ })).toHaveAttribute("href", "https://example.org/docs");
+  await expect(tools.nth(3).locator(".tool-b")).toContainText(raw);
+  await expect(tools.nth(4).locator(".tool-b")).toContainText("目录格式已变化");
+  await expect(turn).not.toContainText("原始参数");
+  expect(await turn.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+});
+
+for (const legacy of [false, true]) {
+  test(`Claude question browser assigns unopened batches and follow-up questions (${legacy ? "v105" : "current"})`, async ({ page }) => {
+    await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+      claude: { processStyle: "grouped" },
+    })), APPEARANCE_STORAGE_KEY);
+    const summary: ConversationTurn = {
+      id: "first", prompt: "核对两份记录", done: true, ts: 1000, detailLoaded: false,
+      processDetailState: "present", detailEventCount: 650,
+      responseProcesses: [
+        { id: "first", answerId: "a1", background: false, itemCount: 91, startedTs: 1000, doneTs: 3000,
+          questionToolIds: ["batch"] },
+        { id: "follow-up", answerId: "a2", background: true, itemCount: 97, startedTs: 3000, doneTs: 5000,
+          questionToolIds: ["second", "third"] },
+      ],
+      // Overlapping times must not move questions between responses.
+      claudeQuestions: [
+        { toolUseId: "batch", kind: "batch", questions: ["如何导出？", "是否保留原件？"], startedTs: 3000 },
+        { toolUseId: "second", kind: "single", questions: ["何时复查？"], startedTs: 3000 },
+        { toolUseId: "third", kind: "single", questions: ["继续检查吗？"] },
+      ],
+      blocks: [
+        { kind: "text", channel: "final", message_id: "a1", background: false, text: "第一轮完成", done: true, doneTs: 3000 },
+        { kind: "text", channel: "final", message_id: "a2", background: true, text: "第二轮完成", done: true, doneTs: 5000 },
+      ],
+    };
+    if (legacy) {
+      // Old summaries only have timestamps. They are sufficient here because
+      // each question falls strictly within one response interval.
+      for (const segment of summary.responseProcesses!) delete segment.questionToolIds;
+      summary.claudeQuestions!.forEach((q, index) => { q.startedTs = [1300, 3500, 4600][index]; });
+    }
+    const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [summary] });
+    const reads = () => relay.commands.filter(c => c.type === "get_turn_detail").length;
+    await page.goto("/");
+    const heads = page.locator(".turn-process-head");
+    await expect(page.locator(".qa-badge")).toHaveText(["2 次提问", "2 次提问"]);
+    const history = page.locator(".qa-open").first();
+    await expect(history).toHaveAttribute("aria-label", "提问记录，4 条");
+    expect(reads()).toBe(0);
+    await history.click();
+    await page.locator(".qfind-entry").filter({ hasText: "继续检查吗？" }).click();
+    await expect(heads.last()).toHaveAttribute("aria-expanded", "true");
+    await expect(heads.first()).toHaveAttribute("aria-expanded", "false");
+    await expect.poll(reads).toBe(1);
+  });
+}
+
+test("Claude grouped process loads cold replies once without opening other continuations", async ({ page }) => {
+  const fixture = JSON.parse(readFileSync("tests/fixtures/claude-responses.json", "utf8"));
+  const sid = "response-history";
+  const summary = fixture.summary;
+  const index = fixture.events.findIndex((event: { type: string }) => event.type === "tool_use");
+  const update = { sid, ts: 3.5, message_id: "first-update", channel: "commentary", background: false };
+  fixture.events.splice(index, 0, { ...update, type: "assistant_msg_start" },
+    { ...update, type: "delta", text: "正在核对第一份报告。" }, { ...update, type: "assistant_msg_end" });
+  summary.responseProcesses[0].itemCount++;
+  summary.detailEventCount += 3;
+  const relay = await mockRightPanelRelay(page, { engine: "claude", parentSid: sid, retained: false, seedTurns: [summary] });
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail").length;
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="human-response"]');
+  const heads = turn.locator(".turn-process-head");
+  await expect(heads).toHaveCount(5);
+  await page.getByRole("button", { name: "更多设置", exact: true }).click();
+  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await page.getByRole("region", { name: "处理过程样式" }).getByRole("button", { name: "简洁" }).click();
+  await expect(turn.locator(".turn-process-count")).toHaveCount(0);
+  await page.reload();
+  await expect(heads).toHaveCount(5);
+  await expect(turn.locator(".turn-process-count")).toHaveCount(0);
+  expect(reads()).toBe(0);
+  await heads.first().click();
+  await expect.poll(reads).toBe(1);
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: summary.id,
+    revision: "layout-history", authoritative: true, has_more: false, has_newer: false,
+    events: fixture.events.map((event: Record<string, unknown>) => ({ v: PROTOCOL_VERSION, ...event })) });
+  await expect(turn.locator(".process-timeline > *")).toHaveText([/已完成分析/, /正在核对第一份报告/, /已运行命令/]);
+  const analysis = turn.locator(".dsh-activity > summary").first();
+  await expect(analysis.locator(".dsh-activity-icon ellipse")).toHaveCount(2);
+  await expect(analysis.locator(".claude-thought-count")).toHaveCount(0);
+  await expect(turn.locator(".turn-process-head[aria-expanded=true]")).toHaveCount(1);
+  await expect(turn.locator(".assistant-answer-segment")).toHaveCount(5);
+  await heads.first().click();
+  await heads.nth(1).click();
+  await expect(turn.locator(".process-commentary")).toHaveCount(0);
+  await expect(turn.locator(".turn-process").first()).toHaveCSS("border-bottom-width", "0px");
+  await expect(turn.locator(".background-followup .turn-process").first()).toHaveCSS("border-bottom-width", "0px");
+  await turn.locator(".dsh-activity > summary").click();
+  await expect(turn.locator(".process-reasoning > summary")).not.toContainText("Inspect result 0");
+  await turn.locator(".process-reasoning > summary").first().click();
+  await expect(turn.locator(".process-reasoning-body").first()).toContainText("Inspect result 0");
+  expect(reads()).toBe(1);
 });
 
 test("Claude resumes a separate live process after an idle background task", async ({ page }, info) => {
@@ -18575,6 +19722,34 @@ test("Markdown disclosures render safely and stay open across streaming updates"
   expect(unexpectedRequests).toEqual([]);
 });
 
+test("selection quote presentation preserves original symbols and keeps raw copy and editing", async ({ page }, info) => {
+  const text = "Claude 在流式输出时，还不能确定这段文字是不是最终回答。\n\n条件写成 a > b 时，原文里的大于号也要保留。";
+  const question = "这一段先保持现状，其他的帮忙优化一下。";
+  const prompt = "> " + text.replaceAll("\n", "\n> ") + "\n\n" + question;
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (s: string) => { document.body.dataset.testClipboard = s; },
+    } });
+  });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await mockRightPanelRelay(page, { engine: "codex", retained: false, seedTurns: [
+    { id: "literal", prompt: "> first\nplain text\n\n> still literal", done: true, blocks: [] },
+    { id: "quoted", prompt, done: true, blocks: [] },
+  ] });
+  await page.goto("/");
+  const bubble = page.locator('[data-turn-id="quoted"] .ubub-wrap');
+  await expect(bubble.locator("blockquote")).toBeVisible();
+  await page.reload();
+  await expect(bubble.locator("blockquote")).toHaveText(text);
+  await expect(bubble.locator(".ubub > div")).toHaveText(question);
+  await expect(page.locator('[data-turn-id="literal"] .ubub')).toHaveText("> first\nplain text\n\n> still literal");
+  await bubble.screenshot({ path: info.outputPath("quote-display.png"), scale: "css" });
+  await bubble.getByRole("button", { name: "复制", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => document.body.dataset.testClipboard)).toBe(prompt);
+  await bubble.getByRole("button", { name: "编辑", exact: true }).click();
+  await expect(page.locator("[data-chat-composer]").first()).toHaveValue(prompt);
+});
+
 for (const target of ["main", "side"] as const) {
   test(`selection quote routes the full text to ${target} without sending on tap`, async ({ page, isMobile }, testInfo) => {
     const text = "选中第一段文字。🍵\n\n" + "保留这里引用的完整内容。".repeat(80) + "最后一行。";
@@ -18654,6 +19829,18 @@ for (const target of ["main", "side"] as const) {
     await expect.poll(sent).toHaveLength(1);
     expect(sent()[0].sid).toBe(target === "main" ? "layout-parent" : "btw-layout-child");
     expect(sent()[0].prompt).toBe("> " + text.replaceAll("\n", "\n> ") + "\n\n" + question);
+    const quoted = page.locator(".ubub .user-quote").last();
+    await expect(quoted).toBeVisible();
+    expect(await quoted.textContent()).toBe(text);
+    await expect(quoted.locator("..")).toContainText(question);
+    expect(await quoted.evaluate(node => {
+      const selection = window.getSelection()!;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return selection.toString();
+    })).toBe(text);
     await expect(card).toHaveCount(0);
     if (target === "side") await expect(main).toHaveValue("保留主会话输入");
   });

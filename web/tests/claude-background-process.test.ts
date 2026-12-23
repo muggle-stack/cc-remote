@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 import type { Block, Turn } from "../src/domain/conversation.ts";
+import { sessionQuestions } from "../src/claude-question-history.ts";
 import { isComposerBusy } from "../src/composer-submit.ts";
 import {
   MAX_BACKGROUND_PROCESS_ITEMS,
@@ -12,6 +13,62 @@ import {
   type ServerEvent,
 } from "../src/protocol.ts";
 
+
+{
+  const native = (id: string, question: string, input: Record<string, unknown> = {}): Block => ({
+    kind: "tool", tool: "AskUserQuestion", message_id: id, tool_use_id: id,
+    input: { questions: [{ question, options: [{ label: "PDF" }] }], ...input }, done: true,
+  });
+  const previous: Turn = {
+    id: "previous", prompt: "", done: true,
+    blocks: [native("native", "导出格式？"), native("ignored", "口令", { secret: true })],
+    claudeQuestions: [{
+      toolUseId: "native", kind: "native", questions: ["导出格式？"],
+      reply: 'User has answered your questions: "导出格式？"="PDF".',
+    }],
+  };
+  const current: Turn = {
+    id: "current", prompt: "", done: true,
+    blocks: [native("another", "导出格式？", { answers: { "导出格式？": "Markdown" } })],
+    claudeQuestions: [
+      { toolUseId: "timeout", kind: "single", questions: ["重试？"], reply: "(用户未回答，已超时)" },
+      { toolUseId: "cancel", kind: "single", questions: ["继续？"], reply: "(用户未回答，问题已取消)" },
+    ],
+  };
+  const questions = sessionQuestions([previous, current]);
+  assert.deepEqual(questions.map(q => [q.turnId, q.question, q.status ?? q.answers.join()]), [
+    ["current", "导出格式？", "Markdown"], ["current", "继续？", "已取消"],
+    ["current", "重试？", "已超时"], ["previous", "导出格式？", "PDF"],
+  ]);
+  assert.equal(questions.at(-1)?.options[0].label, "PDF");
+  assert.equal(sessionQuestions([{ ...current, blocks: [] }]).length, 2);
+}
+
+{
+  const long = "题".repeat(1100);
+  const clipped = long.slice(0, 1023) + "…";
+  const turn: Turn = {
+    id: "receipts", prompt: "", done: true, blocks: [
+      { kind: "tool", tool: "mcp__cc-remote-ask__ask_user", tool_use_id: "single",
+        message_id: "s", done: true, input: { question: "选哪项？", options: [{ label: "甲", ds: "说明" }] } },
+      { kind: "tool", tool: "AskUserQuestion", tool_use_id: "long", message_id: "n", done: true,
+        input: { questions: [{ question: long }] },
+        result: { content: "partial", is_error: false, truncated: true } },
+    ],
+    claudeQuestions: [
+      { toolUseId: "long", kind: "native", questions: [clipped], answers: [['包含 "引号"']] },
+      { toolUseId: "legacy", kind: "native", questions: ["保存？", "名称？"],
+        reply: 'User has answered your questions: "名称？"="file "A", copy", "保存？"="是". You can now continue.' },
+      { toolUseId: "failed", kind: "native", questions: ["已取消"], failed: true, answers: [["不可见"]] },
+    ],
+  };
+  const entries = sessionQuestions([turn]);
+  assert.equal(entries.find(q => q.toolId === "single")?.options[0]?.description, "说明");
+  assert.deepEqual(entries.find(q => q.question === long)?.answers, ['包含 "引号"']);
+  assert.deepEqual(entries.filter(q => q.toolId === "legacy").map(q => q.answers), [["是"], ['file "A", copy']]);
+  assert.deepEqual(entries.find(q => q.toolId === "failed")?.answers, []);
+  assert.deepEqual(sessionQuestions([{ ...turn, blocks: [] }]).find(q => q.question === clipped)?.answers, ['包含 "引号"']);
+}
 
 const harness = await createServer({
   root: process.cwd(),

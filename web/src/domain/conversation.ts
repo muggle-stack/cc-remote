@@ -3,6 +3,7 @@ import type {
   BackgroundProcessItem,
   ResponseProcessSummary,
   ClaudePlan,
+  ClaudeQuestionSummary,
   AsyncQuestionSpec,
   ConversationImageRef,
   PlanEntry,
@@ -163,6 +164,8 @@ export interface Turn {
   timedTask?: TimedMessage | null;
   sourceThreadId?: string | null;
   sessionMessages?: SessionMessageReceipt[] | null;
+  claudeQuestions?: ClaudeQuestionSummary[] | null;
+  claudeLastCommentary?: string | null;
   fileChanges?: TurnChangeSummary | null;
   fileChangesTurnId?: string;
   /** Codex turn/steer's browser id persisted beside a distinct history cursor. */

@@ -1553,6 +1553,7 @@ function mergeTurn(
     timedTask: history.timedTask ?? live.timedTask,
     sourceThreadId: history.sourceThreadId ?? live.sourceThreadId,
     sessionMessages: history.sessionMessages ?? live.sessionMessages,
+    claudeQuestions: history.claudeQuestions ?? live.claudeQuestions,
     historyTurnId,
     forkPointId: recovered?.forkPointId ?? history.forkPointId ?? live.forkPointId,
     forkAvailable: history.forkAvailable ?? live.forkAvailable,
@@ -1700,6 +1701,9 @@ export function mergeHistoryPageCopies(
     result[retainedIndex] = {
       ...merged,
       historyTurnId: key !== turn.id ? key : turn.historyTurnId,
+      // A newly loaded archive supplies content, not the disclosure intent
+      // of the current view during a detail refresh.
+      detailRestoreOpen: turn.detailRestoreOpen ?? previous.detailRestoreOpen,
       detailEventCount: Math.max(
         previous.detailEventCount ?? 0, turn.detailEventCount ?? 0),
       // These are display-only copies. An older completed page cannot settle

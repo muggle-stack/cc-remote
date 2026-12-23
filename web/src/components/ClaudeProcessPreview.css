@@ -1,0 +1,96 @@
+.proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .qa-badge { font-size:12px }
+.proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .turn-process-head { padding-right:5px }
+@container demo (max-width:258px) {
+  .proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .qa-badge { gap:3px; padding-inline:4px }
+  .proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .turn-process-head { padding-right:3px }
+}
+.proc-look { margin-top:18px; border:1px solid var(--border); border-radius:18px; padding:17px 18px 14px; container:demo / inline-size }
+.proc-choice { display:flex; justify-content:space-between; align-items:center; gap:8px }
+.proc-choice h3 { margin:0; font-size:15px; line-height:21px; font-weight:600 }
+.proc-tabs { display:flex; gap:2px; background:var(--raised); border-radius:11px; padding:3px; font-size:13px }
+.proc-tabs button { display:grid; place-items:center; min-width:67px; min-height:33px; padding:3px 12px; color:var(--dim); border-radius:8px; font-weight:500; border:1px solid transparent }
+.proc-tabs button[aria-pressed=true] { background:var(--surface); border-color:var(--border-strong); color:var(--accent-ink); font-weight:650; box-shadow:0 1px 4px #0001 }
+.proc-tabs :is(button:hover,button:focus-visible) { color:var(--accent-ink) }
+.proc-note { margin-top:6px; color:var(--dim); font-size:13px; line-height:1.55 }
+.proc-sample { border-radius:13px; overflow:hidden; margin:15px 0 10px; border:1px solid var(--border); background:var(--demo-bg); color:var(--text); --demo-bg:#fcfbf8; --text:#282622; --dim:#706c64; --faint:#989083; --divider:#eae7e0; --demo-ok:#37775e }
+:root[data-theme=dark] .proc-sample { --demo-bg:#1c1b19; --text:#ebe8e0; --dim:#b1aca0; --faint:#7c776e; --divider:#35332e; --demo-ok:#64bb93 }
+.proc-demo-head,.proc-demo-brand,.proc-demo-brand i,.proc-demo-state,.proc-ask { display:flex; align-items:center }
+.proc-demo-head { height:44px; padding:0 16px; gap:14px; border-bottom:1px solid var(--divider); user-select:none }
+.proc-demo-brand { margin-right:auto; font:600 15px var(--serif); gap:7px }
+.proc-demo-brand i { width:21px; height:21px; justify-content:center; background:var(--accent-weak); color:var(--accent-ink); border-radius:6px }
+.proc-demo-state { color:var(--demo-ok); gap:4px; font-size:11px; font-weight:600; background:color-mix(in srgb,var(--demo-ok) 12%,transparent); padding:3px 8px; border-radius:99px }
+.proc-demo-state i { width:5px; height:5px; background:currentColor; border-radius:50% }
+.proc-ask { font-size:12px; color:var(--dim); gap:5px; min-height:35px }
+.proc-ask:hover { color:var(--accent-ink) }
+.proc-ask svg { width:15px; height:15px }
+.proc-ask b { display:grid; place-items:center; padding:0 5px; height:18px; line-height:18px; border-radius:6px; font-size:11px; font-weight:550; color:var(--accent-ink); background:var(--accent-weak) }
+.proc-inside { padding:12px 16px; overflow:auto; overscroll-behavior:contain; height:var(--sample-height,190px); scrollbar-width:thin; font-size:13px }
+.proc-look :focus-visible { outline:1px solid var(--accent); outline-offset:1px }
+.proc-inside:focus-visible { outline-offset:-1px }
+.proc-inside .turn-process,.proc-inside .process-commentary,.proc-inside .process-timeline,.proc-inside .turn-process-controls { margin:0 }
+.proc-inside .turn-process-controls { min-height:0 }
+.proc-inside .dsh-process .turn-process-controls>*{ padding:0 0 8px; min-height:0; height:29px; font-size:12.5px; margin:0 0 8px }
+.proc-inside .dsh-process .turn-process-controls .turn-process-head { padding-right:13px }
+.proc-inside .dsh-process .turn-process-controls:has(.qa-badge)::after { height:29px; margin-bottom:8px }
+.proc-inside .process-timeline { gap:4px }
+.proc-inside .process-timeline .prose,.proc-inside .process-timeline .prose p { font-size:13px; line-height:1.65; margin:0; padding:0 }
+.proc-inside .process-commentary .prose { color:var(--text) }
+.proc-inside .qa-step summary,.proc-inside .dsh-activity>summary { font-size:12.5px; line-height:20px; min-height:24px; gap:6px; width:fit-content }
+.proc-inside .qa-step .qa-step-preview { font-size:12px }
+.proc-inside .qa-step .qa-excerpt { font-size:12.5px; padding:7px 11px; margin:6px 0 4px 14px }
+.proc-inside .qa-excerpt li,.proc-inside .qa-reply b { font-size:12px }
+.proc-inside .claude-thought-count { font-size:11px }
+.proc-inside .dsh-activity-icon,.proc-inside .qa-step-icon { width:16px; height:16px }
+.proc-inside .dsh-activity-icon svg,.proc-inside .qa-step-icon svg { width:14px; height:14px }
+.proc-inside .proc-result { font-size:13px; line-height:1.65; margin:8px 0 0 }
+.proc-inside .turn-process:not(.dsh-process) .turn-process-head { font-size:12.5px; min-height:32px }
+.proc-inside .turn-process:not(.dsh-process) .process-timeline { padding:3px 0 0 11px; margin:1px 0 4px 5px }
+.proc-inside .turn-process:not(.dsh-process) :is(.process-reasoning summary,.tool-h,.tool-group-h) { min-height:24px; font-size:12.5px }
+.proc-pref.header-menu-item { width:100%; padding:8px 0 0; min-height:53px; gap:10px }
+.proc-pref.header-menu-item:hover { background:transparent }
+.proc-pref.header-menu-item>span>b { font-size:14px; font-weight:500 }
+.proc-pref.header-menu-item>span>small { font-size:12px; line-height:1.5; color:var(--dim); margin-top:4px }
+.proc-pref.header-menu-item>span.header-menu-switch { width:38px; height:23px; border:none; align-self:center }
+.proc-pref.header-menu-item>span.header-menu-switch::after { background:#fff; top:3px; left:3px; width:17px; height:17px }
+.proc-pref.header-menu-item[aria-checked=true] .header-menu-switch { background:var(--accent) }
+.proc-pref.header-menu-item[aria-checked=true] .header-menu-switch::after { transform:translateX(15px) }
+@media(max-width:600px) { .proc-look { padding:13px 13px 14px } }
+@container demo (max-width:395px) {
+ .proc-choice h3 { font-size:14px }
+ .proc-tabs button { min-width:54px; padding:2px 10px; font-size:13px }
+ .proc-note { font-size:12px }
+ .proc-pref.header-menu-item>span>b { font-size:13px }
+ .proc-pref.header-menu-item>span>small { font-size:11px }
+ .proc-demo-head { padding:0 12px; gap:12px; height:40px }
+ .proc-inside { padding:11px 12px }
+ .proc-inside .turn-process:not(.dsh-process) .turn-process-label { white-space:nowrap }
+ .proc-inside .turn-process:not(.dsh-process) .turn-process-head { gap:4px }
+}
+@container demo (max-width:255px) {.proc-ask span { display:none }.proc-tabs button { min-width:47px; padding:2px 6px }.proc-inside .turn-process:not(.dsh-process) .turn-process-count { font-size:10px }}
+.proc-look[data-density=compact] .proc-sample { margin:9px 0 6px }
+.proc-look[data-density=tight] { padding:9px 11px }
+.proc-look[data-density=tight] .proc-note { display:none }
+.proc-look[data-density=tight] .proc-demo-head { height:33px }
+.proc-look[data-density=tight] .proc-sample { margin:8px 0 3px }
+.proc-look[data-density=tight] .proc-pref.header-menu-item { min-height:44px; padding-top:4px }
+.proc-look[data-density=tight] .proc-pref.header-menu-item small { margin-top:2px }
+
+.proc-inside .turn-process:not(.dsh-process) .process-timeline { gap:2px; padding-top:0; margin-bottom:1px }
+.proc-inside .turn-process:not(.dsh-process) .turn-process-head,.proc-inside .turn-process:not(.dsh-process) .qa-badge { min-height:28px; height:28px; padding-block:0 }
+.proc-inside .turn-process:not(.dsh-process) :is(.process-reasoning,.tool-group) { margin:0 }
+.proc-inside .turn-process:not(.dsh-process) :is(.process-reasoning>summary,.tool-group-h,.process-commentary) { min-height:24px; padding:1px 6px; line-height:20px }
+.proc-inside .turn-process:not(.dsh-process) .process-reasoning-body { padding-block:0 }
+.proc-inside .turn-process:not(.dsh-process) .qa-step { padding-left:5px }
+.proc-inside .turn-process:not(.dsh-process) .proc-result { margin-top:5px }
+.proc-look[data-density=full] .proc-inside .dsh-process .process-timeline { gap:8px }
+.proc-look[data-density=full] .proc-inside .dsh-process .dsh-activity>summary,.proc-look[data-density=full] .proc-inside .dsh-process .qa-step>summary { min-height:27px; font-size:13px }
+.proc-look[data-density=full] .proc-inside .dsh-process+.proc-result { margin-top:11px }
+.proc-look[data-density=full] .proc-inside .dsh-process .qa-step-preview { font-size:12.5px }
+.proc-look[data-density=full] .proc-inside .dsh-process .turn-process-controls>*{ margin-bottom:11px }
+.proc-look[data-density=full] .proc-inside .dsh-process .turn-process-controls:has(.qa-badge)::after { margin-bottom:11px }
+
+.proc-look[data-density=tight] .proc-inside { padding-block:7px }
+.proc-look[data-density=tight] .proc-inside .dsh-process .process-timeline { gap:2px }
+.proc-look[data-density=tight] .proc-inside .dsh-process .turn-process-controls:has(.qa-badge)::after,
+.proc-look[data-density=tight] .proc-inside .dsh-process .turn-process-controls>* { height:26px; padding-bottom:5px; margin-bottom:4px }
+.proc-look[data-density=tight] .proc-inside .proc-result { margin-top:3px }

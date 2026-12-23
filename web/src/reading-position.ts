@@ -23,7 +23,10 @@ export interface ReadingPosition extends ReadingBlock {
 
 // The outer media node survives pending -> ready. Anchoring its source <pre>
 // loses the reading position when Mermaid replaces that node with an SVG.
-const READING_BLOCKS = ".prose :is(p,li,pre,table,h1,h2,h3,h4,h5,h6),.mermaid-block,.generated-output,.message-image-frame,.user-bubble,.turn-process-head";
+// A nested scroll moves its paragraphs without changing the transcript layout.
+// Anchor the viewport itself, including when saving/restoring a bookmark.
+const READING_BLOCKS = ":is(.prose :is(p,li,pre,table,h1,h2,h3,h4,h5,h6),.mermaid-block,.generated-output,"
+  + ".message-image-frame,.user-bubble,.turn-process-head,.claude-process-viewport):not(.claude-process-viewport *)";
 
 const readingText = (node: HTMLElement) => (node.textContent ?? "").trimStart().slice(0, 160);
 const messageIds = (answer: HTMLElement) =>

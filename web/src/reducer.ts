@@ -636,7 +636,7 @@ export type Action =
   | { type: "history_browse_newer_settled"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number; pageKey: string }
   | { type: "history_browse_newer_unavailable"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number }
   | { type: "history_browse_page_failed"; sid: string; scopeKey: string; revision: string; generation?: string | null; viewId: string; windowEpoch: number; before: string }
-  | { type: "history_browse_detail_requested"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; before?: string | null; archiveTurn?: Turn }
+  | { type: "history_browse_detail_requested"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; before?: string | null; archiveTurn?: Turn; autoLoad?: boolean }
   | { type: "history_browse_detail"; sid: string; scopeKey: string; revision: string; viewId: string; windowEpoch: number; turnId: string; events: ServerEvent[]; error?: string | null; resetRequired?: boolean; before?: string | null; hasMore?: boolean; oldestCursor?: string | null; hasNewer?: boolean; newerCursor?: string | null }
   | { type: "history_detail_reset_requested"; context: HistoryDetailRequestContext }
   | { type: "history_detail_cancelled"; context: HistoryDetailRequestContext }
@@ -3423,7 +3423,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         browse, action.turnId, true, {
           expectedScopeKey: action.scopeKey,
           expectedViewId: action.viewId,
-        }, action.before == null ? true : undefined, null, {
+        }, action.before == null ? action.autoLoad ?? true : undefined, null, {
           before: action.before ?? null,
           direction: action.before == null
             ? "initial"

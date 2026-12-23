@@ -18,8 +18,8 @@ export function SessionMessageToolStatus({ message, pending }: {
   </span>;
 }
 
-export function SessionMessageToolDetails({ block, message, sessionLink, onOpenSession }: {
-  block: ToolBlock; message: SessionMessageTool;
+export function SessionMessageToolDetails({ block, message, sessionLink, onOpenSession, showRaw = true }: {
+  block: ToolBlock; message: SessionMessageTool; showRaw?: boolean;
 } & SessionMessageNavigation) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const target = sessionLink?.(message.threadId);
@@ -59,7 +59,7 @@ export function SessionMessageToolDetails({ block, message, sessionLink, onOpenS
         <div>{message.message}</div>
       </div>
     </>}
-    <RawToolData label="原始参数" value={block.input} />
+    {showRaw && <RawToolData label="原始参数" value={block.input} />}
     {output && <RawToolData label="原始输出" value={output + (block.result?.truncated ? "\n…（输出已截断）" : "")} />}
   </div>;
 }

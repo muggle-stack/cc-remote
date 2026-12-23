@@ -43,7 +43,8 @@ import {
 import type { QueryAcceptanceResult } from "./outbox";
 import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-recovery";
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
-import { DshKeepReplies } from "./dsh-reply-context";
+import { ProcessAppearance } from "./process-appearance";
+import { ClaudeQuestionHistory } from "./components/ClaudeQuestionHistory";
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
 import { MANUAL_UNREAD_STORAGE } from "./manual-unread-storage";
 import type { ViewerPage } from "./remote-viewer";
@@ -819,7 +820,13 @@ export default function App() {
     },
   ));
   const historyDetailResetAttemptsRef = useRef(new Set<string>());
+  // A revision rejection echoes the *old* revision. Only a new summary can
+  // authorize another detail read. Drop these intents on view/transport change.
+  const claudeDetailRefreshes = useRef(new Map<string, {
+    revision: string; generation: string | null; retryRevision?: string;
+  }>());
   const clearHistoryDetailRequests = useCallback(() => {
+    claudeDetailRefreshes.current.clear();
     for (const context of historyDetailRequestsRef.current.clear()) {
       dispatch({ type: "history_detail_cancelled", context });
     }
@@ -1570,8 +1577,14 @@ export default function App() {
   // later user/message id. Prove overlap by a displayed canonical identity.
   const archiveAnchor = rt.turns.find(turn => turn.prompt || turn.imageRefs?.length
     || turn.files?.length || turn.detailReasons?.includes("image_deferred")) ?? rt.turns[0];
+  // The question browser shares the rail's paged summary archive. Opening
+  // it must not enable the rail or read the detail of every turn.
+  const questionScope = focusedSid && focusedEngine === "claude" && !state.newChat && appearance.questionHeader
+    ? JSON.stringify([pinAccount, activeScopeKey, focusedSid]) : null;
+  const [questionArchive, requestQuestionArchive] = useState<string | null>(null);
+  const readingQuestions = !!questionScope && questionArchive === questionScope;
   const navigationArchive = useNavigationArchive(
-    appearance.turnNavigation ? turnNavigationSource : null,
+    appearance.turnNavigation || readingQuestions ? turnNavigationSource : null,
     rt.historyHeadKnown ? archiveAnchor?.historyTurnId ?? archiveAnchor?.id ?? null : null,
     rt.turns, rt.historyHeadTurns, historyPageCacheRef.current, readNavigationArchive,
     archiveSupported && state.connState === "connected" && state.wrapperOnline && !baseHistoryView.recovering,
@@ -1609,6 +1622,8 @@ export default function App() {
     ? pendingCodexToolReplay(rt.turns, rt.historyNewestId) : undefined;
   const chatTurns = useMemo(() => verifyingReplay && historyView.turns.at(-1)?.id === verifyingReplay
     ? historyView.turns.slice(0, -1) : historyView.turns, [historyView.turns, verifyingReplay]);
+  const chatTurnsRef = useRef(chatTurns);
+  chatTurnsRef.current = chatTurns;
   const chatReadingMemory = useChatReadingMemory(
     activeScopeKey, focusedSid, rt, state.historyBrowse, dispatch,
     !state.newChat && !isHistoryRecoveryPending(state.historyRecovery, focusedSid), authed,
@@ -3744,6 +3759,45 @@ export default function App() {
               }
             };
             if (msg.authoritative === false) {
+              if (engineRef.current === "claude" && !msg.reset_required
+                  && msg.error === "会话历史已更新，请重新展开该轮") {
+                recoverableReads.complete(retryKey);
+                const current = stateRef.current;
+                const runtime = current.runtimes[msg.session_id];
+                const active = activeDetailTargets(detailTargets);
+                if (!active.length || runtime?.historyInvalidated
+                    || runtime?.historyRevision !== msg.revision) return;
+                const key = [msg.session_id, msg.turn_id].join("\u0000");
+                const watchdog = "claude-summary\u0000" + key;
+                const refreshes = claudeDetailRefreshes.current;
+                const previous = refreshes.get(key);
+                if (previous?.retryRevision === msg.revision) {
+                  // The replacement raced another change. Let the user retry.
+                  recoverableReads.complete(watchdog);
+                  refreshes.delete(key);
+                  releaseDetailFailure(active);
+                  return;
+                }
+                if (previous?.revision === msg.revision) return;
+                const refresh = { revision: msg.revision, generation: runtime.historyGeneration ?? null };
+                refreshes.set(key, refresh);
+                // The navigation archive can be much deeper than the hot
+                // runtime. Include the requested row and allow for new turns
+                // without replaying a cursor from the old snapshot.
+                const rows = chatTurnsRef.current;
+                const index = rows.findLastIndex(turn => canonicalTurnId(turn) === msg.turn_id);
+                const distance = index < 0 ? runtime.turns.length : rows.length - index;
+                const limit = Math.min(200, Math.max(HISTORY_INITIAL_PAGE, distance) + HISTORY_MORE_PAGE);
+                requestHistory(msg.session_id, undefined, limit, runtime.historyGeneration);
+                recoverableReads.complete(watchdog);
+                recoverableReads.retry(watchdog, () => {
+                  recoverableReads.complete(watchdog);
+                  if (cancelled || refreshes.get(key) !== refresh) return;
+                  refreshes.delete(key);
+                  releaseDetailFailure(activeDetailTargets(active));
+                }, HISTORY_REQUEST_TIMEOUT_MS);
+                return;
+              }
               if (msg.reset_required) {
                 recoverableReads.complete(retryKey);
                 const resetKey = [
@@ -3874,6 +3928,10 @@ export default function App() {
               return;
             } else {
               recoverableReads.complete(retryKey);
+              const key = [msg.session_id, msg.turn_id].join("\u0000");
+              if (claudeDetailRefreshes.current.delete(key)) {
+                recoverableReads.complete("claude-summary\u0000" + key);
+              }
             }
             let runtimeTarget = false;
             for (const detailTarget of detailTargets) {
@@ -4541,6 +4599,20 @@ export default function App() {
             dispatch({ type: "event", event: {
               ...msg, sessions: normalizedListedSessions,
             }, ownership });
+          } else if (msg.type === "history" && !msg.before && msg.turns && !msg.reset
+              && msg.authoritative !== false && claudeDetailRefreshes.current.size
+              && msg.session_id === stateRef.current.focusedSid) {
+            const turns = msg.turns.map(turn => {
+              const key = [msg.session_id, turn.id].join("\u0000");
+              const pending = claudeDetailRefreshes.current.get(key);
+              if (!pending || pending.revision === msg.revision || pending.retryRevision
+                  || pending.generation !== (msg.generation ?? null)) return turn;
+              // Only restore a turn present in the authoritative replacement.
+              // ProcessTimeline requests page one once the reducer accepts it.
+              pending.retryRevision = msg.revision;
+              return { ...turn, detailRestoreOpen: true };
+            });
+            dispatch({ type: "event", event: { ...msg, turns }, ownership });
           } else {
             dispatch({ type: "event", event: msg, ownership });
           }
@@ -5230,6 +5302,7 @@ export default function App() {
   }, [authed, focusedSid, rt.perm, rt.collaborationMode, rt.control,
     rt.external, rt.dsh?.permissions, rt.antigravity?.options, focusedEngine, setPerm]);
 
+  const compactClaudeHistory = focusedEngine === "claude" && appearance.processAppearance.claudeStyle === "grouped";
   const requestHistoryTurnDetail = useCallback((
     displayTurnId: string, before?: string | null,
     autoLoad = false,
@@ -5297,6 +5370,9 @@ export default function App() {
         turnId,
         before,
         archiveTurn,
+        // Only the expanded response knows whether it needs more of the
+        // native turn. Do not start a second, view-wide read loop.
+        autoLoad: compactClaudeHistory ? autoLoad : undefined,
       });
     } else {
       dispatch({
@@ -5305,7 +5381,7 @@ export default function App() {
       });
     }
     return true;
-  }, [focusedEngine, historyPageScopeFor, space]);
+  }, [compactClaudeHistory, focusedEngine, historyPageScopeFor, space]);
   const loadHistoryTurnDetail = useCallback((
     displayTurnId: string, before?: string | null,
     autoLoad = false,
@@ -7236,7 +7312,7 @@ export default function App() {
         ? visibleParentSid ?? null : null}
       ws={activeDeviceOnline ? wsRef.current : null}>
     <RemoteViewerContext.Provider value={visibleParentSid ? openViewerLink : null}>
-    <DshKeepReplies value={appearance.keepReplies}>
+    <ProcessAppearance value={appearance.processAppearance}>
     <SidebarShell controller={sidebar} panelOpen={visibleRightPanel !== null && !panelExpanded && !(visibleRightPanel === "btw" && btwExpanded)}>
       <SidebarState controller={sidebar}>{sidebarOpen => <Suspense fallback={null}><SessionsSidebar maintenance={appUpdates.maintenance}
         open={sidebarOpen}
@@ -7367,6 +7443,7 @@ export default function App() {
       /></Suspense>}
       <section className={`pane ${space}-pane`}>
         <header className={`c-head ${space}-head${focusedDshPresetName ? " has-dsh-mode" : ""}`}>
+          <div className={questionScope ? "qa-heading" : "header-primary"}>
           <div className="titlewrap">
             <div className="ttl">
               <SidebarState controller={sidebar}>{sidebarOpen => <SidebarToggle className="surface-head-title" open={sidebarOpen} onOpenChange={setSidebarOpen}>
@@ -7395,6 +7472,20 @@ export default function App() {
             onDismissNotice={(noticeId) => {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
+          </div>
+          {questionScope && <ClaudeQuestionHistory key={questionScope} turns={chatTurns}
+            blocked={!!rightPanelKey}
+            pending={readingQuestions && !completeTurns && !!turnNavigationSource && archiveSupported
+              && state.connState === "connected" && state.wrapperOnline && !!archiveAnchor && rt.historyHeadKnown}
+            partial={historyView.hasMore || historyView.hasNewer}
+            failed={navigationArchive.failed}
+            onLayoutChange={() => pinnedChatRef.current?.prepareLayoutChange()}
+            onRead={() => {
+              if (historyView.hasMore || historyView.hasNewer || !rt.historyHeadKnown) requestQuestionArchive(questionScope);
+              if (navigationArchive.failed) navigationArchive.retry();
+            }}
+            onJump={entry => pinnedChatRef.current?.revealTurn(entry.turnId, entry.key) ?? false}
+          />}
           <SessionStatus state={sessionOpenError ? "resume-failed"
             : dshConnectionError ? "reconnecting" : effectiveState}
             backgroundCount={focusedEngine === "claude" ? rt.backgroundProcesses.length : 0}
@@ -8459,7 +8550,7 @@ export default function App() {
         }}
         onClose={() => setDeviceSheetOpen(false)} />
     </SidebarShell>
-    </DshKeepReplies>
+    </ProcessAppearance>
     </RemoteViewerContext.Provider>
     </AgentSettingsProvider>
     </ViewerPagesProvider>

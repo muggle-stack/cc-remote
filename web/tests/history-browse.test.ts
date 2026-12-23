@@ -19,6 +19,7 @@ import {
   mergeInitialHistory,
 } from "../src/history-merge.ts";
 import { protectedHistoryTurnIds } from "../src/history-selection-guard.ts";
+import { claudeProcessPages } from "../src/claude-process-pages.ts";
 import {
   nextActiveDetailRequest,
   installTurnDetailProjectionPage,
@@ -998,6 +999,28 @@ assert.equal(cappedDetailTurn.detailAutoLoad, false,
   "the memory cap stops automatic full-turn pagination");
 assert.equal(cappedDetailTurn.detailHasMore, true,
   "stopping automatic pagination must retain the manual older-page cursor");
+
+const middle = installAuthoritativeTurnDetailPage(turn("middle"), capped.detail!, {
+  hasMore: true, oldestCursor: "cap-oldest", hasNewer: true, newerCursor: "cap-newest",
+}, capped.projection);
+assert.deepEqual(claudeProcessPages(middle, undefined, capped.projection.blocks),
+  { older: "cap-oldest", newer: "cap-newest", automatic: undefined },
+  "a bounded Claude view accepts both scroll directions without fetching the evicted page again");
+assert.equal(claudeProcessPages(cappedDetailTurn, undefined, returnedToNewer.projection.blocks).automatic,
+  undefined, "returning to the latest page must not bounce back to the older window");
+const ordinary = { ...cappedDetailTurn, detailProjection: { ...returnedToNewer.projection, capped: false } };
+assert.equal(claudeProcessPages(ordinary, undefined, ordinary.detailProjection.blocks).automatic, "older");
+assert.deepEqual(claudeProcessPages(ordinary, { id: "new-1", background: true, itemCount: 3 },
+  ordinary.detailProjection.blocks), {}, "a complete continuation does not inherit its parent's cursor");
+const largeWindow = { ...ordinary, detailProjection: { ...ordinary.detailProjection,
+  segments: [{ ...ordinary.detailProjection.segments[0], encodedChars: 8 * 1024 * 1024 }] } };
+assert.equal(claudeProcessPages(largeWindow, undefined, largeWindow.detailProjection.blocks).automatic,
+  undefined, "large payloads switch to scrolling even when the row count is small");
+assert.equal(claudeProcessPages(middle, undefined, []).stalled, "cap-oldest",
+  "a missing segment must not move a capped window back and forth on its own");
+assert.equal(claudeProcessPages({ ...ordinary, detailOldestCursor: "cap-newest" },
+  undefined, ordinary.detailProjection.blocks).stalled, "cap-newest",
+  "a repeated page cursor must not trigger an automatic read loop");
 
 const loading = markBrowseDetailLoading(
   overlap, "native-2", true, {

@@ -4,7 +4,7 @@ import {
   type ThemeChoice, type ThemeEngine,
 } from "./themes";
 import { APPEARANCE_STORAGE_KEY, appearanceColors, appearanceVariables, readAppearancePreferences,
-  saveAppearanceChange, type AppearanceChange, type AppearanceLook, type SessionLayout } from "./appearance";
+  saveAppearanceChange, type AppearanceChange, type AppearanceLook, type ProcessStyle, type SessionLayout } from "./appearance";
 
 function browserStorage(): Storage | undefined {
   try { return typeof window === "undefined" ? undefined : window.localStorage; }
@@ -71,9 +71,15 @@ export function useTheme(engine: ThemeEngine) {
   const selectSessionLayout = useCallback((next: SessionLayout) => changeAppearance({ sessionLayout: next }), [changeAppearance]);
   const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
   const setTurnNavigation = useCallback((turnNavigation: boolean) => changeAppearance({ turnNavigation }), [changeAppearance]);
+  const selectProcessStyle = useCallback((processStyle: ProcessStyle) => changeAppearance({ processStyle }), [changeAppearance]);
+  const questionHeader = preferences.claude?.questionHeader ?? true;
+  const setQuestionHeader = useCallback((questionHeader: boolean) => changeAppearance({ questionHeader }), [changeAppearance]);
+  const claudeStyle = preferences.claude?.processStyle ?? "classic";
+  const keepReplies = preferences.dsh?.keepReplies ?? false;
+  const processAppearance = useMemo(() => ({ claudeStyle, keepReplies }), [claudeStyle, keepReplies]);
   const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
   return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
-    keepReplies: preferences.dsh?.keepReplies ?? false, setKeepReplies,
+    processAppearance, selectProcessStyle, setKeepReplies, questionHeader, setQuestionHeader,
     selectSessionLayout, snowEffect: preferences.snowEffect ?? false, setSnowEffect,
     turnNavigation: preferences.turnNavigation ?? false, setTurnNavigation };
 }

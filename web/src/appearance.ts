@@ -2,6 +2,7 @@ import { readThemePreferences, themePalette, type PaletteId, type ThemeEngine, t
 
 export type AppearanceMode = "system" | ThemeMode;
 export type AppearanceFont = "system" | "sans" | "serif";
+export type ProcessStyle = "classic" | "grouped";
 export type SessionLayout = "comfortable" | "compact";
 export interface AppearanceColors { accent: string; background: string; foreground: string }
 export interface AppearanceLook extends Partial<AppearanceColors> {
@@ -14,6 +15,8 @@ export interface EngineAppearance {
   dark: AppearanceLook;
   sessionLayout?: SessionLayout;
   keepReplies?: boolean;
+  processStyle?: ProcessStyle;
+  questionHeader?: boolean;
 }
 export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance>> & {
   snowEffect?: boolean;
@@ -21,6 +24,8 @@ export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance
 };
 export type AppearanceChange = { mode: AppearanceMode }
   | { keepReplies: boolean }
+  | { processStyle: ProcessStyle }
+  | { questionHeader: boolean }
   | { sessionLayout: SessionLayout }
   | { snowEffect: boolean }
   | { turnNavigation: boolean }
@@ -102,6 +107,10 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
     if (raw.sessionLayout === "comfortable" || raw.sessionLayout === "compact") {
       next[engine].sessionLayout = raw.sessionLayout;
     }
+    if (engine === "claude" && typeof raw.questionHeader === "boolean") next[engine].questionHeader = raw.questionHeader;
+    if (engine === "claude" && (raw.processStyle === "classic" || raw.processStyle === "grouped")) {
+      next[engine].processStyle = raw.processStyle;
+    }
     if (engine === "dsh" && typeof raw.keepReplies === "boolean") next[engine].keepReplies = raw.keepReplies;
   }
   return next;
@@ -118,6 +127,8 @@ export function saveAppearanceChange(storage: Pick<Storage, "getItem" | "setItem
     if ("turnNavigation" in change) return { ...source, turnNavigation: change.turnNavigation };
     const previous = source[engine] ?? { mode: "system", light: {}, dark: {} };
     const edited: EngineAppearance = "mode" in change ? { ...previous, mode: change.mode }
+      : "questionHeader" in change ? { ...previous, questionHeader: change.questionHeader }
+      : "processStyle" in change ? { ...previous, processStyle: change.processStyle }
       : "keepReplies" in change ? { ...previous, keepReplies: change.keepReplies }
       : "sessionLayout" in change ? { ...previous, sessionLayout: change.sessionLayout }
       : { ...previous, [change.target]: sanitizeLook("replace" in change ? change.replace
