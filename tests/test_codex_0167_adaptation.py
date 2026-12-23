@@ -254,6 +254,81 @@ def test_provider_mismatch_never_bootstraps_a_replacement_thread(tmp_path, monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("native_message", [
+    "thread old-thread already has an active writer",
+    "thread already has an active writer",
+])
+def test_codex_switch_can_browse_while_another_server_owns_the_writer(
+    tmp_path, monkeypatch, native_message,
+):
+    async def run():
+        machine, transport = _machine(tmp_path)
+        monkeypatch.setattr(machine, "_codex_resume_cwd_for_wire", lambda _sid: str(tmp_path))
+        machine._resolve_codex_profile_model = AsyncMock(return_value=(None, []))
+        connect = AsyncMock(side_effect=CodexAppServerError({
+            "code": -32600, "message": native_message, "data": {"message": "private diagnostic"},
+        }))
+        disconnect = AsyncMock()
+        monkeypatch.setattr(CodexHandle, "connect", connect)
+        monkeypatch.setattr(CodexHandle, "disconnect", disconnect)
+        sid = "stack@old-thread"
+        rollout = tmp_path / "desktop.jsonl"
+        rollout.write_text(
+            '{"type":"event_msg","payload":{"type":"task_started","turn_id":"desktop"}}\n')
+        monkeypatch.setattr(
+            machine, "_codex_rollout_for_wire", lambda key: str(rollout) if key == sid else None)
+        for attempt in range(2):
+            snapshot, focus = await machine._handle_switch_session(SwitchSession(
+                session_id=sid, engine="codex", client_id="browser", cmd_id=f"open-{attempt}",
+            ))
+            assert snapshot.sid == snapshot.cc_session_id == focus.session_id == sid
+            assert snapshot.to == focus.to == "browser"
+            assert snapshot.cwd == focus.cwd == str(tmp_path)
+            assert snapshot.control.write_state == "read_only"
+            assert snapshot.control.control_mode == "remote"
+            assert not snapshot.control.can_takeover and not snapshot.control.terminal_attached
+            assert "其他 Codex 客户端" in snapshot.control.reason
+            assert "private diagnostic" not in str(transport.sent)
+            assert snapshot.control.revision == attempt
+            assert transport.sent[-2:] == [snapshot, focus]
+            assert not machine.sessions
+            assert machine.focused_sid == sid
+            assert set(machine._watch[sid]["active_external_turns"]) == {"desktop"}
+            assert machine._watch[sid]["external"] is True
+        assert connect.await_count == disconnect.await_count == 2
+        assert all(call.kwargs["resume_id"] == "old-thread" for call in connect.await_args_list)
+
+        # An error about a different thread must stay an ordinary request-scoped failure.
+        connect.side_effect = CodexAppServerError({
+            "code": -32600, "message": "thread other-thread already has an active writer",
+        })
+        failure = await machine._handle_switch_session(SwitchSession(
+            session_id=sid, engine="codex", client_id="browser", cmd_id="unrelated",
+        ))
+        assert isinstance(failure, Error) and failure.request_id == "unrelated"
+        assert failure.code == "cc_crash"
+
+        # After the client releases the writer, the next switch must bind the
+        # original thread and supersede its read-only projection.
+        async def resume(handle, *, resume_id, **_kwargs):
+            assert resume_id == "old-thread"
+            handle.thread_id = resume_id
+
+        monkeypatch.setattr(CodexHandle, "connect", resume)
+        for name in ("_watch_session", "_prime_codex_ownership", "_recover_codex_owned_turn",
+                     "_resolve_codex_session_effort", "_stamp_codex_daemon_epoch", "_load_history"):
+            monkeypatch.setattr(machine, name, AsyncMock(return_value=None))
+        restored = await machine._handle_switch_session(SwitchSession(
+            session_id=sid, engine="codex", client_id="browser", cmd_id="retry",
+        ))
+        assert restored[0].cc_session_id == sid
+        assert restored[0].control.write_state == "writable"
+        assert restored[0].control.revision > snapshot.control.revision
+        assert list(machine.sessions) == [sid]
+
+    asyncio.run(run())
+
+
 def test_failed_codex_switch_replies_to_the_exact_request(tmp_path, monkeypatch):
     async def run():
         machine, transport = _machine(tmp_path)

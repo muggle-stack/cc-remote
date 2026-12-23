@@ -2979,6 +2979,102 @@ test("running Codex shows progress before its current turn binding is restored",
   await expect(working).toHaveCount(0);
 });
 
+test("turn regressions keep Codex history and drafts usable during a native writer conflict", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "no-preference" });
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    codex: { processStyle: "grouped" },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent";
+  const generation = "layout-generation";
+  const previous = { id: "previous-turn", prompt: "核对历史记录", done: true, blocks: [] };
+  // A completed turn triggers a history refresh. Serve the same latest
+  // snapshot on demand as the one pushed by the simulated desktop.
+  let history: PanelRelayEvent<Extract<ServerEvent, { type: "history" }>> = {
+    type: "history", sid, session_id: sid, revision: "layout-history", generation,
+    detail: "summary", events: [], turns: [previous], has_more: false,
+  };
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, deferParentState: true, historyReply: () => history,
+  });
+  const switches = () => relay.commands.filter(frame => frame.type === "switch_session" && frame.session_id === sid);
+  const snapshot = (locked: boolean) => relay.emit({
+    type: "snapshot", sid, cc_session_id: sid, state: "idle", cwd: "/tmp/layout", generation, tail_text: "",
+    control: {
+      type: "session_control", v: PROTOCOL_VERSION, ts: 1, generation, revision: locked ? 0 : 1,
+      control_mode: locked ? "remote" : "codex_shared", write_state: locked ? "read_only" : "writable",
+      terminal_attached: false, can_takeover: false,
+      reason: locked ? "其他 Codex 客户端占用中。请等任务完成，退出该客户端后重试。" : null,
+    },
+  });
+  await page.goto("/");
+  await expect.poll(() => switches().length).toBeGreaterThan(0);
+  const composer = page.locator(".composer");
+  const input = composer.locator("textarea");
+  const send = composer.getByRole("button", { name: "发送", exact: true });
+  await input.fill("保留这条草稿");
+  snapshot(true);
+  await expect(page.getByRole("status", { name: "会话状态：只读" })).toBeVisible();
+  await expect(page.locator(".hstat-label")).toBeVisible();
+  await expect(page.getByText("核对历史记录", { exact: true })).toBeVisible();
+  await expect(composer).toContainText("其他 Codex 客户端");
+  await expect(composer).not.toContainText("恢复失败");
+  await expect(composer).not.toContainText("模型读取中");
+  await expect(input).toHaveValue("保留这条草稿");
+  await expect(send).toBeDisabled();
+  await input.fill("修改后的草稿");
+  await page.screenshot({ path: info.outputPath("codex-writer.png"), scale: "css", animations: "disabled" });
+  await input.press("Enter");
+  const mirror = (step: number) => {
+    const done = step === 3;
+    history = {
+      type: "history", sid, session_id: sid, revision: "layout-history", generation,
+      detail: "summary", authoritative: true, external: true, in_progress: !done,
+      events: [], has_more: false, newest_id: "native-turn", build_seq: step, live_seq: null,
+      turns: [previous,
+        { id: "native-turn", prompt: "检查桌面端同步", done, detailLoaded: false,
+          processDetailState: "present", detailEventCount: step + 1, blocks: [
+            { kind: "text", message_id: "progress", channel: "commentary", text: "先检查工作目录。", done: true },
+            ...step >= 2 ? [{ kind: "tool" as const, message_id: "command", tool_use_id: "command",
+              category: "command" as const, tool: "shell", input: { command: "pwd" }, done }] : [],
+            ...done ? [{ kind: "text" as const, message_id: "answer", channel: "final" as const,
+              text: "桌面端执行完毕。", done: true }] : [],
+          ] }],
+    };
+    relay.emit(history);
+  };
+  mirror(1);
+  const native = page.locator('[data-turn-id="native-turn"]');
+  await expect(native).toContainText("先检查工作目录。");
+  await expect(page.getByRole("status", { name: "会话状态：运行" })).toBeVisible();
+  const grouped = await native.locator(".codex-process").count() > 0;
+  await expect(page.locator(".hstat-label")).toBeVisible({ visible: !grouped || page.viewportSize()!.width > 640 });
+  const spark = native.locator(".turn-working svg path").first();
+  await expect(spark).toBeVisible();
+  const frame = await spark.getAttribute("transform");
+  await expect.poll(() => spark.getAttribute("transform")).not.toBe(frame);
+  mirror(2);
+  await expect(native).toContainText(grouped ? "正在运行命令" : "正在调用 1 个工具");
+  await expect(page.locator(".turn-working")).toHaveCount(1);
+  await expect(input).toHaveValue("修改后的草稿");
+  await expect(send).toBeDisabled();
+  await page.screenshot({ path: info.outputPath("codex-mirror.png"), scale: "css" });
+  mirror(3);
+  await expect(native).toContainText("桌面端执行完毕。");
+  await expect(page.locator(".turn-working")).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "会话状态：只读" })).toBeVisible();
+  await expect(send).toBeDisabled();
+  expect(relay.commands.filter(frame => ["interrupt", "steer", "query", "takeover"].includes(frame.type))).toEqual([]);
+  const count = switches().length;
+  await composer.getByRole("button", { name: "重试连接" }).click();
+  await expect.poll(() => switches().length).toBeGreaterThan(count);
+  await expect(send).toBeDisabled();
+  snapshot(false);
+  await expect(composer.getByText("重试连接")).toHaveCount(0);
+  await expect(input).toHaveValue("修改后的草稿");
+  await expect(send).toBeEnabled();
+  expect(relay.commands.filter(frame => frame.type === "query" || frame.type === "takeover")).toEqual([]);
+});
+
 test("turn regressions report failed Codex resume and retry the same session", async ({ page }) => {
   const sid = "layout-parent";
   const relay = await mockRightPanelRelay(page, {

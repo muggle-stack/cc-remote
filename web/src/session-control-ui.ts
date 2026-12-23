@@ -37,6 +37,11 @@ export function sessionControlNeedsCwd(control?: SessionControl | null): boolean
     && control.reason?.startsWith("原工作目录暂不可用") === true;
 }
 
+export function sessionControlHasOtherWriter(control?: SessionControl | null): boolean {
+  return control?.control_mode === "remote" && control.write_state === "read_only"
+    && !control.can_takeover && control.reason?.startsWith("其他 Codex 客户端占用") === true;
+}
+
 function writeLabel(control: SessionControl, disconnected: boolean): string {
   if (disconnected) return "等待恢复";
   if (control.control_mode === "external_cli"
@@ -180,6 +185,13 @@ export function presentSessionControl(control: SessionControl): ControlPresentat
         terminal: "Codex App 使用中",
       };
     case "remote":
+      if (sessionControlHasOtherWriter(control)) {
+        return {
+          ...base, title: "其他 Codex 客户端使用中 · 只读", detail: reason!,
+          placeholder: "当前会话只读，可继续写草稿…",
+          connection: "仅同步会话历史", backend: "等待原客户端释放会话", terminal: "不可接管",
+        };
+      }
       if (locked && control.write_state === "read_only" && control.sid?.startsWith("dsh@") && reason) {
         if (reason.startsWith("DSH 正在同步会话")) {
           return {

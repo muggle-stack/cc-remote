@@ -46,6 +46,7 @@ from cc_remote.wrapper.codex_external import (
     codex_rollout_user_message,
     codex_user_item_text,
     is_codex_account_switch_message,
+    parse_turn_markers,
     visible_codex_user_message,
 )
 from cc_remote.wrapper.sanitize import bounded_text, bounded_tool_input
@@ -635,6 +636,28 @@ def _reverse_jsonl_records(
         if (floor == 0 and not dropping_oversized and carry
                 and len(carry) <= max_record_bytes):
             yield 0, carry
+
+
+def codex_cold_turn_start(
+    path: str, end: int, *, page_bytes: int = 64 * 1024 * 1024,
+) -> tuple[str | None, int]:
+    """Find the last complete lifecycle event, or return a reverse cursor.
+
+    An active desktop turn can outgrow the ordinary watch tail. Overlap by a
+    record so a marker split at a page boundary is decoded on the next pass.
+    """
+    for offset, line in _reverse_jsonl_records(
+        path, end_offset=end, max_scan_bytes=page_bytes + _MAX_HISTORY_REVERSE_RECORD_BYTES + 1,
+    ):
+        if offset + len(line) >= end or b'"event_msg"' not in line:
+            continue
+        if b'"task_' not in line and b'"turn_' not in line:
+            continue
+        markers = parse_turn_markers(line + b"\n")
+        if markers.ordered:
+            kind, turn_id = markers.ordered[-1]
+            return (turn_id if kind == "task_started" else None), 0
+    return None, max(0, end - page_bytes)
 
 
 def _next_jsonl_offset(path: str, offset: int, end_offset: int) -> int:

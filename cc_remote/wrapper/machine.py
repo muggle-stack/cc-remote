@@ -349,6 +349,7 @@ from cc_remote.wrapper.codex_stream import (
     CodexStreamTranslator,
     MIN_PROCESS_DURATION_MS,
     coalesce_codex_live_notifications,
+    codex_cold_turn_start,
     codex_live_user_message,
     codex_rollout_task_bindings,
     codex_history_image_views, codex_session_id, is_turn_terminal,
@@ -481,6 +482,7 @@ from cc_remote.wrapper.transport import WrapperTransport
 
 log = logger("cc_remote.wrapper.machine")
 _CODEX_RESUME_CWD_UNAVAILABLE = "原工作目录暂不可用，恢复后请重新打开会话"
+_CODEX_RESUME_WRITER_BUSY = "其他 Codex 客户端占用中。请等任务完成，退出该客户端后重试。"
 
 CLAUDE_PERMISSION_MODES = frozenset({
     "default", "acceptEdits", "plan", "auto", "bypassPermissions",
@@ -13801,7 +13803,7 @@ class WrapperMachine:
             (
                 tail_active,
                 tail_partial,
-                _tail_marker,
+                tail_marker,
                 tail_terminal,
             ) = (tail_snapshot if tail_snapshot is not None
                  else self._codex_tail_snapshot(path, st.st_size))
@@ -13841,6 +13843,9 @@ class WrapperMachine:
             })
             if active_turns:
                 watch["external_ts"] = time.time()
+            if (tail_marker is None and packed_disk is None
+                    and st.st_size > self.CODEX_TAIL_READ_MAX):
+                watch["cold_turn_cursor"] = st.st_size
             if packed_disk is not None:
                 watch["packed_disk"] = packed_disk
         else:
@@ -14969,6 +14974,10 @@ class WrapperMachine:
             w["pending_wrapper_turns"].clear()
             w.setdefault("terminal_candidates", OrderedDict()).clear()
             tail_active, tail_partial, last_marker, terminal = replacement_tail
+            w.pop("cold_turn_cursor", None)
+            if (last_marker is None and packed_disk is None
+                    and st.st_size > self.CODEX_TAIL_READ_MAX):
+                w["cold_turn_cursor"] = st.st_size
             markers = TurnMarkers(
                 started=frozenset(tail_active),
                 finished=frozenset({terminal.turn_id}) if terminal else frozenset(),
@@ -15045,6 +15054,28 @@ class WrapperMachine:
 
         if data:
             markers = parse_turn_markers(data, w.get("partial", b""))
+        if markers and markers.ordered:
+            w.pop("cold_turn_cursor", None)
+        cursor = w.get("cold_turn_cursor")
+        if (cursor and ownership_scan_complete and (private_holders or holders)
+                and ctx is None and not active and not pending and w["size"] == st.st_size):
+            # A writable FD alone does not imply work. Only recover a cold
+            # external start from the same file, and never advance the live
+            # cursor: subsequent appends still belong to the forward watcher.
+            try:
+                start_id, earlier = await asyncio.to_thread(codex_cold_turn_start, path, cursor)
+                current = os.stat(path)
+            except OSError:
+                pass
+            else:
+                if (self._watch.get(sid) is w and self._ctx_by_sid(sid) is None
+                        and (current.st_dev, current.st_ino) == file_id
+                        and current.st_size >= st.st_size):
+                    w["cold_turn_cursor"] = earlier
+                    if start_id:
+                        self._remember_watch_turn(active, start_id, now)
+                        observed.add(start_id)
+                        external_growth = True
         if markers is not None:
             w["last_growth_at"] = now
             w["partial"] = markers.partial
@@ -31353,8 +31384,17 @@ class WrapperMachine:
                 ctx = await self._spawn(**spawn_kwargs)
             except _SpawnFailure as exc:
                 client = getattr(cmd, "client_id", None)
-                if (engine == "codex" and exc.code == ERR_INVALID_CWD
-                        and exc.message == _CODEX_RESUME_CWD_UNAVAILABLE):
+                if engine == "codex" and (exc.code, exc.message) in {
+                    (ERR_INVALID_CWD, _CODEX_RESUME_CWD_UNAVAILABLE),
+                    (ERR_BUSY, _CODEX_RESUME_WRITER_BUSY),
+                }:
+                    # A cold thread can be browsed through GetHistory without
+                    # joining its writer. Only a later successful switch can
+                    # bind a writable context at a newer control revision.
+                    if exc.code == ERR_BUSY:
+                        # Even a cached client may not request another page.
+                        # Keep following the original account's rollout.
+                        await self._watch_session(sid)
                     revision = self._control_revision_epochs.get(sid, -1) + 1
                     self._control_revision_epochs[sid] = revision
                     self.focused_sid = sid
@@ -40763,6 +40803,22 @@ class WrapperMachine:
             )
             return None
         except Exception as e:
+            if (engine == "codex" and space == "code" and resume_id
+                    and isinstance(e, CodexAppServerError) and e.code == -32600
+                    and e.error.get("message") in (
+                        f"thread {resume_id} already has an active writer",
+                        "thread already has an active writer",
+                    )):
+                # The native writer can outlive the active turn. Do not infer
+                # a CLI owner, take over, or fall back to a different thread.
+                log.info("Codex resume blocked by active writer", sid=wire_resume_id)
+                try:
+                    await ctx.sdk.disconnect()
+                except Exception:
+                    log.warning("active writer spawn cleanup failed")
+                await reject(ERR_BUSY, _CODEX_RESUME_WRITER_BUSY,
+                             route="sid", sid=wire_resume_id, unavailable_cwd=target_cwd)
+                return None
             if isinstance(e, CodexAppServerError) and e.model_provider_mismatch:
                 # An explicit native rejection must not enter bootstrap's
                 # resume-to-new-thread fallback or resubmit the user's prompt.

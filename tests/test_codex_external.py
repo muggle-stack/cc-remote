@@ -2625,6 +2625,69 @@ def test_codex_tail_seed_finds_start_before_more_than_old_four_mib_window(tmp_pa
     assert active == {"large-active"} and partial == b""
 
 
+def test_reverse_cold_watch_resumes_across_oversized_records(tmp_path):
+    from cc_remote.wrapper.codex_stream import codex_cold_turn_start
+
+    path = tmp_path / "rollout.jsonl"
+    partial = _event("task_complete", "desktop").rstrip()
+    path.write_bytes(
+        _event("task_started", "desktop")
+        + b'{"type":"response_item","output":"' + b"x" * (2 * 1024 * 1024) + b'"}\n'
+        + partial)
+    size = path.stat().st_size
+    started, cursor = codex_cold_turn_start(path, size, page_bytes=1024 * 1024)
+    assert started is None and 0 < cursor < size
+    assert codex_cold_turn_start(path, cursor) == ("desktop", 0)
+    with path.open("ab") as f:
+        f.write(b"\n")
+    assert codex_cold_turn_start(path, size + 1) == (None, 0)
+
+
+@pytest.mark.parametrize("terminal", [None, "task_completed", "turn_aborted"])
+def test_cold_desktop_writer_recovers_long_turn_beyond_watch_tail(
+        tmp_path, monkeypatch, terminal):
+    async def go():
+        machine, transport = _mk_machine()
+        sid = "cold-desktop"
+        path = tmp_path / "rollout.jsonl"
+        path.write_bytes(
+            _event("task_started", "older-orphan")
+            + _event("task_started", "desktop")
+            + (_event(terminal, "desktop") if terminal else b"")
+            + b'{"type":"response_item","payload":{"output":"' + b"x" * 4096 + b'"}}\n'
+            + b'{"type":"response_item","payload":{"type":"task_started","turn_id":"fake"}}\n')
+        monkeypatch.setattr(machine_module, "codex_rollout_path", lambda _: str(path))
+        monkeypatch.setattr(type(machine), "CODEX_TAIL_READ_MAX", 128)
+        sent = []
+        machine._push_mirrored_history = lambda key: _record_async(sent, key)
+        await machine._watch_session(sid)
+        watch = machine._watch[sid]
+        writer = {ProcessIdentity(999, 1)}
+
+        async def poll(now, private):
+            await machine._poll_codex_watch(
+                sid, watch, set(), now, writers=private, private_holders=private)
+
+        await poll(1, set())
+        assert not watch["active_external_turns"]
+        await poll(2, writer)
+        await poll(3, writer)
+        if terminal:
+            assert not watch["external"] and not sent
+            return
+        assert watch["desktop_active"] and watch["external"]
+        assert set(watch["active_external_turns"]) == {"desktop"}
+        assert sent == [sid]
+        with path.open("ab") as f:
+            f.write(_event("task_complete", "desktop"))
+        await poll(4, writer)
+        assert not watch["external"] and not watch["active_external_turns"]
+        assert [e.state for e in transport.sent if isinstance(e, SessionActivity)] == ["running", "idle"]
+        assert sent == [sid, sid]
+
+    asyncio.run(go())
+
+
 def test_codex_tail_seed_preserves_partial_record_for_next_poll(
         tmp_path, monkeypatch):
     async def go():
