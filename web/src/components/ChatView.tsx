@@ -43,7 +43,7 @@ import {
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { asyncQuestionRows, questionsByResponse } from "../claude-question-history";
 import { claudeProcessPages } from "../claude-process-pages";
-import { geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
+import { compactGeminiNarrative, geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
 import { TimedMessageTag } from "./TimedMessageTag";
 import { Icon, ClaudeMark, EngineIcon, EngineWorking, EngineDone } from "../icons";
@@ -115,7 +115,7 @@ import { mergeDetailWithLiveTail } from "../history-merge";
 import { presentAsyncQuestionReplies } from "../async-question-presentation";
 import { bookmarkedReadingNode, captureReadingBookmark, captureReadingPosition, readingPositionDelta, type ReadingPosition } from "../reading-position";
 import type { ChatReadingState } from "../chat-reading-memory";
-import { supportsProcessStyle } from "../appearance";
+import { supportsProcessStyle, supportsQuestionHistory } from "../appearance";
 import { useProcessAppearance } from "../process-appearance";
 import type { DshApiClient } from "../dsh-api";
 import { DshRecommendation } from "./DshRecommendations";
@@ -4013,7 +4013,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 1500);
   };
-  const aiText = (t: Turn) => finalTextBlocks(t.blocks).map((block) => block.text).join("\n\n");
 
   const renderTurnChanges = (t: Turn) => {
     const key = `${disclosureScope}\u0000changes:${t.clientMsgId ?? t.id}`;
@@ -4200,11 +4199,18 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               t.liveSpillBlocks ?? [],
               completedDetail,
             );
-            const timelineBlocks = mergeDetailWithLiveTail(
+            const mergedBlocks = mergeDetailWithLiveTail(
               timelineWithArchive,
               t.blocks,
               completedDetail,
             );
+            const rawAnswers = finalTextBlocks(t.blocks);
+            const compactGemini = engine === "antigravity" && grouped
+              ? compactGeminiNarrative(mergedBlocks, rawAnswers, t.processDetailState === "present")
+              : undefined;
+            const timelineBlocks = compactGemini?.blocks ?? mergedBlocks;
+            const answers = compactGemini?.answers ?? rawAnswers;
+            const aiText = () => answers.map(block => block.text).join("\n\n");
             const processItems = presentableProcessBlocks(
               timelineBlocks, engine);
             const foregroundProcessItems = t.done
@@ -4216,14 +4222,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             const activeProcess = hasActiveProcess(foregroundProcessItems);
             const activeTimeline = activeProcess
               || foregroundProcessItems.some((block) => !block.done);
-            const finalBlocks = finalTextBlocks(t.blocks).filter(block =>
+            const finalBlocks = answers.filter(block =>
               block.delivery !== "async" || !block.questions?.length);
             const generatedImages = generatedOutputImages(timelineBlocks);
-            const geminiRows = engine === "antigravity"
+            const geminiRows = engine === "antigravity" && !grouped
               ? geminiNarrative(timelineBlocks, finalBlocks, processItems) : undefined;
             // Gemini continuation turns have their own native owner. A tool's
             // later background status must not move its already-painted row.
-            const narrative = geminiRows
+            const narrative = engine === "antigravity"
               ? { original: timelineBlocks, answers: finalBlocks, continuations: [] }
               : assistantContinuations(timelineBlocks, finalBlocks, engine, t);
             const taskContinuation = engine === "dsh" && timelineBlocks.some(block =>
@@ -4245,7 +4251,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               </div>
             );
             const lastContinuation = narrative.continuations.at(-1);
-            const questionGroups = supportsProcessStyle(engine) && lastContinuation && t.claudeQuestions?.length
+            const questionGroups = supportsQuestionHistory(engine) && lastContinuation && t.claudeQuestions?.length
               ? questionsByResponse(t, narrative.original, narrative.continuations) : undefined;
             const compact = grouped && supportsProcessStyle(engine);
             const terminalContinuation = engine === "claude"
@@ -4387,7 +4393,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
             // A bounded detail read keeps detailLoaded false until the oldest
             // page arrives. Reopening/remounting must use its cursor instead of
             // requesting page one again. Cached previews have no segments.
-            const hasProcessPage = t.detailLoaded || (supportsProcessStyle(engine) && t.done
+            const usesDetailRevision = compact || engine === "codex" || engine === "claude";
+            const hasProcessPage = t.detailLoaded || (usesDetailRevision && t.done
               && t.detailRestoreIncomplete && !t.detailRestorePending
               && canReadOlderDetail && !!t.detailProjection?.segments.length);
             const deferredProcessCount = (!hasProcessPage || !!t.detailLoading)
@@ -4428,7 +4435,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 return stamp == null ? latest : Math.max(latest ?? 0, stamp);
               }, undefined) : undefined;
               const allowsPagination = !segment || engine === "codex" || !!processSummary;
-              const anchorKey = compact ? processSummary?.id : group?.id;
+              const anchorKey = group?.id ?? (compact ? processSummary?.id : undefined);
               const hasWindow = !t.detailRestorePending && !!t.detailProjection?.segments.length;
               const pages = compact && allowsPagination && (hasProcessPage || hasWindow) && onLoadDetail
                 ? claudeProcessPages(t, processSummary, segmentProcessItems) : undefined;
@@ -4472,7 +4479,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   : segment ? 0 : deferredProcessCount}
                 detailPending={!!segment && engine === "codex" && deferredProcessCount > 0}
                 detailLoading={!completeResponse && t.detailLoading}
-                detailRevision={engine === "codex" || engine === "claude" ? historyRevision : undefined}
+                detailRevision={usesDetailRevision ? historyRevision : undefined}
                 quietDetailLoading={activeDetailAnchor?.turnId !== t.id
                   || activeDetailAnchor?.processKey !== anchorKey}
                 detailError={completeResponse && detailRetryBefore ? undefined : segmentDetailError}
@@ -4522,6 +4529,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   processDisclosure(outerKey)
                   ?? (!segment && (!group || group === earlierGeminiGroup)
                     && t.detailRestoreOpen ? true : undefined)
+                  // A native wait pauses the same compact timeline. Don't save
+                  // the temporary fold as a user choice when work resumes.
+                  ?? (compactGemini && !processDone ? !foregroundWaiting : undefined)
                 }
                 onOpenChange={(open) => rememberProcessDisclosure(outerKey, open)}
                 itemOpen={(key) =>
@@ -4699,13 +4709,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                   {showCompletionFooter && t.doneTs && <span className="ubub-time">{formatTime(t.doneTs)}</span>}
                   {showCompletionFooter && finalBlocks.length > 0 && <button
                     className={"ubub-act" + (copiedId === t.id + "-ai" ? " copied" : "")}
-                    onClick={() => copyText(t.id + "-ai", aiText(t))}
+                    onClick={() => copyText(t.id + "-ai", aiText())}
                     aria-label="复制">
                     <Icon name="copy" size={13} />
                   </button>}
                   {onQuoteMain && t.done && finalBlocks.length > 0 && <button
                     className="ubub-act" aria-label="引用到主对话" data-tooltip="引用到主对话"
-                    onClick={() => onQuoteMain(aiText(t))}>
+                    onClick={() => onQuoteMain(aiText())}>
                     <Icon name="message" size={13} />
                   </button>}
                   {pinAction}
@@ -4724,7 +4734,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                       aria-label={voicePlayback.playing === t.id ? "停止朗读" : "朗读回复"}
                       title={voicePlayback.playing === t.id ? "停止朗读" : "朗读回复"}
                       aria-pressed={voicePlayback.playing === t.id}
-                      onClick={() => voicePlayback.toggle(t.id, aiText(t))}>
+                      onClick={() => voicePlayback.toggle(t.id, aiText())}>
                       <Icon name={voicePlayback.playing === t.id ? "stop" : "volume"} size={13} />
                     </button>
                   )}

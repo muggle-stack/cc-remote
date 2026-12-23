@@ -7,12 +7,14 @@ import type { Engine } from "./protocol";
 interface ProcessPreferences {
   claudeStyle: ProcessStyle;
   codexStyle?: ProcessStyle;
+  antigravityStyle?: ProcessStyle;
   keepReplies: boolean;
 }
 
 export function compactProcess(engine: Engine | undefined, prefs: ProcessPreferences) {
   return (engine === "claude" && prefs.claudeStyle === "grouped")
-    || (engine === "codex" && prefs.codexStyle === "grouped");
+    || (engine === "codex" && prefs.codexStyle === "grouped")
+    || (engine === "antigravity" && prefs.antigravityStyle === "grouped");
 }
 
 export const ProcessAppearance = createContext<ProcessPreferences>({

@@ -2,8 +2,11 @@ import { readThemePreferences, themePalette, type PaletteId, type ThemeEngine, t
 
 export type AppearanceMode = "system" | ThemeMode;
 export type AppearanceFont = "system" | "sans" | "serif";
-export function supportsProcessStyle(engine?: string): engine is "claude" | "codex" {
+export function supportsQuestionHistory(engine?: string): engine is "claude" | "codex" {
   return engine === "claude" || engine === "codex";
+}
+export function supportsProcessStyle(engine?: string): engine is "claude" | "codex" | "antigravity" {
+  return supportsQuestionHistory(engine) || engine === "antigravity";
 }
 export type ProcessStyle = "classic" | "grouped";
 export type SessionLayout = "comfortable" | "compact";
@@ -110,7 +113,7 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
     if (raw.sessionLayout === "comfortable" || raw.sessionLayout === "compact") {
       next[engine].sessionLayout = raw.sessionLayout;
     }
-    if (supportsProcessStyle(engine) && typeof raw.questionHeader === "boolean") next[engine].questionHeader = raw.questionHeader;
+    if (supportsQuestionHistory(engine) && typeof raw.questionHeader === "boolean") next[engine].questionHeader = raw.questionHeader;
     if (supportsProcessStyle(engine) && (raw.processStyle === "classic" || raw.processStyle === "grouped")) {
       next[engine].processStyle = raw.processStyle;
     }

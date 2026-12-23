@@ -729,7 +729,7 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 
 /* One turn-level process timeline. The final answer stays outside this shell. */
 .turn-process{ margin:5px 0 10px; color:var(--dim); }
-:root[data-engine="antigravity"] .assistant-answer-segment + .turn-process{
+:root[data-engine="antigravity"] .assistant-answer-segment + .turn-process:not(.dsh-process){
   border-block-start:1px solid color-mix(in srgb,var(--border) 92%,var(--text));
 }
 .turn-process-controls{ position:relative; display:flex; align-items:center; gap:3px; width:100%; }

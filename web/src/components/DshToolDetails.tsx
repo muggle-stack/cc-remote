@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DshTodo } from "../dsh-activity";
+import type { ActivityFile, dshStopReceipt } from "../activity-details";
 import type { ProcessStatus } from "../protocol";
 import { Icon } from "../icons";
 
@@ -63,6 +64,32 @@ function ClaudeCommandSource({ command, name, status, exitCode, copyButton }: {
     {long && <button type="button" className="claude-command-more" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "收起命令" : "查看完整命令"}</button>}
   </>;
+}
+
+export function ActivityFileDetails({ file }: { file: ActivityFile }) {
+  return <div className="activity-file">
+    <div className="activity-file-head">
+      <bdi title={file.path} tabIndex={0}>{file.path}</bdi>
+      {file.range && <span>{file.range}</span>}
+      {(file.numbers || file.code) && <ProcessCopyButton label="复制代码" text={file.code} icon />}
+    </div>
+    {(file.numbers || file.code) && <div className="activity-file-source" tabIndex={0} role="region" aria-label="文件内容">
+      {file.numbers && <pre aria-hidden="true">{file.numbers}</pre>}
+      <pre><code>{file.code}</code></pre>
+    </div>}
+    {file.capped && <div className="tool-diff-note">输出已截断</div>}
+  </div>;
+}
+
+export function DshStopDetails({ receipt, reason }: {
+  receipt: NonNullable<ReturnType<typeof dshStopReceipt>>; reason?: string;
+}) {
+  return <div className="activity-stop">
+    <span><Icon name={receipt.detail ? "check" : "clock"} size={14} />{receipt.status}</span>
+    <code>{receipt.id}</code>
+    {receipt.detail && <small>{receipt.detail}</small>}
+    {reason && <div>{reason}</div>}
+  </div>;
 }
 
 export function ProcessCopyButton({ text, label, icon }: {

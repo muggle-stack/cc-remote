@@ -1,5 +1,36 @@
 import assert from "node:assert/strict";
-import { codexSearchResult, compactSearchResult, displayCommand, readableToolInput, readableToolOutput, toolReferences } from "../src/tool-details.ts";
+import { dshFileRead, dshStopReceipt, geminiCommandOutput } from "../src/activity-details.ts";
+import { codexSearchResult, compactSearchResult, displayCommand, geminiSearchResult, readableToolInput, readableToolOutput, toolReferences } from "../src/tool-details.ts";
+
+const readFile = (body: string) => "<path>src/示例.ts</path>\n<type>file</type>\n<content>\n" + body + "\n</content>";
+const body = "337:   if (a < b) {\n338: \n339:     // </content>\n340: }\n\n";
+const fullFile = readFile(body + "(End of file - total 340 lines)");
+assert.deepEqual(dshFileRead(fullFile.replaceAll("\n", "\r\n")), {
+  path: "src/示例.ts", code: "  if (a < b) {\n\n    // </content>\n}", numbers: "337\n338\n339\n340",
+  range: "337–340 / 340 行", capped: false,
+});
+assert.equal(dshFileRead(readFile("(End of file - total 0 lines)"))?.range, "空文件");
+const capped = dshFileRead(readFile(body + "(Output capped. Showing lines 337-340. Use offset=341 to continue.)"));
+assert.equal(capped?.range, "337–340 行");
+assert.equal(capped?.capped, true);
+for (const malformed of [fullFile.slice(0, -5), fullFile.replace("338:", "334:"), fullFile.replace("340 lines", "9 lines"),
+  fullFile.replace("file</type>", "directory</type>"), readFile(body + "extra diagnostics"),
+  readFile(body + "(Showing lines 337-340 of 405. Use offset=400 to continue.)")]) {
+  assert.equal(dshFileRead(malformed), undefined);
+}
+const cancellation = "requested cancellation of job bash-123";
+assert.equal(dshStopReceipt(cancellation, "bash-123")?.status, "已请求停止");
+assert.equal(dshStopReceipt(cancellation, "bash-456"), undefined);
+assert.equal(dshStopReceipt(cancellation + "\npermission denied", "bash-123"), undefined);
+assert.deepEqual(dshStopReceipt("job bash-123 had already finished [status: failed, exit 1]", "bash-123"),
+  { id: "bash-123", status: "任务已结束", detail: "failed, exit 1" });
+const failedCommand = "{output: no access, exit_code: 23}";
+assert.equal(geminiCommandOutput(failedCommand, 23), "no access");
+assert.equal(geminiCommandOutput(failedCommand, 0), failedCommand);
+assert.equal(geminiCommandOutput(failedCommand), failedCommand);
+assert.equal(geminiSearchResult("read", {}, "src/export.ts:3:open"), null);
+assert.equal(geminiSearchResult("search", { Query: "open" }, "src/export.ts:3:open")?.kind, "code");
+assert.equal(geminiSearchResult("search", {}, "arbitrary output"), null);
 
 const webAction = { query: "Markdown", action: { type: "search", queries: ["Markdown", "CommonMark"] } };
 const echo = "{query: Markdown, action: {type: search, queries: Markdown\nCommonMark}}";
@@ -11,6 +42,8 @@ assert.deepEqual(codexSearchResult("webSearch", "web_search", {}, lateEcho),
 assert.equal(codexSearchResult("webSearch", "web_search", {}, lateEcho + " Timeout"), null);
 const source = { title: "Manual", url: "https://docs.example.com/intro" };
 const sources = JSON.stringify([source, source]);
+assert.equal(geminiSearchResult("fetch", { Query: "Manual" }, sources)?.kind, "web");
+assert.equal(geminiSearchResult("fetch", {}, '[{"title":"X","url":"javascript:alert()"}]'), null);
 assert.deepEqual(codexSearchResult("webSearch", "web_search", { query: "first ...",
   action: { type: "search", query: null, queries: ["first", "first", "second"] } }, sources),
   { kind: "codex-web", action: "search", queries: ["first", "second"],

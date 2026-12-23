@@ -151,6 +151,14 @@ export function codexSearchResult(tool: string, category: string | undefined, in
   return compactSearchResult(tool === "tool_search" ? "ToolSearch" : tool, input, text);
 }
 
+export function geminiSearchResult(tool: string, input: Input, text: string) {
+  const query = input.Query ?? input.query ?? input.pattern;
+  if (tool === "fetch" || tool === "search_web") return compactSearchResult("WebSearch", { query }, text);
+  if (tool === "find_by_name" || tool === "list_dir") return compactSearchResult("Glob", {}, text);
+  if (tool === "search" || tool === "grep_search") return compactSearchResult("Grep", { pattern: query }, text);
+  return null;
+}
+
 // The tool identity, not the query (or a match inside a source file),
 // decides the format. Only replace the ordinary output if all rows fit.
 export function compactSearchResult(tool: string, input: Input, text: string): SearchResult | null {

@@ -1,5 +1,5 @@
 import type { ClaudeQuestionSummary, Engine } from "../protocol";
-import { supportsProcessStyle } from "../appearance";
+import { supportsProcessStyle, supportsQuestionHistory } from "../appearance";
 import { claudeQuestions, type QuestionRecord } from "../claude-question-history";
 import { QuestionIcon, QuestionRow, type QuestionTarget } from "./ClaudeQuestion";
 import {
@@ -1030,7 +1030,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   }, [open, needsAuthoritativeDetail, detailLoading, detailError, localDetailError,
     onLoadDetail, detailKey, detailRevision]);
 
-  const questionCalls = supportsProcessStyle(engine) ? claudeQuestions(timelineItems, questionSummaries, done) : undefined;
+  const questionCalls = supportsQuestionHistory(engine) ? claudeQuestions(timelineItems, questionSummaries, done) : undefined;
   if (questionCalls && asyncCalls) {
     for (const [id, entries] of asyncCalls) questionCalls.set(id, entries);
   }
@@ -1060,7 +1060,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
   const displayRows = open ? displayTimelineRows(timelineItems, engine, grouped, questionCalls) : [];
-  const classic = supportsProcessStyle(engine) && !grouped;
+  const classic = !grouped && (engine === "claude" || engine === "codex");
   const separateCount = classic && !!questions.length;
   // Virtual remounts restore the reader's choice. Finishing a live turn and
   // explicitly folding the process both start a fresh summary view.
@@ -1317,7 +1317,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           }
           if (row.kind !== "activity") return renderRow(row);
           const only = compact && row.rows.length === 1 ? row.rows[0] : undefined;
-          if (engine === "codex" && only?.kind === "tools" && only.tools.length === 1) {
+          if ((engine === "codex" || engine === "antigravity") && only?.kind === "tools" && only.tools.length === 1) {
             return <div key={row.key} className="dsh-activity-body solo-tool">{renderRow(only)}</div>;
           }
           const next = displayRows[rowIndex + 1];
@@ -1335,7 +1335,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               <DshActivityLabel icon={icon} title={label} showChevron={engine === "dsh"}
                 status={busy ? "running" : undefined} />
               {outcome === "failed" ? <span className="dsh-activity-error">有错误</span> : <DshOutcome status={outcome} />}
-              {engine === "claude" && icon !== "analysis" && thoughtCount > 0 &&
+              {(engine === "claude" || engine === "antigravity") && icon !== "analysis" && thoughtCount > 0 &&
                 <span className="claude-thought-count">
                   <Icon name="analysis" size={15} />{thoughtCount} 段思考
                 </span>}

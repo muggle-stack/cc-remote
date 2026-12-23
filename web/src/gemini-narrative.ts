@@ -28,7 +28,37 @@ function orderedBlocks(blocks: readonly Block[]): readonly Block[] {
   return [...ranked.flatMap(({ block, before }) => [...before, block]), ...pending];
 }
 
-/** Gemini's ACP message chunks are user-facing. A new process belongs after
+/** ACP coalesces successive message chunks until a thought or new tool starts.
+ * A summary may retain all those messages as "final" but omit the intervening
+ * steps. Only change their presentation, never the shared replay blocks. */
+export function compactGeminiNarrative(
+  blocks: Block[], answers: TextBlock[], hasDeferredProcess = false,
+): { blocks: Block[]; answers: TextBlock[] } {
+  const ordered = orderedBlocks(blocks);
+  const ids = new Set(answers.map(answer => answer.message_id));
+  let hasProcess = hasDeferredProcess;
+  let candidate: string | undefined;
+  for (const block of ordered) {
+    if (block.kind === "text" && ids.has(block.message_id)) {
+      candidate = block.message_id;
+    } else if (block.kind === "tool"
+        || (block.kind === "text" && block.text && (block.channel === "thinking" || block.channel === "commentary"))
+        || (block.kind === "process" && !block.background && block.processKind !== "plan")) {
+      // Tools retain their original position even if a result later marks
+      // them as background. An independent background receipt isn't a step.
+      hasProcess = true;
+      candidate = undefined;
+    }
+  }
+  if (!hasProcess) return { blocks, answers };
+  return {
+    blocks: ordered.map(block => block.kind === "text" && ids.has(block.message_id)
+      && block.message_id !== candidate ? { ...block, channel: "commentary" } : block),
+    answers: answers.filter(answer => answer.message_id === candidate),
+  };
+}
+
+/** In classic mode Gemini's ACP message chunks are user-facing. A new process belongs after
  * the reply that preceded it. Results update their existing block by ID. */
 export function geminiNarrative(
   blocks: readonly Block[], answers: readonly TextBlock[], process: readonly Block[],
