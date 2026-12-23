@@ -2959,6 +2959,68 @@ test("turn regressions report failed Codex resume and retry the same session", a
   await expect(send).toBeEnabled();
 });
 
+test("turn regressions align mobile reconnect to the right without moving Code or the controls", async ({ page }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const relay = await mockRightPanelRelay(page, {
+    retained: false, parentState: "idle",
+    seedTurns: [{ id: "original", prompt: "整理资料", done: true, blocks: [],
+      claudeQuestions: [{ toolUseId: "ask", kind: "single", questions: ["是否打包？"], reply: "打包" }] }],
+  });
+  await page.goto("/");
+  await expect(page.locator(".qa-open")).toBeVisible();
+  const header = page.locator(".c-head");
+  await expect(page.locator(".hstat.idle")).toHaveAccessibleName("会话状态：空闲");
+  await expect(page.locator(".hstat .sd")).toBeVisible();
+  await expect(page.locator(".hstat-label")).toBeHidden();
+  relay.emit({ type: "state", sid: "layout-parent", state: "running" });
+  await expect(page.locator(".hstat.running")).toHaveAccessibleName("会话状态：运行");
+  await expect(page.locator(".hstat-label")).toBeHidden();
+  await page.evaluate(() => document.fonts.ready);
+  const measure = async (width: number) => {
+    await page.setViewportSize({ width, height: 844 });
+    return header.evaluate(async el => {
+      await Promise.all(el.getAnimations({ subtree: true })
+        .filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))
+        .map(a => a.finished.catch(() => {})));
+      const rect = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
+      const controls = [".surface-head-title", ".qa-open", ".hstat", ".terminal-control-trigger",
+        ".device-trigger", ".engine-toggle", ".iconbtn"].map(rect);
+      const [code, questions] = controls;
+      const label = el.querySelector(".header-feedback-label")?.getBoundingClientRect();
+      const text = el.querySelector<HTMLElement>(".header-feedback-text");
+      return {
+        positions: controls.map(({ x, y }) => [x, y]),
+        overflow: el.scrollWidth - el.clientWidth,
+        notice: label && text && {
+          leftGap: label.left - code.right,
+          rightGap: questions.left - label.right,
+          clipped: text.scrollWidth - text.clientWidth,
+          offset: Math.abs(code.top + code.height / 2 - label.top - label.height / 2),
+        },
+      };
+    });
+  };
+  const widths = [390, 320, 360, 375, 393, 400, 414, 430, 440, 520];
+  const before = new Map<number, number[][]>();
+  for (const width of widths) before.set(width, (await measure(width)).positions);
+  // Hold the reconnect probe so the real header stays in its transient state.
+  await page.route("**/api/session", () => {});
+  relay.disconnect(4001);
+  await expect(page.locator(".header-feedback-text")).toHaveText("重连中");
+  for (const width of widths) {
+    const { positions, overflow, notice } = await measure(width);
+    expect(positions, `controls at ${width}px`).toEqual(before.get(width));
+    expect(overflow).toBe(0);
+    if (!notice) throw new Error(`Missing reconnect notice at ${width}px`);
+    expect(notice.offset).toBeLessThanOrEqual(1);
+    expect(notice.clipped).toBeLessThanOrEqual(1);
+    expect(notice.leftGap).toBeGreaterThanOrEqual(3);
+    expect(notice.rightGap).toBeGreaterThanOrEqual(width >= 390 ? 10 : 3);
+    expect(notice.rightGap).toBeLessThanOrEqual(16);
+    if (width === 390) await header.screenshot({ path: info.outputPath("mobile-reconnect.png"), scale: "css" });
+  }
+});
+
 test("turn regressions wait for the focused Codex state before sending a draft", async ({ page }) => {
   await page.setViewportSize({ width: 1300, height: 900 });
   const sid = "layout-parent";
