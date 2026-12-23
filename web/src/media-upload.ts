@@ -3,7 +3,8 @@ import type { ChatMediaType, QueryFile } from "./protocol";
 const CHUNK_BYTES = 1024 * 1024;
 const VIDEO_BYTES = 512 * CHUNK_BYTES;
 const AUDIO_BYTES = 50 * CHUNK_BYTES;
-const MEDIA_NAME = /\.(wav|mp3|m4a|ogg|webm|mp4)$/i;
+const VIDEO_NAME = /\.(webm|mp4|mov)$/i;
+const AUDIO_NAME = /\.(wav|mp3|m4a|ogg)$/i;
 const RESUME_STORAGE = "cc-remote.chat-media-resumes.v1";
 const RESUME_LIFETIME = 24 * 60 * 60 * 1000;
 const MAX_RESUMES = 32;
@@ -43,7 +44,7 @@ export function mediaUploadTarget(draftKey: string): MediaUploadTarget | undefin
 }
 
 export function isChatMedia(file: File): boolean {
-  return MEDIA_NAME.test(file.name);
+  return VIDEO_NAME.test(file.name) || AUDIO_NAME.test(file.name);
 }
 
 function uploadUrl(target: MediaUploadTarget, id?: string): string {
@@ -165,7 +166,7 @@ async function resumeUpload(file: File, url: string, id: string, signal: AbortSi
 
 export async function uploadChatMedia(file: File, options: MediaUploadOptions): Promise<QueryFile | undefined> {
   const { target, signal, onProgress } = options;
-  const videoContainer = /\.(webm|mp4)$/i.test(file.name);
+  const videoContainer = VIDEO_NAME.test(file.name);
   const max = videoContainer ? VIDEO_BYTES : AUDIO_BYTES;
   if (!file.size || file.size > max) throw new Error(`${file.name} 的大小需在 1 B 至 ${max / CHUNK_BYTES} MiB 之间`);
   onProgress({ filename: file.name, offset: 0, size: file.size });

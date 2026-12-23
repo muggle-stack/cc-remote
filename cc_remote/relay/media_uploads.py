@@ -45,6 +45,8 @@ async def upload_response(request, viewers, machine_id, owner_id, upload_id=None
             else:
                 if upload_id is None and request.method == "POST":
                     spec = BeginMediaUpload.model_validate_json(await _body(request, 4096))
+                    if spec.filename.lower().endswith(".mov") and not peer.mov_uploads:
+                        raise ViewerError(501, "mov_uploads_unavailable")
                     payload = {"action": "begin", "spec": spec.model_dump()}
                 elif upload_id is not None and request.method in {"GET", "DELETE"}:
                     payload = {"action": "status" if request.method == "GET" else "cancel",

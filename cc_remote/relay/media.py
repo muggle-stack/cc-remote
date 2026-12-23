@@ -14,7 +14,7 @@ from cc_remote.device_preview import DevicePreviewRequest, MAX_DEVICE_PREVIEW_BY
 from cc_remote.relay.viewer import ViewerError
 
 MEDIA_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
-MEDIA_TYPES = {"video/mp4", "video/webm", "model/stl", "application/octet-stream",
+MEDIA_TYPES = {"video/mp4", "video/webm", "video/quicktime", "model/stl", "application/octet-stream",
                *AUDIO_PREVIEW_MEDIA_TYPES.values()}
 PRIVATE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
                    "Cross-Origin-Resource-Policy": "same-origin"}

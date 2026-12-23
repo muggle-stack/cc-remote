@@ -81,7 +81,7 @@ async def _run(program: str, args: list[str], max_bytes: int) -> bytes:
 
 
 def _input_args(path: Path) -> list[str]:
-    container = {".mp4": "mov", ".webm": "matroska"}.get(path.suffix.lower())
+    container = {".mp4": "mov", ".mov": "mov", ".webm": "matroska"}.get(path.suffix.lower())
     info = path.lstat()
     if (not container or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or info.st_uid != os.geteuid() or info.st_mode & 0o077):

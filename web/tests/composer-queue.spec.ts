@@ -32,6 +32,49 @@ test("Codex chat media tells users to update a legacy Wrapper for large files", 
   await expect(page.getByTestId("events")).not.toContainText("upload_id");
 });
 
+test("Codex chat media chunks a dropped MOV above the inline limit and sends only the reference", async ({ page }) => {
+  const chunk = 1024 * 1024, size = 6 * chunk + 1;
+  const parts: [number, number][] = [];
+  let id = "";
+  await page.route("**/api/chat-uploads/test-device**", async route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const spec = request.postDataJSON();
+      expect(spec).toMatchObject({ filename: "录屏.MOV", size, sid: "queue-fixture" });
+      id = spec.upload_id;
+      await route.fulfill({ json: { upload_id: id, offset: 0 } });
+      return;
+    }
+    const endpoint = new URL(request.url());
+    expect(request.method()).toBe("PUT");
+    expect(endpoint.pathname).toBe("/api/chat-uploads/test-device/" + id);
+    const start = Number(endpoint.searchParams.get("offset"));
+    const length = request.postDataBuffer()!.length;
+    parts.push([start, length]);
+    const offset = start + length;
+    await route.fulfill({ json: { upload_id: id, offset, media_type: offset === size ? "video/quicktime" : null } });
+  });
+  await page.goto(`${url}?engine=codex&media=1`);
+  const composer = page.locator(".composer").first();
+  const dataTransfer = await page.evaluateHandle(size => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(size)], "录屏.MOV", { type: "video/quicktime" }));
+    return data;
+  }, size);
+  await composer.dispatchEvent("dragover", { dataTransfer });
+  await composer.dispatchEvent("drop", { dataTransfer });
+  await dataTransfer.dispose();
+  await expect(composer.locator(".attach-file:not(.chat-media-upload) .attach-fn")).toHaveText("录屏.MOV");
+  expect(parts).toEqual(Array.from({ length: 7 }, (_, i) => [i * chunk, i === 6 ? 1 : chunk]));
+  await page.locator("textarea").fill("查看录屏");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const events = page.getByTestId("events");
+  await expect(events).toContainText(id);
+  const sent = JSON.parse((await events.textContent())!);
+  expect(JSON.parse(sent.at(-1).prompt)).toEqual([{ filename: "录屏.MOV", upload_id: id, size, media_type: "video/quicktime" }]);
+  await expect(page.locator(".ubub-files video")).toHaveAttribute("aria-label", "录屏.MOV");
+});
+
 test("Codex chat media keeps simultaneous uploads scoped to their drafts", async ({ page }) => {
   const sessions = new Map<string, string>();
   const cancelled: string[] = [];
