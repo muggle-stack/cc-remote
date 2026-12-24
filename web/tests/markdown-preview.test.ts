@@ -719,6 +719,13 @@ try {
       assert.ok(markup.includes(`</strong>${punctuation}用浏览器打开。`));
       assert.doesNotMatch(markup, /\*\*/);
     }
+    for (const [open, close] of [["“", "”"], ["‘", "’"]]) {
+      const quoted = renderToStaticMarkup(createElement(MessageBlock, {
+        text: `请打开${open}**${boardUrl}**${close}查看结果。`, done,
+      }));
+      assert.ok(quoted.includes(`${open}<strong><a href="${boardUrl}"`), quoted);
+      assert.ok(quoted.includes(`>${boardUrl}</a></strong>${close}查看结果。`), quoted);
+    }
     const pageUrl = "http://192.168.1.20:18790/notes/conv1d/";
     const loopbackUrl = "http://127.0.0.1:18790/notes/conv1d/";
     const parenthetical = renderToStaticMarkup(createElement(MessageBlock, {
