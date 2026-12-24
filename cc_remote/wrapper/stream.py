@@ -2446,8 +2446,9 @@ def _restore_parallel_batches(chain, rows, positions, read):
                 or row[6] or not isinstance(row[2], str)):
             continue
         parent = rows.get(row[2])
-        if (parent and parent[5] < row[5]
-                and (parent[0] == "assistant" or parent[0] == row[0] == "user")):
+        # A tool can finish while its response is still being written, so the
+        # next block may follow a receipt instead of the previous block.
+        if parent and parent[5] < row[5] and parent[0] in ("assistant", "user"):
             branches.setdefault(row[2], []).append(uid)
     if not branches:
         return chain
@@ -2470,6 +2471,10 @@ def _restore_parallel_batches(chain, rows, positions, read):
         batch = _parallel_batch(chain, first, rows, branches, read)
         if batch:
             start, end, extra = batch
+            # One response can span several rounds of receipts. Read it once.
+            index = max(index, end)
+            if not extra:
+                continue
             # Re-emitted UUIDs can have non-monotonic offsets. Never reorder
             # the active chain in order to add an uncertain sibling.
             if any(rows[chain[i - 1]][5] >= rows[chain[i]][5] for i in range(start + 1, end)):
@@ -2586,47 +2591,79 @@ def _batch_evidence(calls, active, selected, rows, branches, read, cutoff):
 
 
 def _parallel_batch(chain, first, rows, branches, read):
-    """Identify a single connected assistant batch and its receipt window."""
-    start = first
+    """Identify one assistant response and its receipts on the active chain.
+
+    Its blocks and receipts can alternate, so take them all up to the next
+    response or visible prompt.
+    """
+    start = position = first
     mid = None
     calls: dict[str, set[str]] = {}
-    while start and rows[chain[start - 1]][0] == "assistant":
-        uid = chain[start - 1]
-        member = _batch_member(read(uid))
-        if not member or (mid and member[0] != mid):
-            break
-        mid, calls[uid] = member
-        start -= 1
+    selected = {}
+    earlier = {}
+    while position:
+        uid = chain[position - 1]
+        if rows[uid][0] == "assistant":
+            member = _batch_member(read(uid))
+            if not member or (mid and member[0] != mid):
+                break
+            mid, calls[uid] = member
+            start = position - 1
+            selected.update(earlier)
+            earlier.clear()
+        else:
+            receipt = not rows[uid][6] and _batch_receipt(read(uid))
+            if not receipt:
+                break
+            earlier[uid] = receipt
+        position -= 1
     if not calls:
         return None
 
-    selected = {}
     end = first
-    while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
+    while end < len(chain):
         uid = chain[end]
-        receipt = _batch_receipt(read(uid))
-        if not receipt:
-            break
-        selected[uid] = receipt
+        if rows[uid][0] == "assistant":
+            member = _batch_member(read(uid))
+            if not member or member[0] != mid:
+                break
+            calls[uid] = member[1]
+        else:
+            receipt = not rows[uid][6] and _batch_receipt(read(uid))
+            if not receipt:
+                break
+            selected[uid] = receipt
         end += 1
     if not selected:
         return None
     cutoff = rows[chain[end]][5] if end < len(chain) else None
     active = set(calls)
-    pending = list(active)
+    # Off-chain blocks hang off a block or a receipt. Remember the block before
+    # each row, so narration keeps its order across receipts.
+    pending: list[tuple[str, str]] = []
+    following: dict[str, str] = {}
+    previous = None
+    for uid in chain[start:end]:
+        if uid in active:
+            if previous:
+                following[previous] = uid
+            previous = uid
+        pending.append((uid, previous))
     successors: dict[str, list[str]] = {}
     while pending:
-        parent = pending.pop()
+        parent, block = pending.pop()
         for uid in branches.get(parent, ()):
             if cutoff is not None and rows[uid][5] >= cutoff:
                 continue
-            if rows[uid][0] != "assistant":
+            if rows[uid][0] == "user":
+                if _batch_receipt(read(uid)):
+                    pending.append((uid, block))
                 continue
             member = _batch_member(read(uid))
             if member and member[0] == mid:
                 calls[uid] = member[1]
-                successors.setdefault(parent, []).append(uid)
-                pending.append(uid)
+                successors.setdefault(block, []).append(uid)
+                pending.append((uid, uid))
 
     proven, extra = _batch_evidence(calls, active, selected, rows, branches, read, cutoff)
     # Keep the narration leading to a proven call, even across a missing
@@ -2634,15 +2671,13 @@ def _parallel_batch(chain, first, rows, branches, read):
     visited = set()
     for source in proven:
         uid = source
-        while uid not in active and uid not in visited:
+        while uid not in active and uid not in selected and uid not in visited:
             visited.add(uid)
-            if not calls[uid]:
+            if uid in calls and not calls[uid]:
                 extra.add(uid)
             uid = rows[uid][2]
         # A unique trailing text/thinking run may close the message without
         # another receipt. Do not guess between competing continuations.
-        if source in active and source != chain[first - 1]:
-            continue  # This fragment already continues on the active chain.
         suffix = []
         uid = source
         while len(successors.get(uid, ())) == 1:
@@ -2650,9 +2685,12 @@ def _parallel_batch(chain, first, rows, branches, read):
             if calls[uid]:
                 break
             suffix.append(uid)
-        if uid not in successors and not calls[uid]:
+        later = following.get(source)
+        # A run written after the chain's next block competes with it.
+        if (uid not in successors and not calls[uid]
+                and (not later or rows[uid][5] < rows[later][5])):
             extra.update(suffix)
-    return (start, end, extra) if extra else None
+    return start, end, extra
 
 
 def _native_tool_result_ids(row: dict | None) -> set[str] | None:

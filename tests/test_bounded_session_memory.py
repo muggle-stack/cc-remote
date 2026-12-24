@@ -1120,6 +1120,98 @@ def test_server_results_do_not_discard_a_split_batch(tmp_path, indexed, shape):
         "call-a", "call-b", "call-c", "srv"]
 
 
+def _write_orders(kinds):
+    """Every native write order of one split response and its continuation.
+
+    A block follows the previous block, or a receipt written after it. A
+    receipt follows its own call, or the receipt written just before it. The
+    next response can continue from any receipt. Kinds are t (client call),
+    x (text) and s (server call with its result).
+    """
+    from tests.test_claude_queued_prompt_history import record
+
+    def row(uid, parent, role, content):
+        return record(uid, parent, role, content, 0)
+
+    def step(rows, emitted, waiting, since):
+        if emitted == len(kinds) and not waiting:
+            yield rows
+            return
+        if emitted < len(kinds):
+            uid, kind = f"b{emitted}", kinds[emitted]
+            previous = f"b{emitted - 1}"
+            content = {
+                "t": [{"type": "tool_use", "id": uid, "name": "Read", "input": {}}],
+                "x": [{"type": "text", "text": uid}],
+                "s": [{"type": "server_tool_use", "id": f"s{emitted}", "name": "web_search",
+                       "input": {}},
+                      {"type": "web_search_tool_result", "tool_use_id": f"s{emitted}",
+                       "content": []}],
+            }[kind]
+            parents = ["human"] if not emitted else [
+                previous, *(receipt for receipt, root in since if root == previous)]
+            for parent in parents:
+                block = row(uid, parent, "assistant", content)
+                block["message"]["id"] = "response"
+                yield from step([*rows, block], emitted + 1,
+                                waiting | ({uid} if kind == "t" else set()), [])
+        for call in sorted(waiting):
+            parents = [(call, call)]
+            parents += [(uid, root) for uid, root in since[-1:] if uid == rows[-1]["uuid"]]
+            for parent, root in parents:
+                uid = f"r{call[1:]}"
+                receipt = row(uid, parent, "user", [
+                    {"type": "tool_result", "tool_use_id": call, "content": "ok"}])
+                yield from step([*rows, receipt], emitted, waiting - {call},
+                                [*since, (uid, root)])
+
+    for body in step([row("human", None, "user", "go")], 0, set(), []):
+        for receipt in body[1:]:
+            if receipt["type"] == "user":
+                yield [*body, row("answer", receipt["uuid"], "assistant",
+                                  [{"type": "text", "text": "done"}])]
+
+
+@pytest.mark.parametrize("kinds", ["tt", "tx", "ts", "xt", "ttt", "ttx", "txt", "xtt", "tts", "tst"])
+def test_every_split_write_order_matches_the_snapshot_reader(tmp_path, kinds):
+    from tests.test_claude_meta_tail import catalog
+    from tests.test_claude_queued_prompt_history import record
+
+    path = tmp_path / f"{SID}.jsonl"
+    compacted = tmp_path / "compacted" / f"{SID}.jsonl"
+    compacted.parent.mkdir()
+    checked = 0
+    for rows in _write_orders(kinds):
+        for row in rows:
+            row["sessionId"] = SID
+        # The SDK reader puts every block of a response and its receipts back.
+        expected = {message.uuid for message in catalog(rows)}
+        layout = [f'{row["uuid"]}<{row["parentUuid"]}' for row in rows]
+        chat = _Transcript(path)
+        chat.rows = rows
+        page = stream.transcript_compact_history_page(
+            SID, path=chat.save(), limit=200, include_uncompacted=True)
+        assert {m.uuid for m in page.messages} == expected, layout
+        head = _Transcript(compacted)
+        head.user("old")
+        head.say("old answer")
+        head.compact()
+        head.rows += [{**rows[0], "parentUuid": head.parent}, *rows[1:]]
+        page = stream.transcript_compact_history_page(SID, path=head.save(), limit=1)
+        assert {m.uuid for m in page.messages} == expected, layout
+        # A pending image prompt sends the SDK catalog through our tail repair.
+        tail = [record("next", "answer", "user", "more", 0),
+                record("note", "next", "user", "[img]", 0, isMeta=True)]
+        for row in tail:
+            row["sessionId"] = SID
+        chat.rows = [*rows, *tail]
+        repaired = stream.recover_claude_native_metadata(
+            SID, catalog(chat.rows), path=chat.save(), timestamps={}, internal_events={})
+        assert {m.uuid for m in repaired} - {"note"} == expected | {"next"}, layout
+        checked += 1
+    assert checked
+
+
 @pytest.mark.parametrize("incomplete", [False, True])
 def test_multiple_owners_sharing_one_result_row_are_atomic(tmp_path, incomplete):
     rows = _three_split_tools()
@@ -1246,9 +1338,17 @@ def test_recovered_split_narration_counts_toward_the_page_budget(tmp_path):
     assert stream.transcript_compact_history_page(SID, max_payload_bytes=size - 1, **args) is None
 
 
+def _interleaved_split_tools():
+    """Each tool finishes before the response writes its next call."""
+    human, a, b, c, result_c, result_b, result_a, *rest = _three_split_tools()
+    b["parentUuid"] = "result-a"
+    c["parentUuid"] = "result-b"
+    return [human, a, result_a, b, result_b, c, result_c, *rest]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("narrated", [False, True])
-async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_path, monkeypatch, narrated):
+@pytest.mark.parametrize("shape", ["siblings", "narrated", "interleaved"])
+async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_path, monkeypatch, shape):
     from cc_remote.protocol import GetTurnDetail
     from cc_remote.wrapper import machine as machine_module
     from tests.test_multisession import _mk_machine
@@ -1259,7 +1359,9 @@ async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_pa
     chat.tool("Read", {"file_path": "large"}, _image(machine.HISTORY_DIRECT_READ_BYTES))
     chat.tool("ExitPlanMode", {"plan": "# checklist"})
     chat.say("earlier reply")
-    rows = _narrated_split_tools() if narrated else _three_split_tools()
+    narrated = shape == "narrated"
+    rows = {"siblings": _three_split_tools, "narrated": _narrated_split_tools,
+            "interleaved": _interleaved_split_tools}[shape]()
     rows[0]["parentUuid"] = chat.parent
     chat.rows.extend(rows)
     path = chat.save()
