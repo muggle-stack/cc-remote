@@ -18378,8 +18378,8 @@ class WrapperMachine:
         store = self._claude_plans
         if store is None:
             raise ValueError("Claude plan store unavailable")
-        known = await asyncio.to_thread(store.known, sid)
-        if known and not refresh and not rollback:
+        known, previous_source, legacy_calls = await asyncio.to_thread(store.recovery_state, sid)
+        if known and not refresh and not rollback and not legacy_calls:
             return
         if sid.startswith("tmp-"):
             return
@@ -18389,13 +18389,14 @@ class WrapperMachine:
             return
         source_stat = await asyncio.to_thread(os.stat, path)
         source = [path, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns]
-        if known and not rollback and await asyncio.to_thread(store.source, sid) == source:
+        if known and not rollback and previous_source == source:
             return
         def read():
             # Reuse the native active-chain graph, but load only plan rows: this
             # runs on every open and mirror, and the whole chain can be huge.
             messages = transcript_plan_messages(
                 native_sid, path=path, index_store=self._history_index,
+                legacy_calls=legacy_calls if not rollback else None,
                 snapshot_size=source_stat.st_size,
                 max_record_bytes=256 * 1024 * 1024)
             if messages is not None:
@@ -18417,7 +18418,9 @@ class WrapperMachine:
             return translate_history(messages, self.cfg.tool_result_max, timestamps=timestamps,
                                      internal_user_events=internal)
         events = await asyncio.to_thread(read)
-        await asyncio.to_thread(store.recover, sid, events, source=source, refresh=refresh, rollback=rollback)
+        await asyncio.to_thread(store.recover, sid, events, source=source,
+                                refresh=refresh or bool(legacy_calls), rollback=rollback,
+                                team_calls=legacy_calls.confirmed if legacy_calls else frozenset())
 
     async def _handle_get_claude_plan(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.sid) or cmd.sid

@@ -106,7 +106,9 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v68 adds Codex question receipts to derived summaries, reusing the
 # existing bounded wire fields so older readers can still accept the page.
 # v69 includes native web.search results previously omitted from Codex history.
-_SCHEMA_VERSION = 69
+# v70 treats Claude teammate records as ancestry links, never main messages.
+_SCHEMA_VERSION = 70
+CLAUDE_TEAM_EDGE = "cc_remote_team_edge"
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -277,6 +279,16 @@ class ClaudeCompactChainIndex:
     rows: dict[str, tuple[object, ...]]
     queued_notifications: frozenset[tuple[int, str]]
     indexed_size: int
+
+
+def claude_index_row(row: dict[str, Any], offset: int) -> dict[str, Any]:
+    """Apply the same main-session visibility to SQLite and direct scans."""
+    if row.get("teamName"):
+        # A later main message can point through this UUID. Keep the edge,
+        # but never let it own a prompt, queue entry, rewind or active leaf.
+        return {"uuid": row.get("uuid"), "parentUuid": row.get("parentUuid"),
+                "type": CLAUDE_TEAM_EDGE, "subtype": row.get("type"), "isSidechain": True}
+    return rewind_anchor_row(row, offset)
 
 
 def history_prefix_samples(source, size: int) -> tuple[str, str]:
@@ -2052,16 +2064,17 @@ class HistoryIndexStore:
                 # child detail and the raw Claude compact ancestry index.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine IN ('claude', 'codex', 'dsh')")
-            if 0 < current < 52:
-                # Old graph indexes skipped last-prompt rewind anchors. Rebuild
-                # Claude narrative and ancestry even when source bytes have not
-                # changed; retain other engines, images and Agent detail assets.
+            if 0 < current < 70:
+                # Old graphs omitted rewind anchors (before v52) or could not
+                # distinguish teammate messages. Rebuild only derived Claude
+                # history and ancestry, keeping images and agent detail assets.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
             if current != _SCHEMA_VERSION:
-                connection.execute("DELETE FROM codex_history_readouts")
+                if current != 69:
+                    connection.execute("DELETE FROM codex_history_readouts")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:
             os.chmod(self.path, 0o600)
@@ -2243,7 +2256,7 @@ class HistoryIndexStore:
                     scan_offset = source.tell()
                     if not isinstance(row, dict):
                         continue
-                    row = rewind_anchor_row(row, offset)
+                    row = claude_index_row(row, offset)
                     if (row.get("type") == "queue-operation"
                             and row.get("operation") == "enqueue"):
                         content = row.get("content")

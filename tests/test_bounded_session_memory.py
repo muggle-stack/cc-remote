@@ -421,6 +421,133 @@ def test_plan_append_reindexes_a_previously_inactive_branch(tmp_path):
     check("# alternate")
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_team_rows_are_only_ancestry_edges_for_pages_and_plans(tmp_path, indexed, compact):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    if compact:
+        chat.user("previous")
+        chat.say("before compaction")
+        chat.compact()
+    first = chat.user("main request")
+    chat.tool("ExitPlanMode", {"plan": "# main"})
+    chat.say("main answer")
+    start = len(chat.rows)
+    chat.say("team answer")
+    chat.user("team request")
+    chat.tool("ExitPlanMode", {"plan": "# team"})
+    chat.say("team output" * 2000)
+    for row in chat.rows[start:]:
+        row["teamName"] = "workers"
+    team_ids = {row["uuid"] for row in chat.rows[start:]}
+    path = chat.save()
+
+    def check(expected):
+        store = HistoryIndexStore(tmp_path / "index") if indexed else None
+        args = _read(path, store)
+        page = stream.transcript_compact_history_page(
+            SID, limit=2, include_uncompacted=not compact, max_payload_bytes=8192, **args)
+        assert page is not None
+        assert [m.message["content"] for m in page.messages
+                if m.type == "user" and isinstance(m.message["content"], str)
+                and m.message["content"] in ("main request", "team request", "follow-up")] == expected
+        assert team_ids.isdisjoint(m.uuid for m in page.messages)
+        assert any(m.uuid == chat.rows[start - 1]["uuid"] for m in page.messages)
+        plan = stream.transcript_plan_messages(SID, **args)
+        assert [m.type for m in plan] == ["assistant", "user"]
+        assert plan[0].message["content"][0]["input"]["plan"] == "# main"
+        return stream.transcript_next_turn_cursor(
+            turn_id=first, snapshot_size=chat.path.stat().st_size, **args)
+
+    assert check(["main request"]) is None
+    # A later main turn can link through the hidden rows. A warm graph must
+    # retain that link without turning a teammate prompt into a page cursor.
+    followup = chat.user("follow-up")
+    chat.say("normal reply")
+    with chat.path.open("a") as out:
+        for row in chat.rows[-2:]:
+            out.write(json.dumps(row) + "\n")
+    assert check(["main request", "follow-up"]) == followup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["team_only", "overwritten", "live"])
+async def test_existing_team_plan_is_repaired_from_unchanged_history(tmp_path, monkeypatch, case):
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("main")
+    if case != "team_only":
+        chat.tool("ExitPlanMode", {"plan": "# original"})
+    chat.tool("ExitPlanMode", {"plan": "# team"})
+    # Previous projections lost teamName before folding the tool events.
+    old_events = list(_chain_events(chat.save(), machine._history_index)[1])
+    for row in chat.rows[-2:]:
+        row["teamName"] = "workers"
+    path = chat.save()
+    stat = os.stat(path)
+    source = [path, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    store = machine._claude_plans
+    old = store.recover(SID, old_events, source=source)
+    assert old.document == "# team"
+    with store._db() as db:
+        data = store._load(db, SID)
+        data["projection_version"] = 1
+        store._save(db, SID, data)
+    if case == "live":
+        # The main thread has advanced beyond the persisted transcript.
+        store.observe(SID, ToolUse(message_id="live", tool_use_id="pending", tool="ExitPlanMode",
+                                   input={"plan": "# latest"}))
+        live = store.get(SID)
+        assert live.document == "# latest"
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    async with machine._claude_plan_lock:
+        await machine._recover_claude_plan(SID, refresh=True)
+    restored = store.get(SID)
+    if case == "live":
+        assert restored == live
+        return
+    if case == "overwritten":
+        assert restored.document == "# original" and restored.revision > old.revision
+    else:
+        assert restored is None
+    assert store.source(SID) == source
+
+
+@pytest.mark.asyncio
+async def test_large_linear_history_excludes_teammate_finals_and_plans(tmp_path, monkeypatch):
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("earlier")
+    chat.tool("Read", {"file_path": "large"}, _image(machine.HISTORY_DIRECT_READ_BYTES))
+    chat.say("earlier reply")
+    chat.user("main")
+    chat.tool("ExitPlanMode", {"plan": "# original"})
+    chat.say("main reply")
+    chat.tool("ExitPlanMode", {"plan": "# other"})
+    chat.say("teammate reply")
+    for row in chat.rows[-3:]:
+        row["teamName"] = "workers"
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: path)
+    machine._watch[SID] = dict(path=path, engine="claude", external=False, size=os.stat(path).st_size)
+    for _ in range(2):
+        head = await machine._build_requested_history(
+            SID, before=None, limit=1, cwd=None, detail="summary")
+        assert head.authoritative and not head.error and head.has_more
+        assert [turn.prompt for turn in head.turns] == ["main"]
+        assert [block["text"] for block in head.turns[0].model_dump()["blocks"]
+                if block.get("channel") == "final"] == ["main reply"]
+        async with machine._claude_plan_lock:
+            await machine._recover_claude_plan(SID, refresh=True)
+        assert machine._claude_plans.get(SID).document == "# original"
+
+
 def test_plan_append_rechecks_receipt_id_when_history_changes_in_place(tmp_path):
     chat = _Transcript(tmp_path / f"{SID}.jsonl")
     chat.user("start")

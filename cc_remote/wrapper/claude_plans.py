@@ -10,13 +10,22 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
-PROJECTION_VERSION = 1
+PROJECTION_VERSION = 2
+
+
+@dataclass
+class LegacyPlanCalls:
+    """Only a native team tool invocation can retire a pre-v2 call."""
+
+    candidates: set[str]
+    confirmed: frozenset[str] = frozenset()
 
 
 def task_steps(data: dict) -> list[dict]:
@@ -229,14 +238,29 @@ class ClaudePlanStore:
         with self.lock, self._db() as db:
             return self._plan(self._load(db, sid))
 
-    def source(self, sid: str):
+    def recovery_state(self, sid: str):
+        """Return the usable source and calls to check on a pre-v2 upgrade."""
         with self.lock, self._db() as db:
-            data = self._load(db, sid) or {}
-            # Older projections discarded tasks before the first plan tool.
-            # Re-read unchanged native history once with the current reducer.
-            return data.get("source") if data.get("projection_version") == PROJECTION_VERSION else None
+            data = self._load(db, sid)
+            if data is None:
+                return False, None, None
+            if data.get("projection_version") == PROJECTION_VERSION:
+                return True, data.get("source"), None
+            # A live-only plan has no source to migrate. Retain its ordinary
+            # lag protection even if its calls have not reached disk yet.
+            calls = set()
+            if data.get("source"):
+                calls.update(data.get("calls", {}))
+                calls.update(data.get("seen", []))
+                if data.get("plan"):
+                    calls.add(data["plan"]["id"].removeprefix("plan:"))
+            return True, None, LegacyPlanCalls(calls) if calls else None
 
-    def recover(self, sid: str, events, *, source=None, refresh=False, rollback=False) -> ClaudePlan | None:
+    def source(self, sid: str):
+        return self.recovery_state(sid)[1]
+
+    def recover(self, sid: str, events, *, source=None, refresh=False, rollback=False,
+                team_calls: frozenset[str] = frozenset()) -> ClaudePlan | None:
         with self.lock, self._db() as db:
             data = self._load(db, sid)
             if data is None or refresh or rollback:
@@ -272,10 +296,15 @@ class ClaudePlanStore:
                 # projection only when the source includes its last accepted
                 # result and every still-pending native call. Missing history
                 # (including compaction) must never clear a retained document.
-                caught_up = data is None or (
-                    set(data.get("calls", {})).issubset(known)
-                    and (not data.get("seen") or data["seen"][-1] in candidate.get("seen", [])))
-                if rollback or (caught_up and (new is not None or old is None)):
+                # Ignore only calls positively identified on native team
+                # records. Missing records alone never prove team ownership.
+                last = next((key for key in reversed((data or {}).get("seen", []))
+                             if key not in team_calls), None)
+                known.update(team_calls)
+                caught_up = (set((data or {}).get("calls", {})).issubset(known)
+                             and (last is None or last in candidate.get("seen", [])))
+                team_only = old is not None and old.id.removeprefix("plan:") in team_calls
+                if rollback or (caught_up and (new is not None or old is None or team_only)):
                     if rollback:
                         # This source is the authoritative post-rewind chain,
                         # not a lagging read. Discard removed calls/receipts but

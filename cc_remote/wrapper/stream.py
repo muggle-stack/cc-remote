@@ -38,12 +38,14 @@ from claude_agent_sdk.types import (
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
 from cc_remote.wrapper.history_store import (
     _FINGERPRINT_SAMPLE_BYTES,
+    CLAUDE_TEAM_EDGE,
     HistorySourceFingerprint,
+    claude_index_row,
     history_prefix_samples,
     history_source_extends,
 )
 from cc_remote.wrapper.history_metrics import history_stage
-from cc_remote.wrapper.claude_plans import PLAN_TOOLS
+from cc_remote.wrapper.claude_plans import PLAN_TOOLS, LegacyPlanCalls
 from cc_remote.claude_paths import claude_projects_dir
 from cc_remote.claude_steering import is_interrupted_user_content
 from cc_remote.protocol import (
@@ -60,7 +62,7 @@ from cc_remote.wrapper.claude_compaction import (
 )
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 from cc_remote.wrapper.claude_model_fallback import FALLBACK_TOOL, model_fallback_event
-from cc_remote.wrapper.claude_rewind_history import REWIND_ANCHOR, rewind_anchor_row
+from cc_remote.wrapper.claude_rewind_history import REWIND_ANCHOR
 from cc_remote.wrapper.turn_changes import native_claude_diff
 from cc_remote.wrapper.token_usage import UsageLedger, native_usage
 
@@ -2127,7 +2129,7 @@ def _transcript_graph_index(
                         continue
                     if not isinstance(row, dict):
                         continue
-                    row = rewind_anchor_row(row, offset)
+                    row = claude_index_row(row, offset)
                     if (row.get("type") == "queue-operation"
                             and row.get("operation") == "enqueue"):
                         content = row.get("content")
@@ -2193,7 +2195,10 @@ def _ordered_graph_chain(
                 return None
             cursor = None
             break
-        chain_ids.append(cursor)
+        # Walk through team edges to the previous main turn without
+        # charging their payloads to a page or replaying their plan calls.
+        if metadata[0] != CLAUDE_TEAM_EDGE:
+            chain_ids.append(cursor)
         row_type, subtype, parent_uuid, logical_parent_uuid = metadata[:4]
         parent = (
             logical_parent_uuid
@@ -3602,11 +3607,33 @@ def _plan_message(session_id: str, uid: str, row: dict[str, Any],
     )
 
 
+def _team_plan_calls(source, rows, ids: set[str], record_limit: int) -> frozenset[str]:
+    """Check pre-v2 call ownership against the same snapshot as the main plan."""
+    found: set[str] = set()
+    for uid, metadata in rows.items():
+        if metadata[:2] != (CLAUDE_TEAM_EDGE, "assistant"):
+            continue
+        row = _indexed_transcript_row(source, uid, metadata, max_record_bytes=record_limit)
+        if not row or not row.get("teamName"):
+            continue
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        found.update(block["id"] for block in content if _claude_history_tool_use_block(block)
+                     and str(block.get("name") or "").lower() in PLAN_TOOLS
+                     and isinstance(block.get("id"), str) and block["id"] in ids)
+        if found == ids:
+            break
+    return frozenset(found)
+
+
 def transcript_plan_messages(
     session_id: str,
     *,
     path: str,
     index_store=None,
+    legacy_calls: LegacyPlanCalls | None = None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
 ) -> list[SimpleNamespace] | None:
@@ -3636,6 +3663,9 @@ def transcript_plan_messages(
                 return None
             messages, fresh = _scan_plan_calls(
                 source, session_id, ordered_ids, rows, snapshot, end, record_limit, cached)
+            if legacy_calls is not None:
+                legacy_calls.confirmed = _team_plan_calls(
+                    source, rows, legacy_calls.candidates, record_limit)
     except (OSError, ValueError):
         return None
     with _plan_rows_lock:

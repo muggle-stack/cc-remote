@@ -316,12 +316,12 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     assert not store._compact_memory
 
 
-def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
+def test_web_search_migration_rebuilds_codex_pages_and_details(tmp_path):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
     store = HistoryIndexStore(tmp_path / "state")
-    for engine in ("codex", "claude"):
+    for engine in ("codex", "claude", "dsh"):
         for name, event in (
             ("native", {"type": "turn_end", "ok": True}),
             ("legacy", {"type": "tool_use", "tool_use_id": "s", "tool": "webSearch", "input": {}}),
@@ -338,11 +338,12 @@ def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
         for table in ("history_pages", "history_turn_details"):
-            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("claude",)] * 3
+            # v69 reprojects web search and v70 removes stale Claude teammates.
+            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("dsh",)] * 3
 
 
 @pytest.mark.parametrize("old_version", [64, 65, 66, 67])
-def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_version):
+def test_question_migration_preserves_unaffected_codex_and_dsh_pages(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
@@ -358,10 +359,9 @@ def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_v
         connection.execute(f"PRAGMA user_version={old_version}")
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
-        expected = [("claude",), ("codex",), ("dsh",)] if old_version == 67 else [("codex",), ("dsh",)]
+        expected = [("codex",), ("dsh",)]
         assert connection.execute("SELECT engine FROM history_pages ORDER BY engine").fetchall() == expected
-        assert connection.execute("SELECT engine FROM history_turn_details ORDER BY engine").fetchall() == [
-            ("claude",), ("codex",), ("dsh",)]
+        assert connection.execute("SELECT engine FROM history_turn_details ORDER BY engine").fetchall() == expected
 
 
 @pytest.mark.parametrize("old_version", [44, 45, 46, 47, 48, 49])
@@ -410,9 +410,8 @@ def test_narrative_migration_preserves_dsh_and_assets(tmp_path, old_version):
             assert sorted(connection.execute(f"SELECT engine FROM {table}").fetchall()) == [
                 ("dsh",)]
         assert connection.execute("SELECT COUNT(*) FROM history_image_assets").fetchone()[0] == 3
-        # Visible-user cursors (including native /goal) rebuild only before v56.
-        assert connection.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == (
-            0 if old_version < 56 else 1)
+        # Old visible-user cursors did not distinguish team messages.
+        assert connection.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == 0
     migrated.put_page("claude", "claude", source, before=None, limit=4, page=_page("repaired"))
     reopened = HistoryIndexStore(tmp_path / "state")
     assert reopened.get_page("claude", "claude", source, before=None, limit=4) == _page("repaired")
@@ -2037,13 +2036,15 @@ def test_materialized_turn_defers_images_and_bounds_large_prompt():
     (59, False, False),
     (60, False, True),
     (61, True, True),
+    (69, True, True),
 ])
 def test_compact_branch_migration_rebuilds_claude_projections(
         tmp_path, version, keep_codex_page, keep_codex_detail):
     source_path = tmp_path / "native.jsonl"
-    source_path.write_text("{}\n")
+    source_path.write_text(_compact_row("main"))
     source = HistorySourceFingerprint.capture(source_path)
     store = HistoryIndexStore(tmp_path / "state")
+    assert _compact_index(store, source_path).leaf == "main"
     for engine in ("claude", "codex", "dsh"):
         assert store.put_page(engine, engine, source, before=None, limit=4, page=_page(engine))
         store.put_image_asset(
@@ -2065,6 +2066,7 @@ def test_compact_branch_migration_rebuilds_claude_projections(
             engine, engine, source, engine, "image", "thumbnail") == ("image/png", 1, 1, b"image")
     with sqlite3.connect(migrated.path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION
+        assert connection.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == 0
 
 
 def test_cache_size_totals_never_read_cached_payloads(tmp_path):
