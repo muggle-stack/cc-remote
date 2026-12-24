@@ -965,8 +965,76 @@ def _three_split_tools():
     return rows
 
 
+def _narrated_split_tools():
+    from tests.test_claude_queued_prompt_history import record
+
+    rows = _three_split_tools()
+    # Two off-chain calls share the same pair of non-tool ancestors.
+    text = record("note", "call-a", "assistant", [{"type": "text", "text": "Check both files."}], 2)
+    thought = record("thought", "note", "assistant", [{"type": "thinking", "thinking": "Compare."}], 2)
+    for row in (text, thought):
+        row["sessionId"] = SID
+        row["message"]["id"] = rows[1]["message"]["id"]
+    rows[2]["parentUuid"] = rows[3]["parentUuid"] = "thought"
+    rows[2:2] = [text, thought]
+    return rows
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("case", [
+    "shared", "only_c", "through_b", "no_receipts", "wrong_source", "other_message",
+    "team", "meta", "subagent", "sidechain",
+])
+def test_split_narration_requires_a_verified_descendant(tmp_path, indexed, case):
+    rows = _narrated_split_tools()
+    if case in {"only_c", "through_b"}:
+        if case == "through_b":
+            # The path proves the note, not the intervening tool without a receipt.
+            rows[5]["parentUuid"] = "call-b"
+        rows = [r for r in rows if r["uuid"] != "result-b"]
+    elif case == "no_receipts":
+        rows = [r for r in rows if r["uuid"] not in {"result-b", "result-c"}]
+    elif case == "wrong_source":
+        for r in rows:
+            if r["uuid"] in {"result-b", "result-c"}:
+                r["sourceToolAssistantUUID"] = "call-a"
+    elif case == "other_message":
+        rows[2]["message"]["id"] = "different"
+    elif case == "team":
+        rows[2]["teamName"] = "workers"
+    elif case == "meta":
+        rows[2]["isMeta"] = True
+    elif case == "subagent":
+        rows[2]["parentToolUseID"] = "other"
+    elif case == "sidechain":
+        rows[2]["isSidechain"] = True
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    page, _ = _chain_events(str(path), store)
+    expected = ["human", "call-a"]
+    if case == "shared":
+        expected += ["note", "thought", "call-b", "call-c", "result-c", "result-b"]
+    elif case in {"only_c", "through_b"}:
+        expected += ["note", "thought", "call-c", "result-c"]
+    assert [m.uuid for m in page.messages] == [
+        *expected, "result-a", "answer", "next-human", "image-note"]
+
+
+def test_recovered_split_narration_counts_toward_the_page_budget(tmp_path):
+    lines = [json.dumps(row) + "\n" for row in _narrated_split_tools()]
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("".join(lines))
+    size = len("".join(lines[:-2]).encode())
+    args = dict(path=str(path), before="next-human", limit=1, include_uncompacted=True)
+    page = stream.transcript_compact_history_page(SID, max_payload_bytes=size, **args)
+    assert page is not None and len(page.messages) == len(lines) - 2
+    assert stream.transcript_compact_history_page(SID, max_payload_bytes=size - 1, **args) is None
+
+
 @pytest.mark.asyncio
-async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_path, monkeypatch):
+@pytest.mark.parametrize("narrated", [False, True])
+async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_path, monkeypatch, narrated):
     from cc_remote.protocol import GetTurnDetail
     from cc_remote.wrapper import machine as machine_module
     from tests.test_multisession import _mk_machine
@@ -977,7 +1045,7 @@ async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_pa
     chat.tool("Read", {"file_path": "large"}, _image(machine.HISTORY_DIRECT_READ_BYTES))
     chat.tool("ExitPlanMode", {"plan": "# checklist"})
     chat.say("earlier reply")
-    rows = _three_split_tools()
+    rows = _narrated_split_tools() if narrated else _three_split_tools()
     rows[0]["parentUuid"] = chat.parent
     chat.rows.extend(rows)
     path = chat.save()
@@ -996,6 +1064,10 @@ async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_pa
         for kind in ("tool_use", "tool_result"):
             assert sorted(e["tool_use_id"] for e in detail.events if e["type"] == kind) == [
                 "call-a", "call-b", "call-c"]
+        if narrated:
+            assert [(e["channel"], e["text"]) for e in detail.events if e["type"] == "delta"] == [
+                ("commentary", "Check both files."), ("thinking", "Compare."),
+                ("final", "The diagram is ready.")]
         async with machine._claude_plan_lock:
             await machine._recover_claude_plan(SID, refresh=True)
         assert machine._claude_plans.get(SID).steps == [{"step": "third", "status": "pending"}]

@@ -2493,6 +2493,9 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
         if end == first_receipt:
             continue
         split_owners = {}
+        # Record which verified ancestors are narration. A tool on the path
+        # still needs its own receipt, even if a later tool has one.
+        narrative: dict[str, bool] = {}
         pending = list(splits.get(parent, ()))
         while pending:
             sibling = pending.pop()
@@ -2509,6 +2512,14 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
             if extra & calls:
                 continue
             # Only follow links through verified blocks of this API message.
+            if sibling in splits:
+                content = msg.get("content")
+                narrative[sibling] = (
+                    not extra and msg.get("role", "assistant") == "assistant"
+                    and isinstance(content, list) and bool(content)
+                    and all(isinstance(block, dict) and block.get("type") in (
+                        "text", "thinking", "redacted_thinking") for block in content)
+                )
             pending.extend(splits.get(sibling, ()))
             if not extra:
                 continue
@@ -2542,7 +2553,16 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
             if any(counts[tool_id] != 1 for tool_id in ids):
                 continue
             if uid in split_owners:
-                insertions.setdefault(parent, []).append(split_owners[uid][0])
+                source = split_owners[uid][0]
+                batch = insertions.setdefault(parent, [])
+                batch.append(source)
+                # Only a validated receipt makes the path visible. Consume a
+                # shared prefix once, without copying paths or recursing.
+                ancestor = rows[source][2]
+                while ancestor in narrative:
+                    if narrative.pop(ancestor):
+                        batch.append(ancestor)
+                    ancestor = rows[ancestor][2]
             anchor = next((chain[i - 1] for i in range(first_receipt, end)
                            if rows[uid][5] < rows[chain[i]][5]), chain[end - 1])
             insertions.setdefault(anchor, []).append(uid)
