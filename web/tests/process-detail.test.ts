@@ -436,6 +436,18 @@ try {
       "ordinary commentary, malformed directives and completed prefixes stay visible");
   }
 
+  const toolEnvelope = { message_id: "message", channel: "commentary" };
+  const wrapped = (text: string) => installTurnDetailProjectionPage(undefined, {
+    events: [seamUser, event({ type: "assistant_msg_start", ...toolEnvelope }),
+      ...(text ? [event({ type: "delta", text, ...toolEnvelope })] : []),
+      seamUse, event({ type: "assistant_msg_end", ...toolEnvelope })],
+    hasMore: false,
+  }, decodeSeam, { maxItems: text ? 2 : 1 }).projection;
+  const toolOnly = wrapped("");
+  assert.equal(toolOnly.capped, false, "an empty tool envelope consumes no extra display slot");
+  assert.deepEqual(toolOnly.blocks.map(block => block.kind), ["tool"]);
+  assert.deepEqual(wrapped("checking").blocks.map(block => block.kind), ["text", "tool"]);
+
   const newestSeam = installTurnDetailProjectionPage(undefined, {
     events: [seamUser, event({ ...seamUse, tool: "tool", category: "tool", input: {}, title: null }),
       event({ type: "tool_result", tool_use_id: "call", content: "files", is_error: false })],

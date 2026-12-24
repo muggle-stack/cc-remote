@@ -34,7 +34,8 @@ from claude_agent_sdk.types import (
 
 from cc_remote.attachments import decode_attachment, image_dimensions, validate_attachments
 from cc_remote.wrapper.claude_index import (
-    COMMAND, IMAGE_RECEIPT, MANUAL, PLAN, TEAM, ClaudeWindow, IndexLimit, index_line,
+    COMMAND, IMAGE_RECEIPT, MANUAL, PLAN, RECEIPT, RESULT_PREVIEW_BYTES, TEAM,
+    ClaudeWindow, IndexLimit, index_line,
 )
 from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
@@ -248,23 +249,50 @@ class _CheckedImage:
     ref: dict[str, object]
 
 
-def _project_image_receipt(row, reads):
+def _project_text_receipts(row, tool_result_max):
+    """Only shorten pure tool receipts. The elided field may be native metadata."""
+    blocks = (row.get("message") or {}).get("content")
+    if (row.get("type") != "user" or not isinstance(blocks, list) or not blocks
+            or not all(_claude_history_tool_result_block(block)
+                       and isinstance(block.get("tool_use_id"), str) for block in blocks)):
+        raise IndexLimit("cannot project mixed Claude receipt")
+    # A partial native file snapshot cannot support an authoritative diff.
+    row.pop("toolUseResult", None)
+    for block in blocks:
+        if _claude_history_tool_result_error(block):
+            block["is_error"] = True
+        output = block.get("content")
+        if not isinstance(output, str):
+            # Apply the same public text allowlist as ordinary MCP output.
+            # Never flatten image bytes or opaque result metadata into text.
+            output = _result_block_text(output)
+        # Leave one extra character for the normal translator to set truncated.
+        block["content"] = (output[:tool_result_max + 1] if output is not None
+                            else "工具输出过大，已省略")
+
+
+def _project_image_receipt(row, reads, *, allow_placeholder=False, elided=False):
     block, = row["message"]["content"]
     key = block.get("tool_use_id")
-    if key not in reads or _claude_history_tool_result_error(block):
-        raise IndexLimit("cannot associate Claude image with its Read call")
-    images = _claude_image_blocks(block["content"])
-    if len(images) != 1:
-        raise IndexLimit("missing Claude image")
-    checked = validate_claude_history_image(ClaudeHistoryImageAsset(
-        key, claude_history_image_id(key), images[0]["media_type"], images[0]["data"]))
-    if checked is None:
-        raise IndexLimit("invalid Claude image")
-    # The normal image endpoint rehydrates the authorized ID from native
-    # history. Do not keep either the base64 or a second native result copy.
-    reads.remove(key)
+    checked = None
+    if key in reads and not elided and not _claude_history_tool_result_error(block):
+        images = _claude_image_blocks(block["content"])
+        if len(images) == 1:
+            checked = validate_claude_history_image(ClaudeHistoryImageAsset(
+                key, claude_history_image_id(key), images[0]["media_type"], images[0]["data"]))
+    if checked is None and not allow_placeholder:
+        raise IndexLimit("cannot verify Claude Read image")
+    # Only verified Read results can grant access to the image endpoint.
+    # Other tools get the same text-only treatment as ordinary MCP results.
+    if checked:
+        content = _CheckedImage(checked[0])
+    elif key in reads:
+        content = "图片过大或格式不受支持，无法预览"
+    else:
+        content = "工具返回了图片，未提供预览"
+    reads.discard(key)
     row["message"] = {"role": "user", "content": [{
-        "type": "tool_result", "tool_use_id": key, "content": _CheckedImage(checked[0]),
+        "type": "tool_result", "tool_use_id": key, "content": content,
     }]}
     row.pop("toolUseResult", None)
 
@@ -620,16 +648,21 @@ def _safe_result_content(tool_name: str | None, content: Any) -> Any:
         return content
     if isinstance(content, str) or content is None:
         return content
+    text = _result_block_text(content)
+    return text if text is not None else "MCP 调用已完成"
+
+
+def _result_block_text(content: Any) -> str | None:
     blocks = content.get("content") if isinstance(content, dict) else content
     if not isinstance(blocks, list):
-        return "MCP 调用已完成"
+        return None
     texts = []
     for block in blocks[:64]:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             texts.append(block["text"])
-    return "\n".join(texts) if texts else "MCP 调用已完成"
+    return "\n".join(texts) if texts else None
 
 
 def _safe_image_read_result_content(tool_name: str, content: Any) -> Any:
@@ -2010,6 +2043,9 @@ class CompactTranscriptPage:
     internal_events: dict[str, ProcessEvent]
     has_more: bool
     oldest_cursor: str | None
+    detail_parts: int = 1
+    detail_part: int = 0
+    at_head: bool = True
 
 
 def _queued_prompt_row(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -2806,11 +2842,17 @@ def _load_compact_chain_messages(
     queued: set[tuple[int, str]],
     *,
     deferred_images: set[str] | None = None,
+    projected_results: set[str] | None = None,
+    preview_budget: int = 0,
+    tool_result_max: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
 ) -> tuple[
     list[SimpleNamespace], dict[str, float], dict[str, ProcessEvent]
 ] | None:
     reads = set()
+    # A large per-tool preference cannot override the bounded reader. The
+    # translator uses the same smaller cap so it still reports truncation.
+    preview_limit = min(tool_result_max, RESULT_PREVIEW_BYTES // 2) if projected_results else None
     messages: list[SimpleNamespace] = []
     timestamps: dict[str, float] = {}
     internal_events: dict[str, ProcessEvent] = {}
@@ -2824,19 +2866,41 @@ def _load_compact_chain_messages(
                     continue
                 source.seek(metadata[5])
                 record_limit = max(1024, int(max_record_bytes))
-                line = source.readline(record_limit + 1)
-                if (not line or len(line) > record_limit
-                        and not line.endswith(b"\n")):
+                size = metadata[7]
+                image = bool(deferred_images and uid in deferred_images)
+                project = bool(projected_results and uid in projected_results)
+                # A huge encoded body must never be decoded as one giant
+                # string just to emit a bounded UI preview.
+                if project:
+                    line = index_line(source, size, preview_chars=preview_limit + 1)
+                elif image and size > 9 << 20:
+                    line = index_line(source, size)
+                else:
+                    line = source.readline(record_limit + 1)
+                if not line or source.tell() != metadata[5] + size or size > record_limit:
                     return None
+                shortened = len(line) < size
                 try:
                     row = json.loads(line)
                 except Exception:
                     return None
                 if row.get("uuid") != uid:
                     return None
+                if project and not image:
+                    # The index estimates one preview per row. Parallel results
+                    # can retain more: charge the whole translated envelope.
+                    retained = size
+                    if shortened or size > preview_budget:
+                        _project_text_receipts(row, preview_limit)
+                        retained = len(json.dumps(row, ensure_ascii=False).encode(
+                            "utf-8", "surrogatepass"))
+                    preview_budget -= retained
+                    if preview_budget < 0:
+                        raise IndexLimit("Claude receipt previews exceed read budget")
                 if deferred_images:
-                    if uid in deferred_images:
-                        _project_image_receipt(row, reads)
+                    if image:
+                        _project_image_receipt(row, reads, allow_placeholder=tool_result_max is not None,
+                                               elided=shortened)
                     elif row.get("type") == "assistant":
                         content = (row.get("message") or {}).get("content")
                         if isinstance(content, list):
@@ -2873,6 +2937,8 @@ def _load_compact_chain_messages(
                         ),
                         tool_use_result=row.get("toolUseResult"),
                     ))
+                    if project:
+                        messages[-1].receipt_limit = preview_limit
                 elif row_type == "system" and internal is not None:
                     # The SDK projection drops system rows. Preserve a tiny
                     # positional shell so translate_history can place the
@@ -3056,11 +3122,12 @@ def transcript_plan_messages(session_id, *, path, index_store, snapshot_size=Non
 
 
 def transcript_plan_projection(session_id, *, path, index_store, snapshot_size=None,
-                               max_record_bytes=_MAX_TRANSCRIPT_RECORD_CHARS, legacy_calls=None):
+                               max_record_bytes=_MAX_TRANSCRIPT_RECORD_CHARS, legacy_calls=None,
+                               consume=None):
     """Read plan facts and any migration evidence from one consistent snapshot."""
-    def project(window):
-        messages = []
+    def messages(window):
         budget = _PLAN_READ_BYTES
+        pending = {}
         for metadata, wanted in window.plan_rows():
             row = _read_plan_record(window.source, metadata)
             blocks = row["message"]["content"]
@@ -3078,17 +3145,44 @@ def transcript_plan_projection(session_id, *, path, index_store, snapshot_size=N
                                     "tool_use_id": block["tool_use_id"]})
             task = native.get("task") if isinstance(native, dict) else None
             task_id = task.get("id") if isinstance(task, dict) else None
-            budget -= len(json.dumps([content, task_id], ensure_ascii=False).encode(
-                "utf-8", "surrogatepass"))
-            if budget < 0 or len(messages) >= 8192:
+            # The list API retains everything. Streaming recovery retains
+            # only unmatched calls and the current folded plan, so release
+            # each call's reservation when its matching receipt is applied.
+            if consume is None:
+                budget -= len(json.dumps([content, task_id], ensure_ascii=False).encode(
+                    "utf-8", "surrogatepass"))
+            else:
+                for block in content:
+                    if _claude_history_tool_use_block(block):
+                        key = block.get("id")
+                        if key not in pending:
+                            charge = len(json.dumps(block, ensure_ascii=False).encode(
+                                "utf-8", "surrogatepass"))
+                            pending[key] = charge
+                            budget -= charge
+                            if len(pending) > 256:
+                                budget += pending.pop(next(iter(pending)))
+                    else:
+                        budget += pending.pop(block.get("tool_use_id"), 0)
+            if budget < 0:
                 raise IndexLimit("Claude plan projection exceeds read budget")
-            messages.append(SimpleNamespace(
+            yield SimpleNamespace(
                 uuid=row["uuid"], type=row["type"], session_id=session_id,
                 message={"role": row["type"], "content": content},
                 tool_use_result={"task": {"id": task_id}} if task_id is not None else None,
                 parent_tool_use_id=None,
-            ))
-        return messages, window.team_plan_calls(legacy_calls)
+            )
+
+    def project(window):
+        if consume is not None:
+            result = consume(messages(window))
+        else:
+            result = []
+            for message in messages(window):
+                if len(result) >= 8192:
+                    raise IndexLimit("Claude plan projection exceeds row budget")
+                result.append(message)
+        return result, window.team_plan_calls(legacy_calls)
 
     return _read_window(path, index_store, snapshot_size, max_record_bytes, project)
 
@@ -3199,23 +3293,35 @@ def _order_delayed_retries(window, max_record_bytes):
 
 
 def _window_page(session_id, path, window, before, limit, budget, max_record_bytes,
-                 include_uncompacted, soft, lazy_images):
+                 include_uncompacted, soft, lazy_images, tool_result_max, detail_part):
     if not include_uncompacted and (window.gap or not window.has_boundary()):
         return None
-    records, more, cursor = window.page(before, limit, budget, soft, lazy_images)
+    records, more, cursor = window.page(
+        before, limit, budget, soft, lazy_images,
+        project=lazy_images and tool_result_max is not None, part=detail_part)
     if any(r["record_bytes"] > max_record_bytes for r in records):
         return None
     rows = _window_metadata(records)
     deferred = set()
-    if lazy_images and sum(r["record_bytes"] for r in records) > budget:
+    if lazy_images and (window.projected or sum(r["record_bytes"] for r in records) > budget):
         deferred = {r["uuid"] for r in records if r["flags"] & IMAGE_RECEIPT
-                    and 4096 < r["record_bytes"] <= 9 * 1024 * 1024}
+                    and (window.projected or r["record_bytes"] > 4096)}
+    results = {r["uuid"] for r in records if window.projected and r["flags"] & RECEIPT
+               and r["record_bytes"] > RESULT_PREVIEW_BYTES and r["row_type"] == "user"
+               and r["uuid"] not in deferred}
+    preview_budget = budget
+    if results:
+        preview_budget -= sum(min(4096, r["record_bytes"]) if r["uuid"] in deferred
+                              else r["record_bytes"] for r in records if r["uuid"] not in results)
     loaded = _load_compact_chain_messages(
         session_id, path, list(rows), rows, window, max_record_bytes=max_record_bytes,
-        deferred_images=deferred)
+        deferred_images=deferred, projected_results=results, preview_budget=preview_budget,
+        tool_result_max=tool_result_max)
     if loaded is None:
         return None
-    return CompactTranscriptPage(*loaded, has_more=more, oldest_cursor=cursor)
+    return CompactTranscriptPage(*loaded, has_more=more, oldest_cursor=cursor,
+                                 detail_parts=window.parts, detail_part=window.part,
+                                 at_head=before is None)
 
 
 def transcript_next_turn_cursor(
@@ -3240,6 +3346,9 @@ def transcript_compact_history_page(
     max_payload_bytes: int | None = None,
     soft_payload_bytes: int | None = None,
     lazy_images: bool = False,
+    tool_result_max: int | None = None,
+    detail_part: int | None = None,
+    detail_turn: str | None = None,
     index_store=None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
@@ -3259,9 +3368,10 @@ def transcript_compact_history_page(
     budget = min(max_payload_bytes if max_payload_bytes is not None else 32 << 20, 32 << 20)
     return _read_window(
         source_path, index_store, snapshot_size, max_record_bytes,
-        lambda window: _window_page(session_id, source_path, window, before, limit,
-                                    budget, max_record_bytes, include_uncompacted,
-                                    soft_payload_bytes, lazy_images),
+        lambda window: _window_page(
+            session_id, source_path, window, window.next_cursor(detail_turn) if detail_turn else before,
+            limit, budget, max_record_bytes, include_uncompacted, soft_payload_bytes,
+            lazy_images, tool_result_max, detail_part),
     )
 
 
@@ -3505,6 +3615,7 @@ def translate_history(
         raw_content: Any,
         *,
         is_error: bool,
+        receipt_limit: int = tool_result_max,
         source_uid: str | None = None,
     ) -> ProcessEvent:
         image_path, image_parent = image_read
@@ -3526,7 +3637,7 @@ def translate_history(
         else:
             output, was_truncated = bounded_text(
                 _safe_image_read_result_content(tool_name, raw_content),
-                tool_result_max,
+                receipt_limit,
             )
             _category, fallback_title, _server = _tool_meta(
                 tool_name, {"file_path": image_path})
@@ -3645,6 +3756,7 @@ def translate_history(
         role = msg.get("role") or m.type
         content = msg.get("content")
         native_result = _single_native_result(content, getattr(m, "tool_use_result", None))
+        receipt_limit = min(tool_result_max, getattr(m, "receipt_limit", tool_result_max))
         source_uid = m.uuid if isinstance(m.uuid, str) else ""
         message_uid = _history_id(source_uid, "msg", str(message_index))
 
@@ -3766,13 +3878,14 @@ def translate_history(
                                 image_read,
                                 raw_result_content,
                                 is_error=is_error,
+                                receipt_limit=receipt_limit,
                                 source_uid=source_uid,
                             ))
                             continue
                         text, was_truncated = bounded_text(
                             _safe_result_content(
                                 history_tool_names.get(tool_id), raw_result_content),
-                            tool_result_max)
+                            receipt_limit)
                         diff_info = history_tool_diffs.pop(tool_id, None)
                         tool_path = history_tool_paths.pop(tool_id, None)
                         native_diff = (native_claude_diff(native_result, tool_path)

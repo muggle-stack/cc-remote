@@ -875,6 +875,7 @@ def _turn_detail_page(
     max_bytes: int | None = None,
     bind_source_turn: bool = False,
     include_source_order: bool = False,
+    earliest: bool = False,
 ) -> tuple[list[dict], bool, str | None, bool, str | None]:
     """Select a source-ordered, block-complete detail window."""
     grouped_rows: dict[str, list[dict]] = {}
@@ -981,6 +982,8 @@ def _turn_detail_page(
     while boundaries[-1] > 0:
         boundaries.append(page_start(boundaries[-1]))
     end = total if requested_end is None else requested_end
+    if earliest and len(boundaries) > 1:
+        end = boundaries[-2]
     try:
         boundary_index = boundaries.index(end)
     except ValueError as exc:
@@ -16167,7 +16170,7 @@ class WrapperMachine:
                        else self.MIRROR_LIMIT),
                 max_payload_bytes=self.cfg.history_source_max_bytes,
                 soft_payload_bytes=self.HISTORY_PAGE_TARGET_BYTES,
-                lazy_images=True,
+                lazy_images=True, tool_result_max=self.cfg.tool_result_max,
                 index_store=self._history_index,
                 include_uncompacted=needs_claude_page or allow_uncompacted_page,
                 snapshot_size=(source_fingerprint.size
@@ -16966,6 +16969,7 @@ class WrapperMachine:
         )
         materialized = MaterializedHistoryPage(
             events=page_events,
+            claude_parts=claude_source_page.detail_parts if claude_source_page else 1,
             has_more=history.has_more,
             oldest_id=history.oldest_id,
             newest_id=history.newest_id,
@@ -18365,22 +18369,27 @@ class WrapperMachine:
         if not rollback and cached_source == source:
             return
 
+        def prepare(messages):
+            # Plan ownership lives in fold_plan, not in the history renderer.
+            # Never collect every historical TodoWrite snapshot in a list.
+            events = (event for message in messages
+                      for event in translate_history([message], self.cfg.tool_result_max))
+            return store.prepare_recovery(sid, events, rollback=rollback)
+
         def read():
             result = transcript_plan_projection(
                 native_sid, path=path, snapshot_size=source_stat.st_size,
-                index_store=self._history_index, legacy_calls=legacy)
+                index_store=self._history_index, legacy_calls=legacy, consume=prepare)
             if result is None:
                 raise ValueError("Claude plan source unavailable or changed")
-            messages, team_calls = result
-            events = translate_history(messages, self.cfg.tool_result_max)
             current = os.stat(path)
             if source[1:] != [current.st_ino, current.st_size, current.st_mtime_ns,
                               current.st_dev, current.st_ctime_ns]:
                 raise ValueError("Claude plan changed during recovery")
-            return events, team_calls
+            return result
 
-        events, team_calls = await asyncio.to_thread(read)
-        await asyncio.to_thread(store.recover, sid, events, source=source,
+        prepared, team_calls = await asyncio.to_thread(read)
+        await asyncio.to_thread(store.recover, sid, prepared=prepared, source=source,
                                 refresh=refresh or legacy is not None, rollback=rollback,
                                 team_calls=team_calls)
 
@@ -18966,17 +18975,18 @@ class WrapperMachine:
         *,
         cwd_hint: str | None,
         active: bool,
-    ) -> MaterializedTurnDetail | None:
+    ) -> tuple[HistorySourceFingerprint, MaterializedTurnDetail | None]:
+        """Return the exact fingerprint used for the selected detail snapshot."""
         index = self._history_index
         if index is None:
-            return None
+            return source, None
         if not active:
             snapshot = await asyncio.to_thread(
                 index.get_turn_detail_snapshot, sid, "claude", source, turn_id,
                 exact_source=True,
             )
             if snapshot is not None:
-                return snapshot
+                return source, snapshot
 
         # A background reply can extend the same turn after a completed
         # snapshot. Rebuild that turn even if newer prompts already moved it
@@ -19002,7 +19012,7 @@ class WrapperMachine:
         )
         if (snapshot is not None or before is not None or refreshed.error
                 or refreshed.authoritative is False or not refreshed.has_more):
-            return snapshot
+            return current, snapshot
 
         # Older assistant-only projections may lack a native user boundary.
         # Confirm they are outside the current head before reusing their cache.
@@ -19014,15 +19024,78 @@ class WrapperMachine:
             turn_id in (turn.get("id"), turn.get("historyTurnId"), turn.get("clientMsgId"))
             for turn in head.turns
         ):
-            return None
+            return current, None
         previous = await asyncio.to_thread(
             index.get_turn_detail_snapshot, sid, "claude", current, turn_id,
         )
         if previous is not None and not any(
             event.get("type") == "user_msg" for event in previous.events
         ):
-            return previous
-        return None
+            return current, previous
+        return current, None
+
+    def _claude_part_detail(self, sid, cmd, source, *, snapshot=None, active=False):
+        """Page inside one bounded native part and across adjacent parts.
+
+        A cursor is valid only for this exact file, session and turn. Never
+        accept client offsets into the transcript or reuse an old part number
+        after an append, compaction or rewrite.
+        """
+        tag = hashlib.sha256(f"{source.token}\0{sid}\0{cmd.turn_id}".encode()).hexdigest()[:32]
+        edge = "head"
+        if snapshot is not None:
+            if snapshot.source_token != source.token:
+                raise ValueError("stale Claude snapshot")
+            parts = snapshot.claude_parts
+            part = parts - 1
+            rows = snapshot.events
+        else:
+            match = re.fullmatch(r"cl1\.([a-f0-9]{32})\.([0-9]{1,6})\.(head|tail|[0-9]{1,8})", cmd.before)
+            if not match or match[1] != tag:
+                raise ValueError("invalid Claude detail cursor")
+            part, edge = int(match[2]), match[3]
+            _, native = self._claude_target(sid)
+            page = transcript_compact_history_page(
+                native, path=source.path, limit=1, detail_turn=cmd.turn_id, detail_part=part,
+                lazy_images=True, include_uncompacted=True, tool_result_max=self.cfg.tool_result_max,
+                max_payload_bytes=self.cfg.history_source_max_bytes, snapshot_size=source.size,
+                index_store=self._history_index, max_record_bytes=min(
+                    256 << 20, max(64 << 20, self.cfg.history_source_max_bytes)))
+            if (page is None or page.detail_parts < 2 or page.detail_part != part
+                    or page.oldest_cursor != cmd.turn_id):
+                raise ValueError("unavailable Claude detail part")
+            parts = page.detail_parts
+            events = translate_history(
+                page.messages, self.cfg.tool_result_max, timestamps=page.timestamps,
+                internal_user_events=page.internal_events,
+                client_message_ids=self._claude_history_client_message_ids(sid, source.path),
+                snapshot_in_progress=(active and page.at_head) or part + 1 < parts)
+            if any(isinstance(e, ToolUse) and e.tool.lower() in {"agent", "task"} for e in events):
+                events = merge_subagent_history(events, translate_subagent_history(
+                    native, self.cfg.tool_result_max, path=source.path))
+            for event in events:
+                self._normalize_preview_write_event(event)
+                event.sid = sid
+                if isinstance(event, UserMsg):
+                    event.prompt, files = self._strip_attachment_paths(event.prompt)
+                    if files and not event.files:
+                        event.files = files
+            rows = [event.model_dump(mode="json") for event in events]
+        if history_turn_id(rows) != cmd.turn_id or HistorySourceFingerprint.capture(source.path) != source:
+            raise ValueError("Claude detail source changed")
+
+        def cursor(index, inner):
+            if 0 <= index < parts:
+                return f"cl1.{tag}.{index}.{inner}"
+            return None
+
+        events, _, older, _, newer = _turn_detail_page(
+            rows, bind_source_turn=True, before=edge if edge.isdigit() else None,
+            earliest=edge == "tail", limit=getattr(cmd, "limit", 192),
+            max_bytes=min(8 << 20, max(512 << 10, self.cfg.ws_max_size_bytes // 2)))
+        previous = cursor(part, older) if older else cursor(part - 1, "head")
+        following = cursor(part, newer) if newer else cursor(part + 1, "tail")
+        return events, bool(previous), previous, bool(following), following
 
     async def _handle_get_turn_detail(self, cmd) -> TurnDetail:
         """Return one heavyweight turn projection to its requesting browser."""
@@ -19154,6 +19227,31 @@ class WrapperMachine:
                     return await send(error="详细过程已更新，请重新加载该轮", reset_required=True)
                 # An initial read can still use the ordinary official/indexed
                 # path when the optional local rollout is unavailable.
+
+        async def send_claude_part(source, snapshot=None):
+            try:
+                async with self._claude_history_slots:
+                    part = await asyncio.to_thread(
+                        self._claude_part_detail, sid, cmd, source, snapshot=snapshot,
+                        active=bool(ctx is not None and ctx.state != "idle" and ctx.claude_write_active))
+                if self._history_revision(sid) != revision:
+                    raise ValueError("history revision changed")
+            except (ValueError, OSError):
+                return await send(error="详细过程已更新，请重新加载该轮", reset_required=True)
+            page, more, older, has_newer, newer = part
+            return await send(page, has_more=more, oldest_cursor=older,
+                              has_newer=has_newer, newer_cursor=newer)
+
+        if not is_codex and raw_before and raw_before.startswith("cl1."):
+            path = await asyncio.to_thread(self._claude_transcript_path_for_wire, sid)
+            if path:
+                try:
+                    source = await asyncio.to_thread(HistorySourceFingerprint.capture, path)
+                except OSError:
+                    pass
+                else:
+                    return await send_claude_part(source)
+            return await send(error="详细过程已更新，请重新加载该轮", reset_required=True)
         try:
             snapshot_cursor = _decode_turn_detail_snapshot_cursor(raw_before)
         except ValueError:
@@ -19463,7 +19561,7 @@ class WrapperMachine:
                     )
                     if callable(snapshot_reader):
                         if first_claude_page:
-                            detail_snapshot = await self._read_first_claude_turn_detail(
+                            source, detail_snapshot = await self._read_first_claude_turn_detail(
                                 sid, indexed_turn_id, source,
                                 cwd_hint=ctx.cwd if ctx is not None else None,
                                 active=active_turn,
@@ -19518,6 +19616,8 @@ class WrapperMachine:
             detail_snapshot = None
         if rows is None:
             return await send(error="详细过程已过期，请刷新会话后重试")
+        if not is_codex and detail_snapshot is not None and detail_snapshot.claude_parts > 1:
+            return await send_claude_part(source, detail_snapshot)
         if is_codex and indexed_turn_id != cmd.turn_id:
             try:
                 rows = _rebind_turn_detail_visible_id(

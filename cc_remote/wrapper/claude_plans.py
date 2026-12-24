@@ -17,7 +17,8 @@ from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
 # v1 could accept teammate calls and miss calls split across receipts.
-PROJECTION_VERSION = 2
+# v3 preserves the position of identical replays and teammate bridges.
+PROJECTION_VERSION = 3
 
 
 def task_steps(data: dict) -> list[dict]:
@@ -253,37 +254,53 @@ class ClaudePlanStore:
             checked = data.get("checked_projection_version") == PROJECTION_VERSION
             return True, data.get("source") if checked else None, frozenset(ids)
 
-    def recover(self, sid: str, events, *, source=None, refresh=False, rollback=False,
+    def prepare_recovery(self, sid, events, *, rollback=False):
+        """Fold a snapshot incrementally, without publishing unverified data."""
+        with self.lock, self._db() as db:
+            initial = self._load(db, sid)
+        return initial, self._fold_recovery(initial, events, rollback)
+
+    def _fold_recovery(self, data, events, rollback):
+        old = self._plan(data)
+        boundaries = dict((data or {}).get("boundaries", {}))
+        if old:
+            # Older projections already identify their current start,
+            # even if they did not persist implicit boundaries yet.
+            boundaries[old.id.removeprefix("plan:")] = True
+        candidate = {"revision": max((data or {}).get("revision", 0), old.revision if old else 0),
+                     "boundaries": boundaries, "projection_version": PROJECTION_VERSION}
+        retained = set()
+        dismissed_after = ((data or {}).get("seen") or [None])[-1] if old and old.dismissed and not rollback else None
+        for event in events:
+            hidden = self._plan(candidate) if (candidate.get("plan") or {}).get("dismissed") else None
+            fold_plan(candidate, event)
+            if hidden and self._plan(candidate) != hidden:
+                # Match observe(): new native work reopens the old plan
+                # before a later exit can be classified as a new one.
+                candidate["plan"]["dismissed"] = False
+            if isinstance(event, ToolUse) and not event.parent_id and event.tool.lower() in {"enterplanmode", "exitplanmode"}:
+                retained.add(event.tool_use_id)
+            if (isinstance(event, ToolResult) and event.tool_use_id == dismissed_after
+                    and (candidate.get("plan") or {}).get("id") == old.id):
+                # A native append can be read before its live events.
+                # Apply the current receipt at its known native frontier,
+                # never to an earlier plan or after the appended work.
+                candidate["plan"]["dismissed"] = True
+                dismissed_after = None
+        return candidate, retained
+
+    def recover(self, sid: str, events=(), *, prepared=None, source=None, refresh=False, rollback=False,
                 team_calls: frozenset[str] = frozenset()) -> ClaudePlan | None:
         with self.lock, self._db() as db:
             data = self._load(db, sid)
             if data is None or refresh or rollback:
                 old = self._plan(data)
-                boundaries = dict((data or {}).get("boundaries", {}))
-                if old:
-                    # Older projections already identify their current start,
-                    # even if they did not persist implicit boundaries yet.
-                    boundaries[old.id.removeprefix("plan:")] = True
-                candidate = {"revision": max((data or {}).get("revision", 0), old.revision if old else 0),
-                             "boundaries": boundaries, "projection_version": PROJECTION_VERSION}
-                retained = set()
-                dismissed_after = ((data or {}).get("seen") or [None])[-1] if old and old.dismissed and not rollback else None
-                for event in events:
-                    hidden = self._plan(candidate) if (candidate.get("plan") or {}).get("dismissed") else None
-                    fold_plan(candidate, event)
-                    if hidden and self._plan(candidate) != hidden:
-                        # Match observe(): new native work reopens the old plan
-                        # before a later exit can be classified as a new one.
-                        candidate["plan"]["dismissed"] = False
-                    if isinstance(event, ToolUse) and not event.parent_id and event.tool.lower() in {"enterplanmode", "exitplanmode"}:
-                        retained.add(event.tool_use_id)
-                    if (isinstance(event, ToolResult) and event.tool_use_id == dismissed_after
-                            and (candidate.get("plan") or {}).get("id") == old.id):
-                        # A native append can be read before its live events.
-                        # Apply the current receipt at its known native frontier,
-                        # never to an earlier plan or after the appended work.
-                        candidate["plan"]["dismissed"] = True
-                        dismissed_after = None
+                if prepared is None:
+                    candidate, retained = self._fold_recovery(data, events, rollback)
+                else:
+                    initial, (candidate, retained) = prepared
+                    if data != initial:
+                        raise ValueError("Claude plan changed during recovery")
                 new = self._plan(candidate)
                 known = set(candidate.get("calls", {})) | set(candidate.get("seen", []))
                 # A sampled transcript can lag the reader. Replace a live
@@ -303,7 +320,9 @@ class ClaudePlanStore:
                         # not a lagging read. Discard removed calls/receipts but
                         # advance the boundary already published to clients.
                         candidate["revision"] += 1
-                        candidate["boundaries"] = {key: True for key in boundaries if key in retained}
+                        candidate["boundaries"] = {
+                            key: True for key in candidate["boundaries"] if key in retained
+                        }
                         if new:
                             new.revision = candidate["revision"]
                             if old and old.id == new.id:

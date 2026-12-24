@@ -198,7 +198,15 @@ function materializeSegments(
         : "message_id" in event ? `text:${event.message_id}` : null;
       if (identity) sourceOrders.set(identity, event.source_order);
     }
+    // Claude wraps tool-only messages in an empty commentary start/end.
+    // The tool already owns that identity. Keep the raw envelopes for
+    // decoding, but don't charge a second visible item for empty text.
+    const toolMessages = new Set(decoded.blocks.flatMap(
+      block => block.kind === "tool" ? [block.message_id] : []));
     for (const item of decoded.blocks) {
+      if (item.kind === "text" && item.channel === "commentary" && item.done
+          && !item.text && !item.delivery && !item.questions?.length
+          && toolMessages.has(item.message_id)) continue;
       const identity = blockIdentity(item);
       const sourceOrder = sourceOrders.get(identity);
       const block = sourceOrder == null ? item : { ...item, sourceOrder };

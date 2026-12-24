@@ -112,7 +112,8 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v70 stores routing and tool identities with the offsets, never tool payloads.
 # Rebuild Claude pages/details missing split batches or containing teammate messages.
 # v71 uses the complete queued task text for matching, including elided fragments.
-_SCHEMA_VERSION = 71
+# v72 keeps the original position of byte-identical UUID replays.
+_SCHEMA_VERSION = 72
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -357,6 +358,8 @@ class MaterializedHistoryPage:
     # user-item id without appending another source record first. Bind a newest-
     # page projection to the complete source-proven active task set.
     active_task_ids: tuple[str, ...] = ()
+    # A segmented Claude page contains only one turn's newest process part.
+    claude_parts: int = 1
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -367,6 +370,7 @@ class MaterializedHistoryPage:
             "turns": list(self.turns),
             "in_progress": self.in_progress,
             "active_task_ids": list(self.active_task_ids),
+            "claude_parts": self.claude_parts,
         }
 
     def semantic_token(self) -> str:
@@ -390,6 +394,7 @@ class MaterializedHistoryPage:
             "turns": list(self.turns),
             "in_progress": self.in_progress,
             "active_task_ids": list(self.active_task_ids),
+            "claude_parts": self.claude_parts,
         }
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True,
@@ -415,6 +420,9 @@ class MaterializedHistoryPage:
         raw_in_progress = payload.get("in_progress")
         if raw_in_progress is not None and not isinstance(raw_in_progress, bool):
             raise ValueError("invalid materialized history lifecycle")
+        parts = payload.get("claude_parts", 1)
+        if type(parts) is not int or parts < 1:
+            raise ValueError("invalid Claude detail part count")
         raw_active_task_ids = payload.get("active_task_ids", [])
         if not isinstance(raw_active_task_ids, (list, tuple)) or not all(
                 isinstance(value, str) and value
@@ -442,6 +450,7 @@ class MaterializedHistoryPage:
             turns=tuple(normalized_turns),
             in_progress=raw_in_progress,
             active_task_ids=tuple(sorted(set(raw_active_task_ids))),
+            claude_parts=parts,
         )
 
 
@@ -457,6 +466,7 @@ class MaterializedTurnDetail:
     events: tuple[dict[str, Any], ...]
     turn_id: str
     source_token: str | None = None
+    claude_parts: int = 1
 
 
 def group_history_events(
@@ -2080,9 +2090,9 @@ class HistoryIndexStore:
                         if field.split()[0] not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
                             added_facts = True
-                # A v70 index can have a valid file checksum but a truncated
-                # task fingerprint. Refresh facts lazily on the next read.
-                if added_facts or current == 70:
+                # The file checksum can be valid even if a prior index
+                # truncated a task fingerprint or moved a replayed UUID.
+                if added_facts or current in (70, 71):
                     connection.execute("UPDATE claude_compact_sources SET prefix_digest=''")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS claude_public_cursors "
@@ -2114,7 +2124,7 @@ class HistoryIndexStore:
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
-            if 0 < current < 71:
+            if 0 < current < 72:
                 # A missing block or a task mistaken for a prompt can also
                 # move the page boundary. Keep images, agent detail and other engines.
                 for table in ("history_pages", "history_turn_details"):
@@ -2516,6 +2526,25 @@ class HistoryIndexStore:
                         (resolved,),
                     )
                 if new_records:
+                    # Native history may re-emit an earlier UUID verbatim. It
+                    # must not advance the active leaf. Check only conflicts,
+                    # against the original bytes (index_line elides payloads).
+                    # A real edit, including a reparent, must still replace it.
+                    def same_record(left, right, size):
+                        while size:
+                            count = min(size, 128 * 1024)
+                            source.seek(left)
+                            chunk = source.read(count)
+                            source.seek(right)
+                            if len(chunk) != count or chunk != source.read(count):
+                                return False
+                            left += count
+                            right += count
+                            size -= count
+                        return True
+
+                    connection.create_function("same_record", 3, same_record)
+                    prior_changes = connection.total_changes
                     connection.executemany(
                         """
                         INSERT INTO claude_compact_records (
@@ -2540,9 +2569,16 @@ class HistoryIndexStore:
                             flags=excluded.flags,
                             batch=excluded.batch,
                             links=excluded.links
+                        WHERE record_bytes != excluded.record_bytes
+                           OR NOT same_record(source_offset, excluded.source_offset, record_bytes)
                         """,
                         new_records,
                     )
+                    changed = connection.total_changes - prior_changes
+                    if record_count + changed != expected_count:
+                        # Even a no-op replay breaks physical append order.
+                        linear = False
+                        expected_count = record_count + changed
                 if new_queue:
                     connection.executemany(
                         """
@@ -2795,6 +2831,7 @@ class HistoryIndexStore:
         ).encode("utf-8")
         details = self._prepare_turn_details(
             detail_events if detail_events is not None else page.events,
+            claude_parts=page.claude_parts,
         )
         now = time.time()
         with self._connect() as connection:
@@ -2852,6 +2889,7 @@ class HistoryIndexStore:
     def _prepare_turn_details(
         self,
         events: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+        *, claude_parts: int = 1,
     ) -> list[tuple[str, bytes]]:
         """Encode source-complete detail before taking the writer lock."""
         prepared: list[tuple[str, bytes]] = []
@@ -2860,7 +2898,8 @@ class HistoryIndexStore:
             if turn_id is None:
                 continue
             detail_payload = json.dumps(
-                group, ensure_ascii=False, separators=(",", ":"),
+                {"claude_parts": claude_parts, "events": group} if claude_parts > 1 else group,
+                ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")
             if len(detail_payload) > self.max_bytes:
                 continue
@@ -2927,18 +2966,24 @@ class HistoryIndexStore:
     def _decode_turn_detail_payload(
         payload_json: Any,
         turn_id: str,
-    ) -> tuple[dict[str, Any], ...] | None:
+    ) -> tuple[tuple[dict[str, Any], ...], int] | None:
         try:
             payload = json.loads(bytes(payload_json).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
             return None
+        parts = 1
+        if isinstance(payload, dict):
+            parts = payload.get("claude_parts")
+            if type(parts) is not int or parts < 2:
+                return None
+            payload = payload.get("events")
         if (
             not isinstance(payload, list)
             or not all(isinstance(event, dict) for event in payload)
             or history_turn_id(payload) != turn_id
         ):
             return None
-        return tuple(payload)
+        return tuple(payload), parts
 
     def get_turn_detail_snapshot(
         self,
@@ -2983,7 +3028,8 @@ class HistoryIndexStore:
                          row["source_token"], turn_id),
                     )
                     return MaterializedTurnDetail(
-                        events=events,
+                        events=events[0],
+                        claude_parts=events[1],
                         turn_id=turn_id,
                         source_token=str(row["source_token"]),
                     )
@@ -3055,6 +3101,8 @@ class HistoryIndexStore:
                     return MaterializedTurnDetail(
                         events=tuple(group),
                         turn_id=turn_id,
+                        claude_parts=page.claude_parts,
+                        source_token=source_token if exact_source and page.claude_parts > 1 else None,
                     )
         return None
 
@@ -3135,7 +3183,8 @@ class HistoryIndexStore:
                 (now, session_id, engine, source_token, turn_id),
             )
             return MaterializedTurnDetail(
-                events=events,
+                events=events[0],
+                claude_parts=events[1],
                 turn_id=turn_id,
                 source_token=source_token,
             )

@@ -1056,6 +1056,13 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const showOuterDisclosure = timelineItems.length > 0 || questions.length > 0
     || hasDeferredOnly || waitingForContent || !!visibleDetailError
     || canLoadEarlier || canLoadNewer;
+  // Paging can evict the very first tool in an expanded run. At least
+  // one edge survives when a contiguous window slides in either direction.
+  // Retain only IDs from the last committed render, never tool payloads.
+  const priorEdges = useRef<{ scope: string; ids: Map<string, string> } | null>(null);
+  const openEdges = compact && done && (pages?.older || pages?.newer)
+    ? { scope: detailKey, ids: new Map<string, string>() } : null;
+  useLayoutEffect(() => { priorEdges.current = openEdges; });
   if (!inlinePlanBlock && !showOuterDisclosure && !compactInterrupted) return null;
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
@@ -1065,12 +1072,23 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // Virtual remounts restore the reader's choice. Finishing a live turn and
   // explicitly folding the process both start a fresh summary view.
   const activityPrefix = groupedLive ? "activity:live:" : "activity:history:";
-  // Both ends of a paged activity can grow. Keep using the member the
-  // reader opened while it remains in the window, including its tool tree.
   const toolKey = (tools: ToolBlock[]) => {
-    const opened = compact && done && itemOpen
-      ? tools.find(tool => itemOpen(activityPrefix + "tool:" + tool.tool_use_id)) : undefined;
-    return (opened ?? tools[0]).tool_use_id;
+    const first = tools[0].tool_use_id;
+    if (!compact || !done || !itemOpen) return first;
+    const isOpen = (id: string) => itemOpen(activityPrefix + "tool:" + id);
+    let key = tools.find(tool => isOpen(tool.tool_use_id))?.tool_use_id;
+    const previous = priorEdges.current;
+    if (!key && openEdges && previous?.scope === detailKey) {
+      for (const tool of tools) {
+        const anchor = previous.ids.get(tool.tool_use_id);
+        if (anchor && isOpen(anchor)) { key = anchor; break; }
+      }
+    }
+    if (openEdges && key) {
+      openEdges.ids.set(first, key);
+      openEdges.ids.set(tools[tools.length - 1].tool_use_id, key);
+    }
+    return key ?? first;
   };
   const activityKey = (row: Extract<typeof displayRows[number], { kind: "activity" }>) => {
     if (compact && done && itemOpen) {
