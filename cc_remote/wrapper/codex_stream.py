@@ -290,9 +290,8 @@ class CodexAutomaticUserRecovery:
 class CodexHistoryProcessWitness:
     """Lightweight proof that one visible rollout segment had public work.
 
-    Only small lifecycle records participate.  Large tool inputs/results and
-    private reasoning are never decoded merely to decide whether the collapsed
-    ``已处理`` row exists.  Equal/missing timestamps still prove presence,
+    Only bounded records participate. Public summary text can establish
+    presence but is never retained in this index. Equal/missing timestamps still prove presence,
     but callers must not turn them into a synthetic ``0s`` duration.
     """
 
@@ -911,6 +910,8 @@ _HISTORY_VISIBLE_PROCESS_MARKERS = tuple(
     for marker in (
         *_HISTORY_VISIBLE_PROCESS_RESPONSE_TYPES,
         *_HISTORY_VISIBLE_PROCESS_EVENT_TYPES,
+        '"summary"',
+        '"agent_reasoning"',
         "agent_message",
         "item_completed",
         "commentary",
@@ -940,7 +941,7 @@ def _history_visible_process_stamp(line: bytes) -> tuple[bool, int | None]:
     """Return bounded public-process evidence from one persisted record.
 
     This intentionally mirrors the history translator's public surface rather
-    than treating every hidden item as work.  Reasoning, final answers, token
+    than treating every hidden item as work.  Private reasoning, final answers, token
     counts and ordinary successful plumbing therefore cannot recreate the old
     empty ``已处理`` disclosure for direct replies.
     """
@@ -963,6 +964,8 @@ def _history_visible_process_stamp(line: bytes) -> tuple[bool, int | None]:
     visible = False
     if row_type == "response_item":
         visible = payload_type in _HISTORY_VISIBLE_PROCESS_RESPONSE_TYPES
+        if payload_type == "reasoning":
+            visible = bool(reasoning_summary(payload))
         if (
             not visible
             and payload_type == "message"
@@ -978,7 +981,9 @@ def _history_visible_process_stamp(line: bytes) -> tuple[bool, int | None]:
             )
     elif row_type == "event_msg":
         visible = payload_type in _HISTORY_VISIBLE_PROCESS_EVENT_TYPES
-        if payload_type == "agent_message":
+        if payload_type == "agent_reasoning":
+            visible = bool(_agent_reasoning_summary(payload))
+        elif payload_type == "agent_message":
             visible = bool(
                 _assistant_channel(payload.get("phase")) == "commentary"
                 and isinstance(payload.get("message"), str)
@@ -1507,8 +1512,8 @@ def codex_history_native_witness(
 ) -> CodexHistoryNativeWitness:
     """Return bounded, native-turn evidence without translating the rollout.
 
-    Boundary records are deliberately the only decoded payloads. Large tool,
-    token-count, reasoning, or malformed records therefore cannot recreate the
+    Only bounded boundary and public process candidates are decoded. Large tool,
+    token-count, private reasoning, or malformed records therefore cannot recreate the
     upstream app-server projection failure this witness is meant to detect.
     """
     bounded_turns = max(1, int(max_turns))
@@ -2511,7 +2516,8 @@ class CodexStreamTranslator:
         self._async_messages: set[str] = set()
         self._tools_started: set[str] = set()
         self._tool_message_ids: dict[str, str] = {}
-        self._reasoning_started: set[str] = set()
+        # None is a lifecycle-only shell. Track part numbers, never raw text.
+        self._summary_parts: dict[str, int | None] = {}
         self._file_diffs: dict[str, str] = {}
         self._file_diff_stream_aligned: set[str] = set()
         self._open_msg: str | None = None
@@ -2714,7 +2720,7 @@ class CodexStreamTranslator:
 
         elif method == "item/reasoning/summaryPartAdded":
             iid = _live_id(p.get("itemId"), "reasoning")
-            if not self._admit_live_item(iid, out):
+            if iid in self._finished_delta_items or not self._admit_live_item(iid, out):
                 return out
             event = self._ensure_reasoning(iid, p)
             if event is not None:
@@ -2722,15 +2728,25 @@ class CodexStreamTranslator:
                 out.append(event)
 
         elif method == "item/reasoning/summaryTextDelta":
+            value = p.get("delta")
+            if not isinstance(value, str) or not value:
+                return out
             iid = _live_id(p.get("itemId"), "reasoning")
-            if not self._admit_live_item(iid, out):
+            if iid in self._finished_delta_items or not self._admit_live_item(iid, out):
                 return out
             event = self._ensure_reasoning(iid, p)
             if event is not None:
                 out.append(event)
+            previous = self._summary_parts[iid]
+            index = p.get("summaryIndex")
+            if type(index) is not int or index < 0:
+                index = previous or 0
+            if previous is not None and previous != index:
+                value = "\n\n" + value
             delta = self._bounded_live_delta(
-                iid, "reasoning-summary", p.get("delta"), 512 * 1024)
+                iid, "reasoning-summary", value, 512 * 1024)
             if delta:
+                self._summary_parts[iid] = index
                 self._visible_output = True
                 out.append(ProcessEvent(
                     item_id=iid,
@@ -3370,9 +3386,9 @@ class CodexStreamTranslator:
         return event
 
     def _ensure_reasoning(self, iid: str, params: dict):
-        if iid in self._reasoning_started:
+        if iid in self._summary_parts:
             return None
-        self._reasoning_started.add(iid)
+        self._summary_parts[iid] = None
         return ProcessEvent(
             item_id=iid,
             kind="reasoning",
@@ -3393,12 +3409,17 @@ class CodexStreamTranslator:
                 item, item_id=iid, turn_id=turn_id,
                 detail_limit=self.tool_result_max)
         if item_type == "reasoning":
-            summary = _reasoning_summary(item)
-            if not summary:
-                # Never substitute content/encryptedContent for a missing public
-                # summary.
+            summary = reasoning_summary(item)
+            if completed:
+                # Some clients finish a streamed summary with an empty
+                # snapshot. Close the disclosure without erasing its deltas.
+                streamed = self._summary_parts.pop(iid, None) is not None
+                if not summary and not streamed:
+                    return None
+            elif summary:
+                self._summary_parts[iid] = 0
+            else:
                 return None
-            self._reasoning_started.add(iid)
             return ProcessEvent(
                 item_id=iid,
                 kind="reasoning",
@@ -3406,7 +3427,7 @@ class CodexStreamTranslator:
                 status=status,
                 turn_id=turn_id,
                 title="思考",
-                summary=summary,
+                summary=summary or None,
             )
         if item_type == "plan":
             detail, _ = bounded_text(item.get("text"), 256 * 1024)
@@ -4095,9 +4116,11 @@ def _file_summary(paths: list[str], status: str) -> str:
     return f"{prefix} {len(paths)} 个文件"
 
 
-def _reasoning_summary(item: dict) -> str:
+def reasoning_summary(item: dict) -> str:
+    """Read only public summary parts, never content or encryptedContent."""
     values = item.get("summary")
     parts: list[str] = []
+    remaining = 64 * 1024
     if isinstance(values, list):
         for value in values[:128]:
             if isinstance(value, str):
@@ -4106,10 +4129,17 @@ def _reasoning_summary(item: dict) -> str:
                 text = value.get("text")
             else:
                 continue
-            if isinstance(text, str) and text:
-                parts.append(text)
-    text, _ = bounded_text("\n\n".join(parts), 64 * 1024)
-    return text
+            if isinstance(text, str) and text[:remaining].strip():
+                parts.append(text[:remaining])
+                remaining -= len(parts[-1]) + 2
+                if remaining <= 0:
+                    break
+    return "\n\n".join(parts)
+
+
+def _agent_reasoning_summary(payload: dict) -> str:
+    text = payload.get("text")
+    return bounded_text(text, 64 * 1024)[0] if isinstance(text, str) and text.strip() else ""
 
 
 def _is_artifact_inspection(server: object, tool: object) -> bool:
@@ -5434,7 +5464,7 @@ def codex_translate_history(
                         ))
                         turn_visible = True
             elif t == "response_item" and payload_type == "reasoning":
-                summary = _reasoning_summary(p)
+                summary = reasoning_summary(p)
                 key = (str(active_turn_id or pending_turn_id or ""), summary)
                 if summary and key not in seen_reasoning:
                     seen_reasoning.add(key)
@@ -5451,7 +5481,7 @@ def codex_translate_history(
                         summary=summary,
                     ))
             elif t == "event_msg" and payload_type == "agent_reasoning":
-                summary, _ = bounded_text(p.get("text"), 64 * 1024)
+                summary = _agent_reasoning_summary(p)
                 key = (str(active_turn_id or pending_turn_id or ""), summary)
                 if summary and key not in seen_reasoning:
                     seen_reasoning.add(key)

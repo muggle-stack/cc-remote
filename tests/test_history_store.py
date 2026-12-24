@@ -339,6 +339,38 @@ def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
             assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("claude",)] * 3
 
 
+@pytest.mark.parametrize("before", [None, "earlier"])
+def test_public_summary_cache_skips_legacy_codex_pages_but_keeps_detail(tmp_path, before):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    events = (*_page("user").events, {"type": "process", "kind": "reasoning", "item_id": "r",
+              "phase": "end", "status": "succeeded", "title": "思考", "summary": "public"})
+    old = MaterializedHistoryPage(events=events, turns=_page("user").turns,
+                                  has_more=False, oldest_id="user", newest_id="user")
+    for engine in ("codex", "claude"):
+        store.put_page(engine, engine, source, before=before, limit=4, page=old)
+    # Existing pages used the raw wire cursor. Exercise a warm cache with
+    # the same schema and source, including the stale-while-appending path.
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE history_pages SET before_cursor=?", (before or "",))
+    store = HistoryIndexStore(tmp_path / "state")
+    assert store.get_page("codex", "codex", source, before=before, limit=4) is None
+    assert store.get_page("claude", "claude", source, before=before, limit=4) == old
+    assert store.get_turn_detail("codex", "codex", source, "user") == events
+    with path.open("a") as output:
+        output.write("{}\n")
+    appended = HistorySourceFingerprint.capture(path)
+    assert store.get_append_page("codex", "codex", appended, before=before, limit=4) is None
+    fresh = MaterializedHistoryPage(events=events, turns=materialize_history_turns(events),
+                                    has_more=False, oldest_id="user", newest_id="user")
+    assert fresh.turns[0]["processDetailState"] == "present"
+    store.put_page("codex", "codex", source, before=before, limit=4, page=fresh)
+    assert store.get_page("codex", "codex", source, before=before, limit=4) == fresh
+    assert store.get_append_page("codex", "codex", appended, before=before, limit=4) == fresh
+
+
 @pytest.mark.parametrize("old_version", [64, 65, 66, 67])
 def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
@@ -1685,6 +1717,28 @@ def test_materialized_turn_keeps_final_answer_and_defers_process_detail():
         "doneTs": 12_000,
         "durationMs": 2000,
     },)
+
+
+def test_public_reasoning_only_turn_has_lazy_process_without_private_fields():
+    events = [
+        {"type": "user_msg", "msg_id": "user", "prompt": "inspect", "ts": 10.0},
+        {"type": "process", "item_id": "thought", "kind": "reasoning", "phase": "start",
+         "summary": "  ", "detail": "PRIVATE", "status": "running", "ts": 11.0},
+        {"type": "process", "item_id": "thought", "kind": "reasoning", "phase": "update",
+         "append_to": "summary", "delta": "Public text", "status": "running", "ts": 12.0},
+        {"type": "process", "item_id": "thought", "kind": "reasoning", "phase": "end",
+         "summary": "Public text", "output": "PRIVATE", "status": "succeeded", "ts": 14.0},
+    ]
+    assert materialize_history_turns(events[:2])[0]["processDetailState"] == "none"
+    live, = materialize_history_turns(events[:3], include_live_detail=True)
+    assert live["processDetailState"] == "present"
+    assert live["blocks"][0]["summary"] == "Public text"
+    assert "PRIVATE" not in str(live)
+    row, = materialize_history_turns(events)
+    assert row["processDetailState"] == "present"
+    assert row["detailReasons"] == ["process"] and row["detailEventCount"] == 1
+    assert row["processStartedTs"] == 12000 and row["processDoneTs"] == 14000
+    assert "Public text" not in str(row) and "PRIVATE" not in str(row)
 
 
 def test_materialized_turn_separates_visible_process_from_private_detail():

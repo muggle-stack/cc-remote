@@ -562,6 +562,31 @@ def test_native_history_witness_recovers_public_process_without_direct_reply(
     assert process.done_ms == 1_787_274_068_000
 
 
+@pytest.mark.parametrize("row_type, payload, visible", [
+    ("response_item", {"type": "reasoning", "summary": ["公开摘要"]}, True),
+    ("response_item", {"type": "reasoning", "summary": [{"type": "summary_text", "text": "摘要"}]}, True),
+    ("event_msg", {"type": "agent_reasoning", "text": "公开摘要"}, True),
+    ("response_item", {"type": "reasoning", "summary": ["  "], "content": ["PRIVATE"]}, False),
+    ("response_item", {"type": "reasoning", "summary": [{"type": "text", "text": "PRIVATE"}]}, False),
+    ("event_msg", {"type": "agent_reasoning_raw_content", "text": "PRIVATE"}, False),
+])
+def test_codex_history_witness_only_advertises_public_summary(tmp_path, row_type, payload, visible):
+    path = tmp_path / "summary.jsonl"
+    rows = [
+        ("event_msg", {"type": "task_started", "turn_id": "task"}),
+        ("response_item", {"type": "message", "role": "user", "id": "user"}),
+        ("event_msg", {"type": "user_message", "turn_id": "task", "message": "check"}),
+        (row_type, payload),
+        ("event_msg", {"type": "agent_message", "phase": "final_answer", "message": "ok"}),
+        ("event_msg", {"type": "task_complete", "turn_id": "task"}),
+    ]
+    path.write_text("".join(json.dumps({
+        "type": kind, "payload": data, "timestamp": f"2026-08-21T01:00:0{i}Z",
+    }) + "\n" for i, (kind, data) in enumerate(rows)))
+    witness = codex_history_native_witness(str(path), max_turns=4, max_scan_bytes=65536)
+    assert ("user" in witness.process_by_visible_id) is visible
+
+
 def test_boundary_process_start_does_not_borrow_newer_steer_work(tmp_path):
     path = tmp_path / "direct-then-steer.jsonl"
     rows = [

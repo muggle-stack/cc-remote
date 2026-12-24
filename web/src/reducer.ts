@@ -6,7 +6,7 @@ import {
 } from "./pending-steers";
 import type { AskDismissAction, AntigravityState, AntigravityOption, NativeCommandInfo, DshState, DshPreset, DshPermissionOption, DshCommandResult } from "./protocol";
 import type { DeviceView } from "./device-view-cache";
-import { isSyntheticReturnReceipt } from "./agent-returns";
+import { isPresentableProcessBlock } from "./process-blocks";
 import { reduceWithRetainedArtifacts } from "./artifact-retention";
 // Turn/block state model for the chat UI.
 //
@@ -1848,7 +1848,7 @@ function limitTurnBlocks(turn: Turn): void {
       turn.detailEventCount ?? 0,
       retained.length + (turn.liveSpilledBlockCount ?? 0),
     );
-    if (spilled.some(isStateVisibleProcessBlock)) {
+    if (spilled.some(isPresentableProcessBlock)) {
       turn.processDetailState = "present";
       ensureTurnDetailReason(turn, "process");
     }
@@ -2323,19 +2323,6 @@ function claimClaudeContinuation(
 
 const MAX_LIVE_DETAIL_TURN_IDS = 128;
 
-function isStateVisibleProcessBlock(block: Block): boolean {
-  if (isSyntheticReturnReceipt(block)) return false;
-  if (block.kind === "tool") return true;
-  if (block.kind === "text") {
-    return block.channel === "commentary" && block.text.length > 0;
-  }
-  if (block.processKind === "reasoning") return false;
-  if (block.processKind !== "hook") return true;
-  return ["failed", "declined", "cancelled", "interrupted"].includes(
-    block.status,
-  );
-}
-
 function ensureTurnDetailReason(
   turn: Turn,
   reason: NonNullable<Turn["detailReasons"]>[number],
@@ -2366,7 +2353,7 @@ function settleVisibleProcessIfComplete(
   if (turn.processDetailState !== "present"
       || turn.processStartedTs == null || turn.processDoneTs != null
       || stamp == null) return;
-  const visible = mutableTurnBlocks(turn).filter(isStateVisibleProcessBlock);
+  const visible = mutableTurnBlocks(turn).filter(isPresentableProcessBlock);
   if (visible.length === 0 || visible.some((block) => !block.done)) return;
   turn.processDoneTs = Math.max(turn.processStartedTs, stamp);
 }
@@ -7277,7 +7264,7 @@ function reduceEvent(
           block.terminalOrder = allocateLiveOrder(owner);
           block.terminalTs = eventTimestampMs(e.ts);
         }
-        if (isStateVisibleProcessBlock(block)) {
+        if (isPresentableProcessBlock(block)) {
           markVisibleProcessStarted(owner, eventTimestampMs(e.ts));
           if (block.done) {
             settleVisibleProcessIfComplete(owner, eventTimestampMs(e.ts));

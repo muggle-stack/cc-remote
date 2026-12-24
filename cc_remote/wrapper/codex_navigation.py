@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from cc_remote.task_store import TASK_SERVER, parse_task_receipt
+from cc_remote.wrapper.codex_stream import reasoning_summary
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends, public_question_input,
 )
@@ -137,8 +138,8 @@ def read_codex_navigation(
             )
             offset_column = "t.rollout_byte_offset" if has_offsets else "NULL"
             turns = {}
-            # Match history_store and the public timeline. Reasoning is private
-            # metadata and cannot by itself justify an expandable process row.
+            # Public summaries are checked per segment below. Their presence
+            # on a later steer must not create a disclosure on the earlier one.
             for tid, status, started, completed, duration, is_process, first, last, start in conn.execute(
                 f"""
                 SELECT t.turn_id, t.status, t.started_at, t.completed_at, t.duration_ms,
@@ -181,11 +182,13 @@ def read_codex_navigation(
             incremental = bool(previous_versions and versions and len(changed) <= len(turns) // 4)
             query = """
                 SELECT turn_id, item_id, item_type,
-                    CASE WHEN item_type NOT IN ('fileChange', 'imageGeneration') THEN item_json END
+                    CASE WHEN item_type='reasoning' THEN json_extract(item_json, '$.summary')
+                         WHEN item_type NOT IN ('fileChange', 'imageGeneration') THEN item_json END
                 FROM thread_items
                 WHERE thread_id=? {scope} AND
                     (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
-                    OR CASE WHEN item_type='functionCallOutput' THEN
+                    OR CASE WHEN item_type='reasoning' THEN json_array_length(item_json, '$.summary') > 0
+                    WHEN item_type='functionCallOutput' THEN
                         (json_extract(item_json, '$.namespace')='codex_app'
                          AND json_extract(item_json, '$.name') IN
                              ('create_thread', 'send_message_to_thread', 'handoff_thread'))
@@ -208,7 +211,9 @@ def read_codex_navigation(
             for tid, iid, item_type, data in items:
                 # Retain item order for steering and read large bodies only
                 # while projecting their own segment.
-                deferred = item_type in {"fileChange", "imageGeneration"}
+                if item_type == "reasoning" and not reasoning_summary({"summary": json.loads(data)}):
+                    continue
+                deferred = item_type in {"fileChange", "imageGeneration", "reasoning"}
                 item = {"id": iid, "type": item_type} if deferred else json.loads(data)
                 if (tid not in turns or not isinstance(item, dict)
                         or item.get("id") != iid or item.get("type") != item_type):

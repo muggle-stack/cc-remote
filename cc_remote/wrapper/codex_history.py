@@ -89,8 +89,9 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
-# Rebuild older navigation rows without public Codex question receipts.
-CODEX_NAVIGATION_CACHE_KIND = "navigation-v4"
+# Older readouts omitted the process marker on public-summary-only turns.
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v5"
+CODEX_HEAD_CACHE_KIND = "history-head-v2"
 _MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
 
@@ -747,7 +748,8 @@ class CodexOfficialHistory:
                 if len(projected) != 1:
                     raise CodexHistoryInvalidResponse("invalid archived Codex segment")
                 row = projected[0]
-                if turn["has_process"] and row["processDetailState"] == "none":
+                has_summary = any(item["type"] == "reasoning" for item in items)
+                if (turn["has_process"] or has_summary) and row["processDetailState"] == "none":
                     row["processDetailState"] = "present"
                     row["detailReasons"] = [*row["detailReasons"], "process"]
                     row["detailEventCount"] = max(row["detailEventCount"], 1)

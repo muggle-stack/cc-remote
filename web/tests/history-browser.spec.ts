@@ -1905,7 +1905,7 @@ for (const truncated of [false, true]) {
       const scope = { sid: session, machineId: "layout-machine", engine: "codex" as const,
         space: "code" as const, revision: "layout-history" };
       const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
-      const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v5-questions:${key}`);
+      const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v6-summaries:${key}`);
       return cached?.turns.length;
     }, sid)).toBe(legacyArchive.length);
     await page.reload();
@@ -1917,7 +1917,8 @@ for (const truncated of [false, true]) {
 test("Codex turn navigation loads and retries process details outside the latest page", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(key => {
-    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    // Only the classic disclosure shows the deferred and loaded item counts.
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true, codex: { processStyle: "classic" } }));
   }, APPEARANCE_STORAGE_KEY);
   const sid = "layout-parent";
   const revision = "layout-history";
@@ -2048,7 +2049,7 @@ test("complete turn navigation refreshes an unfinished cached answer before rest
     const scope = { sid, machineId: "layout-machine", engine: "codex" as const,
       space: "code" as const, revision: "layout-history" };
     const key = JSON.stringify([null, historyPageCacheScopeKey(scope), "layout-generation"]);
-    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v5-questions:${key}`);
+    const cached = await new HistoryPageCache().getPage(scope, `complete-navigation:v6-summaries:${key}`);
     return cached?.turns.at(-1)?.done;
   }, sid)).toBe(false);
 
@@ -7332,6 +7333,111 @@ test("active process text shimmers and readable tool output settles without repl
   relay.emit({ type: "state", sid, state: "idle" });
   await expect(label).toContainText("已处理");
   await expect(turn.locator(".status-shimmer.is-active")).toHaveCount(0);
+});
+
+for (const style of ["grouped", "classic"] as const) {
+  test(`Codex public summary streams and respects manual folding in ${style} mode`, async ({ page }) => {
+    await page.addInitScript(({ key, style }) => localStorage.setItem(key, JSON.stringify({
+      codex: { processStyle: style },
+    })), { key: APPEARANCE_STORAGE_KEY, style });
+    const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+    const sid = "layout-parent", turn_id = "public-summary";
+    let seq = 0;
+    const emit = (event: PanelRelayEvent) => relay.emit({ sid, ...event, seq: ++seq });
+    emit({ type: "user_msg", msg_id: turn_id, prompt: "核对导出结果。" });
+    emit({ type: "turn_binding", turn_id, msg_id: turn_id });
+    emit({ type: "state", state: "running" });
+    const turn = page.locator('[data-turn-id="public-summary"]');
+    const head = turn.locator(".turn-process-head");
+    const step = turn.locator(style === "grouped" ? ".dsh-activity" : ".process-reasoning");
+    const body = step.locator(".process-reasoning-body");
+    const reasoning = { type: "process", title: "思考", turn_id,
+      kind: "reasoning", item_id: "r", status: "running" } as const;
+    emit({ ...reasoning, phase: "start", detail: "PRIVATE", output: "PRIVATE" });
+    await expect(turn).toBeVisible();
+    await expect(head).toHaveCount(0);
+    const update = { ...reasoning, phase: "update", append_to: "summary" } as const;
+    emit({ ...update, delta: "检查文件" });
+    await expect(body).toBeVisible();
+    await expect(body).toHaveText("检查文件");
+    await step.locator(":scope > summary").click();
+    emit({ ...update, delta: "路径" });
+    await expect(step).not.toHaveAttribute("open", "");
+    await step.locator(":scope > summary").click();
+    await expect(body).toHaveText("检查文件路径");
+    emit({ ...reasoning, phase: "end", status: "succeeded", summary: "已确认路径" });
+    await expect(body).toHaveText("已确认路径");
+    await expect(turn).not.toContainText("PRIVATE");
+    const later = { ...reasoning, item_id: "r2" };
+    emit({ turn_id, type: "assistant_msg_start", message_id: "progress", channel: "commentary" });
+    emit({ turn_id, type: "delta", message_id: "progress", channel: "commentary", text: "正在检查。" });
+    emit({ turn_id, type: "assistant_msg_end", message_id: "progress", channel: "commentary" });
+    emit({ ...later, phase: "update", append_to: "summary", delta: "核对结果" });
+    await expect(step.last().locator(".process-reasoning-body")).toHaveText("核对结果");
+    emit({ ...later, phase: "end", status: "succeeded" });
+    await expect(step.last()).not.toHaveAttribute("open", "");
+    await step.last().locator(":scope > summary").click();
+    await expect(step.last().locator(".process-reasoning-body")).toHaveText("核对结果");
+    emit({ type: "turn_end", turn_id, result: { subtype: "success", duration_ms: 4200, is_error: false } });
+    emit({ type: "state", state: "idle" });
+    await expect(head).toContainText("已处理");
+    if (style === "grouped") await expect(head).toHaveAttribute("aria-expanded", "false");
+  });
+}
+
+test("Codex public summary is fetched on expansion and stays separate from the answer", async ({ page }) => {
+  const sid = "layout-parent", id = "summary-history";
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [
+    { id, prompt: "检查进度", done: true, detailLoaded: false, processDetailState: "present",
+      detailEventCount: 1, detailReasons: ["process"],
+      blocks: [{ kind: "text", channel: "final", message_id: "answer", text: "检查完成。", done: true }] },
+  ] });
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="summary-history"]');
+  const head = turn.locator(".turn-process-head");
+  const requests = () => relay.commands.filter(c => c.type === "get_turn_detail" && c.turn_id === id);
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  expect(requests()).toHaveLength(0);
+  await head.click();
+  await expect.poll(() => requests().length).toBe(1);
+  const event = { v: PROTOCOL_VERSION, sid, ts: 2, turn_id: id };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision: String(requests()[0].revision),
+    authoritative: true, events: [
+      { ...event, type: "user_msg", msg_id: id, prompt: "检查进度" },
+      { ...event, type: "process", kind: "reasoning", phase: "end", item_id: "r", title: "思考",
+        status: "succeeded", summary: "检查**标题**", detail: "PRIVATE", output: "PRIVATE" },
+      { ...event, type: "turn_end", result: { subtype: "success", duration_ms: 2000, is_error: false } },
+    ] });
+  await turn.locator(".dsh-activity > summary").click();
+  await expect(turn.locator(".process-reasoning-body strong")).toHaveText("标题");
+  await expect(turn).not.toContainText(/PRIVATE|未完整返回/);
+  await head.click();
+  await expect(turn).not.toContainText("检查标题");
+  await expect(turn).toContainText("检查完成。");
+});
+
+test("Codex public summary shares one activity with tools without exposing private fields", async ({ page }) => {
+  await mockRightPanelRelay(page, { retained: false, seedTurns: [
+    { id: "mixed", prompt: "核对文件", done: true, detailLoaded: true, blocks: [
+      { kind: "text", channel: "thinking", message_id: "raw", text: "PRIVATE", done: true },
+      { kind: "process", processKind: "reasoning", item_id: "r", title: "思考", status: "succeeded",
+        phase: "end", summary: "检查文件位置", output: "PRIVATE", done: true },
+      { kind: "tool", tool_use_id: "ls", message_id: "m", tool: "exec_command", category: "command",
+        input: { command: "ls" }, result: { content: "report.md", is_error: false }, done: true },
+      { kind: "text", channel: "final", message_id: "a", text: "找到了。", done: true },
+    ] },
+  ] });
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="mixed"]');
+  await turn.locator(".turn-process-head").click();
+  const group = turn.locator(".dsh-activity");
+  await expect(group.locator(".claude-thought-count")).toHaveText("1 段思考");
+  await group.locator(":scope > summary").click();
+  await group.locator(".process-reasoning > summary").click();
+  await expect(group.locator(".process-reasoning-body")).toHaveText("检查文件位置");
+  await expect(turn).not.toContainText("PRIVATE");
 });
 
 test("Codex compact process follows the live turn and keeps the answer separate", async ({ page, isMobile }, info) => {

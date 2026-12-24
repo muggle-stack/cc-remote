@@ -347,9 +347,9 @@ export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine:
     : labels.join(labels.length === 2 ? "并" : "、");
   const label = running ? `正在${running.action}${running.detail}` : thinking ? "正在思考"
     : !summary ? thoughtCount ? "已完成分析" : "上下文注入" : outcome ? summary : `已${summary}`;
-  // A new Claude summary can stream after several finished tool calls.
+  // A new summary can stream after several finished tool calls.
   // In that case the leading icon belongs to the current step.
-  const icon = running?.icon ?? (thinking && (engine === "claude" || engine === "antigravity") ? "analysis" : actions.values().next().value)
+  const icon = running?.icon ?? (thinking && engine !== "dsh" ? "analysis" : actions.values().next().value)
     ?? (thoughtCount ? "analysis" : "download");
-  return { label, icon, busy: !!running || thinking, outcome, thoughtCount };
+  return { label, icon, busy: !!running || thinking, outcome, thoughtCount, thinking };
 }
