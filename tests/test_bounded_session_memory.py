@@ -591,6 +591,30 @@ def test_team_compaction_links_main_pages_and_plan(tmp_path, indexed, paged):
     assert [m.uuid for m in stream.transcript_plan_messages(SID, **args)] == main_ids[1:3]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_paged_tip_keeps_main_system_tail_after_team_edge(tmp_path, indexed, compact):
+    from tests.test_claude_model_fallback import fallback
+
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.parent = "missing-old-parent"
+    prompt = chat.user("hello")
+    if compact:
+        chat.add("system", subtype="compact_boundary", teamName="worker",
+                 logicalParentUuid=prompt, parentUuid=None)
+    else:
+        chat.say("team output")
+        chat.rows[-1]["teamName"] = "worker"
+    notice = fallback(parentUuid=chat.parent)
+    chat.rows.append(notice)
+    chat.add("progress", parentUuid=notice["uuid"])
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    page, _ = _chain_events(path, store)
+    assert [m.uuid for m in page.messages] == [prompt, notice["uuid"]]
+    assert notice["uuid"] in page.internal_events
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refresh", [False, True])
 async def test_recover_plan_missed_by_cached_team_compaction(tmp_path, monkeypatch, refresh):
@@ -963,6 +987,155 @@ def _three_split_tools():
     for row in rows:
         row["sessionId"] = SID
     return rows
+
+
+def _split_batch_with_tail():
+    from tests.test_claude_queued_prompt_history import record
+
+    rows = _three_split_tools()
+    # B and C share one assistant block, each has a separate receipt.
+    rows[2]["message"]["content"] += rows[3]["message"]["content"]
+    rows[4]["parentUuid"] = "call-b"
+    rows.pop(3)
+    parent = "call-b"
+    for index, name in enumerate(("tail-1", "tail-2")):
+        note = record(name, parent, "assistant", [{"type": "text", "text": name}], 2)
+        note["message"]["id"] = rows[1]["message"]["id"]
+        note["sessionId"] = SID
+        rows.insert(3 + index, note)
+        parent = name
+    return rows
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("case", [
+    "split", "chained", "combined", "reversed", "missing", "duplicate", "wrong_source",
+    "foreign_parent", "other_message", "team", "subagent", "sidechain", "meta", "late",
+    "common_parent", "last_text", "active_receipt", "other_batch", "subagent_receipt",
+    "competing_tail",
+])
+def test_batch_coverage_and_terminal_narration_match_both_readers(tmp_path, indexed, case):
+    from tests.test_claude_meta_tail import catalog
+
+    rows = _split_batch_with_tail()
+    note, result_c, result_b = rows[3], rows[5], rows[6]
+    if case == "chained":
+        result_b["parentUuid"] = "result-c"
+    elif case == "combined":
+        result_c["message"]["content"] += result_b["message"]["content"]
+        rows.remove(result_b)
+    elif case == "reversed":
+        rows[5], rows[6] = result_b, result_c
+    elif case == "missing":
+        rows.remove(result_b)
+    elif case == "duplicate":
+        rows.insert(6, {**result_c, "uuid": "duplicate"})
+    elif case == "wrong_source":
+        result_b["sourceToolAssistantUUID"] = "call-a"
+    elif case in {"common_parent", "last_text", "active_receipt"}:
+        result_b["sourceToolAssistantUUID"] = "call-b"
+        result_b["parentUuid"] = {"common_parent": "call-a", "last_text": "tail-2",
+                                  "active_receipt": "result-a"}[case]
+        if case == "active_receipt":
+            rows.remove(result_b)
+            rows.insert(-3, result_b)
+    elif case == "other_batch":
+        result_b["parentUuid"] = "human"
+    elif case == "subagent_receipt":
+        result_b["parent_tool_use_id"] = "agent"
+    elif case == "foreign_parent":
+        note["parentUuid"] = "human"
+    elif case == "competing_tail":
+        # A already continues into B on the native chain. A different
+        # leaf under A is not an unambiguous continuation of B.
+        rows[-3]["parentUuid"] = "result-b"
+        note["parentUuid"] = "call-a"
+    elif case == "other_message":
+        note["message"]["id"] = "different"
+    elif case == "team":
+        note["teamName"] = "workers"
+    elif case == "subagent":
+        note["parentToolUseID"] = "agent"
+    elif case == "sidechain":
+        note["isSidechain"] = True
+    elif case == "meta":
+        note["isMeta"] = True
+    elif case == "late":
+        rows[-2:-2] = rows[3:5]
+        del rows[3:5]
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.rows = rows
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    page, _ = _chain_events(path, store)
+    direct = stream.recover_claude_native_metadata(
+        SID, catalog(rows), timestamps={}, internal_events={}, **_read(path, store))
+    reject = set()
+    if case in {"missing", "duplicate", "wrong_source", "other_batch", "subagent_receipt"}:
+        reject.update(("call-b", "result-b", "result-c", "duplicate"))
+    if case not in {"split", "chained", "combined", "reversed", "common_parent",
+                    "last_text", "active_receipt"}:
+        reject.update(("tail-1", "tail-2"))
+    expected = [r["uuid"] for r in rows if r["uuid"] not in reject]
+    assert [m.uuid for m in page.messages] == expected
+    assert [m.uuid for m in direct] == expected
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_multiple_owners_sharing_one_result_row_are_atomic(tmp_path, incomplete):
+    rows = _three_split_tools()
+    # A single native result row reports calls from two connected blocks.
+    rows[4]["message"]["content"] += rows[5]["message"]["content"]
+    rows.pop(5)
+    if incomplete:
+        rows[2]["message"]["content"].append({"type": "tool_use", "id": "unanswered",
+                                              "name": "Read", "input": {}})
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.rows = rows
+    page, _ = _chain_events(chat.save(), None)
+    skipped = {"call-b", "call-c", "result-c"} if incomplete else set()
+    assert [m.uuid for m in page.messages] == [r["uuid"] for r in rows if r["uuid"] not in skipped]
+
+
+@pytest.mark.asyncio
+async def test_summary_detail_and_existing_plan_keep_split_batch_without_meta(tmp_path, monkeypatch):
+    from cc_remote.protocol import GetTurnDetail
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("earlier")
+    chat.tool("Read", {"file_path": "large"}, _image(machine.HISTORY_DIRECT_READ_BYTES))
+    chat.tool("ExitPlanMode", {"plan": "# checklist"})
+    chat.say("earlier reply")
+    rows = _split_batch_with_tail()[:-2]
+    rows[0]["parentUuid"] = chat.parent
+    chat.rows.extend(rows)
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: path)
+    stat = os.stat(path)
+    machine._watch[SID] = dict(path=path, engine="claude", external=False, size=stat.st_size)
+    store = machine._claude_plans
+    source = [path, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    with store._db() as db:
+        store._save(db, SID, {"source": source, "projection_version": 3})
+    for _ in range(2):
+        head = await machine._build_requested_history(
+            SID, before=None, limit=1, cwd=None, detail="summary")
+        assert head.authoritative and head.has_more and len(head.turns) == 1
+        detail = await machine._handle_get_turn_detail(GetTurnDetail(
+            session_id=SID, turn_id=head.turns[0].id, revision=head.revision, client_id="browser"))
+        assert detail.authoritative and not detail.error
+        for kind in ("tool_use", "tool_result"):
+            assert sorted(e["tool_use_id"] for e in detail.events if e["type"] == kind) == [
+                "call-a", "call-b", "call-c"]
+        assert [e["text"] for e in detail.events if e["type"] == "delta"] == [
+            "tail-1", "tail-2", "The diagram is ready."]
+        async with machine._claude_plan_lock:
+            await machine._recover_claude_plan(SID, refresh=True)
+        assert store.get(SID).steps == [{"step": "third", "status": "pending"}]
 
 
 def _narrated_split_tools():

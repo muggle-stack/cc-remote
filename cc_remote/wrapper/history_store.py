@@ -106,10 +106,9 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v68 adds Codex question receipts to derived summaries, reusing the
 # existing bounded wire fields so older readers can still accept the page.
 # v69 includes native web.search results previously omitted from Codex history.
-# v70 treats Claude teammate records as ancestry links, never main messages.
-# v71 follows the logical parent of a hidden Claude compaction boundary.
-# v72 restores intermediate text and thinking in split Claude tool batches.
-_SCHEMA_VERSION = 72
+# Claude graph offsets since v71 retain hidden compaction links. v73
+# reprojects pages and details with complete, validated tool batches.
+_SCHEMA_VERSION = 73
 CLAUDE_TEAM_EDGE = "cc_remote_team_edge"
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
@@ -2071,7 +2070,7 @@ class HistoryIndexStore:
                 # child detail and the raw Claude compact ancestry index.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine IN ('claude', 'codex', 'dsh')")
-            if 0 < current < 72:
+            if 0 < current < 73:
                 # Rebuild Claude pages and details that can omit split blocks.
                 # Source-bound images and agent detail assets remain valid.
                 for table in ("history_pages", "history_turn_details"):
@@ -2082,7 +2081,7 @@ class HistoryIndexStore:
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
             if current != _SCHEMA_VERSION:
-                if current not in (69, 70, 71):
+                if not 69 <= current < 73:
                     connection.execute("DELETE FROM codex_history_readouts")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:

@@ -20,7 +20,7 @@ import stat
 import time
 import uuid
 from array import array
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Lock
@@ -2179,6 +2179,14 @@ class _GraphChain:
     through_team_compaction: bool
 
 
+def _graph_parent(row: tuple[object, ...]) -> str | None:
+    """A hidden team edge can carry the only link across a compaction."""
+    parent = row[2]
+    if row[:2] == ("system", "compact_boundary") or (row[0] == CLAUDE_TEAM_EDGE and row[3]):
+        parent = row[3]
+    return parent if isinstance(parent, str) and _SAFE_WIRE_ID.fullmatch(parent) else None
+
+
 def _ordered_graph_chain(
     leaf: str,
     rows: dict[str, tuple[object, ...]],
@@ -2204,19 +2212,11 @@ def _ordered_graph_chain(
             break
         # Walk through team edges to the previous main turn without
         # charging their payloads to a page or replaying their plan calls.
-        row_type, subtype, parent_uuid, logical_parent_uuid = metadata[:4]
-        parent = parent_uuid
-        if row_type == CLAUDE_TEAM_EDGE:
-            if isinstance(logical_parent_uuid, str) and logical_parent_uuid:
-                parent = logical_parent_uuid
-                through_team_compaction = True
+        if metadata[0] == CLAUDE_TEAM_EDGE:
+            through_team_compaction |= bool(metadata[3])
         else:
             chain_ids.append(cursor)
-            if row_type == "system" and subtype == "compact_boundary":
-                parent = logical_parent_uuid
-        if not isinstance(parent, str) or not _SAFE_WIRE_ID.fullmatch(parent):
-            parent = None
-        cursor = parent
+        cursor = _graph_parent(metadata)
     if cursor is not None:
         return None
     return _GraphChain(list(reversed(chain_ids)), through_team_compaction)
@@ -2247,15 +2247,16 @@ def _paged_conversation_leaf(
         while uid in rows and uid not in seen:
             seen.add(uid)
             row = rows[uid]
-            if row[4] is True:
+            if row[4] is True and row[0] != CLAUDE_TEAM_EDGE:
                 break
             if (row[0] in ("user", "assistant") or row[6]
                     or row[:2] in (("system", REWIND_ANCHOR), ("system", "compact_boundary"))):
                 heapq.heappush(tips, (-row[5], uid, terminal))
                 break
-            if not isinstance(row[2], str):
+            parent = _graph_parent(row)
+            if parent is None:
                 break
-            uid = row[2]
+            uid = parent
     for terminal in reversed(rows):
         if terminal not in parents and rows[terminal][4] is not True:
             offer(terminal, terminal)
@@ -2334,10 +2335,6 @@ def _compact_chain_index(
     commands: dict[str, str] = {}
     boundary = None
     positions = {uid: index for index, uid in enumerate(chain_ids)}
-    children: dict[str, list[str]] = {}
-    for uid, metadata in rows.items():
-        if metadata[0] == "user" and metadata[4] is not True and isinstance(metadata[2], str):
-            children.setdefault(metadata[2], []).append(uid)
     try:
         with open(source_path, "rb") as source:
             def read(uid: str) -> dict[str, Any] | None:
@@ -2354,17 +2351,14 @@ def _compact_chain_index(
                         commands[boundary] = uid
                     boundary = None
             split_boundaries = _split_manual_compact_boundaries(
-                chain_ids, rows, positions, children, boundaries, read)
+                chain_ids, rows, positions, boundaries, read)
             if (not needs_chain
                     and not any(uid in positions for uid in boundaries)
                     and not split_boundaries):
                 return None
-            parallel_results = _parallel_tool_result_branches(
-                chain_ids, rows, positions, children, read)
+            chain_ids = _restore_parallel_batches(chain_ids, rows, positions, read)
     except OSError:
         return None
-    if parallel_results:
-        chain_ids = [part for uid in chain_ids for part in (uid, *parallel_results.get(uid, ()))]
     if commands:
         moved = set(commands.values())
         chain_ids = [part for uid in chain_ids if uid not in moved
@@ -2377,8 +2371,14 @@ def _compact_chain_index(
     return chain_ids, rows, queued
 
 
-def _split_manual_compact_boundaries(chain, rows, positions, children, boundaries, read):
+def _split_manual_compact_boundaries(chain, rows, positions, boundaries, read):
     """Join a stored manual boundary to its replayed command on the active branch."""
+    if not boundaries:
+        return {}
+    children: dict[str, list[str]] = {}
+    for uid, metadata in rows.items():
+        if metadata[0] == "user" and metadata[4] is not True and isinstance(metadata[2], str):
+            children.setdefault(metadata[2], []).append(uid)
     candidates: dict[str, list[str]] = {}
     for boundary in boundaries:
         logical_parent = rows[boundary][3]
@@ -2434,149 +2434,219 @@ def _split_manual_compact_boundaries(chain, rows, positions, children, boundarie
     return {command: matches[0] for command, matches in candidates.items() if len(matches) == 1}
 
 
-def _parallel_tool_result_branches(chain, rows, positions, children, read):
-    """Recover missing sibling results from a proven, still-visible tool batch."""
-    insertions: dict[str, list[str]] = {}
-    # Claude can continue from the first receipt even when the assistant
-    # blocks form a longer chain. Index forward edges, including intermediate
-    # blocks without a receipt. The increasing offsets also rule out cycles.
-    splits: dict[str, list[str]] = {}
+def _restore_parallel_batches(chain, rows, positions, read):
+    """Merge off-chain members of each active API message in source order.
+
+    Both the SDK tail repair and the paged reader start from a native chain.
+    Index only forward links outside it. Linear batches need no payload reads.
+    """
+    branches: dict[str, list[str]] = {}
     for uid, row in rows.items():
-        if (row[0] == "assistant" and row[4] is not True and uid not in positions
-                and isinstance(row[2], str)):
-            previous = rows.get(row[2])
-            if previous and previous[0] == "assistant" and previous[5] < row[5]:
-                splits.setdefault(row[2], []).append(uid)
-    for index, parent in enumerate(chain):
-        branches = [uid for uid in children.get(parent, ())
-                    if uid not in positions and not rows[uid][6]]
-        if (not branches and parent not in splits) or rows[parent][0] != "assistant":
+        if (uid in positions or row[0] not in ("assistant", "user") or row[4] is True
+                or row[6] or not isinstance(row[2], str)):
             continue
-        owner = read(parent)
-        if not owner or owner.get("teamName") or owner.get("parentToolUseID") or owner.get("parent_tool_use_id"):
-            continue
-        message = owner.get("message")
-        if not isinstance(message, dict):
-            continue
-        mid = message.get("id")
-        if not isinstance(mid, str) or not mid:
-            continue
-        owned = _native_tool_use_ids(message)
-        if not owned:
-            continue
+        parent = rows.get(row[2])
+        if (parent and parent[5] < row[5]
+                and (parent[0] == "assistant" or parent[0] == row[0] == "user")):
+            branches.setdefault(row[2], []).append(uid)
+    if not branches:
+        return chain
 
-        # Native assistant blocks from one API message form a single batch.
-        # An unrelated branch or a later human prompt is not a continuation.
-        calls = set(owned)
-        for prior in range(index - 1, -1, -1):
-            if rows[chain[prior]][0] != "assistant":
-                break
-            sibling = (read(chain[prior]) or {}).get("message")
-            if not isinstance(sibling, dict) or sibling.get("id") != mid:
-                break
-            calls.update(_native_tool_use_ids(sibling))
-        end = index + 1
-        while end < len(chain) and rows[chain[end]][0] == "assistant":
-            sibling = (read(chain[end]) or {}).get("message")
-            if not isinstance(sibling, dict) or sibling.get("id") != mid:
-                break
-            calls.update(_native_tool_use_ids(sibling))
-            end += 1
-        first_receipt = end
-        selected_ids: set[str] = set()
-        while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
-            ids = _native_tool_result_ids(read(chain[end]))
-            if not ids or not ids <= calls:
-                break
-            selected_ids.update(ids)
-            end += 1
-        if end == first_receipt:
+    merged = []
+    cursor = 0
+    index = 0
+    while index < len(chain):
+        if rows[chain[index]][0] != "assistant":
+            index += 1
             continue
-        split_owners = {}
-        # Record which verified ancestors are narration. A tool on the path
-        # still needs its own receipt, even if a later tool has one.
-        narrative: dict[str, bool] = {}
-        pending = list(splits.get(parent, ()))
-        while pending:
-            sibling = pending.pop()
-            if (rows[sibling][5] >= rows[chain[first_receipt]][5]
-                    or (sibling not in children and sibling not in splits)):
-                continue
-            other = read(sibling) or {}
-            msg = other.get("message")
-            if (other.get("teamName") or other.get("isMeta") or other.get("parentToolUseID")
-                    or other.get("parent_tool_use_id") or not isinstance(msg, dict)
-                    or msg.get("id") != mid):
-                continue
-            extra = _native_tool_use_ids(msg)
-            if extra & calls:
-                continue
-            # Only follow links through verified blocks of this API message.
-            if sibling in splits:
-                content = msg.get("content")
-                narrative[sibling] = (
-                    not extra and msg.get("role", "assistant") == "assistant"
-                    and isinstance(content, list) and bool(content)
-                    and all(isinstance(block, dict) and block.get("type") in (
-                        "text", "thinking", "redacted_thinking") for block in content)
-                )
-            pending.extend(splits.get(sibling, ()))
-            if not extra:
-                continue
-            for receipt in children.get(sibling, ()):
-                if receipt not in positions and not rows[receipt][6]:
-                    split_owners[receipt] = (sibling, extra)
-                    branches.append(receipt)
-        if len(calls) < 2 and not split_owners:
+        begin = index
+        while index < len(chain) and rows[chain[index]][0] == "assistant":
+            index += 1
+        first = index
+        while index < len(chain) and rows[chain[index]][0] == "user" and not rows[chain[index]][6]:
+            index += 1
+        if first == index or not any(chain[i] in branches for i in range(begin, index)):
             continue
-        cutoff = rows[chain[end]][5] if end < len(chain) else None
-        candidates: list[tuple[str, set[str]]] = []
-        counts: dict[str, int] = {}
-        for uid in branches:
-            source, source_calls = split_owners.get(uid, (parent, owned))
-            offset = rows[uid][5]
-            if offset <= rows[source][5] or (cutoff is not None and offset >= cutoff):
+        batch = _parallel_batch(chain, first, rows, branches, read)
+        if batch:
+            start, end, extra = batch
+            # Re-emitted UUIDs can have non-monotonic offsets. Never reorder
+            # the active chain in order to add an uncertain sibling.
+            if any(rows[chain[i - 1]][5] >= rows[chain[i]][5] for i in range(start + 1, end)):
                 continue
-            row = read(uid)
-            if (not row or row.get("isMeta") or row.get("teamName")
-                    or row.get("parentToolUseID") or row.get("parent_tool_use_id")
-                    or row.get("sourceToolAssistantUUID") not in (None, source)):
-                continue
-            ids = _native_tool_result_ids(row)
-            if (not ids or not ids <= source_calls or ids & selected_ids
-                    or (uid in split_owners and ids != source_calls)):
-                continue
-            candidates.append((uid, ids))
-            for tool_id in ids:
-                counts[tool_id] = counts.get(tool_id, 0) + 1
-        for uid, ids in candidates:
-            if any(counts[tool_id] != 1 for tool_id in ids):
-                continue
-            if uid in split_owners:
-                source = split_owners[uid][0]
-                batch = insertions.setdefault(parent, [])
-                batch.append(source)
-                # Only a validated receipt makes the path visible. Consume a
-                # shared prefix once, without copying paths or recursing.
-                ancestor = rows[source][2]
-                while ancestor in narrative:
-                    if narrative.pop(ancestor):
-                        batch.append(ancestor)
-                    ancestor = rows[ancestor][2]
-            anchor = next((chain[i - 1] for i in range(first_receipt, end)
-                           if rows[uid][5] < rows[chain[i]][5]), chain[end - 1])
-            insertions.setdefault(anchor, []).append(uid)
-    for batch in insertions.values():
-        batch.sort(key=lambda uid: rows[uid][5])
-    return insertions
+            merged.extend(chain[cursor:start])
+            merged.extend(sorted([*chain[start:end], *extra], key=lambda key: rows[key][5]))
+            cursor = end
+    if not cursor:
+        return chain
+    merged.extend(chain[cursor:])
+    return merged
 
 
-def _native_tool_use_ids(message: dict) -> set[str]:
-    content = message.get("content")
-    if not isinstance(content, list):
-        return set()
-    return {block["id"] for block in content if isinstance(block, dict)
-            and block.get("type") == "tool_use" and isinstance(block.get("id"), str)}
+def _batch_row(row: dict | None) -> bool:
+    return row is not None and not (
+        row.get("isMeta") or row.get("isSidechain") or row.get("teamName")
+        or row.get("parentToolUseID") or row.get("parentToolUseId") or row.get("parent_tool_use_id")
+    )
+
+
+def _batch_member(row):
+    """Return only identity and call IDs. Do not retain text or tool inputs."""
+    message = row.get("message") if _batch_row(row) else None
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        return None
+    mid, content = message.get("id"), message.get("content")
+    if not isinstance(mid, str) or not mid or not isinstance(content, list) or not content:
+        return None
+    calls = set()
+    for block in content:
+        if _claude_history_tool_use_block(block):
+            key = block.get("id")
+            if not isinstance(key, str) or not key or key in calls:
+                return None
+            calls.add(key)
+        elif not isinstance(block, dict) or block.get("type") not in (
+                "text", "thinking", "redacted_thinking"):
+            return None
+    return mid, calls
+
+
+def _batch_receipt(row):
+    if _batch_row(row) and (ids := _native_tool_result_ids(row)):
+        return ids, row.get("sourceToolAssistantUUID")
+    return None
+
+
+def _batch_evidence(calls, active, selected, rows, branches, read, cutoff):
+    """Check ownership by tool ID, even when a receipt hangs off a different
+    fragment of the same message. Neither a call block nor a receipt can be
+    partially inserted, as each maps to a single native row.
+    """
+    owners: dict[str, str | None] = {}
+    for source, ids in calls.items():
+        for key in ids:
+            owners[key] = source if key not in owners else None
+
+    def matches(uid, ids, declared):
+        return all((owner := owners.get(key)) is not None
+                   and rows[owner][5] < rows[uid][5]
+                   and declared in (None, owner) for key in ids)
+
+    canonical = set()
+    for uid, (ids, declared) in selected.items():
+        if not matches(uid, ids, declared):
+            return set(), set()
+        canonical.update(ids)
+
+    receipts: dict[str, set[str]] = {}
+    counts = Counter()
+    pending = [*calls, *selected]
+    while pending:
+        for uid in branches.get(pending.pop(), ()):
+            if rows[uid][0] != "user" or (cutoff is not None and rows[uid][5] >= cutoff):
+                continue
+            receipt = _batch_receipt(read(uid))
+            if not receipt:
+                continue
+            ids, declared = receipt
+            if ids & canonical or not matches(uid, ids, declared):
+                continue
+            receipts[uid] = ids
+            counts.update(ids)
+            pending.append(uid)
+
+    # A missing or ambiguous receipt invalidates its off-chain source. A
+    # shared row then becomes unavailable to the other sources it covers.
+    # Remove each row at most once, even for a long chain of shared results.
+    by_call = {key: uid for uid, ids in receipts.items() for key in ids}
+    rejected = {uid for uid, ids in receipts.items() if any(counts[key] > 1 for key in ids)}
+    pending = [source for source, ids in calls.items() if source not in active
+               and any(key not in canonical and key not in by_call for key in ids)]
+    invalid = set()
+    while pending or rejected:
+        if rejected:
+            uid = rejected.pop()
+            if uid in receipts:
+                pending.extend(owners[key] for key in receipts.pop(uid))
+                rejected.update(branches.get(uid, ()))
+        else:
+            source = pending.pop()
+            if source not in active and source not in invalid:
+                invalid.add(source)
+                rejected.update(by_call[k] for k in calls[source] if k in by_call)
+    covered = canonical.union(key for ids in receipts.values() for key in ids)
+    proven = {source for source, ids in calls.items() if ids and ids <= covered}
+    return proven, set(receipts) | (proven - active)
+
+
+def _parallel_batch(chain, first, rows, branches, read):
+    """Identify a single connected assistant batch and its receipt window."""
+    start = first
+    mid = None
+    calls: dict[str, set[str]] = {}
+    while start and rows[chain[start - 1]][0] == "assistant":
+        uid = chain[start - 1]
+        member = _batch_member(read(uid))
+        if not member or (mid and member[0] != mid):
+            break
+        mid, calls[uid] = member
+        start -= 1
+    if not calls:
+        return None
+
+    selected = {}
+    end = first
+    while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
+        uid = chain[end]
+        receipt = _batch_receipt(read(uid))
+        if not receipt:
+            break
+        selected[uid] = receipt
+        end += 1
+    if not selected:
+        return None
+    cutoff = rows[chain[end]][5] if end < len(chain) else None
+    active = set(calls)
+    pending = list(active)
+    successors: dict[str, list[str]] = {}
+    while pending:
+        parent = pending.pop()
+        for uid in branches.get(parent, ()):
+            if cutoff is not None and rows[uid][5] >= cutoff:
+                continue
+            if rows[uid][0] != "assistant":
+                continue
+            member = _batch_member(read(uid))
+            if member and member[0] == mid:
+                calls[uid] = member[1]
+                successors.setdefault(parent, []).append(uid)
+                pending.append(uid)
+
+    proven, extra = _batch_evidence(calls, active, selected, rows, branches, read, cutoff)
+    # Keep the narration leading to a proven call, even across a missing
+    # receipt. Never infer that the intervening call itself completed.
+    visited = set()
+    for source in proven:
+        uid = source
+        while uid not in active and uid not in visited:
+            visited.add(uid)
+            if not calls[uid]:
+                extra.add(uid)
+            uid = rows[uid][2]
+        # A unique trailing text/thinking run may close the message without
+        # another receipt. Do not guess between competing continuations.
+        if source in active and source != chain[first - 1]:
+            continue  # This fragment already continues on the active chain.
+        suffix = []
+        uid = source
+        while len(successors.get(uid, ())) == 1:
+            uid = successors[uid][0]
+            if calls[uid]:
+                break
+            suffix.append(uid)
+        if uid not in successors and not calls[uid]:
+            extra.update(suffix)
+    return (start, end, extra) if extra else None
 
 
 def _native_tool_result_ids(row: dict | None) -> set[str] | None:
@@ -2957,67 +3027,12 @@ def _recover_pending_meta_tail(
             last_human = next((uid for uid in reversed(chain) if rows[uid][6]), None)
             if last_human is None or last_human in visible_ids:
                 return None
-            loaded = _load_compact_chain_messages(
-                session_id, path, chain, rows, queued, max_record_bytes=max_record_bytes)
-            if loaded is None:
-                return None
-            # Retain parallel tool receipts whose calls are on this ancestry.
-            # A sibling result's parent can be any split block of the same API
-            # assistant message; human/retry/sidechain siblings are never added.
-            call_groups: dict[str, set[str]] = {}
-            owners: dict[str, str] = {}
-            for message in loaded[0]:
-                if message.type != "assistant":
-                    continue
-                msg = message.message
-                mid = msg.get("id") or message.uuid
-                owners[message.uuid] = mid
-                content = msg.get("content")
-                if not isinstance(content, list):
-                    continue
-                call_groups.setdefault(mid, set()).update(
-                    block["id"] for block in content
-                    if isinstance(block, dict) and block.get("type") == "tool_use"
-                    and isinstance(block.get("id"), str))
-            selected = set(chain)
-            for uid, metadata in rows.items():
-                if (uid in selected or metadata[0] != "assistant" or metadata[4] is True
-                        or metadata[5] > rows[chain[-1]][5]):
-                    continue
-                row = _indexed_transcript_row(
-                    source, uid, metadata, max_record_bytes=max_record_bytes)
-                if not row or row.get("teamName"):
-                    continue
-                msg = row.get("message") or {}
-                mid = msg.get("id")
-                content = msg.get("content")
-                if mid not in call_groups or not isinstance(content, list):
-                    continue
-                owners[uid] = mid
-                selected.add(uid)
-                call_groups[mid].update(
-                    block["id"] for block in content
-                    if isinstance(block, dict) and block.get("type") == "tool_use"
-                    and isinstance(block.get("id"), str))
-            for uid, metadata in rows.items():
-                if (uid in selected or metadata[0] != "user" or metadata[4] is True
-                        or metadata[2] not in owners or metadata[6]
-                        or metadata[5] > rows[chain[-1]][5]):
-                    continue
-                row = _indexed_transcript_row(
-                    source, uid, metadata, max_record_bytes=max_record_bytes)
-                if not row or row.get("isMeta") or row.get("teamName"):
-                    continue
-                content = (row.get("message") or {}).get("content")
-                owned = call_groups.get(owners[metadata[2]], set())
-                if isinstance(content, list) and content and all(
-                    isinstance(block, dict) and block.get("type") == "tool_result"
-                    and block.get("tool_use_id") in owned for block in content
-                ):
-                    selected.add(uid)
-            if len(selected) == len(chain):
-                return loaded
-            ordered = sorted(selected, key=lambda uid: rows[uid][5])
+
+            def read(uid):
+                return _indexed_transcript_row(
+                    source, uid, rows[uid], max_record_bytes=max_record_bytes)
+
+            ordered = _restore_parallel_batches(chain, rows, set(chain), read)
             return _load_compact_chain_messages(
                 session_id, path, ordered, rows, queued, max_record_bytes=max_record_bytes)
     except OSError:

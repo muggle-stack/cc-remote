@@ -2039,6 +2039,7 @@ def test_materialized_turn_defers_images_and_bounds_large_prompt():
     (69, True, True),
     (70, True, True),
     (71, True, True),
+    (72, True, True),
 ])
 def test_compact_branch_migration_rebuilds_claude_projections(
         tmp_path, version, keep_codex_page, keep_codex_detail):
@@ -2068,10 +2069,10 @@ def test_compact_branch_migration_rebuilds_claude_projections(
             engine, engine, source, engine, "image", "thumbnail") == ("image/png", 1, 1, b"image")
     with sqlite3.connect(migrated.path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION
-        # v71 already has all source offsets. Only its rendered pages and
-        # details can be missing text from a split assistant message.
+        # Since v71 the offsets are complete. Only the derived pages and
+        # details can be missing members of a split assistant message.
         assert connection.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == (
-            1 if version == 71 else 0)
+            1 if version >= 71 else 0)
 
 
 def test_cache_size_totals_never_read_cached_payloads(tmp_path):

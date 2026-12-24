@@ -17,9 +17,9 @@ from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
-# A v2 projection may have stopped at a teammate's compaction even when
-# the underlying transcript has not changed since the last recovery.
-PROJECTION_VERSION = 3
+# Earlier projections could miss plan calls behind a hidden compaction
+# or in a split block with separate receipts, even on an unchanged file.
+PROJECTION_VERSION = 4
 
 
 @dataclass
