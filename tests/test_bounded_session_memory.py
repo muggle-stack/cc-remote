@@ -1081,6 +1081,45 @@ def test_batch_coverage_and_terminal_narration_match_both_readers(tmp_path, inde
     assert [m.uuid for m in direct] == expected
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("shape", ["inline", "between_calls", "after_calls"])
+def test_server_results_do_not_discard_a_split_batch(tmp_path, indexed, shape):
+    from tests.test_claude_meta_tail import catalog
+    from tests.test_claude_queued_prompt_history import record
+
+    rows = _three_split_tools()
+    use = {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {"query": "q"}}
+    found = {"type": "web_search_tool_result", "tool_use_id": "srv", "content": []}
+    if shape == "inline":
+        rows[2]["message"]["content"] += [use, found]
+    else:
+        # The native layout writes one row for each content block.
+        parent = "call-b" if shape == "between_calls" else "call-c"
+        added = []
+        for uid, block in (("server-use", use), ("server-result", found)):
+            row = record(uid, parent, "assistant", [block], 2)
+            row["message"]["id"] = rows[1]["message"]["id"]
+            row["sessionId"] = SID
+            added.append(row)
+            parent = uid
+        if shape == "between_calls":
+            rows[3]["parentUuid"] = parent
+        at = 3 if shape == "between_calls" else 4
+        rows[at:at] = added
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.rows = rows
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    page, events = _chain_events(path, store)
+    direct = stream.recover_claude_native_metadata(
+        SID, catalog(rows), timestamps={}, internal_events={}, **_read(path, store))
+    expected = [row["uuid"] for row in rows]
+    assert [m.uuid for m in page.messages] == expected
+    assert [m.uuid for m in direct] == expected
+    assert sorted(e.tool_use_id for e in events if e.type == "tool_result") == [
+        "call-a", "call-b", "call-c", "srv"]
+
+
 @pytest.mark.parametrize("incomplete", [False, True])
 def test_multiple_owners_sharing_one_result_row_are_atomic(tmp_path, incomplete):
     rows = _three_split_tools()
@@ -1098,7 +1137,9 @@ def test_multiple_owners_sharing_one_result_row_are_atomic(tmp_path, incomplete)
 
 
 @pytest.mark.asyncio
-async def test_summary_detail_and_existing_plan_keep_split_batch_without_meta(tmp_path, monkeypatch):
+@pytest.mark.parametrize("projection", [3, 4])
+async def test_summary_detail_and_existing_plan_keep_split_batch_without_meta(
+        tmp_path, monkeypatch, projection):
     from cc_remote.protocol import GetTurnDetail
     from cc_remote.wrapper import machine as machine_module
     from tests.test_multisession import _mk_machine
@@ -1120,7 +1161,7 @@ async def test_summary_detail_and_existing_plan_keep_split_batch_without_meta(tm
     store = machine._claude_plans
     source = [path, stat.st_ino, stat.st_size, stat.st_mtime_ns]
     with store._db() as db:
-        store._save(db, SID, {"source": source, "projection_version": 3})
+        store._save(db, SID, {"source": source, "projection_version": projection})
     for _ in range(2):
         head = await machine._build_requested_history(
             SID, before=None, limit=1, cwd=None, detail="summary")

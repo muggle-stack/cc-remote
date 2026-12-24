@@ -2491,7 +2491,11 @@ def _batch_row(row: dict | None) -> bool:
 
 
 def _batch_member(row):
-    """Return only identity and call IDs. Do not retain text or tool inputs."""
+    """Return only identity and client call IDs. Do not retain text or tool inputs.
+
+    A server call is answered by an assistant block, never by a user receipt,
+    so it and its result travel with the narration.
+    """
     message = row.get("message") if _batch_row(row) else None
     if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
         return None
@@ -2504,9 +2508,11 @@ def _batch_member(row):
             key = block.get("id")
             if not isinstance(key, str) or not key or key in calls:
                 return None
-            calls.add(key)
-        elif not isinstance(block, dict) or block.get("type") not in (
-                "text", "thinking", "redacted_thinking"):
+            if block["type"] == "tool_use":
+                calls.add(key)
+        elif not (_claude_history_tool_result_block(block) or (
+                isinstance(block, dict) and block.get("type") in (
+                    "text", "thinking", "redacted_thinking"))):
             return None
     return mid, calls
 

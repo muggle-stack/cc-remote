@@ -17,9 +17,10 @@ from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
-# Earlier projections could miss plan calls behind a hidden compaction
-# or in a split block with separate receipts, even on an unchanged file.
-PROJECTION_VERSION = 4
+# Earlier projections could miss plan calls behind a hidden compaction,
+# in a split block with separate receipts, or beside a server tool result,
+# even on an unchanged file.
+PROJECTION_VERSION = 5
 
 
 @dataclass
