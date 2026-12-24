@@ -348,6 +348,27 @@ async def test_plan_refresh_reclassifies_reappended_uuids(tmp_path, monkeypatch,
     assert [m.uuid for m in messages] == [row["uuid"] for row in chat.rows[1:]]
 
 
+def test_reappended_plan_call_rechecks_existing_receipt(tmp_path):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    chat.tool("Read", {"file_path": "a"})
+    args = _read(chat.save(), HistoryIndexStore(tmp_path / "index"))
+    assert stream.transcript_plan_messages(SID, **args) == []
+
+    # The replacement keeps the original call ID. Its receipt is now a plan
+    # result even though the receipt itself was never appended again.
+    call = chat.rows[-2]
+    call["message"]["content"][0].update(name="ExitPlanMode", input={"plan": "# new"})
+    chat.say("done")
+    with chat.path.open("a") as out:
+        for row in (call, chat.rows[-1]):
+            out.write(json.dumps(row) + "\n")
+    messages = stream.transcript_plan_messages(SID, **args)
+    assert [m.type for m in messages] == ["assistant", "user"]
+    plan = ClaudePlanStore(tmp_path / "plan").recover(SID, stream.translate_history(messages, 65536))
+    assert plan.phase == "approved"
+
+
 @pytest.mark.parametrize("unrelated", ["image", "tool"])
 def test_unanswered_plan_skips_large_unrelated_rows_on_cold_warm_and_append(
         tmp_path, monkeypatch, unrelated):
@@ -452,6 +473,45 @@ def test_plan_append_reindexes_a_previously_inactive_branch(tmp_path):
         out.write(json.dumps(chat.rows[-1]) + "\n")
     check("# alternate")
     check("# alternate")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_plan_refresh_rechecks_ancestry_when_same_tip_changes_branch(
+        tmp_path, monkeypatch, indexed):
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    if not indexed:
+        machine._history_index = None
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    root = chat.user("start")
+    chat.tool("ExitPlanMode", {"plan": "# alternate"})
+    alternate = chat.parent
+    chat.parent = root
+    chat.tool("Read", {"file_path": "a"})
+    chat.say("done")
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+
+    async def refresh():
+        async with machine._claude_plan_lock:
+            await machine._recover_claude_plan(SID, refresh=True)
+        return machine._claude_plans.get(SID)
+
+    assert await refresh() is None
+    # Only the parent changes. Both branches have the same depth and the
+    # newly active plan records still lie inside the original file prefix.
+    with chat.path.open("a") as out:
+        out.write(json.dumps({**chat.rows[-1], "parentUuid": alternate}) + "\n")
+    plan = await refresh()
+    assert plan is not None and plan.document == "# alternate"
+    assert await refresh() == plan
+    args = _read(path, machine._history_index)
+    warm = stream.transcript_plan_messages(SID, **args)
+    assert [m.type for m in warm] == ["assistant", "user"]
+    stream._plan_rows.pop(path)
+    assert stream.transcript_plan_messages(SID, **args) == warm
 
 
 @pytest.mark.parametrize("indexed", [False, True])

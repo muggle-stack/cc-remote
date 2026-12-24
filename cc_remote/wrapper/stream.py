@@ -3462,7 +3462,7 @@ class _PlanScan:
     snapshot: HistorySourceFingerprint
     end: int
     count: int
-    tip: str
+    chain_digest: bytes
     offsets: frozenset[int]
     receipts: frozenset[int]
     probes: bytes
@@ -3479,6 +3479,18 @@ _plan_rows: OrderedDict[str, _PlanScan] = OrderedDict()
 _plan_rows_lock = Lock()
 
 
+def _plan_chain_digest(ordered_ids, count):
+    # A repeated tip can point to a different branch of the same depth.
+    # Hash the ordered IDs already in memory, without joining a whole long
+    # session or retaining its UUIDs. Wire IDs cannot contain a NUL.
+    digest = hashlib.sha256()
+    for start in range(0, count, 1024):
+        batch = ordered_ids[start:min(count, start + 1024)]
+        digest.update("\0".join(batch).encode())
+        digest.update(b"\0")
+    return digest.digest()
+
+
 def _plan_prefix(source, ordered_ids, snapshot, end, cached, digest):
     """Reuse only the same active branch, including its receipt decisions.
 
@@ -3488,7 +3500,7 @@ def _plan_prefix(source, ordered_ids, snapshot, end, cached, digest):
     """
     if not cached or not cached.count or cached.count > len(ordered_ids):
         return None
-    if ordered_ids[cached.count - 1] != cached.tip:
+    if _plan_chain_digest(ordered_ids, cached.count) != cached.chain_digest:
         return None
     if cached.snapshot == snapshot and cached.end == end and cached.count == len(ordered_ids):
         return cached
@@ -3527,12 +3539,13 @@ def _scan_plan_calls(source, session_id, ordered_ids, rows, snapshot, end, recor
     for index, uid in enumerate(ordered_ids):
         metadata = rows[uid]
         kind, offset, length = metadata[0], metadata[5], metadata[7]
+        # A replacement call can make a later, unchanged receipt relevant.
+        # Reclassify from the first moved record through the rest of the chain.
+        if prefix is not None and (index >= prefix.count or offset + length > prefix.end):
+            prefix = None
         if kind != "assistant" and not (kind == "user" and calls):
             continue
-        # Re-emitting a UUID keeps its chain position but moves the indexed
-        # record. Only rows inside the scanned prefix have a cached decision.
-        reuse = prefix is not None and index < prefix.count and offset + length <= prefix.end
-        if reuse and offset not in prefix.offsets and offset not in prefix.receipts:
+        if prefix is not None and offset not in prefix.offsets and offset not in prefix.receipts:
             continue
         if length > record_limit or offset + length > end:
             raise ValueError("invalid plan record bounds")
@@ -3540,7 +3553,7 @@ def _scan_plan_calls(source, session_id, ordered_ids, rows, snapshot, end, recor
         raw = source.read(length)
         if len(raw) != length:
             raise ValueError("short plan record")
-        if not reuse:
+        if prefix is None:
             # The immutable head is already covered by history_source_extends.
             # Keep only positions and a digest, never calls or result bodies.
             if offset + length > _FINGERPRINT_SAMPLE_BYTES and (
@@ -3572,7 +3585,8 @@ def _scan_plan_calls(source, session_id, ordered_ids, rows, snapshot, end, recor
                 calls.discard(block["tool_use_id"])
     if prefix and prefix.end == end:
         return messages, prefix
-    return messages, _PlanScan(snapshot, end, len(ordered_ids), ordered_ids[-1] if ordered_ids else "",
+    return messages, _PlanScan(snapshot, end, len(ordered_ids),
+                               _plan_chain_digest(ordered_ids, len(ordered_ids)),
                                frozenset(offsets), frozenset(receipts), probes.tobytes(), signature.digest())
 
 
