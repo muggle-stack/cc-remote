@@ -16,7 +16,8 @@ from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
-PROJECTION_VERSION = 1
+# v1 could accept teammate calls and miss calls split across receipts.
+PROJECTION_VERSION = 2
 
 
 def task_steps(data: dict) -> list[dict]:
@@ -230,13 +231,30 @@ class ClaudePlanStore:
             return self._plan(self._load(db, sid))
 
     def source(self, sid: str):
-        with self.lock, self._db() as db:
-            data = self._load(db, sid) or {}
-            # Older projections discarded tasks before the first plan tool.
-            # Re-read unchanged native history once with the current reducer.
-            return data.get("source") if data.get("projection_version") == PROJECTION_VERSION else None
+        return self.recovery_state(sid)[1]
 
-    def recover(self, sid: str, events, *, source=None, refresh=False, rollback=False) -> ClaudePlan | None:
+    def recovery_state(self, sid: str):
+        """Return known, reusable source and IDs to check for a legacy projection.
+
+        Live-only observations have no source and must not be discarded
+        just because the writer has yet to flush them to the transcript.
+        """
+        with self.lock, self._db() as db:
+            data = self._load(db, sid)
+            if data is None:
+                return False, None, None
+            if data.get("projection_version") == PROJECTION_VERSION or not data.get("source"):
+                return True, data.get("source"), None
+            ids = set(data.get("calls", {})) | set(data.get("seen", []))
+            if data.get("plan"):
+                ids.add(data["plan"]["id"].removeprefix("plan:"))
+            # A writer may lag the live plan across several refreshes. Do
+            # not retry migration until this exact transcript changes.
+            checked = data.get("checked_projection_version") == PROJECTION_VERSION
+            return True, data.get("source") if checked else None, frozenset(ids)
+
+    def recover(self, sid: str, events, *, source=None, refresh=False, rollback=False,
+                team_calls: frozenset[str] = frozenset()) -> ClaudePlan | None:
         with self.lock, self._db() as db:
             data = self._load(db, sid)
             if data is None or refresh or rollback:
@@ -272,10 +290,14 @@ class ClaudePlanStore:
                 # projection only when the source includes its last accepted
                 # result and every still-pending native call. Missing history
                 # (including compaction) must never clear a retained document.
-                caught_up = data is None or (
-                    set(data.get("calls", {})).issubset(known)
-                    and (not data.get("seen") or data["seen"][-1] in candidate.get("seen", [])))
-                if rollback or (caught_up and (new is not None or old is None)):
+                # Ignore only IDs proven to belong exclusively to teammates
+                # in the same snapshot. Missing IDs are not such evidence.
+                last = next((key for key in reversed((data or {}).get("seen", []))
+                             if key not in team_calls), None)
+                caught_up = (set((data or {}).get("calls", {})).issubset(known | team_calls)
+                             and (last is None or last in candidate.get("seen", [])))
+                obsolete = old is not None and old.id.removeprefix("plan:") in team_calls
+                if rollback or (caught_up and (new is not None or old is None or obsolete)):
                     if rollback:
                         # This source is the authoritative post-rewind chain,
                         # not a lagging read. Discard removed calls/receipts but
@@ -312,7 +334,11 @@ class ClaudePlanStore:
                     elif new:
                         new.revision = candidate["revision"] + 1
                         candidate["plan"] = new.model_dump()
+                    elif obsolete:
+                        candidate["revision"] += 1
                     data = candidate
+                elif data is not None and data.get("projection_version") != PROJECTION_VERSION:
+                    data["checked_projection_version"] = PROJECTION_VERSION
                 data = data or {}
                 data["source"] = source
                 self._save(db, sid, data)

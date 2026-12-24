@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections import deque
 from typing import Optional
 
-from cc_remote.protocol import Delta, ReplayStart, ReplayEnd, Snapshot, StateEvent, TurnUsage
+from cc_remote.protocol import (
+    Delta, ReplayStart, ReplayEnd, Snapshot, StateEvent, ToolResult, ToolUse, TurnUsage,
+)
 
 
 _CURRENT_TURN_DELTA_CHUNK_CHARS = 64 * 1024
@@ -46,6 +48,15 @@ class RingBuffer:
             # would defeat the byte bound and later create an oversized replay.
             self._dropped_through_seq = max(self._dropped_through_seq, seq)
             return
+        # The wire budget excludes private native evidence. Live consumers
+        # still own it, so strip it only from the copy kept for reconnect.
+        if isinstance(msg, (ToolUse, ToolResult)):
+            msg = msg.model_copy()
+            msg._turn_change_source = None
+            if isinstance(msg, ToolUse):
+                msg._claude_plan_input = None
+            else:
+                msg._claude_task_id = None
         self._buf.append((seq, msg))
         self._bytes += size
         while (len(self._buf) > self.max_events or self._bytes > self.max_bytes) and len(self._buf) > 1:

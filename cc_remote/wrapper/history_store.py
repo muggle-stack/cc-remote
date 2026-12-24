@@ -17,15 +17,16 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from typing import Any, Callable
 
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
 from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
+from cc_remote.wrapper.claude_index import NEED_WALK, PLAN_ROWS, PendingRows, index_line, prefix_digest, row_facts
 
 from cc_remote.attachments import (
     ALLOWED_IMAGE_TYPES,
@@ -106,7 +107,13 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v68 adds Codex question receipts to derived summaries, reusing the
 # existing bounded wire fields so older readers can still accept the page.
 # v69 includes native web.search results previously omitted from Codex history.
-_SCHEMA_VERSION = 69
+# v70 stores routing and tool identities with the offsets, never tool payloads.
+# Rebuild Claude pages/details missing split batches or containing teammate messages.
+_SCHEMA_VERSION = 70
+# Serialize a session's first head/plan scan. Different sessions still
+# progress concurrently without one graph and WAL reader per subscriber.
+_CLAUDE_READERS = BoundedSemaphore(2)
+_CLAUDE_PATH_LOCKS = tuple(RLock() for _ in range(32))
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -134,6 +141,12 @@ json_set(
     )
 )
 """.strip()
+_PRUNED_TABLES = (
+    "history_pages",
+    "history_turn_details",
+    "history_agent_details",
+    "history_image_assets",
+)
 _COMPACT_SOURCE_LIMIT = 16
 _COMPACT_MEMORY_BYTES = 32 * 1024 * 1024
 _COMPACT_MEMORY_ENTRIES = 2
@@ -223,6 +236,7 @@ class HistorySourceFingerprint:
     head_sha256: str
     tail_sha256: str
     sample_sha256: str
+    changed_ns: int = 0
 
     @classmethod
     def capture(cls, path: str | os.PathLike[str]) -> "HistorySourceFingerprint":
@@ -246,6 +260,7 @@ class HistorySourceFingerprint:
             head_sha256=hashlib.sha256(head).hexdigest(),
             tail_sha256=hashlib.sha256(tail).hexdigest(),
             sample_sha256=digest.hexdigest(),
+            changed_ns=int(getattr(stat, "st_ctime_ns", 0)),
         )
 
     @property
@@ -256,6 +271,7 @@ class HistorySourceFingerprint:
             str(self.inode),
             str(self.size),
             str(self.mtime_ns),
+            str(self.changed_ns),
             self.head_sha256,
             self.tail_sha256,
             self.sample_sha256,
@@ -1573,6 +1589,8 @@ class HistoryIndexStore:
         self._compact_memory: OrderedDict[tuple, tuple] = OrderedDict()
         self._compact_memory_bytes = 0
         self._compact_memory_lock = RLock()
+        # One SHA-256 continuation per source, never transcript bytes.
+        self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
         self._ensure_schema()
 
     @contextmanager
@@ -1892,10 +1910,6 @@ class HistoryIndexStore:
                 """
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_pages_lru "
-                "ON history_pages(accessed_at)"
-            )
-            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS codex_history_readouts (
                     session_id TEXT NOT NULL,
@@ -1928,10 +1942,6 @@ class HistoryIndexStore:
                 "turn_id, created_at DESC)"
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_turn_details_lru "
-                "ON history_turn_details(accessed_at)"
-            )
-            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS history_agent_details (
                     session_id TEXT NOT NULL,
@@ -1949,10 +1959,6 @@ class HistoryIndexStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS history_agent_details_lookup "
                 "ON history_agent_details(session_id, source_path, run_id, created_at DESC)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_agent_details_lru "
-                "ON history_agent_details(accessed_at)"
             )
             connection.execute(
                 """
@@ -1984,10 +1990,6 @@ class HistoryIndexStore:
                 "turn_id, image_id, variant, created_at DESC)"
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS history_image_assets_lru "
-                "ON history_image_assets(accessed_at)"
-            )
-            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS claude_compact_sources (
                     source_path TEXT PRIMARY KEY,
@@ -1996,6 +1998,10 @@ class HistoryIndexStore:
                     indexed_size INTEGER NOT NULL,
                     source_head_sha256 TEXT NOT NULL,
                     source_tail_sha256 TEXT NOT NULL,
+                    prefix_digest TEXT NOT NULL DEFAULT '',
+                    checked_ctime_ns INTEGER NOT NULL DEFAULT 0,
+                    linear INTEGER NOT NULL DEFAULT 0,
+                    snapshot_floor INTEGER NOT NULL DEFAULT 0,
                     record_count INTEGER NOT NULL,
                     updated_at REAL NOT NULL
                 )
@@ -2017,6 +2023,9 @@ class HistoryIndexStore:
                     record_bytes INTEGER NOT NULL,
                     visible_user INTEGER NOT NULL,
                     public_user_id TEXT,
+                    flags INTEGER NOT NULL DEFAULT 0,
+                    batch TEXT,
+                    links TEXT,
                     PRIMARY KEY (source_path, source_device, source_inode, uuid)
                 )
                 """
@@ -2034,12 +2043,51 @@ class HistoryIndexStore:
                     source_inode INTEGER NOT NULL,
                     content_length INTEGER NOT NULL,
                     content_sha256 TEXT NOT NULL,
+                    source_end INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (
                         source_path, source_device, source_inode,
                         content_length, content_sha256
                     )
                 )
                 """
+            )
+            # Count bytes and find LRU victims without fetching overflow pages
+            # from large BLOBs. Build before dropping the old ordering index.
+            for table in _PRUNED_TABLES:
+                connection.execute(
+                    f"CREATE INDEX IF NOT EXISTS {table}_usage "
+                    f"ON {table}(accessed_at, payload_bytes)"
+                )
+                connection.execute(f"DROP INDEX IF EXISTS {table}_lru")
+            if current:
+                # Rebuild only on first use of each affected source. Keep
+                # unrelated pages, attachments and other engines intact.
+                added_facts = False
+                for table, fields in (
+                    ("claude_compact_sources", ("prefix_digest TEXT NOT NULL DEFAULT ''",
+                                                "checked_ctime_ns INTEGER NOT NULL DEFAULT 0",
+                                                "linear INTEGER NOT NULL DEFAULT 0",
+                                                "snapshot_floor INTEGER NOT NULL DEFAULT 0")),
+                    ("claude_compact_queue", ("source_end INTEGER NOT NULL DEFAULT 0",)),
+                    ("claude_compact_records", ("flags INTEGER NOT NULL DEFAULT 0",
+                                                "batch TEXT", "links TEXT")),
+                ):
+                    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+                    for field in fields:
+                        if field.split()[0] not in columns:
+                            connection.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
+                            added_facts = True
+                if added_facts:
+                    connection.execute("UPDATE claude_compact_sources SET prefix_digest=''")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS claude_public_cursors "
+                "ON claude_compact_records(source_path, source_device, source_inode, public_user_id) "
+                "WHERE visible_user=1"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS claude_plan_candidates "
+                "ON claude_compact_records(source_path, source_device, source_inode, source_offset) "
+                f"WHERE (flags & {PLAN_ROWS}) != 0"
             )
             if 0 < current < 46:
                 # v46 reads public command lifecycle records and source clocks in
@@ -2061,8 +2109,14 @@ class HistoryIndexStore:
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
+            if 0 < current < 70:
+                # A missing block leaves no searchable marker in the old
+                # rendering. Keep images, agent detail and every other engine.
+                for table in ("history_pages", "history_turn_details"):
+                    connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
             if current != _SCHEMA_VERSION:
-                connection.execute("DELETE FROM codex_history_readouts")
+                if current < 69:
+                    connection.execute("DELETE FROM codex_history_readouts")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:
             os.chmod(self.path, 0o600)
@@ -2147,6 +2201,23 @@ class HistoryIndexStore:
                     self._compact_memory_bytes -= self._compact_memory.popitem(last=False)[1][2]
         return index
 
+    def read_claude_window(
+        self, source_path, *, snapshot_size, max_record_bytes, max_entries, visible_user, select,
+    ):
+        """Project a bounded result within the same WAL snapshot as the offsets."""
+        lock = _CLAUDE_PATH_LOCKS[hash(os.path.realpath(source_path)) % len(_CLAUDE_PATH_LOCKS)]
+        with lock, _CLAUDE_READERS:
+            for _ in range(3):
+                try:
+                    return self._read_claude_compact_index(
+                        source_path, snapshot_size=snapshot_size,
+                        max_record_bytes=max_record_bytes, max_entries=max_entries,
+                        visible_user=visible_user, select=select,
+                    )
+                except _CompactIndexChanged:
+                    continue
+        return None
+
     def _read_claude_compact_index(
         self,
         source_path: str,
@@ -2155,7 +2226,8 @@ class HistoryIndexStore:
         max_record_bytes: int,
         max_entries: int,
         visible_user: Callable[[dict[str, Any]], bool | str | None],
-    ) -> ClaudeCompactChainIndex | None:
+        select=None,
+    ):
         """Incrementally index compact ancestry without retaining row payloads.
 
         The SQLite rows are rebuildable metadata. An append verifies the exact
@@ -2169,7 +2241,8 @@ class HistoryIndexStore:
             source = open(resolved, "rb")
         except OSError:
             return None
-        with source:
+        new_records, new_queue = PendingRows(), PendingRows()
+        with source, closing(new_records.file), closing(new_queue.file):
             try:
                 stat = os.fstat(source.fileno())
             except OSError:
@@ -2178,11 +2251,18 @@ class HistoryIndexStore:
             inode = int(stat.st_ino)
             target_size = int(stat.st_size)
             if snapshot_size is not None:
+                if select is not None and snapshot_size > target_size:
+                    return None
                 target_size = min(target_size, max(0, int(snapshot_size)))
             with self._connect() as connection:
                 state = connection.execute(
                     "SELECT * FROM claude_compact_sources WHERE source_path=?",
                     (resolved,),
+                ).fetchone()
+                last = connection.execute(
+                    "SELECT uuid FROM claude_compact_records WHERE source_path=? "
+                    "AND source_device=? AND source_inode=? ORDER BY source_offset DESC LIMIT 1",
+                    (resolved, device, inode),
                 ).fetchone()
             rebuild = state is None
             indexed_size = 0
@@ -2191,7 +2271,8 @@ class HistoryIndexStore:
                 indexed_size = int(state["indexed_size"])
                 record_count = int(state["record_count"])
                 rebuild = (
-                    int(state["source_device"]) != device
+                    not state["prefix_digest"]
+                    or int(state["source_device"]) != device
                     or int(state["source_inode"]) != inode
                     or int(stat.st_size) < indexed_size
                 )
@@ -2201,16 +2282,42 @@ class HistoryIndexStore:
                         head != state["source_head_sha256"]
                         or tail != state["source_tail_sha256"]
                     )
+            # Samples alone cannot detect an interior reparent followed by
+            # an append. Verify the old bytes once on change; never decode
+            # them again on a genuine append. Unchanged reads use no scan.
+            version = (device, inode, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            digest = None
+            if not rebuild and (stat.st_ctime_ns != state["checked_ctime_ns"]
+                                or stat.st_size != indexed_size):
+                # An older page can verify the prefix before the head reader
+                # extends it. Reuse only this exact file version and prefix.
+                with self._compact_memory_lock:
+                    saved = self._verified_prefixes.get(resolved)
+                if saved and saved[:3] == (version, indexed_size, state["prefix_digest"]):
+                    digest = saved[3].copy()
+                else:
+                    digest = prefix_digest(source, indexed_size)
+                    rebuild = digest.hexdigest() != state["prefix_digest"]
             if rebuild:
+                digest = hashlib.sha256()
                 indexed_size = 0
                 record_count = 0
 
+            linear = rebuild or bool(state["linear"])
+            snapshot_floor = 0 if rebuild else state["snapshot_floor"]
+            if target_size < snapshot_floor:
+                # Branches are safe to restrict by byte offset. Only an upsert
+                # that replaced a UUID can erase a row from an older snapshot.
+                if select is None:
+                    return None
+                raise sqlite3.OperationalError("Claude snapshot predates a UUID replacement")
+            previous = None if rebuild or not last else last[0]
+            expected_count = record_count
+            partial = False
             # Parsing a cold/replaced transcript can take seconds. Keep file
             # I/O and JSON decoding outside the database writer transaction.
             sampled_size = max(target_size, indexed_size)
             scan_samples = history_prefix_samples(source, sampled_size)
-            new_records: list[tuple[object, ...]] = []
-            new_queue: list[tuple[object, ...]] = []
             scan_offset = indexed_size
             scan_needed = target_size > indexed_size
             scan_complete = not scan_needed
@@ -2219,28 +2326,22 @@ class HistoryIndexStore:
                 while source.tell() < target_size:
                     offset = source.tell()
                     remaining = target_size - offset
-                    line = source.readline(min(remaining, bounded_record + 1))
-                    if not line:
+                    next_digest = digest.copy()
+                    line = index_line(source, min(remaining, bounded_record + 1), next_digest)
+                    record_bytes = source.tell() - offset
+                    if not line or record_bytes > bounded_record:
                         break
-                    if not line.endswith(b"\n") and len(line) > bounded_record:
-                        # Do not index past an unknown ancestry record. A
-                        # raised configured record cap can safely retry from
-                        # this exact byte on the next request.
-                        scan_offset = offset
-                        break
-                    if not line.endswith(b"\n"):
-                        try:
-                            row = json.loads(line)
-                        except Exception:
-                            # Snapshot captured a writer's partial final row.
-                            scan_offset = offset
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        if not line.endswith(b"\n"):
+                            # A page may show the last committed newline while
+                            # a writer flushes. Never accept a short or capped read.
+                            partial = (select is not None and offset > 0
+                                       and source.tell() == target_size == stat.st_size)
                             break
-                    else:
-                        try:
-                            row = json.loads(line)
-                        except Exception:
-                            scan_offset = source.tell()
-                            continue
+                        row = None
+                    digest = next_digest
                     scan_offset = source.tell()
                     if not isinstance(row, dict):
                         continue
@@ -2254,6 +2355,7 @@ class HistoryIndexStore:
                                 resolved, device, inode, len(content),
                                 hashlib.sha256(content.encode(
                                     "utf-8", "surrogatepass")).hexdigest(),
+                                scan_offset,
                             ))
                     uid = row.get("uuid")
                     if not (isinstance(uid, str)
@@ -2268,6 +2370,13 @@ class HistoryIndexStore:
                     # retaining/re-reading potentially large prompt bodies.
                     public_uid = (visible if isinstance(visible, str)
                                   else uid if visible else None)
+                    facts = row_facts(row)
+                    logical = row.get("type") == "system" and row.get("subtype") == "compact_boundary"
+                    parent = text_field("logicalParentUuid" if logical else "parentUuid")
+                    linear = (linear and previous == parent and row.get("isSidechain") is not True
+                              and not facts[0] & NEED_WALK)
+                    previous = uid
+                    expected_count += 1
                     new_records.append((
                         resolved, device, inode, uid,
                         text_field("type"), text_field("subtype"),
@@ -2275,7 +2384,8 @@ class HistoryIndexStore:
                         text_field("logicalParentUuid"),
                         (1 if row.get("isSidechain") is True else 0
                          if row.get("isSidechain") is False else None),
-                        offset, len(line), int(bool(visible)), public_uid,
+                        offset, record_bytes, int(bool(visible)), public_uid,
+                        *facts,
                     ))
                 scan_complete = scan_offset >= target_size
             indexed_size = max(indexed_size, scan_offset)
@@ -2288,24 +2398,45 @@ class HistoryIndexStore:
             if (current_stat.st_dev != device or current_stat.st_ino != inode
                     or current_stat.st_size < sampled_size):
                 return None
+            if current_stat.st_ctime_ns != stat.st_ctime_ns:
+                raise _CompactIndexChanged
+            checksum = digest.hexdigest() if digest is not None else state["prefix_digest"]
+            if digest is not None and (not scan_needed or indexed_size < stat.st_size):
+                # Publish a continuation only after checking the source didn't
+                # change during the read. The next append invalidates it.
+                with self._compact_memory_lock:
+                    self._verified_prefixes[resolved] = (version, indexed_size, checksum, digest.copy())
+                    self._verified_prefixes.move_to_end(resolved)
+                    if len(self._verified_prefixes) > _COMPACT_SOURCE_LIMIT:
+                        self._verified_prefixes.popitem(last=False)
             head, tail = history_prefix_samples(source, indexed_size)
 
             # An unchanged snapshot (including older pagination) needs no
             # writer. Release a publishing writer before materializing the
             # entire graph, then verify the exact prefix in one WAL snapshot.
-            def read_snapshot() -> ClaudeCompactChainIndex | None:
+            def read_snapshot():
                 with self._connect() as connection:
+                    if select is not None:
+                        connection.execute("PRAGMA temp_store=FILE")
+                        connection.execute("PRAGMA temp.cache_size=-1024")
                     connection.execute("BEGIN")
                     published = connection.execute(
                         """
                         SELECT 1 FROM claude_compact_sources
                         WHERE source_path=? AND source_device=? AND source_inode=?
                           AND indexed_size=? AND source_head_sha256=? AND source_tail_sha256=?
+                          AND prefix_digest=?
                         """,
-                        (resolved, device, inode, indexed_size, head, tail),
+                        (resolved, device, inode, indexed_size, head, tail, checksum),
                     ).fetchone()
                     if published is None:
                         raise _CompactIndexChanged
+                    if select is not None:
+                        result = select(connection, source, (resolved, device, inode),
+                                        min(target_size, indexed_size), linear)
+                        if os.stat(resolved).st_ctime_ns != stat.st_ctime_ns:
+                            raise _CompactIndexChanged
+                        return result
                     rows = connection.execute(
                         """
                         SELECT * FROM claude_compact_records
@@ -2321,9 +2452,9 @@ class HistoryIndexStore:
                         """
                         SELECT content_length, content_sha256
                         FROM claude_compact_queue
-                        WHERE source_path=? AND source_device=? AND source_inode=?
+                        WHERE source_path=? AND source_device=? AND source_inode=? AND source_end<=?
                         """,
-                        (resolved, device, inode),
+                        (resolved, device, inode, min(target_size, indexed_size)),
                     ).fetchall()
                 leaf = next((str(row["uuid"]) for row in reversed(rows)
                              if row["is_sidechain"] != 1), None)
@@ -2391,8 +2522,9 @@ class HistoryIndexStore:
                             source_path, source_device, source_inode, uuid,
                             row_type, subtype, parent_uuid,
                             logical_parent_uuid, is_sidechain,
-                            source_offset, record_bytes, visible_user, public_user_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source_offset, record_bytes, visible_user, public_user_id,
+                            flags, batch, links
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (
                             source_path, source_device, source_inode, uuid
                         ) DO UPDATE SET
@@ -2404,7 +2536,10 @@ class HistoryIndexStore:
                             source_offset=excluded.source_offset,
                             record_bytes=excluded.record_bytes,
                             visible_user=excluded.visible_user,
-                            public_user_id=excluded.public_user_id
+                            public_user_id=excluded.public_user_id,
+                            flags=excluded.flags,
+                            batch=excluded.batch,
+                            links=excluded.links
                         """,
                         new_records,
                     )
@@ -2413,8 +2548,8 @@ class HistoryIndexStore:
                         """
                         INSERT OR IGNORE INTO claude_compact_queue (
                             source_path, source_device, source_inode,
-                            content_length, content_sha256
-                        ) VALUES (?, ?, ?, ?, ?)
+                            content_length, content_sha256, source_end
+                        ) VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         new_queue,
                     )
@@ -2443,32 +2578,41 @@ class HistoryIndexStore:
                             (resolved,),
                         )
                         return None
+                # ON CONFLICT may have replaced an old UUID. A physically
+                # linear suffix alone does not prove the parent chain.
+                if record_count != expected_count:
+                    linear = False
+                    snapshot_floor = indexed_size
                 now = time.time()
                 connection.execute(
                     """
                     INSERT INTO claude_compact_sources (
                         source_path, source_device, source_inode, indexed_size,
                         source_head_sha256, source_tail_sha256,
-                        record_count, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        prefix_digest, checked_ctime_ns, linear, snapshot_floor, record_count, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (source_path) DO UPDATE SET
                         source_device=excluded.source_device,
                         source_inode=excluded.source_inode,
                         indexed_size=excluded.indexed_size,
                         source_head_sha256=excluded.source_head_sha256,
                         source_tail_sha256=excluded.source_tail_sha256,
+                        prefix_digest=excluded.prefix_digest,
+                        checked_ctime_ns=excluded.checked_ctime_ns,
+                        linear=excluded.linear,
+                        snapshot_floor=excluded.snapshot_floor,
                         record_count=excluded.record_count,
                         updated_at=excluded.updated_at
                     """,
                     (resolved, device, inode, indexed_size, head, tail,
-                     record_count, now),
+                     checksum, stat.st_ctime_ns, int(linear), snapshot_floor, record_count, now),
                 )
                 # A partial writer row or a record above the configured cap
                 # leaves a useful resumable prefix in SQLite, but that prefix
                 # is not an authoritative view of this snapshot. In
                 # particular, never return the previous leaf as if the unseen
                 # suffix did not exist.
-                if not scan_complete:
+                if not scan_complete and not partial:
                     return None
                 stale_sources = connection.execute(
                     """
@@ -3131,9 +3275,26 @@ class HistoryIndexStore:
         height: int,
         data: bytes,
     ) -> None:
+        self.put_image_assets(session_id, engine, source, [(
+            turn_id, image_id, variant, media_type, width, height, data)])
+
+    def put_image_assets(
+        self,
+        session_id: str,
+        engine: str,
+        source: HistorySourceFingerprint,
+        images: list[tuple[str, str, str, str, int, int, bytes]],
+    ) -> None:
+        """Cache one page's images in a single transaction.
+
+        Every commit waits for the disk, so an image-heavy page must not pay
+        that once per image.
+        """
+        if not images:
+            return
         now = time.time()
         with self._connect() as connection:
-            connection.execute(
+            connection.executemany(
                 """
                 INSERT INTO history_image_assets (
                     session_id, engine, source_token, source_path,
@@ -3152,9 +3313,13 @@ class HistoryIndexStore:
                     created_at=excluded.created_at,
                     accessed_at=excluded.accessed_at
                 """,
-                (session_id, engine, source.token, source.path, turn_id,
-                 image_id, variant, media_type, width, height, data,
-                 len(data), now, now),
+                [
+                    (session_id, engine, source.token, source.path, turn_id,
+                     image_id, variant, media_type, width, height, data,
+                     len(data), now, now)
+                    for (turn_id, image_id, variant, media_type, width, height,
+                         data) in images
+                ],
             )
             self._prune_image_assets(connection)
 

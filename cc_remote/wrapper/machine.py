@@ -44,6 +44,7 @@ from cc_remote.media_upload import (
     CODEX_FILE_MARKER, chat_media_title, split_chat_media_prompt, split_codex_file_prompt,
 )
 from cc_remote.wrapper.claude_compaction import compact_completion_events
+from cc_remote.wrapper.claude_index import needs_window as claude_needs_window
 from cc_remote.wrapper.claude_steer import ClaudeResultBeforeSteer
 
 import asyncio
@@ -65,7 +66,7 @@ import tempfile
 import time
 import unicodedata
 from collections import OrderedDict
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from uuid import uuid4
@@ -298,10 +299,10 @@ from cc_remote.wrapper.stream import (
     ClaudeHistoryImageAsset,
     StreamTranslator, extract_session_id, extract_model,
     claude_background_tasks, claude_task_is_active, replayed_user_message_id,
-    extract_claude_history_image_assets,
+    extract_claude_history_image_assets, validate_claude_history_image as _validate_claude_history_image,
     read_claude_history_image_asset,
     translate_history, last_assistant_model, transcript_compact_snapshot,
-    transcript_compact_history_page,
+    transcript_compact_history_page, transcript_plan_projection,
     transcript_next_turn_cursor,
     recover_claude_delayed_retry_tail,
     recover_claude_native_metadata,
@@ -1121,32 +1122,6 @@ class _MaterializedClaudeHistoryImage:
     width: int
     height: int
     data: bytes | None
-
-
-def _validate_claude_history_image(
-    asset: ClaudeHistoryImageAsset,
-) -> tuple[dict[str, object], str, int, int, bytes] | None:
-    image = {"media_type": asset.media_type, "data": asset.data}
-    if validate_attachments([image], None) is not None:
-        return None
-    try:
-        data = decode_attachment(asset.data)
-    except ValueError:
-        return None
-    dimensions = image_dimensions(data, asset.media_type)
-    if dimensions is None:
-        return None
-    width, height = dimensions
-    media_type = (
-        "image/jpeg" if asset.media_type == "image/jpg" else asset.media_type
-    )
-    return ({
-        "image_id": asset.image_id,
-        "media_type": media_type,
-        "width": width,
-        "height": height,
-        "byte_size": len(data),
-    }, media_type, width, height, data)
 
 
 def _attach_claude_history_image_refs(
@@ -2585,6 +2560,9 @@ class WrapperMachine:
         ] = {}
         self._history_refresh_dirty: set[tuple[str, str, int, str]] = set()
         self._finished_history_pages = HistoryPageCache()
+        # Hold the permit through translation and serialization as well as
+        # the disk read. A stampede of active tabs must not pin N raw pages.
+        self._claude_history_slots = asyncio.Semaphore(2)
         self._history_navigation = HistoryNavigation()
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:
@@ -13493,6 +13471,8 @@ class WrapperMachine:
     CLAUDE_SILENCE_WARNING_SECONDS = 10 * 60.0
     WATCH_READ_MAX = 4 * 1024 * 1024
     CODEX_TAIL_READ_MAX = 16 * 1024 * 1024
+    HISTORY_DIRECT_READ_BYTES = 8 * 1024 * 1024
+    HISTORY_PAGE_TARGET_BYTES = 8 * 1024 * 1024
     MIRROR_LIMIT = 4        # lightweight moving head; older turns stay paged
     WATCH_MAX = 32          # cap on simultaneously watched transcripts
 
@@ -15736,10 +15716,25 @@ class WrapperMachine:
         detail: str = "full",
         *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
     ) -> History:
-        history = await self._build_history_source(
-            sid, before, limit, cwd_hint, detail, allow_stale=allow_stale,
-            allow_uncompacted_page=allow_uncompacted_page,
-        )
+        ctx = self._ctx_by_sid(sid)
+        slots = getattr(self, "_claude_history_slots", None)
+        if slots is not None and ((ctx and ctx.engine == "codex") or
+                                  (self._watch.get(sid) or {}).get("engine") == "codex"):
+            slots = None
+        async with slots if slots is not None else nullcontext():
+            # Retry a revision race once within this permit. Re-entering
+            # _build_history could leave two readers waiting for each other
+            # while both still pin the old source page.
+            history = await self._build_history_source(
+                sid, before, limit, cwd_hint, detail, allow_stale=allow_stale,
+                allow_uncompacted_page=allow_uncompacted_page,
+            )
+            if history is None:
+                history = await self._build_history_source(
+                    sid, before, limit, cwd_hint, detail, allow_stale=False,
+                    allow_uncompacted_page=allow_uncompacted_page,
+                )
+                assert history is not None
         return await self._annotate_timed_history(sid, history)
 
     async def _annotate_timed_history(self, sid: str, history: History) -> History:
@@ -15784,10 +15779,11 @@ class WrapperMachine:
         self, sid: str, before=None, limit=None, cwd_hint=None,
         detail: str = "full",
         *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
-    ) -> History:
+    ) -> History | None:
         """Read a session's transcript and assemble ONE History frame. Shared by
         GetHistory (routed to the requester) and the watcher (broadcast on external
-        append). No spawn, no ring buffer; the parse runs in a thread."""
+        append). A stale-allowed read returns None on a revision race so the
+        caller can release this frame and retry once within its budget."""
         ctx = self._ctx_by_sid(sid)
         if ctx is not None and ctx.engine == "claude":
             # A foreground switch/history request can beat the 1.5 s watcher
@@ -15858,7 +15854,7 @@ class WrapperMachine:
         source_snapshot_stable: bool | None = None
         indexed_page = None
         stale_indexed_page = False
-        source_too_large = False
+        source_size = 0
         source_window_has_more = False
         source_window_oldest_cursor = None
         source_window_boundary_offset = None
@@ -15879,11 +15875,8 @@ class WrapperMachine:
                     claude_profile,
                     claude_native_sid,
                 )
-            source_too_large = bool(
-                source_path and not is_codex_hist
-                and await asyncio.to_thread(os.path.getsize, source_path)
-                > self.cfg.history_source_max_bytes
-            )
+            if source_path and not is_codex_hist:
+                source_size = await asyncio.to_thread(os.path.getsize, source_path)
         except OSError:
             source_path = None
         if source_path:
@@ -16142,14 +16135,7 @@ class WrapperMachine:
                 # background refresh remains provisional and asks its owner to
                 # loop rather than publishing obsolete identity metadata.
                 if allow_stale:
-                    return await self._build_history(
-                        sid,
-                        before=before,
-                        limit=limit,
-                        cwd_hint=cwd_hint,
-                        detail=detail,
-                        allow_stale=False,
-                    )
+                    return None
                 cached_history.authoritative = False
                 if before is None:
                     self._schedule_history_refresh(
@@ -16160,7 +16146,15 @@ class WrapperMachine:
                         detail=detail,
                     )
             return cached_history
-        if source_too_large or (
+        needs_claude_page = False
+        if not is_codex_hist and source_path:
+            if source_fingerprint is not None:
+                source_size = max(source_size, source_fingerprint.size)
+            needs_claude_page = await asyncio.to_thread(
+                claude_needs_window, source_path, source_size,
+                min(self.cfg.history_source_max_bytes, self.HISTORY_DIRECT_READ_BYTES),
+            )
+        if needs_claude_page or (
             not is_codex_hist and before is not None and detail == "summary"
             and source_path is not None
         ):
@@ -16172,8 +16166,10 @@ class WrapperMachine:
                 limit=(int(limit) if isinstance(limit, int) and limit > 0
                        else self.MIRROR_LIMIT),
                 max_payload_bytes=self.cfg.history_source_max_bytes,
+                soft_payload_bytes=self.HISTORY_PAGE_TARGET_BYTES,
+                lazy_images=True,
                 index_store=self._history_index,
-                include_uncompacted=source_too_large and allow_uncompacted_page,
+                include_uncompacted=needs_claude_page or allow_uncompacted_page,
                 snapshot_size=(source_fingerprint.size
                                if source_fingerprint is not None else None),
                 max_record_bytes=min(
@@ -16182,13 +16178,13 @@ class WrapperMachine:
                         self.cfg.history_source_max_bytes),
                 ),
             )
-            if claude_source_page is None and source_too_large:
-                message = (
-                    "历史页游标已失效，请刷新会话后重试"
-                    if before is not None
-                    else "历史文件超过安全读取上限；请调大 "
-                         "HISTORY_SOURCE_MAX_BYTES 或在终端中查看"
-                )
+            if claude_source_page is None and needs_claude_page:
+                if before is not None:
+                    message = "历史页游标已失效，请刷新会话后重试"
+                elif source_size > self.cfg.history_source_max_bytes:
+                    message = "无法安全读取这段历史，请检查 HISTORY_SOURCE_MAX_BYTES 或在终端中查看"
+                else:
+                    message = "历史暂时无法完整读取，请稍后重试"
                 notice = Error(
                     code=ERR_INTERNAL,
                     message=message,
@@ -16201,6 +16197,8 @@ class WrapperMachine:
                     build_seq=build_seq,
                     live_seq=live_seq,
                     events=[notice.model_dump(mode="json")],
+                    error=message,
+                    authoritative=False,
                     has_more=False,
                     before=before,
                     external=self._is_external(sid),
@@ -16384,6 +16382,11 @@ class WrapperMachine:
                         messages = claude_source_page.messages
                         timestamps = claude_source_page.timestamps
                         internal_events = claude_source_page.internal_events
+                        if needs_claude_page or allow_uncompacted_page:
+                            # The window already includes native metadata and
+                            # verified sibling blocks. Do not re-open the graph.
+                            return (messages, timestamps, internal_events,
+                                    self._claude_history_client_message_ids(sid, source_path))
                     else:
                         compact_snapshot = transcript_compact_snapshot(
                             claude_native_sid or sid,
@@ -17026,21 +17029,15 @@ class WrapperMachine:
                         page=materialized,
                         detail_events=detail_source_events,
                     )
-                    for image in claude_materialized_images:
-                        if image.data is None:
-                            continue
+                    images = [
+                        (image.turn_id, image.image_id, "full", image.media_type,
+                         image.width, image.height, image.data)
+                        for image in claude_materialized_images if image.data is not None
+                    ]
+                    if images:
                         await asyncio.to_thread(
-                            self._history_index.put_image_asset,
-                            sid,
-                            "claude",
-                            source_fingerprint,
-                            image.turn_id,
-                            image.image_id,
-                            "full",
-                            image.media_type,
-                            image.width,
-                            image.height,
-                            image.data,
+                            self._history_index.put_image_assets,
+                            sid, "claude", source_fingerprint, images,
                         )
                 except Exception as exc:
                     # The index is a rebuildable acceleration layer. A failed
@@ -17065,14 +17062,7 @@ class WrapperMachine:
                 )
         if self._history_revision(sid) != revision:
             if allow_stale:
-                return await self._build_history(
-                    sid,
-                    before=before,
-                    limit=limit,
-                    cwd_hint=cwd_hint,
-                    detail=detail,
-                    allow_stale=False,
-                )
+                return None
             history.authoritative = False
             if before is None:
                 self._schedule_history_refresh(
@@ -18360,8 +18350,8 @@ class WrapperMachine:
         store = self._claude_plans
         if store is None:
             raise ValueError("Claude plan store unavailable")
-        known = await asyncio.to_thread(store.known, sid)
-        if known and not refresh and not rollback:
+        known, cached_source, legacy = await asyncio.to_thread(store.recovery_state, sid)
+        if known and not refresh and not rollback and legacy is None:
             return
         if sid.startswith("tmp-"):
             return
@@ -18370,28 +18360,29 @@ class WrapperMachine:
         if path is None:
             return
         source_stat = await asyncio.to_thread(os.stat, path)
-        source = [path, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns]
-        if known and not rollback and await asyncio.to_thread(store.source, sid) == source:
+        source = [path, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns,
+                  source_stat.st_dev, source_stat.st_ctime_ns]
+        if not rollback and cached_source == source:
             return
+
         def read():
-            # Reuse the native active-chain reader (including compaction and
-            # UUID aliases), rather than guessing from the newest four turns.
-            compact = transcript_compact_snapshot(native_sid, path=path, index_store=self._history_index)
-            if compact is not None:
-                messages, timestamps, internal = compact
-            else:
-                if os.path.getsize(path) > self.cfg.history_source_max_bytes:
-                    raise ValueError("plan source exceeds safe history read limit")
-                messages = self._claude_catalog_messages(profile, native_sid)
-                timestamps = transcript_timestamps(native_sid, path=path)
-                internal = {}
-            messages = recover_claude_native_metadata(
-                native_sid, messages, path=path, timestamps=timestamps,
-                internal_events=internal, index_store=self._history_index)
-            return translate_history(messages, self.cfg.tool_result_max, timestamps=timestamps,
-                                     internal_user_events=internal)
-        events = await asyncio.to_thread(read)
-        await asyncio.to_thread(store.recover, sid, events, source=source, refresh=refresh, rollback=rollback)
+            result = transcript_plan_projection(
+                native_sid, path=path, snapshot_size=source_stat.st_size,
+                index_store=self._history_index, legacy_calls=legacy)
+            if result is None:
+                raise ValueError("Claude plan source unavailable or changed")
+            messages, team_calls = result
+            events = translate_history(messages, self.cfg.tool_result_max)
+            current = os.stat(path)
+            if source[1:] != [current.st_ino, current.st_size, current.st_mtime_ns,
+                              current.st_dev, current.st_ctime_ns]:
+                raise ValueError("Claude plan changed during recovery")
+            return events, team_calls
+
+        events, team_calls = await asyncio.to_thread(read)
+        await asyncio.to_thread(store.recover, sid, events, source=source,
+                                refresh=refresh or legacy is not None, rollback=rollback,
+                                team_calls=team_calls)
 
     async def _handle_get_claude_plan(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.sid) or cmd.sid
@@ -41445,6 +41436,10 @@ class WrapperMachine:
     async def _load_history(self, ctx: SessionContext, session_id: Optional[str]) -> None:
         if not session_id or ctx.engine == "codex":
             return  # codex history replay (rollout files) is a later feature
+        async with self._claude_history_slots:
+            await self._preload_claude_history(ctx, session_id)
+
+    async def _preload_claude_history(self, ctx: SessionContext, session_id: str) -> None:
         profile = self._claude_profile_for_ctx(ctx)
         wire_sid = ctx.key or self._claude_wire_sid(profile, session_id)
         path = self._claude_transcript_path(
@@ -41456,68 +41451,78 @@ class WrapperMachine:
             )
             return
         try:
-            if path and os.path.getsize(path) > self.cfg.history_source_max_bytes:
+            source_size = await asyncio.to_thread(os.path.getsize, path) if path else None
+            if source_size and source_size > self.cfg.history_source_max_bytes:
                 log.warning("history preload skipped: source too large",
                             session_id=session_id)
                 return
-        except OSError:
-            pass
-        try:
-            compact_snapshot = await asyncio.to_thread(
-                transcript_compact_snapshot,
-                session_id,
-                path=path,
-                index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
-                max_record_bytes=min(
-                    256 * 1024 * 1024,
-                    max(64 * 1024 * 1024,
-                        self.cfg.history_source_max_bytes),
-                ),
-            )
-            if compact_snapshot is not None:
-                msgs, timestamps, internal_events = compact_snapshot
+            if source_size and await asyncio.to_thread(
+                    claude_needs_window, path, source_size, self.HISTORY_DIRECT_READ_BYTES):
+                page = await asyncio.to_thread(
+                    transcript_compact_history_page, session_id, path=path,
+                    index_store=self._history_index, snapshot_size=source_size,
+                    limit=self.MIRROR_LIMIT, include_uncompacted=True, lazy_images=True,
+                    max_payload_bytes=self.HISTORY_DIRECT_READ_BYTES)
+                if page is None:
+                    log.warning("history preload skipped: no safe page", session_id=session_id)
+                    return
+                msgs, timestamps, internal_events = page.messages, page.timestamps, page.internal_events
             else:
-                msgs = await asyncio.to_thread(
-                    self._claude_catalog_messages,
-                    profile,
+                compact_snapshot = await asyncio.to_thread(
+                    transcript_compact_snapshot,
                     session_id,
-                    directory=ctx.cwd,
-                )
-                if self._claude_config_root(profile) is None:
-                    timestamps = await asyncio.to_thread(
-                        transcript_timestamps, session_id)
-                    internal_events = await asyncio.to_thread(
-                        transcript_internal_user_events, session_id)
-                else:
-                    assert path is not None
-                    timestamps = await asyncio.to_thread(
-                        transcript_timestamps, session_id, path=path)
-                    internal_events = await asyncio.to_thread(
-                        transcript_internal_user_events, session_id, path=path)
-            msgs = await asyncio.to_thread(
-                recover_claude_delayed_retry_tail,
-                session_id,
-                msgs,
-                path=path,
-                index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
-                max_record_bytes=min(
-                    256 * 1024 * 1024,
-                    max(
-                        64 * 1024 * 1024,
-                        self.cfg.history_source_max_bytes,
+                    path=path,
+                    index_store=self._history_index,
+                    snapshot_size=source_size,
+                    max_record_bytes=min(
+                        256 * 1024 * 1024,
+                        max(64 * 1024 * 1024,
+                            self.cfg.history_source_max_bytes),
                     ),
-                ),
-                timestamps=timestamps,
-            )
-            msgs = await asyncio.to_thread(
-                recover_claude_native_metadata, session_id, msgs,
-                path=path, timestamps=timestamps, internal_events=internal_events,
-                include_queued_prompts=compact_snapshot is None,
-                index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
-            )
+                )
+                if compact_snapshot is not None:
+                    msgs, timestamps, internal_events = compact_snapshot
+                else:
+                    msgs = await asyncio.to_thread(
+                        self._claude_catalog_messages,
+                        profile,
+                        session_id,
+                        directory=ctx.cwd,
+                    )
+                    if self._claude_config_root(profile) is None:
+                        timestamps = await asyncio.to_thread(
+                            transcript_timestamps, session_id)
+                        internal_events = await asyncio.to_thread(
+                            transcript_internal_user_events, session_id)
+                    else:
+                        assert path is not None
+                        timestamps = await asyncio.to_thread(
+                            transcript_timestamps, session_id, path=path)
+                        internal_events = await asyncio.to_thread(
+                            transcript_internal_user_events, session_id, path=path)
+                msgs = await asyncio.to_thread(
+                    recover_claude_delayed_retry_tail,
+                    session_id,
+                    msgs,
+                    path=path,
+                    index_store=self._history_index,
+                    snapshot_size=source_size,
+                    max_record_bytes=min(
+                        256 * 1024 * 1024,
+                        max(
+                            64 * 1024 * 1024,
+                            self.cfg.history_source_max_bytes,
+                        ),
+                    ),
+                    timestamps=timestamps,
+                )
+                msgs = await asyncio.to_thread(
+                    recover_claude_native_metadata, session_id, msgs,
+                    path=path, timestamps=timestamps, internal_events=internal_events,
+                    include_queued_prompts=compact_snapshot is None,
+                    index_store=self._history_index,
+                    snapshot_size=source_size,
+                )
         except Exception as e:
             log.warning("get_session_messages failed", session_id=session_id, error=str(e))
             return
