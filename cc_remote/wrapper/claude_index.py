@@ -29,7 +29,42 @@ class IndexLimit(ValueError):
     """A partial projection must not be published as an authoritative page."""
 
 
-def index_line(source: BinaryIO, limit: int, digest=None) -> bytes:
+class QueueContent:
+    """Evidence for a top-level content string, independent of the shortened view."""
+
+    _tag = "<task-notification>"
+
+    def __init__(self):
+        self._digest = None
+
+    def start(self):
+        # Like json.loads, retain only the last value if a key repeats.
+        self._digest = hashlib.sha256()
+        self._length = 0
+        self._prefix = ""
+
+    def update(self, text: str):
+        if len(self._prefix) < len(self._tag):
+            part = text if self._prefix else text.lstrip()
+            self._prefix = (self._prefix + part)[:len(self._tag)]
+        self._length += len(text)
+        self._digest.update(text.encode("utf-8", "surrogatepass"))
+
+    def fingerprint(self, content: object) -> tuple[int, str] | None:
+        if not isinstance(content, str):
+            return None
+        if self._digest is None:
+            # Small records bypass the chunk scanner.
+            if not content.lstrip().startswith(self._tag):
+                return None
+            self.start()
+            self.update(content)
+        if self._prefix == self._tag:
+            return self._length, self._digest.hexdigest()
+        return None
+
+
+def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | None = None) -> bytes:
     """Read one JSONL record, eliding only interiors of huge payload strings.
 
     The caller uses tell() for the actual byte count. Only metadata consumers
@@ -43,6 +78,22 @@ def index_line(source: BinaryIO, limit: int, digest=None) -> bytes:
     out = bytearray()
     quoted = False
     payload_start = None
+    depth = 0
+    content_key_end = None
+    capture = False
+    start = 0
+
+    def append(data):
+        nonlocal depth
+        if not quoted and queue is not None:
+            depth += data.count(b"{") + data.count(b"[") - data.count(b"}") - data.count(b"]")
+        if capture and data and queue is not None:
+            # Decode before eliding. An unterminated final string is left
+            # for the caller's partial-record check.
+            queue.update(json.loads(b'"' + data + b'"'))
+        if payload_start is None or len(out) - payload_start < _CHUNK:
+            out.extend(data)
+
     while part:
         limit -= len(part)
         last = not limit or part.endswith(b"\n")
@@ -59,26 +110,44 @@ def index_line(source: BinaryIO, limit: int, digest=None) -> bytes:
         fast = quoted and payload_start is not None and not part.translate(None, _B64)
         for token in (() if fast else _STRING.finditer(part, 0, end)):
             at = token.start()
-            if token[0] == b"\\" and not last and end - at < 6:
+            # Keep both halves of an escaped surrogate pair together so
+            # decoding pieces counts one character, exactly like json.loads.
+            if not last and end - at < 12 and (
+                (token[0] == b"\\" and end - at < 6)
+                or re.fullmatch(rb"\\u[dD][89aAbB]..", token[0])
+            ):
                 end = at
                 break
             if token[0] == b'"':
+                append(part[pos:at])
                 if quoted:
-                    if payload_start is None or len(out) - payload_start < _CHUNK:
-                        out.extend(part[pos:at])
                     out.append(34)
+                    capture = False
+                    content_key_end = None
+                    # Each key character can also be a six-byte Unicode escape.
+                    if depth == 1 and len(out) - start <= 2 + 6 * len("content"):
+                        key = out[start:]
+                        if key == b'"content"' or (b"\\" in key and json.loads(key) == "content"):
+                            content_key_end = len(out)
                     payload_start = None
                 else:
-                    out.extend(part[pos:at])
-                    if not _IDENTITY_VALUE.search(out, max(0, len(out) - 96)):
-                        payload_start = len(out)
+                    # Key order is arbitrary. Only the root content can be
+                    # enqueue evidence, even if a nested payload uses the same key.
+                    capture = (depth == 1 and content_key_end is not None
+                               and out[content_key_end:].strip() == b":")
+                    if capture and queue is not None:
+                        queue.start()
+                    start = len(out)
+                    if not _IDENTITY_VALUE.search(out, max(0, start - 96)):
+                        payload_start = start
                     out.append(34)
                 quoted = not quoted
                 pos = token.end()
             elif quoted and (token[0] == b"\\" or token[0][0] < 32):
                 raise ValueError("invalid string in Claude record")
-        if payload_start is None or len(out) - payload_start < _CHUNK:
-            out.extend(part[pos:end])
+        if last and quoted:
+            capture = False
+        append(part[pos:end])
         if len(out) > _MAX_STRUCTURE:
             raise IndexLimit("Claude record metadata exceeds the scan budget")
         if last:

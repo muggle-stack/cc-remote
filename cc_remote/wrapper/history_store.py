@@ -26,7 +26,9 @@ from typing import Any, Callable
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
 from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
-from cc_remote.wrapper.claude_index import NEED_WALK, PLAN_ROWS, PendingRows, index_line, prefix_digest, row_facts
+from cc_remote.wrapper.claude_index import (
+    NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, prefix_digest, row_facts,
+)
 
 from cc_remote.attachments import (
     ALLOWED_IMAGE_TYPES,
@@ -109,7 +111,8 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v69 includes native web.search results previously omitted from Codex history.
 # v70 stores routing and tool identities with the offsets, never tool payloads.
 # Rebuild Claude pages/details missing split batches or containing teammate messages.
-_SCHEMA_VERSION = 70
+# v71 uses the complete queued task text for matching, including elided fragments.
+_SCHEMA_VERSION = 71
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -2077,7 +2080,9 @@ class HistoryIndexStore:
                         if field.split()[0] not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {field}")
                             added_facts = True
-                if added_facts:
+                # A v70 index can have a valid file checksum but a truncated
+                # task fingerprint. Refresh facts lazily on the next read.
+                if added_facts or current == 70:
                     connection.execute("UPDATE claude_compact_sources SET prefix_digest=''")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS claude_public_cursors "
@@ -2109,9 +2114,9 @@ class HistoryIndexStore:
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
-            if 0 < current < 70:
-                # A missing block leaves no searchable marker in the old
-                # rendering. Keep images, agent detail and every other engine.
+            if 0 < current < 71:
+                # A missing block or a task mistaken for a prompt can also
+                # move the page boundary. Keep images, agent detail and other engines.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
             if current != _SCHEMA_VERSION:
@@ -2327,7 +2332,8 @@ class HistoryIndexStore:
                     offset = source.tell()
                     remaining = target_size - offset
                     next_digest = digest.copy()
-                    line = index_line(source, min(remaining, bounded_record + 1), next_digest)
+                    queue = QueueContent()
+                    line = index_line(source, min(remaining, bounded_record + 1), next_digest, queue)
                     record_bytes = source.tell() - offset
                     if not line or record_bytes > bounded_record:
                         break
@@ -2348,15 +2354,9 @@ class HistoryIndexStore:
                     row = rewind_anchor_row(row, offset)
                     if (row.get("type") == "queue-operation"
                             and row.get("operation") == "enqueue"):
-                        content = row.get("content")
-                        if (isinstance(content, str) and content.lstrip().startswith(
-                                "<task-notification>")):
-                            new_queue.append((
-                                resolved, device, inode, len(content),
-                                hashlib.sha256(content.encode(
-                                    "utf-8", "surrogatepass")).hexdigest(),
-                                scan_offset,
-                            ))
+                        evidence = queue.fingerprint(row.get("content"))
+                        if evidence is not None:
+                            new_queue.append((resolved, device, inode, *evidence, scan_offset))
                     uid = row.get("uuid")
                     if not (isinstance(uid, str)
                             and _SAFE_COMPACT_ID.fullmatch(uid)):

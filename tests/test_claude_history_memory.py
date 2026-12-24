@@ -448,6 +448,126 @@ def test_projected_task_does_not_claim_ambiguous_native_result(tmp_path, other):
         None if other else "17"]
 
 
+def _task_notice(result):
+    return ("<task-notification>\n<task-id>job-1</task-id>\n<status>completed</status>\n"
+            f"<summary>finished</summary>\n<result>{result}</result>\n</task-notification>")
+
+
+@pytest.mark.parametrize("ascii_only", [False, True])
+def test_notification_fingerprint_matches_json_across_chunk_boundaries(monkeypatch, ascii_only):
+    monkeypatch.setattr(claude_index, "_CHUNK", 128)
+    for padding in range(128):
+        text = " " * 320 + _task_notice("x" * (300 + padding) + '中文🌊\n"\\\t' * 8)
+        row = {"before": [{"content": _task_notice("y" * 800)}], "content": text,
+               "after": {"content": "z" * 800}, "type": "queue-operation", "operation": "enqueue"}
+        raw = json.dumps(row, ensure_ascii=ascii_only).replace('"content"', r'"cont\u0065nt"')
+        line = (raw + "\n").encode()
+        source = io.BytesIO(line + b"{}\n")
+        digest = hashlib.sha256()
+        queue = claude_index.QueueContent()
+        view = claude_index.index_line(source, len(line) + 3, digest, queue)
+        assert source.tell() == len(line)
+        assert digest.digest() == hashlib.sha256(line).digest()
+        projected = json.loads(view)["content"]
+        assert projected != text
+        assert queue.fingerprint(projected) == (len(text), hashlib.sha256(text.encode()).hexdigest())
+
+
+@pytest.mark.parametrize("case", ["match", "other_tail", "no_origin", "no_enqueue"])
+def test_long_task_notification_needs_exact_queue_evidence(tmp_path, case):
+    path = tmp_path / "session.jsonl"
+    prefix = "x" * (300 * 1024)
+    content = _task_notice(prefix + "A")
+    queued = _task_notice(prefix + "B") if case == "other_tail" else content
+    rows = [record("human", None, "user", "run task", 0),
+            response("ack", "human", "working", 1),
+            {"content": queued, "nested": {"content": content}, "type": "queue-operation",
+             "operation": "dequeue" if case == "no_enqueue" else "enqueue"},
+            record("note", "ack", "user", content, 2),
+            response("final", "note", "done", 3, "end_turn")]
+    if case != "no_origin":
+        rows[3]["origin"] = {"kind": "task-notification"}
+    write(path, rows)
+    for _ in range(2):
+        store = HistoryIndexStore(tmp_path / "index")
+        page = stream.transcript_compact_history_page(
+            SID, path=str(path), index_store=store, limit=4, include_uncompacted=True)
+        events = stream.translate_history(
+            page.messages, 65536, internal_user_events=page.internal_events)
+        prompts = [e.msg_id for e in events if e.type == "user_msg"]
+        if case == "match":
+            event = page.internal_events.get("note")
+            assert event and event.item_id == "job-1" and event.status == "succeeded"
+            assert prompts == ["human"]
+        else:
+            assert "note" not in page.internal_events
+            assert prompts == ["human", "note"]
+        if case != "no_enqueue":
+            with store._connect() as db:
+                evidence = db.execute(
+                    "SELECT content_length,content_sha256 FROM claude_compact_queue").fetchone()
+                assert tuple(evidence) == (len(queued), hashlib.sha256(queued.encode()).hexdigest())
+
+
+def test_notification_fingerprint_upgrade_rebuilds_stale_pages_once(tmp_path):
+    from tests.test_history_store import _page
+
+    path = tmp_path / "session.jsonl"
+    notice = _task_notice("x" * (300 * 1024))
+    write(path, [
+        record("human", None, "user", "run task", 0),
+        dict(type="queue-operation", operation="enqueue", content=notice),
+        record("note", "human", "user", notice, 1, origin={"kind": "task-notification"}),
+        response("answer", "note", "done", 2, "end_turn"),
+    ])
+    source = history_store.HistorySourceFingerprint.capture(path)
+    args = dict(path=str(path), limit=1, include_uncompacted=True)
+    store = HistoryIndexStore(tmp_path)
+    assert stream.transcript_compact_history_page(SID, index_store=store, **args)
+    for engine in ("claude", "codex"):
+        store.put_page(SID, engine, source, before=None, limit=1, page=_page("note"))
+    with store._connect() as db:
+        db.execute("PRAGMA user_version=70")
+        db.execute("UPDATE claude_compact_queue SET content_length=1,content_sha256='bad'")
+    restored = HistoryIndexStore(tmp_path)
+    assert restored.get_page(SID, "claude", source, before=None, limit=1) is None
+    assert restored.get_page(SID, "codex", source, before=None, limit=1)
+    with restored._connect() as db:
+        assert not db.execute("SELECT 1 FROM history_turn_details WHERE engine='claude'").fetchone()
+    page = stream.transcript_compact_history_page(SID, index_store=restored, **args)
+    assert page.internal_events["note"].item_id == "job-1"
+    restored.put_page(SID, "claude", source, before=None, limit=1, page=_page("human"))
+    reopened = HistoryIndexStore(tmp_path)
+    assert reopened.get_page(SID, "claude", source, before=None, limit=1).oldest_id == "human"
+
+
+@pytest.mark.asyncio
+async def test_large_task_result_is_not_a_new_history_turn(tmp_path, monkeypatch):
+    from cc_remote.wrapper import machine as machine_module
+
+    machine, _ = _mk_machine()
+    path = tmp_path / f"{SID}.jsonl"
+    notice = _task_notice('检查 "ok" 😀\n' * 32000)
+    write(path, [
+        record("old", None, "user", "older", 0),
+        response("pad", "old", "x" * machine.HISTORY_DIRECT_READ_BYTES, 1, "end_turn"),
+        record("human", "pad", "user", "run task", 2),
+        response("ack", "human", "working", 3),
+        dict(type="queue-operation", operation="enqueue", content=notice),
+        record("note", "ack", "user", notice, 4, origin={"kind": "task-notification"}),
+        response("answer", "note", "done", 5, "end_turn"),
+    ])
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: str(path))
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: str(path))
+    machine._watch[SID] = dict(path=str(path), engine="claude", external=False, size=path.stat().st_size)
+    for _ in range(2):
+        page = await machine._build_requested_history(
+            SID, before=None, limit=1, cwd=None, detail="summary")
+        assert page.authoritative and page.has_more and not page.error
+        assert [(turn.id, len(turn.prompt)) for turn in page.turns] == [("human", 8)]
+        assert page.oldest_id == "human"
+
+
 def test_stale_branched_snapshot_reuses_existing_index_and_excludes_future_facts(tmp_path, monkeypatch):
     path = tmp_path / "chat.jsonl"
     rows = [record("u", None, "user", "first", 0), _plan("u"), _receipt("plan"),
