@@ -65,6 +65,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
   let cleanupCount = 8;
   let enabled = false, recovery = "awaiting-decision";
   const reading = { completedTurn: 3, readTurn: 0, manualUnread: false, failed: false };
+  let switchSnapshot = true;
   const marketSources = [{ id: "source", title: "本机配置的插件源", data: { revision: "sources-1", url: "https://example.test/plugins.json" } }];
   const settingItems: DshItem[] = [
     { id: "subagent", title: "subagent", detail: "", state: "settings", has_children: false, controllable: true, data: { revision: 4, applies: "live", values: { maxDepth: 1, maxActiveSubagents: 8 }, constraints: { maxDepth: { min: 0, step: 1 }, maxActiveSubagents: { min: 1, step: 1 } } } },
@@ -174,7 +175,11 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         sideSaved = true;
         emit({ type: "btw_closed", sid: cmd.sid, btw_sid: cmd.sid, parent_sid: sid, revision: ++sideRevision });
       }
-      if (cmd.type === "switch_session") { emit({ type: "session_focus", session_id: cmd.session_id }); snapshot(); }
+      if (cmd.type === "switch_session") {
+        emit({ type: "session_focus", session_id: cmd.session_id });
+        if (switchSnapshot) snapshot();
+        else emit({ ...nativeState, sid: cmd.session_id });
+      }
       // A prefetched page must echo its cursor. Sending an unscoped empty
       // page here would replace the head before the authoritative update.
       if (cmd.type === "get_history" && cmd.before) emit({ type: "history", sid, session_id: sid,
@@ -384,6 +389,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
     });
   });
   return { commands, emit: (event: Record<string, unknown>) => emit(event),
+    reading, omitSwitchSnapshot: () => { switchSnapshot = false; },
     setHistory: (turns: Record<string, unknown>[], pagination = { has_more: false } as typeof historyPagination) => {
       historyTurns = turns;
       historyPagination = pagination;
@@ -3085,6 +3091,35 @@ test("DSH Host reminders follow visible native turns and restart decisions never
   expect(writes().map(w => w.choice ?? w.mark)).toEqual(["acknowledge", "unread", "resume", "dismiss"]);
   expect(relay.commands.some(c => c.type === "query")).toBeFalsy();
   await expect(card.locator(".completed")).toHaveText("未读");
+});
+
+test("DSH idle switch acknowledges a visible background continuation without a new snapshot", async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false }));
+  const relay = await mockDshRelay(page, { modern: true, commandSuccess: true, features: true });
+  // handle_switch_session sends SessionFocus and native projections. Idle
+  // hosts do not have to send another Snapshot or a state transition.
+  relay.omitSwitchSnapshot();
+  Object.assign(relay.reading, { completedTurn: 2, readTurn: 1 });
+  relay.setHistory([
+    { id: "native-prompt", prompt: "检查后台搜索", done: true, dshTurn: 1, blocks: [] },
+    { id: "dsh-turn-2", prompt: "", done: true, dshTurn: 2, blocks: [
+      { kind: "text", message_id: "dsh-step-2-1-unknown", text: "后台搜索已经结束", channel: "final", done: true },
+    ] },
+  ]);
+  const writes = () => relay.commands.filter(c => c.kind === "manage").map(c => JSON.parse(String(c.value)));
+  await page.goto("/");
+  await expect(page.getByText("后台搜索已经结束", { exact: true })).toBeVisible();
+  await expect.poll(() => relay.commands.some(c => c.type === "switch_session")).toBe(true);
+  if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
+  const badge = page.locator(".sessions .scard").first().locator(".completed");
+  await expect(badge).toHaveText("未读");
+  expect(writes()).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(badge).toHaveCount(0);
+  expect(writes()).toEqual([{ action: "session_read", generation: "peer", mark: "acknowledge", throughTurn: 2 }]);
 });
 
 test("DSH failed history with no output steps acknowledges the native turn number", async ({ page }) => {

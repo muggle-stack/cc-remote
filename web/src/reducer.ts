@@ -3900,6 +3900,10 @@ function reduceEvent(
           ...base,
           loading: base.historyInvalidated
             || (base.turns.length === 0 && !base.historyHeadKnown),
+          // An idle DSH switch confirms focus with SessionFocus and native
+          // projections only. Don't wait for the next running/idle transition
+          // to acknowledge a completed turn the reader can already see.
+          awaitingFocusState: newF.startsWith("dsh@") ? false : base.awaitingFocusState,
           syncReady: true,
         },
       };
