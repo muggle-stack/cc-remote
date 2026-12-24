@@ -298,6 +298,23 @@ def claude_index_row(row: dict[str, Any], offset: int) -> dict[str, Any]:
     return rewind_anchor_row(row, offset)
 
 
+def same_record(source, first: tuple[int, int], copy: tuple[int, int]) -> bool:
+    """Whether two ``(offset, length)`` records are byte-for-byte identical.
+
+    Indexes keep an identical rewrite at its first position, so it cannot
+    reorder its turn or become the active leaf.
+    """
+    if abs(first[1] - copy[1]) > 1:  # Only the newline may differ.
+        return False
+    position = source.tell()
+    records = []
+    for offset, length in (first, copy):
+        source.seek(offset)
+        records.append(source.read(length).rstrip(b"\n"))
+    source.seek(position)
+    return records[0] == records[1]
+
+
 def history_prefix_samples(source, size: int) -> tuple[str, str]:
     sample_size = min(max(0, int(size)), _FINGERPRINT_SAMPLE_BYTES)
     if sample_size == 0:
@@ -2168,6 +2185,31 @@ class HistoryIndexStore:
                     self._compact_memory_bytes -= self._compact_memory.popitem(last=False)[1][2]
         return index
 
+    def _without_copies(
+        self, source, records: list[tuple[object, ...]], *, appended: bool,
+    ) -> list[tuple[object, ...]]:
+        """Drop records that only repeat the latest indexed copy of their UUID."""
+        kept: list[tuple[object, ...]] = []
+        written: dict[object, tuple[int, int]] = {}
+        with self._connect() as connection:
+            for record in records:
+                key, position = record[:4], (record[9], record[10])
+                previous = written.get(record[3])
+                if previous is None and appended:
+                    row = connection.execute(
+                        """
+                        SELECT source_offset, record_bytes FROM claude_compact_records
+                        WHERE source_path=? AND source_device=? AND source_inode=?
+                          AND uuid=?
+                        """,
+                        key,
+                    ).fetchone()
+                    previous = tuple(row) if row is not None else None
+                if previous is None or not same_record(source, previous, position):
+                    kept.append(record)
+                    written[record[3]] = position
+        return kept
+
     def _read_claude_compact_index(
         self,
         source_path: str,
@@ -2299,6 +2341,8 @@ class HistoryIndexStore:
                         offset, len(line), int(bool(visible)), public_uid,
                     ))
                 scan_complete = scan_offset >= target_size
+                new_records = self._without_copies(
+                    source, new_records, appended=not rebuild)
             indexed_size = max(indexed_size, scan_offset)
             if history_prefix_samples(source, sampled_size) != scan_samples:
                 return None

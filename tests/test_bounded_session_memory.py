@@ -1212,6 +1212,107 @@ def test_every_split_write_order_matches_the_snapshot_reader(tmp_path, kinds):
     assert checked
 
 
+def _read_uuids(path, rows, layout, store):
+    """One reader path over these rows: the chain uuids it returns."""
+    from tests.test_claude_meta_tail import catalog
+
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if layout == "direct":
+        messages = stream.recover_claude_native_metadata(
+            SID, catalog(rows), path=str(path), timestamps={}, internal_events={},
+            index_store=store)
+    else:
+        messages = stream.transcript_compact_history_page(
+            SID, path=str(path), limit=200, index_store=store,
+            include_uncompacted=layout != "compact").messages
+    return [m.uuid for m in messages]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("layout", ["paged", "compact", "compact_paged", "direct"])
+def test_identical_rewrites_do_not_change_the_read(tmp_path, layout, indexed):
+    from tests.test_claude_queued_prompt_history import record
+
+    path = tmp_path / f"{SID}.jsonl"
+    number = 0
+    for kinds in ("tt", "tx"):
+        for body in list(_write_orders(kinds))[::2]:
+            for row in body:
+                row["sessionId"] = SID
+            rows = body
+            if layout.startswith("compact"):
+                head = _Transcript(path)
+                head.user("old")
+                head.say("old answer")
+                head.compact()
+                rows = [*head.rows, {**body[0], "parentUuid": head.parent}, *body[1:]]
+            elif layout == "direct":
+                tail = [record("next", "answer", "user", "more", 0),
+                        record("note", "next", "user", "[img]", 0, isMeta=True)]
+                rows = [*body, *({**row, "sessionId": SID} for row in tail)]
+            first = next(i for i, row in enumerate(rows) if row["uuid"] == "human")
+            spans = [(i, j) for i in range(first, len(rows)) for j in range(i + 1, len(rows) + 1)]
+            if indexed:
+                # An index that already holds the rows only scans the copies.
+                spans = [(i, j) for i, j in spans if j == i + 1 or (i, j) == (first, len(rows))]
+            number += 1
+            expected = _read_uuids(path, rows, layout, None)
+            for i, j in spans:
+                store = None
+                if indexed:
+                    number += 1
+                    store = HistoryIndexStore(tmp_path / f"index-{number}")
+                    assert _read_uuids(path, rows, layout, store) == expected
+                copied = [row["uuid"] for row in rows[i:j]]
+                assert _read_uuids(path, rows + rows[i:j], layout, store) == expected, (
+                    [f'{row["uuid"]}<{row["parentUuid"]}' for row in rows], copied)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_only_an_identical_copy_keeps_its_first_position(tmp_path, indexed):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    first = chat.user("first")
+    chat.say("answer")
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+
+    def graph(*appended):
+        with chat.path.open("a") as out:
+            for row in appended:
+                out.write(json.dumps(row) + "\n")
+        leaf, rows, _ = stream._transcript_graph_index(
+            str(chat.path), index_store=store, paged=True)
+        return leaf, rows[first][5]
+
+    chat.save()
+    answer = chat.parent
+    assert graph() == (answer, 0)
+    assert graph(chat.rows[0]) == (answer, 0)
+    # A changed record is a new write, and so is a return to the old content.
+    edited = {**chat.rows[0], "message": {"role": "user", "content": "edited"}}
+    size = chat.path.stat().st_size
+    assert graph(edited) == (first, size)
+    size = chat.path.stat().st_size
+    assert graph(chat.rows[0]) == (first, size)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_rewritten_call_keeps_its_split_batch(tmp_path, indexed):
+    from tests.test_claude_meta_tail import catalog, transcript
+
+    rows = transcript()
+    for row in rows:
+        row["sessionId"] = SID
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in [*rows, rows[1]]))
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    page, events = _chain_events(str(path), store)
+    direct = stream.recover_claude_native_metadata(
+        SID, catalog(rows), timestamps={}, internal_events={}, **_read(str(path), store))
+    assert [m.uuid for m in page.messages] == [row["uuid"] for row in rows]
+    assert [m.uuid for m in direct] == [row["uuid"] for row in rows]
+    assert sorted(e.tool_use_id for e in events if e.type == "tool_result") == ["call-a", "call-b"]
+
+
 @pytest.mark.parametrize("incomplete", [False, True])
 def test_multiple_owners_sharing_one_result_row_are_atomic(tmp_path, incomplete):
     rows = _three_split_tools()

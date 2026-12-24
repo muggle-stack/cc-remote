@@ -43,6 +43,7 @@ from cc_remote.wrapper.history_store import (
     claude_index_row,
     history_prefix_samples,
     history_source_extends,
+    same_record,
 )
 from cc_remote.wrapper.history_metrics import history_stage
 from cc_remote.wrapper.claude_plans import PLAN_TOOLS, LegacyPlanCalls
@@ -2143,6 +2144,10 @@ def _transcript_graph_index(
                     if not (isinstance(uid, str)
                             and _SAFE_WIRE_ID.fullmatch(uid)):
                         continue
+                    previous = rows.get(uid)
+                    if previous and same_record(
+                            source, (previous[5], previous[7]), (offset, len(line))):
+                        continue
                     if len(rows) >= _MAX_TRANSCRIPT_CHAIN_ENTRIES \
                             and uid not in rows:
                         return None
@@ -2475,7 +2480,7 @@ def _restore_parallel_batches(chain, rows, positions, read):
             index = max(index, end)
             if not extra:
                 continue
-            # Re-emitted UUIDs can have non-monotonic offsets. Never reorder
+            # Changed rewrites can have non-monotonic offsets. Never reorder
             # the active chain in order to add an uncertain sibling.
             if any(rows[chain[i - 1]][5] >= rows[chain[i]][5] for i in range(start + 1, end)):
                 continue
