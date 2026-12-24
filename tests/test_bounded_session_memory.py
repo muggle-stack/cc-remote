@@ -823,6 +823,99 @@ def test_paged_pending_image_keeps_the_current_human_after_parallel_calls(tmp_pa
     assert ids.count("call-b") == ids.count("result-b") == int(variation == "same_batch")
 
 
+def _three_split_tools():
+    from tests.test_claude_meta_tail import transcript
+    from tests.test_claude_queued_prompt_history import record
+
+    rows = transcript()
+    call = record("call-c", "call-b", "assistant", [{
+        "type": "tool_use", "id": "call-c", "name": "TaskCreate", "input": {"subject": "third"},
+    }], 2)
+    call["message"].update(id=rows[2]["message"]["id"], stop_reason="tool_use")
+    receipt = record("result-c", "call-c", "user", [{
+        "type": "tool_result", "tool_use_id": "call-c", "content": "created",
+    }], 3, toolUseResult={"task": {"id": "3"}})
+    rows[3:3] = [call, receipt]
+    for row in rows:
+        row["sessionId"] = SID
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_large_parallel_batch_keeps_nested_split_in_detail_and_plan(tmp_path, monkeypatch):
+    from cc_remote.protocol import GetTurnDetail
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("earlier")
+    chat.tool("Read", {"file_path": "large"}, _image(machine.HISTORY_DIRECT_READ_BYTES))
+    chat.tool("ExitPlanMode", {"plan": "# checklist"})
+    chat.say("earlier reply")
+    rows = _three_split_tools()
+    rows[0]["parentUuid"] = chat.parent
+    chat.rows.extend(rows)
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: path)
+    machine._watch[SID] = dict(path=path, engine="claude", external=False, size=os.stat(path).st_size)
+
+    for _ in range(2):
+        head = await machine._build_requested_history(
+            SID, before=None, limit=2, cwd=None, detail="summary")
+        assert head.authoritative and not head.error and head.has_more
+        assert [turn.prompt for turn in head.turns] == ["draw the diagram", "Explain this image"]
+        detail = await machine._handle_get_turn_detail(GetTurnDetail(
+            session_id=SID, turn_id=head.turns[0].id, revision=head.revision, client_id="browser"))
+        assert detail.authoritative and not detail.error
+        for kind in ("tool_use", "tool_result"):
+            assert sorted(e["tool_use_id"] for e in detail.events if e["type"] == kind) == [
+                "call-a", "call-b", "call-c"]
+        async with machine._claude_plan_lock:
+            await machine._recover_claude_plan(SID, refresh=True)
+        assert machine._claude_plans.get(SID).steps == [{"step": "third", "status": "pending"}]
+
+
+@pytest.mark.parametrize("variation", [
+    "same_batch", "no_middle_receipt", "different_batch", "team", "subagent",
+    "sidechain", "meta", "wrong_source", "ambiguous", "late",
+])
+def test_parallel_split_descendants_stay_in_their_batch(tmp_path, variation):
+    rows = _three_split_tools()
+    middle, receipt = rows[2], rows[4]
+    if variation == "no_middle_receipt":
+        rows.pop(5)
+    elif variation == "different_batch":
+        middle["message"]["id"] = "unrelated"
+    elif variation == "team":
+        middle["teamName"] = "workers"
+    elif variation == "subagent":
+        middle["parentToolUseID"] = "agent"
+    elif variation == "sidechain":
+        middle["isSidechain"] = True
+    elif variation == "meta":
+        middle["isMeta"] = True
+    elif variation == "wrong_source":
+        receipt["sourceToolAssistantUUID"] = "call-b"
+    elif variation == "ambiguous":
+        rows.insert(5, {**receipt, "uuid": "conflicting-result"})
+    elif variation == "late":
+        rows.remove(receipt)
+        rows.insert(-2, receipt)
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    page, _ = _chain_events(str(path), None)
+    ids = [m.uuid for m in page.messages]
+    expected = variation in {"same_batch", "no_middle_receipt"}
+    assert ids.count("call-c") == ids.count("result-c") == int(expected)
+    assert "conflicting-result" not in ids
+    if variation == "same_batch":
+        assert ids == [row["uuid"] for row in rows]
+    if variation == "no_middle_receipt":
+        assert "call-b" not in ids
+
+
 def test_paged_fallback_still_rejects_unreadable_ancestry_and_short_snapshots(tmp_path, monkeypatch):
     store = HistoryIndexStore(tmp_path / "index")
     monkeypatch.setattr(store, "get_claude_compact_index", lambda *a, **k: None)

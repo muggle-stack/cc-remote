@@ -2424,13 +2424,16 @@ def _split_manual_compact_boundaries(chain, rows, positions, children, boundarie
 def _parallel_tool_result_branches(chain, rows, positions, children, read):
     """Recover missing sibling results from a proven, still-visible tool batch."""
     insertions: dict[str, list[str]] = {}
-    # Sometimes Claude continues from the first receipt, leaving a later
-    # split of the same assistant message AND its receipt off the main chain.
+    # Claude can continue from the first receipt even when the assistant
+    # blocks form a longer chain. Index forward edges, including intermediate
+    # blocks without a receipt. The increasing offsets also rule out cycles.
     splits: dict[str, list[str]] = {}
     for uid, row in rows.items():
         if (row[0] == "assistant" and row[4] is not True and uid not in positions
-                and isinstance(row[2], str) and row[2] in positions and uid in children):
-            splits.setdefault(row[2], []).append(uid)
+                and isinstance(row[2], str)):
+            previous = rows.get(row[2])
+            if previous and previous[0] == "assistant" and previous[5] < row[5]:
+                splits.setdefault(row[2], []).append(uid)
     for index, parent in enumerate(chain):
         branches = [uid for uid in children.get(parent, ())
                     if uid not in positions and not rows[uid][6]]
@@ -2477,8 +2480,11 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
         if end == first_receipt:
             continue
         split_owners = {}
-        for sibling in splits.get(parent, ()):
-            if not rows[parent][5] < rows[sibling][5] < rows[chain[first_receipt]][5]:
+        pending = list(splits.get(parent, ()))
+        while pending:
+            sibling = pending.pop()
+            if (rows[sibling][5] >= rows[chain[first_receipt]][5]
+                    or (sibling not in children and sibling not in splits)):
                 continue
             other = read(sibling) or {}
             msg = other.get("message")
@@ -2487,9 +2493,13 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
                     or msg.get("id") != mid):
                 continue
             extra = _native_tool_use_ids(msg)
-            if not extra or extra & calls:
+            if extra & calls:
                 continue
-            for receipt in children[sibling]:
+            # Only follow links through verified blocks of this API message.
+            pending.extend(splits.get(sibling, ()))
+            if not extra:
+                continue
+            for receipt in children.get(sibling, ()):
                 if receipt not in positions and not rows[receipt][6]:
                     split_owners[receipt] = (sibling, extra)
                     branches.append(receipt)
