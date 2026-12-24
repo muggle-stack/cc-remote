@@ -2173,18 +2173,25 @@ def _transcript_graph_index(
     return leaf, rows, queued
 
 
+@dataclass(frozen=True)
+class _GraphChain:
+    ids: list[str]
+    through_team_compaction: bool
+
+
 def _ordered_graph_chain(
     leaf: str,
     rows: dict[str, tuple[object, ...]],
     *,
     allow_gap: bool = False,
-) -> list[str] | None:
+) -> _GraphChain | None:
     """Follow the engine's active ancestry, honoring compact logical parents.
 
     Claude sometimes never writes an old parent row. ``allow_gap`` starts the
     readable history after it, as the SDK does, instead of rejecting the chain.
     """
     chain_ids: list[str] = []
+    through_team_compaction = False
     seen: set[str] = set()
     cursor: str | None = leaf
     while cursor and cursor not in seen:
@@ -2197,20 +2204,22 @@ def _ordered_graph_chain(
             break
         # Walk through team edges to the previous main turn without
         # charging their payloads to a page or replaying their plan calls.
-        if metadata[0] != CLAUDE_TEAM_EDGE:
-            chain_ids.append(cursor)
         row_type, subtype, parent_uuid, logical_parent_uuid = metadata[:4]
-        parent = (
-            logical_parent_uuid
-            if row_type == "system" and subtype == "compact_boundary"
-            else parent_uuid
-        )
+        parent = parent_uuid
+        if row_type == CLAUDE_TEAM_EDGE:
+            if isinstance(logical_parent_uuid, str) and logical_parent_uuid:
+                parent = logical_parent_uuid
+                through_team_compaction = True
+        else:
+            chain_ids.append(cursor)
+            if row_type == "system" and subtype == "compact_boundary":
+                parent = logical_parent_uuid
         if not isinstance(parent, str) or not _SAFE_WIRE_ID.fullmatch(parent):
             parent = None
         cursor = parent
     if cursor is not None:
         return None
-    return list(reversed(chain_ids))
+    return _GraphChain(list(reversed(chain_ids)), through_team_compaction)
 
 
 def _paged_conversation_leaf(
@@ -2292,17 +2301,18 @@ def _compact_chain_index(
     if graph is None:
         return None
     leaf, rows, queued = graph
-    chain_ids = _ordered_graph_chain(leaf, rows, allow_gap=include_uncompacted)
+    chain = _ordered_graph_chain(leaf, rows, allow_gap=include_uncompacted)
     # A linear transcript has no competing branch or missing siblings. Do
     # not rebuild a terminal set or reread any tips on that common path.
-    if include_uncompacted and chain_ids is not None and len(chain_ids) < len(rows):
+    if include_uncompacted and chain is not None and len(chain.ids) < len(rows):
         selected = _paged_conversation_leaf(source_path, rows, max_record_bytes=max_record_bytes)
         if selected is None:
             return None
         if selected != leaf:
-            chain_ids = _ordered_graph_chain(selected, rows, allow_gap=True)
-    if chain_ids is None:
+            chain = _ordered_graph_chain(selected, rows, allow_gap=True)
+    if chain is None:
         return None
+    chain_ids = chain.ids
 
     # Native children reference the rewind's target, not our synthetic index
     # anchor. Keep using the active ancestry after /model or /effort appends;
@@ -2311,7 +2321,10 @@ def _compact_chain_index(
                   if row[:2] == ("system", "compact_boundary") and row[4] is not True]
     has_rewind = any(row[:2] == ("system", REWIND_ANCHOR)
                      for row in rows.values())
-    if not include_uncompacted and not has_rewind and not boundaries:
+    # A hidden compaction has no visible system row, but the SDK would still
+    # stop there. Only a boundary on the selected ancestry requires this path.
+    needs_chain = include_uncompacted or has_rewind or chain.through_team_compaction
+    if not needs_chain and not boundaries:
         return None
     if not boundaries and len(chain_ids) == len(rows):
         return chain_ids, rows, queued
@@ -2342,7 +2355,7 @@ def _compact_chain_index(
                     boundary = None
             split_boundaries = _split_manual_compact_boundaries(
                 chain_ids, rows, positions, children, boundaries, read)
-            if (not include_uncompacted and not has_rewind
+            if (not needs_chain
                     and not any(uid in positions for uid in boundaries)
                     and not split_boundaries):
                 return None
@@ -2834,9 +2847,10 @@ def recover_claude_delayed_retry_tail(
     if graph is None:
         return canonical
     leaf, rows, _queued = graph
-    active_chain = _ordered_graph_chain(leaf, rows)
-    if active_chain is None:
+    ancestry = _ordered_graph_chain(leaf, rows)
+    if ancestry is None:
         return canonical
+    active_chain = ancestry.ids
     canonical_ids = {
         uid for message in canonical
         if isinstance((uid := getattr(message, "uuid", None)), str)
@@ -3017,9 +3031,10 @@ def recover_claude_native_metadata(
     if graph is None:
         return messages
     leaf, rows, queued = graph
-    chain = _ordered_graph_chain(leaf, rows)
-    if chain is None:
+    ancestry = _ordered_graph_chain(leaf, rows)
+    if ancestry is None:
         return messages
+    chain = ancestry.ids
     # Whole SDK catalogs may have selected an abandoned branch while a new
     # image/meta input awaits its first assistant record. Bounded raw pages
     # already follow the correct chain and must never expand beyond their page.
@@ -3404,9 +3419,15 @@ def transcript_compact_history_page(
         if bool(rows[uid][6])
     ]
     if not visible:
-        if before is None and any(rows[uid][:2] == ("system", REWIND_ANCHOR) for uid in ordered_ids):
+        if before is not None:
+            return None
+        if any(rows[uid][:2] == ("system", REWIND_ANCHOR) for uid in ordered_ids):
             return CompactTranscriptPage([], {}, {}, False, None)
-        return None
+        # Leading assistant/tool activity forms group 0 even when no user
+        # prompt survives. Treat it as one indivisible page with no cursor.
+        # The normal hard byte and record limits below still apply.
+        if not any(rows[uid][0] == "assistant" for uid in ordered_ids):
+            return None
     end = len(visible)
     if before is not None:
         found = next(
@@ -3634,7 +3655,7 @@ def _plan_message(session_id: str, uid: str, row: dict[str, Any],
 
 
 def _team_plan_calls(source, rows, ids: set[str], record_limit: int) -> frozenset[str]:
-    """Check pre-v2 call ownership against the same snapshot as the main plan."""
+    """Check legacy call ownership against the same snapshot as the main plan."""
     found: set[str] = set()
     for uid, metadata in rows.items():
         if metadata[:2] != (CLAUDE_TEAM_EDGE, "assistant"):
@@ -3689,7 +3710,7 @@ def transcript_plan_messages(
                 return None
             messages, fresh = _scan_plan_calls(
                 source, session_id, ordered_ids, rows, snapshot, end, record_limit, cached)
-            if legacy_calls is not None:
+            if legacy_calls is not None and legacy_calls.candidates:
                 legacy_calls.confirmed = _team_plan_calls(
                     source, rows, legacy_calls.candidates, record_limit)
     except (OSError, ValueError):

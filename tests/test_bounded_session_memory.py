@@ -563,6 +563,59 @@ def test_team_rows_are_only_ancestry_edges_for_pages_and_plans(tmp_path, indexed
     assert check(["main request", "follow-up"]) == followup
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("paged", [False, True])
+def test_team_compaction_links_main_pages_and_plan(tmp_path, indexed, paged):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    first = chat.user("first")
+    chat.tool("ExitPlanMode", {"plan": "# main"})
+    chat.say("main answer")
+    main_ids = [r["uuid"] for r in chat.rows]
+    chat.compact()
+    chat.rows[-2]["teamName"] = "worker"
+    # Only a compact boundary can redirect ancestry to a logical parent.
+    chat.rows[-1].update(teamName="worker", logicalParentUuid=first)
+    followup = chat.user("next")
+    chat.say("latest")
+    path = chat.save()
+    args = _read(path, HistoryIndexStore(tmp_path / "index") if indexed else None)
+    head = stream.transcript_compact_history_page(
+        SID, limit=1, include_uncompacted=paged, **args)
+    assert head is not None and head.has_more and head.oldest_cursor == followup
+    assert [m.uuid for m in head.messages] == [followup, chat.parent]
+    older = stream.transcript_compact_history_page(
+        SID, limit=1, before=followup, include_uncompacted=paged, **args)
+    assert older is not None and not older.has_more and older.oldest_cursor == first
+    assert [m.uuid for m in older.messages] == main_ids
+    assert not older.internal_events
+    assert [m.uuid for m in stream.transcript_plan_messages(SID, **args)] == main_ids[1:3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_recover_plan_missed_by_cached_team_compaction(tmp_path, monkeypatch, refresh):
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("first")
+    chat.tool("ExitPlanMode", {"plan": "# retained"})
+    chat.add("system", subtype="compact_boundary", teamName="worker",
+             parentUuid=None, logicalParentUuid=chat.parent)
+    chat.user("next")
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    stat = os.stat(path)
+    source = [path, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    store = machine._claude_plans
+    with store._db() as db:
+        store._save(db, SID, {"source": source, "projection_version": 2})
+    async with machine._claude_plan_lock:
+        await machine._recover_claude_plan(SID, refresh=refresh)
+    assert store.get(SID).document == "# retained"
+    assert store.source(SID) == source
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["team_only", "overwritten", "live"])
 async def test_existing_team_plan_is_repaired_from_unchanged_history(tmp_path, monkeypatch, case):
@@ -662,6 +715,77 @@ def test_plan_append_rechecks_receipt_id_when_history_changes_in_place(tmp_path)
     chat.save()
     restored = stream.transcript_plan_messages(SID, **_read(path, store))
     assert [m.type for m in restored] == ["assistant", "user"]
+
+
+def test_detached_team_compaction_does_not_force_main_chain_or_empty_page(tmp_path):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.add("user", {"role": "user", "content": "internal note"}, isMeta=True)
+    note = chat.parent
+    chat.add("system", subtype="compact_boundary", teamName="worker",
+             parentUuid=None, logicalParentUuid=note)
+    chat.say("teammate only")
+    chat.rows[-1]["teamName"] = "worker"
+    chat.add("system", subtype="local_command", parentUuid=note)
+    args = _read(chat.save(), HistoryIndexStore(tmp_path / "index"))
+    assert stream.transcript_compact_snapshot(SID, **args) is None
+    assert stream.transcript_compact_history_page(SID, include_uncompacted=True, **args) is None
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_assistant_only_page_has_no_user_cursor_and_respects_limits(tmp_path, indexed, compact):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    if compact:
+        chat.compact()
+    chat.tool("Read", {"file_path": "/a.png"}, _image(8192))
+    chat.say("finished")
+    store = HistoryIndexStore(tmp_path / "index") if indexed else None
+    args = dict(path=chat.save(), index_store=store, limit=1, include_uncompacted=not compact)
+    page = stream.transcript_compact_history_page(
+        SID, soft_payload_bytes=1, max_payload_bytes=16384, **args)
+    assert page is not None and page.oldest_cursor is None and not page.has_more
+    assert [m.uuid for m in page.messages] == [row["uuid"] for row in chat.rows]
+    assert stream.transcript_compact_history_page(SID, before=chat.parent, **args) is None
+    assert stream.transcript_compact_history_page(SID, max_payload_bytes=4096, **args) is None
+    assert stream.transcript_compact_history_page(SID, max_record_bytes=4096, **args) is None
+
+
+@pytest.mark.asyncio
+async def test_large_assistant_only_history_opens_and_expands_without_full_read(tmp_path, monkeypatch):
+    from cc_remote.protocol import GetTurnDetail
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.compact()
+    chat.tool("Read", {"file_path": "large.png"}, _image(9 * 1024 ** 2))
+    chat.say("answer after compaction")
+    path = chat.save()
+    size = os.stat(path).st_size
+    assert machine.HISTORY_DIRECT_READ_BYTES < size < machine.cfg.history_source_max_bytes
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: path)
+
+    def no_full_read(*_args, **_kwargs):
+        pytest.fail("A large assistant-only page must not fall back to a full read")
+
+    monkeypatch.setattr(machine_module, "transcript_compact_snapshot", no_full_read)
+    monkeypatch.setattr(machine, "_claude_catalog_messages", no_full_read)
+    machine._watch[SID] = dict(path=path, engine="claude", external=False, size=size)
+    for _ in range(2):
+        head = await machine._build_requested_history(
+            SID, before=None, limit=4, cwd=None, detail="summary")
+        assert head.authoritative and not head.error and not head.has_more
+        turn, = head.turns
+        assert not turn.prompt and "answer after compaction" in turn.model_dump_json()
+        detail = await machine._handle_get_turn_detail(GetTurnDetail(
+            session_id=SID, turn_id=turn.id, revision=head.revision, client_id="browser"))
+        assert detail.authoritative and not detail.error
+        assert not any(e["type"] == "user_msg" for e in detail.events)
+        images = [e for e in detail.events
+                  if e["type"] == "process" and e.get("tool") == "view_image"]
+        assert [e["input"]["file_path"] for e in images] == ["large.png"]
 
 
 def test_soft_page_budget_drops_old_turns_but_never_the_newest(tmp_path):

@@ -2037,6 +2037,7 @@ def test_materialized_turn_defers_images_and_bounds_large_prompt():
     (60, False, True),
     (61, True, True),
     (69, True, True),
+    (70, True, True),
 ])
 def test_compact_branch_migration_rebuilds_claude_projections(
         tmp_path, version, keep_codex_page, keep_codex_detail):

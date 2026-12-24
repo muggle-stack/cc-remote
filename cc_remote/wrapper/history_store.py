@@ -107,7 +107,8 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # existing bounded wire fields so older readers can still accept the page.
 # v69 includes native web.search results previously omitted from Codex history.
 # v70 treats Claude teammate records as ancestry links, never main messages.
-_SCHEMA_VERSION = 70
+# v71 follows the logical parent of a hidden Claude compaction boundary.
+_SCHEMA_VERSION = 71
 CLAUDE_TEAM_EDGE = "cc_remote_team_edge"
 _FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 _DEFAULT_MAX_ENTRIES = 128
@@ -286,8 +287,13 @@ def claude_index_row(row: dict[str, Any], offset: int) -> dict[str, Any]:
     if row.get("teamName"):
         # A later main message can point through this UUID. Keep the edge,
         # but never let it own a prompt, queue entry, rewind or active leaf.
-        return {"uuid": row.get("uuid"), "parentUuid": row.get("parentUuid"),
+        edge = {"uuid": row.get("uuid"), "parentUuid": row.get("parentUuid"),
                 "type": CLAUDE_TEAM_EDGE, "subtype": row.get("type"), "isSidechain": True}
+        if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+            # Claude resets the physical parent here. Keep the same backpointer
+            # as a main compaction without exposing a teammate's system event.
+            edge["logicalParentUuid"] = row.get("logicalParentUuid")
+        return edge
     return rewind_anchor_row(row, offset)
 
 
@@ -2064,16 +2070,16 @@ class HistoryIndexStore:
                 # child detail and the raw Claude compact ancestry index.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine IN ('claude', 'codex', 'dsh')")
-            if 0 < current < 70:
-                # Old graphs omitted rewind anchors (before v52) or could not
-                # distinguish teammate messages. Rebuild only derived Claude
+            if 0 < current < 71:
+                # Older graphs omitted rewind anchors, exposed teammate messages
+                # or lost their compaction links. Rebuild only derived Claude
                 # history and ancestry, keeping images and agent detail assets.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
                 for table in ("claude_compact_sources", "claude_compact_records", "claude_compact_queue"):
                     connection.execute(f"DELETE FROM {table}")
             if current != _SCHEMA_VERSION:
-                if current != 69:
+                if current not in (69, 70):
                     connection.execute("DELETE FROM codex_history_readouts")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:

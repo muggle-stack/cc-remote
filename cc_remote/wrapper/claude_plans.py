@@ -17,12 +17,14 @@ from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
 
 PLAN_TOOLS = frozenset({"enterplanmode", "exitplanmode", "todowrite", "taskcreate", "taskupdate"})
 MAX_TASKS = 4096
-PROJECTION_VERSION = 2
+# A v2 projection may have stopped at a teammate's compaction even when
+# the underlying transcript has not changed since the last recovery.
+PROJECTION_VERSION = 3
 
 
 @dataclass
 class LegacyPlanCalls:
-    """Only a native team tool invocation can retire a pre-v2 call."""
+    """Only a native team tool invocation can retire a legacy call."""
 
     candidates: set[str]
     confirmed: frozenset[str] = frozenset()
@@ -239,7 +241,7 @@ class ClaudePlanStore:
             return self._plan(self._load(db, sid))
 
     def recovery_state(self, sid: str):
-        """Return the usable source and calls to check on a pre-v2 upgrade."""
+        """Return the usable source and calls to check on a projection upgrade."""
         with self.lock, self._db() as db:
             data = self._load(db, sid)
             if data is None:
@@ -248,13 +250,14 @@ class ClaudePlanStore:
                 return True, data.get("source"), None
             # A live-only plan has no source to migrate. Retain its ordinary
             # lag protection even if its calls have not reached disk yet.
-            calls = set()
-            if data.get("source"):
-                calls.update(data.get("calls", {}))
-                calls.update(data.get("seen", []))
-                if data.get("plan"):
-                    calls.add(data["plan"]["id"].removeprefix("plan:"))
-            return True, None, LegacyPlanCalls(calls) if calls else None
+            if not data.get("source"):
+                return True, None, None
+            # Even an empty cached plan can be missing pre-compaction calls.
+            # Signal one recovery on the next live event as well as on refresh.
+            calls = set(data.get("calls", {})) | set(data.get("seen", []))
+            if data.get("plan"):
+                calls.add(data["plan"]["id"].removeprefix("plan:"))
+            return True, None, LegacyPlanCalls(calls)
 
     def source(self, sid: str):
         return self.recovery_state(sid)[1]
