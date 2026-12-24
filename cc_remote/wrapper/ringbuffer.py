@@ -11,7 +11,9 @@ from __future__ import annotations
 from typing import Optional
 
 from cc_remote.wrapper.spill_deque import SpillDeque
-from cc_remote.protocol import Delta, ReplayStart, ReplayEnd, Snapshot, StateEvent, TurnUsage
+from cc_remote.protocol import (
+    Delta, ReplayStart, ReplayEnd, Snapshot, StateEvent, ToolResult, ToolUse, TurnUsage,
+)
 
 
 _CURRENT_TURN_DELTA_CHUNK_CHARS = 64 * 1024
@@ -37,6 +39,16 @@ class RingBuffer:
         return len(msg.model_dump_json().encode())  # type: ignore[attr-defined]
 
     def append(self, msg) -> None:
+        # Native inputs and file evidence belong to the live plan/change
+        # reducers only. They are neither in the wire byte budget nor safe to
+        # pickle into a spill file. Leave the producer's event untouched.
+        if isinstance(msg, (ToolUse, ToolResult)):
+            msg = msg.model_copy()
+            msg._turn_change_source = None
+            if isinstance(msg, ToolUse):
+                msg._claude_plan_input = None
+            else:
+                msg._claude_task_id = None
         if isinstance(msg, TurnUsage):
             self._turn_usage.pop(msg.turn_id, None)
             self._turn_usage[msg.turn_id] = msg
@@ -352,7 +364,9 @@ class RingBuffer:
 
     def latest_state(self):
         # Remembered at append time so a long turn never rescans spilled events.
-        if self._latest_state is None or self._latest_state[0] <= self._dropped_through_seq:
+        # A rejected oversized event creates a replay gap without evicting
+        # earlier records. Only the retained head tells us the state aged out.
+        if self._latest_state is None or not self._buf or self._latest_state[0] < self.head_seq:
             return None
         return self._latest_state[1]
 

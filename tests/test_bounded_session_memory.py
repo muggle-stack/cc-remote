@@ -4,11 +4,12 @@ from __future__ import annotations
 from collections import OrderedDict
 import os
 import json
+import sqlite3
 import uuid
 
 import pytest
 
-from cc_remote.protocol import Delta, StateEvent, UserMsg
+from cc_remote.protocol import Delta, GetTurnNavigation, StateEvent, ToolResult, ToolUse, UserMsg
 from cc_remote.wrapper import stream
 from cc_remote.wrapper.claude_plans import ClaudePlanStore
 from cc_remote.wrapper.history_store import HistoryIndexStore
@@ -67,6 +68,32 @@ def test_spilled_events_replay_like_resident_ones(tmp_path):
                 plain.current_turn_replay(**kwargs))
 
 
+@pytest.mark.parametrize("spill", [False, True])
+def test_replay_does_not_retain_native_tool_payloads(tmp_path, spill):
+    ring = RingBuffer(10, 10_000, max_memory=2000 if spill else 0, spill_dir=str(tmp_path))
+    call = ToolUse(message_id="m", tool_use_id="t", tool="TodoWrite", input={})
+    result = ToolResult(tool_use_id="t", content="ok", is_error=False)
+    native = {"text": "private-marker" * 10_000}
+    call._claude_plan_input = native
+    call._turn_change_source = native
+    result._turn_change_source = native
+    result._claude_task_id = "local"
+    events = [call, result, _delta(3, "done")]
+    for seq, event in enumerate(events, 1):
+        event.seq = seq
+        ring.append(event)
+    assert ring._buf._disk_count == (2 if spill else 0)
+    for segment in ring._buf._segments:
+        assert b"private-marker" not in os.pread(segment.file.fileno(), segment.end, 0)
+    replay = ring.replay_from(0, cc_session_id=SID, state="idle")[1:-1]
+    assert _wire(replay) == _wire(events)
+    assert replay[0]._claude_plan_input is None
+    assert replay[0]._turn_change_source is replay[1]._turn_change_source is None
+    assert replay[1]._claude_task_id is None
+    assert call._claude_plan_input is call._turn_change_source is native
+    assert result._turn_change_source is native and result._claude_task_id == "local"
+
+
 def test_ring_limits_also_drop_spilled_events_and_their_files(tmp_path):
     plain, spilling = _rings(tmp_path, max_events=120)
     for seq in range(1, 1000):
@@ -91,6 +118,67 @@ def test_unwritable_disk_keeps_every_event_in_memory(tmp_path):
     for seq in range(1, 60):
         ring.append(_delta(seq, "a" * 100))
     assert [seq for seq, _ in ring._buf] == list(range(1, 60))
+
+
+def test_skipping_an_oversize_event_does_not_evict_state(tmp_path):
+    ring = RingBuffer(2, 2048, max_memory=1800, spill_dir=str(tmp_path))
+    state = StateEvent(state="running")
+    state.seq = 1
+    ring.append(state)
+    ring.append(_delta(2, "ok"))
+    ring.append(_delta(3, "x" * 4096))
+    assert ring.latest_state() == "running"
+    assert ring.replay_from(2, cc_session_id=SID, state="idle")[-1].truncated
+    ring.append(_delta(4, "next"))
+    assert ring.latest_state() is None
+
+
+def test_zero_write_stops_and_spilling_recovers_with_original_budget(tmp_path, monkeypatch):
+    from cc_remote.wrapper import spill_deque
+
+    ring = RingBuffer(1000, 1_000_000, max_memory=4200, spill_dir=str(tmp_path))
+    real = os.pwrite
+    writes = []
+
+    def temporary_failure(fd, data, offset):
+        writes.append(offset)
+        if len(writes) == 1:
+            return 0
+        return real(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", temporary_failure)
+    for seq in range(1, 5):
+        ring.append(_delta(seq, "small"))
+    assert writes == [0] and not ring._buf._disk_count
+    assert ring._buf.max_memory == 4200
+    monkeypatch.setattr(spill_deque, "monotonic", lambda: float("inf"))
+    for seq in range(5, 21):
+        ring.append(_delta(seq, "small"))
+    assert ring._buf._disk_count > 0 and ring._buf._memory_bytes <= 4200
+    assert [seq for seq, _ in ring._buf] == list(range(1, 21))
+
+
+def test_disk_full_backs_off_on_append_and_resets_after_recovery(tmp_path, monkeypatch):
+    from cc_remote.wrapper import spill_deque
+
+    ring = RingBuffer(1000, 1_000_000, max_memory=4200, spill_dir=str(tmp_path))
+    real, attempts = os.pwrite, []
+
+    def fail(fd, data, offset):
+        attempts.append(now)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(spill_deque, "monotonic", lambda: now)
+    monkeypatch.setattr(os, "pwrite", fail)
+    for now in range(125):
+        ring.append(_delta(now + 1, "x" * 1500))
+    start = attempts[0]
+    assert [t - start for t in attempts] == [0, 1, 3, 7, 15, 31, 63, 123]
+    monkeypatch.setattr(os, "pwrite", real)
+    now += 60
+    ring.append(_delta(126, "recovered"))
+    assert ring._buf._retry_delay == 1.0 and ring._buf.max_memory == 4200
+    assert [seq for seq, _ in ring._buf] == list(range(1, 127))
 
 
 class _Transcript:
@@ -204,7 +292,7 @@ def test_plan_reader_recovers_the_same_plan_from_plan_rows_only(tmp_path, compac
         assert full._load(left, SID) == bounded._load(right, SID)
 
 
-def test_plan_refresh_reads_only_appended_records(tmp_path, monkeypatch):
+def test_plan_refresh_only_reclassifies_appended_calls(tmp_path, monkeypatch):
     chat = _planned_session(tmp_path, compact=True)
     path = chat.save()
     store = HistoryIndexStore(tmp_path / "index")
@@ -223,8 +311,137 @@ def test_plan_refresh_reads_only_appended_records(tmp_path, monkeypatch):
 
     monkeypatch.setattr(stream, "_PLAN_TOOL_USE", Spy())
     second = stream.transcript_plan_messages(SID, **_read(path, store))
-    assert len(searched) == 2  # the two appended assistant rows
+    assert len(searched) == 2  # earlier assistant bytes are verified, not reclassified
     assert len(second) == len(first) + 2
+
+
+@pytest.mark.parametrize("unrelated", ["image", "tool"])
+def test_unanswered_plan_skips_large_unrelated_rows_on_cold_warm_and_append(
+        tmp_path, monkeypatch, unrelated):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    call = 'pending"call'
+    chat.add("assistant", {"role": "assistant", "content": [{
+        "type": "tool_use", "name": "EnterPlanMode", "id": call, "input": {}}]})
+    for _ in range(20):
+        if unrelated == "image":
+            chat.add("user", {"role": "user", "content": _image(50_000)})
+        else:
+            chat.tool("Read", {"file_path": "other"}, _image(50_000))
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    # Build the ancestry graph independently. Measure the plan reader, not
+    # the one-time JSON decode needed to index the graph.
+    assert stream._compact_chain_index(path, index_store=store, include_uncompacted=True)
+    loads = json.loads
+    decoded = []
+
+    def traced(raw, *args, **kwargs):
+        if len(raw) > 50_000:
+            decoded.append(len(raw))
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", traced)
+    first = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in first] == ["assistant"]
+    assert stream.transcript_plan_messages(SID, **_read(path, store)) == first
+    chat.add("user", {"role": "user", "content": [{
+        "type": "custom_tool_result", "tool_use_id": call, "content": "ok"}]})
+    with chat.path.open("a") as out:
+        out.write(json.dumps(chat.rows[-1]) + "\n")
+    final = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in final] == ["assistant", "user"]
+    assert final[-1].message["content"][0]["tool_use_id"] == call
+    assert not decoded
+
+
+def test_plan_append_skips_old_assistant_payloads(tmp_path, monkeypatch):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    for i in range(84):
+        chat.user(f"turn {i}")
+        chat.say("a" * 32_768)
+    chat.tool("Write", {"file_path": "out", "content": "b" * 250_000})
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    assert stream.transcript_plan_messages(SID, **_read(path, store)) == []
+    frontier = chat.path.stat().st_size
+    chat.tool("ExitPlanMode", {"plan": "# new"})
+    with chat.path.open("a") as out:
+        for row in chat.rows[-2:]:
+            out.write(json.dumps(row) + "\n")
+    old_bytes = []
+
+    class Reader:
+        def __init__(self, source):
+            self.source = source
+
+        def __getattr__(self, name):
+            return getattr(self.source, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.source.close()
+
+        def read(self, size=-1):
+            pos = self.source.tell()
+            data = self.source.read(size)
+            if pos < frontier:
+                old_bytes.append(len(data))
+            return data
+
+    monkeypatch.setattr(stream, "open", lambda *a, **kw: Reader(open(*a, **kw)), raising=False)
+    messages = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in messages] == ["assistant", "user"]
+    assert sum(old_bytes) < 4096
+
+
+def test_plan_append_reindexes_a_previously_inactive_branch(tmp_path):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    root = chat.user("start")
+    chat.tool("ExitPlanMode", {"plan": "# alternate"})
+    alternate = chat.parent
+    chat.parent = root
+    chat.tool("ExitPlanMode", {"plan": "# original"})
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+
+    def check(expected):
+        messages = stream.transcript_plan_messages(SID, **_read(path, store))
+        assert [m.type for m in messages] == ["assistant", "user"]
+        assert messages[0].message["content"][0]["input"]["plan"] == expected
+
+    check("# original")
+    chat.parent = alternate
+    chat.say("continue here")
+    with chat.path.open("a") as out:
+        out.write(json.dumps(chat.rows[-1]) + "\n")
+    check("# alternate")
+    check("# alternate")
+
+
+def test_plan_append_rechecks_receipt_id_when_history_changes_in_place(tmp_path):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    chat.tool("TaskCreate", {"subject": "recover this task"})
+    receipt = chat.rows[-1]
+    call = receipt["message"]["content"][0]
+    actual = call["tool_use_id"]
+    call["tool_use_id"] = "x" * len(actual)
+    chat.say("later")
+    chat.rows[0]["padding"] = chat.rows[-1]["padding"] = "p" * 100_000
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    assert len(stream.transcript_plan_messages(SID, **_read(path, store))) == 1
+    chat.say("appended")
+    chat.save()
+    assert len(stream.transcript_plan_messages(SID, **_read(path, store))) == 1
+    call["tool_use_id"] = actual
+    chat.say("appended again")
+    chat.save()
+    restored = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in restored] == ["assistant", "user"]
 
 
 def test_soft_page_budget_drops_old_turns_but_never_the_newest(tmp_path):
@@ -322,6 +539,125 @@ def test_rewritten_transcript_never_serves_the_old_plan(tmp_path, append):
     assert after == stream.transcript_plan_messages(SID, **_read(path, cold))
 
 
+def test_plan_refresh_finds_new_call_inside_rewritten_prefix(tmp_path):
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    chat.tool("Read", {"file_path": "a"})
+    chat.say("done")
+    chat.rows[0]["padding"] = chat.rows[-1]["padding"] = "x" * 100_000
+    row = chat.rows[1]
+    row["padding"] = " " * 500
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    assert stream.transcript_plan_messages(SID, **_read(path, store)) == []
+
+    # Neither the offsets nor the before/after samples change on this append.
+    size = len(json.dumps(row))
+    row["message"]["content"][0].update(name="ExitPlanMode", input={"plan": "# confirmed"})
+    row["padding"] = row["padding"][:size - len(json.dumps(row))]
+    assert len(json.dumps(row)) == size
+    chat.say("later")
+    chat.save()
+    plans = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in plans] == ["assistant", "user"]
+    recovered = ClaudePlanStore(tmp_path / "plans").recover(
+        SID, stream.translate_history(plans, 65536))
+    assert recovered.document == "# confirmed"
+
+
+def test_oversized_plan_cache_does_not_flush_other_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(stream, "_plan_rows", OrderedDict())
+    monkeypatch.setattr(stream, "_PLAN_ROW_LIMIT", 5)
+    store = HistoryIndexStore(tmp_path / "index")
+    small = _Transcript(tmp_path / "small.jsonl")
+    small.user("small")
+    small.tool("TaskCreate", {"subject": "keep"})
+    path = small.save()
+    assert stream.transcript_plan_messages(SID, **_read(path, store))
+    kept = stream._plan_rows[path]
+    big = _Transcript(tmp_path / "big.jsonl")
+    big.user("large")
+    for n in range(10):
+        big.tool("TaskCreate", {"subject": f"task {n}"})
+    assert len(stream.transcript_plan_messages(SID, **_read(big.save(), store))) == 20
+    assert stream._plan_rows[path] is kept
+    assert str(big.path) not in stream._plan_rows
+
+
+@pytest.mark.parametrize("variation", ["same_batch", "other_batch", "team", "wrong_receipt"])
+def test_paged_pending_image_keeps_the_current_human_after_parallel_calls(tmp_path, variation):
+    from tests.test_claude_meta_tail import transcript
+
+    path = tmp_path / f"{SID}.jsonl"
+    rows = transcript()
+    if variation == "other_batch":
+        rows[2]["message"]["id"] = "different"
+    elif variation == "team":
+        rows[2]["teamName"] = "background"
+    elif variation == "wrong_receipt":
+        rows[3]["message"]["content"][0]["tool_use_id"] = "unowned"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    page, _ = _chain_events(str(path), HistoryIndexStore(tmp_path / "index"))
+    ids = [m.uuid for m in page.messages]
+    assert {"next-human", "answer", "call-a", "result-a"} <= set(ids)
+    assert ids.count("call-b") == ids.count("result-b") == int(variation == "same_batch")
+
+
+def test_paged_fallback_still_rejects_unreadable_ancestry_and_short_snapshots(tmp_path, monkeypatch):
+    store = HistoryIndexStore(tmp_path / "index")
+    monkeypatch.setattr(store, "get_claude_compact_index", lambda *a, **k: None)
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    chat.say("x" * 2048)
+    chat.user("end")
+    chat.say("ok")
+    path = chat.save()
+    options = dict(path=path, index_store=store, include_uncompacted=True, limit=1)
+    assert stream.transcript_compact_history_page(SID, **options, max_record_bytes=1024) is None
+    assert stream.transcript_compact_history_page(
+        SID, **options, snapshot_size=os.stat(path).st_size + 1) is None
+    assert stream.transcript_compact_history_page(SID, **options).has_more
+
+
+def test_plan_cache_only_charges_matching_offsets_and_accepts_escaped_receipt(tmp_path, monkeypatch):
+    monkeypatch.setattr(stream, "_plan_rows", OrderedDict())
+    monkeypatch.setattr(stream, "_PLAN_ROW_LIMIT", 3)
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("start")
+    for i in range(10):
+        chat.tool("Bash", {"command": f"echo {i}"})
+    chat.tool("ExitPlanMode", {"plan": "# plan"})
+    custom_id = 'proxy"quoted'
+    chat.rows[-2]["message"]["content"][0]["id"] = custom_id
+    chat.rows[-1]["message"]["content"][0]["tool_use_id"] = custom_id
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    messages = stream.transcript_plan_messages(SID, **_read(path, store))
+    assert [m.type for m in messages] == ["assistant", "user"]
+    assert len(stream._plan_rows[path].offsets) == 1
+    assert messages == stream.transcript_plan_messages(SID, **_read(path, store))
+
+
+def test_gapped_page_preserves_its_model_fallback(tmp_path):
+    from tests.test_claude_model_fallback import fallback
+
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.parent = "ancient-missing"
+    chat.user("hello")
+    notice = fallback(parentUuid=chat.parent)
+    chat.rows.append(notice)
+    chat.parent = notice["uuid"]
+    chat.say("yes")
+    path = chat.save()
+    store = HistoryIndexStore(tmp_path / "index")
+    page, _ = _chain_events(path, store)
+    restored = stream.recover_claude_native_metadata(
+        SID, page.messages, timestamps=page.timestamps, internal_events=page.internal_events,
+        include_queued_prompts=False, path=path, index_store=store)
+    assert [m.uuid for m in restored].count(notice["uuid"]) == 1
+    assert notice["uuid"] in page.internal_events
+
+
 def test_many_spills_share_two_files_and_bounded_disk(tmp_path):
     plain, spilling = _rings(tmp_path, max_events=300)
     disk = 0
@@ -338,6 +674,8 @@ def test_many_spills_share_two_files_and_bounded_disk(tmp_path):
 
 
 def test_failed_write_to_a_shared_file_loses_nothing(tmp_path, monkeypatch):
+    from cc_remote.wrapper import spill_deque
+
     plain, spilling = _rings(tmp_path)
     real, shared, failures = os.pwrite, [], []
 
@@ -351,11 +689,12 @@ def test_failed_write_to_a_shared_file_loses_nothing(tmp_path, monkeypatch):
         return real(fd, bytes(data)[:97], offset)  # and force short writes
 
     monkeypatch.setattr(os, "pwrite", flaky)
+    monkeypatch.setattr(spill_deque, "monotonic", lambda: float(seq))
     for seq in range(1, 390):
         event = _delta(seq, f"{seq}-" + "y" * 200)
         plain.append(event)
         spilling.append(event)
-        spilling._buf.max_memory = 40_000
+        assert spilling._buf.max_memory == 40_000
     assert len(failures) == 3 and shared[-1] > failures[-1]
     assert len(spilling._buf._segments) == 2 and spilling._buf._disk_count > 200
     assert _wire([m for _, m in spilling._buf]) == _wire([m for _, m in plain._buf])
@@ -378,3 +717,83 @@ async def test_failed_large_page_never_replaces_the_browser_turns(tmp_path, monk
     assert history.authoritative is False and history.error
     assert "HISTORY_SOURCE_MAX_BYTES" not in history.error
     assert not history.turns
+
+
+@pytest.mark.parametrize("tail", [
+    "detached", "meta", "team", "old_hook", "no_index", "db_error",
+    "main_meta", "main_team", "main_two_notes", "parallel_meta",
+])
+@pytest.mark.asyncio
+async def test_paged_history_and_navigation_keep_the_active_conversation(tmp_path, monkeypatch, tail):
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_multisession import _mk_machine
+
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    prompts = [f"prompt {n}" for n in range(1, 85)]
+    for number, prompt in enumerate(prompts, 1):
+        chat.user(prompt)
+        if number == 10 and tail == "parallel_meta":
+            from tests.test_claude_meta_tail import transcript
+
+            # Both calls belong to one assistant message. Only one receipt
+            # is an ancestor of the subsequent answer.
+            parallel = transcript()[1:5]
+            parallel[0]["parentUuid"] = chat.parent
+            for row in parallel:
+                row["sessionId"] = SID
+            chat.rows.extend(parallel)
+            chat.parent = parallel[-1]["uuid"]
+        if number == 10 and tail.startswith("main_"):
+            parent = chat.parent
+            chat.say("old branch")
+            chat.parent = parent
+        if number == 78 and tail.startswith(("main_", "parallel_")):
+            chat.tool("TaskCreate", {"subject": "current"})
+        chat.say("reply")
+    old = chat.rows[19]["uuid"]
+    if tail == "meta":
+        chat.add("user", {"role": "user", "content": "metadata"}, isMeta=True, parentUuid=old)
+    elif tail == "team":
+        chat.add("assistant", {"role": "assistant", "content": [
+            {"type": "text", "text": "teammate"}]}, teamName="demo", parentUuid=old)
+    elif tail in {"detached", "old_hook"}:
+        chat.add("progress", parentUuid=old if tail == "old_hook" else None,
+                 data={"type": "hook_progress", "hookEvent": "Stop"})
+    elif tail == "main_team":
+        chat.say("teammate only")
+        chat.rows[-1]["teamName"] = "background"
+    elif tail in {"main_meta", "main_two_notes", "parallel_meta"}:
+        if tail == "main_two_notes":
+            prompts.append("turn 85")
+            chat.user(prompts[-1])
+            chat.add("user", {"role": "user", "content": "first note"}, isMeta=True)
+        chat.add("user", {"role": "user", "content": "source note"}, isMeta=True)
+    path = chat.save()
+    machine, transport = _mk_machine()
+    monkeypatch.setattr(machine, "HISTORY_DIRECT_READ_BYTES", 10)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(machine_module, "transcript_path", lambda *_a, **_kw: path)
+    machine._watch[SID] = dict(path=path, engine="claude", external=False, size=os.stat(path).st_size)
+    if tail in {"no_index", "db_error"}:
+        def unavailable(*args, **kwargs):
+            if tail == "db_error":
+                raise sqlite3.OperationalError("unable to open database file")
+            return None
+
+        monkeypatch.setattr(machine._history_index, "get_claude_compact_index", unavailable)
+    head = await machine._build_requested_history(
+        SID, before=None, limit=4, cwd=None, detail="summary")
+    assert head.authoritative and not head.error
+    assert [t.prompt for t in head.turns] == prompts[-4:]
+    if tail.startswith(("main_", "parallel_")):
+        assert "teammate only" not in head.model_dump_json()
+        plan = stream.transcript_plan_messages(SID, **_read(path, machine._history_index))
+        assert [m.type for m in plan] == ["assistant", "user"]
+    await machine._handle_get_turn_navigation(GetTurnNavigation(
+        session_id=SID, before=head.turns[0].id, revision=head.revision,
+        client_id="browser", owner_id="demo", request_id="read", archive=True))
+    frames = [f for f in transport.sent if f.type == "turn_navigation"]
+    assert frames[-1].status == "complete"
+    archive = [t for f in frames for t in f.archive_turns or []]
+    assert [t.prompt for t in archive] == prompts
+    assert len({t.id for t in archive}) == len(prompts)

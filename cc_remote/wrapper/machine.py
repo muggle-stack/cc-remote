@@ -41486,15 +41486,12 @@ class WrapperMachine:
             )
             return
         try:
-            if path and os.path.getsize(path) > self.cfg.history_source_max_bytes:
+            source_size = await asyncio.to_thread(os.path.getsize, path) if path else 0
+            if source_size > self.cfg.history_source_max_bytes:
                 log.warning("history preload skipped: source too large",
                             session_id=session_id)
                 return
-        except OSError:
-            pass
-        try:
             # The replay ring only keeps a bounded tail; older turns are paged.
-            source_size = os.path.getsize(path) if path else 0
             recent = await asyncio.to_thread(
                 transcript_compact_history_page,
                 session_id,
@@ -41545,7 +41542,7 @@ class WrapperMachine:
                 msgs,
                 path=path,
                 index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
+                snapshot_size=source_size if path else None,
                 max_record_bytes=min(
                     256 * 1024 * 1024,
                     max(
@@ -41560,7 +41557,7 @@ class WrapperMachine:
                 path=path, timestamps=timestamps, internal_events=internal_events,
                 include_queued_prompts=compact_snapshot is None,
                 index_store=self._history_index,
-                snapshot_size=(os.path.getsize(path) if path else None),
+                snapshot_size=source_size if path else None,
             )
         except Exception as e:
             log.warning("get_session_messages failed", session_id=session_id, error=str(e))

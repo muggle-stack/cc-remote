@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import pickle
 import tempfile
+from time import monotonic
 
 from cc_remote.log import logger
 
@@ -37,6 +38,8 @@ class _Segment:
         view = memoryview(raw)
         while view:
             written = os.pwrite(self.file.fileno(), view, offset)
+            if written <= 0:
+                raise OSError("short write to session spill file")
             view, offset = view[written:], offset + written
 
     def load(self, row):
@@ -50,6 +53,8 @@ class _Segment:
 class SpillDeque:
     def __init__(self, max_memory: int = 0, directory: str | None = None):
         self.max_memory = max(0, max_memory)
+        self._retry_at = 0.0
+        self._retry_delay = 1.0
         self.directory = directory
         self._segments: deque[_Segment] = deque()
         self._memory: deque[tuple[int, object, int]] = deque()
@@ -61,7 +66,8 @@ class SpillDeque:
     def append(self, seq: int, message, size: int) -> None:
         self._memory.append((seq, message, size))
         self._memory_bytes += size + _EVENT_OVERHEAD
-        if self.max_memory and self._memory_bytes > self.max_memory:
+        if (self.max_memory and self._memory_bytes > self.max_memory
+                and monotonic() >= self._retry_at):
             self._spill()
 
     def _spill(self) -> None:
@@ -87,11 +93,14 @@ class SpillDeque:
                 remaining -= size + _EVENT_OVERHEAD
         except Exception as exc:
             # A full disk must not lose events or stop the session. Stay in RAM
-            # (the ring's own limits still apply) and retry after more growth.
+            # (the ring's own limits still apply) and retry on a later append.
             # A shared file keeps its rows: the next spill overwrites this tail.
             if segment is not None and not reuse:
                 segment.file.close()
-            self.max_memory = before * 2
+            # Retained bytes can plateau at the ring limit. Waiting for a
+            # larger buffer to retry could disable spilling forever.
+            self._retry_at = monotonic() + self._retry_delay
+            self._retry_delay = min(60.0, self._retry_delay * 2)
             log.warning("session events could not be spilled",
                         error_type=type(exc).__name__)
             return
@@ -102,6 +111,8 @@ class SpillDeque:
         for _ in rows:
             _seq, _message, size = self._memory.popleft()
             self._memory_bytes -= size + _EVENT_OVERHEAD
+        self._retry_at = 0.0
+        self._retry_delay = 1.0
         segment.rows.extend(rows)
         segment.end = offset
         if not reuse:

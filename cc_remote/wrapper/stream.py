@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import heapq
 import difflib
 import json
 import os
@@ -18,6 +19,7 @@ import sqlite3
 import stat
 import time
 import uuid
+from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,6 +37,7 @@ from claude_agent_sdk.types import (
 
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
 from cc_remote.wrapper.history_store import (
+    _FINGERPRINT_SAMPLE_BYTES,
     HistorySourceFingerprint,
     history_prefix_samples,
     history_source_extends,
@@ -2040,6 +2043,7 @@ def _transcript_graph_index(
     index_store=None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
+    paged: bool = False,
 ):
     """Return the bounded raw ancestry graph without retaining payloads.
 
@@ -2051,7 +2055,10 @@ def _transcript_graph_index(
     leaf: str | None = None
     queued: set[tuple[int, str]] = set()
     indexed = None
-    busy = False
+    # Large pages have no whole-file SDK fallback. A missing or unavailable
+    # cache can still use the bounded source scan, with the same snapshot and
+    # record guards as when SQLite is busy.
+    strict_scan = paged
     if index_store is not None:
         try:
             indexed = index_store.get_claude_compact_index(
@@ -2066,12 +2073,13 @@ def _transcript_graph_index(
             # SDK's post-compact suffix. Use the bounded metadata scan below
             # for this snapshot only, retaining the index's strict tail checks.
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not paged and code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 return None
-            busy = True
+            strict_scan = True
         except Exception:
-            return None
-        if indexed is None and not busy:
+            if not paged:
+                return None
+        if indexed is None and not strict_scan:
             return None
     if indexed is not None:
         rows = indexed.rows
@@ -2086,7 +2094,7 @@ def _transcript_graph_index(
                     int(snapshot_size) if snapshot_size is not None
                     else int(stat.st_size),
                 )
-                if busy:
+                if strict_scan:
                     if snapshot_size is not None and stat.st_size < snapshot_size:
                         return None
                     prefix = history_prefix_samples(source, target_size)
@@ -2104,7 +2112,7 @@ def _transcript_graph_index(
                         or (source.tell() == target_size
                             and len(line) <= record_limit)
                     if not complete:
-                        if busy:
+                        if strict_scan:
                             return None
                         while (line and not line.endswith(b"\n")
                                and source.tell() < target_size):
@@ -2114,7 +2122,7 @@ def _transcript_graph_index(
                     try:
                         row = json.loads(line)
                     except Exception:
-                        if busy and not line.endswith(b"\n"):
+                        if strict_scan and not line.endswith(b"\n"):
                             return None
                         continue
                     if not isinstance(row, dict):
@@ -2150,7 +2158,7 @@ def _transcript_graph_index(
                     )
                     if row.get("isSidechain") is not True:
                         leaf = uid
-                if busy:
+                if strict_scan:
                     current = os.stat(source_path)
                     if (source.tell() != target_size or current.st_size < target_size
                             or not os.path.samestat(stat, current)
@@ -2200,6 +2208,66 @@ def _ordered_graph_chain(
     return list(reversed(chain_ids))
 
 
+def _paged_conversation_leaf(
+    source_path: str,
+    rows: dict[str, tuple[object, ...]],
+    *,
+    max_record_bytes: int,
+) -> str | None:
+    """Rank branches by their last conversation row, not late hook activity.
+
+    As in the Claude catalog, walk each terminal back to its nearest message.
+    Keep the selected branch's trailing system events, including our explicit
+    rewind anchors and accepted queued prompts. Only competing message leaves
+    need a payload read for the SDK's team and metadata flags.
+    """
+    parents = {row[2] for row in rows.values()
+               if row[4] is not True and isinstance(row[2], str)}
+    parents.update(row[3] for row in rows.values()
+                   if row[:2] == ("system", "compact_boundary")
+                   and row[4] is not True and isinstance(row[3], str))
+    tips: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+
+    def offer(uid: str, terminal: str) -> None:
+        while uid in rows and uid not in seen:
+            seen.add(uid)
+            row = rows[uid]
+            if row[4] is True:
+                break
+            if (row[0] in ("user", "assistant") or row[6]
+                    or row[:2] in (("system", REWIND_ANCHOR), ("system", "compact_boundary"))):
+                heapq.heappush(tips, (-row[5], uid, terminal))
+                break
+            if not isinstance(row[2], str):
+                break
+            uid = row[2]
+    for terminal in reversed(rows):
+        if terminal not in parents and rows[terminal][4] is not True:
+            offer(terminal, terminal)
+    try:
+        with open(source_path, "rb") as source:
+            while tips:
+                _, uid, terminal = heapq.heappop(tips)
+                if rows[uid][0] not in ("user", "assistant"):
+                    return terminal
+                message = _indexed_transcript_row(
+                    source, uid, rows[uid], max_record_bytes=max_record_bytes)
+                if message is None:
+                    return None
+                if not message.get("isMeta") and not message.get("teamName"):
+                    return terminal
+                # A note can follow another note or an assistant answer. Rank
+                # the ancestor against every other tip at its own offset. Keep
+                # source notes on the winning chain, never a teammate's output.
+                parent = message.get("parentUuid")
+                if isinstance(parent, str):
+                    offer(parent, parent if message.get("teamName") else terminal)
+    except OSError:
+        return None
+    return None
+
+
 def _compact_chain_index(
     source_path: str,
     *,
@@ -2214,11 +2282,20 @@ def _compact_chain_index(
         index_store=index_store,
         snapshot_size=snapshot_size,
         max_record_bytes=max_record_bytes,
+        paged=include_uncompacted,
     )
     if graph is None:
         return None
     leaf, rows, queued = graph
     chain_ids = _ordered_graph_chain(leaf, rows, allow_gap=include_uncompacted)
+    # A linear transcript has no competing branch or missing siblings. Do
+    # not rebuild a terminal set or reread any tips on that common path.
+    if include_uncompacted and chain_ids is not None and len(chain_ids) < len(rows):
+        selected = _paged_conversation_leaf(source_path, rows, max_record_bytes=max_record_bytes)
+        if selected is None:
+            return None
+        if selected != leaf:
+            chain_ids = _ordered_graph_chain(selected, rows, allow_gap=True)
     if chain_ids is None:
         return None
 
@@ -2231,6 +2308,8 @@ def _compact_chain_index(
                      for row in rows.values())
     if not include_uncompacted and not has_rewind and not boundaries:
         return None
+    if not boundaries and len(chain_ids) == len(rows):
+        return chain_ids, rows, queued
     # Claude persists the completed boundary before replaying the command that
     # caused it. Put that exact /compact row before its boundary for pagination
     # and narrative ownership; ordinary post-compaction prompts stay in place.
@@ -2340,10 +2419,17 @@ def _split_manual_compact_boundaries(chain, rows, positions, children, boundarie
 def _parallel_tool_result_branches(chain, rows, positions, children, read):
     """Recover missing sibling results from a proven, still-visible tool batch."""
     insertions: dict[str, list[str]] = {}
+    # Sometimes Claude continues from the first receipt, leaving a later
+    # split of the same assistant message AND its receipt off the main chain.
+    splits: dict[str, list[str]] = {}
+    for uid, row in rows.items():
+        if (row[0] == "assistant" and row[4] is not True and uid not in positions
+                and isinstance(row[2], str) and row[2] in positions and uid in children):
+            splits.setdefault(row[2], []).append(uid)
     for index, parent in enumerate(chain):
         branches = [uid for uid in children.get(parent, ())
                     if uid not in positions and not rows[uid][6]]
-        if not branches or rows[parent][0] != "assistant":
+        if (not branches and parent not in splits) or rows[parent][0] != "assistant":
             continue
         owner = read(parent)
         if not owner or owner.get("teamName") or owner.get("parentToolUseID") or owner.get("parent_tool_use_id"):
@@ -2375,8 +2461,6 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
                 break
             calls.update(_native_tool_use_ids(sibling))
             end += 1
-        if len(calls) < 2:
-            continue
         first_receipt = end
         selected_ids: set[str] = set()
         while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
@@ -2387,20 +2471,41 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
             end += 1
         if end == first_receipt:
             continue
+        split_owners = {}
+        for sibling in splits.get(parent, ()):
+            if not rows[parent][5] < rows[sibling][5] < rows[chain[first_receipt]][5]:
+                continue
+            other = read(sibling) or {}
+            msg = other.get("message")
+            if (other.get("teamName") or other.get("isMeta") or other.get("parentToolUseID")
+                    or other.get("parent_tool_use_id") or not isinstance(msg, dict)
+                    or msg.get("id") != mid):
+                continue
+            extra = _native_tool_use_ids(msg)
+            if not extra or extra & calls:
+                continue
+            for receipt in children[sibling]:
+                if receipt not in positions and not rows[receipt][6]:
+                    split_owners[receipt] = (sibling, extra)
+                    branches.append(receipt)
+        if len(calls) < 2 and not split_owners:
+            continue
         cutoff = rows[chain[end]][5] if end < len(chain) else None
         candidates: list[tuple[str, set[str]]] = []
         counts: dict[str, int] = {}
         for uid in branches:
+            source, source_calls = split_owners.get(uid, (parent, owned))
             offset = rows[uid][5]
-            if offset <= rows[parent][5] or (cutoff is not None and offset >= cutoff):
+            if offset <= rows[source][5] or (cutoff is not None and offset >= cutoff):
                 continue
             row = read(uid)
             if (not row or row.get("isMeta") or row.get("teamName")
                     or row.get("parentToolUseID") or row.get("parent_tool_use_id")
-                    or row.get("sourceToolAssistantUUID") not in (None, parent)):
+                    or row.get("sourceToolAssistantUUID") not in (None, source)):
                 continue
             ids = _native_tool_result_ids(row)
-            if not ids or not ids <= owned or ids & selected_ids:
+            if (not ids or not ids <= source_calls or ids & selected_ids
+                    or (uid in split_owners and ids != source_calls)):
                 continue
             candidates.append((uid, ids))
             for tool_id in ids:
@@ -2408,6 +2513,8 @@ def _parallel_tool_result_branches(chain, rows, positions, children, read):
         for uid, ids in candidates:
             if any(counts[tool_id] != 1 for tool_id in ids):
                 continue
+            if uid in split_owners:
+                insertions.setdefault(parent, []).append(split_owners[uid][0])
             anchor = next((chain[i - 1] for i in range(first_receipt, end)
                            if rows[uid][5] < rows[chain[i]][5]), chain[end - 1])
             insertions.setdefault(anchor, []).append(uid)
@@ -3337,15 +3444,129 @@ def transcript_compact_history_page(
 
 
 _PLAN_TOOL_USE = re.compile(
-    rb'"(?:enterplanmode|exitplanmode|todowrite|taskcreate|taskupdate)"',
+    b'"(?:' + b"|".join(re.escape(name.encode()) for name in sorted(PLAN_TOOLS)) + b')"',
     re.IGNORECASE)
-_PLAN_RESULT_ID = re.compile(rb'"tool_use_id"\s*:\s*"([^"\\]{1,256})"')
-# Offsets and tool ids only, roughly 200 bytes a row; plan text is never kept.
 _PLAN_ROW_LIMIT = 100_000
-_plan_rows: OrderedDict[
-    str, tuple[HistorySourceFingerprint, dict[int, tuple[tuple[str, ...], bool]]]
-] = OrderedDict()
+_PLAN_TOOL_FIELD = re.compile(rb'"(?:name|id)"\s*:\s*"')
+_PLAN_RESULT_ID = re.compile(rb'"tool_use_id"\s*:\s*"([^"\\]{0,256})("?)')
+_PLAN_PROBE_BYTES = 32
+
+
+@dataclass(frozen=True)
+class _PlanScan:
+    snapshot: HistorySourceFingerprint
+    end: int
+    count: int
+    tip: str
+    offsets: frozenset[int]
+    receipts: frozenset[int]
+    probes: bytes
+    signature: bytes
+
+    @property
+    def weight(self):
+        # Pack tool-name locations as eight-byte integers. Charge each 64
+        # bytes against the same budget as a retained set entry.
+        return max(1, len(self.offsets) + len(self.receipts) + (len(self.probes) + 63) // 64)
+
+
+_plan_rows: OrderedDict[str, _PlanScan] = OrderedDict()
 _plan_rows_lock = Lock()
+
+
+def _plan_prefix(source, ordered_ids, snapshot, end, cached, digest):
+    """Reuse only the same active branch, including its receipt decisions.
+
+    The graph and history_source_extends use the native append-only contract.
+    Verify short windows at tool names and IDs too: a rewritten Read ->
+    ExitPlanMode can have the same UUID, length and head/tail samples.
+    """
+    if not cached or not cached.count or cached.count > len(ordered_ids):
+        return None
+    if ordered_ids[cached.count - 1] != cached.tip:
+        return None
+    if cached.snapshot == snapshot and cached.end == end and cached.count == len(ordered_ids):
+        return cached
+    if (cached.end != cached.snapshot.size or cached.end >= end
+            or not history_source_extends(cached.snapshot, snapshot)):
+        return None
+    for offset in memoryview(cached.probes).cast("Q"):
+        source.seek(offset)
+        digest.update(source.read(_PLAN_PROBE_BYTES))
+    return cached if digest.digest() == cached.signature else None
+
+
+def _possible_plan_receipt(raw: bytes, calls: set[str]) -> bool:
+    """Reject unrelated payloads before JSON decoding. Defer ambiguous IDs to JSON."""
+    if not calls or b'tool_result"' not in raw:
+        return False
+    for match in _PLAN_RESULT_ID.finditer(raw):
+        # Escaped or very long IDs need the actual JSON decoder.
+        if not match[2] or match[1].decode("utf-8") in calls:
+            return True
+    return False
+
+
+def _scan_plan_calls(source, session_id, ordered_ids, rows, snapshot, end, record_limit, cached):
+    signature = hashlib.sha256()
+    prefix = _plan_prefix(source, ordered_ids, snapshot, end, cached, signature)
+    offsets: set[int] = set()
+    receipts: set[int] = set()
+    calls: set[str] = set()
+    messages = []
+    probes = array("Q")
+    if prefix and prefix.end < end:
+        probes.frombytes(prefix.probes)
+    else:
+        signature = hashlib.sha256()
+    for index, uid in enumerate(ordered_ids):
+        metadata = rows[uid]
+        kind, offset, length = metadata[0], metadata[5], metadata[7]
+        if kind != "assistant" and not (kind == "user" and calls):
+            continue
+        reuse = prefix is not None and index < prefix.count
+        if reuse and offset not in prefix.offsets and offset not in prefix.receipts:
+            continue
+        if length > record_limit or offset + length > end:
+            raise ValueError("invalid plan record bounds")
+        source.seek(offset)
+        raw = source.read(length)
+        if len(raw) != length:
+            raise ValueError("short plan record")
+        if not reuse:
+            # The immutable head is already covered by history_source_extends.
+            # Keep only positions and a digest, never calls or result bodies.
+            if offset + length > _FINGERPRINT_SAMPLE_BYTES and (
+                    (kind == "assistant" and b'tool_use"' in raw)
+                    or (calls and b'"tool_use_id"' in raw)):
+                fields = _PLAN_TOOL_FIELD if kind == "assistant" else _PLAN_RESULT_ID
+                for match in fields.finditer(raw):
+                    if len(probes) > _PLAN_ROW_LIMIT * 8:
+                        break  # Over budget: finish the read without publishing it.
+                    start = match.end() if kind == "assistant" else match.start(1)
+                    pos = min(start, length - _PLAN_PROBE_BYTES)
+                    probes.append(offset + pos)
+                    signature.update(raw[pos:pos + _PLAN_PROBE_BYTES])
+            if not ((kind == "assistant" and _PLAN_TOOL_USE.search(raw))
+                    or _possible_plan_receipt(raw, calls)):
+                continue
+        row = json.loads(raw)
+        if not isinstance(row, dict) or row.get("uuid") != uid:
+            raise ValueError("plan row changed")
+        message = _plan_message(session_id, uid, row, calls)
+        if message is None:
+            continue
+        (offsets if kind == "assistant" else receipts).add(offset)
+        messages.append(message)
+        for block in message.message["content"]:
+            if _claude_history_tool_use_block(block) and isinstance(block.get("id"), str):
+                calls.add(block["id"])
+            elif _claude_history_tool_result_block(block):
+                calls.discard(block["tool_use_id"])
+    if prefix and prefix.end == end:
+        return messages, prefix
+    return messages, _PlanScan(snapshot, end, len(ordered_ids), ordered_ids[-1] if ordered_ids else "",
+                               frozenset(offsets), frozenset(receipts), probes.tobytes(), signature.digest())
 
 
 def _plan_message(session_id: str, uid: str, row: dict[str, Any],
@@ -3361,7 +3582,8 @@ def _plan_message(session_id: str, uid: str, row: dict[str, Any],
             (block.get("type") in {"tool_use", "server_tool_use"}
              and str(block.get("name") or "").lower() in PLAN_TOOLS)
             or (_claude_history_tool_result_block(block)
-                and block.get("tool_use_id") in calls))
+                and isinstance(block.get("tool_use_id"), str)
+                and block["tool_use_id"] in calls))
     ]
     if not kept:
         return None
@@ -3388,81 +3610,44 @@ def transcript_plan_messages(
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
 ) -> list[SimpleNamespace] | None:
-    """Read only the active chain's plan rows, never the whole conversation.
-
-    A plan refresh runs whenever a session is opened or mirrored. Most of a long
-    transcript is image and tool payload the plan projection ignores, so rows are
-    classified one at a time and only that verdict is remembered. A refresh reads
-    the plan rows themselves and records it has not classified yet.
-    """
+    """Read plan calls and their receipts without retaining the conversation."""
     if not _SAFE_SESSION_ID.fullmatch(session_id):
         return None
+    try:
+        snapshot = HistorySourceFingerprint.capture(path)
+    except OSError:
+        return None
+    end = snapshot.size if snapshot_size is None else snapshot_size
+    if not 0 <= end <= snapshot.size:
+        return None
     indexed = _paged_chain_index(
-        path, index_store=index_store, snapshot_size=snapshot_size,
+        path, index_store=index_store, snapshot_size=end,
         max_record_bytes=max_record_bytes, include_uncompacted=True)
     if indexed is None:
         return None
     ordered_ids, rows, _ = indexed
-    calls: set[str] = set()
-    messages: list[SimpleNamespace] = []
     record_limit = max(1024, int(max_record_bytes))
+    with _plan_rows_lock:
+        cached = _plan_rows.get(path)
     try:
-        snapshot = HistorySourceFingerprint.capture(path)
-        with _plan_rows_lock:
-            cached = _plan_rows.get(path)
-        # An unchanged file or a verified append keeps earlier verdicts valid. A
-        # rewrite can reuse a row's offset and length, so it starts over.
-        known = {} if cached is None or not (
-            cached[0] == snapshot or (
-                cached[0].size < snapshot.size
-                and history_source_extends(cached[0], snapshot))) else cached[1]
-        fresh: dict[int, tuple[tuple[str, ...], bool]] = {}
-        with open(path, "rb") as source:
+        with open(path, "rb", buffering=0) as source:
             info = os.fstat(source.fileno())
             if (info.st_dev, info.st_ino) != (snapshot.device, snapshot.inode):
                 return None
-            for uid in ordered_ids:
-                metadata = rows[uid]
-                if metadata[0] not in {"user", "assistant"}:
-                    continue
-                offset, length = metadata[5], metadata[7]
-                if length > record_limit:
-                    return None
-                raw = None
-                entry = known.get(offset)
-                if entry is None:
-                    source.seek(offset)
-                    raw = source.read(length)
-                    ids = tuple({value.decode("ascii", "ignore")
-                                 for value in _PLAN_RESULT_ID.findall(raw)}
-                                ) if b"tool_use_id" in raw else ()
-                    entry = (ids, metadata[0] == "assistant"
-                             and _PLAN_TOOL_USE.search(raw) is not None)
-                if offset + length <= snapshot.size:
-                    fresh[offset] = entry
-                if not entry[1] and not calls.intersection(entry[0]):
-                    continue
-                if raw is None:
-                    source.seek(offset)
-                    raw = source.read(length)
-                row = json.loads(raw)
-                if not isinstance(row, dict) or row.get("uuid") != uid:
-                    return None
-                message = _plan_message(session_id, uid, row, calls)
-                if message is None:
-                    continue
-                messages.append(message)
-                for block in message.message["content"]:
-                    if (block.get("type") in {"tool_use", "server_tool_use"}
-                            and isinstance(block.get("id"), str)):
-                        calls.add(block["id"])
+            messages, fresh = _scan_plan_calls(
+                source, session_id, ordered_ids, rows, snapshot, end, record_limit, cached)
     except (OSError, ValueError):
         return None
     with _plan_rows_lock:
-        _plan_rows[path] = (snapshot, fresh)
-        _plan_rows.move_to_end(path)
-        while sum(len(entry[1]) for entry in _plan_rows.values()) > _PLAN_ROW_LIMIT:
-            _plan_rows.popitem(last=False)
+        # A single oversized entry must not evict unrelated sessions. Charge
+        # at least one slot even for transcripts with no plan tools.
+        _plan_rows.pop(path, None)
+        if fresh.weight <= _PLAN_ROW_LIMIT:
+            _plan_rows[path] = fresh
+            total = sum(entry.weight for entry in _plan_rows.values())
+            while total > _PLAN_ROW_LIMIT:
+                _, oldest = _plan_rows.popitem(last=False)
+                total -= oldest.weight
     return messages
 
 
