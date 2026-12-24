@@ -315,6 +315,39 @@ def test_plan_refresh_only_reclassifies_appended_calls(tmp_path, monkeypatch):
     assert len(second) == len(first) + 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", ["call", "receipt", "both"])
+async def test_plan_refresh_reclassifies_reappended_uuids(tmp_path, monkeypatch, replay):
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("track progress")
+    chat.tool("ExitPlanMode", {"plan": "# checklist"})
+    chat.tool("TaskCreate", {"subject": "check"}, toolUseResult={"task": {"id": "1"}})
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: path)
+
+    async def refresh():
+        async with machine._claude_plan_lock:
+            await machine._recover_claude_plan(SID, refresh=True)
+        return [step["status"] for step in machine._claude_plans.get(SID).steps]
+
+    assert await refresh() == ["pending"]
+    # The graph keeps the same UUID order but points to the last copy on disk.
+    call, receipt = chat.rows[-2:]
+    copies = {"call": [call], "receipt": [receipt], "both": [call, receipt]}
+    chat.tool("TaskUpdate", {"taskId": "1", "status": "completed"})
+    with chat.path.open("a") as out:
+        for row in copies[replay] + chat.rows[-2:]:
+            out.write(json.dumps(row) + "\n")
+
+    assert await refresh() == ["completed"]
+    assert await refresh() == ["completed"]  # unchanged source stamp
+    messages = stream.transcript_plan_messages(SID, **_read(path, machine._history_index))
+    assert [m.uuid for m in messages] == [row["uuid"] for row in chat.rows[1:]]
+
+
 @pytest.mark.parametrize("unrelated", ["image", "tool"])
 def test_unanswered_plan_skips_large_unrelated_rows_on_cold_warm_and_append(
         tmp_path, monkeypatch, unrelated):

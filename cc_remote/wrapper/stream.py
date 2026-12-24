@@ -3529,7 +3529,9 @@ def _scan_plan_calls(source, session_id, ordered_ids, rows, snapshot, end, recor
         kind, offset, length = metadata[0], metadata[5], metadata[7]
         if kind != "assistant" and not (kind == "user" and calls):
             continue
-        reuse = prefix is not None and index < prefix.count
+        # Re-emitting a UUID keeps its chain position but moves the indexed
+        # record. Only rows inside the scanned prefix have a cached decision.
+        reuse = prefix is not None and index < prefix.count and offset + length <= prefix.end
         if reuse and offset not in prefix.offsets and offset not in prefix.receipts:
             continue
         if length > record_limit or offset + length > end:
