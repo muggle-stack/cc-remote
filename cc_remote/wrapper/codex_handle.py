@@ -80,6 +80,7 @@ from cc_remote.wrapper.codex_sessions import (
     codex_web_search,
 )
 from cc_remote.wrapper.codex_provider_repair import (
+    CANONICAL_OPENAI_PROVIDER_ID,
     HTTP_COMPAT_PROVIDER_ID,
     canonical_thread_provider_is_restored,
     repair_http_provider_records,
@@ -2641,9 +2642,10 @@ class CodexHandle:
                     # of replacing it with the response's config-derived default.
                     authoritative = dict(res)
                     authoritative.pop("reasoningEffort", None)
-                self._apply_thread_settings(authoritative)
                 if http_only_fork:
-                    self.model_provider = "openai"
+                    # Some fork responses omit the provider entirely.
+                    self.model_provider = CANONICAL_OPENAI_PROVIDER_ID
+                self._apply_thread_settings(authoritative)
                 if resume_id and not fork and preserve_controls:
                     # Some generations echo config-derived defaults even when
                     # resume overrides were accepted. Keep the next turn pinned
@@ -5011,7 +5013,13 @@ class CodexHandle:
             provider = thread.get("modelProvider")
         if (isinstance(provider, str) and provider.strip() and len(provider) <= 256
                 and not any(ord(char) < 32 for char in provider)):
-            self.model_provider = provider.strip()
+            provider = provider.strip()
+            # The fork's transport alias is private to its app-server. Native
+            # settings notifications echo it after model/effort changes, but
+            # model/list runs in a separate process with the account's provider.
+            if self._http_provider_root_id is not None and provider == HTTP_COMPAT_PROVIDER_ID:
+                provider = CANONICAL_OPENAI_PROVIDER_ID
+            self.model_provider = provider
         cwd = settings.get("cwd")
         if (isinstance(cwd, str) and os.path.isabs(cwd)
                 and 0 < len(cwd) <= 4096):

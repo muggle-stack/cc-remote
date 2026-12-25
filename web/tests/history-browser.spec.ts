@@ -7062,6 +7062,55 @@ test("side chat scope service tier toggles only its fork and waits for the repor
   expect(relay.commands.some(c => c.type === "query" || c.type === "steer")).toBe(false);
 });
 
+test("side chat scope reports a rejected fast tier and keeps both speeds until confirmed", async ({ page, isMobile }) => {
+  if (!isMobile) await page.setViewportSize({ width: 1568, height: 900 });
+  const relay = await mockRightPanelRelay(page, { visible: true });
+  await page.goto("/");
+  const sid = "btw-layout-child";
+  const panel = page.locator(".btw-panel:visible");
+  if (!isMobile) await panel.getByRole("button", { name: "居中展开侧边对话", exact: true }).click();
+  const control = panel.getByRole("button", { name: /^速度：/ });
+  await expect(control).toBeEnabled();
+  relay.emit({ type: "fast", sid: "layout-parent", on: false });
+  relay.emit({ type: "fast", sid, on: false });
+  relay.emit({ type: "model", sid, model: "astra" });
+  relay.emit({ type: "models", engine: "codex", sid: "layout-parent", models: [{
+    id: "astra", display_name: "Astra", description: "", efforts: [],
+    service_tiers: [{ id: "priority", name: "Fast", description: "2x speed" }],
+  }] });
+  const chooseFast = async () => {
+    await control.click();
+    await page.getByRole("menuitemradio", { name: /快速/ }).click();
+  };
+  const commands = () => relay.commands.filter(c => c.type === "set_service_tier");
+  await expect(control).toHaveText("标准");
+  await chooseFast();
+  await expect.poll(() => commands().length).toBe(1);
+  expect(commands()[0]).toMatchObject({ sid, service_tier: "priority" });
+  const message = "未读取到当前模型的速度档位，请刷新模型列表后重试。";
+  relay.emit({ type: "error", sid, code: "internal", message, request_id: String(commands()[0].cmd_id) });
+  const feedback = panel.locator(".notice-bar");
+  await expect(feedback).toContainText(message);
+  await expect(feedback).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".header-feedback")).toHaveCount(0);
+  const dismiss = feedback.getByRole("button", { name: "关闭通知：档位读取失败" });
+  await dismiss.click();
+  await expect(feedback).toHaveCount(0);
+  await expect(control).toHaveText("标准");
+  await chooseFast();
+  await expect.poll(() => commands().length).toBe(2);
+  relay.emit({ type: "error", sid, code: "internal", message, request_id: String(commands()[1].cmd_id) });
+  relay.emit({ type: "fast", sid: "layout-parent", on: false });
+  await expect(feedback).toContainText(message);
+  await chooseFast();
+  await expect.poll(() => commands().length).toBe(3);
+  await expect(control).toHaveText("标准");
+  relay.emit({ type: "fast", sid, on: true, tier: "priority" });
+  await expect(control).toHaveText("快速");
+  await expect(feedback).toHaveCount(0);
+  await expect(page.locator(".composer .fast-chip")).toHaveText("标准");
+});
+
 test("destroyed BTW stays readable after refresh with disabled input and a working new-chat button", async ({ page }, testInfo) => {
   const relay = await mockRightPanelRelay(page, { visible: true, btwReadOnly: true });
   await page.goto("/");

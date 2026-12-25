@@ -4,6 +4,8 @@ import { createServer } from "vite";
 import { PROTOCOL_VERSION, type ServerEvent } from "../src/protocol.ts";
 import { modelsFor, effortsFor, type Catalog } from "../src/data.ts";
 import { compatibleNewChatEffort } from "../src/new-chat-selection.ts";
+import { commandProblemLabel, presentCommandProblem } from "../src/problem-presentation.ts";
+import { BTW_SPEED_NOTICE_ID, conversationNotices } from "../src/notice-presentation.ts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -66,6 +68,30 @@ assert.equal(newChatSpeed("fast", "sol", catalog), "priority");
 assert.equal(speedLabel("ultrafast"), "Ultrafast");
 assert.equal(speedLabel("priority"), "快速");
 assert.equal(speedLabel(null), "速度读取中");
+
+for (const [message, label] of [
+  ["未读取到当前模型的速度档位，请刷新模型列表后重试。", "档位读取失败"],
+  ["当前账号的所选模型不支持此速度档位，请重新选择。", "不支持该档位"],
+  ["模型或会话已变化，请重新选择速度。", "请重选速度"],
+  ["速度切换未完成，请重试。", "速度切换失败"],
+]) {
+  const detail = presentCommandProblem({ code: "internal", message });
+  assert.equal(detail, message);
+  assert.equal(commandProblemLabel(detail), label);
+  assert.notEqual(presentCommandProblem({ code: "busy", message }), message);
+  const unknown = presentCommandProblem({ code: "internal", message: message + " PRIVATE" });
+  assert.equal(unknown, "操作未完成，请稍后重试。");
+  assert.equal(commandProblemLabel(unknown), "操作未完成");
+}
+
+const speedNotice = {
+  v: PROTOCOL_VERSION, ts: 1, type: "notice", severity: "warning", category: "config",
+  notice_id: BTW_SPEED_NOTICE_ID, title: "PRIVATE", detail: "PRIVATE",
+} as const;
+for (const message of ["速度切换未完成，请重试。", "PRIVATE"]) {
+  const [notice] = conversationNotices([{ ...speedNotice, message }]);
+  assert.doesNotMatch(JSON.stringify(notice), /PRIVATE/);
+}
 
 const harness = await createServer({
   root: process.cwd(), appType: "custom", logLevel: "silent",
