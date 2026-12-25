@@ -709,6 +709,14 @@ def _finish_question(summary: dict[str, Any], event: dict[str, Any]) -> None:
             summary["truncated"] = True
 
 
+def has_public_summary(summary: object, append_to: object, delta: object) -> bool:
+    """Ignore lifecycle shells and unrelated delta channels in process clocks."""
+    return bool(
+        (isinstance(summary, str) and summary.strip())
+        or (append_to == "summary" and isinstance(delta, str) and delta.strip())
+    )
+
+
 def materialize_history_turns(
     events: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     *,
@@ -727,7 +735,7 @@ def materialize_history_turns(
     Claude may also include a bounded question index for in-session search.
     Native Codex App activity has no live app-server stream, so its current
     moving head may additionally carry bounded commentary and lifecycle
-    summaries. Large inputs, outputs, diffs and reasoning remain deferred.
+    summaries. Large inputs, outputs, diffs and completed history stay deferred.
     """
     turns: list[dict[str, Any]] = []
     for group in group_history_events(events):
@@ -1118,11 +1126,11 @@ def materialize_history_turns(
                 ):
                     touch_process(
                         f"tool:{tool_id}", event, terminal=True)
-            elif (include_live_detail and event_type == "process"
-                  and event.get("kind") != "reasoning"):
+            elif include_live_detail and event_type == "process":
                 item_id = event.get("item_id")
                 if isinstance(item_id, str):
                     block = live_processes.get(item_id)
+                    reasoning = event.get("kind") == "reasoning"
                     if block is None:
                         block = {
                             "kind": "process",
@@ -1137,22 +1145,21 @@ def materialize_history_turns(
                         }
                         live_processes[item_id] = block
                         live_blocks.append(block)
-                    for target, source in (
-                        ("summary", "summary"),
-                        ("progress", "progress"),
-                        ("server", "server"),
-                        ("tool", "tool"),
-                    ):
-                        value = short(event.get(source))
-                        if value is not None:
-                            block[target] = value
+                    if reasoning:
+                        snapshot = short(event.get("summary"))
+                        if snapshot and snapshot.strip():
+                            block["summary"] = snapshot
+                        if event.get("append_to") == "summary":
+                            block["summary"] = short(
+                                (block.get("summary") or "") + (short(event.get("delta")) or ""))
+                    else:
+                        for key in ("summary", "progress", "server", "tool", "command", "cwd"):
+                            value = short(event.get(key))
+                            if value is not None:
+                                block[key] = value
                     for key in ("exit_code", "duration_ms", "truncated"):
                         if event.get(key) is not None:
                             block[key] = event[key]
-                    for key in ("command", "cwd"):
-                        value = short(event.get(key))
-                        if value is not None:
-                            block[key] = value
                     if event.get("background") is True:
                         block["background"] = True
                     stamp = _event_ms(event.get("ts"))
@@ -1221,8 +1228,9 @@ def materialize_history_turns(
                     actionable_hook = kind == "hook" and status in {
                         "failed", "declined", "cancelled", "interrupted",
                     }
-                    visible = kind != "reasoning" and (
-                        kind != "hook" or actionable_hook)
+                    visible = (has_public_summary(
+                        event.get("summary"), event.get("append_to"), event.get("delta"),
+                    ) if kind == "reasoning" else kind != "hook" or actionable_hook)
                     touch_process(
                         f"process:{item_id}",
                         event,
@@ -1322,6 +1330,10 @@ def materialize_history_turns(
             )
             candidates: list[dict[str, Any]] = []
             for block in live_blocks:
+                if block.get("processKind") == "reasoning" and (
+                    done or not (block.get("summary") or "").strip()
+                ):
+                    continue
                 if block.get("tool") == "model_refusal_fallback":
                     continue
                 if (block.get("tool") == "image_generation"
@@ -2070,8 +2082,12 @@ class HistoryIndexStore:
             pass
 
     @staticmethod
-    def _cursor(before: str | None) -> str:
-        return before or ""
+    def _page_cursor(engine: str, before: str | None) -> str:
+        # Only the Codex page projection changed. Version its private cache
+        # key so old summary-only turns cannot appear as direct answers.
+        # Source-bound details, images and wire cursors remain unchanged.
+        cursor = before or ""
+        return f"summary-v1|{cursor}" if engine == "codex" else cursor
 
     def get_claude_compact_index(
         self,
@@ -2505,7 +2521,7 @@ class HistoryIndexStore:
     ) -> MaterializedHistoryPage | None:
         parameters = (
             session_id, engine, source.token,
-            self._cursor(before), int(limit),
+            self._page_cursor(engine, before), int(limit),
         )
         raw_sql = """
             SELECT payload_json FROM history_pages
@@ -2534,8 +2550,7 @@ class HistoryIndexStore:
                 WHERE session_id=? AND engine=? AND source_token=?
                   AND before_cursor=? AND page_limit=?
                 """,
-                (now, session_id, engine, source.token,
-                 self._cursor(before), int(limit)),
+                (now, *parameters),
             )
         try:
             raw_payload = row["payload_json"]
@@ -2569,7 +2584,7 @@ class HistoryIndexStore:
         """
         parameters = (
             session_id, engine, source.path, source.device,
-            source.inode, source.size, self._cursor(before), int(limit),
+            source.inode, source.size, self._page_cursor(engine, before), int(limit),
         )
         raw_sql = """
             SELECT payload_json, source_size, source_head_sha256,
@@ -2691,7 +2706,7 @@ class HistoryIndexStore:
                 (session_id, engine, source.token, source.path,
                  source.device, source.inode, source.size,
                  source.head_sha256, source.tail_sha256,
-                 self._cursor(before), int(limit), payload, len(payload), now, now),
+                 self._page_cursor(engine, before), int(limit), payload, len(payload), now, now),
             )
             # A changed source makes every older snapshot for this session
             # unreachable.  Delete it eagerly rather than waiting for global LRU.

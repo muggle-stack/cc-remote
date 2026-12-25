@@ -698,7 +698,7 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
     if (grouped && !content.trim()) return null;
     return (
       <ProcessDisclosure className="process-reasoning" unmountOnClose={grouped}
-        defaultOpen={!grouped && (engine === "claude" || engine === "antigravity")}
+        defaultOpen={engine === "codex" ? !text.done : !grouped && (engine === "claude" || engine === "antigravity")}
         openOverride={itemOpen?.(key)}
         onOpenChange={(open) => onItemOpenChange?.(key, open)}
         onInteractionStart={onInteractionStart}
@@ -922,10 +922,6 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const compact = grouped && supportsProcessStyle(engine);
   const groupedLive = grouped && !done && !foregroundPaused;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
-  // Codex does not expose its private chain of thought in official clients.
-  // Keep actionable commentary, plans, hook failures and tools, but suppress
-  // synthetic reasoning and successful hook plumbing so consecutive tool calls
-  // collapse into one useful group.
   // Keep answering in the native dialog. Show its read-only receipt at
   // the same position as the original message in the process.
   const projectedItems = presentableProcessBlocks(blocks, engine,
@@ -1323,11 +1319,12 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           const next = displayRows[rowIndex + 1];
           const task = compact && next?.kind === "item" && next.block.kind === "process"
             && next.block.processKind === "task" ? next.block : undefined;
-          const { label, icon, busy, outcome, thoughtCount } = dshActivitySummary(row.rows, processActive, engine, task);
+          const { label, icon, busy, outcome, thoughtCount, thinking } = dshActivitySummary(row.rows, processActive, engine, task);
           const key = activityKey(row);
           const singleThought = only?.kind === "item" && only.block.kind === "text"
             && only.block.channel === "thinking" ? only.block : null;
           return <ProcessDisclosure key={key} className="dsh-activity" unmountOnClose
+            defaultOpen={engine === "codex" && groupedLive && thinking}
             openOverride={itemOpen?.(key)}
             onOpenChange={next => onItemOpenChange?.(key, next)}
             onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
@@ -1335,7 +1332,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               <DshActivityLabel icon={icon} title={label} showChevron={engine === "dsh"}
                 status={busy ? "running" : undefined} />
               {outcome === "failed" ? <span className="dsh-activity-error">有错误</span> : <DshOutcome status={outcome} />}
-              {(engine === "claude" || engine === "antigravity") && icon !== "analysis" && thoughtCount > 0 &&
+              {compact && icon !== "analysis" && thoughtCount > 0 &&
                 <span className="claude-thought-count">
                   <Icon name="analysis" size={15} />{thoughtCount} 段思考
                 </span>}

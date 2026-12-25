@@ -222,6 +222,27 @@ async def test_native_archive_preserves_steers_and_unclipped_text(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_native_archive_public_summary_follows_its_own_steer(tmp_path):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    _write_native_history(rollout, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "First"}]},
+        {"id": "private", "type": "reasoning", "summary": ["   "], "content": ["PRIVATE"]},
+        {"id": "user-b", "type": "userMessage", "content": [{"type": "text", "text": "Second"}]},
+        {"id": "public", "type": "reasoning", "summary": ["Public summary"], "content": ["PRIVATE"]},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "After"},
+    ])
+    reader = CodexOfficialHistory(tool_result_max=1024)
+    try:
+        first, second = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+        assert first.processDetailState == "none"
+        assert second.processDetailState == "present" and second.detailReasons == ["process"]
+        assert "Public summary" not in second.model_dump_json() and "PRIVATE" not in str((first, second))
+    finally:
+        await reader.close()
+
+
+@pytest.mark.asyncio
 async def test_native_archive_keeps_task_receipts_between_complete_answers(tmp_path):
     rollout = tmp_path / "session.jsonl"
     rollout.write_bytes(b"{}\n")

@@ -39,6 +39,30 @@ def _feed(translator: CodexStreamTranslator, messages: list[dict]):
     return [event for message in messages for event in translator.feed(message)]
 
 
+def test_public_summary_stream_keeps_parts_and_closes_without_a_final_copy():
+    from cc_remote.wrapper.machine import WrapperMachine
+
+    translator = CodexStreamTranslator(8_000)
+    params = {"turnId": "turn-1", "itemId": "reason-1"}
+    events = _feed(translator, [
+        {"method": "item/reasoning/summaryPartAdded", "params": {**params, "summaryIndex": 0}},
+        {"method": "item/reasoning/textDelta", "params": {**params, "delta": "PRIVATE"}},
+        *({"method": "item/reasoning/summaryTextDelta",
+           "params": {**params, "summaryIndex": index, "delta": text}}
+          for index, text in [(0, "检查"), (0, "文件"), (1, "确认结果")]),
+        {"method": "item/completed", "params": {
+            **params, "item": {"id": "reason-1", "type": "reasoning", "summary": [],
+                               "content": ["PRIVATE"], "encryptedContent": "PRIVATE"},
+        }},
+    ])
+    visible = WrapperMachine._is_visible_codex_process_event
+    assert not visible(events[0])
+    assert visible(events[1])
+    assert "".join(e.delta or "" for e in events) == "检查文件\n\n确认结果"
+    assert events[-1].phase == "end" and events[-1].summary is None
+    assert "PRIVATE" not in str(events)
+
+
 def test_codex_agent_phase_and_public_reasoning_are_separate():
     translator = CodexStreamTranslator(8_000)
     events = _feed(translator, [

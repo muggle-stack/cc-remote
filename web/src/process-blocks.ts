@@ -93,13 +93,21 @@ export function processBlocks(blocks: Block[], includeQuestion?: (id: string) =>
 export function isCodexPresentationNoise(block: Block): boolean {
   if (block.kind === "text" && block.channel === "thinking") return true;
   if (block.kind !== "process") return false;
-  if (block.processKind === "reasoning") return true;
+  if (block.processKind === "reasoning") return typeof block.summary !== "string" || !block.summary.trim();
   if (block.processKind !== "hook") return false;
   // Successful/pending hooks are plumbing around useful tool activity. Keep
   // only actionable hook failures in Codex's public process projection.
   return !["failed", "declined", "cancelled", "interrupted"].includes(
     block.status,
   );
+}
+
+/** The timeline, process clock and history merge must agree about a
+ * summary-only turn, including the empty shell before its first delta. */
+export function isPresentableProcessBlock(block: Block): boolean {
+  if (isSyntheticReturnReceipt(block)) return false;
+  if (block.kind === "text") return block.channel === "commentary" && block.text.length > 0;
+  return !isCodexPresentationNoise(block);
 }
 
 const BROWSER_COMPLETE_PREFIX = "::browser-complete{title=";
@@ -142,6 +150,16 @@ export function presentableProcessBlocks(
   const visible: Block[] = [];
   for (const block of items) {
     if (isCodexPresentationNoise(block)) continue;
+    if (block.kind === "process" && block.processKind === "reasoning") {
+      // Render only the public summary via the existing thinking UI. Never
+      // forward private thinking blocks or generic process detail/output.
+      visible.push({
+        kind: "text", channel: "thinking", message_id: block.item_id,
+        text: block.summary!, done: block.done, background: block.background,
+        startedTs: block.startedTs, doneTs: block.terminalTs,
+      });
+      continue;
+    }
     const row = block.kind === "text" && block.channel === "commentary"
       ? presentBrowserCompletion(block) : block;
     if (row) visible.push(row);

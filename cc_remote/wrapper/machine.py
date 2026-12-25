@@ -279,6 +279,7 @@ from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint,
     MaterializedHistoryPage,
     MaterializedTurnDetail,
+    has_public_summary,
     history_image_from_events,
     history_source_extends,
     history_turn_id,
@@ -368,6 +369,7 @@ from cc_remote.wrapper.codex_stream import (
     codex_translate_history,
 )
 from cc_remote.wrapper.codex_history import (
+    CODEX_HEAD_CACHE_KIND,
     CODEX_NAVIGATION_CACHE_KIND,
     CodexHistoryCursorError,
     CodexHistoryInvalidResponse,
@@ -4684,7 +4686,7 @@ class WrapperMachine:
         if not isinstance(msg, ProcessEvent):
             return False
         if msg.kind == "reasoning":
-            return False
+            return has_public_summary(msg.summary, msg.append_to, msg.delta)
         if msg.kind != "hook":
             return True
         return msg.status in {
@@ -17967,7 +17969,7 @@ class WrapperMachine:
         if self._history_index is None:
             return None
         try:
-            saved = self._history_index.get_codex_readout(sid, "history-head-v1")
+            saved = self._history_index.get_codex_readout(sid, CODEX_HEAD_CACHE_KIND)
             if saved is None:
                 return None
             path = self._codex_rollout_for_wire(sid)
@@ -18004,7 +18006,7 @@ class WrapperMachine:
                 turn.timedTask = None
             head = CodexHistoryHead(disk, decoded_size, page)
             self._history_index.put_codex_readout(
-                sid, "history-head-v1", self._codex_head_key(page, current, changes),
+                sid, CODEX_HEAD_CACHE_KIND, self._codex_head_key(page, current, changes),
                 codex_history_head.dump_json(head),
             )
         except (OSError, ValueError, RuntimeError, sqlite3.Error):

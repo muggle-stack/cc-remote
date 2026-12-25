@@ -16086,6 +16086,20 @@ try {
   assert.match(declinedMarkup, /process-declined/);
   assert.match(declinedMarkup, /M18 6L6 18M6 6l12 12/);
 
+  const publicSummaryMarkup = renderToStaticMarkup(createElement(ProcessTimeline, {
+    engine: "codex", done: false, openOverride: true,
+    blocks: [
+      { kind: "text", message_id: "raw", channel: "thinking", text: "PRIVATE RAW", done: false },
+      { kind: "process", item_id: "shell", processKind: "reasoning", title: "PRIVATE SHELL",
+        phase: "start", status: "running", summary: "  ", detail: "PRIVATE DETAIL", done: false },
+      { kind: "process", item_id: "summary", processKind: "reasoning", title: "思考",
+        phase: "update", status: "running", summary: "检查文件路径", output: "PRIVATE OUTPUT",
+        detail: "PRIVATE CONTENT", done: false },
+    ],
+  }));
+  assert.match(publicSummaryMarkup, /检查文件路径/);
+  assert.doesNotMatch(publicSummaryMarkup, /PRIVATE/);
+
   const codexProcessMarkup = renderToStaticMarkup(createElement(ProcessTimeline, {
     engine: "codex", done: true,
     blocks: [
@@ -16093,7 +16107,7 @@ try {
         text: "private reasoning must stay hidden", done: true },
       { kind: "process", item_id: "reasoning-row", processKind: "reasoning",
         phase: "end", status: "succeeded", title: "思考",
-        summary: "synthetic reasoning row", done: true },
+        summary: "  ", detail: "synthetic reasoning row", done: true },
       { kind: "tool", message_id: "tool-a-message", tool_use_id: "tool-a",
         tool: "shell", input: { command: "pwd" }, done: true,
         result: { content: "/tmp", is_error: false } },

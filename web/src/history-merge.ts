@@ -8,7 +8,7 @@ import {
   type TurnDetailProjection,
 } from "./domain/conversation.ts";
 import { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
-import { generatedImageIdentity, generatedOutputImages, isCodexTaskReceipt } from "./process-blocks.ts";
+import { generatedImageIdentity, generatedOutputImages, isCodexTaskReceipt, isPresentableProcessBlock } from "./process-blocks.ts";
 import { codexTransportInterruption } from "./problem-presentation.ts";
 import { anchorClaudeReturnReceipts, compactReturnReceipt, isSyntheticReturnReceipt, restoreReturnReceipts } from "./agent-returns.ts";
 export { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
@@ -59,19 +59,6 @@ function isFinalTextBlock(
 
 type ProcessDetailState = NonNullable<Turn["processDetailState"]>;
 type TurnDetailReason = NonNullable<Turn["detailReasons"]>[number];
-
-function isPresentableProcessBlock(block: Block): boolean {
-  if (isSyntheticReturnReceipt(block)) return false;
-  if (block.kind === "tool") return true;
-  if (block.kind === "text") {
-    return block.channel === "commentary" && block.text.length > 0;
-  }
-  if (block.processKind === "reasoning") return false;
-  if (block.processKind !== "hook") return true;
-  return ["failed", "declined", "cancelled", "interrupted"].includes(
-    block.status,
-  );
-}
 
 function isLoadedDetailBlock(block: Block): boolean {
   return !isFinalTextBlock(block)
