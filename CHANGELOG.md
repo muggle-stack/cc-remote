@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.24
+
+- Reduce Wrapper memory use when opening long Claude sessions and restoring plans. Page through tool-heavy turns, recover repeated records and parallel results, and keep resumed agents in their original cards.
+- Show public Codex reasoning summaries in live and saved activity when available. Fix Fast selection after a model change in side chats opened from large sessions.
+- Sync reviewed background task warnings across browsers on the same Relay account. Clear unread indicators for visible replies when returning to idle DSH sessions.
+- Keep the composer in place during mobile home screen app restoration and exclude closing Chinese quotes from bold links.
+
+Wire protocol v106 is unchanged. See the [release notes](docs/releases/v6.0.24.md) for upgrade order and index rebuilding.
+
 ## v6.0.23
 
 - Antigravity now defaults to compact activity. Progress, reasoning and tool calls appear in order, with the final reply below. DSH shows clearer file reads and cancellation status.
