@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+
+# httpx imports its command line client (click, rich, pygments) from the package
+# root whenever those are installed. The Wrapper never runs it, and httpx already
+# treats the module being unavailable as normal.
+sys.modules.setdefault("httpx._main", None)
 
 from cc_remote.config import validate_wrapper_config, wrapper_config
 from cc_remote.log import logger
