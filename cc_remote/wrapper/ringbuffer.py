@@ -8,8 +8,9 @@ truncated.
 """
 from __future__ import annotations
 
+import zlib
 from collections import deque
-from typing import Optional
+from typing import Iterator, Optional
 
 from cc_remote.protocol import (
     Delta, ReplayStart, ReplayEnd, Snapshot, StateEvent, ToolResult, ToolUse, TurnUsage,
@@ -17,13 +18,41 @@ from cc_remote.protocol import (
 
 
 _CURRENT_TURN_DELTA_CHUNK_CHARS = 64 * 1024
+# The high-volume events. As objects they cost 2-5x their wire size in heap, so
+# the ring keeps the serialized frame and rebuilds the object for a replay.
+_PACKED_TYPES = frozenset({Delta, ToolUse, ToolResult})
+_COMPRESS_OVER_BYTES = 1024
+
+
+class _Packed:
+    __slots__ = ("cls", "data", "size")
+
+    def __init__(self, cls: type, data: bytes):
+        self.cls = cls
+        self.size = len(data)  # wire bytes, which is what the ring budget counts
+        self.data = zlib.compress(data, 1) if self.size > _COMPRESS_OVER_BYTES else data
+
+    def unpack(self):
+        data = self.data
+        if data[:1] != b"{":
+            data = zlib.decompress(data)
+        return self.cls.model_validate_json(data)
+
+
+def _unpack(item):
+    return item.unpack() if type(item) is _Packed else item
+
+
+def _class_of(item) -> type:
+    return item.cls if type(item) is _Packed else type(item)
 
 
 class RingBuffer:
     def __init__(self, max_events: int, max_bytes: int):
         self.max_events = max_events
         self.max_bytes = max_bytes
-        self._buf: deque[tuple[int, object]] = deque()
+        # (seq, wire bytes, event or _Packed)
+        self._items: deque[tuple[int, int, object]] = deque()
         self._bytes = 0
         self._logical_tail_seq = 0
         self._dropped_through_seq = 0
@@ -33,13 +62,23 @@ class RingBuffer:
     def _size(msg) -> int:
         return len(msg.model_dump_json().encode())  # type: ignore[attr-defined]
 
+    def _events(self, after: Optional[int] = None) -> Iterator[tuple[int, object]]:
+        for seq, _, item in self._items:
+            if after is None or seq > after:
+                yield seq, _unpack(item)
+
+    @property
+    def _buf(self) -> list[tuple[int, object]]:
+        return list(self._events())
+
     def append(self, msg) -> None:
         if isinstance(msg, TurnUsage):
             self._turn_usage.pop(msg.turn_id, None)
             self._turn_usage[msg.turn_id] = msg
             while len(self._turn_usage) > 8:
                 del self._turn_usage[next(iter(self._turn_usage))]
-        size = self._size(msg)
+        data = msg.model_dump_json().encode()
+        size = len(data)
         seq = msg.seq  # type: ignore[attr-defined]
         self._logical_tail_seq = max(self._logical_tail_seq, seq)
         if size > self.max_bytes:
@@ -57,13 +96,16 @@ class RingBuffer:
                 msg._claude_plan_input = None
             else:
                 msg._claude_task_id = None
-        self._buf.append((seq, msg))
+        item = msg
+        if type(msg) in _PACKED_TYPES:
+            item = _Packed(type(msg), data)
+        self._items.append((seq, size, item))
         self._bytes += size
-        while (len(self._buf) > self.max_events or self._bytes > self.max_bytes) and len(self._buf) > 1:
-            dropped_seq, old = self._buf.popleft()
+        while (len(self._items) > self.max_events or self._bytes > self.max_bytes) and len(self._items) > 1:
+            dropped_seq, dropped_size, _ = self._items.popleft()
             self._dropped_through_seq = max(
                 self._dropped_through_seq, dropped_seq)
-            self._bytes -= self._size(old)
+            self._bytes -= dropped_size
 
     def resume_after(self, seq: int) -> None:
         """Continue a retired ring: everything up to ``seq`` lives elsewhere."""
@@ -72,7 +114,7 @@ class RingBuffer:
 
     @property
     def head_seq(self) -> int:
-        return self._buf[0][0] if self._buf else 0
+        return self._items[0][0] if self._items else 0
 
     def latest_turn_usage(self) -> list[TurnUsage]:
         return list(self._turn_usage.values())
@@ -99,7 +141,7 @@ class RingBuffer:
             frames: list = [ReplayStart(from_seq=head, to_seq=tail,
                                         truncated=truncated, rebuild=True,
                                         generation=generation)]
-            frames.extend(m for _, m in self._buf)
+            frames.extend(m for _, m in self._events())
             frames.append(ReplayEnd(turn_usage=self.latest_turn_usage(), to_seq=tail, truncated=truncated))
             return frames
 
@@ -119,7 +161,7 @@ class RingBuffer:
         # only hello(null) sends one, else the client re-hellos with the stale
         # cursor and loops.
         if last_seq > self.tail_seq:
-            have = list(self._buf)
+            have = list(self._events())
             from_seq = have[0][0] if have else 0
             to_seq = self.tail_seq
             truncated = self._dropped_through_seq > 0
@@ -130,9 +172,9 @@ class RingBuffer:
             frames.append(ReplayEnd(turn_usage=self.latest_turn_usage(), to_seq=to_seq, truncated=truncated))
             return frames
 
-        have = [(s, m) for s, m in self._buf if s > last_seq]
+        have = list(self._events(after=last_seq))
         # truncated if the requested last_seq+1 fell off the front of the buffer
-        truncated = ((self._buf and (last_seq + 1) < self.head_seq)
+        truncated = ((self._items and (last_seq + 1) < self.head_seq)
                      or self._has_gap_after(last_seq))
 
         if not have:
@@ -172,13 +214,12 @@ class RingBuffer:
         cursor = 0 if last_seq is None else last_seq
         effective_rebuild = rebuild or cursor > self.tail_seq
         if effective_rebuild:
-            retained = list(self._buf)
+            retained = list(self._events())
             truncated = self._dropped_through_seq > 0
         else:
-            retained = [(seq, message) for seq, message in self._buf
-                        if seq > cursor]
+            retained = list(self._events(after=cursor))
             truncated = (
-                (bool(self._buf) and cursor + 1 < self.head_seq)
+                (bool(self._items) and cursor + 1 < self.head_seq)
                 or self._has_gap_after(cursor)
             )
         compacted = self._compact_current_turn_suffix(retained)
@@ -290,13 +331,14 @@ class RingBuffer:
         boundary_seq: Optional[int] = None,
     ) -> list:
         """Bounded replay of only the latest in-flight turn for a fresh client."""
+        # Turn markers are never packed, so this scan decodes nothing.
         start = next(
-            (index for index in range(len(self._buf) - 1, -1, -1)
-             if getattr(self._buf[index][1], "type", None) in {
+            (index for index in range(len(self._items) - 1, -1, -1)
+             if getattr(self._items[index][2], "type", None) in {
                  "user_msg", "turn_steered",
              }
              and (message_id is None
-                  or getattr(self._buf[index][1], "msg_id", None) == message_id)),
+                  or getattr(self._items[index][2], "msg_id", None) == message_id)),
             None,
         )
         if start is None:
@@ -318,10 +360,7 @@ class RingBuffer:
                     # that suffix: canonical History may not yet contain the
                     # newest partial delta. The truncated envelope still tells
                     # Web to fetch the missing canonical prefix.
-                    retained = [
-                        (seq, message) for seq, message in self._buf
-                        if seq >= boundary_seq
-                    ]
+                    retained = list(self._events(after=boundary_seq - 1))
                     from_seq = (
                         retained[0][0] if retained else self.head_seq
                         or min(self.tail_seq, boundary_seq + 1)
@@ -351,7 +390,8 @@ class RingBuffer:
                     truncated=True, generation=generation),
                 ReplayEnd(turn_usage=self.latest_turn_usage(), to_seq=self.tail_seq, truncated=True),
             ]
-        have = list(self._buf)[start:]
+        have = [(seq, _unpack(item))
+                for seq, _, item in list(self._items)[start:]]
         if not have:
             return []
         truncated = self._dropped_through_seq >= have[0][0]
@@ -364,18 +404,19 @@ class RingBuffer:
         return frames
 
     def latest_state(self):
-        for _, m in reversed(self._buf):
-            if isinstance(m, StateEvent):
-                return m.state
+        for _, _, item in reversed(self._items):
+            if issubclass(_class_of(item), StateEvent):
+                return _unpack(item).state
         return None
 
     def latest_tail_text(self) -> str:
         parts: list[str] = []
         total = 0
-        for _, m in reversed(self._buf):
-            if m.type == "delta":  # type: ignore[attr-defined]
-                parts.append(m.text)  # type: ignore[attr-defined]
-                total += len(m.text)  # type: ignore[attr-defined]
+        for _, _, item in reversed(self._items):
+            if _class_of(item) is Delta:
+                text = _unpack(item).text
+                parts.append(text)
+                total += len(text)
                 if total > 500:
                     break
         return "".join(reversed(parts))[-500:]

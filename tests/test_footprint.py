@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import Query, SetModel, StateEvent, ToolUse
-from cc_remote.wrapper import footprint
+from cc_remote.protocol import (
+    Delta, Query, SetModel, StateEvent, ToolResult, ToolUse, UserMsg,
+)
+from cc_remote.wrapper import footprint, history_store
 from cc_remote.wrapper import machine as machine_module
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -350,3 +352,73 @@ def test_only_a_private_static_runtime_is_pruned(tmp_path, linked):
     assert (runtime / "lib/libpython3.13.so.1.0").exists() is linked
     assert (runtime / "lib/tcl9.0/init.tcl").is_file()
     assert (runtime / "lib/python3.13/idlelib/a.py").is_file()
+
+
+def _mixed_events():
+    sid = "0" * 36
+    yield UserMsg(msg_id="user-1", prompt="看一下日志", seq=1, sid=sid)
+    yield StateEvent(state="running", seq=2, sid=sid)
+    yield Delta(message_id="msg-1", turn_id="user-1", text="好的，", seq=3, sid=sid)
+    yield ToolUse(tool_use_id="tool-1", message_id="msg-1", tool="Bash",
+                  input={"command": "ls", "n": [1, 2.5, None]}, seq=4, sid=sid)
+    yield ToolResult(tool_use_id="tool-1", content="行 output\n" * 2000,
+                     is_error=False, seq=5, sid=sid)
+    yield Delta(message_id="msg-2", turn_id="user-1", text="done", seq=6, sid=sid)
+
+
+def test_packed_ring_replays_the_same_frames_byte_for_byte():
+    events = list(_mixed_events())
+    sent = [event.model_dump_json() for event in events]
+    ring = RingBuffer(100, 1024 * 1024)
+    for event in events:
+        ring.append(event)
+
+    assert [m.model_dump_json() for _, m in ring._buf] == sent
+    replayed = ring.replay_from(0, cc_session_id="s", state="idle")[1:-1]
+    assert [m.model_dump_json() for m in replayed] == sent
+    assert [type(m) for m in replayed] == [type(m) for m in events]
+    current = ring.current_turn_replay(message_id="user-1")[1:-1]
+    assert [m.model_dump_json() for m in current] == sent
+    assert ring.latest_state() == "running"
+    assert ring.latest_tail_text() == "好的，done"
+
+
+def test_packed_ring_keeps_the_wire_byte_budget_and_shrinks_large_frames():
+    ring = RingBuffer(100, 40_000)
+    results = [ToolResult(tool_use_id=f"tool-{i}", content="x" * 15_000,
+                          is_error=False, seq=i) for i in range(1, 5)]
+    for result in results:
+        ring.append(result)
+
+    # Budget is counted on wire bytes, not on the compressed copy.
+    assert [seq for seq, _ in ring._buf] == [3, 4]
+    assert ring._bytes == sum(len(r.model_dump_json().encode()) for r in results[2:])
+    assert sum(len(item.data) for _, _, item in ring._items) < 2_000
+
+
+def test_history_payloads_are_stored_compressed_and_old_rows_still_read(tmp_path):
+    path = tmp_path / "history-index.sqlite3"
+    transcript = tmp_path / "s.jsonl"
+    transcript.write_text("{}\n")
+    source = history_store.HistorySourceFingerprint.capture(transcript)
+    store = history_store.HistoryIndexStore(tmp_path)
+    events = [{"type": "delta", "message_id": "m", "text": "重复的内容 " * 500}]
+    store.put_agent_detail("session", source, "run", events)
+
+    with sqlite3.connect(path) as db:
+        stored, size = db.execute(
+            "SELECT payload_json, payload_bytes FROM history_agent_details").fetchone()
+    assert stored[:1] == b"x" and len(stored) < size // 4
+    assert size == len(history_store._plain(stored))  # budgets count JSON bytes
+    assert store.get_agent_detail("session", source, "run") == tuple(events)
+
+    # A row written by the previous release is compressed once on upgrade.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE history_agent_details SET payload_json=?",
+                   (history_store._plain(stored),))
+        db.execute("PRAGMA user_version=72")
+    assert history_store.HistoryIndexStore(tmp_path).get_agent_detail(
+        "session", source, "run") == tuple(events)
+    with sqlite3.connect(path) as db:
+        assert db.execute(
+            "SELECT payload_json FROM history_agent_details").fetchone()[0][:1] == b"x"
