@@ -1,7 +1,8 @@
 import type { Block, Turn } from "./domain/conversation";
 import type { ResponseProcessSummary } from "./protocol";
 import { processReadingRow, resolveProcessItem } from "./reading-position.ts";
-import { useEffect, useEffectEvent, Component, useRef, type RefObject, type ReactNode } from "react";
+import { measureBottom } from "./scroll-follow.ts";
+import { useEffect, useEffectEvent, useLayoutEffect, Component, useRef, type RefObject, type ReactNode } from "react";
 
 // Bound speculative reads separately from the sliding detail cache. A page
 // may contain hundreds of wire groups but only one visible activity.
@@ -65,6 +66,57 @@ function scrollOwner(body: HTMLElement, full?: boolean) {
   return full ? body.closest<HTMLElement>(".thread,.agent-detail-scroll,.proc-inside,.btw-body") ?? body : body;
 }
 
+export type BeginProcessRead = () => ((resume?: boolean) => void) | undefined;
+
+// A manual expansion starts at the clicked header, even at the live tail.
+// Only folding a pinned header transfers it back to the top of the thread.
+export function useProcessFold(
+  open: boolean, sticky: boolean, live: boolean, onRead?: BeginProcessRead,
+  onRestore?: (section: HTMLElement) => void,
+) {
+  const pending = useRef<{
+    section: HTMLElement; owner: HTMLElement; top: number; tail: boolean;
+  } | null>(null);
+  const release = useRef<ReturnType<BeginProcessRead>>(undefined);
+
+  useLayoutEffect(() => () => release.current?.(false), []);
+  useLayoutEffect(() => {
+    const move = pending.current;
+    pending.current = null;
+    if (move && move.owner.contains(move.section)) {
+      const { owner, section, top, tail } = move;
+      if (tail) {
+        owner.scrollTop = owner.scrollHeight;
+      } else {
+        const delta = section.getBoundingClientRect().top - owner.getBoundingClientRect().top - top;
+        if (Math.abs(delta) > 0.5) owner.scrollTop += delta;
+      }
+      onRestore?.(section);
+    }
+    if (!open) {
+      // A short fold may clamp back to the tail. Never scroll past a
+      // longer answer or resume on an automatic collapse.
+      release.current?.(!!move && measureBottom(move.owner).atBottom);
+      release.current = undefined;
+    }
+  }, [open, onRestore]);
+
+  return (button: HTMLElement) => {
+    if (!sticky && !onRead) return;
+    const section = button.closest<HTMLElement>(".turn-process");
+    if (!section) return;
+    const owner = scrollOwner(section, true);
+    if (owner === section) return;
+    if (!open) release.current = onRead?.();
+    const top = section.getBoundingClientRect().top - owner.getBoundingClientRect().top;
+    const pinned = open && sticky && top < 0;
+    pending.current = {
+      section, owner, top: pinned ? 0 : top,
+      tail: pinned && live && measureBottom(owner).atBottom,
+    };
+  };
+}
+
 function readingAnchor(body: HTMLElement, full: boolean, switching: boolean) {
   // On a layout switch both snapshots use the outer scrollport, even if
   // one side also has a local scrollbar. Only one visible turn owns it.
@@ -105,7 +157,15 @@ export class ClaudePageContents extends Component<ContentsProps> {
     if (prev.full === this.props.full) {
       if (!prev.pages || (prev.pages.older === this.props.pages?.older
           && prev.pages.newer === this.props.pages?.newer)) return null;
-      if (prev.pages.automatic && body.scrollTop <= 1 && !prev.full && !body.querySelector("details[open]")) return null;
+      if (prev.pages.automatic) {
+        // While the header is still in view, filling the beginning of the
+        // process should not drag it up to keep the first partial row still.
+        const section = prev.full && body.closest(".turn-process");
+        const atStart = section
+          ? section.getBoundingClientRect().top >= scrollOwner(body, true).getBoundingClientRect().top - 1
+          : body.scrollTop <= 1;
+        if (atStart && !body.querySelector("details[open]")) return null;
+      }
     }
     return readingAnchor(body, !!prev.full, prev.full !== this.props.full) ?? null;
   }

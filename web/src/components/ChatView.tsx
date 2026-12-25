@@ -1852,7 +1852,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     syncScrollState(controller.pause(readScrollMetrics(el)));
   }, [syncScrollState]);
 
-  // Opening an inline step temporarily pauses following, without locking
+  // Opening a process or inline step pauses following, without locking
   // the thread against scrolling, pagination or a jump to the latest turn.
   const readProcessStep = useCallback(() => {
     const el = scrollRef.current;
@@ -1864,10 +1864,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     explicitLatestRef.current = null;
     readingPositionRef.current = null;
     syncScrollState(controller.pause(readScrollMetrics(el)));
-    return () => {
+    return (resume = true) => {
       if (readingStepRef.current !== token) return;
       readingStepRef.current = null;
-      if (el !== scrollRef.current || controller !== controllerRef.current
+      if (!resume || el !== scrollRef.current || controller !== controllerRef.current
           || renderedScrollScopeRef.current !== scrollScope || !visibleRef.current) return;
       // WebKit can deliver a scrollbar or accessibility scroll without a
       // preceding wheel/touch intent. Don't pull a reader back to the tail.
@@ -4451,6 +4451,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               // A live choice survives virtualization, but never pins the completed process.
               const liveDisclosure = grouped && !processDone;
               const outerKey = disclosureKey + (liveDisclosure ? "\u0000live-outer" : "\u0000outer");
+              // A visible reply can become progress again on the next tool.
+              // Use the same live owner as the spark until its turn ends.
+              const processing = activePhase === "process"
+                || (liveDisclosure && showWorking && activePhase === "answering");
               return (
               <ProcessTimeline blocks={blocks}
                 hasAnswer={segment ? segment.answers.length > 0 : narrative.answers.length > 0 || generatedImages.length > 0}
@@ -4463,7 +4467,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onOpenSession={onOpenSession ? (id) => { pauseOutputFollow(); onOpenSession(id); } : undefined}
                 done={processDone}
                 foregroundPaused={foregroundWaiting}
-                active={activePhase === "process" && (group
+                active={processing && (group
                   ? geminiRows?.at(-1) === group || hasActiveProcess(blocks)
                   : segment ? continuing : !lastContinuation)} engine={engine}
                 autoCollapseOnDone={!group || foregroundWaiting || showCompletionFooter}
@@ -4532,13 +4536,26 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onInteractionStart={beginProcessInteraction}
                 onInteractionEnd={endProcessInteraction}
                 onReadStep={readProcessStep}
-                onProcessRestore={() => {
+                onProcessRestore={(section) => {
                   // The process snapshot has already aligned the reader.
                   // Rebase before the virtual list compensates the same resize.
                   const el = scrollRef.current;
                   if (!el) return;
                   lastScrollTopRef.current = el.scrollTop;
                   if (readingPositionRef.current) rememberReadingPosition();
+                  if (!section) return;
+                  virtualizer.scrollOffset = el.scrollTop + momentumOffsetRef.current;
+                  // A press temporarily clears the paragraph anchor. Rebase
+                  // the fallback too, or gesture idle restores the pre-fold
+                  // turn offset. Don't supersede a page or selection anchor.
+                  const boundary = retainedMeasurementBoundaryRef.current;
+                  if (!boundary || boundary !== measurementBoundary) return;
+                  const row = section.closest("[data-turn-id]");
+                  if (!row) return;
+                  const anchorOffset = row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+                  const next = { ...boundary, turnId: t.id, anchorOffset };
+                  retainedMeasurementBoundaryRef.current = next;
+                  setMeasurementBoundary(next);
                 }}
                 openOverride={
                   processDisclosure(outerKey)

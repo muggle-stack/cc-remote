@@ -8656,10 +8656,15 @@ test(`compact live command holds the reader until it closes (${engine})`, async 
 });
 }
 
-async function liveCompactSteps(page: import("@playwright/test").Page, engine: "claude" | "dsh" = "claude") {
-  const relay = await mockRightPanelRelay(page, { engine, retained: false, historyReply: () => null });
+async function liveCompactSteps(page: import("@playwright/test").Page, engine: "claude" | "dsh" | "codex" = "claude", previous?: string) {
+  const relay = await mockRightPanelRelay(page, { engine, retained: false, ...(previous ? {
+    seedTurns: [{ id: "previous", prompt: "上轮检查", done: true, blocks: [
+      { kind: "text" as const, channel: "final" as const, message_id: "earlier", done: true, text: previous },
+    ] }],
+  } : { historyReply: () => null }) });
   await page.goto("/");
   await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  if (previous) await expect(page.locator('[data-turn-id="previous"]')).toBeVisible();
   const sid = "layout-parent", turn_id = "thought-transition";
   let seq = 0;
   const emit = (event: PanelRelayEvent) => relay.emit({ sid, turn_id, ...event, seq: ++seq });
@@ -8668,19 +8673,233 @@ async function liveCompactSteps(page: import("@playwright/test").Page, engine: "
   emit({ type: "state", state: "running" });
   const read = (n: number) => {
     const id = "read-" + n;
-    emit({ type: "tool_use", message_id: id, tool_use_id: id, tool: engine === "dsh" ? "read" : "Read",
-      input: { file_path: id + ".ts" } });
+    const tool = engine === "codex"
+      ? { tool: "shell", category: "command" as const, input: { command: "cat " + id + ".ts" } }
+      : { tool: engine === "dsh" ? "read" : "Read", input: { file_path: id + ".ts" } };
+    emit({ type: "tool_use", message_id: id, tool_use_id: id, ...tool });
     emit({ type: "tool_result", tool_use_id: id, content: "ok", is_error: false });
   };
-  const body = page.locator('[data-turn-id="thought-transition"] .claude-process-viewport');
+  const turn = page.locator('[data-turn-id="thought-transition"]');
+  const body = turn.locator(".claude-process-viewport");
   const think = () => {
     const thought = { channel: "thinking", message_id: "before-read" };
     emit({ ...thought, type: "assistant_msg_start" });
     emit({ ...thought, type: "delta", text: "检查下一组文件" });
     emit({ ...thought, type: "assistant_msg_end" });
   };
-  return { body, thread: page.locator(".thread").filter({ has: body }), read, think, emit };
+  return { turn, body, thread: page.locator(".thread").filter({ has: turn }), read, think, emit };
 }
+
+async function longCompactTurn(page: import("@playwright/test").Page, engine: "claude" | "codex" = "claude", count = 42) {
+  const { turn, thread, body, read, emit } = await liveCompactSteps(page, engine, "已完成上一轮。\n\n".repeat(40));
+  for (let i = 1; i <= count; ++i) read(i);
+  await expect(body.locator(".tool-h")).toHaveCount(count);
+  const say = (message_id: string, text: string, channel: "final" | "commentary" = "final") => {
+    emit({ type: "assistant_msg_start", message_id, channel });
+    emit({ type: "delta", message_id, channel, text });
+    emit({ type: "assistant_msg_end", message_id, channel });
+  };
+  const finish = () => {
+    emit({ type: "turn_end", result: { subtype: "success", duration_ms: 134000, is_error: false } });
+    emit({ type: "state", state: "idle" });
+  };
+  const head = turn.locator(".turn-process-head");
+  const controls = turn.locator(".turn-process-controls");
+  const y = (row: import("@playwright/test").Locator) => row.evaluate(el =>
+    el.getBoundingClientRect().top - el.closest(".thread")!.getBoundingClientRect().top);
+  // Sample through gesture idle. Checking only the first paint misses the
+  // delayed scroll-to-end, and checking only the final paint misses a flash.
+  const expectSteady = async (top: number) => {
+    const drift = await controls.evaluate(async (el, expected) => {
+      const view = el.closest(".thread")!;
+      const until = performance.now() + 400;
+      let max = 0;
+      do {
+        const y = el.getBoundingClientRect().top - view.getBoundingClientRect().top;
+        max = Math.max(max, Math.abs(y - expected));
+        await new Promise(requestAnimationFrame);
+      } while (performance.now() < until);
+      return max;
+    }, top);
+    expect(drift).toBeLessThan(2);
+  };
+  return { turn, thread, body, read, say, finish, controls, head, y, expectSteady };
+}
+
+test("Codex compact process opens downwards at the tail even after folding the last step", async ({ page, isMobile }) => {
+  const { thread, body, say, finish, controls, head, y, expectSteady } = await longCompactTurn(page, "codex", 78);
+  say("answer", "部署好了。\n\n本次只更新了前端。\n\n所有设备在线。");
+  finish();
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await waitForScrollIdle(page, thread);
+  const click = () => isMobile ? head.tap() : head.click();
+  const top = await y(controls);
+  expect(top).toBeGreaterThan(30);
+  for (let pass = 0; pass < 2; pass++) {
+    await expect(thread).toHaveAttribute("data-following-tail", "true");
+    await click();
+    await expect(head).toHaveAttribute("aria-expanded", "true");
+    await expectSteady(top);
+    await expect(body.locator(".tool-h").first()).toBeInViewport();
+    await expect(body.locator(".tool-h").last()).not.toBeInViewport();
+    await expect(thread).not.toHaveAttribute("data-following-tail");
+    if (pass === 0) {
+      await page.getByRole("button", { name: "滚动到底部" }).click();
+      await expect(body.locator(".tool-h").last()).toBeInViewport();
+      await waitForScrollIdle(page, thread);
+      expect(Math.abs(await y(controls))).toBeLessThan(2);
+    }
+    // Also close directly from the first step on the second pass.
+    await click();
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expectSteady(top);
+    await expect(thread).toHaveAttribute("data-following-tail", "true");
+  }
+});
+
+test("Claude compact process holds a non-sticky title through delayed detail and automatic paging", async ({ page }) => {
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    claude: { processStyle: "grouped", processHeight: "full", processSticky: false },
+  })), APPEARANCE_STORAGE_KEY);
+  const sid = "layout-parent", turn_id = "delayed";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [{
+    id: turn_id, prompt: "检查", done: true, detailLoaded: false, processDetailState: "present",
+    detailEventCount: 120, blocks: [{ kind: "text", message_id: "final", channel: "final", done: true, text: "完成。" }],
+  }] });
+  const event = { sid, turn_id, v: PROTOCOL_VERSION, ts: 1 };
+  const send = (older: boolean) => relay.emit({
+    type: "turn_detail", sid, session_id: sid, turn_id, revision: "layout-history", authoritative: true,
+    has_more: !older, ...(older ? { before: "older" } : { oldest_cursor: "older" }), events: [
+      { ...event, type: "user_msg", msg_id: turn_id, prompt: "检查" },
+      ...Array.from({ length: 30 }, (_, i) => {
+        const id = "call-" + (older ? i : i + 30);
+        return [
+          { ...event, type: "tool_use" as const, tool_use_id: id, message_id: id, tool: "Bash", input: { command: "echo " + id } },
+          { ...event, type: "tool_result" as const, tool_use_id: id, content: "ok", is_error: false },
+        ];
+      }).flat(),
+    ],
+  });
+  const reads = () => relay.commands.filter(c => c.type === "get_turn_detail").map(c => c.before ?? null);
+  await page.goto("/");
+  const head = page.locator(".turn-process-head");
+  await expect(head).toBeInViewport();
+  const y = () => head.evaluate(el => el.getBoundingClientRect().top);
+  const before = await y();
+  await head.press("Enter");
+  await expect.poll(reads).toEqual([null]);
+  await expect(page.getByText("正在读取过程…")).toBeVisible();
+  send(false);
+  await expect.poll(reads).toEqual([null, "older"]);
+  await expect(page.locator(".tool-h").first()).toContainText("call-30");
+  expect(Math.abs(await y() - before)).toBeLessThan(2);
+  send(true);
+  await expect(page.locator(".tool-h")).toHaveCount(60);
+  await waitForScrollIdle(page);
+  await expect(page.locator(".tool-h").first()).toContainText("call-0");
+  await expect(page.locator(".tool-h").first()).toBeInViewport();
+  expect(Math.abs(await y() - before)).toBeLessThan(2);
+});
+
+test("Claude compact process folds at the sticky title and reopens from the start", async ({ page }) => {
+  const { turn, thread, body, say, finish, controls, head, y, expectSteady } = await longCompactTurn(page);
+  say("answer", Array.from({ length: 42 }, (_, i) => `第 ${i + 1} 段，检查折叠后的阅读位置。`).join("\n\n"));
+  finish();
+  const first = turn.locator(".assistant-answer-segment p").first();
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await head.click();
+  const step = body.locator(".flow-line").nth(13);
+  await expect(step).toBeVisible();
+  // Exercise a changed process height on reopen.
+  await body.locator(".tool-h").first().click();
+  await expect(body.locator(".tool").first()).toHaveAttribute("open", "");
+  await waitForScrollIdle(page, thread);
+  await thread.dispatchEvent("wheel", { deltaY: -600 });
+  await thread.evaluate(el => {
+    const section = el.querySelector(".turn-process")!;
+    el.scrollTop += section.getBoundingClientRect().top - el.getBoundingClientRect().top + 610;
+  });
+  await expect(thread).not.toHaveAttribute("data-following-tail");
+  await waitForScrollIdle(page, thread);
+  expect(Math.abs(await y(controls))).toBeLessThan(2);
+  await expect(step).toBeInViewport();
+  await head.click();
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expectSteady(0);
+  expect(await y(first)).toBeGreaterThan(await y(head));
+  await expect(first).toBeInViewport();
+  await head.click();
+  await expectSteady(0);
+  await expect(body.locator(".tool-h").first()).toBeInViewport();
+});
+
+test("Claude compact process folds at the live tail without losing progress or finishing early", async ({ page }) => {
+  const { turn, thread, body, say, read, finish, controls, head, y, expectSteady } = await longCompactTurn(page);
+  const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  say("progress", "检查启动参数，准备下一步。");
+  await expect(turn.locator(".assistant-answer-segment")).toBeVisible();
+  await expect.poll(gap).toBeLessThan(2);
+  await waitForScrollIdle(page, thread);
+  expect(Math.abs(await y(controls))).toBeLessThan(2);
+  await expect(head).toContainText("正在处理");
+  await head.click();
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(head).toContainText("正在处理");
+  expect(await y(controls)).toBeGreaterThan(30);
+  await expect(turn.getByText("检查启动参数，准备下一步。")).toBeInViewport();
+  await expect(turn.locator(".turn-working")).toBeInViewport();
+  await expect.poll(gap).toBeLessThan(2);
+  read(43);
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.getByText("检查启动参数，准备下一步。")).toBeInViewport();
+  const top = await y(controls);
+  await head.click();
+  await expect(body.locator(".tool-h")).toHaveCount(43);
+  read(44);
+  await expect(body.locator(".tool-h")).toHaveCount(44);
+  await expectSteady(top);
+  await expect(thread).not.toHaveAttribute("data-following-tail");
+  await thread.dispatchEvent("wheel", { deltaY: 3000 });
+  await thread.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(thread).toHaveAttribute("data-following-tail", "true");
+  read(45);
+  await expect(body.locator(".tool-h")).toHaveCount(45);
+  await expect.poll(gap).toBeLessThan(2);
+  await head.click();
+  say("answer", "检查已完成。");
+  finish();
+  await expect(head).toContainText("已处理 2m 14s");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".turn-working")).toHaveCount(0);
+  await expect(turn.getByText("检查已完成。")).toBeInViewport();
+});
+
+test("Claude compact process reopens from the title for a paused live reader", async ({ page }) => {
+  const { turn, thread, body, say, read, controls, head, y, expectSteady } = await longCompactTurn(page);
+  say("note-1", "已读完配置。", "commentary");
+  const step = body.locator(".flow-line").nth(15);
+  await waitForScrollIdle(page, thread);
+  await thread.dispatchEvent("wheel", { deltaY: -600 });
+  await step.evaluate(el => {
+    const view = el.closest(".thread")!;
+    view.scrollTop += el.getBoundingClientRect().top - view.getBoundingClientRect().top - 100;
+  });
+  await expect(thread).not.toHaveAttribute("data-following-tail");
+  await waitForScrollIdle(page, thread);
+  await head.click();
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".process-commentary")).toHaveText(["已读完配置。"]);
+  expect(await y(controls)).toBeGreaterThan(30);
+  read(43);
+  say("note-2", "正在验证。", "commentary");
+  await expect(turn.locator(".process-commentary")).toHaveText(["正在验证。"]);
+  await expect(turn.locator(".turn-working")).toBeInViewport();
+  const top = await y(controls);
+  await head.click();
+  await expectSteady(top);
+  await expect(body.locator(".tool-h").first()).toBeInViewport();
+  await expect(thread).not.toHaveAttribute("data-following-tail");
+});
 
 for (const engine of ["claude", "dsh"] as const) {
   test(`compact todo keeps raw data and thought independently clickable (${engine})`, async ({ page }) => {
@@ -26623,6 +26842,7 @@ test("Claude fresh query waits for live output without flashing a history detail
 });
 
 test("turn regressions Claude active detail stays segmented after AskUser and a task return", async ({ page }) => {
+  await useClassicProcess(page, "claude");
   const fixture = JSON.parse(readFileSync("tests/fixtures/claude-responses.json", "utf8"));
   const sid = "active-detail", root = fixture.summary.id;
   const relay = await mockRightPanelRelay(page, { engine: "claude", parentSid: sid,
@@ -26698,6 +26918,7 @@ test("turn regressions Claude active detail stays segmented after AskUser and a 
 
 for (const firstHeader of [0, 1, 2, 3, 4]) {
 test(`turn regressions Claude cold history keeps response headers through expand collapse and reload (${firstHeader})`, async ({ page }) => {
+  await useClassicProcess(page, "claude");
   const fixture = JSON.parse(readFileSync("tests/fixtures/claude-responses.json", "utf8"));
   const sid = "response-history";
   const relay = await mockRightPanelRelay(page, { engine: "claude", parentSid: sid,

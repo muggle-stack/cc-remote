@@ -15,9 +15,10 @@
   max-height:none; overflow:visible; mask-image:none;
 }
 .dsh-process[data-sticky-process] .process-timeline :is(summary,button) { scroll-margin-block-start:56px }
-.dsh-process[data-sticky-process] > .turn-process-controls {
+.dsh-process[data-sticky-process] > .turn-process-controls { padding-top:6px }
+.dsh-process.open[data-sticky-process] > .turn-process-controls {
   position:sticky; top:0; z-index:3;
-  background:var(--demo-bg,var(--bg)); padding-top:6px;
+  background:var(--demo-bg,var(--bg));
 }
 .work-thread-shell .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--raised) }
 :is(.btw-panel:not(.dsh-sidechat),.agent-detail-panel) .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--surface) }

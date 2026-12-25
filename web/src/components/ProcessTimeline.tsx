@@ -29,7 +29,7 @@ import { processSteps, stepSummary, type ProcessStep } from "../process-steps";
 import "./DshActivity.css";
 import { AgentSettingsLabel } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
-import type { ProcessPages, ViewportPages } from "../claude-process-pages";
+import { useProcessFold, type BeginProcessRead, type ProcessPages, type ViewportPages } from "../claude-process-pages";
 import { MessageBlock } from "./MessageBlock";
 import { PreviewAuthorizationPrompt } from "./PreviewAuthorizationPrompt";
 import { HistoryUserImage } from "./HistoryUserImage";
@@ -717,8 +717,8 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
       </ProcessDisclosure>
     );
   }
-  return <div className="process-commentary"><MessageBlock text={text.text}
-    done={text.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
+  return <div className="process-commentary" data-process-item={grouped ? "commentary:" + text.message_id : undefined}>
+    <MessageBlock text={text.text} done={text.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
     onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
     onPreviewImage={onPreviewImage} /></div>;
 }
@@ -858,7 +858,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
   autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onReadStep, onProcessRestore, onOpenAgent }: {
-  onProcessRestore?: () => void;
+  onProcessRestore?: (section?: HTMLElement) => void;
   blocks: Block[];
   lastCommentary?: string | null;
   questionSummaries?: ClaudeQuestionSummary[] | null;
@@ -921,7 +921,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onItemOpenChange?: (key: string, open: boolean) => void;
   onInteractionStart?: () => number;
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
-  onReadStep?: () => (() => void) | undefined;
+  onReadStep?: BeginProcessRead;
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
   const { grouped, keepReplies, full, sticky } = useProcessAppearance(engine);
@@ -974,6 +974,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const [uncontrolledOpen, setUncontrolledOpen] = useState(!collapseReady);
   const [autoCollapsed, setAutoCollapsed] = useState(false);
   const open = openOverride ?? uncontrolledOpen;
+  const captureFold = useProcessFold(open, sticky, groupedLive, grouped ? onReadStep : undefined, onProcessRestore);
   const [localDetailError, setLocalDetailError] = useState<string | null>(null);
   const [failedPage, setFailedPage] = useState<string>();
   useEffect(() => {
@@ -1079,12 +1080,12 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const liveTodo = groupedLive ? timelineItems.findLast(
     (block): block is ToolBlock => block.kind === "tool" && isActivityTodo(block),
   ) : undefined;
-  // Avoid a blank result after an interruption. Never read cold details just
-  // to populate a collapsed preview, or carry text across continuations.
-  const fallback = !open && compact && done && !hasAnswer
+  // Preserve the latest progress when a live reply moves back into the
+  // timeline. Never duplicate an answer or fetch cold details for a preview.
+  const fallback = !open && !hasAnswer && ((compact && done) || groupedLive)
     ? timelineItems.findLast((block): block is TextBlock => block.kind === "text"
       && block.channel === "commentary" && block.text.trim().length > 0)
-      ?? (lastCommentary ? { kind: "text", channel: "commentary", done: true,
+      ?? (done && lastCommentary ? { kind: "text", channel: "commentary", done: true,
         message_id: "progress-preview", text: lastCommentary } satisfies TextBlock : undefined)
     : undefined;
   const keptReplies = !open && keepReplies
@@ -1195,7 +1196,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   );
   return (
     <section data-process-detail-root data-process-detail-key={detailAnchorKey} data-process-engine={engine}
-      data-full-process={full || undefined} data-sticky-process={sticky && open || undefined}
+      data-full-process={full || undefined} data-sticky-process={sticky || undefined}
       data-process-auto-collapsed={!open && autoCollapsed || undefined}
       className={`turn-process${grouped ? " dsh-process" : ""}${compact && engine === "codex" ? " codex-process" : ""}${open ? " open" : ""}`}>
       <div className={"turn-process-controls" + (classic ? " traditional-head" : "")}>
@@ -1209,6 +1210,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               event.preventDefault();
               return;
             }
+            captureFold(event.currentTarget);
             toggle();
           }}>
           {terminalOutcome && !compactInterrupted && <span className={`turn-process-state ${terminalOutcome}`}>

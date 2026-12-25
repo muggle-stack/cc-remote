@@ -29,7 +29,7 @@ export interface ReadingPosition extends ReadingBlock {
 // The sticky button moves relative to the content as the reader scrolls.
 // Treating that motion as a reflow would undo the user's scroll.
 const READING_BLOCKS = ":is(.prose :is(p,li,pre,table,h1,h2,h3,h4,h5,h6),.mermaid-block,.generated-output,"
-  + ".message-image-frame,.user-bubble,.turn-process-head:not([data-sticky-process] *),.claude-process-viewport)"
+  + ".message-image-frame,.user-bubble,.turn-process-head:not(.open[data-sticky-process] *),.claude-process-viewport)"
   + ":not(.claude-process-viewport *)";
 
 /** A batch can acquire a new first tool at a page boundary. Anchor the
@@ -37,7 +37,7 @@ const READING_BLOCKS = ":is(.prose :is(p,li,pre,table,h1,h2,h3,h4,h5,h6),.mermai
 export function processReadingRow(body: HTMLElement, top: number) {
   const rows = body.firstElementChild?.children;
   if (!rows?.length) return;
-  const sticky = body.closest("[data-sticky-process]")?.querySelector(".turn-process-controls");
+  const sticky = body.closest(".open[data-sticky-process]")?.querySelector(".turn-process-controls");
   if (sticky) top = Math.max(top, sticky.getBoundingClientRect().bottom);
   let lo = 0, hi = rows.length - 1;
   while (lo < hi) {
