@@ -61,6 +61,8 @@ export interface TextBlock {
 
 export interface ToolBlock {
   kind: "tool";
+  /** Tool header clock only. Not used for continuation or lifecycle ownership. */
+  activityTs?: number;
   message_id: string;
   tool_use_id: string;
   tool: string;

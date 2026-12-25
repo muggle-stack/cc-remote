@@ -9,6 +9,7 @@ export function supportsProcessStyle(engine?: string): engine is "claude" | "cod
   return supportsQuestionHistory(engine) || engine === "antigravity";
 }
 export type ProcessStyle = "classic" | "grouped";
+export type ProcessHeight = "limited" | "full";
 export type SessionLayout = "comfortable" | "compact";
 export interface AppearanceColors { accent: string; background: string; foreground: string }
 export interface AppearanceLook extends Partial<AppearanceColors> {
@@ -22,7 +23,15 @@ export interface EngineAppearance {
   sessionLayout?: SessionLayout;
   keepReplies?: boolean;
   processStyle?: ProcessStyle;
+  processHeight?: ProcessHeight;
+  processSticky?: boolean;
   questionHeader?: boolean;
+}
+export function resolveProcessLayout(preference?: EngineAppearance) {
+  return {
+    processHeight: preference?.processHeight ?? "full",
+    processSticky: preference?.processSticky ?? true,
+  };
 }
 export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance>> & {
   snowEffect?: boolean;
@@ -31,6 +40,8 @@ export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance
 export type AppearanceChange = { mode: AppearanceMode }
   | { keepReplies: boolean }
   | { processStyle: ProcessStyle }
+  | { processHeight: ProcessHeight }
+  | { processSticky: boolean }
   | { questionHeader: boolean }
   | { sessionLayout: SessionLayout }
   | { snowEffect: boolean }
@@ -117,6 +128,8 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
     if (supportsProcessStyle(engine) && (raw.processStyle === "classic" || raw.processStyle === "grouped")) {
       next[engine].processStyle = raw.processStyle;
     }
+    if (raw.processHeight === "limited" || raw.processHeight === "full") next[engine].processHeight = raw.processHeight;
+    if (typeof raw.processSticky === "boolean") next[engine].processSticky = raw.processSticky;
     if (engine === "dsh" && typeof raw.keepReplies === "boolean") next[engine].keepReplies = raw.keepReplies;
   }
   return next;
@@ -135,6 +148,8 @@ export function saveAppearanceChange(storage: Pick<Storage, "getItem" | "setItem
     const edited: EngineAppearance = "mode" in change ? { ...previous, mode: change.mode }
       : "questionHeader" in change ? { ...previous, questionHeader: change.questionHeader }
       : "processStyle" in change ? { ...previous, processStyle: change.processStyle }
+      : "processHeight" in change ? { ...previous, processHeight: change.processHeight }
+      : "processSticky" in change ? { ...previous, processSticky: change.processSticky }
       : "keepReplies" in change ? { ...previous, keepReplies: change.keepReplies }
       : "sessionLayout" in change ? { ...previous, sessionLayout: change.sessionLayout }
       : { ...previous, [change.target]: sanitizeLook("replace" in change ? change.replace

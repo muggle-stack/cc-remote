@@ -1,3 +1,5 @@
+.proc-choice + .proc-height { margin-top:12px }
+.proc-height .proc-choice h3 { font-weight:500; font-size:14px }
 .proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .qa-badge { font-size:12px }
 .proc-inside .traditional-head.turn-process-controls:has(.qa-badge) .turn-process-head { padding-right:5px }
 @container demo (max-width:258px) {
@@ -42,7 +44,6 @@
 .proc-inside .qa-step .qa-step-preview { font-size:12px }
 .proc-inside .qa-step .qa-excerpt { font-size:12.5px; padding:7px 11px; margin:6px 0 4px 14px }
 .proc-inside .qa-excerpt li,.proc-inside .qa-reply b { font-size:12px }
-.proc-inside .claude-thought-count { font-size:11px }
 .proc-inside .dsh-activity-icon,.proc-inside .qa-step-icon { width:16px; height:16px }
 .proc-inside .dsh-activity-icon svg,.proc-inside .qa-step-icon svg { width:14px; height:14px }
 .proc-inside .proc-result { font-size:13px; line-height:1.65; margin:8px 0 0 }

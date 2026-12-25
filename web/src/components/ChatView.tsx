@@ -406,7 +406,7 @@ type HistoryPageLoadResult = boolean | HistoryPageLoadAcceptance;
 // A cursor counts as scroll room even on a short page. At a real edge,
 // let the browser scroll the thread and track its reading position.
 function scrollsWithinActivity(target: EventTarget | null, deltaY: number): boolean {
-  const selector = ".dsh-command-output, .claude-process-viewport, "
+  const selector = ".dsh-command-output, .claude-process-viewport:not([data-full]), "
     + ".codex-process .codex-patch, .claude-process-viewport .tool-pre";
   let body = target instanceof Element ? target.closest(selector) : null;
   while (body) {
@@ -1768,7 +1768,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [canFollowLiveTail, maintainFollowedLiveTail, observeScrollLayout, pauseNativeScroll, scrollScope]);
+  }, [canFollowLiveTail, hasHistoryViewport, maintainFollowedLiveTail, observeScrollLayout, pauseNativeScroll, scrollScope]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -1840,7 +1840,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     };
   }, [
     maintainFollowedLiveTail, observeScrollLayout, restoreRetainedMeasurementBoundary,
-    scrollScope, shouldRetainReadingBoundary, virtualizer,
+    hasHistoryViewport, scrollScope, shouldRetainReadingBoundary, virtualizer,
   ]);
 
   const readingStepRef = useRef<symbol | null>(null);
@@ -1859,6 +1859,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const controller = controllerRef.current;
     if (!el || !controller?.isFollowing() || shouldRetainReadingBoundary()) return;
     const token = Symbol();
+    const priorTop = el.scrollTop;
     readingStepRef.current = token;
     explicitLatestRef.current = null;
     readingPositionRef.current = null;
@@ -1868,6 +1869,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       readingStepRef.current = null;
       if (el !== scrollRef.current || controller !== controllerRef.current
           || renderedScrollScopeRef.current !== scrollScope || !visibleRef.current) return;
+      // WebKit can deliver a scrollbar or accessibility scroll without a
+      // preceding wheel/touch intent. Don't pull a reader back to the tail.
+      if (el.scrollTop < priorTop - 1 && !isAtLatestEdge(readScrollMetrics(el))) return;
       syncScrollState(controller.resume(readScrollMetrics(el)));
       maintainFollowedLiveTail();
     };
@@ -3106,7 +3110,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ]);
 
   const inProcessViewport = (target: EventTarget | null) =>
-    grouped && target instanceof Element && target.closest(".claude-process-viewport");
+    grouped && target instanceof Element && target.closest(".claude-process-viewport:not([data-full])");
 
   const onThreadPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     // Touchstart takes over the uncommitted archive shift. Pointerdown can
@@ -3250,8 +3254,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       || touchTransactionBoundaryRef.current?.movedAfterCapture === true;
     // A shrinking scroll range can move scrollTop backward during a touch
     // while the viewport is still at the physical bottom.
-    const clampedAtBottom = movingTowardHistory && controller.isFollowing()
-      && !textSelectionDragging && measureBottom(metrics).atBottom;
+    // A closing inline detail can shrink the range before its animation-frame
+    // callback resumes follow. A clamp at the physical tail is not a pan.
+    const clampedAtBottom = movingTowardHistory && !textSelectionDragging
+      && ((controller.isFollowing() && measureBottom(metrics).atBottom)
+        || (readingStepRef.current !== null && isAtLatestEdge(metrics)));
     const userDrivenScroll = movementDirection !== null && !clampedAtBottom && (
       textSelectionDragging
       || postTouchMomentum
@@ -4525,6 +4532,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 onInteractionStart={beginProcessInteraction}
                 onInteractionEnd={endProcessInteraction}
                 onReadStep={readProcessStep}
+                onProcessRestore={() => {
+                  // The process snapshot has already aligned the reader.
+                  // Rebase before the virtual list compensates the same resize.
+                  const el = scrollRef.current;
+                  if (!el) return;
+                  lastScrollTopRef.current = el.scrollTop;
+                  if (readingPositionRef.current) rememberReadingPosition();
+                }}
                 openOverride={
                   processDisclosure(outerKey)
                   ?? (!segment && (!group || group === earlierGeminiGroup)

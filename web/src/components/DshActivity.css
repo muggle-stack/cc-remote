@@ -10,6 +10,96 @@
 .dsh-process .process-timeline { padding:0; margin:0; border:0; gap:12px; }
 .dsh-process .process-commentary { padding:0; }
 .dsh-process .process-commentary .prose { font-size:inherit; line-height:1.75; }
+/* Full height gives the thread sole ownership of vertical scrolling. */
+.dsh-process[data-full-process] .claude-process-viewport[data-full] {
+  max-height:none; overflow:visible; mask-image:none;
+}
+.dsh-process[data-sticky-process] .process-timeline :is(summary,button) { scroll-margin-block-start:56px }
+.dsh-process[data-sticky-process] > .turn-process-controls {
+  position:sticky; top:0; z-index:3;
+  background:var(--demo-bg,var(--bg)); padding-top:6px;
+}
+.work-thread-shell .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--raised) }
+:is(.btw-panel:not(.dsh-sidechat),.agent-detail-panel) .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--surface) }
+.flow-count {
+  margin-left:auto; padding-left:5px; color:var(--dim); font-size:12px;
+  font-weight:400; font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.turn-process-controls:has(.qa-badge,.plan-progress-control) .flow-count,
+.proc-sample .flow-count { display:none }
+.flow-step {
+  --step-line:36px; --step-gutter:30px; --step-inset:17px;
+  min-width:0;
+}
+.flow-step + .flow-step { margin-top:-9px }
+.flow-heading {
+  display:flex; align-items:center; gap:9px; min-width:0;
+  min-height:var(--step-line); margin-block:7px 2px; color:var(--text);
+  font-size:14px; font-weight:var(--font-weight-500);
+}
+.flow-step:first-child .flow-heading { margin-top:0 }
+.flow-heading > span, .flow-batch, .flow-hint > span {
+  min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden;
+}
+.flow-heading svg { flex:none; color:var(--dim) }
+.flow-heading time { flex:none; margin-left:auto; font-size:12px; color:var(--dim); font-weight:400; font-variant-numeric:tabular-nums }
+.flow-step .flow-line.dsh-activity-body {
+  display:grid; grid-template-columns:var(--step-gutter) minmax(0,1fr);
+  align-items:start; column-gap:8px; position:relative;
+  padding:0; margin:0 0 0 var(--step-inset);
+}
+.flow-step:has(+ .flow-step > .flow-line:first-child) .flow-line::before {
+  content:""; position:absolute; left:calc(var(--step-gutter) / 2);
+  top:calc(var(--step-line) / 2 + 11px); bottom:calc(10px - var(--step-line) / 2);
+  width:1px; background:color-mix(in srgb,var(--dim) 30%,transparent);
+}
+.flow-index {
+  display:grid; place-content:center; height:var(--step-line); user-select:none;
+  color:var(--dim); font:12px var(--mono);
+}
+.flow-tools { min-width:0 }
+.flow-batch, .flow-line .tool .tool-h { min-height:var(--step-line); margin:0; padding:0 var(--thought-offset,0px) 0 0 }
+.flow-batch { font-size:14px; line-height:var(--step-line); color:color-mix(in srgb,var(--text) 65%,var(--dim)) }
+.flow-step .flow-line .tool-h { font-size:14px; color:color-mix(in srgb,var(--text) 58%,var(--dim)); gap:7px }
+.flow-step .flow-line .tool-h .dsh-activity-label { max-width:53%; flex-shrink:1; white-space:nowrap }
+.flow-step .flow-line .tool-h .dsh-row-summary { flex:1; font-size:13px; white-space:nowrap; color:var(--dim) }
+/* A PTC root gains a tree wrapper when the first child arrives. Only its
+ * nested tools keep the extra activity icon and indentation. */
+.flow-line:not([data-multi]) :is(.flow-tools,.dsh-tool-tree > .dsh-tool-node) > .tool > .tool-h .dsh-activity-icon { display:none }
+.flow-line:not([data-multi]) :is(.flow-tools,.dsh-tool-tree > .dsh-tool-node) > .tool > .tool-b { padding-left:1px }
+.flow-line[data-multi] .flow-tools > .tool { margin-left:5px }
+.flow-line .dsh-tool-children { padding-left:11px; margin:0 0 2px 6px }
+.flow-busy, .flow-hint { display:flex; align-items:center; flex:none; gap:6px; font-size:12px; font-weight:400 }
+.flow-busy { margin-left:auto; color:var(--accent-ink) }
+.flow-busy::before { content:""; width:6px; height:6px; background:currentColor; border-radius:50% }
+.flow-hint { color:var(--dim); min-height:27px; padding-bottom:3px }
+.flow-hint svg { flex:none }
+.flow-step[data-running] .flow-index,
+.flow-step .flow-line .tool-h:has(.flow-busy) :is(.dsh-activity-label,.dsh-row-summary) { color:var(--accent-ink) }
+/* Only the first row shares its right edge with the thought button.
+ * Its label and any raw-record button must reserve the same space. */
+.flow-line:has(> .process-reasoning) :is(.flow-batch,
+  :is(.flow-tools,.dsh-tool-tree > .dsh-tool-node:first-child) > .tool:first-child) {
+  --thought-offset:var(--thought-space,34px);
+}
+.flow-line > .process-reasoning { grid-column:2; min-width:0 }
+.flow-step .flow-line > .process-reasoning > summary {
+  position:absolute; right:0; top:0; width:32px; height:var(--step-line); justify-content:center; color:var(--faint);
+}
+.flow-line > .process-reasoning > summary :is(.dsh-activity-label,.dsh-row-summary) {
+  position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+}
+.flow-step .flow-line > .process-reasoning[open] > summary { color:var(--accent-ink) }
+.flow-line > .process-reasoning > .process-reasoning-body { padding:4px 0 10px }
+.dsh-process .process-timeline > .process-reasoning > summary { gap:7px; padding:4px 0; min-height:34px }
+@media(max-width:615px),(pointer:coarse) {
+  .flow-step { --step-line:44px; --step-gutter:24px; --step-inset:4px; --thought-space:44px }
+  .flow-step .flow-line.dsh-activity-body { column-gap:5px }
+  .flow-step + .flow-step { margin-top:-5px }
+  .flow-step .flow-line > .process-reasoning > summary { width:44px }
+  .flow-busy, .flow-count, .flow-heading time { font-size:11px }
+}
+@media(max-width:350px) { .flow-count { display:none } }
 /* Keep the header and final answer outside the bounded process.
  * The brighter part of the rail tracks the visible portion of long turns. */
 .claude-process-rail {
@@ -42,6 +132,14 @@
 .claude-process-rail[data-overflow] > .claude-process-viewport:is(
   [data-page-older]:not([data-scroll-up]), [data-page-newer]:not([data-scroll-down])
 ) { overscroll-behavior-y:contain; }
+.flow-latest {
+  display:none; position:absolute; bottom:10px; right:8px; z-index:1;
+  border:1px solid var(--border); border-radius:50%; width:34px; height:34px;
+  color:var(--text); background:var(--raised); box-shadow:0 2px 8px #0002;
+  cursor:pointer; place-content:center;
+}
+.claude-process-viewport[data-scroll-down] + .flow-latest { display:grid }
+@media (pointer:coarse) { .flow-latest { width:42px; height:42px } }
 .claude-process-viewport::-webkit-scrollbar { display:none; }
 .claude-process-viewport:focus-visible { outline:1px solid var(--accent-line); outline-offset:2px; }
 .claude-process-viewport[data-scroll-up] { --fade-top:16px; }
@@ -54,9 +152,6 @@
 .claude-process-viewport .process-timeline > * { min-width:0; flex:none; }
 .claude-process-viewport .dsh-activity-body {
   margin-top:8px; padding-inline-start:7px;
-}
-.claude-process-viewport .dsh-activity > .process-reasoning-body {
-  padding:6px 0 6px 26px; color:var(--dim); font-size:14px; line-height:1.7;
 }
 .claude-process-viewport .dsh-process-row :is(.dsh-activity-label,.dsh-row-summary) {
   white-space:nowrap;
@@ -74,7 +169,7 @@
   .claude-process-viewport .dsh-activity-body { padding-inline-start:1px; }
 }
 .dsh-activity, .dsh-activity-body, .dsh-process-row { min-width:0; }
-.dsh-activity > summary, .dsh-process-row > summary, .dsh-process-row:not(details) {
+.dsh-process-row > summary, .dsh-process-row:not(details) {
   display:flex; align-items:center; gap:7px; width:fit-content; max-width:100%;
   min-height:24px; font-size:14px; line-height:24px; list-style:none;
   color:var(--dim); touch-action:pan-y; user-select:none; -webkit-user-select:none;
@@ -98,17 +193,13 @@
 .dsh-activity-icon { display:grid; width:19px; height:19px; flex:none; place-items:center; }
 .dsh-process .dsh-activity-icon svg { grid-area:1/1; margin:0; color:inherit; }
 .dsh-activity-icon svg + svg { opacity:0; }
-.claude-thought-count {
-  display:inline-flex; align-items:center; flex:none; gap:5px; margin-inline-start:4px;
-  font-size:12px; line-height:inherit; white-space:nowrap; color:var(--dim);
-}
 .dsh-process details[open] > summary > .dsh-activity-icon svg + svg { transform:rotate(180deg); }
 .dsh-process details[open] > summary > .dsh-activity-icon svg:first-child:not(:only-child) { opacity:0; }
 .dsh-process details[open] > summary > .dsh-activity-icon svg + svg { opacity:1; }
 .dsh-process details[open] > summary { color:color-mix(in srgb,var(--dim),var(--text) 40%); }
-.dsh-activity-body .process-reasoning[open] > summary .dsh-row-summary { display:none; }
+.dsh-process .process-reasoning[open] > summary .dsh-row-summary { display:none; }
 .dsh-activity-body .process-reasoning-body .prose { font-size:13.5px; line-height:1.65; color:var(--dim); }
-.dsh-activity-content, .dsh-activity-body .dsh-tool-tree {
+.dsh-activity-body .dsh-tool-tree {
   display:flex; flex-direction:column; gap:4px; min-width:0;
 }
 .dsh-activity-body .tool {
@@ -268,10 +359,11 @@
   .claude-process-viewport .dsh-process-row .dsh-row-body { padding-left:0; }
 }
 .dsh-todo-panel { position:relative; }
-.dsh-todo-panel[open] > .tool-h { padding-right:40px; }
+.dsh-todo-panel[open]:has(.tool-raw[data-icon-only]) > .tool-h { padding-right:calc(40px + var(--thought-offset,0px)); }
 .dsh-todo-panel .tool-raw[data-icon-only] { margin:0; }
 .dsh-todo-panel .tool-raw[data-icon-only] > summary {
-  position:absolute; top:0; right:0; display:grid; place-items:center; width:34px; height:24px;
+  position:absolute; top:0; right:var(--thought-offset,0px); display:grid; place-items:center;
+  width:34px; height:24px; min-height:var(--step-line,0px);
   padding:0; border:0; border-radius:var(--r-chip); outline-offset:-2px;
 }
 .dsh-todos {
@@ -317,7 +409,7 @@
   .dsh-activity-body .dsh-tool-panel > .tool-b { padding-left:0; }
   .dsh-activity-body .dsh-process-row:not(details) { min-height:40px; }
   .dsh-tool-panel .tool-raw > summary { padding:6px 12px; }
-  .dsh-activity > summary, .dsh-process-row > summary, .dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary,
+  .dsh-process-row > summary, .dsh-activity-body .tool-h, .dsh-activity-body .process-reasoning > summary,
   .dsh-process .turn-process-head { min-height:40px; width:100%; }
 }
 
@@ -343,7 +435,6 @@
 .codex-process .plan-progress-ring { color:var(--accent-ink); width:16px; height:16px }
 .codex-process .plan-progress-ring::before { inset:2px }
 .codex-process .plan-progress-ring > svg { display:none }
-.dsh-process .dsh-activity-body.solo-tool { padding:0 }
 .codex-task-result:not([open]) > summary .dsh-activity-label { white-space:nowrap }
 .codex-task-result .dsh-command-line { grid-template-columns:minmax(0,1fr) auto; gap:10px }
 .codex-task-result .dsh-command-line[data-status="failed"] {
@@ -359,8 +450,6 @@
 }
 .dsh-process .tool-b > div:has(> .tool-pre) + .codex-patch { border-radius:0 0 9px 9px }
 .codex-process .session-message-tool-status.sent > svg { display:none }
-.dsh-process .solo-tool > .dsh-tool-panel { margin:0 }
-.dsh-process .dsh-activity-body.solo-tool .tool-h { margin-left:0 }
 @media (max-width:670px) {
   .codex-process .turn-process-controls { margin-bottom:12px }
   .codex-process .turn-process-controls:is(:has(.qa-badge),:has(.plan-progress-control)) .turn-process-head { padding-right:7px }

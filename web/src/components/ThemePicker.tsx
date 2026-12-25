@@ -10,7 +10,7 @@ import { AppearanceFont } from "./AppearanceFont";
 import { AppearancePalette } from "./AppearancePalette";
 import { AppearanceSessionLayout } from "./AppearanceSessionLayout";
 import { supportsProcessStyle } from "../appearance";
-import { ClaudeProcessPreview } from "./ClaudeProcessPreview";
+import { ClaudeProcessPreview, ProcessHeightPicker } from "./ClaudeProcessPreview";
 import "./ThemePicker.css";
 
 export default function ThemePicker({ engine, appearance, onClose, returnFocusRef, boldText, onBoldText,
@@ -66,6 +66,9 @@ export default function ThemePicker({ engine, appearance, onClose, returnFocusRe
       {lowContrast && <p className="appearance-contrast" role="status">文字与背景较接近，建议拉开明暗差距，便于阅读。</p>}
       <AppearanceSessionLayout value={sessionLayout} onChange={selectSessionLayout} />
       {supportsProcessStyle(engine) && <ClaudeProcessPreview key={engine} engine={engine} appearance={appearance} />}
+      {engine === "dsh" && <section className="proc-look" aria-label="处理过程">
+        <ProcessHeightPicker appearance={appearance} />
+      </section>}
       <section className="appearance-reading-section" aria-label="输入框效果">
         <h3>输入框效果</h3>
         <button type="button" className="header-menu-item" role="switch" aria-label="雪景"

@@ -21,10 +21,11 @@ import type {
 } from "../domain/conversation";
 import { Icon } from "../icons";
 import {
-  groupDshActivity, dshActivitySummary, dshThinkingPreview, dshThinkingText, isActivityTodo, isDshContext, type TimelineRow,
+  groupDshActivity, dshThinkingPreview, dshThinkingText, isActivityTodo, isDshContext, type TimelineRow,
 } from "../dsh-activity";
 import { useProcessAppearance } from "../process-appearance";
-import { ActivityViewport, DshActivityBody, DshActivityLabel, DshOutcome, DshProcessLabel } from "./DshActivityLabel";
+import { ActivityViewport, DshActivityLabel, DshOutcome, DshProcessLabel } from "./DshActivityLabel";
+import { processSteps, stepSummary, type ProcessStep } from "../process-steps";
 import "./DshActivity.css";
 import { AgentSettingsLabel } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
@@ -139,8 +140,9 @@ function useProcessInteraction(
   };
 }
 
-function ProcessDisclosure({ className, summary, children, unmountOnClose, defaultOpen = false, openOverride,
+function ProcessDisclosure({ className, itemKey, summary, children, unmountOnClose, defaultOpen = false, openOverride,
   onOpenChange, onInteractionStart, onInteractionEnd }: {
+  itemKey?: string;
   className: string;
   summary: ReactNode;
   children: ReactNode;
@@ -160,7 +162,7 @@ function ProcessDisclosure({ className, summary, children, unmountOnClose, defau
     onOpenChange?.(next);
   };
   return (
-    <details className={className} open={open}>
+    <details className={className} data-process-item={itemKey} open={open}>
       <summary
         onPointerDown={(event) => {
           if (event.pointerType === "mouse" && event.button === 0) {
@@ -697,13 +699,14 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
     const content = engine === "dsh" ? dshThinkingText(text.text) : text.text;
     if (grouped && !content.trim()) return null;
     return (
-      <ProcessDisclosure className="process-reasoning" unmountOnClose={grouped}
+      <ProcessDisclosure className="process-reasoning" itemKey={key} unmountOnClose={grouped}
         defaultOpen={engine === "codex" ? !text.done : !grouped && (engine === "claude" || engine === "antigravity")}
         openOverride={itemOpen?.(key)}
         onOpenChange={(open) => onItemOpenChange?.(key, open)}
         onInteractionStart={onInteractionStart}
         onInteractionEnd={onInteractionEnd}
-        summary={grouped ? <DshActivityLabel icon="analysis" title="思考" showChevron={engine === "dsh"}
+        summary={grouped ? <DshActivityLabel icon="analysis" title={text.done ? "思考" : "正在思考"} showChevron={false}
+          status={text.done ? undefined : "running"}
           summary={engine === "dsh" ? dshThinkingPreview(content, text.done) : undefined} /> : <><Icon name="spark" size={14} />
           <span className="process-item-title">思考</span>
           <Icon name="chev" size={13} /></>}>
@@ -830,11 +833,13 @@ function SlowDetailHint() {
   return slow ? <div className="process-detail-loading" role="status">正在读取过程…</div> : null;
 }
 
-function ProcessRows({ grouped, live, children, pages, onReadStep }: {
+function ProcessRows({ grouped, live, children, pages, onReadStep, full, onRestore }: {
+  full?: boolean;
+  onRestore?: () => void;
   grouped: boolean; live: boolean; children: ReactNode; pages?: ViewportPages;
   onReadStep?: () => (() => void) | undefined;
 }) {
-  return grouped ? <ActivityViewport live={live} pages={pages} onReadStep={onReadStep}>{children}</ActivityViewport>
+  return grouped ? <ActivityViewport full={full} live={live} pages={pages} onReadStep={onReadStep} onRestore={onRestore}>{children}</ActivityViewport>
     : <div className="process-timeline">{children}</div>;
 }
 
@@ -852,7 +857,8 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   lastCommentary, questionSummaries, asyncCalls, questionTarget, onQuestionReveal,
   openOverride, onOpenChange, itemOpen, onItemOpenChange,
   autoCollapseOnDone = true, detailAnchorKey,
-  onInteractionStart, onInteractionEnd, onReadStep, onOpenAgent }: {
+  onInteractionStart, onInteractionEnd, onReadStep, onProcessRestore, onOpenAgent }: {
+  onProcessRestore?: () => void;
   blocks: Block[];
   lastCommentary?: string | null;
   questionSummaries?: ClaudeQuestionSummary[] | null;
@@ -918,7 +924,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onReadStep?: () => (() => void) | undefined;
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
-  const { grouped, keepReplies } = useProcessAppearance(engine);
+  const { grouped, keepReplies, full, sticky } = useProcessAppearance(engine);
   const compact = grouped && supportsProcessStyle(engine);
   const groupedLive = grouped && !done && !foregroundPaused;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
@@ -1052,50 +1058,23 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const showOuterDisclosure = timelineItems.length > 0 || questions.length > 0
     || hasDeferredOnly || waitingForContent || !!visibleDetailError
     || canLoadEarlier || canLoadNewer;
-  // Paging can evict the very first tool in an expanded run. At least
-  // one edge survives when a contiguous window slides in either direction.
-  // Retain only IDs from the last committed render, never tool payloads.
-  const priorEdges = useRef<{ scope: string; ids: Map<string, string> } | null>(null);
-  const openEdges = compact && done && (pages?.older || pages?.newer)
-    ? { scope: detailKey, ids: new Map<string, string>() } : null;
-  useLayoutEffect(() => { priorEdges.current = openEdges; });
   if (!inlinePlanBlock && !showOuterDisclosure && !compactInterrupted) return null;
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
   const displayRows = open ? displayTimelineRows(timelineItems, engine, grouped, questionCalls) : [];
   const classic = !grouped && (engine === "claude" || engine === "codex");
   const separateCount = classic && !!questions.length;
-  // Virtual remounts restore the reader's choice. Finishing a live turn and
-  // explicitly folding the process both start a fresh summary view.
-  const activityPrefix = groupedLive ? "activity:live:" : "activity:history:";
-  const toolKey = (tools: ToolBlock[]) => {
-    const first = tools[0].tool_use_id;
-    if (!compact || !done || !itemOpen) return first;
-    const isOpen = (id: string) => itemOpen(activityPrefix + "tool:" + id);
-    let key = tools.find(tool => isOpen(tool.tool_use_id))?.tool_use_id;
-    const previous = priorEdges.current;
-    if (!key && openEdges && previous?.scope === detailKey) {
-      for (const tool of tools) {
-        const anchor = previous.ids.get(tool.tool_use_id);
-        if (anchor && isOpen(anchor)) { key = anchor; break; }
-      }
-    }
-    if (openEdges && key) {
-      openEdges.ids.set(first, key);
-      openEdges.ids.set(tools[tools.length - 1].tool_use_id, key);
-    }
-    return key ?? first;
-  };
-  const activityKey = (row: Extract<typeof displayRows[number], { kind: "activity" }>) => {
-    if (compact && done && itemOpen) {
-      for (const part of row.rows) {
-        const key = part.kind === "tools" ? "tool:" + toolKey(part.tools)
-          : part.block.kind === "text" ? "thought:" + part.block.message_id : undefined;
-        if (key && itemOpen(activityPrefix + key)) return activityPrefix + key;
-      }
-    }
-    return activityPrefix + row.key;
-  };
+  // Step numbers continue across commentary, questions and compression.
+  let stepCount = 0;
+  let callCount = 0;
+  type FlowRow = TimelineRow | ProcessStep | { kind: "question"; entry: QuestionRecord };
+  const flow = displayRows.flatMap<FlowRow>(row => {
+    if (row.kind !== "activity") return [row];
+    const steps = processSteps(row.rows, engine, stepCount);
+    stepCount = steps.count;
+    for (const step of steps.rows) if (step.kind === "step") callCount += step.tools.length;
+    return steps.rows;
+  });
   // Previous to-do calls are snapshots, even while this turn is running.
   const liveTodo = groupedLive ? timelineItems.findLast(
     (block): block is ToolBlock => block.kind === "tool" && isActivityTodo(block),
@@ -1166,13 +1145,6 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
     setAutoCollapsed(false);
     const next = !open;
     if (next && needsAuthoritativeDetail && !detailLoading) requestDetail();
-    if (!next && grouped) {
-      for (const row of displayRows) {
-        if (row.kind === "activity" && itemOpen?.(activityKey(row))) {
-          onItemOpenChange?.(activityKey(row), false);
-        }
-      }
-    }
     setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
@@ -1200,12 +1172,9 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
       tapGuard.current,
       event.currentTarget, event.pointerId, event.pointerType);
   };
-  const renderRow = (row: TimelineRow, nested = false) => (
+  const renderRow = (row: TimelineRow) => (
     row.kind === "tools"
-      ? grouped ? <Suspense key={`tools-${toolKey(row.tools)}`} fallback={null}>
-          <DshToolTree tools={row.tools} engine={engine} active={processActive} liveTodoId={liveTodo?.tool_use_id}
-            sessionMessages={sessionMessages} sessionLink={sessionLink} onOpenSession={onOpenSession} />
-        </Suspense> : <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
+      ? <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
           active={processActive} sessionMessages={sessionMessages}
           sessionLink={sessionLink} onOpenSession={onOpenSession} />
       : <TimelineItem key={row.block.kind === "text"
@@ -1220,12 +1189,13 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           onLoadHistoryImage={onLoadHistoryImage}
           onPreviewHistoryImage={onPreviewHistoryImage}
           onOpenAgent={onOpenAgent}
-          itemOpen={nested ? undefined : itemOpen} onItemOpenChange={nested ? undefined : onItemOpenChange}
+          itemOpen={itemOpen} onItemOpenChange={onItemOpenChange}
           onInteractionStart={onInteractionStart}
           onInteractionEnd={onInteractionEnd} />
   );
   return (
     <section data-process-detail-root data-process-detail-key={detailAnchorKey} data-process-engine={engine}
+      data-full-process={full || undefined} data-sticky-process={sticky && open || undefined}
       data-process-auto-collapsed={!open && autoCollapsed || undefined}
       className={`turn-process${grouped ? " dsh-process" : ""}${compact && engine === "codex" ? " codex-process" : ""}${open ? " open" : ""}`}>
       <div className={"turn-process-controls" + (classic ? " traditional-head" : "")}>
@@ -1248,6 +1218,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           {(!grouped || (visibleDetailError && !compact)) &&
             <span className={separateCount ? "proc-count-a11y" : "turn-process-count"}>{countLabel}</span>}
           {!classic && <Icon name="chev" size={15} />}
+          {grouped && !canLoadEarlier && !canLoadNewer && stepCount > 0 && <span className="flow-count">{stepCount} 步{callCount !== stepCount && ` · ${callCount} 次调用`}</span>}
         </button>}
         {questions.length > 0 && <button type="button" className="qa-badge"
           aria-label="查看本轮提问" onClick={() => setLocalTarget({ key: questions[0].key })}>
@@ -1269,10 +1240,11 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
               ? requestDetail : undefined} />
         </Suspense>}
       </div>
-      {keptReplies.length > 0 && <ProcessRows grouped={grouped} live={false}>
+      {keptReplies.length > 0 && <ProcessRows full={full} grouped={grouped} live={false}>
         {keptReplies.map(block => renderRow({ kind: "item", block }))}
       </ProcessRows>}
-      {showOuterDisclosure && open && <ProcessRows grouped={grouped} live={groupedLive} onReadStep={onReadStep}
+      {showOuterDisclosure && open && <ProcessRows full={full} grouped={grouped} live={groupedLive} onReadStep={onReadStep}
+        onRestore={onProcessRestore}
         pages={pages && { ...pages, loading: detailLoading, error: !!visibleDetailError, read: readPage }}>
         {visibleDetailError && (
           <div className="process-detail-error" role="alert">
@@ -1308,61 +1280,54 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             加载更早过程
           </button>
         )}
-        {displayRows.map((row, rowIndex) => {
-          if (row.kind === "question") {
-            const key = "question:" + row.entry.key;
-            // Native async messages already contain the complete options.
-            const loading = !asyncCalls?.has(row.entry.toolId)
-              && needsAuthoritativeDetail && !visibleDetailError && !!onLoadDetail;
-            return <QuestionRow entry={row.entry} key={key}
-              openOverride={itemOpen?.(key)}
-              onOpenChange={value => onItemOpenChange?.(key, value)}
-              reveal={reveal?.key === row.entry.key && !loading ? reveal : undefined}
-              onReveal={element => {
-                setLocalTarget(undefined);
-                const viewport = element.closest<HTMLElement>(".claude-process-viewport");
-                if (viewport) {
-                  viewport.scrollTop += element.getBoundingClientRect().top
-                    - viewport.getBoundingClientRect().top - 18;
-                }
-                if (onQuestionReveal) onQuestionReveal(element);
-                else element.scrollIntoView({ block: "nearest" });
-              }} />;
-          }
-          if (row.kind !== "activity") return renderRow(row);
-          const only = compact && row.rows.length === 1 ? row.rows[0] : undefined;
-          if ((engine === "codex" || engine === "antigravity") && only?.kind === "tools" && only.tools.length === 1) {
-            return <div key={row.key} className="dsh-activity-body solo-tool">{renderRow(only)}</div>;
-          }
-          const next = displayRows[rowIndex + 1];
-          const task = compact && next?.kind === "item" && next.block.kind === "process"
-            && next.block.processKind === "task" ? next.block : undefined;
-          const { label, icon, busy, outcome, thoughtCount, thinking } = dshActivitySummary(row.rows, processActive, engine, task);
-          const key = activityKey(row);
-          const singleThought = only?.kind === "item" && only.block.kind === "text"
-            && only.block.channel === "thinking" ? only.block : null;
-          return <ProcessDisclosure key={key} className="dsh-activity" unmountOnClose
-            defaultOpen={engine === "codex" && groupedLive && thinking}
-            openOverride={itemOpen?.(key)}
-            onOpenChange={next => onItemOpenChange?.(key, next)}
-            onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
-            summary={<>
-              <DshActivityLabel icon={icon} title={label} showChevron={engine === "dsh"}
-                status={busy ? "running" : undefined} />
-              {outcome === "failed" ? <span className="dsh-activity-error">有错误</span> : <DshOutcome status={outcome} />}
-              {compact && icon !== "analysis" && thoughtCount > 0 &&
-                <span className="claude-thought-count">
-                  <Icon name="analysis" size={15} />{thoughtCount} 段思考
-                </span>}
-            </>}>
-            {singleThought
-              ? <div className="process-reasoning-body"><MessageBlock text={singleThought.text}
-                  done={singleThought.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
-                  onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
-                  onPreviewImage={onPreviewImage} /></div>
-              : <DshActivityBody rows={row.rows} renderRow={renderRow} />}
-          </ProcessDisclosure>;
-        })}
+        <Suspense fallback={<SlowDetailHint />}>
+          {flow.map((row, index) => {
+            if (row.kind === "question") {
+              const key = "question:" + row.entry.key;
+              // Native async messages already contain the complete options.
+              const loading = !asyncCalls?.has(row.entry.toolId)
+                && needsAuthoritativeDetail && !visibleDetailError && !!onLoadDetail;
+              return <QuestionRow entry={row.entry} key={key}
+                openOverride={itemOpen?.(key)}
+                onOpenChange={value => onItemOpenChange?.(key, value)}
+                reveal={reveal?.key === row.entry.key && !loading ? reveal : undefined}
+                onReveal={element => {
+                  setLocalTarget(undefined);
+                  const viewport = element.closest<HTMLElement>(".claude-process-viewport");
+                  if (viewport && !full) {
+                    viewport.scrollTop += element.getBoundingClientRect().top
+                      - viewport.getBoundingClientRect().top - 18;
+                  }
+                  if (onQuestionReveal) onQuestionReveal(element);
+                  else element.scrollIntoView({ block: "nearest" });
+                }} />;
+            }
+            if (row.kind !== "step") return renderRow(row);
+            const { tools, thought, heading } = row;
+            const next = flow[index + 1];
+            const task = next?.kind === "item" && next.block.kind === "process"
+              && next.block.processKind === "task" ? next.block : undefined;
+            const time = tools[0].activityTs ?? tools[0].startedTs;
+            const busy = processActive && tools.some(tool => !tool.done);
+            const multi = tools.length > 1 && engine !== "dsh";
+            return <div key={"step:" + row.key} className="dsh-activity flow-step"
+              data-step={row.number} data-running={busy || undefined}>
+              {heading && <div className="flow-heading"><Icon name={heading.icon} size={16} />
+                <span>{heading.label}</span>
+                {!!time && <time>{new Date(time).toTimeString().slice(0, 8)}</time>}
+              </div>}
+              <div className="dsh-activity-body flow-line" data-multi={multi || undefined}>
+                <span className="flow-index">{String(row.number).padStart(2, "0")}</span>
+                <div className="flow-tools">
+                  {multi && <div className="flow-batch">{stepSummary(tools, engine).label}</div>}
+                  <DshToolTree tools={tools} engine={engine} active={processActive} liveTodoId={liveTodo?.tool_use_id}
+                    task={task} sessionMessages={sessionMessages} sessionLink={sessionLink} onOpenSession={onOpenSession} />
+                </div>
+                {thought && renderRow(thought)}
+              </div>
+            </div>;
+          })}
+        </Suspense>
         {!compact && canLoadNewer && (
           <button type="button" className="process-page-control newer"
             disabled={detailLoading} onClick={onLoadNewer}>

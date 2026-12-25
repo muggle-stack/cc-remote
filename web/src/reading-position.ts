@@ -16,6 +16,7 @@ interface AnswerReadingAnchor {
 
 export interface ReadingPosition extends ReadingBlock {
   scope: string;
+  turnId?: string;
   /** Other visible blocks can survive an automatic process collapse. */
   fallbacks: ReadingBlock[];
   expandedProcesses: HTMLElement[];
@@ -25,8 +26,44 @@ export interface ReadingPosition extends ReadingBlock {
 // loses the reading position when Mermaid replaces that node with an SVG.
 // A nested scroll moves its paragraphs without changing the transcript layout.
 // Anchor the viewport itself, including when saving/restoring a bookmark.
+// The sticky button moves relative to the content as the reader scrolls.
+// Treating that motion as a reflow would undo the user's scroll.
 const READING_BLOCKS = ":is(.prose :is(p,li,pre,table,h1,h2,h3,h4,h5,h6),.mermaid-block,.generated-output,"
-  + ".message-image-frame,.user-bubble,.turn-process-head,.claude-process-viewport):not(.claude-process-viewport *)";
+  + ".message-image-frame,.user-bubble,.turn-process-head:not([data-sticky-process] *),.claude-process-viewport)"
+  + ":not(.claude-process-viewport *)";
+
+/** A batch can acquire a new first tool at a page boundary. Anchor the
+ * actual call without measuring every step in a long timeline. */
+export function processReadingRow(body: HTMLElement, top: number) {
+  const rows = body.firstElementChild?.children;
+  if (!rows?.length) return;
+  const sticky = body.closest("[data-sticky-process]")?.querySelector(".turn-process-controls");
+  if (sticky) top = Math.max(top, sticky.getBoundingClientRect().bottom);
+  let lo = 0, hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  const row = rows[lo] as HTMLElement;
+  for (const item of row.querySelectorAll<HTMLElement>("[data-process-item]")) {
+    if (item.getBoundingClientRect().bottom > top) return item;
+  }
+  return row;
+}
+
+export function resolveProcessItem(body: HTMLElement, item: HTMLElement) {
+  if (body.contains(item)) return item;
+  const key = item.dataset.processItem;
+  return key ? body.querySelector<HTMLElement>(`[data-process-item="${CSS.escape(key)}"]`) : null;
+}
+
+// A standalone thought can move into a tool step. Its absolutely positioned
+// summary stays visible even when the closed details has zero height.
+function readingRect(node: HTMLElement) {
+  const summary = node.matches(".flow-line > .process-reasoning") && node.querySelector(":scope > summary");
+  return (summary || node).getBoundingClientRect();
+}
 
 const readingText = (node: HTMLElement) => (node.textContent ?? "").trimStart().slice(0, 160);
 const messageIds = (answer: HTMLElement) =>
@@ -77,14 +114,20 @@ export function captureReadingPosition(viewport: HTMLElement, scope: string): Re
     const rect = node.getBoundingClientRect();
     if (rect.height <= 0) continue;
     if (rect.top >= bottom) break;
-    if (rect.bottom > top) visible.push({
-      node, top: rect.top - top + viewport.scrollTop, answer: captureAnswerAnchor(node),
+    if (rect.bottom <= top) continue;
+    // A limited viewport owns its own scrolling. In full height, a resize
+    // above the reader can move a step without moving the viewport at all.
+    const row = rect.top < top && node.matches(".claude-process-viewport[data-full]")
+      ? processReadingRow(node, top) : undefined;
+    visible.push({
+      node: row ?? node, top: (row ? readingRect(row).top : rect.top) - top + viewport.scrollTop,
+      answer: captureAnswerAnchor(node),
     });
   }
   const primary = visible[0]
     ?? { node: turn, top: turn.getBoundingClientRect().top - top + viewport.scrollTop };
   const answer = visible.find(block => block.node.closest(".assistant-answer-segment"));
-  return { scope, ...primary, fallbacks: visible.filter(block => block !== primary),
+  return { scope, turnId: turn.dataset.turnId, ...primary, fallbacks: visible.filter(block => block !== primary),
     expandedProcesses: answer
       ? [...turn.querySelectorAll<HTMLElement>(".turn-process.open")].filter(process =>
           process.getBoundingClientRect().bottom - top + viewport.scrollTop <= answer.top)
@@ -99,9 +142,17 @@ export function readingPositionDelta(
 ): number | null {
   const viewportTop = viewport.getBoundingClientRect().top;
   const retained = [position, ...position.fallbacks].flatMap(block => {
-    const node = viewport.contains(block.node) ? block.node : resolveAnswerAnchor(viewport, block.answer);
+    let node: HTMLElement | null | undefined = block.node;
+    if (!viewport.contains(node)) {
+      if (node.dataset.processItem && position.turnId) {
+        const turn = viewport.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(position.turnId)}"]`);
+        node = turn && resolveProcessItem(turn, node);
+      } else {
+        node = resolveAnswerAnchor(viewport, block.answer);
+      }
+    }
     if (!node) return [];
-    const rect = node.getBoundingClientRect();
+    const rect = readingRect(node);
     if (!rect.height) return [];
     return [{ node, previousTop: block.top, answer: captureAnswerAnchor(node),
       top: rect.top - viewportTop + viewport.scrollTop }];
@@ -132,13 +183,15 @@ export function captureReadingBookmark(viewport: HTMLElement, includeAnswer = fa
   const turn = reading?.node.closest<HTMLElement>("[data-turn-id]");
   if (!reading || !turn?.dataset.turnId) return null;
   const top = viewport.getBoundingClientRect().top;
+  // Use the same outer block list as bookmark restoration.
+  const block = reading.node.closest<HTMLElement>(".claude-process-viewport") ?? reading.node;
   return {
     turnId: turn.dataset.turnId,
     // Only an in-place History handoff needs the text match. Navigation
     // memory stores geometry alone.
     ...(includeAnswer && reading.answer ? { answer: reading.answer } : {}),
-    blockIndex: [...turn.querySelectorAll(READING_BLOCKS)].indexOf(reading.node),
-    offset: reading.node.getBoundingClientRect().top - top,
+    blockIndex: [...turn.querySelectorAll(READING_BLOCKS)].indexOf(block),
+    offset: block.getBoundingClientRect().top - top,
     turnOffset: turn.getBoundingClientRect().top - top,
     scrollTop: viewport.scrollTop,
   };
