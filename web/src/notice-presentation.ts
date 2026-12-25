@@ -1,6 +1,8 @@
 import type { Notice } from "./protocol";
+import { CODEX_SPEED_PROBLEMS } from "./problem-presentation.ts";
 
 const OFFICIAL_NOTICE_PREFIX = "codex-notice-";
+export const BTW_SPEED_NOTICE_ID = "btw-speed";
 
 export function cleanProductText(value: string): string {
   return value
@@ -23,6 +25,10 @@ function isOfficialNotice(notice: Notice): boolean {
 export function conversationNotices(notices: Notice[]): Notice[] {
   return notices.filter((notice) => !isOfficialNotice(notice)
     && !(notice.notice_id.startsWith("compact-") && notice.severity === "info")).map((notice) => {
+    if (notice.notice_id === BTW_SPEED_NOTICE_ID) {
+      const title = CODEX_SPEED_PROBLEMS.get(notice.message);
+      if (title) return { ...notice, title, detail: null };
+    }
     if (notice.notice_id.startsWith("model-fallback:")) {
       return { ...notice, title: "模型已回退", message: cleanProductText(notice.message),
         detail: notice.detail ? cleanProductText(notice.detail) : null };

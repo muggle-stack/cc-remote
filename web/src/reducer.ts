@@ -91,7 +91,11 @@ import type { HistoryDetailRequestContext } from "./history-requests";
 import { boundRuntimeTurns, pruneRuntimeMap } from "./runtime-bounds";
 import { bumpSessionActivity, setSessionPinned } from "./session-order";
 import { normalizeSessionList } from "./session-list";
-import { codexTransportInterruption, engineSetupProblem, presentCommandProblem, presentTurnProblem } from "./problem-presentation";
+import { BTW_SPEED_NOTICE_ID } from "./notice-presentation";
+import {
+  CODEX_SPEED_PROBLEMS, codexTransportInterruption, engineSetupProblem,
+  presentCommandProblem, presentTurnProblem,
+} from "./problem-presentation";
 import { isUpdateMaintenance, UPDATE_MAINTENANCE_MESSAGE } from "./update-maintenance.ts";
 import {
   matchQueryAcceptanceHistory,
@@ -6083,6 +6087,9 @@ function reduceEvent(
       return patch(state, e.sid, (rt) => {
         rt.fast = e.on;
         rt.serviceTier = e.tier ?? (e.on ? "priority" : "default");
+        if (e.sid?.startsWith("btw-")) {
+          rt.notices = rt.notices.filter(n => n.notice_id !== BTW_SPEED_NOTICE_ID);
+        }
       });
     case "collaboration_mode":
       return patch(state, e.sid, (rt) => {
@@ -6648,7 +6655,19 @@ function reduceEvent(
         }
       }
       if (!e.msg_id) {
-        return { ...state, ...commandBanner(state, presentCommandProblem(e)) };
+        const problem = presentCommandProblem(e);
+        // Centered side chats cover the main header. Keep a rejection in
+        // its own fork, until dismissed or superseded by a native tier.
+        const title = CODEX_SPEED_PROBLEMS.get(problem);
+        if (title && e.sid?.startsWith("btw-")) {
+          return patch(state, e.sid, rt => {
+            rt.notices = mergeNotices(rt.notices, [{
+              v: e.v, ts: e.ts, type: "notice", sid: e.sid, notice_id: BTW_SPEED_NOTICE_ID,
+              severity: "warning", category: "config", title, message: problem,
+            }]);
+          });
+        }
+        return { ...state, ...commandBanner(state, problem) };
       }
       if (sendRejection || e.request_id) {
         // A rejected command never owns an engine terminal. Older wrappers

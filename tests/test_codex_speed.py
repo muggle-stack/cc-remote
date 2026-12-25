@@ -1,5 +1,6 @@
 """Speed options and mutations follow the account's native model catalog."""
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -77,6 +78,62 @@ def test_speed_updates_validate_profile_model_and_switch_atomically(monkeypatch,
         assert set(homes) == {str(tmp_path)}
 
     asyncio.run(run())
+
+
+def test_http_fork_speed_uses_account_catalog_after_native_settings_updates(monkeypatch, tmp_path):
+    async def run():
+        handle = handle_module.CodexHandle(_Cfg(), codex_home=str(tmp_path))
+        handle._http_provider_root_id = "parent"
+        monkeypatch.setattr(handle, "_restore_http_provider_state", AsyncMock())
+        handle.thread_id, handle.model_provider = "btw", "openai"
+        requests = []
+
+        async def catalog(*, codex_home, model_provider):
+            assert codex_home == str(tmp_path)
+            return CATALOG if model_provider == "openai" else []
+
+        async def request(method, params):
+            assert method == "thread/settings/update" and params["threadId"] == "btw"
+            requests.append(params)
+            await handle._dispatch({"method": "thread/settings/updated", "params": {
+                "threadId": "btw", "threadSettings": {
+                    "modelProvider": handle_module.HTTP_COMPAT_PROVIDER_ID,
+                    "model": params.get("model", handle.model),
+                    "serviceTier": params.get("serviceTier", handle.service_tier),
+                },
+            }})
+            return {}
+
+        monkeypatch.setattr(handle_module, "codex_catalog", catalog)
+        handle._request = request
+        await handle.set_model("sol")
+        await handle.set_service_tier("priority")
+        assert requests[-1]["serviceTier"] == "priority"
+        await handle.set_model("astra")
+        assert requests[-1]["serviceTier"] == "priority"
+        await handle.set_service_tier("default")
+        assert requests[-1]["serviceTier"] is None
+        await handle.set_service_tier("ultrafast")
+        assert requests[-1]["serviceTier"] == "ultrafast"
+        await handle.set_model("sol")
+        assert requests[-1]["serviceTier"] is None
+        with pytest.raises(ValueError, match="不支持"):
+            await handle.set_service_tier("ultrafast")
+        assert len(requests) == 6
+
+    asyncio.run(run())
+
+
+def test_only_owned_http_forks_normalize_the_transport_alias(tmp_path):
+    handle = handle_module.CodexHandle(_Cfg(), codex_home=str(tmp_path))
+    alias = handle_module.HTTP_COMPAT_PROVIDER_ID
+    handle._apply_thread_settings({"modelProvider": alias})
+    assert handle.model_provider == alias
+    handle._http_provider_root_id = "parent"
+    handle._apply_thread_settings({"thread": {"modelProvider": alias}})
+    assert handle.model_provider == "openai"
+    handle._apply_thread_settings({"modelProvider": "other-provider"})
+    assert handle.model_provider == "other-provider"
 
 
 def test_native_model_change_during_speed_lookup_cannot_set_another_model(monkeypatch, tmp_path):

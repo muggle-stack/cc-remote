@@ -57,6 +57,14 @@ const CODEX_METADATA_PROBLEMS = new Set([
   "已读状态暂未确认，请重新打开会话确认。",
   "Codex 置顶状态暂未确认，请刷新列表查看。",
 ]);
+// Speed controls share the internal error code with private diagnostics.
+// Only these exact Wrapper messages may appear in the status details.
+export const CODEX_SPEED_PROBLEMS: ReadonlyMap<string, string> = new Map([
+  ["未读取到当前模型的速度档位，请刷新模型列表后重试。", "档位读取失败"],
+  ["当前账号的所选模型不支持此速度档位，请重新选择。", "不支持该档位"],
+  ["模型或会话已变化，请重新选择速度。", "请重选速度"],
+  ["速度切换未完成，请重试。", "速度切换失败"],
+]);
 const DELETE_FORKS_FIRST = "请先删除此会话的派生会话，从最深层删起，再删除父会话。";
 const DELETE_DAEMON_UNAVAILABLE = "无法连接 Codex daemon，暂时无法删除会话。";
 const DELETE_OUTCOME_UNKNOWN = "删除结果尚未确认，请刷新会话列表查看。";
@@ -246,6 +254,7 @@ export function presentCommandProblem(
   if ((error.code === "cc_crash" || error.code === "not_steerable")
       && error.message === CODEX_PROVIDER_MISMATCH) return CODEX_PROVIDER_MISMATCH;
   if (error.code === "busy" && CODEX_METADATA_PROBLEMS.has(error.message)) return error.message;
+  if (error.code === "internal" && CODEX_SPEED_PROBLEMS.has(error.message)) return error.message;
   if (error.code === "busy" && [
     "压缩未排队，请在 Claude 后台任务结束后重试。",
     "会话运行中，无法压缩上下文",
@@ -344,7 +353,7 @@ export function commandProblemLabel(problem: string): string {
   if (problem.startsWith("压缩未排队")) return "未排队";
   if (problem.endsWith("压缩上下文")) return "未压缩";
   if (problem.startsWith("服务端排队已满")) return "队列满";
-  return "操作未完成";
+  return CODEX_SPEED_PROBLEMS.get(problem) ?? "操作未完成";
 }
 
 export function presentHistoricalTurnProblem(message: string, continuing = false): string | null {
