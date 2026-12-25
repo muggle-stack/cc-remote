@@ -41296,7 +41296,10 @@ class WrapperMachine:
                     and self._claude_profiles_explicit else {}
                 ),
             )
-        if preload_history or service_attached or broker_handle is not None:
+        # Past a retired sequence, preloaded rows would be numbered as new and
+        # reach a reconnecting browser twice; it reads them with GetHistory.
+        if (preload_history or service_attached
+                or broker_handle is not None) and not retired_seq:
             await self._load_history(ctx, resume_id)
         if bootstrap:
             ctx.announced_perm = _session_permission_mode(ctx)

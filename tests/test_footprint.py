@@ -167,6 +167,35 @@ async def test_resumed_session_continues_its_event_sequence(monkeypatch, tmp_pat
     await machine._command_scheduler.close()
 
 
+@pytest.mark.asyncio
+async def test_retired_session_is_not_preloaded_as_new_events(monkeypatch, tmp_path):
+    machine, _ = _mk_machine()
+    ctx = _claude(machine)
+    machine.sessions.pop(ctx.key)
+    ctx.key = ctx.session_id
+    machine.sessions[ctx.key] = ctx
+    ctx.seq = 41
+    await machine._detach_idle_session(ctx.key)
+    monkeypatch.setattr(machine_module, "SdkHandle", _FreshClaude)
+    monkeypatch.setattr(machine_module, "get_session_info",
+                        lambda *_a, **_k: SimpleNamespace(cwd=str(tmp_path)))
+    preloaded = []
+
+    async def preload(context, session_id):
+        preloaded.append(session_id)
+
+    monkeypatch.setattr(machine, "_load_history", preload)
+    resumed = await machine._spawn(resume_id=ctx.session_id, cwd=str(tmp_path))
+    assert preloaded == []
+    assert resumed.buffer.replay_from(
+        41, cc_session_id=ctx.session_id, state="idle")[1].type == "replay_end"
+
+    other = "0b7c6f6e-52f0-4c4e-9d2a-6f1f7c3a9b11"
+    await machine._spawn(resume_id=other, cwd=str(tmp_path))
+    assert preloaded == [other]
+    await machine._command_scheduler.close()
+
+
 def test_resumed_ring_reports_only_what_the_viewer_missed():
     ring = RingBuffer(8, 4096)
     ring.resume_after(41)
