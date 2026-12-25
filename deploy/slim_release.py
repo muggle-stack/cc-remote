@@ -19,6 +19,7 @@ failure to share a file leaves the ordinary copy in place.
 from __future__ import annotations
 
 import compileall
+import contextlib
 import filecmp
 import gzip
 import hashlib
@@ -92,10 +93,16 @@ def compress_driver_node(release: Path) -> int:
 
 
 def private_runtime(release: Path, base: Path) -> Path | None:
-    """The interpreter tree this install owns, never a system or user Python."""
+    """The interpreter tree this install may change, never a system or user Python.
+
+    A runtime sealed by an earlier privileged install stays as it is when an
+    unprivileged staging run cannot write to it.
+    """
     base = base.resolve()
     owned = release.parent.parent / "runtimes"
-    return base if owned in base.parents else None
+    if owned not in base.parents or not os.access(base / "lib", os.W_OK):
+        return None
+    return base
 
 
 def prune_runtime(runtime: Path) -> int:
@@ -120,7 +127,8 @@ def _compile(tree: Path) -> None:
     compileall.compile_dir(tree, quiet=2, workers=1)
     for cache in tree.rglob("__pycache__"):
         # Created under the installer's umask; match the package directory.
-        cache.chmod(stat.S_IMODE(cache.parent.stat().st_mode))
+        with contextlib.suppress(OSError):  # someone else's cache is already usable
+            cache.chmod(stat.S_IMODE(cache.parent.stat().st_mode))
 
 
 def precompile(release: Path, runtime: Path | None = None) -> None:

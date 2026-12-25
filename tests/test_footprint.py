@@ -422,3 +422,15 @@ def test_history_payloads_are_stored_compressed_and_old_rows_still_read(tmp_path
     with sqlite3.connect(path) as db:
         assert db.execute(
             "SELECT payload_json FROM history_agent_details").fetchone()[0][:1] == b"x"
+
+
+def test_a_runtime_this_user_cannot_write_is_left_alone(tmp_path, monkeypatch):
+    slim = _slim()
+    release = tmp_path / "releases" / "one"
+    runtime = tmp_path / "runtimes" / "cpython"
+    (runtime / "lib").mkdir(parents=True)
+    release.mkdir(parents=True)
+    assert slim.private_runtime(release, runtime) == runtime
+
+    monkeypatch.setattr(slim.os, "access", lambda path, mode: False)
+    assert slim.private_runtime(release, runtime) is None
