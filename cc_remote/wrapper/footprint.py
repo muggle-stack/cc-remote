@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from typing import NamedTuple
 
 # <malloc.h> parameter numbers for mallopt().
 _M_TRIM_THRESHOLD = -1
@@ -54,6 +55,23 @@ def _glibc() -> ctypes.CDLL | None:
         return libc
     except (OSError, AttributeError):
         return None
+
+
+class IdleSelection(NamedTuple):
+    """What a released session had selected, and its transcript at that moment."""
+
+    model: str | None
+    effort: str | None
+    transcript: tuple[int, int] | None
+
+
+def transcript_stamp(path: str | None) -> tuple[int, int] | None:
+    """Size and mtime, to tell whether anyone else wrote the transcript."""
+    try:
+        status = os.stat(path) if path else None
+    except OSError:
+        return None
+    return None if status is None else (status.st_size, status.st_mtime_ns)
 
 
 def configure_allocator() -> bool:

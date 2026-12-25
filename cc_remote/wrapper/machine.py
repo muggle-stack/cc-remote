@@ -114,7 +114,9 @@ from cc_remote.wrapper.history_navigation import (
     HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
-from cc_remote.wrapper.footprint import memory_is_low, release_free_memory
+from cc_remote.wrapper.footprint import (
+    IdleSelection, memory_is_low, release_free_memory, transcript_stamp,
+)
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
 )
@@ -2478,6 +2480,7 @@ class WrapperMachine:
         self._released_claude_sessions: dict[str, tuple[asyncio.Future[bool], str]] = {}
         # Last event sequence of each session that left the pool this lifetime.
         self._retired_seqs: OrderedDict[str, int] = OrderedDict()
+        self._idle_selections: dict[str, IdleSelection] = {}
         # Side chats are resident, owner-scoped state rather than one-shot UI
         # events. Serialize their catalog mutations with reconnect snapshots so
         # Hello can never publish a half-open or already-closed fork.
@@ -39960,8 +39963,19 @@ class WrapperMachine:
             elif ctx.idle_since is None or ctx.seq != ctx.idle_seq:
                 ctx.idle_since, ctx.idle_seq = now, ctx.seq
             elif now - ctx.idle_since >= ttl:
+                model = getattr(ctx.sdk, "model", None)
+                effort = getattr(ctx.sdk, "effort", None)
                 if await self._release_claude_process(key, ctx):
+                    self._idle_selections[key] = IdleSelection(
+                        model, effort, await self._claude_stamp(
+                            self._claude_profile_for_ctx(ctx), ctx.session_id, ctx.cwd))
                     log.info("released idle Claude process", key=key)
+
+    async def _claude_stamp(
+        self, profile: ClaudeProfile, session_id: str, cwd: Optional[str],
+    ) -> tuple[int, int] | None:
+        return await asyncio.to_thread(lambda: transcript_stamp(
+            self._claude_transcript_path(profile, session_id, directory=cwd)))
 
     async def _footprint_loop(self) -> None:
         while True:
@@ -40398,6 +40412,13 @@ class WrapperMachine:
             saved_controls = await self._load_claude_session_controls(
                 wire_resume_id)
             saved_claude_controls = saved_controls
+            if (kept := self._idle_selections.get(wire_resume_id)) is not None:
+                # An idle release is invisible to the user, so a choice no turn
+                # has recorded yet survives it, unless someone else wrote since.
+                if kept.transcript == await self._claude_stamp(
+                        claude_profile, resume_id, target_cwd):
+                    model = model or kept.model
+                    effort = effort or kept.effort
             if space == "code":
                 if model is None:
                     try:
@@ -40828,6 +40849,7 @@ class WrapperMachine:
                 and resume_id is None
             ),
         )
+        self._idle_selections.pop(wire_resume_id or "", None)
         if retired_seq := self._retired_seqs.get(wire_resume_id or ""):
             ctx.seq = retired_seq
             ctx.buffer.resume_after(retired_seq)

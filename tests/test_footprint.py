@@ -443,3 +443,15 @@ def test_wrapper_start_skips_the_unused_httpx_command_line_client():
                             capture_output=True, text=True, check=True)
     assert result.stdout.split()[-1] == "True"
     assert "rich" not in result.stdout and "pygments" not in result.stdout
+
+
+def test_a_transcript_stamp_changes_when_someone_else_writes(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_text("{}\n")
+    before = footprint.transcript_stamp(str(path))
+    assert before == footprint.transcript_stamp(str(path))
+    with path.open("a") as handle:
+        handle.write("{}\n")
+    assert footprint.transcript_stamp(str(path)) != before
+    assert footprint.transcript_stamp(None) is None
+    assert footprint.transcript_stamp(str(tmp_path / "missing.jsonl")) is None
