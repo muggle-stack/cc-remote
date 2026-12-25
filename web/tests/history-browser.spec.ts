@@ -13662,6 +13662,72 @@ test("Claude compact process matches the side chat surface before and after pinn
   await expect(header).toHaveCSS("background-color", await background());
 });
 
+for (const mode of ["idle", "completed in background", "reading history"] as const) {
+  test(`side chat scope restores the virtualized thread on the first visible frame (${mode})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1630, height: 900 });
+    const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude", listReply: otherHarnessList });
+    await page.goto("/");
+    const panel = page.locator(".btw-panel");
+    await expect(panel.getByRole("textbox")).toBeEnabled();
+    const sid = "btw-layout-child";
+    const thread = panel.locator(".thread");
+    const replay = (extended: boolean) => {
+      relay.emit({ type: "replay_start", sid, generation: "layout-generation",
+        from_seq: 0, to_seq: 100, rebuild: true, truncated: false });
+      for (let i = 0; i < 16; ++i) {
+        const message_id = `answer-${i}`;
+        const text = i === 15 ? "最后的回复。".repeat(extended ? 88 : 7)
+          : Array.from({ length: i === 14 ? 5 : 3 }, () => "切换会话确认阅读位置。".repeat(8)).join("\n\n");
+        relay.emit({ type: "user_msg", sid, msg_id: `user-${i}`, prompt: `问题 ${i}` });
+        relay.emit({ type: "delta", sid, message_id, channel: "final", text });
+        relay.emit({ type: "assistant_msg_end", sid, message_id, channel: "final" });
+        relay.emit({ type: "turn_end", sid, turn_id: message_id, checkpoint_id: `user-${i}`,
+          result: { subtype: "success", duration_ms: 1000, is_error: false } });
+      }
+      relay.emit({ type: "state", sid, state: "idle" });
+      relay.emit({ type: "replay_end", sid, to_seq: 100, truncated: false });
+    };
+    replay(false);
+    await expect(thread).toContainText("最后的回复");
+    await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    const reading = mode === "reading history";
+    if (reading) {
+      await thread.evaluate(el => {
+        el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -320 }));
+        el.scrollTop -= 320;
+      });
+      await expect(thread).not.toHaveAttribute("data-following-tail", "true");
+    }
+    await waitForScrollIdle(page, thread);
+    const offset = await thread.evaluate(el =>
+      el.querySelector('[data-index="14"]')!.getBoundingClientRect().top - el.getBoundingClientRect().top);
+    const modifier = await page.evaluate(() => navigator.platform.startsWith("Linux")
+      && !/Android|CrOS/.test(navigator.userAgent) ? "Alt" : "Meta");
+    await page.keyboard.press(modifier + "+2");
+    await expect(panel).toBeHidden();
+    if (mode !== "idle") {
+      replay(true);
+      await expect(thread).toContainText("最后的回复。".repeat(20));
+    }
+    // Sample before a new SyncBtw replay can hide a wrong first paint.
+    await thread.evaluate((el, { reading, offset }) => {
+      const errors: number[] = [];
+      const sample = () => {
+        if (el.clientHeight) errors.push(Math.abs(reading
+          ? el.querySelector('[data-index="14"]')!.getBoundingClientRect().top - el.getBoundingClientRect().top - offset
+          : el.scrollHeight - el.clientHeight - el.scrollTop));
+        if (errors.length === 8) el.dataset.returnErrors = JSON.stringify(errors);
+        else requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    }, { reading, offset });
+    await page.keyboard.press(modifier + "+1");
+    await expect(thread).toHaveAttribute("data-return-errors", /./);
+    const errors: number[] = JSON.parse((await thread.getAttribute("data-return-errors"))!);
+    expect(Math.max(...errors)).toBeLessThan(2);
+  });
+}
+
 test("side chat scope keeps its reading position through hidden live output", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 1000 });
   const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude", listReply: otherHarnessList });

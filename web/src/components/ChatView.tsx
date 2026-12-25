@@ -997,6 +997,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     scope: string;
     newest: Turn | undefined;
     open: boolean;
+    visible: boolean;
     topInset: number;
     completeArchive: boolean;
   } | null>(null);
@@ -2745,15 +2746,15 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     sid, syncScrollState, turns, virtualizer, visible,
   ]);
 
-  // An idle cache can be replaced by an already completed reply, with no
-  // streaming frame to pin its final layout. Only correct a followed tail.
+  // A retained panel can finish a reply while hidden. Recheck a followed
+  // tail on reveal, before paint, even if no further streaming frame arrives.
   useLayoutEffect(() => {
     const previous = committedTailRef.current;
     const completeArchive = scopedPresentedHistory.completeArchive;
-    committedTailRef.current = { scope: scrollScope, newest: newestTurn, open: hasOpenTail,
+    committedTailRef.current = { scope: scrollScope, newest: newestTurn, open: hasOpenTail, visible,
       topInset: historyTopInset, completeArchive };
     const needsCorrection = previous?.scope === scrollScope
-      && (previous.open || previous.newest !== newestTurn
+      && (!previous.visible || previous.open || previous.newest !== newestTurn
         || previous.topInset !== historyTopInset || previous.completeArchive !== completeArchive);
     if (hasOpenTail || needsCorrection) maintainFollowedLiveTail();
     const el = scrollRef.current;
@@ -4613,10 +4614,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                 if (previous) turnSizeObserverRef.current?.unobserve(previous);
                 if (node) {
                   turnNodeRefs.current.set(t.id, node);
-                  // Cache first measurements synchronously: an in-flow row
-                  // already occupies real space even during a wheel gesture.
-                  // Subsequent sizes use our observer, never measureElement.
-                  virtualizer.resizeItem(virtualItem.index, node.getBoundingClientRect().height);
+                  // This ref also runs when a retained panel switches to
+                  // display:none. Keep its measured rows until it is visible.
+                  if (visible) {
+                    virtualizer.resizeItem(virtualItem.index, node.getBoundingClientRect().height);
+                  }
                   turnSizeObserverRef.current?.observe(node);
                 } else {
                   turnNodeRefs.current.delete(t.id);
