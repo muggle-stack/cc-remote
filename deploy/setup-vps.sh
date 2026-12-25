@@ -321,15 +321,21 @@ if [ -x "$NEW_RELEASE_DIR/bin/uv" ]; then
     "$NEW_RELEASE_DIR/bin/uv" venv \
     --no-project --managed-python --python "$PYTHON_RUNTIME" \
     "$NEW_RELEASE_DIR/.venv"
-  "$NEW_RELEASE_DIR/bin/uv" pip sync \
-    --python "$NEW_RELEASE_DIR/.venv/bin/python" \
-    --require-hashes --only-binary=:all: --no-binary=http-ece \
-    "$NEW_RELEASE_DIR/requirements-relay.lock"
+  # A persistent uv cache would keep every wheel, including what is pruned
+  # below. Keep it in the stage unless the operator has their own or is offline.
+  (
+    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || export UV_CACHE_DIR="$NEW_RELEASE_DIR/.uv-cache"
+    "$NEW_RELEASE_DIR/bin/uv" pip sync \
+      --python "$NEW_RELEASE_DIR/.venv/bin/python" \
+      --require-hashes --only-binary=:all: --no-binary=http-ece \
+      "$NEW_RELEASE_DIR/requirements-relay.lock"
+  )
+  rm -rf "$NEW_RELEASE_DIR/.uv-cache"
 else
   # Manual source deployments retain the Python 3.10+ path documented before
   # v3 release bundles. Published assets always take the managed-Python branch.
   python3 -m venv "$NEW_RELEASE_DIR/.venv"
-  "$NEW_RELEASE_DIR/.venv/bin/python" -m pip install \
+  "$NEW_RELEASE_DIR/.venv/bin/python" -m pip install --no-cache-dir \
     --require-hashes --only-binary=:all: --no-binary=http-ece \
     -r "$NEW_RELEASE_DIR/requirements-relay.lock"
 fi
@@ -340,8 +346,13 @@ fi
   PYTHONPATH="$NEW_RELEASE_DIR" "$NEW_RELEASE_DIR/.venv/bin/python" -c \
     'import os; from dotenv import load_dotenv; load_dotenv(os.environ["CC_REMOTE_ENV_FILE"]); import fastapi, httpx, pydantic, uvicorn, websockets; from cc_remote.config import relay_config, validate_relay_config; validate_relay_config(relay_config())'
 )
+"$NEW_RELEASE_DIR/.venv/bin/python" -I -B "$NEW_RELEASE_DIR/deploy/slim_release.py" trim "$NEW_RELEASE_DIR"
 chown -R root:ccremote "$NEW_RELEASE_DIR"
 harden_release_permissions "$NEW_RELEASE_DIR"
+if [ -n "$PREVIOUS_RELEASE" ]; then
+  "$NEW_RELEASE_DIR/.venv/bin/python" -I -B "$NEW_RELEASE_DIR/deploy/slim_release.py" \
+    share "$NEW_RELEASE_DIR" "$PREVIOUS_RELEASE"
+fi
 chown -R root:ccremote "$RUNTIMES_DIR"
 harden_release_permissions "$RUNTIMES_DIR"
 

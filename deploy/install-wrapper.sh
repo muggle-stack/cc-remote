@@ -593,10 +593,16 @@ else
   UV_PYTHON_INSTALL_DIR="$runtimes" \
     "$stage/bin/uv" venv --no-project --managed-python --relocatable \
     --python "$python_runtime" "$stage/.venv"
-  "$stage/bin/uv" pip sync \
-    --python "$stage/.venv/bin/python" \
-    --require-hashes --only-binary=:all: \
-    "$stage/requirements-wrapper.lock"
+  # A persistent uv cache would keep every wheel, including what is pruned
+  # below. Keep it in the stage unless the operator has their own or is offline.
+  (
+    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || export UV_CACHE_DIR="$stage/.uv-cache"
+    "$stage/bin/uv" pip sync \
+      --python "$stage/.venv/bin/python" \
+      --require-hashes --only-binary=:all: \
+      "$stage/requirements-wrapper.lock"
+  )
+  rm -rf "$stage/.uv-cache"
   (
     cd "$stage"
     PYTHONPATH="$stage" "$stage/.venv/bin/python" - <<'PY'
@@ -610,12 +616,16 @@ from cc_remote.wrapper.machine import WrapperMachine
 assert WrapperMachine
 PY
   )
+  "$stage/.venv/bin/python" -I -B "$stage/deploy/slim_release.py" trim "$stage"
   if [ "$system" = linux ]; then
     chown -R root:root "$runtimes"
     chmod -R a+rX,go-w "$runtimes"
     chown -R root:root "$stage"
     find "$stage" -type d -exec chmod go-w {} +
     find "$stage" -type f -exec chmod go-w {} +
+  fi
+  if [ -n "$previous" ]; then
+    "$stage/.venv/bin/python" -I -B "$stage/deploy/slim_release.py" share "$stage" "$previous"
   fi
   mv "$stage" "$target"
   stage=""

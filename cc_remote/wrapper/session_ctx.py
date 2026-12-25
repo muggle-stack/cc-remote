@@ -471,6 +471,13 @@ class SessionContext:
     # byte cache; this opaque token prevents a later SessionContext (or a re-key)
     # from inheriting another context's snapshots.
     preview_snapshot_token: str = field(default_factory=lambda: uuid4().hex)
+    # Idle release: when this context was first seen idle, and the event
+    # sequence at that moment so any later traffic restarts the clock.
+    idle_since: Optional[float] = None
+    idle_seq: int = -1
+    # This process used a tool whose effect lives only inside it (a timer,
+    # monitor or background shell), so idleness alone must not end it.
+    claude_holds_process_state: bool = False
     preview_image_candidates: dict[str, str] = field(default_factory=dict)
     emit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Status reads run outside the serial command lane so a daemon restart
