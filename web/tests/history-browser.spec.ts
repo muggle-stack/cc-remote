@@ -4276,10 +4276,18 @@ test("device return to a running Codex session waits for sync before reading pro
     [completedTurn, activeTurn].sort());
   await expect(detailError).toHaveCount(0);
 
-  relay.emit({ type: "turn_detail", sid: codexSid, session_id: codexSid, turn_id: completedTurn,
-    revision: `history-${codexSid}`, authoritative: false, has_more: false, events: [],
-    error: "无法读取这轮的过程详情" });
-  await expect(page.getByText("无法读取这轮的过程详情", { exact: true })).toBeVisible();
+  // A non-authoritative Codex read is retried three times. Reply to each
+  // request so the test exercises the terminal error, not a silent relay.
+  const readFailure = "无法读取这轮的过程详情";
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    await expect.poll(() => details().filter(c => c.turn_id === completedTurn).length,
+      { timeout: 7000 }).toBe(attempt);
+    await expect(page.getByText(readFailure, { exact: true })).toHaveCount(0);
+    relay.emit({ type: "turn_detail", sid: codexSid, session_id: codexSid, turn_id: completedTurn,
+      revision: `history-${codexSid}`, authoritative: false, has_more: false, events: [],
+      error: readFailure });
+  }
+  await expect(page.getByText(readFailure, { exact: true })).toBeVisible();
   relay.emit({ type: "wrapper_disconnected" });
   await expect(composer).toHaveAttribute("placeholder", "机器离线 — 等待重连…");
   await expect(page.getByRole("button", { name: "终端状态：连接中断" })).toBeVisible();
@@ -4338,6 +4346,58 @@ test("device switching preserves background push bindings for every authorized d
   await page.getByRole("button", { name: "设备中心", exact: true }).click();
   await expect.poll(() => bindings.length).toBe(3);
   expect(bindings[2].machine_ids).toEqual(["second-machine", "third-machine"]);
+});
+
+test("cold session restoration keeps the composer anchored until history arrives", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "standalone", { configurable: true, value: true });
+  });
+  const relay = await mockRightPanelRelay(page, { retained: false, listReply: () => null,
+    historyReply: () => null, holdSnapshot: () => true });
+  await page.goto("/");
+  const lists = () => relay.commands.filter(c => c.type === "list_sessions" && c.space === "code");
+  await expect.poll(() => lists().length).toBeGreaterThan(0);
+  const chat = page.locator(".pane .thread-shell");
+  const input = page.locator(".pane .composer .inrow");
+  await expect(chat).toBeVisible();
+  await expect(input).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  // Force layout in the otherwise sub-frame gap between keyed chat views.
+  const jump = await chat.evaluate(el => {
+    const row = document.querySelector(".pane .composer .inrow")!;
+    const top = row.getBoundingClientRect().top;
+    const previous = el.style.display;
+    el.style.display = "none";
+    const delta = row.getBoundingClientRect().top - top;
+    el.style.display = previous;
+    return Math.abs(delta);
+  });
+  expect(jump).toBeLessThanOrEqual(1);
+  await expect(chat).toContainText("加载会话历史");
+  const mark = await page.locator(".surface-head-mark svg > :first-child").evaluateHandle(el => el);
+  const sid = "layout-parent";
+  for (const command of lists()) {
+    relay.emit({ type: "session_list", engine: "codex", space: "code", request_id: String(command.cmd_id),
+      sessions: [{ session_id: sid, engine: "codex", space: "code", summary: "上次会话",
+        cwd: "/tmp/layout", state: "idle", last_modified: "100" }] });
+  }
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history" && c.session_id === sid)).toBe(true);
+  await expect(chat).toContainText("加载会话历史");
+  relay.emit({ type: "history", session_id: sid, sid, revision: "layout-history",
+    generation: "layout-generation", detail: "summary", events: [], has_more: false,
+    turns: [{ id: "restored", prompt: "恢复上次消息", done: true, blocks: [] }] });
+  await expect(chat.getByText("恢复上次消息", { exact: true })).toBeVisible();
+  expect(await mark.evaluate(el => el.isConnected)).toBe(true);
+  await expect(input).toBeVisible();
+});
+
+test("cold session restoration opens a new draft for a confirmed empty catalog", async ({ page }) => {
+  await mockRightPanelRelay(page, { retained: false, listReply: command => command.space === "code"
+    ? { type: "session_list", engine: "codex", space: "code", request_id: String(command.cmd_id), sessions: [] }
+    : undefined });
+  await page.goto("/");
+  await expect(page.locator(".newchat-input")).toBeVisible();
+  await expect(page.locator(".pane .loading-tx")).toHaveCount(0);
 });
 
 for (const engine of ["claude", "codex"] as const) {

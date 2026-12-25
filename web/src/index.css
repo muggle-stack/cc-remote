@@ -370,7 +370,7 @@ body{
   font:var(--font-weight-400) 10.5px/1.45 var(--mono); color:var(--dim); }
 
 /* THREAD */
-.thread-shell{ flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
+.chat-viewport,.thread-shell{ flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
 .thread-frame{ flex:1; min-height:0; position:relative; display:flex;
   --thread-content-width:792px; --thread-content-inset:16px; }
 .work-thread-shell .thread-frame{

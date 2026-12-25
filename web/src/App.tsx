@@ -1595,7 +1595,8 @@ export default function App() {
     || turn.files?.length || turn.detailReasons?.includes("image_deferred")) ?? rt.turns[0];
   // The question browser shares the rail's paged summary archive. Opening
   // it must not enable the rail or read the detail of every turn.
-  const questionScope = focusedSid && supportsQuestionHistory(focusedEngine) && !state.newChat && appearance.questionHeader
+  const questionHeaderEnabled = supportsQuestionHistory(focusedEngine) && !state.newChat && appearance.questionHeader;
+  const questionScope = focusedSid && questionHeaderEnabled
     ? JSON.stringify([pinAccount, activeScopeKey, focusedSid]) : null;
   const [questionArchive, requestQuestionArchive] = useState<string | null>(null);
   const readingQuestions = !!questionScope && questionArchive === questionScope;
@@ -7314,11 +7315,20 @@ export default function App() {
   const activeDevice = remoteDevices.find(
     (device) => device.machine_id === machineId);
   const versionNotice = deviceVersionNotice(activeDevice?.compatibility);
+  const versionBlocked = deviceProtocolBlocked(activeDevice?.compatibility);
   const connectionPhase = ownsDeviceState
     ? headerConnectionPhase(state.connState, state.wrapperOnline,
         rt.replaying || historyView.recovering, state.banner, state.wrapperConnection)
     : "connecting";
   const connectionSyncing = connectionPhase === "connecting" || connectionPhase === "syncing";
+  // Before the first session list arrives an empty runtime says nothing
+  // about whether the user has history. Leave connection errors visible.
+  const awaitingSessionFocus = !focusedSid && (
+    devicesLoadState === "idle" || devicesLoadState === "loading"
+    || (hasSelectedDevice && !versionBlocked
+      && !engineSetupError && (connectionSyncing || activeDeviceOnline))
+  );
+  const reserveQuestionSlot = awaitingSessionFocus && questionHeaderEnabled;
   const canLoadTurnDetail = activeDeviceOnline && !!rt.historyRevision
     && !rt.historyInvalidated && !historyView.recovering;
   // A native client can advance the transcript without a wrapper-owned turn.
@@ -7514,7 +7524,7 @@ export default function App() {
       /></Suspense>}
       <section className={`pane ${space}-pane`}>
         <header className={`c-head ${space}-head${focusedDshPresetName ? " has-dsh-mode" : ""}`}>
-          <div className={questionScope ? "qa-heading" : "header-primary"}>
+          <div className={questionScope || reserveQuestionSlot ? "qa-heading" : "header-primary"}>
           <div className="titlewrap">
             <div className="ttl">
               <SidebarState controller={sidebar}>{sidebarOpen => <SidebarToggle className="surface-head-title" open={sidebarOpen} onOpenChange={setSidebarOpen}>
@@ -7528,7 +7538,7 @@ export default function App() {
             </div>
             <div className="sub">{space === "work" ? "私有工作区 · " : ""}{focusedNativeSessionId ? `session ${shortSessionId(focusedEngine, focusedNativeSessionId)}` : "connected"}</div>
           </div>
-          <HeaderFeedback versionNotice={versionNotice} versionBlocked={deviceProtocolBlocked(activeDevice?.compatibility)}
+          <HeaderFeedback versionNotice={versionNotice} versionBlocked={versionBlocked}
             engineConnectionError={focusedEngine === "dsh" ? dshConnectionError : null}
             pageReload={{ onReload: webUpdate.reload, updating: webUpdate.updating, message: webUpdate.message }}
             maintenance={maintenanceFeedback}
@@ -7544,6 +7554,8 @@ export default function App() {
               if (focusedSid) dispatch({ type: "dismiss_notice", sid: focusedSid, noticeId });
             }} />
           </div>
+          {/* Apply the same responsive header layout before the session ID is known. */}
+          {reserveQuestionSlot && <span className="qa-open" aria-hidden="true" style={{ visibility: "hidden" }} />}
           {questionScope && <ClaudeQuestionHistory key={questionScope} turns={chatTurns}
             codex={focusedEngine === "codex"} pendingReplyId={rt.acceptancePending}
             blocked={!!rightPanelKey}
@@ -7740,7 +7752,8 @@ export default function App() {
             onSend={sendFirstMessage} /></Suspense>
         ) : (
           <>
-            <Suspense fallback={<div className="thread" />}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
+            {/* Keep the flex slot mounted while React replaces the keyed chat. */}
+            <div className="chat-viewport"><Suspense fallback={null}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
               ref={pinnedChatRef}
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={chatTurns}
@@ -7793,7 +7806,7 @@ export default function App() {
                 }
                 focusListedSession(session);
               } : undefined}
-              loading={!!rt.loading || historyView.recovering}
+              loading={awaitingSessionFocus || !!rt.loading || historyView.recovering}
               surface={space}
               engine={focusedEngine} forkingPointId={forkingPointId}
               hasMore={historyView.hasMore}
@@ -7862,7 +7875,7 @@ export default function App() {
                 ? openAgentDetail : undefined}
               onFork={!historyView.recovering && !archivedBrowse
                   && space === "code" && focusedEngine !== "antigravity"
-                ? forkFromTurn : undefined} /></Suspense>
+                ? forkFromTurn : undefined} /></Suspense></div>
 
             <Suspense fallback={((!archivedBrowse
                 && ((goalUi?.revealed && !completedGoalRetired)
