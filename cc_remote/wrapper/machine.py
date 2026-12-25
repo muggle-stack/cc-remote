@@ -114,7 +114,7 @@ from cc_remote.wrapper.history_navigation import (
     HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
-from cc_remote.wrapper.footprint import release_free_memory
+from cc_remote.wrapper.footprint import memory_is_low, release_free_memory
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
 )
@@ -575,6 +575,9 @@ switch unless it prevents completion.
 </codex_internal_context>"""
 # Idle-process release and allocator trimming share one low-frequency timer.
 _FOOTPRINT_SWEEP_SECONDS = 60.0
+# Short of memory, an unfocused idle child is released after this long instead.
+_LOW_MEMORY_IDLE_SECONDS = 5 * 60.0
+_RETIRED_SEQS_MAX = 4096
 # Timers and monitors die with the Claude process and cannot be restored.
 _PROCESS_BOUND_TOOLS = frozenset({"CronCreate", "ScheduleWakeup", "Monitor"})
 # Session controls a viewer may send to a released session; queries and
@@ -2473,6 +2476,8 @@ class WrapperMachine:
         # pool key -> (confirmed subprocess exit, cwd). False retains an
         # uncertain close: neither a retry nor a cold resume may assume exit.
         self._released_claude_sessions: dict[str, tuple[asyncio.Future[bool], str]] = {}
+        # Last event sequence of each session that left the pool this lifetime.
+        self._retired_seqs: OrderedDict[str, int] = OrderedDict()
         # Side chats are resident, owner-scoped state rather than one-shot UI
         # events. Serialize their catalog mutations with reconnect snapshots so
         # Hello can never publish a half-open or already-closed fork.
@@ -39863,6 +39868,12 @@ class WrapperMachine:
     async def _detach_idle_session(self, key: str) -> None:
         """Leave the pool first, so no command can reach the departing subprocess."""
         ctx = self.sessions.pop(key)
+        # Viewers keep their cursor. A resumed context that restarted at zero
+        # would have its new events discarded as already seen.
+        self._retired_seqs.pop(key, None)
+        self._retired_seqs[key] = ctx.seq
+        while len(self._retired_seqs) > _RETIRED_SEQS_MAX:
+            self._retired_seqs.popitem(last=False)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
         await ctx.sdk.disconnect()
         if (ctx.engine == "codex" and not ctx.btw and key not in self.sessions
@@ -39938,6 +39949,8 @@ class WrapperMachine:
         ttl = self.cfg.claude_idle_release_minutes * 60
         if ttl <= 0:
             return
+        if memory_is_low():
+            ttl = min(ttl, _LOW_MEMORY_IDLE_SECONDS)
         for key, ctx in list(self.sessions.items()):
             # Re-read after every await: closing an earlier child takes time.
             if self.sessions.get(key) is not ctx:
@@ -40815,6 +40828,9 @@ class WrapperMachine:
                 and resume_id is None
             ),
         )
+        if retired_seq := self._retired_seqs.get(wire_resume_id or ""):
+            ctx.seq = retired_seq
+            ctx.buffer.resume_after(retired_seq)
         # Per-ctx MCP ask server is Claude-only (the cc-remote-ask tools). Codex
         # handles approvals through its own app-server protocol, so skip it.
         if engine != "codex" and broker_handle is None:

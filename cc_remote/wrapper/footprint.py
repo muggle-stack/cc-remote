@@ -29,6 +29,8 @@ _ARENA_MAX = 2
 _COMPACT_MIN_FREE_BYTES = 4 * 1024 * 1024
 _COMPACT_MIN_FREE_RATIO = 0.25
 _STATE_DATABASES = ("*.sqlite3", "session-artifacts/*.sqlite3")
+_LOW_MEMORY_RATIO = 0.2
+_MEMINFO = Path("/proc/meminfo")
 # Fixing these also disables glibc's growth of the mmap threshold, so large
 # transcript buffers go back to the kernel as soon as they are freed.
 _THRESHOLD_BYTES = 1024 * 1024
@@ -71,6 +73,17 @@ def release_free_memory() -> None:
     libc = _glibc()
     if libc is not None:
         libc.malloc_trim(0)
+
+
+def memory_is_low() -> bool:
+    """Whether Linux reports under a fifth of physical memory as available."""
+    try:
+        values = dict(line.split(":", 1) for line in _MEMINFO.read_text().splitlines())
+        available, total = (
+            int(values[name].split()[0]) for name in ("MemAvailable", "MemTotal"))
+    except (OSError, KeyError, ValueError, IndexError):
+        return False
+    return available < total * _LOW_MEMORY_RATIO
 
 
 def compact_databases(state_dir: Path) -> int:

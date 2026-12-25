@@ -3,14 +3,17 @@ import importlib.util
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import Query, SetModel, ToolUse
+from cc_remote.protocol import Query, SetModel, StateEvent, ToolUse
 from cc_remote.wrapper import footprint
+from cc_remote.wrapper import machine as machine_module
+from cc_remote.wrapper.ringbuffer import RingBuffer
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 HOUR = 3600.0
@@ -25,6 +28,7 @@ def _slim():
 
 
 def _claude(machine, name="idle"):
+    machine.cfg.claude_idle_release_minutes = 60
     ctx = _mk_ctx(name, f"{name}-session")
     ctx.engine = "claude"
     ctx.sdk = SimpleNamespace(disconnect=AsyncMock())
@@ -119,6 +123,77 @@ async def test_session_control_resumes_a_released_session(monkeypatch):
     await machine._handle(SetModel(sid="idle", model="claude-sonnet-5"))
     resumed.assert_awaited_once_with("idle")
     await machine._command_scheduler.close()
+
+
+class _FreshClaude:
+    permission_mode = "bypassPermissions"
+    effort = applied_effort = model = None
+
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    @staticmethod
+    def preflight(_binary):
+        return None
+
+    async def connect(self, **_kwargs):
+        return None
+
+    async def disconnect(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_resumed_session_continues_its_event_sequence(monkeypatch, tmp_path):
+    # A browser drops events at or below the last sequence it saw.
+    machine, _ = _mk_machine()
+    ctx = _claude(machine)
+    machine.sessions.pop(ctx.key)
+    ctx.key = ctx.session_id  # a resident session is pooled under its wire id
+    machine.sessions[ctx.key] = ctx
+    ctx.seq = 41
+    await machine._detach_idle_session(ctx.key)
+    monkeypatch.setattr(machine_module, "SdkHandle", _FreshClaude)
+    monkeypatch.setattr(machine_module, "get_session_info",
+                        lambda *_a, **_k: SimpleNamespace(cwd=str(tmp_path)))
+
+    resumed = await machine._spawn(
+        resume_id=ctx.session_id, cwd=str(tmp_path), preload_history=False)
+
+    await machine._emit(resumed, StateEvent(state="running"))
+    assert resumed.buffer.tail_seq == resumed.seq > 41
+    await machine._command_scheduler.close()
+
+
+def test_resumed_ring_reports_only_what_the_viewer_missed():
+    ring = RingBuffer(8, 4096)
+    ring.resume_after(41)
+    kwargs = dict(cc_session_id="s", state="idle")
+    current = ring.replay_from(41, **kwargs)
+    assert [frame.type for frame in current] == ["replay_start", "replay_end"]
+    assert not current[0].truncated and current[-1].to_seq == 41
+    assert ring.replay_from(12, **kwargs)[0].truncated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("low,released", [(True, True), (False, False)])
+async def test_low_memory_shortens_the_idle_window(monkeypatch, low, released):
+    machine, _ = _mk_machine()
+    ctx = _claude(machine)
+    monkeypatch.setattr(machine_module, "memory_is_low", lambda: low)
+    for now in (0.0, 5 * 60.0):
+        await machine._release_idle_claude_processes(now)
+    assert (ctx.key not in machine.sessions) is released
+    await machine._command_scheduler.close()
+
+
+@pytest.mark.parametrize("available,low", [(100, True), (600, False), (None, False)])
+def test_memory_pressure_comes_from_meminfo(monkeypatch, tmp_path, available, low):
+    meminfo = tmp_path / "meminfo"
+    if available is not None:
+        meminfo.write_text(f"MemTotal: 1000 kB\nMemAvailable: {available} kB\n")
+    monkeypatch.setattr(footprint, "_MEMINFO", meminfo)
+    assert footprint.memory_is_low() is low
 
 
 def _database(path: Path, rows: int, keep: int) -> None:
@@ -218,3 +293,60 @@ def test_share_links_identical_binaries_but_never_sources(tmp_path):
     assert (previous / "bin/uv").read_bytes() == b"u" * 100_000
     assert not list(release.rglob("*.share"))
     assert _slim().share_identical_files(release, release) == 0
+
+
+def _driver(release: Path, payload: bytes) -> Path:
+    driver = release / ".venv/lib/python3.13/site-packages/playwright/driver"
+    driver.mkdir(parents=True)
+    (driver / "node").write_bytes(payload)
+    (driver / "node").chmod(0o755)
+    return driver / "node"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
+@pytest.mark.parametrize("system", ["v22.1.0", "v18.0.0", None])
+def test_playwright_node_still_runs_with_or_without_a_system_node(tmp_path, system):
+    release = _release(tmp_path / "release")
+    original = b"#!/bin/sh\necho bundled \"$@\"\n#" + b"n" * 100_000 + b"\n"
+    node = _driver(release, original)
+    slim = _slim()
+    assert slim.compress_driver_node(release) > 90_000
+    assert slim.compress_driver_node(release) == 0
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+    launcher = node.read_text()
+    # Point the fixed system locations at a fixture, or at nothing.
+    fixture = tmp_path / "node"
+    if system:
+        fixture.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo {system} && exit\necho system "$@"\n')
+        fixture.chmod(0o755)
+    node.write_text(launcher.replace(
+        "/usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node", str(fixture)))
+    expected = "system" if system == "v22.1.0" else "bundled"
+    for _ in range(2):  # the second call reuses the unpacked copy
+        run = subprocess.run([node, "cli.js"], env=env, capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.split() == [expected, "cli.js"]
+    unpacked = list((tmp_path / "home/.cache/cc-remote").glob("node-*"))
+    assert [p.read_bytes() for p in unpacked] == ([original] if expected == "bundled" else [])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux runtimes only")
+@pytest.mark.parametrize("linked", [False, True])
+def test_only_a_private_static_runtime_is_pruned(tmp_path, linked):
+    slim = _slim()
+    release = tmp_path / "app/releases/r1"
+    runtime = tmp_path / "app/runtimes/cpython"
+    release.mkdir(parents=True)
+    for name in ("bin", "lib/tcl9.0", "lib/python3.13/idlelib", "lib/python3.13/json"):
+        (runtime / name).mkdir(parents=True)
+    (runtime / "bin/python3").write_bytes(b"ELF libpython3.so" if linked else b"ELF static")
+    (runtime / "lib/libpython3.13.so.1.0").write_bytes(b"x" * 10)
+    (runtime / "lib/tcl9.0/init.tcl").write_bytes(b"x" * 10)
+    (runtime / "lib/python3.13/idlelib/a.py").write_bytes(b"x" * 10)
+
+    assert slim.private_runtime(release, runtime) == runtime
+    assert slim.private_runtime(release, tmp_path / "usr") is None
+    assert slim.prune_runtime(runtime) == (0 if linked else 10)
+    assert (runtime / "lib/libpython3.13.so.1.0").exists() is linked
+    assert (runtime / "lib/tcl9.0/init.tcl").is_file()
+    assert (runtime / "lib/python3.13/idlelib/a.py").is_file()

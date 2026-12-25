@@ -408,10 +408,11 @@ class WrapperConfig:
     # idle one (client keeps its cached history; viewing stays instant). Raised
     # from 4 so browsing many sessions doesn't thrash-respawn. Tune via env.
     max_concurrent_sessions: int = field(default_factory=lambda: _int("MAX_CONCURRENT_SESSIONS", 20))
-    # An unfocused Claude session idle this long gives up its child process and
-    # resumes on the next message. 0 keeps children until the cap evicts them.
+    # Opt-in: an unfocused Claude session idle this long gives up its child
+    # process and resumes on the next message. State living only in that process
+    # (session permission grants, stateful MCP servers) does not come back.
     claude_idle_release_minutes: int = field(
-        default_factory=lambda: _int("CLAUDE_IDLE_RELEASE_MINUTES", 60))
+        default_factory=lambda: _int("CLAUDE_IDLE_RELEASE_MINUTES", 0))
     state_dir: Path = field(default_factory=lambda: Path(_env("CC_REMOTE_STATE_DIR", str(Path.home() / ".cc-remote"))))
     # Work uses native engine sessions, but gives them private provider-scoped
     # working directories and a cc-remote metadata registry.

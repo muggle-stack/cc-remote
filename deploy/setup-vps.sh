@@ -324,7 +324,9 @@ if [ -x "$NEW_RELEASE_DIR/bin/uv" ]; then
   # A persistent uv cache would keep every wheel, including what is pruned
   # below. Keep it in the stage unless the operator has their own or is offline.
   (
-    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || export UV_CACHE_DIR="$NEW_RELEASE_DIR/.uv-cache"
+    # UV_LINK_MODE=symlink would leave the packages dangling once it is gone.
+    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || \
+      export UV_CACHE_DIR="$NEW_RELEASE_DIR/.uv-cache" UV_LINK_MODE=hardlink
     "$NEW_RELEASE_DIR/bin/uv" pip sync \
       --python "$NEW_RELEASE_DIR/.venv/bin/python" \
       --require-hashes --only-binary=:all: --no-binary=http-ece \

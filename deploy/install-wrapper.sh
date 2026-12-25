@@ -596,7 +596,9 @@ else
   # A persistent uv cache would keep every wheel, including what is pruned
   # below. Keep it in the stage unless the operator has their own or is offline.
   (
-    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || export UV_CACHE_DIR="$stage/.uv-cache"
+    # UV_LINK_MODE=symlink would leave the packages dangling once it is gone.
+    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || \
+      export UV_CACHE_DIR="$stage/.uv-cache" UV_LINK_MODE=hardlink
     "$stage/bin/uv" pip sync \
       --python "$stage/.venv/bin/python" \
       --require-hashes --only-binary=:all: \

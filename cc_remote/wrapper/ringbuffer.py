@@ -65,6 +65,11 @@ class RingBuffer:
                 self._dropped_through_seq, dropped_seq)
             self._bytes -= self._size(old)
 
+    def resume_after(self, seq: int) -> None:
+        """Continue a retired ring: everything up to ``seq`` lives elsewhere."""
+        self._logical_tail_seq = max(self._logical_tail_seq, seq)
+        self._dropped_through_seq = max(self._dropped_through_seq, seq)
+
     @property
     def head_seq(self) -> int:
         return self._buf[0][0] if self._buf else 0
