@@ -314,12 +314,39 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     assert not store._compact_memory
 
 
-def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
+def test_v69_rebuilds_stale_claude_pages_and_details_once(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_text("{}\n")
+    src = HistorySourceFingerprint.capture(path)
+    state = tmp_path / "state"
+    store = HistoryIndexStore(state)
+    for engine in ("claude", "codex", "dsh", "anti"):
+        store.put_page("sid", engine, src, before=None, limit=4, page=_page("stale"))
+        assert store.get_turn_detail("sid", engine, src, "stale")
+    store.put_image_asset("sid", "claude", src, "stale", "img",
+                          "thumbnail", "image/png", 1, 1, b"png")
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA user_version=69")
+    migrated = HistoryIndexStore(state)
+    assert migrated.get_page("sid", "claude", src, before=None, limit=4) is None
+    assert migrated.get_turn_detail("sid", "claude", src, "stale") is None
+    for engine in ("codex", "dsh", "anti"):
+        assert migrated.get_page("sid", engine, src, before=None, limit=4) == _page("stale")
+        assert migrated.get_turn_detail("sid", engine, src, "stale")
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT data FROM history_image_assets").fetchall() == [(b"png",)]
+    migrated.put_page("sid", "claude", src, before=None, limit=4, page=_page("fixed"))
+    reopened = HistoryIndexStore(state)
+    assert reopened.get_page("sid", "claude", src, before=None, limit=4) == _page("fixed")
+    assert reopened.get_turn_detail("sid", "claude", src, "fixed")
+
+
+def test_web_search_migration_rebuilds_codex_pages_and_details(tmp_path):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
     store = HistoryIndexStore(tmp_path / "state")
-    for engine in ("codex", "claude"):
+    for engine in ("codex", "claude", "dsh"):
         for name, event in (
             ("native", {"type": "turn_end", "ok": True}),
             ("legacy", {"type": "tool_use", "tool_use_id": "s", "tool": "webSearch", "input": {}}),
@@ -336,7 +363,8 @@ def test_web_search_migration_rebuilds_codex_pages_and_details_only(tmp_path):
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
         for table in ("history_pages", "history_turn_details"):
-            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("claude",)] * 3
+            # v69 reprojects Codex search, v70 reprojects Claude tool batches.
+            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("dsh",)] * 3
 
 
 @pytest.mark.parametrize("before", [None, "earlier"])
@@ -372,7 +400,7 @@ def test_public_summary_cache_skips_legacy_codex_pages_but_keeps_detail(tmp_path
 
 
 @pytest.mark.parametrize("old_version", [64, 65, 66, 67])
-def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_version):
+def test_question_migration_preserves_unaffected_codex_and_dsh_pages(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
@@ -388,10 +416,9 @@ def test_question_migration_rebuilds_only_affected_summary_pages(tmp_path, old_v
         connection.execute(f"PRAGMA user_version={old_version}")
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
-        expected = [("claude",), ("codex",), ("dsh",)] if old_version == 67 else [("codex",), ("dsh",)]
-        assert connection.execute("SELECT engine FROM history_pages ORDER BY engine").fetchall() == expected
-        assert connection.execute("SELECT engine FROM history_turn_details ORDER BY engine").fetchall() == [
-            ("claude",), ("codex",), ("dsh",)]
+        for table in ("history_pages", "history_turn_details"):
+            assert connection.execute(f"SELECT engine FROM {table} ORDER BY engine").fetchall() == [
+                ("codex",), ("dsh",)]
 
 
 @pytest.mark.parametrize("old_version", [44, 45, 46, 47, 48, 49])

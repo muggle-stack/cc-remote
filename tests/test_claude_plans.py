@@ -39,8 +39,6 @@ def approve(store, sid="session"):
 
 @pytest.fixture
 def native_plan_source(tmp_path, monkeypatch):
-    import cc_remote.wrapper.machine as machine_module
-
     def install(machine, events):
         path = tmp_path / "transcript.jsonl"
         messages = [SimpleNamespace(uuid="user", type="user", message={"role": "user", "content": "plan"})]
@@ -54,10 +52,10 @@ def native_plan_source(tmp_path, monkeypatch):
                            "content": event.content, "is_error": event.is_error}
             messages.append(SimpleNamespace(uuid=f"message-{index}", type=kind,
                                             message={"role": kind, "content": [content]}))
-        path.write_text("".join(json.dumps(vars(message)) + "\n" for message in messages))
+        path.write_text("".join(
+            json.dumps(dict(vars(message), parentUuid=messages[i - 1].uuid if i else None)) + "\n"
+            for i, message in enumerate(messages)))
         monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_: str(path))
-        monkeypatch.setattr(machine_module, "transcript_compact_snapshot", lambda *a, **kw: (messages, {}, {}))
-        monkeypatch.setattr(machine_module, "recover_claude_native_metadata", lambda sid, rows, **kw: rows)
         return path
 
     return install
@@ -1020,20 +1018,19 @@ async def test_mirrored_history_does_not_publish_other_engine_or_private_plan(en
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dismissed", [False, True])
-async def test_conversation_rollback_restores_plan_for_connected_clients(tmp_path, monkeypatch, dismissed):
-    import cc_remote.wrapper.machine as machine_module
+async def test_conversation_rollback_restores_plan_for_connected_clients(
+        tmp_path, monkeypatch, dismissed, native_plan_source):
     from cc_remote.tui_presentation import SessionPresentation
 
     machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
     store = machine._claude_plans = ClaudePlanStore(tmp_path)
-    path = tmp_path / "transcript.jsonl"
-    path.write_text("{}\n")
-    source_stat = path.stat()
-    source = [str(path), source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns]
     retained = [use("EnterPlanMode", "enter"), result("enter"),
                 use("ExitPlanMode", "exit", plan="# Plan"), result("exit"),
                 use("TodoWrite", "tasks", todos=[{"content": "Verify", "status": "pending"}]),
                 result("tasks")]
+    path = native_plan_source(machine, retained)
+    stat = path.stat()
+    source = [str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ctime_ns]
     store.recover(ctx.key, retained, source=source)
     store.observe(ctx.key, use("TodoWrite", "completed", todos=[{"content": "Verify", "status": "completed"}]))
     store.observe(ctx.key, result("completed"))
@@ -1043,21 +1040,6 @@ async def test_conversation_rollback_restores_plan_for_connected_clients(tmp_pat
     tui = SessionPresentation(engine="claude")
     tui.event(ClaudePlanState(plan=before).model_dump(), "")
 
-    # Supply the native active chain after rewind through the real recovery
-    # and translation path. Its fingerprint can match a previously read page.
-    messages = [SimpleNamespace(uuid="user", type="user", message={"role": "user", "content": "plan"})]
-    for index, event in enumerate(retained):
-        if isinstance(event, ToolUse):
-            kind = "assistant"
-            content = {"type": "tool_use", "id": event.tool_use_id, "name": event.tool, "input": event.input}
-        else:
-            kind = "user"
-            content = {"type": "tool_result", "tool_use_id": event.tool_use_id, "content": event.content}
-        messages.append(SimpleNamespace(uuid=f"message-{index}", type=kind,
-                                        message={"role": kind, "content": [content]}))
-    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_: str(path))
-    monkeypatch.setattr(machine_module, "transcript_compact_snapshot", lambda *a, **kw: (messages, {}, {}))
-    monkeypatch.setattr(machine_module, "recover_claude_native_metadata", lambda sid, rows, **kw: rows)
     monkeypatch.setattr(machine, "_resync_watch", lambda _: None)
     machine._build_history = AsyncMock(return_value=History(
         session_id=ctx.key, revision="after-rollback", events=[], has_more=False))

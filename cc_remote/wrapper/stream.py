@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -31,8 +32,14 @@ from claude_agent_sdk.types import (
     TaskNotificationMessage, HookEventMessage,
 )
 
+from cc_remote.attachments import decode_attachment, image_dimensions, validate_attachments
+from cc_remote.wrapper.claude_index import (
+    COMMAND, IMAGE_RECEIPT, MANUAL, PLAN, RECEIPT, RESULT_PREVIEW_BYTES, TEAM,
+    ClaudeWindow, IndexLimit, index_line,
+)
+from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
-from cc_remote.wrapper.history_store import history_prefix_samples
+from cc_remote.wrapper.history_store import HistoryIndexStore, history_prefix_samples
 from cc_remote.wrapper.history_metrics import history_stage
 from cc_remote.claude_paths import claude_projects_dir
 from cc_remote.claude_steering import is_interrupted_user_content
@@ -178,6 +185,13 @@ def _claude_history_tool_result_block(block: Any) -> bool:
     )
 
 
+def _single_native_result(content: Any, native: Any) -> Any:
+    # The envelope has no tool id. Count receipts before any plan filtering.
+    if isinstance(content, list) and sum(map(_claude_history_tool_result_block, content)) == 1:
+        return native
+    return None
+
+
 def _claude_history_tool_result_error(block: dict[str, Any]) -> bool:
     content = block.get("content")
     content_type = content.get("type", "") if isinstance(content, dict) else ""
@@ -201,6 +215,86 @@ class ClaudeHistoryImageAsset:
     image_id: str
     media_type: str
     data: str
+
+
+def validate_claude_history_image(
+    asset: ClaudeHistoryImageAsset,
+) -> tuple[dict[str, object], str, int, int, bytes] | None:
+    image = {"media_type": asset.media_type, "data": asset.data}
+    if validate_attachments([image], None) is not None:
+        return None
+    try:
+        data = decode_attachment(asset.data)
+    except ValueError:
+        return None
+    dimensions = image_dimensions(data, asset.media_type)
+    if dimensions is None:
+        return None
+    width, height = dimensions
+    media_type = (
+        "image/jpeg" if asset.media_type == "image/jpg" else asset.media_type
+    )
+    return ({
+        "image_id": asset.image_id,
+        "media_type": media_type,
+        "width": width,
+        "height": height,
+        "byte_size": len(data),
+    }, media_type, width, height, data)
+
+
+@dataclass(frozen=True)
+class _CheckedImage:
+    """A local proof, never constructed by deserializing untrusted JSON."""
+    ref: dict[str, object]
+
+
+def _project_text_receipts(row, tool_result_max):
+    """Only shorten pure tool receipts. The elided field may be native metadata."""
+    blocks = (row.get("message") or {}).get("content")
+    if (row.get("type") != "user" or not isinstance(blocks, list) or not blocks
+            or not all(_claude_history_tool_result_block(block)
+                       and isinstance(block.get("tool_use_id"), str) for block in blocks)):
+        raise IndexLimit("cannot project mixed Claude receipt")
+    # A partial native file snapshot cannot support an authoritative diff.
+    row.pop("toolUseResult", None)
+    for block in blocks:
+        if _claude_history_tool_result_error(block):
+            block["is_error"] = True
+        output = block.get("content")
+        if not isinstance(output, str):
+            # Apply the same public text allowlist as ordinary MCP output.
+            # Never flatten image bytes or opaque result metadata into text.
+            output = _result_block_text(output)
+        # Leave one extra character for the normal translator to set truncated.
+        block["content"] = (output[:tool_result_max + 1] if output is not None
+                            else "工具输出过大，已省略")
+
+
+def _project_image_receipt(row, reads, *, allow_placeholder=False, elided=False):
+    block, = row["message"]["content"]
+    key = block.get("tool_use_id")
+    checked = None
+    if key in reads and not elided and not _claude_history_tool_result_error(block):
+        images = _claude_image_blocks(block["content"])
+        if len(images) == 1:
+            checked = validate_claude_history_image(ClaudeHistoryImageAsset(
+                key, claude_history_image_id(key), images[0]["media_type"], images[0]["data"]))
+    if checked is None and not allow_placeholder:
+        raise IndexLimit("cannot verify Claude Read image")
+    # Only verified Read results can grant access to the image endpoint.
+    # Other tools get the same text-only treatment as ordinary MCP results.
+    if checked:
+        content = _CheckedImage(checked[0])
+    elif key in reads:
+        content = "图片过大或格式不受支持，无法预览"
+    else:
+        content = "工具返回了图片，未提供预览"
+    reads.discard(key)
+    row["message"] = {"role": "user", "content": [{
+        "type": "tool_result", "tool_use_id": key, "content": content,
+    }]}
+    row.pop("toolUseResult", None)
 
 
 def extract_claude_history_image_assets(
@@ -554,16 +648,21 @@ def _safe_result_content(tool_name: str | None, content: Any) -> Any:
         return content
     if isinstance(content, str) or content is None:
         return content
+    text = _result_block_text(content)
+    return text if text is not None else "MCP 调用已完成"
+
+
+def _result_block_text(content: Any) -> str | None:
     blocks = content.get("content") if isinstance(content, dict) else content
     if not isinstance(blocks, list):
-        return "MCP 调用已完成"
+        return None
     texts = []
     for block in blocks[:64]:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text" and isinstance(block.get("text"), str):
             texts.append(block["text"])
-    return "\n".join(texts) if texts else "MCP 调用已完成"
+    return "\n".join(texts) if texts else None
 
 
 def _safe_image_read_result_content(tool_name: str, content: Any) -> Any:
@@ -1944,6 +2043,9 @@ class CompactTranscriptPage:
     internal_events: dict[str, ProcessEvent]
     has_more: bool
     oldest_cursor: str | None
+    detail_parts: int = 1
+    detail_part: int = 0
+    at_head: bool = True
 
 
 def _queued_prompt_row(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -2184,86 +2286,6 @@ def _ordered_graph_chain(
     return list(reversed(chain_ids))
 
 
-def _compact_chain_index(
-    source_path: str,
-    *,
-    index_store=None,
-    snapshot_size: int | None = None,
-    max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
-    include_uncompacted: bool = False,
-):
-    """Return compact main-chain ids plus bounded graph metadata."""
-    graph = _transcript_graph_index(
-        source_path,
-        index_store=index_store,
-        snapshot_size=snapshot_size,
-        max_record_bytes=max_record_bytes,
-    )
-    if graph is None:
-        return None
-    leaf, rows, queued = graph
-    chain_ids = _ordered_graph_chain(leaf, rows)
-    if chain_ids is None:
-        return None
-
-    # Native children reference the rewind's target, not our synthetic index
-    # anchor. Keep using the active ancestry after /model or /effort appends;
-    # the SDK catalog may otherwise select the abandoned latest assistant.
-    boundaries = [uid for uid, row in rows.items()
-                  if row[:2] == ("system", "compact_boundary") and row[4] is not True]
-    has_rewind = any(row[:2] == ("system", REWIND_ANCHOR)
-                     for row in rows.values())
-    if not include_uncompacted and not has_rewind and not boundaries:
-        return None
-    # Claude persists the completed boundary before replaying the command that
-    # caused it. Put that exact /compact row before its boundary for pagination
-    # and narrative ownership; ordinary post-compaction prompts stay in place.
-    commands: dict[str, str] = {}
-    boundary = None
-    positions = {uid: index for index, uid in enumerate(chain_ids)}
-    children: dict[str, list[str]] = {}
-    for uid, metadata in rows.items():
-        if metadata[0] == "user" and metadata[4] is not True and isinstance(metadata[2], str):
-            children.setdefault(metadata[2], []).append(uid)
-    try:
-        with open(source_path, "rb") as source:
-            def read(uid: str) -> dict[str, Any] | None:
-                return _indexed_transcript_row(
-                    source, uid, rows[uid], max_record_bytes=max_record_bytes)
-
-            for uid in chain_ids:
-                if rows[uid][:2] == ("system", "compact_boundary"):
-                    boundary = uid
-                elif boundary is not None and rows[uid][6]:
-                    row, compact = read(uid), read(boundary)
-                    if (row and compact and compact_metadata(compact).get("trigger") != "auto"
-                            and manual_compact_prompt((row.get("message") or {}).get("content"))):
-                        commands[boundary] = uid
-                    boundary = None
-            split_boundaries = _split_manual_compact_boundaries(
-                chain_ids, rows, positions, children, boundaries, read)
-            if (not include_uncompacted and not has_rewind
-                    and not any(uid in positions for uid in boundaries)
-                    and not split_boundaries):
-                return None
-            parallel_results = _parallel_tool_result_branches(
-                chain_ids, rows, positions, children, read)
-    except OSError:
-        return None
-    if parallel_results:
-        chain_ids = [part for uid in chain_ids for part in (uid, *parallel_results.get(uid, ()))]
-    if commands:
-        moved = set(commands.values())
-        chain_ids = [part for uid in chain_ids if uid not in moved
-                     for part in ([commands[uid], uid] if uid in commands else [uid])]
-    if split_boundaries:
-        linked_commands = set(commands.values())
-        chain_ids = [part for uid in chain_ids for part in (
-            (uid, split_boundaries[uid])
-            if uid in split_boundaries and uid not in linked_commands else (uid,))]
-    return chain_ids, rows, queued
-
-
 def _split_manual_compact_boundaries(chain, rows, positions, children, boundaries, read):
     """Join a stored manual boundary to its replayed command on the active branch."""
     candidates: dict[str, list[str]] = {}
@@ -2319,103 +2341,6 @@ def _split_manual_compact_boundaries(chain, rows, positions, children, boundarie
             continue
         candidates.setdefault(command_id, []).append(boundary)
     return {command: matches[0] for command, matches in candidates.items() if len(matches) == 1}
-
-
-def _parallel_tool_result_branches(chain, rows, positions, children, read):
-    """Recover missing sibling results from a proven, still-visible tool batch."""
-    insertions: dict[str, list[str]] = {}
-    for index, parent in enumerate(chain):
-        branches = [uid for uid in children.get(parent, ())
-                    if uid not in positions and not rows[uid][6]]
-        if not branches or rows[parent][0] != "assistant":
-            continue
-        owner = read(parent)
-        if not owner or owner.get("teamName") or owner.get("parentToolUseID") or owner.get("parent_tool_use_id"):
-            continue
-        message = owner.get("message")
-        if not isinstance(message, dict):
-            continue
-        mid = message.get("id")
-        if not isinstance(mid, str) or not mid:
-            continue
-        owned = _native_tool_use_ids(message)
-        if not owned:
-            continue
-
-        # Native assistant blocks from one API message form a single batch.
-        # An unrelated branch or a later human prompt is not a continuation.
-        calls = set(owned)
-        for prior in range(index - 1, -1, -1):
-            if rows[chain[prior]][0] != "assistant":
-                break
-            sibling = (read(chain[prior]) or {}).get("message")
-            if not isinstance(sibling, dict) or sibling.get("id") != mid:
-                break
-            calls.update(_native_tool_use_ids(sibling))
-        end = index + 1
-        while end < len(chain) and rows[chain[end]][0] == "assistant":
-            sibling = (read(chain[end]) or {}).get("message")
-            if not isinstance(sibling, dict) or sibling.get("id") != mid:
-                break
-            calls.update(_native_tool_use_ids(sibling))
-            end += 1
-        if len(calls) < 2:
-            continue
-        first_receipt = end
-        selected_ids: set[str] = set()
-        while end < len(chain) and rows[chain[end]][0] == "user" and not rows[chain[end]][6]:
-            ids = _native_tool_result_ids(read(chain[end]))
-            if not ids or not ids <= calls:
-                break
-            selected_ids.update(ids)
-            end += 1
-        if end == first_receipt:
-            continue
-        cutoff = rows[chain[end]][5] if end < len(chain) else None
-        candidates: list[tuple[str, set[str]]] = []
-        counts: dict[str, int] = {}
-        for uid in branches:
-            offset = rows[uid][5]
-            if offset <= rows[parent][5] or (cutoff is not None and offset >= cutoff):
-                continue
-            row = read(uid)
-            if (not row or row.get("isMeta") or row.get("teamName")
-                    or row.get("parentToolUseID") or row.get("parent_tool_use_id")
-                    or row.get("sourceToolAssistantUUID") not in (None, parent)):
-                continue
-            ids = _native_tool_result_ids(row)
-            if not ids or not ids <= owned or ids & selected_ids:
-                continue
-            candidates.append((uid, ids))
-            for tool_id in ids:
-                counts[tool_id] = counts.get(tool_id, 0) + 1
-        for uid, ids in candidates:
-            if any(counts[tool_id] != 1 for tool_id in ids):
-                continue
-            anchor = next((chain[i - 1] for i in range(first_receipt, end)
-                           if rows[uid][5] < rows[chain[i]][5]), chain[end - 1])
-            insertions.setdefault(anchor, []).append(uid)
-    for batch in insertions.values():
-        batch.sort(key=lambda uid: rows[uid][5])
-    return insertions
-
-
-def _native_tool_use_ids(message: dict) -> set[str]:
-    content = message.get("content")
-    if not isinstance(content, list):
-        return set()
-    return {block["id"] for block in content if isinstance(block, dict)
-            and block.get("type") == "tool_use" and isinstance(block.get("id"), str)}
-
-
-def _native_tool_result_ids(row: dict | None) -> set[str] | None:
-    if not row or not _tool_result_user_row(row):
-        return None
-    ids = [block.get("tool_use_id") for block in row["message"]["content"]]
-    if not all(isinstance(value, str) and value for value in ids):
-        return None
-    unique = set(ids)
-    return unique if len(unique) == len(ids) else None
 
 
 def _indexed_transcript_row(
@@ -2763,7 +2688,7 @@ def recover_claude_delayed_retry_tail(
 
 
 def _recover_pending_meta_tail(
-    session_id, messages, path, chain, rows, queued, *, max_record_bytes,
+    session_id, messages, path, chain, rows, *, max_record_bytes, index_store, snapshot_size,
 ):
     """Repair the SDK catalog selecting an old tool branch behind an isMeta leaf.
 
@@ -2785,71 +2710,16 @@ def _recover_pending_meta_tail(
             last_human = next((uid for uid in reversed(chain) if rows[uid][6]), None)
             if last_human is None or last_human in visible_ids:
                 return None
-            loaded = _load_compact_chain_messages(
-                session_id, path, chain, rows, queued, max_record_bytes=max_record_bytes)
-            if loaded is None:
-                return None
-            # Retain parallel tool receipts whose calls are on this ancestry.
-            # A sibling result's parent can be any split block of the same API
-            # assistant message; human/retry/sidechain siblings are never added.
-            call_groups: dict[str, set[str]] = {}
-            owners: dict[str, str] = {}
-            for message in loaded[0]:
-                if message.type != "assistant":
-                    continue
-                msg = message.message
-                mid = msg.get("id") or message.uuid
-                owners[message.uuid] = mid
-                content = msg.get("content")
-                if not isinstance(content, list):
-                    continue
-                call_groups.setdefault(mid, set()).update(
-                    block["id"] for block in content
-                    if isinstance(block, dict) and block.get("type") == "tool_use"
-                    and isinstance(block.get("id"), str))
-            selected = set(chain)
-            for uid, metadata in rows.items():
-                if (uid in selected or metadata[0] != "assistant" or metadata[4] is True
-                        or metadata[5] > rows[chain[-1]][5]):
-                    continue
-                row = _indexed_transcript_row(
-                    source, uid, metadata, max_record_bytes=max_record_bytes)
-                if not row or row.get("teamName"):
-                    continue
-                msg = row.get("message") or {}
-                mid = msg.get("id")
-                content = msg.get("content")
-                if mid not in call_groups or not isinstance(content, list):
-                    continue
-                owners[uid] = mid
-                selected.add(uid)
-                call_groups[mid].update(
-                    block["id"] for block in content
-                    if isinstance(block, dict) and block.get("type") == "tool_use"
-                    and isinstance(block.get("id"), str))
-            for uid, metadata in rows.items():
-                if (uid in selected or metadata[0] != "user" or metadata[4] is True
-                        or metadata[2] not in owners or metadata[6]
-                        or metadata[5] > rows[chain[-1]][5]):
-                    continue
-                row = _indexed_transcript_row(
-                    source, uid, metadata, max_record_bytes=max_record_bytes)
-                if not row or row.get("isMeta") or row.get("teamName"):
-                    continue
-                content = (row.get("message") or {}).get("content")
-                owned = call_groups.get(owners[metadata[2]], set())
-                if isinstance(content, list) and content and all(
-                    isinstance(block, dict) and block.get("type") == "tool_result"
-                    and block.get("tool_use_id") in owned for block in content
-                ):
-                    selected.add(uid)
-            if len(selected) == len(chain):
-                return loaded
-            ordered = sorted(selected, key=lambda uid: rows[uid][5])
-            return _load_compact_chain_messages(
-                session_id, path, ordered, rows, queued, max_record_bytes=max_record_bytes)
     except OSError:
         return None
+    # Use the same batch ownership proof as pagination. Never let a partial
+    # window replace an SDK catalogue or read past its original snapshot.
+    page = transcript_compact_history_page(
+        session_id, path=path, index_store=index_store, snapshot_size=snapshot_size,
+        include_uncompacted=True, limit=200, max_record_bytes=max_record_bytes)
+    if page is not None and not page.has_more:
+        return page.messages, page.timestamps, page.internal_events
+    return None
 
 
 def recover_claude_native_metadata(
@@ -2887,8 +2757,8 @@ def recover_claude_native_metadata(
     # already follow the correct chain and must never expand beyond their page.
     if include_queued_prompts:
         recovered = _recover_pending_meta_tail(
-            session_id, messages, path, chain, rows, queued,
-            max_record_bytes=max_record_bytes)
+            session_id, messages, path, chain, rows, index_store=index_store,
+            snapshot_size=snapshot_size, max_record_bytes=max_record_bytes)
         if recovered is not None:
             messages, recovered_timestamps, recovered_internal = recovered
             timestamps.update(recovered_timestamps)
@@ -2971,10 +2841,18 @@ def _load_compact_chain_messages(
     rows: dict[str, tuple[object, ...]],
     queued: set[tuple[int, str]],
     *,
+    deferred_images: set[str] | None = None,
+    projected_results: set[str] | None = None,
+    preview_budget: int = 0,
+    tool_result_max: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
 ) -> tuple[
     list[SimpleNamespace], dict[str, float], dict[str, ProcessEvent]
 ] | None:
+    reads = set()
+    # A large per-tool preference cannot override the bounded reader. The
+    # translator uses the same smaller cap so it still reports truncation.
+    preview_limit = min(tool_result_max, RESULT_PREVIEW_BYTES // 2) if projected_results else None
     messages: list[SimpleNamespace] = []
     timestamps: dict[str, float] = {}
     internal_events: dict[str, ProcessEvent] = {}
@@ -2988,16 +2866,49 @@ def _load_compact_chain_messages(
                     continue
                 source.seek(metadata[5])
                 record_limit = max(1024, int(max_record_bytes))
-                line = source.readline(record_limit + 1)
-                if (not line or len(line) > record_limit
-                        and not line.endswith(b"\n")):
+                size = metadata[7]
+                image = bool(deferred_images and uid in deferred_images)
+                project = bool(projected_results and uid in projected_results)
+                # A huge encoded body must never be decoded as one giant
+                # string just to emit a bounded UI preview.
+                if project:
+                    line = index_line(source, size, preview_chars=preview_limit + 1)
+                elif image and size > 9 << 20:
+                    line = index_line(source, size)
+                else:
+                    line = source.readline(record_limit + 1)
+                if not line or source.tell() != metadata[5] + size or size > record_limit:
                     return None
+                shortened = len(line) < size
                 try:
                     row = json.loads(line)
                 except Exception:
                     return None
                 if row.get("uuid") != uid:
                     return None
+                if project and not image:
+                    # The index estimates one preview per row. Parallel results
+                    # can retain more: charge the whole translated envelope.
+                    retained = size
+                    if shortened or size > preview_budget:
+                        _project_text_receipts(row, preview_limit)
+                        retained = len(json.dumps(row, ensure_ascii=False).encode(
+                            "utf-8", "surrogatepass"))
+                    preview_budget -= retained
+                    if preview_budget < 0:
+                        raise IndexLimit("Claude receipt previews exceed read budget")
+                if deferred_images:
+                    if image:
+                        _project_image_receipt(row, reads, allow_placeholder=tool_result_max is not None,
+                                               elided=shortened)
+                    elif row.get("type") == "assistant":
+                        content = (row.get("message") or {}).get("content")
+                        if isinstance(content, list):
+                            for block in content:
+                                if (_claude_history_tool_use_block(block)
+                                        and isinstance(block.get("id"), str)
+                                        and _claude_image_read_path(block.get("name"), block.get("input"))):
+                                    reads.add(block["id"])
                 projected = _queued_prompt_row(row)
                 if projected is not None:
                     row = projected
@@ -3026,6 +2937,8 @@ def _load_compact_chain_messages(
                         ),
                         tool_use_result=row.get("toolUseResult"),
                     ))
+                    if project:
+                        messages[-1].receipt_limit = preview_limit
                 elif row_type == "system" and internal is not None:
                     # The SDK projection drops system rows. Preserve a tiny
                     # positional shell so translate_history can place the
@@ -3109,20 +3022,8 @@ def transcript_compact_main_chain(
     branches), and return ``None`` when the active chain has no compact marker
     so ordinary sessions keep using the SDK's supported projection.
     """
-    if not _SAFE_SESSION_ID.fullmatch(session_id):
-        return None
-    source_path = path or transcript_path(session_id)
-    if not source_path:
-        return None
-    indexed = _compact_chain_index(source_path)
-    if indexed is None:
-        return None
-    ordered_ids, rows, queued = indexed
-    loaded = _load_compact_chain_messages(
-        session_id, source_path, ordered_ids, rows, queued)
-    if loaded is None:
-        return None
-    return loaded[0], loaded[1]
+    loaded = transcript_compact_snapshot(session_id, path=path)
+    return loaded[:2] if loaded else None
 
 
 def transcript_compact_snapshot(
@@ -3141,22 +3042,286 @@ def transcript_compact_snapshot(
     source_path = path or transcript_path(session_id)
     if not source_path:
         return None
-    indexed = _compact_chain_index(
-        source_path,
-        index_store=index_store,
-        snapshot_size=snapshot_size,
-        max_record_bytes=max_record_bytes,
-    )
-    if indexed is None:
+    def snapshot(window):
+        if window.gap or not window.has_boundary():
+            return None
+        # Whole snapshots are for small callers and rollback. Enforce a
+        # hard limit even when called outside the normal page dispatcher.
+        records = []
+        remaining = min(max_record_bytes, _MAX_TRANSCRIPT_RECORD_CHARS)
+        for row in window.db.execute("SELECT * FROM active ORDER BY pos"):
+            remaining -= row["record_bytes"]
+            if remaining < 0 or len(records) >= 32768:
+                raise IndexLimit("Claude snapshot exceeds read budget")
+            records.append(row)
+        rows = _window_metadata(records)
+        return _load_compact_chain_messages(
+            session_id, source_path, list(rows), rows, window, max_record_bytes=max_record_bytes)
+    return _read_window(source_path, index_store, snapshot_size, max_record_bytes, snapshot)
+
+
+def _read_window(path, index_store, snapshot_size, max_record_bytes, reader):
+    def read(store):
+        def select(*args):
+            window = ClaudeWindow(*args)
+            if not window.linear:
+                _order_manual_commands(window)
+                _order_delayed_retries(window, max_record_bytes)
+            return reader(window)
+
+        return store.read_claude_window(
+            path, snapshot_size=snapshot_size, max_record_bytes=max_record_bytes,
+            max_entries=_MAX_TRANSCRIPT_CHAIN_ENTRIES, visible_user=_compact_user_cursor,
+            select=select,
+        )
+
+    try:
+        if index_store is not None:
+            try:
+                return read(index_store)
+            except sqlite3.OperationalError:
+                pass
+        # A disabled, busy or unavailable cache must never trigger a full
+        # graph in RAM. Rebuild through the same bounded reader on disk.
+        with tempfile.TemporaryDirectory(prefix="cc-claude-") as directory:
+            return read(HistoryIndexStore(directory))
+    except (sqlite3.Error, OSError, ValueError, RecursionError):
+        # Never convert a failed scan into an authoritative empty result.
         return None
-    ordered_ids, rows, queued = indexed
+
+
+_PLAN_READ_BYTES = 4 * 1024 * 1024
+
+
+def _read_plan_record(source, metadata):
+    size = metadata["record_bytes"]
+    source.seek(metadata["source_offset"])
+    if metadata["flags"] & PLAN:
+        # A plan's input (including long text) must be exact. Never publish
+        # the structural index's shortened string as the user's plan.
+        if size > _PLAN_READ_BYTES:
+            raise IndexLimit("Claude plan record exceeds read budget")
+        line = source.readline(size)
+    else:
+        # Receipts need only IDs and error flags, never images or file bodies.
+        line = index_line(source, size)
+    if source.tell() != metadata["source_offset"] + size:
+        raise IndexLimit("short plan record")
+    row = json.loads(line)
+    if row.get("uuid") != metadata["uuid"]:
+        raise IndexLimit("replaced plan record")
+    return row
+
+
+def transcript_plan_messages(session_id, *, path, index_store, snapshot_size=None,
+                             max_record_bytes=_MAX_TRANSCRIPT_RECORD_CHARS):
+    result = transcript_plan_projection(
+        session_id, path=path, index_store=index_store, snapshot_size=snapshot_size,
+        max_record_bytes=max_record_bytes)
+    return result[0] if result is not None else None
+
+
+def transcript_plan_projection(session_id, *, path, index_store, snapshot_size=None,
+                               max_record_bytes=_MAX_TRANSCRIPT_RECORD_CHARS, legacy_calls=None,
+                               consume=None):
+    """Read plan facts and any migration evidence from one consistent snapshot."""
+    def messages(window):
+        budget = _PLAN_READ_BYTES
+        pending = {}
+        for metadata, wanted in window.plan_rows():
+            row = _read_plan_record(window.source, metadata)
+            blocks = row["message"]["content"]
+            native = _single_native_result(blocks, row.get("toolUseResult"))
+            content = []
+            for block in blocks:
+                if (_claude_history_tool_use_block(block)
+                        and str(block.get("name")).lower() in PLAN_TOOLS):
+                    content.append(block)
+                elif (_claude_history_tool_result_block(block)
+                      and block.get("tool_use_id") in wanted):
+                    # No file bodies, base64 or native diffs in plan replay.
+                    content.append({"type": "tool_result", "content": "",
+                                    "is_error": _claude_history_tool_result_error(block),
+                                    "tool_use_id": block["tool_use_id"]})
+            task = native.get("task") if isinstance(native, dict) else None
+            task_id = task.get("id") if isinstance(task, dict) else None
+            # The list API retains everything. Streaming recovery retains
+            # only unmatched calls and the current folded plan, so release
+            # each call's reservation when its matching receipt is applied.
+            if consume is None:
+                budget -= len(json.dumps([content, task_id], ensure_ascii=False).encode(
+                    "utf-8", "surrogatepass"))
+            else:
+                for block in content:
+                    if _claude_history_tool_use_block(block):
+                        key = block.get("id")
+                        if key not in pending:
+                            charge = len(json.dumps(block, ensure_ascii=False).encode(
+                                "utf-8", "surrogatepass"))
+                            pending[key] = charge
+                            budget -= charge
+                            if len(pending) > 256:
+                                budget += pending.pop(next(iter(pending)))
+                    else:
+                        budget += pending.pop(block.get("tool_use_id"), 0)
+            if budget < 0:
+                raise IndexLimit("Claude plan projection exceeds read budget")
+            yield SimpleNamespace(
+                uuid=row["uuid"], type=row["type"], session_id=session_id,
+                message={"role": row["type"], "content": content},
+                tool_use_result={"task": {"id": task_id}} if task_id is not None else None,
+                parent_tool_use_id=None,
+            )
+
+    def project(window):
+        if consume is not None:
+            result = consume(messages(window))
+        else:
+            result = []
+            for message in messages(window):
+                if len(result) >= 8192:
+                    raise IndexLimit("Claude plan projection exceeds row budget")
+                result.append(message)
+        return result, window.team_plan_calls(legacy_calls)
+
+    return _read_window(path, index_store, snapshot_size, max_record_bytes, project)
+
+
+def _window_metadata(records):
+    keys = ("row_type", "subtype", "parent_uuid", "logical_parent_uuid", "is_sidechain",
+            "source_offset", "visible_user", "record_bytes", "public_user_id")
+    return {r["uuid"]: tuple(r[k] for k in keys) for r in records}
+
+
+def _order_manual_commands(window):
+    """Resolve the two native /compact layouts using only their local neighbours."""
+    db = window.db
+    for command in db.execute(f"SELECT * FROM active WHERE (flags & {COMMAND})!=0"):
+        # The native command replay can follow its own boundary and hidden summary.
+        pos = command["pos"]
+        boundary = db.execute("""
+            SELECT pos,flags FROM active WHERE pos<? AND
+            (visible_user=1 OR (row_type='system' AND subtype='compact_boundary'))
+            ORDER BY pos DESC LIMIT 1
+        """, (pos,)).fetchone()
+        if boundary and boundary["flags"] & MANUAL:
+            db.execute("UPDATE spine SET pos=? WHERE rid=?", (boundary["pos"] - 1, command["rid"]))
+            continue
+
+        # On a fork, use the same timestamp, receipt and summary proof as
+        # the direct reader. Do not load unrelated conversation payloads.
+        near = list(reversed(db.execute(
+            "SELECT * FROM active WHERE pos<=? ORDER BY pos DESC LIMIT 3", (pos,)
+        ).fetchall()))
+        near.extend(db.execute("SELECT * FROM active WHERE pos>? ORDER BY pos LIMIT 1", (pos,)))
+        if len(near) < 3 or near[-1]["row_type"] != "user":
+            continue
+        chain = [r["uuid"] for r in near]
+        positions = {uid: i for i, uid in enumerate(chain)}
+        records = db.execute(f"""
+            SELECT r.rowid AS rid, r.* FROM claude_compact_records r
+            WHERE source_path=? AND source_device=? AND source_inode=?
+              AND source_offset<? AND is_sidechain IS NOT 1 AND (flags & {TEAM})=0
+              AND (flags & {MANUAL})!=0 AND logical_parent_uuid IN (?,?)
+              AND NOT EXISTS (SELECT 1 FROM spine WHERE rid=r.rowid) LIMIT 17
+        """, (*window.key, command["source_offset"], *chain[:2])).fetchall()
+        if not records or len(records) > 16:
+            continue
+        children = {}
+        metadata = _window_metadata(near + records)
+        for record in records:
+            links = db.execute(f"""
+                SELECT * FROM claude_compact_records WHERE source_path=? AND source_device=?
+                  AND source_inode=? AND parent_uuid=? AND is_sidechain IS NOT 1
+                  AND (flags & {TEAM})=0 AND row_type='user' AND source_offset<? LIMIT 16
+            """, (*window.key, record["uuid"], command["source_offset"])).fetchall()
+            children[record["uuid"]] = [r["uuid"] for r in links]
+            metadata.update(_window_metadata(links))
+
+        def read(uid):
+            window.source.seek(metadata[uid][5])
+            return json.loads(index_line(window.source, metadata[uid][7]))
+
+        matched = _split_manual_compact_boundaries(
+            chain, metadata, positions, children, list(children), read)
+        for record in records:
+            if matched.get(command["uuid"]) == record["uuid"]:
+                db.execute("INSERT INTO spine VALUES (?,?)", (pos + 1, record["rid"]))
+
+
+def _order_delayed_retries(window, max_record_bytes):
+    """Apply the existing retry proof to a bounded neighbourhood of the fork."""
+    db = window.db
+    for retry in db.execute("""
+        SELECT * FROM active WHERE row_type='system' AND subtype='api_error'
+    """):
+        parent = db.execute(
+            "SELECT * FROM active WHERE pos<? ORDER BY pos DESC LIMIT 1", (retry["pos"],)
+        ).fetchone()
+        if not parent or parent["uuid"] != retry["parent_uuid"]:
+            continue
+        following = db.execute(
+            "SELECT * FROM active WHERE pos>? AND visible_user=1 ORDER BY pos LIMIT 1",
+            (retry["pos"],),
+        ).fetchone()
+        if not following:
+            continue
+        siblings = db.execute(f"""
+            SELECT rowid AS rid, * FROM claude_compact_records
+            WHERE source_path=? AND source_device=? AND source_inode=?
+              AND source_offset>? AND source_offset<? AND is_sidechain IS NOT 1
+              AND (flags & {TEAM})=0 ORDER BY source_offset LIMIT ?
+        """, (*window.key, parent["source_offset"], retry["source_offset"],
+              _MAX_DELAYED_RETRY_TAIL_ROWS + 1)).fetchall()
+        if not siblings or len(siblings) > _MAX_DELAYED_RETRY_TAIL_ROWS:
+            continue
+        rows = _window_metadata([parent, retry, following, *siblings])
+        if sum(row[7] for row in rows.values()) > 8 * 1024 * 1024:
+            continue
+        chain = [parent["uuid"], retry["uuid"], following["uuid"]]
+        children = {}
+        for row in siblings:
+            children.setdefault(row["parent_uuid"], []).append(row["uuid"])
+        recovered = _delayed_retry_tail(
+            window.source, chain[1], 1, chain, set(chain), rows, children,
+            max_record_bytes=max_record_bytes)
+        if recovered:
+            ids = {row["uuid"]: row["rid"] for row in siblings}
+            db.executemany("INSERT INTO spine VALUES (?,?)", (
+                (parent["pos"] + i, ids[msg.uuid]) for i, msg in enumerate(recovered[1], 1)
+            ))
+
+
+def _window_page(session_id, path, window, before, limit, budget, max_record_bytes,
+                 include_uncompacted, soft, lazy_images, tool_result_max, detail_part):
+    if not include_uncompacted and (window.gap or not window.has_boundary()):
+        return None
+    records, more, cursor = window.page(
+        before, limit, budget, soft, lazy_images,
+        project=lazy_images and tool_result_max is not None, part=detail_part)
+    if any(r["record_bytes"] > max_record_bytes for r in records):
+        return None
+    rows = _window_metadata(records)
+    deferred = set()
+    if lazy_images and (window.projected or sum(r["record_bytes"] for r in records) > budget):
+        deferred = {r["uuid"] for r in records if r["flags"] & IMAGE_RECEIPT
+                    and (window.projected or r["record_bytes"] > 4096)}
+    results = {r["uuid"] for r in records if window.projected and r["flags"] & RECEIPT
+               and r["record_bytes"] > RESULT_PREVIEW_BYTES and r["row_type"] == "user"
+               and r["uuid"] not in deferred}
+    preview_budget = budget
+    if results:
+        preview_budget -= sum(min(4096, r["record_bytes"]) if r["uuid"] in deferred
+                              else r["record_bytes"] for r in records if r["uuid"] not in results)
     loaded = _load_compact_chain_messages(
-        session_id, source_path, ordered_ids, rows, queued,
-        max_record_bytes=max_record_bytes,
-    )
+        session_id, path, list(rows), rows, window, max_record_bytes=max_record_bytes,
+        deferred_images=deferred, projected_results=results, preview_budget=preview_budget,
+        tool_result_max=tool_result_max)
     if loaded is None:
         return None
-    return loaded
+    return CompactTranscriptPage(*loaded, has_more=more, oldest_cursor=cursor,
+                                 detail_parts=window.parts, detail_part=window.part,
+                                 at_head=before is None)
 
 
 def transcript_next_turn_cursor(
@@ -3168,21 +3333,8 @@ def transcript_next_turn_cursor(
     max_record_bytes: int,
 ) -> str | None:
     """Find the next visible user boundary for a source-bound history read."""
-    indexed = _compact_chain_index(
-        path, index_store=index_store, snapshot_size=snapshot_size,
-        max_record_bytes=max_record_bytes, include_uncompacted=True,
-    )
-    if indexed is None:
-        return None
-    ordered_ids, rows, _ = indexed
-    previous = None
-    for uid in ordered_ids:
-        row = rows[uid]
-        if row[6] and isinstance(row[8], str):
-            if previous == turn_id:
-                return row[8]
-            previous = row[8]
-    return None
+    return _read_window(path, index_store, snapshot_size, max_record_bytes,
+                        lambda window: window.next_cursor(turn_id))
 
 
 def transcript_compact_history_page(
@@ -3192,6 +3344,11 @@ def transcript_compact_history_page(
     before: str | None = None,
     limit: int = 60,
     max_payload_bytes: int | None = None,
+    soft_payload_bytes: int | None = None,
+    lazy_images: bool = False,
+    tool_result_max: int | None = None,
+    detail_part: int | None = None,
+    detail_turn: str | None = None,
     index_store=None,
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
@@ -3208,66 +3365,13 @@ def transcript_compact_history_page(
     source_path = path or transcript_path(session_id)
     if not source_path:
         return None
-    indexed = _compact_chain_index(
-        source_path,
-        index_store=index_store,
-        snapshot_size=snapshot_size,
-        max_record_bytes=max_record_bytes,
-        include_uncompacted=include_uncompacted,
-    )
-    if indexed is None:
-        return None
-    ordered_ids, rows, queued = indexed
-    visible = [
-        (index, rows[uid][8])
-        for index, uid in enumerate(ordered_ids)
-        if bool(rows[uid][6])
-    ]
-    if not visible:
-        if before is None and any(rows[uid][:2] == ("system", REWIND_ANCHOR) for uid in ordered_ids):
-            return CompactTranscriptPage([], {}, {}, False, None)
-        return None
-    end = len(visible)
-    if before is not None:
-        found = next(
-            (index for index, (_, uid) in enumerate(visible)
-             if uid == before),
-            None,
-        )
-        if found is None:
-            return None
-        end = found
-    bounded_limit = max(1, min(200, int(limit)))
-    start = max(0, end - bounded_limit)
-    chain_end = visible[end][0] if end < len(visible) else len(ordered_ids)
-    payload_prefix = [0]
-    for uid in ordered_ids:
-        metadata = rows[uid]
-        payload_prefix.append(payload_prefix[-1] + (
-            int(metadata[7])
-            if metadata[0] in {"user", "assistant"} or metadata[6] else 0
-        ))
-    while True:
-        chain_start = 0 if start == 0 else visible[start][0]
-        payload_bytes = payload_prefix[chain_end] - payload_prefix[chain_start]
-        if max_payload_bytes is None or payload_bytes <= max_payload_bytes:
-            break
-        if end - start <= 1:
-            return None
-        start += 1
-    selected_ids = ordered_ids[chain_start:chain_end]
-    loaded = _load_compact_chain_messages(
-        session_id, source_path, selected_ids, rows, queued,
-        max_record_bytes=max_record_bytes)
-    if loaded is None:
-        return None
-    messages, timestamps, internal_events = loaded
-    return CompactTranscriptPage(
-        messages=messages,
-        timestamps=timestamps,
-        internal_events=internal_events,
-        has_more=start > 0,
-        oldest_cursor=visible[start][1] if start < end else None,
+    budget = min(max_payload_bytes if max_payload_bytes is not None else 32 << 20, 32 << 20)
+    return _read_window(
+        source_path, index_store, snapshot_size, max_record_bytes,
+        lambda window: _window_page(
+            session_id, source_path, window, window.next_cursor(detail_turn) if detail_turn else before,
+            limit, budget, max_record_bytes, include_uncompacted, soft_payload_bytes,
+            lazy_images, tool_result_max, detail_part),
     )
 
 
@@ -3511,11 +3615,13 @@ def translate_history(
         raw_content: Any,
         *,
         is_error: bool,
+        receipt_limit: int = tool_result_max,
         source_uid: str | None = None,
     ) -> ProcessEvent:
         image_path, image_parent = image_read
         tool_name = history_tool_names.get(tool_id) or "Read"
-        if not is_error and _claude_image_blocks(raw_content):
+        checked = raw_content.ref if isinstance(raw_content, _CheckedImage) else None
+        if not is_error and (checked or _claude_image_blocks(raw_content)):
             event = ProcessEvent(
                 item_id=tool_id,
                 kind="server_tool",
@@ -3524,14 +3630,14 @@ def translate_history(
                 turn_id=current_turn_id,
                 parent_id=image_parent,
                 title="查看图片",
-                input={"file_path": image_path},
+                input={"file_path": image_path, **({"history_image": checked} if checked else {})},
                 tool="view_image",
                 background=background_followup or None,
             )
         else:
             output, was_truncated = bounded_text(
                 _safe_image_read_result_content(tool_name, raw_content),
-                tool_result_max,
+                receipt_limit,
             )
             _category, fallback_title, _server = _tool_meta(
                 tool_name, {"file_path": image_path})
@@ -3649,14 +3755,8 @@ def translate_history(
             continue
         role = msg.get("role") or m.type
         content = msg.get("content")
-        # toolUseResult belongs to the transcript envelope, not message.
-        # It has no tool id: a batched result row cannot attribute it safely.
-        native_result = (
-            getattr(m, "tool_use_result", None)
-            if isinstance(content, list) and sum(
-                _claude_history_tool_result_block(block) for block in content
-            ) == 1 else None
-        )
+        native_result = _single_native_result(content, getattr(m, "tool_use_result", None))
+        receipt_limit = min(tool_result_max, getattr(m, "receipt_limit", tool_result_max))
         source_uid = m.uuid if isinstance(m.uuid, str) else ""
         message_uid = _history_id(source_uid, "msg", str(message_index))
 
@@ -3778,13 +3878,14 @@ def translate_history(
                                 image_read,
                                 raw_result_content,
                                 is_error=is_error,
+                                receipt_limit=receipt_limit,
                                 source_uid=source_uid,
                             ))
                             continue
                         text, was_truncated = bounded_text(
                             _safe_result_content(
                                 history_tool_names.get(tool_id), raw_result_content),
-                            tool_result_max)
+                            receipt_limit)
                         diff_info = history_tool_diffs.pop(tool_id, None)
                         tool_path = history_tool_paths.pop(tool_id, None)
                         native_diff = (native_claude_diff(native_result, tool_path)
