@@ -245,8 +245,14 @@ class AgentRoute:
 class ClaudeAgentRegistry:
     """Per-resident-session isolated translators for forwarded Agent traffic."""
 
-    def __init__(self, tool_result_max: int):
+    def __init__(
+        self, tool_result_max: int,
+        launch_tool_id: Callable[[str], str | None] | None = None,
+    ):
         self.tool_result_max = tool_result_max
+        # Looks up the tool call that first launched an Agent this registry
+        # has never seen, i.e. one started before the wrapper restarted.
+        self.launch_tool_id = launch_tool_id
         self.runs: dict[str, AgentRunProjection] = {}
         self.run_by_tool: dict[str, str] = {}
         self.run_by_agent: dict[str, str] = {}
@@ -374,7 +380,12 @@ class ClaudeAgentRegistry:
         # task type when the preceding Agent ToolUse was not observed.
         if (tool_id and isinstance(message, TaskStartedMessage)
                 and _is_agent_task_type(message.task_type)):
-            return self._ensure_run(tool_id)
+            # Resuming an Agent reports the SendMessage call here, while its
+            # own messages, sidecar and history keep the launching call. Use
+            # that one, or the run splits into an empty card and a hidden one.
+            launcher = (self.launch_tool_id(task_id)
+                        if self.launch_tool_id and isinstance(task_id, str) else None)
+            return self._ensure_run(launcher or tool_id)
         return None
 
     @staticmethod
@@ -650,6 +661,18 @@ def _source_agent_metadata(
         parent_agent_id if isinstance(parent_agent_id, str) else None,
         _short_text(title, 1000),
     )
+
+
+def source_launch_tool_id(main_path: str | None, agent_id: str) -> str | None:
+    """Return the tool call that launched one Agent, from its own sidecar."""
+    if not main_path or not _SAFE_AGENT_ID.fullmatch(agent_id):
+        return None
+    root = os.path.join(os.path.splitext(main_path)[0], "subagents")
+    source = os.path.join(root, f"agent-{agent_id}.jsonl")
+    sidecar = os.path.splitext(source)[0] + ".meta.json"
+    if any(os.path.islink(path) for path in (root, source, sidecar)):
+        return None
+    return _source_agent_metadata(source)[0] or None
 
 
 def _main_metadata(

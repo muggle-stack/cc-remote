@@ -292,6 +292,7 @@ from cc_remote.wrapper.claude_agents import (
     ClaudeAgentRegistry,
     agent_quota_event,
     resolve_source_agent,
+    source_launch_tool_id,
     translate_source_agent,
 )
 from cc_remote.wrapper.stream import (
@@ -3317,6 +3318,21 @@ class WrapperMachine:
             directory=directory,
         )
         return str(path) if path is not None else None
+
+    def _claude_agent_launch_tool_id(
+        self, ctx: SessionContext, agent_id: str,
+    ) -> str | None:
+        if not ctx.session_id:
+            return None
+        try:
+            return source_launch_tool_id(self._claude_transcript_path(
+                self._claude_profile_for_ctx(ctx), ctx.session_id,
+                directory=ctx.cwd), agent_id)
+        except Exception as exc:
+            # Identity recovery is optional; the live stream must continue.
+            log.warning("Claude Agent launch identity unavailable",
+                        error_type=type(exc).__name__)
+            return None
 
     def _claude_transcript_path_for_wire(
         self,
@@ -6794,7 +6810,10 @@ class WrapperMachine:
         """Install the complete per-session Claude bridge on one SDK handle."""
         self._reset_claude_task_lifecycle(ctx)
         if ctx.space == "code" and ctx.claude_agents is None:
-            ctx.claude_agents = ClaudeAgentRegistry(self.cfg.tool_result_max)
+            ctx.claude_agents = ClaudeAgentRegistry(
+                self.cfg.tool_result_max,
+                launch_tool_id=lambda agent_id: self._claude_agent_launch_tool_id(
+                    ctx, agent_id))
         elif ctx.space != "code":
             ctx.claude_agents = None
         sdk.ask_server = make_ask_server(

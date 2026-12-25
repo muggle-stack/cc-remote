@@ -11,6 +11,7 @@ from claude_agent_sdk.types import (
     AssistantMessage,
     StreamEvent,
     SystemMessage,
+    TaskNotificationMessage,
     TaskProgressMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
@@ -605,3 +606,71 @@ def test_agent_detail_distinguishes_nested_agent_from_background_bash(
     assert processes[nested_run_id]["parent_id"] == "nested-agent"
     assert "PRIVATE NESTED PROMPT" not in json.dumps(
         detail.events, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("sidecar", ["present", "missing", "symlink"])
+def test_agent_resumed_after_restart_keeps_its_original_card(tmp_path, monkeypatch, sidecar):
+    async def run():
+        machine, _transport = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        ctx.sdk = SimpleNamespace(observe_goal_message=lambda *_: (False, None))
+        machine.sessions[ctx.key] = ctx
+        main = tmp_path / "session.jsonl"
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: str(main))
+        # A new wrapper process: nothing has been observed for this session.
+        ctx.claude_agents = None
+        machine._configure_claude_sdk_callbacks(ctx, ctx.sdk)
+        child = tmp_path / "session" / "subagents" / "agent-native.jsonl"
+        child.parent.mkdir(parents=True)
+        child.write_text(json.dumps({
+            "type": "assistant", "agentId": "native", "sessionId": "session",
+            "isSidechain": True, "uuid": "reply", "effort": "high",
+            "message": {"model": "claude-test"},
+        }) + "\n")
+        meta = child.with_suffix(".meta.json")
+        target = tmp_path / "elsewhere.json" if sidecar == "symlink" else meta
+        if sidecar != "missing":
+            target.write_text(json.dumps({"toolUseId": "launcher"}))
+        if sidecar == "symlink":
+            meta.symlink_to(target)
+
+        async def receive(message):
+            await machine._on_claude_background_message(ctx, message, "turn")
+
+        await receive(TaskStartedMessage(
+            subtype="task_started", data={}, task_id="native",
+            description="Review", task_type="local_agent", uuid="started",
+            session_id=ctx.key, tool_use_id="send-message",
+        ))
+        await receive(AssistantMessage(
+            content=[TextBlock(text="Continuing")], model="claude-test",
+            parent_tool_use_id="launcher", stop_reason="end_turn", uuid="reply",
+        ))
+        original, resumed = map(public_agent_run_id, ("launcher", "send-message"))
+        if sidecar != "present":
+            assert set(ctx.claude_background_processes) == {resumed}
+            return
+        assert set(ctx.claude_background_processes) == {original}
+        assert set(ctx.claude_agents.runs) == {original}
+        settings = await machine._handle_get_agent_settings(SimpleNamespace(
+            session_id=ctx.key, client_id="web", request_id="settings",
+            owner_id=None, route_id=None, run_ids=[original],
+        ))
+        assert settings.items[original].model_dump() == {
+            "model": "claude-test", "effort": "high"}
+        detail = await machine._handle_get_agent_detail(SimpleNamespace(
+            session_id=ctx.key, run_id=original, request_id="detail", client_id="web",
+        ))
+        assert detail.status == "running" and detail.title == "Review"
+        assert any(event.get("text") == "Continuing" for event in detail.events)
+
+        # The resumed run also settles by the SendMessage call id.
+        await receive(TaskNotificationMessage(
+            subtype="task_notification", data={}, task_id="native", status="completed",
+            output_file="", summary="Done", uuid="done", session_id=ctx.key,
+            tool_use_id="send-message",
+        ))
+        assert not ctx.claude_background_processes
+        assert ctx.claude_agents.snapshot(original).status == "succeeded"
+
+    asyncio.run(run())
