@@ -722,6 +722,7 @@ export function BtwPanel(props: Props) {
         {!!p.rt?.backgroundProcesses.length && (
           <div className="runbar show">
             <BackgroundTaskControl key={p.draftKey} alertScope={p.taskAlertScope}
+              alertSource={p.engine === "codex" ? p.asyncQuestionSource : undefined}
               processes={p.rt.backgroundProcesses}
               onOpenFile={p.onOpenFile} onRequestParameters={p.onRequestTaskParameters} />
           </div>

@@ -127,9 +127,14 @@ that continuation. Receipts in the same continuation share the label
 until the next visible answer, including after compact history restore.
 Once Codex accepts a result, its command leaves the panel. The worker still
 tracks the callback for recovery. Failed, rejected or unconfirmed callbacks
-show a retained-result warning. Their command output remains available
-through `task_result`. The panel is not a
-complete archive of successfully delivered tasks.
+show a retained-result warning. Expand and collapse a warning's details to
+mark that outcome as reviewed across browsers signed in to the same Relay
+account. Main and side chats keep separate reviews. The Relay stores up to
+256 task references per device, space and session, without commands or output.
+An offline browser keeps reviews locally and syncs matching warnings when it
+reconnects or revisits the session. Opening a running task leaves later warnings
+unread. Command output remains available through `task_result`. The panel is
+not a complete archive of successfully delivered tasks.
 
 The worker retries every 30 seconds after a pre-submission disconnect or a
 native overload or shutdown response that confirms the request was not accepted.
