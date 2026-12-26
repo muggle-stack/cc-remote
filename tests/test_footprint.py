@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cc_remote.protocol import (
-    Delta, OpenBtw, Query, SetModel, StateEvent, ToolResult, ToolUse, UserMsg,
+    ClearGoal, Delta, OpenBtw, Query, SetGoal, SetModel, StateEvent, ToolResult, ToolUse, UserMsg,
 )
 from cc_remote.wrapper import footprint, history_store
 from cc_remote.wrapper import machine as machine_module
@@ -118,6 +118,8 @@ async def test_tools_that_live_inside_the_process_pin_it(tool, arguments, held):
 @pytest.mark.parametrize("command", [
     SetModel(sid="idle", model="claude-sonnet-5"),
     OpenBtw(sid="idle", request_id="r", client_id="c"),
+    SetGoal(sid="idle", objective="ship"),
+    ClearGoal(sid="idle"),
 ], ids=lambda command: command.type)
 async def test_session_control_resumes_a_released_session(monkeypatch, command):
     machine, _ = _mk_machine()

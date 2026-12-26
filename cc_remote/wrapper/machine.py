@@ -586,7 +586,7 @@ _PROCESS_BOUND_TOOLS = frozenset({"CronCreate", "ScheduleWakeup", "Monitor"})
 # session switches already resume it on their own.
 _RESUMES_RELEASED_COMMANDS = frozenset({
     "set_model", "set_effort", "set_auto_compact", "set_perm", "compact_session",
-    "open_btw",
+    "open_btw", "set_goal", "clear_goal",
 })
 _CODEX_DAEMON_UNMARKED_EPOCH = "unmarked"
 _CODEX_DELETE_ANCESTRY_LIMIT = 256
