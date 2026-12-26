@@ -225,6 +225,7 @@ from cc_remote.wrapper.claude_rate_limits import (
     read_cached_claude_plan,
 )
 from cc_remote.wrapper.claude_usage import ClaudeUsageError, ClaudeUsageReader
+from cc_remote.wrapper.claude_goal import keep_goal_scans_in
 from cc_remote.wrapper.codex_controls import (
     CODEX_WEB_SEARCH_MODES,
     CodexControls,
@@ -2575,6 +2576,7 @@ class WrapperMachine:
         self._history_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary())
         keep_history_scans_in(cfg.state_dir / "scan-cache")
+        keep_goal_scans_in(cfg.state_dir / "goal-scan-cache")
         self._history_navigation = HistoryNavigation()
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:

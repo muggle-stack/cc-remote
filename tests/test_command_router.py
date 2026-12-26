@@ -162,6 +162,12 @@ def test_command_router_groups_work_mutations_without_changing_the_command(subte
 def test_command_router_preserves_client_hello_and_ping_special_cases():
     async def run():
         target = _Target()
+        target.focused_sid, sent = "focused", []
+
+        async def send(message):
+            sent.append(message)
+
+        target.transport = SimpleNamespace(send=send)
         router = CommandRouter(target)
 
         hello_result = await router.dispatch(SimpleNamespace(
@@ -174,9 +180,9 @@ def test_command_router_preserves_client_hello_and_ping_special_cases():
         assert target.calls == [("_handle_client_hello", "hello")]
         assert non_client_result is UNHANDLED_COMMAND
         assert ping_result is None
-        assert len(target.emitted) == 1
-        assert isinstance(target.emitted[0], Pong)
-        assert target.emitted[0].n == 7
+        # Sent directly: a heartbeat never waits for a session's emit lock.
+        assert target.emitted == []
+        assert [(type(m), m.n, m.sid) for m in sent] == [(Pong, 7, "focused")]
 
     asyncio.run(run())
 

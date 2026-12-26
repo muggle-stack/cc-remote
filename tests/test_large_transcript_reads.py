@@ -1,0 +1,116 @@
+"""An append to a huge transcript must not cost a reread of all of it."""
+
+import asyncio
+import hashlib
+import json
+
+import pytest
+
+from cc_remote.protocol import Ping
+from cc_remote.wrapper import claude_goal, claude_index
+from cc_remote.wrapper.claude_goal import read_claude_goal
+from tests.test_multisession import _mk_ctx, _mk_machine
+
+CHUNK = 4096
+
+
+@pytest.fixture
+def small_chunks(monkeypatch):
+    monkeypatch.setattr(claude_index, "PREFIX_CHUNK", CHUNK)
+    monkeypatch.setattr(claude_index, "CHUNKED_PREFIX_ABOVE", 4 * CHUNK)
+
+
+class Counting:
+    def __init__(self, path):
+        self.file, self.read_bytes = open(path, "rb"), 0
+
+    def seek(self, at):
+        self.file.seek(at)
+
+    def read(self, size):
+        data = self.file.read(size)
+        self.read_bytes += len(data)
+        return data
+
+
+def digest_of(data):
+    digest = claude_index.new_prefix_digest(len(data))
+    digest.update(data)
+    return digest
+
+
+def test_appended_prefix_is_verified_without_rereading_it(tmp_path, small_chunks):
+    data = bytes(range(256)) * 400 + b"tail"
+    path = tmp_path / "t"
+    path.write_bytes(data + b"appended")
+    source = Counting(path)
+
+    resumed = claude_index.verify_prefix(source, len(data), digest_of(data).hexdigest(), turn=0)
+
+    assert source.read_bytes <= 3 * CHUNK < len(data)
+    resumed.update(b"appended")
+    assert resumed.hexdigest() == digest_of(data + b"appended").hexdigest()
+
+
+def test_every_chunk_is_reached_by_some_turn_and_recent_ones_at_once(tmp_path, small_chunks):
+    data = bytearray(b"x" * (10 * CHUNK + 7))
+    stored = digest_of(bytes(data)).hexdigest()
+    for changed in (0, 3 * CHUNK + 1, 9 * CHUNK + 5, len(data) - 1):
+        edited = bytearray(data)
+        edited[changed] ^= 1
+        path = tmp_path / "t"
+        path.write_bytes(edited)
+        seen = [claude_index.verify_prefix(Counting(path), len(data), stored, turn) is None
+                for turn in range(10)]
+        assert any(seen)
+        if changed >= 9 * CHUNK:
+            assert all(seen)
+
+
+def test_a_digest_saved_whole_is_checked_whole_once_and_converted(tmp_path, small_chunks):
+    data = b"y" * (6 * CHUNK)
+    path = tmp_path / "t"
+    path.write_bytes(data)
+
+    converted = claude_index.verify_prefix(
+        Counting(path), len(data), hashlib.sha256(data).hexdigest(), turn=0)
+
+    assert converted.hexdigest() == digest_of(data).hexdigest()
+    assert claude_index.verify_prefix(Counting(path), len(data), "0" * 64, turn=0) is None
+
+
+def _goal(condition, **extra):
+    return json.dumps({"type": "attachment", "timestamp": "2026-12-26T00:00:00Z",
+                       "attachment": {"type": "goal_status", "met": False,
+                                      "condition": condition, **extra}}) + "\n"
+
+
+def test_goal_refresh_parses_only_appended_records(tmp_path, monkeypatch):
+    path = tmp_path / "s.jsonl"
+    path.write_text(_goal("ship it", sentinel=True) + '{"type":"user"}\n' * 50)
+    parsed = []
+    original = claude_goal._apply_goal_record
+    monkeypatch.setattr(claude_goal, "_apply_goal_record",
+                        lambda state, row, *a: (parsed.append(row), original(state, row, *a)))
+    assert read_claude_goal("s", path=str(path), now=2e9)[1]["objective"] == "ship it"
+    first = len(parsed)
+    with path.open("a") as out:
+        out.write(_goal("ship it", reason="not yet"))
+
+    goal = read_claude_goal("s", path=str(path), now=2e9)[1]
+
+    assert len(parsed) == first + 1
+    assert (goal["iterations"], goal["lastReason"]) == (1, "not yet")
+
+
+@pytest.mark.asyncio
+async def test_ping_is_answered_while_a_session_is_publishing_slowly():
+    machine, transport = _mk_machine()
+    ctx = _mk_ctx("busy", "busy")
+    machine.sessions[ctx.key], machine.focused_sid = ctx, ctx.key
+    assert machine._focused_ctx() is ctx
+    async with ctx.emit_lock:
+        await asyncio.wait_for(machine._dispatch_incoming_command(Ping(n=3)), 1)
+        await asyncio.wait_for(machine._command_scheduler.drain(), 1)
+        assert [(m.type, m.n) for m in transport.sent if m.type == "pong"] == [("pong", 3)]
+    await machine._command_scheduler.close()

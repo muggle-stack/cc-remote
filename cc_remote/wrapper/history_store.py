@@ -27,7 +27,8 @@ from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
 from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
 from cc_remote.wrapper.claude_index import (
-    NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, prefix_digest, row_facts,
+    NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, new_prefix_digest, row_facts,
+    verify_prefix,
 )
 
 from cc_remote.attachments import (
@@ -1616,6 +1617,7 @@ class HistoryIndexStore:
         self._compact_memory_lock = RLock()
         # One SHA-256 continuation per source, never transcript bytes.
         self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
+        self._prefix_turns: dict[str, int] = {}
         self._ensure_schema()
 
     @contextmanager
@@ -2327,10 +2329,12 @@ class HistoryIndexStore:
                 if saved and saved[:3] == (version, indexed_size, state["prefix_digest"]):
                     digest = saved[3].copy()
                 else:
-                    digest = prefix_digest(source, indexed_size)
-                    rebuild = digest.hexdigest() != state["prefix_digest"]
+                    turn = self._prefix_turns.get(resolved, 0)
+                    self._prefix_turns[resolved] = turn + 1
+                    digest = verify_prefix(source, indexed_size, state["prefix_digest"], turn)
+                    rebuild = digest is None
             if rebuild:
-                digest = hashlib.sha256()
+                digest = new_prefix_digest(target_size)
                 indexed_size = 0
                 record_count = 0
 

@@ -616,13 +616,13 @@ def test_simultaneous_old_and_new_snapshots_verify_each_prefix_once(tmp_path, mo
     old_end = path.stat().st_size
     assert stream.transcript_plan_messages(SID, **opts)
     checks = []
-    original = history_store.prefix_digest
+    original = claude_index.prefix_digest
 
     def trace(file, size):
         checks.append(size)
         return original(file, size)
 
-    monkeypatch.setattr(history_store, "prefix_digest", trace)
+    monkeypatch.setattr(claude_index, "prefix_digest", trace)
     with path.open("a") as out:
         out.write(json.dumps(_receipt("plan")) + "\n")
     assert len(stream.transcript_plan_messages(SID, **opts, snapshot_size=old_end)) == 1
