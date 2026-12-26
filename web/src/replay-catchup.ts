@@ -81,9 +81,11 @@ export class ReplayCatchup {
         this.waiting.set(sid, { through: frame.to_seq, early: [], chars: 0 });
       } else pending.through = frame.to_seq;
       return deliver(frame);
-    } else if (frame.type === "replay_end" || frame.type === "snapshot") {
-      // Cold resumes can answer with a Snapshot instead of a replay. Normal
-      // ring frames are ordered under emit_lock and cover the early broadcasts.
+    } else if (frame.type === "replay_end"
+        || (frame.type === "snapshot" && frame.seq == null && pending.through == null)) {
+      // Hello's standalone snapshot is unsequenced. Cached command replies
+      // and ring snapshots are ordinary events. Once a replay starts, its
+      // end alone establishes which buffered broadcasts were covered.
       this.progressAt = Date.now();
       this.forget(sid);
       deliver(frame);

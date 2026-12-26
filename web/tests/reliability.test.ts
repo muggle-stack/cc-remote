@@ -18002,11 +18002,16 @@ function assertReconnectKeepsMissedSteps(engine: Engine): void {
     const last = { type: "delta", sid, seq: 7, message_id: "m", text: "end" };
     socket.receive(model);
     socket.receive({ type: "state", sid, seq: 9, state: "idle" });
+    // A retried create or switch can resend its original sequenced snapshot.
+    socket.receive({ type: "snapshot", sid, seq: 1, generation: "g", state: "running", tail_text: "" });
     socket.receive({ type: "delta", sid: "other", seq: 80, message_id: "n", text: "live" });
     assert.equal(client.lastSeqFor("other"), 80);
     assert.equal(client.lastSeqFor(sid), 4, "do not persist a cursor beyond the missing suffix");
     socket.receive({ type: "replay_start", sid, generation: "g", from_seq: 5, to_seq: 8, truncated: false });
     socket.receive({ type: "tool_use", sid, seq: 5, tool: "Bash", tool_use_id: "t", input: {} });
+    // Once replay starts, only its end can release the queued live state.
+    socket.receive({ type: "snapshot", sid, generation: "g", state: "running", tail_text: "" });
+    assert.equal(client.lastSeqFor(sid), 5);
     socket.receive({ type: "delta", sid, seq: 6, message_id: "m", text: "begin" });
     socket.receive(last);
     socket.receive(model);
@@ -18014,7 +18019,7 @@ function assertReconnectKeepsMissedSteps(engine: Engine): void {
     socket.receive(last);
     socket.receive({ type: "state", sid, seq: 9, state: "idle" });
     assert.deepEqual(seen.filter(e => e.sid === sid).map(e => e.type),
-      ["replay_start", "tool_use", "delta", "delta", "model", "replay_end", "state"]);
+      ["replay_start", "tool_use", "snapshot", "delta", "delta", "model", "replay_end", "state"]);
     assert.equal(client.lastSeqFor(sid), 9);
     socket.receive({ type: "model", sid, seq: 15, model: "changed" });
     assert.equal(client.lastSeqFor(sid), 15, "normal live traffic can skip other clients' private frames");
@@ -18075,7 +18080,9 @@ function assertRebuildRetainsReplayBoundary(engine: Engine): void {
     socket.receive({ type: "turn_end", sid, seq: 4, turn_id: "u",
       result: { subtype: "success", is_error: false, duration_ms: 1 } });
     assert.equal(client.lastSeqFor(sid), 1);
-    delta(2);
+    // A snapshot in the ring is itself a replay item, not a boundary.
+    socket.receive({ type: "snapshot", sid, seq: 2, generation: "new", state: "running", tail_text: "" });
+    assert.equal(client.lastSeqFor(sid), 2);
     delta(3);
     socket.receive({ type: "replay_end", sid, to_seq: 3, truncated: false });
     assert.deepEqual(seen, ["replay_start", 1, 2, 3, "replay_end", 4]);

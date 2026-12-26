@@ -26951,6 +26951,10 @@ test("turn regressions restore Claude steps when live settings overtake phone wa
       { type: "model", sid, seq: ++seq, model: "opus" },
     ];
     for (const event of early) relay.emit(event);
+    if (first === 9) {
+      // On the second reconnect a retried switch returns a cached snapshot.
+      relay.emit({ type: "snapshot", sid, seq: 1, generation, cc_session_id: sid, state: "running", tail_text: "" });
+    }
     relay.emit({ type: "replay_start", sid, generation, from_seq: from, to_seq: seq, truncated: false });
     for (const event of [...missed, ...early]) relay.emit(event);
     relay.emit({ type: "replay_end", sid, to_seq: seq, truncated: false });
