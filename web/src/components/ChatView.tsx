@@ -17,6 +17,7 @@ import {
   type Ref,
   type PointerEvent,
   type TouchEvent,
+  type UIEvent,
   type WheelEvent,
 } from "react";
 import {
@@ -92,10 +93,12 @@ import {
   isAtLatestEdge,
   measureBottom,
   OlderHistoryLoadGate,
+  pendingArchiveScroll,
   reconcileScrollWrite,
   shouldPrefetchOlderHistory,
   shouldAutoLoadNewerHistory,
   ScrollFollowController,
+  type ArchiveScrollOrigin,
   type HistoryAnchorPoint,
   type HistoryPageActivity,
   type HistoryPageDirection,
@@ -504,7 +507,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   machineId?: string;
   turns: Turn[];
   completeArchive?: boolean;
-  turnNavigator?: TurnNavigatorProps & { retained?: boolean };
+  turnNavigator?: TurnNavigatorProps & { retained?: boolean; loadingArchive?: boolean };
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
@@ -688,9 +691,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const touchMomentumActiveRef = useRef(false);
   const momentumOffsetRef = useRef(0);
   const deferredScrollRef = useRef<PendingScrollWrite | null>(null);
-  const recentArchiveScrollRef = useRef<{
-    priorTop: number; target: number; expires: number;
-  } | null>(null);
+  const recentArchiveScrollRef = useRef<ArchiveScrollOrigin | null>(null);
   const rememberArchiveScroll = useCallback((priorTop: number, target: number) => {
     const archive = { priorTop, target, expires: performance.now() + USER_SCROLL_INTENT_IDLE_MS };
     recentArchiveScrollRef.current = archive;
@@ -957,7 +958,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       return;
     }
     // A prepend changes the scroll origin. Keep the previous origin until
-    // iOS stops decelerating or the next touch interrupts the fling.
+    // the native gesture stops decelerating.
     if (!(touchMomentumActiveRef.current && isIOS()) && presentAutomaticPrepend(incoming)) return;
     if (historyViewportLeaseRef.current) {
       pendingHistoryPresentationRef.current = incoming;
@@ -1324,15 +1325,23 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const offset = momentumOffsetRef.current;
     const el = scrollRef.current;
     if (!offset || !el) return;
-    const target = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, el.scrollTop + offset));
-    el.scrollTop = target;
+    const before = el.scrollTop;
+    const target = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, before + offset));
+    // Some WebKit scroll surfaces truncate fractional writes. Round once at
+    // the transfer to avoid drifting a pixel on every interrupted gesture.
+    el.scrollTop = Math.round(target);
     // Keep the residual visible until WebKit has actually applied the write.
     const remaining = target - el.scrollTop;
     if (Math.abs(remaining) > 1) deferredScrollRef.current = { target, priorTop: null };
+    // The last write after an interrupted archive scroll can itself precede
+    // another old-range sample. Give this transfer its own short guard.
+    else if (recentArchiveScrollRef.current && el.scrollTop - before > el.clientHeight) {
+      rememberArchiveScroll(before, el.scrollTop);
+    }
     setMomentumOffset(el, deferredScrollRef.current ? remaining : 0);
     lastScrollTopRef.current = el.scrollTop;
     controllerRef.current?.recordProgrammaticScroll(readScrollMetrics(el));
-  }, [setMomentumOffset]);
+  }, [rememberArchiveScroll, setMomentumOffset]);
   useLayoutEffect(() => {
     const content = contentSizerRef.current;
     return () => {
@@ -1427,10 +1436,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
     if (Math.abs(delta) <= 0.5) return false;
     const content = contentSizerRef.current;
-    if ((archiveGestureReflow || touchMomentumActiveRef.current
+    if (((isIOS() && (archiveGestureReflow || touchMomentumActiveRef.current))
           || deferredScrollRef.current?.priorTop === null)
-        && content && !controller.isFollowing() && isIOS()) {
-      // Let WebKit own scrollTop through the pan, deceleration and any
+        && content && !controller.isFollowing()) {
+      // Let the browser own scrollTop through the pan, deceleration and any
       // outstanding write. Shift only the measured reflow above the reader.
       setMomentumOffset(el, momentumOffsetRef.current + delta);
       return true;
@@ -1438,6 +1447,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const previousTop = el.scrollTop;
     // Let the native scroller clamp at its real edges.
     el.scrollTop += delta;
+    // The first measured rows can differ from the archive's estimates.
+    // Rebase the destination by the layout write only, never by finger motion.
+    const origin = recentArchiveScrollRef.current;
+    if (origin && performance.now() < origin.expires) origin.target += el.scrollTop - previousTop;
     // Consecutive measurements can precede the native scroll event. A stale
     // virtual range would unmount the row whose offset we just corrected.
     if (presentedHistoryRef.current.completeArchive) {
@@ -1634,6 +1647,17 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   }, []);
 
   const syncScrollState = useCallback((next: ScrollFollowSnapshot) => {
+    // The controls follow the visible rows while native scrollTop catches up.
+    const offset = momentumOffsetRef.current;
+    const el = scrollRef.current;
+    if (clearArchiveOffsetRef.current) {
+      // During a deferred tail write the rows are pinned by translate.
+      next = { ...next, atBottom: true, nearBottom: true };
+    } else if (offset && el) {
+      const metrics = readScrollMetrics(el);
+      const { atBottom, nearBottom } = measureBottom({ ...metrics, scrollTop: metrics.scrollTop + offset });
+      next = { ...next, atBottom, nearBottom };
+    }
     setScrollState((previous) =>
       previous.followOutput === next.followOutput && previous.nearBottom === next.nearBottom
         && previous.atBottom === next.atBottom
@@ -2657,7 +2681,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ]);
 
   const viewport = followArchiveTail || clearArchiveOffsetRef.current ? scrollRef.current : null;
-  const priorArchiveTop = followArchiveTail && isIOS() ? viewport?.scrollTop : undefined;
+  const priorArchiveTop = followArchiveTail ? viewport?.scrollTop : undefined;
   if (viewport?.clientHeight) {
     // Rekeying the rows can emit a transient scroll to zero on WebKit.
     // Keep rendering the tail until the requested end scroll lands.
@@ -2710,8 +2734,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     }
     virtualizer.scrollOffset = el.scrollTop;
     pendingReadingRestoreRef.current = undefined;
-    if (saved.source !== "navigation" && isIOS()) {
-      // Keep the bookmark in the new virtual range even when WebKit still
+    if (saved.source === "archive" || (saved.source !== "navigation" && isIOS())) {
+      // Keep the bookmark in the new virtual range even when the browser still
       // reports the old scrollTop. Measure its boundary only after shifting
       // the rows by the portion of the write that has not landed yet.
       const target = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, requested));
@@ -2724,10 +2748,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
         window.setTimeout(() => {
           if (recentArchiveScrollRef.current !== archive || userScrollIntentRef.current
               || !momentumOffsetRef.current) return;
-          const before = el.scrollTop;
           settleMomentumOffset();
-          // This fallback can itself precede a new pan in the old range.
-          rememberArchiveScroll(before, el.scrollTop);
         }, USER_SCROLL_INTENT_IDLE_MS);
       }
       readingPositionRef.current = null;
@@ -2806,6 +2827,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     el.addEventListener("scroll", align, { passive: true });
     clearArchiveOffsetRef.current = clear;
     tick();
+    observeScrollLayout();
   });
 
   useEffect(() => {
@@ -3005,8 +3027,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   }));
   // Mount the touch controller even before its marks arrive. Its normal
   // hint timer remembers a recent swipe without rendering a placeholder.
-  // Only touch overlays may appear before the new rows: desktop reserves
-  // horizontal space, which would reflow the thread during a gesture.
+  // Touch overlays can appear immediately. Desktop reserves the gutter
+  // early but waits for the destination rows before showing its markers.
   const navigationRowsReady = scopedPresentedHistory.completeArchive || turnNavigator?.retained;
   const presentedNavigator = turnNavigator
     // Keep the track and open preview mounted during the one-render handoff
@@ -3040,30 +3062,47 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     return () => window.clearTimeout(timer);
   }, [pinnedTurnHighlight]);
 
+  const archiveWaiting = () => pendingHistoryPresentationRef.current?.completeArchive
+    && !presentedHistoryRef.current.completeArchive;
   const scheduleViewportSettle = () => {
     if (userScrollIntentTimerRef.current !== null) {
       window.clearTimeout(userScrollIntentTimerRef.current);
     }
     const timer = window.setTimeout(() => {
-      if (!touchMomentumActiveRef.current || !momentumOffsetRef.current) {
+      const installingArchive = archiveWaiting();
+      if (!installingArchive && !(touchMomentumActiveRef.current && momentumOffsetRef.current)) {
         settleUserScrollIntent();
         return;
       }
-      // After a long frame the idle timer can fire before the next native
-      // offset. Confirm a quiet paint before changing the scroll origin.
+      // The rail can already be visible. Keep the existing rows through a
+      // full quiet paint before switching their native coordinate system.
       const top = scrollRef.current?.scrollTop;
-      window.requestAnimationFrame(() => {
+      let frames = installingArchive ? 2 : 1;
+      const confirm = () => {
         if (userScrollIntentTimerRef.current !== timer) return;
         if (scrollRef.current?.scrollTop !== top) scheduleViewportSettle();
+        else if (--frames) window.requestAnimationFrame(confirm);
         else settleUserScrollIntent();
-      });
+      };
+      window.requestAnimationFrame(confirm);
     }, USER_SCROLL_INTENT_IDLE_MS);
     userScrollIntentTimerRef.current = timer;
   };
 
   const markUserScrollIntent = (direction: UserScrollDirection) => {
     pendingRailJumpRef.current = null;
-    clearArchiveOffsetRef.current?.();
+    // Hand off the still-visible tail before releasing its translation.
+    // Wheel, keyboard and touch all continue in the same coordinate space.
+    const el = scrollRef.current;
+    if (el && clearArchiveOffsetRef.current) {
+      const target = el.scrollHeight - el.clientHeight;
+      clearArchiveOffsetRef.current();
+      if (target > el.scrollTop + 1) {
+        deferredScrollRef.current = { target, priorTop: null };
+        lastScrollTopRef.current = el.scrollTop;
+        setMomentumOffset(el, target - el.scrollTop);
+      }
+    }
     imeTailUntilRef.current = 0;
     restoreNativeScrollRef.current?.();
     explicitLatestRef.current = null;
@@ -3114,9 +3153,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     grouped && target instanceof Element && target.closest(".claude-process-viewport:not([data-full])");
 
   const onThreadPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== "touch") recentArchiveScrollRef.current = null;
     // Touchstart takes over the uncommitted archive shift. Pointerdown can
-    // precede it on iOS and must not clear the only visible tail first.
-    if (event.pointerType === "touch" && clearArchiveOffsetRef.current && isIOS()) return;
+    // precede it and must not clear the only visible tail first.
+    if (event.pointerType === "touch" && clearArchiveOffsetRef.current) return;
     // Pointer events run before touchstart. Let the process gesture decide
     // whether the thread will actually scroll before suspending follow.
     if (event.pointerType !== "touch" || !inProcessViewport(event.target)) markUserScrollIntent("unknown");
@@ -3157,13 +3197,26 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     };
   };
 
-  const onScroll = () => {
-    if (!visibleRef.current) return;
-    const el = scrollRef.current;
+  // Resolve the coordinate system in capture, before the virtualizer's
+  // native scroll listener can replace the visible rows with a distant range.
+  const onScrollCapture = (event: UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
     const controller = controllerRef.current;
-    if (!el || !controller) return;
-    const deferred = deferredScrollRef.current;
+    if (event.target !== el || !visibleRef.current || !controller) return;
+    let deferred = deferredScrollRef.current;
     let shift = momentumOffsetRef.current;
+    const archive = recentArchiveScrollRef.current;
+    if (archive && !deferred && !shift && !clearArchiveOffsetRef.current) {
+      const now = performance.now();
+      if (now >= archive.expires) recentArchiveScrollRef.current = null;
+      else deferred = pendingArchiveScroll(archive, lastScrollTopRef.current, el.scrollTop, el.clientHeight, now);
+      if (deferred && !userScrollIntentRef.current) {
+        // The previous fling resumed without a new touchstart. Keep its
+        // residual offset in layout until the same idle transfer as a pan.
+        touchMomentumActiveRef.current = true;
+        markUserScrollIntent("unknown");
+      }
+    }
     if (deferred) {
       const previous = lastScrollTopRef.current;
       const { baseline, pending } = reconcileScrollWrite(deferred, previous, el.scrollTop, userScrollIntentRef.current);
@@ -3175,8 +3228,15 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       }
     }
     if (shift > 0 || shift !== momentumOffsetRef.current) setMomentumOffset(el, shift);
+  };
+
+  const onScroll = () => {
+    if (!visibleRef.current) return;
+    const el = scrollRef.current;
+    const controller = controllerRef.current;
+    if (!el || !controller) return;
     if (imeTailUntilRef.current > performance.now() && !applyingScrollCommandRef.current
-        && canFollowLiveTail() && !touchMomentumActiveRef.current && !deferred
+        && canFollowLiveTail() && !touchMomentumActiveRef.current && !deferredScrollRef.current
         && !momentumOffsetRef.current && !pendingRailJumpRef.current
         && measureBottom(readScrollMetrics(el)).distance > 1) {
       // Only reset a displaced native layer, once. A real touch/wheel/key
@@ -3429,6 +3489,9 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
       wheelGestureTimerRef.current = null;
       wheelGestureActiveRef.current = false;
       wheelHistoryLoadGateRef.current.endGesture();
+      // A trackpad can still send native offsets after its last wheel event.
+      // Leave the pending archive to the scroll-idle and quiet-frame check.
+      if (archiveWaiting() && userScrollIntentTimerRef.current !== null) return;
       // Wheel-idle is a stronger terminal signal than the generic intent
       // debounce. Publish the final resting row now so late measurements do
       // not fall into the remaining debounce window.
@@ -3461,6 +3524,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     const towardLatest = ["ArrowDown", "PageDown", "End", " "].includes(event.key);
     if (!towardHistory && !towardLatest) return;
     if (grouped && scrollsWithinActivity(target, towardHistory ? -1 : 1)) return;
+    recentArchiveScrollRef.current = null;
     // As with wheel/touch, keep incoming rows pending until native scrolling
     // settles. Otherwise End/ArrowDown can chase a bottom that moves each delta.
     beginHistoryViewportLease();
@@ -3494,27 +3558,6 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     // through a second swipe. Forcing it now loses the next finger delta.
     if (deferredScrollRef.current?.priorTop !== null) settleMomentumOffset();
     beginHistoryViewportLease();
-    const el = event.currentTarget;
-    const archive = recentArchiveScrollRef.current;
-    recentArchiveScrollRef.current = null;
-    if (clearArchiveOffsetRef.current && isIOS()) {
-      // Keep the archive's current visual position, but let the finger move
-      // relative to it instead of continually aligning to the latest row.
-      const target = el.scrollHeight - el.clientHeight;
-      clearArchiveOffsetRef.current();
-      if (target > el.scrollTop + 1) {
-        deferredScrollRef.current = { target, priorTop: null };
-        lastScrollTopRef.current = el.scrollTop;
-        setMomentumOffset(el, target - el.scrollTop);
-      }
-    } else if (archive && archive.target - archive.priorTop > el.clientHeight
-        && performance.now() < archive.expires
-        && Math.abs(el.scrollTop - archive.target) <= 1 && !deferredScrollRef.current) {
-      // A synchronous DOM write can precede the compositor's first pan
-      // sample in the old range. Retire that origin on the first real move.
-      deferredScrollRef.current = { target: el.scrollTop, priorTop: archive.priorTop };
-      lastScrollTopRef.current = el.scrollTop;
-    }
     markUserScrollIntent("unknown");
     if (interruptedPage) presentAutomaticPrepend(interruptedPage);
     historyLoadGateRef.current.beginGesture();
@@ -4122,6 +4165,10 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   }
 
   const hasNavigation = !!presentedNavigator?.marks.length;
+  // A narrow desktop needs the gutter from the first page. Otherwise
+  // mounting the rail can rewrap the very paragraph being read.
+  const navigationGutter = !!turnNavigator?.marks.length
+    || (turnNavigator?.loadingArchive && (hasMore || turns.length > 1));
   const navigationTurn = !hasNavigation ? undefined
     : pinnedTurnHighlight?.scope === scrollScope
       ? turns.find(turn => turn.id === pinnedTurnHighlight.id)
@@ -4137,17 +4184,19 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
           <span>正在加载更新历史…</span>
         </div>
       )}
-      <div className={hasNavigation ? "thread-frame has-turn-navigation" : "thread-frame"}>
+      <div className={hasNavigation ? "thread-frame has-turn-navigation" : "thread-frame"}
+        data-navigation-gutter={navigationGutter || undefined}>
         {/* Native keyboard scrolling must target this surface, not document.body. */}
         <div className="thread" ref={scrollRef} tabIndex={0}
         role="region" aria-label="对话记录"
+        data-partial-tail={historyInsetRef.current.enabled && !hasNewer || undefined}
         data-following-tail={grouped && scrollState.followOutput && !browseMode && !hasNewer || undefined}
         data-detail-anchor-active={activeDetailAnchor ? "true" : "false"}
         data-text-selection-dragging={
           activeTextSelection?.dragging ? "true" : "false"
         }
         data-text-selection-retained={activeTextSelection ? "true" : "false"}
-        onScroll={onScroll} onWheel={onWheel}
+        onScrollCapture={onScrollCapture} onScroll={onScroll} onWheel={onWheel}
         onKeyDown={onKeyDown}
         onPointerDown={onThreadPointerDown}
         onTouchStart={onTouchStart} onTouchMove={onTouchMove}

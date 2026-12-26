@@ -140,9 +140,11 @@ function useProcessInteraction(
   };
 }
 
-function ProcessDisclosure({ className, itemKey, summary, children, unmountOnClose, defaultOpen = false, openOverride,
+function ProcessDisclosure({ className, itemKey, aliasKey, aliasOpen, summary, children, unmountOnClose, defaultOpen = false, openOverride,
   onOpenChange, onInteractionStart, onInteractionEnd }: {
   itemKey?: string;
+  aliasKey?: string;
+  aliasOpen?: boolean;
   className: string;
   summary: ReactNode;
   children: ReactNode;
@@ -154,7 +156,12 @@ function ProcessDisclosure({ className, itemKey, summary, children, unmountOnClo
   onInteractionEnd?: (token: number, followOutput?: boolean) => void;
 }) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState<boolean>();
-  const open = openOverride ?? uncontrolledOpen ?? defaultOpen;
+  const open = openOverride ?? aliasOpen ?? uncontrolledOpen ?? defaultOpen;
+  // Promote only an explicit choice. A restored history row may no longer
+  // have the temporary stream ID, even if the reader never clicked again.
+  useLayoutEffect(() => {
+    if (openOverride == null && aliasOpen != null) onOpenChange?.(aliasOpen);
+  }, [openOverride, aliasOpen, onOpenChange]);
   const tapGuard = useRef(new PointerTapGuard());
   const interaction = useProcessInteraction(onInteractionStart, onInteractionEnd);
   const setOpen = (next: boolean) => {
@@ -162,7 +169,7 @@ function ProcessDisclosure({ className, itemKey, summary, children, unmountOnClo
     onOpenChange?.(next);
   };
   return (
-    <details className={className} data-process-item={itemKey} open={open}>
+    <details className={className} data-process-item={itemKey} data-process-alias={aliasKey} open={open}>
       <summary
         onPointerDown={(event) => {
           if (event.pointerType === "mouse" && event.button === 0) {
@@ -696,13 +703,17 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
   const text = block as TextBlock;
   if (text.channel === "thinking") {
     const key = `reasoning:${text.message_id}`;
+    const alias = text.stream_message_id && `reasoning:${text.stream_message_id}`;
     const content = engine === "dsh" ? dshThinkingText(text.text) : text.text;
     if (grouped && !content.trim()) return null;
     return (
       <ProcessDisclosure className="process-reasoning" itemKey={key} unmountOnClose={grouped}
         defaultOpen={engine === "codex" ? !text.done : !grouped && (engine === "claude" || engine === "antigravity")}
-        openOverride={itemOpen?.(key)}
-        onOpenChange={(open) => onItemOpenChange?.(key, open)}
+        openOverride={itemOpen?.(key)} aliasKey={alias} aliasOpen={alias ? itemOpen?.(alias) : undefined}
+        onOpenChange={(open) => {
+          onItemOpenChange?.(key, open);
+          if (alias && itemOpen?.(alias) !== open) onItemOpenChange?.(alias, open);
+        }}
         onInteractionStart={onInteractionStart}
         onInteractionEnd={onInteractionEnd}
         summary={grouped ? <DshActivityLabel icon="analysis" title={text.done ? "思考" : "正在思考"} showChevron={false}
@@ -717,7 +728,8 @@ function TimelineItem({ block, engine, grouped, onOpenFile, imageAssets, onLoadI
       </ProcessDisclosure>
     );
   }
-  return <div className="process-commentary" data-process-item={grouped ? "commentary:" + text.message_id : undefined}>
+  return <div className="process-commentary" data-process-item={grouped ? "commentary:" + text.message_id : undefined}
+    data-process-alias={grouped && text.stream_message_id ? "commentary:" + text.stream_message_id : undefined}>
     <MessageBlock text={text.text} done={text.done} onOpenFile={onOpenFile} imageAssets={imageAssets}
     onLoadImage={onLoadImage} onAuthorizeImage={onAuthorizeImage}
     onPreviewImage={onPreviewImage} /></div>;
@@ -925,6 +937,12 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   onOpenAgent?: (runId: string, title?: string) => void;
 } & SessionMessageToolContext) {
   const { grouped, keepReplies, full, sticky } = useProcessAppearance(engine);
+  // Agent details have no ChatView bookmark owner. Keep the reader's
+  // choices at the timeline level so changing a row's parent is harmless.
+  const [localItems, setLocalItems] = useState<Record<string, boolean>>({});
+  const readItem = itemOpen ?? (key => localItems[key]);
+  const rememberItem = onItemOpenChange ?? ((key, value) =>
+    setLocalItems(previous => ({ ...previous, [key]: value })));
   const compact = grouped && supportsProcessStyle(engine);
   const groupedLive = grouped && !done && !foregroundPaused;
   const retainedPlanBlock = useRef<ProcessBlock | null>(null);
@@ -1179,7 +1197,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           active={processActive} sessionMessages={sessionMessages}
           sessionLink={sessionLink} onOpenSession={onOpenSession} />
       : <TimelineItem key={row.block.kind === "text"
-          ? `text-${row.block.message_id}` : `process-${row.block.item_id}`}
+          ? `text-${row.block.stream_message_id ?? row.block.message_id}` : `process-${row.block.item_id}`}
           block={row.block} engine={engine} grouped={grouped}
           onOpenFile={onOpenFile}
           imageAssets={imageAssets} onLoadImage={onLoadImage}
@@ -1190,7 +1208,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           onLoadHistoryImage={onLoadHistoryImage}
           onPreviewHistoryImage={onPreviewHistoryImage}
           onOpenAgent={onOpenAgent}
-          itemOpen={itemOpen} onItemOpenChange={onItemOpenChange}
+          itemOpen={readItem} onItemOpenChange={rememberItem}
           onInteractionStart={onInteractionStart}
           onInteractionEnd={onInteractionEnd} />
   );

@@ -1,6 +1,10 @@
-.has-turn-navigation {
+.thread-frame[data-navigation-gutter] {
   --turn-navigation-inset: 8px;
   --turn-navigation-width: 34px;
+}
+/* Reserve only the gutter while loading. Early layout containment changes
+   WebKit's scroll measurements during the first history prepend. */
+.has-turn-navigation {
   container-type: inline-size;
 }
 .turn-navigation {
@@ -73,7 +77,7 @@
 }
 @media (hover: hover) and (pointer: fine) {
   /* Keep the transcript centered when its existing margin already fits the rail. */
-  .has-turn-navigation > .thread > .thread-in {
+  .thread-frame[data-navigation-gutter] > .thread > .thread-in {
     padding-inline-start: max(var(--thread-content-inset),
       calc(var(--turn-navigation-inset) + var(--turn-navigation-width) + 8px
         - (100% - min(100%, var(--thread-content-width))) / 2));

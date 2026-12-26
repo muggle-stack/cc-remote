@@ -20,8 +20,7 @@
   position:sticky; top:0; z-index:3;
   background:var(--demo-bg,var(--bg));
 }
-.work-thread-shell .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--raised) }
-:is(.btw-panel:not(.dsh-sidechat),.agent-detail-panel) .dsh-process[data-sticky-process] > .turn-process-controls { background:var(--surface) }
+:is(.btw-panel:not(.dsh-sidechat),.agent-detail-panel) .dsh-process.open[data-sticky-process] > .turn-process-controls { background:var(--surface) }
 .flow-count {
   margin-left:auto; padding-left:5px; color:var(--dim); font-size:12px;
   font-weight:400; font-variant-numeric:tabular-nums; white-space:nowrap;

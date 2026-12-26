@@ -54,8 +54,13 @@ export function processReadingRow(body: HTMLElement, top: number) {
 
 export function resolveProcessItem(body: HTMLElement, item: HTMLElement) {
   if (body.contains(item)) return item;
-  const key = item.dataset.processItem;
-  return key ? body.querySelector<HTMLElement>(`[data-process-item="${CSS.escape(key)}"]`) : null;
+  for (const id of [item.dataset.processItem, item.dataset.processAlias]) {
+    if (!id) continue;
+    const key = CSS.escape(id);
+    const match = body.querySelector<HTMLElement>(`[data-process-item="${key}"],[data-process-alias="${key}"]`);
+    if (match) return match;
+  }
+  return null;
 }
 
 // A standalone thought can move into a tool step. Its absolutely positioned

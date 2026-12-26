@@ -14,6 +14,7 @@ import {
   OlderHistoryLoadGate,
   measureBottom,
   NEAR_BOTTOM_PX,
+  pendingArchiveScroll,
   reconcileScrollWrite,
   shouldAutoLoadOlderHistory,
   shouldPrefetchOlderHistory,
@@ -22,6 +23,24 @@ import {
 } from "../src/scroll-follow.ts";
 import { ScrollCoordinator } from "../src/scroll-coordinator.ts";
 import { updateTurnKeySnapshot } from "../src/virtual-turn-keys.ts";
+
+{
+  const origin = { priorTop: 3184, target: 117784, expires: 260 };
+  const resolve = (previous: number, top: number, now = 140) =>
+    pendingArchiveScroll(origin, previous, top, 780, now);
+  assert.equal(resolve(117784, 117784), null, "a late event without a stale offset is harmless");
+  assert.equal(resolve(117784, 117761), null, "normal motion stays in the new range");
+  assert.equal(resolve(117784, 3161, 260), null, "do not retain an old origin indefinitely");
+  assert.equal(resolve(117784, 0), null, "an unrelated jump is not residual motion");
+  assert.equal(resolve(6000, 3161), null, "the reader has left the handoff");
+  assert.equal(pendingArchiveScroll({ ...origin, target: 3700 }, 3700, 3161, 780, 100), null);
+  assert.equal(pendingArchiveScroll({ ...origin, target: 4100 }, 4100, 3500, 780, 100), null,
+    "a regular page-up stays in the new range even when it lands near the old origin");
+  const late = resolve(117772, 3161)!;
+  assert.equal(late.priorTop, 3172, "12 pixels already arrived in the new range");
+  const { baseline } = reconcileScrollWrite(late, 117772, 3161, true);
+  assert.equal(117772 - baseline + 3161, 117761, "only 23 pixels of physical motion");
+}
 
 {
   const pending = { target: 30_000, priorTop: null };

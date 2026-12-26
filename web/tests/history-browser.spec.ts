@@ -953,15 +953,24 @@ async function mockRightPanelRelay(
 
 async function mockTurnNavigationRelay(
   page: import("@playwright/test").Page,
-  { archive = true, count = 84, tallHead = false, holdOlder = false } = {},
+  { archive = true, count = 84, head = "normal", holdOlder = false, work = false,
+    engine = "codex" }: {
+    archive?: boolean; count?: number; head?: "normal" | "tall" | "short" | "scrollable"; holdOlder?: boolean;
+    engine?: "codex" | "claude" | "dsh" | "antigravity";
+    work?: boolean;
+  } = {},
 ) {
   const sid = "layout-parent";
+  // On a tablet four phone-sized samples cannot pan 250px or put the first
+  // turn above the viewport. Keep that precondition for momentum fixtures.
+  const headRepeats = head === "tall" ? 130 : head === "scrollable" && (page.viewportSize()?.width ?? 0) > 700 ? 39 : 11;
   const turns = Array.from({ length: count }, (_, index) => ({
     id: `nav-${index + 1}`, prompt: `定位问题 ${index + 1}`, done: true,
     blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
       message_id: `nav-answer-${index + 1}`,
-      text: `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(tallHead && index >= count - 4 ? 130 : 11)}` },
-    ...(index === 0 ? [{
+      text: head === "short" ? "短回复"
+        : `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(index >= count - 4 ? headRepeats : 11)}` },
+    ...(index === 0 && head !== "short" ? [{
       kind: "text" as const, channel: "final" as const, done: true, delivery: "async" as const,
       message_id: "nav-old-question", text: "历史上的未答问题",
       questions: [{ title: "历史上的未答问题" }],
@@ -975,8 +984,14 @@ async function mockTurnNavigationRelay(
       events: [], before, turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0 };
   }
   let pendingArchive: PanelRelayEvent[] = [];
-  const relay = await mockRightPanelRelay(page, { retained: false,
+  if (work) await page.addInitScript(() => localStorage.setItem("cc_remote_space", "work"));
+  const relay = await mockRightPanelRelay(page, { retained: false, engine,
     devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: archive }],
+    listReply: command => work && command.space === "work" ? {
+      type: "session_list", engine, space: "work", request_id: String(command.cmd_id),
+      sessions: [{ session_id: sid, summary: "Work", engine, space: "work",
+        cwd: "/tmp/layout", state: "idle", last_modified: "100" }],
+    } : undefined,
     historyReply: command => holdOlder && command.before ? null : reply(command.before as string | undefined),
     navigationReply: command => {
       const envelope = { type: "turn_navigation" as const, session_id: sid,
@@ -1085,7 +1100,7 @@ test("turn navigation returning to latest supersedes touch momentum while the ar
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { tallHead: true });
+  const relay = await mockTurnNavigationRelay(page, { head: "tall" });
   await page.goto("/");
   const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
   const bottom = page.locator(".pane .scroll-bottom-btn");
@@ -1250,7 +1265,7 @@ for (const paging of [false, true]) {
       localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
     }, APPEARANCE_STORAGE_KEY);
     await page.setViewportSize({ width: 440, height: 956 });
-    const relay = await mockTurnNavigationRelay(page, { tallHead: !paging, holdOlder: true });
+    const relay = await mockTurnNavigationRelay(page, { head: paging ? "normal" : "tall", holdOlder: true });
     await page.goto("/");
     const thread = page.locator(".pane .thread").first();
     const latest = thread.locator('[data-turn-id="nav-84"]');
@@ -1313,7 +1328,7 @@ for (const scenario of ["late page", "next swipe", "reverse swipe", "measured ar
     await page.addInitScript(({ key, archive }) => {
       localStorage.setItem(key, JSON.stringify({ turnNavigation: archive }));
     }, { key: APPEARANCE_STORAGE_KEY, archive });
-    const relay = await mockTurnNavigationRelay(page, { holdOlder: true });
+    const relay = await mockTurnNavigationRelay(page, { holdOlder: true, head: "scrollable" });
     await page.goto("/");
     const thread = page.locator(".pane .thread").first();
     const anchor = thread.locator('[data-turn-id="nav-84"]');
@@ -1396,7 +1411,7 @@ test("turn navigation reversing an iOS pan never scrolls beyond the last message
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { holdOlder: true });
+  const relay = await mockTurnNavigationRelay(page, { holdOlder: true, head: "scrollable" });
   await page.goto("/");
   const thread = page.locator(".pane .thread").first();
   await expect.poll(relay.archiveAcks).toEqual([40]);
@@ -1438,12 +1453,11 @@ test("turn navigation reversing an iOS pan never scrolls beyond the last message
   await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
 });
 
-test("turn navigation keeps the reading row when touch interrupts a deferred archive scroll", async ({ page }, info) => {
-  test.skip(!isMobileWebKitProject(info.project.name), "iOS archive handoff");
+test("turn navigation keeps the reading row when touch or wheel interrupts a deferred archive scroll", async ({ page, isMobile }) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
   await page.goto("/");
   const thread = page.locator(".pane .thread").first();
   await expect.poll(relay.archiveAcks).toEqual([40]);
@@ -1464,13 +1478,24 @@ test("turn navigation keeps the reading row when touch interrupts a deferred arc
         el.dataset.endDelivered = "true";
       }
     }, { once: true });
+    const shell = el.closest(".thread-shell")!;
+    const observer = new MutationObserver(() => {
+      if (shell.querySelector(".scroll-bottom-btn")) el.dataset.latestFlashed = "true";
+    });
+    observer.observe(shell, { childList: true, subtree: true });
+    el.addEventListener("interrupt", () => observer.disconnect(), { once: true });
     return { top, bottom: el.querySelector('[data-turn-id="nav-84"]')!.getBoundingClientRect().bottom };
   });
   relay.completeArchive();
   await page.waitForFunction(() => document.querySelector<HTMLElement>(".thread-in")?.style.translate);
-  await thread.dispatchEvent("pointerdown", { pointerType: "touch", isPrimary: true });
-  await dispatchTouchPhase(page, "touchstart", 140);
-  await dispatchTouchPhase(page, "touchmove", 164);
+  await thread.dispatchEvent("interrupt");
+  if (isMobile) {
+    await thread.dispatchEvent("pointerdown", { pointerType: "touch", isPrimary: true });
+    await dispatchTouchPhase(page, "touchstart", 140);
+    await dispatchTouchPhase(page, "touchmove", 164);
+  } else {
+    await thread.dispatchEvent("wheel", { deltaY: -60 });
+  }
   const drift = await thread.evaluate(async (el, start) => {
     let peak = 0;
     for (const distance of [0, 12, 24, null, 36, 48, 60]) {
@@ -1503,13 +1528,154 @@ test("turn navigation keeps the reading row when touch interrupts a deferred arc
     });
     return peak;
   }, start);
-  await dispatchTouchPhase(page, "touchend", 164);
+  if (isMobile) await dispatchTouchPhase(page, "touchend", 164);
   await expect(thread).toHaveAttribute("data-end-delivered", "true");
+  expect.soft(await thread.getAttribute("data-latest-flashed")).toBeNull();
   expect(drift).toBeLessThan(3);
   await expect(thread).toHaveAttribute("data-transfer-drift", /.+/);
   expect(Number(await thread.getAttribute("data-transfer-drift"))).toBeLessThan(3);
   await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
     .toBeCloseTo(60, 0);
+});
+
+for (const engine of ["claude", "codex", "antigravity", "dsh"] as const) {
+  test(`turn navigation never paints old rows on a late native offset without further input (${engine})`, async ({ page, isMobile }) => {
+    // Include a split desktop window where the rail changes text wrapping.
+    if (!isMobile) await page.setViewportSize({ width: engine === "dsh" ? 790 : 1440, height: 810 });
+    await page.addInitScript(key => {
+      Object.defineProperty(navigator, "standalone", { value: true });
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const following = engine === "codex";
+    const relay = await mockTurnNavigationRelay(page, { engine, count: 384, head: "tall", holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    await waitForScrollIdle(page, thread);
+    if (!following && isMobile) {
+      await dispatchTouchPhase(page, "touchstart", 140);
+      await dispatchTouchPhase(page, "touchmove", 330);
+      await thread.evaluate(el => {
+        el.scrollTop -= 190;
+        el.dispatchEvent(new Event("scroll"));
+      });
+      await dispatchTouchPhase(page, "touchend", 330);
+    } else if (!following) {
+      await thread.hover();
+      await page.mouse.wheel(0, -190);
+      await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight),
+        { intervals: [16] }).toBeGreaterThan(170);
+    }
+    const tracked = await thread.evaluateHandle(el => {
+      const row = el.querySelector('[data-turn-id="nav-384"]')!;
+      const y = row.getBoundingClientRect().top;
+      const width = row.getBoundingClientRect().width;
+      const top = el.scrollTop, height = el.scrollHeight;
+      let distance = 0;
+      let peak = 0;
+      let evicted = false;
+      let buttonAppeared = false;
+      const shell = el.closest(".thread-shell")!;
+      const observer = new MutationObserver(records => {
+        for (const change of records) {
+          if ([...change.removedNodes].some(node => node.contains(row))) evicted = true;
+        }
+      });
+      observer.observe(el, { subtree: true, childList: true });
+      // Start before the rail appears. A jump followed by a perfect restore
+      // must fail even if both happen within the same idle interval.
+      let frame = 0;
+      const sample = () => {
+        buttonAppeared ||= !!shell.querySelector(".scroll-bottom-btn");
+        peak = Math.max(peak, Math.abs(row.getBoundingClientRect().top - y - distance));
+        frame = requestAnimationFrame(sample);
+      };
+      sample();
+      return {
+        ready: () => el.scrollHeight > height + 1000,
+        move: (step: number, stale = true) => {
+          el.scrollTop = stale ? top - step : el.scrollTop - step;
+          distance = step;
+        },
+        finish: () => {
+          cancelAnimationFrame(frame);
+          observer.disconnect();
+          return { peak, evicted, buttonAppeared, widthChange: row.getBoundingClientRect().width - width,
+            gap: el.scrollHeight - el.clientHeight - el.scrollTop };
+        },
+      };
+    });
+    relay.completeArchive();
+    await page.waitForFunction(probe => probe.ready(), tracked);
+    const result = await tracked.evaluate(async (probe, { following, engine }) => {
+      const paint = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      await paint();
+      // The same fling can report a new-range sample, then old-range samples.
+      if (engine === "claude") {
+        probe.move(12, false);
+        await paint();
+      }
+      for (const step of following ? [0] : [23, 39]) {
+        probe.move(step);
+        await paint();
+      }
+      await new Promise(resolve => setTimeout(resolve, 430));
+      return probe.finish();
+    }, { following, engine });
+    await tracked.dispose();
+    expect(result.evicted).toBe(false);
+    if (following) expect(result.buttonAppeared).toBe(false);
+    expect(result.widthChange).toBe(0);
+    expect(result.peak).toBeLessThan(3);
+    expect(Math.abs(result.gap - (following ? 0 : 229))).toBeLessThan(3);
+  });
+}
+
+for (const work of [false, true]) for (const count of [5, 84])
+test(`turn navigation keeps a short first page still as older history arrives (${count}, ${work ? "Work" : "Code"})`, async ({ page, isMobile }) => {
+  await page.setViewportSize({ width: isMobile ? 834 : 1440, height: 1194 });
+  await page.addInitScript(key => {
+    Object.defineProperty(navigator, "standalone", { value: true });
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+  }, APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { count, work, head: "short", holdOlder: true, engine: "claude" });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  await expect.poll(relay.archiveAcks).toEqual([Math.min(40, count)]);
+  await waitForScrollIdle(page, thread);
+  // Work keeps a top margin outside its full-height document.
+  const initialRange = await thread.evaluate(el => el.scrollHeight - el.clientHeight);
+  expect(initialRange).toBeLessThanOrEqual(work ? 22 : 0);
+  const row = thread.locator(`[data-turn-id="nav-${count - 3}"]`);
+  const track = await row.evaluateHandle(node => {
+    const before = node.getBoundingClientRect().top;
+    const body = node.closest(".thread")!;
+    const selector = `[data-turn-id="${node.getAttribute("data-turn-id")}"]`;
+    let peak = 0, frame = 0;
+    const sample = () => {
+      // Entering mobile history can remount the same turn. Measure what
+      // is painted each frame and fail if the turn disappears for a frame.
+      const top = body.querySelector(selector)?.getBoundingClientRect().top ?? Infinity;
+      peak = Math.max(peak, Math.abs(top - before));
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    return () => { cancelAnimationFrame(frame); return peak; };
+  });
+  if (isMobile) {
+    await dispatchTouchPhase(page, "touchstart", 125);
+    await dispatchTouchPhase(page, "touchmove", 200);
+  }
+  relay.completeArchive();
+  await expect(page.locator(".turn-navigation")).toHaveCount(1);
+  if (isMobile) await dispatchTouchPhase(page, "touchend", 200);
+  if (count === 5) {
+    await expect(thread.locator('[data-turn-id="nav-1"]')).toBeVisible();
+    expect(await thread.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(initialRange);
+  } else await page.waitForFunction(() => document.querySelector(".thread")!.scrollTop > 1000);
+  await waitForScrollIdle(page, thread);
+  expect(await track.evaluate(finish => finish())).toBeLessThan(2);
+  await track.dispose();
 });
 
 for (const arrival of ["during swipe", "before first sample", "between swipes", "after retry"] as const) {
@@ -1518,7 +1684,7 @@ for (const arrival of ["during swipe", "before first sample", "between swipes", 
     await page.addInitScript(key => {
       localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
     }, APPEARANCE_STORAGE_KEY);
-    const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+    const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
     await page.goto("/");
     const thread = page.locator(".pane .thread").first();
     await expect.poll(relay.archiveAcks).toEqual([40]);
@@ -1604,7 +1770,7 @@ test("turn navigation stops an active native fling when jumping to latest", asyn
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { tallHead: true });
+  const relay = await mockTurnNavigationRelay(page, { head: "tall" });
   await page.goto("/");
   const thread = page.locator(".pane .thread").first();
   await expect.poll(relay.archiveAcks).toEqual([40]);
@@ -1767,7 +1933,7 @@ test("turn navigation mobile shows late marks mid-swipe without moving the threa
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
   await page.goto("/");
   const thread = page.locator(".thread");
   const nav = page.locator(".turn-navigation");
@@ -2209,7 +2375,7 @@ for (const holdOlder of [false, true]) {
     await page.addInitScript(key => {
       localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
     }, APPEARANCE_STORAGE_KEY);
-    const relay = await mockTurnNavigationRelay(page, { count: 1932, holdOlder });
+    const relay = await mockTurnNavigationRelay(page, { count: 1932, holdOlder, head: "scrollable" });
     await page.goto("/");
     const thread = page.locator(".pane .thread").first();
     await expect(thread.locator('[data-turn-id="nav-1932"]')).toBeInViewport();
@@ -2252,7 +2418,7 @@ test("turn navigation keeps the reading row when archive measurements beat scrol
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
   }, APPEARANCE_STORAGE_KEY);
-  const relay = await mockTurnNavigationRelay(page, { tallHead: true, holdOlder: true });
+  const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
   await page.goto("/");
   await expect.poll(relay.archiveAcks).toEqual([40]);
   const thread = page.locator(".pane .thread").first();
@@ -2640,6 +2806,7 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
   await expect.poll(relay.olderRequests).toEqual(["nav-81"]);
   await expect(page.locator(".turn-navigation")).toHaveCount(0);
+  await expect(page.locator(".thread-frame[data-navigation-gutter]")).toHaveCount(0);
   expect(relay.indexRequests()).toHaveLength(0);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
   await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
@@ -2804,6 +2971,11 @@ test("turn navigation mobile keeps the transcript full width and separates previ
         touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width / 2, y: box.y + 90 + distance }],
       });
     };
+    // The track can sit at the top edge for several frames while Chromium
+    // is still flinging. Resetting it then lets the fling move it again.
+    await track.evaluate(el => {
+      el.addEventListener("scrollend", () => { el.dataset.flingEnded = "true"; }, { once: true });
+    });
     await touch("touchStart", 0);
     for (let distance = 35; distance <= 315; distance += 35) await touch("touchMove", distance);
     await touch("touchEnd", 315);
@@ -2811,10 +2983,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
     await expect(rail.locator('.turn-navigation-strip[data-newer="true"]')).toBeVisible();
     expect(relay.olderRequests()).toEqual(olderRequests);
     expect(await readingGeometry()).toEqual(original);
-    // Wait for the rail's native fling to finish before resetting the test
-    // position. Otherwise its next compositor frame can undo the scrollTop
-    // assignment before we tap the fixed fixture row.
-    await waitForScrollIdle(page, track);
+    await expect(track).toHaveAttribute("data-fling-ended", "true");
     await track.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect(rail.locator('.turn-navigation-strip[data-newer="false"]')).toBeVisible();
   }
@@ -8801,6 +8970,40 @@ test("Claude compact process holds a non-sticky title through delayed detail and
   expect(Math.abs(await y() - before)).toBeLessThan(2);
 });
 
+test("Work compact process title blends with the document and only brightens its label on hover", async ({ page, isMobile }) => {
+  await page.addInitScript(() => localStorage.setItem("cc_remote_space", "work"));
+  await mockRightPanelRelay(page, {
+    engine: "codex", retained: false,
+    listReply: command => command.space === "work" ? {
+      type: "session_list", engine: "codex", space: "work", request_id: String(command.cmd_id),
+      sessions: [{ session_id: "layout-parent", summary: "Work", engine: "codex", space: "work",
+        cwd: "/tmp/layout", state: "idle", last_modified: "100" }],
+    } : undefined,
+    seedTurns: [{ id: "work-answer", prompt: "RTAB-Map 是什么", done: true, detailLoaded: true, blocks: [
+      { kind: "text", channel: "commentary", message_id: "progress", text: "查阅文档。", done: true },
+      { kind: "text", channel: "final", message_id: "answer", text: "一种定位与建图系统。", done: true },
+    ] }],
+  });
+  await page.goto("/");
+  const paper = page.locator(".work-thread-shell .thread-in");
+  const controls = paper.locator(".turn-process-controls");
+  const head = controls.locator(".turn-process-head");
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  const background = await paper.evaluate(el => getComputedStyle(el).backgroundColor);
+  await expect(controls).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  if (!isMobile) {
+    const label = head.locator(".turn-process-label");
+    const normal = await label.evaluate(el => getComputedStyle(el).color);
+    await head.hover();
+    await expect(label).not.toHaveCSS("color", normal);
+    await expect(head).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(controls).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  }
+  await head.click();
+  await expect(controls).toHaveCSS("position", "sticky");
+  await expect(controls).toHaveCSS("background-color", background);
+});
+
 test("Claude compact process folds at the sticky title and reopens from the start", async ({ page }) => {
   const { turn, thread, body, say, finish, controls, head, y, expectSteady } = await longCompactTurn(page);
   say("answer", Array.from({ length: 42 }, (_, i) => `第 ${i + 1} 段，检查折叠后的阅读位置。`).join("\n\n"));
@@ -9002,6 +9205,104 @@ test("Claude compact process follows the tail when a thought joins a tool step",
   await expect(body.locator(".tool-h")).toHaveCount(26);
   expect(Math.abs(await body.evaluate(el => el.scrollTop) - top)).toBeLessThan(2);
 });
+
+test("Claude compact process preserves the reader's choice when a live thought receives its history ID", async ({ page }) => {
+  const { body, thread, emit, read } = await liveCompactSteps(page);
+  for (let i = 1; i <= 3; i++) read(i);
+  const standalone = body.locator(".process-timeline > .process-reasoning");
+  const summary = standalone.locator("summary");
+  const first = { channel: "thinking", message_id: "live-1" };
+  emit({ ...first, type: "assistant_msg_start" });
+  emit({ ...first, type: "delta", text: "核对导航配置" });
+  await expect(summary).toContainText("正在思考");
+  await summary.click();
+  await expect(standalone).toHaveAttribute("open", "");
+  emit({ ...first, type: "delta", text: "与启动顺序" });
+  emit({ ...first, type: "assistant_msg_end", canonical_message_id: "native-1:thinking" });
+  await expect(summary).not.toContainText("正在思考");
+  await expect(standalone).toHaveAttribute("open", "");
+  read(4);
+  const moved = body.locator('.flow-step[data-step="4"] .process-reasoning');
+  await expect(moved.locator(".process-reasoning-body")).toHaveText("核对导航配置与启动顺序");
+  await expect(thread).not.toHaveAttribute("data-following-tail");
+  const next = { channel: "thinking", message_id: "live-2" };
+  emit({ ...next, type: "assistant_msg_start" });
+  emit({ ...next, type: "delta", text: "另一段思考" });
+  await expect(summary).toContainText("正在思考");
+  await expect(standalone).not.toHaveAttribute("open", "");
+  await summary.click();
+  await summary.click();
+  emit({ ...next, type: "assistant_msg_end", canonical_message_id: "native-2:thinking" });
+  read(5);
+  await expect(body.locator(".flow-step .process-reasoning")).toHaveCount(2);
+  await expect(moved).toHaveAttribute("open", "");
+  await expect(body.locator('.flow-step[data-step="5"] .process-reasoning')).not.toHaveAttribute("open", "");
+});
+
+test("Claude compact process keeps a history thought open when its stream alias arrives late", async ({ page }) => {
+  const sid = "layout-parent", turn_id = "detail-first";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, seedTurns: [{
+    id: turn_id, prompt: "检查", done: true, detailLoaded: false,
+    processDetailState: "present", detailEventCount: 4,
+    blocks: [{ kind: "text", message_id: "final", text: "已检查", done: true, channel: "final" }],
+  }] });
+  await page.goto("/");
+  await page.locator(".turn-process-head").click();
+  await expect.poll(() => relay.commands.some(c => c.type === "get_turn_detail")).toBe(true);
+  const event = { sid, turn_id, v: PROTOCOL_VERSION, ts: 1 };
+  const thought = { ...event, message_id: "native:thinking", channel: "thinking" as const };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id, revision: "layout-history", authoritative: true,
+    events: [
+      { ...event, type: "user_msg", msg_id: turn_id, prompt: "检查" },
+      { ...thought, type: "assistant_msg_start" },
+      { ...thought, type: "delta", text: "检查导航配置" },
+      { ...thought, type: "assistant_msg_end" },
+    ] });
+  const row = page.locator(".process-reasoning");
+  await row.locator("summary").click();
+  await expect(row).toHaveAttribute("open", "");
+  relay.emit({ ...thought, type: "assistant_msg_end", message_id: "live", canonical_message_id: thought.message_id });
+  relay.emit({ ...event, type: "tool_use", message_id: "work", tool_use_id: "work", tool: "Read",
+    input: { file_path: "navigation.ts" } });
+  await expect(page.locator(".flow-step .process-reasoning")).toHaveCount(1);
+  await expect(row).toHaveAttribute("open", "");
+  await expect(row.locator(".process-reasoning-body")).toHaveText("检查导航配置");
+});
+
+for (const engine of ["claude", "dsh"] as const) {
+  test(`agent detail keeps a manually opened thought when a tool arrives (${engine})`, async ({ page }) => {
+    const relay = await mockRightPanelRelay(page, { engine });
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+    const sid = "layout-parent", run_id = engine === "dsh" ? "dsh@child" : "agent-reader";
+    relay.emit({ type: "user_msg", sid, msg_id: "agent-parent", prompt: "运行子代理" });
+    relay.emit({ type: "process", sid, turn_id: "agent-parent", item_id: run_id, kind: "agent",
+      phase: "start", status: "running", title: "检查导航", background: true, input: { agent_run_id: run_id } });
+    await page.locator(".process-agent-card").click();
+    const request = () => relay.commands.find(c => c.type === "get_agent_detail");
+    await expect.poll(() => request()?.run_id).toBe(run_id);
+    const panel = page.locator(".agent-detail-panel");
+    const event = { v: PROTOCOL_VERSION, ts: 10 };
+    const reply = { type: "agent_detail" as const, sid, session_id: sid, run_id, revision: "layout-history",
+      detail_revision: "live-agent-1", authoritative: true, title: "检查导航", status: "running" as const };
+    const thought = { ...event, message_id: "note", channel: "thinking" as const };
+    relay.emit({ ...reply, request_id: String(request()!.request_id), through_seq: 1, events: [
+      { ...thought, type: "assistant_msg_start" }, { ...thought, type: "delta", text: "核对导航参数" },
+    ] });
+    const row = panel.locator(".process-reasoning");
+    await row.locator("summary").click();
+    await expect(row).toHaveAttribute("open", "");
+    relay.emit({ ...reply, live: true, request_id: null, through_seq: 2, events: [
+      { ...thought, type: "assistant_msg_end" },
+      { ...event, type: "tool_use", message_id: "read", tool_use_id: "read", tool: engine === "dsh" ? "read" : "Read",
+        input: { file_path: "navigation.ts" } },
+    ] });
+    await expect(panel.locator(".flow-step .process-reasoning")).toHaveCount(1);
+    await expect(row).toHaveAttribute("open", "");
+    await row.locator("summary").click();
+    await expect(row).not.toHaveAttribute("open", "");
+  });
+}
 
 for (const height of ["limited", "full"]) test(`Claude compact process tracks an open thought across a tool arrival (${height})`, async ({ page }) => {
   if (height === "limited") await useLimitedProcess(page, "claude");

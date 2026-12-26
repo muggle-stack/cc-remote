@@ -89,7 +89,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
             {run.loading ? "正在加载…" : "加载更早过程"}
           </button>
         )}
-        {engine === "dsh" ? <Suspense fallback={null}><DshAgentConversation events={run.events} done={done} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} /></Suspense> : <>
+        {engine === "dsh" ? <Suspense fallback={null}><DshAgentConversation key={run.runId} events={run.events} done={done} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} /></Suspense> : <>
         {process.length > 0 && (
           <ProcessTimeline key={run.runId} blocks={blocks} done={done}
             hasAnswer={final.length > 0}
