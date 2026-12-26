@@ -26,6 +26,7 @@ from typing import Any, Callable
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
 from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
+from cc_remote.wrapper.history_metrics import history_profile
 from cc_remote.wrapper.claude_index import (
     NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, prefix_digest, row_facts,
 )
@@ -2328,6 +2329,8 @@ class HistoryIndexStore:
                     digest = saved[3].copy()
                 else:
                     digest = prefix_digest(source, indexed_size)
+                    if (profile := history_profile.get()) is not None:
+                        profile.claude_verified_bytes += indexed_size
                     rebuild = digest.hexdigest() != state["prefix_digest"]
             if rebuild:
                 digest = hashlib.sha256()
@@ -2414,6 +2417,8 @@ class HistoryIndexStore:
                         *facts,
                     ))
                 scan_complete = scan_offset >= target_size
+                if (profile := history_profile.get()) is not None:
+                    profile.claude_index_bytes += source.tell() - indexed_size
             indexed_size = max(indexed_size, scan_offset)
             if history_prefix_samples(source, sampled_size) != scan_samples:
                 return None

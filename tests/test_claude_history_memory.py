@@ -14,6 +14,7 @@ import pytest
 
 from cc_remote.protocol import ToolResult, ToolUse, serialize
 from cc_remote.wrapper import claude_index, history_store, stream
+from cc_remote.wrapper.history_scheduler import HistoryScheduler
 from cc_remote.wrapper.history_store import HistoryIndexStore
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from tests.test_claude_meta_tail import transcript
@@ -318,7 +319,7 @@ async def test_single_turn_with_many_images_keeps_verified_refs_and_fetchable_bo
 @pytest.mark.asyncio
 async def test_refresh_reuses_its_permit_on_a_revision_race(monkeypatch):
     machine, _ = _mk_machine()
-    machine._claude_history_slots = asyncio.Semaphore(1)
+    machine._history_scheduler = HistoryScheduler(capacity=1)
     first = machine._history_revision(SID)
     original = machine._history_revision
     calls = 0
@@ -335,7 +336,8 @@ async def test_refresh_reuses_its_permit_on_a_revision_race(monkeypatch):
     history = await asyncio.wait_for(
         machine._build_history(SID, limit=4, detail="summary", allow_stale=True), 2)
     assert history.revision == original(SID) != first
-    assert not machine._claude_history_slots.locked()
+    counts = machine._history_scheduler.snapshot()
+    assert counts["active"] == 0 and counts["claude_reads"] == 1
 
 
 def test_unrelated_team_boundary_cannot_promote_an_internal_note_to_a_snapshot(tmp_path):
@@ -706,3 +708,42 @@ def test_image_batch_is_atomic_and_prunes_once(tmp_path, monkeypatch):
             "SELECT data FROM history_image_assets ORDER BY image_id"
         )] == [image[-1] for image in images]
     assert pruned == [True]
+
+
+def test_inline_image_batch_does_not_hide_later_history_or_plan(tmp_path):
+    from cc_remote.wrapper.history_metrics import HistoryReadProfile, history_profile
+
+    images = [{"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "X" * 200_000,
+    }} for _ in range(20)]
+    rows = [record("photos", None, "user", images, 0), _plan("photos"), _receipt("plan"),
+            record("latest", "result", "user", "new", 4)]
+    path = tmp_path / "multi-image.jsonl"
+    write(path, rows)
+    args = dict(path=str(path), index_store=HistoryIndexStore(tmp_path / "index"))
+    original = path.read_bytes()
+    line = original.splitlines(keepends=True)[0]
+    digest = hashlib.sha256()
+    source = io.BytesIO(original)
+    projected = json.loads(claude_index.index_line(source, len(original), digest))
+    assert digest.digest() == hashlib.sha256(line).digest()
+    assert source.tell() == len(line) and projected["uuid"] == "photos"
+    assert len(projected["message"]["content"]) == 20
+    profile = HistoryReadProfile()
+    token = history_profile.set(profile)
+    try:
+        head = stream.transcript_compact_history_page(SID, **args, limit=1, include_uncompacted=True)
+        assert head.oldest_cursor == "latest"
+        assert [m.uuid for m in stream.transcript_plan_messages(SID, **args)] == ["plan", "result"]
+        assert profile.claude_index_bytes == len(original)
+        assert profile.claude_verified_bytes == 0
+        extra = (json.dumps(record("more", "latest", "user", "more", 5)) + "\n").encode()
+        with path.open("ab") as file:
+            file.write(extra)
+        assert stream.transcript_compact_history_page(
+            SID, **args, limit=1, include_uncompacted=True).oldest_cursor == "more"
+        assert profile.claude_index_bytes == len(original) + len(extra)
+        assert profile.claude_verified_bytes == len(original)
+        assert path.read_bytes() == original + extra
+    finally:
+        history_profile.reset(token)

@@ -128,46 +128,48 @@ def test_queue_uses_existing_thread_exact_client_id_and_accepts_before_start(tmp
     assert store.get(task_id)["sent"] == 1
 
 
-def test_history_overlay_uses_receipts_for_summary_and_full_pages(tmp_path, monkeypatch):
+def _receipt_machine(store, home, sid):
     from types import SimpleNamespace
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    machine._timed_tasks = store
+    machine._watch[sid] = {"engine": "codex"}
+    machine._codex_target = lambda sid: (SimpleNamespace(home=home), sid)
+    return machine
+
+
+@pytest.mark.parametrize("detail", ["summary", "full"])
+def test_history_overlay_uses_receipts_for_summary_and_full_pages(tmp_path, monkeypatch, detail):
     from unittest.mock import AsyncMock
     from cc_remote.protocol import History
-    from cc_remote.wrapper.machine import WrapperMachine
     store, home, sid, task_id = task(tmp_path, monkeypatch)
     delivery = store.begin_delivery(task_id)
     store.accepted(task_id, delivery)
-    machine = object.__new__(WrapperMachine)
-    machine._timed_tasks = store
-    machine._ctx_by_sid = lambda sid: None
-    machine._codex_target = lambda sid: (SimpleNamespace(home=home), sid)
+    machine = _receipt_machine(store, home, sid)
     machine._build_history_source = AsyncMock(return_value=History(
-        session_id=sid, revision="r", detail="summary",
+        session_id=sid, revision="r", detail=detail,
         turns=[ConversationTurn(id="native", clientMsgId=delivery, prompt="测试"),
                ConversationTurn(id="manual", prompt="测试")],
         events=[{"type": "user_msg", "msg_id": "native", "client_msg_id": delivery, "prompt": "测试"}],
     ))
-    history = asyncio.run(machine._build_history(sid, detail="summary"))
+    history = asyncio.run(machine._build_history(sid, detail=detail))
     assert history.turns[0].timedTask.task_id == task_id
     assert history.turns[1].timedTask is None
     assert history.events[0]["timed_task"]["task_id"] == task_id
     assert machine._build_history_source.await_count == 1
+    assert machine._history_scheduler.snapshot()["codex_reads"] == 1
 
 
 def test_official_history_request_preserves_timed_message_receipts(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from cc_remote.protocol import History
-    from cc_remote.wrapper.machine import WrapperMachine
 
     store, home, sid, task_id = task(tmp_path, monkeypatch)
     delivery = store.begin_delivery(task_id)
     store.accepted(task_id, delivery)
-    machine = object.__new__(WrapperMachine)
-    machine._timed_tasks = store
-    machine._ctx_by_sid = lambda sid: None
-    machine._codex_target = lambda sid: (SimpleNamespace(home=home), sid)
+    machine = _receipt_machine(store, home, sid)
     machine._watch_session = AsyncMock(side_effect=lambda sid: None)
-    machine._watch = {sid: {"engine": "codex"}}
     machine._history_revision = lambda sid: "r"
     machine._history_continuity_revisions = {}
     machine._codex_rollout_history_active = lambda sid: False
@@ -185,3 +187,4 @@ def test_official_history_request_preserves_timed_message_receipts(tmp_path, mon
     assert history.turns[1].timedTask is None
     machine._build_official_codex_history.assert_awaited_once()
     machine._build_history_source.assert_not_awaited()
+    assert machine._history_scheduler.snapshot()["codex_reads"] == 1

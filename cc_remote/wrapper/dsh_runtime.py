@@ -28,6 +28,7 @@ from cc_remote.protocol import (
 )
 from cc_remote.log import logger
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
+from cc_remote.wrapper.history_scheduler import HistoryReadBusy
 from cc_remote.wrapper.claude_questions import AskUnavailable
 from cc_remote.wrapper.dsh_client import (
     DshClient, DshConnection, DshDesktop, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
@@ -496,9 +497,18 @@ class DshRuntime:
                     {"path": file["path"], "state": "unavailable", "reason": "历史差异暂不可用"}
                     for file in summary["files"]]}
 
+    async def _read_snapshot(self, sid, *, background=False, **params):
+        client = self.client
+        try:
+            return await self.machine._history_scheduler.run(
+                "dsh", sid, lambda: client.history_snapshot(sid, **params), background=background)
+        except HistoryReadBusy as exc:
+            raise DshError("history_busy", str(exc)) from exc
+
     async def navigation_archive(self, sid):
         await self.connection()
-        baseline = await self.client.history_baseline(sid)
+        baseline = await self.machine._history_scheduler.run(
+            "dsh", sid, lambda: self.client.history_baseline(sid), background=True)
         outline = baseline["values"].get("turnOutline")
         if not isinstance(outline, list):
             return None
@@ -517,8 +527,8 @@ class DshRuntime:
         cursors = {}
         size = 0
         while True:
-            snapshot = await self.client.history_snapshot(
-                sid, before_seq=before, max_messages=144, baseline=baseline, first_turn_seq=starts[0],
+            snapshot = await self._read_snapshot(
+                sid, background=True, before_seq=before, max_messages=144, baseline=baseline, first_turn_seq=starts[0],
             )
             records = snapshot["records"]
             if not records:
@@ -569,7 +579,7 @@ class DshRuntime:
             self.history_cursors.popitem(last=False)
         return [turn for page in reversed(pages) for turn in page]
 
-    async def handle_get_history(self, cmd, *, publish=True, index_only=False):
+    async def handle_get_history(self, cmd, *, publish=True, index_only=False, background=False):
         sid = cmd.session_id
         ctx = self.machine.sessions.get(sid)
         # A page may race live deltas. Its replacement fence covers only events
@@ -585,8 +595,8 @@ class DshRuntime:
                 before_seq = self._sequence(cmd.before)
             else:
                 raise DshError("history_expired", "历史分页已过期，请刷新会话。")
-        snapshot = await self.client.history_snapshot(sid, before_seq=before_seq,
-                                                       max_messages=min(100, (cmd.limit or 4)*3))
+        snapshot = await self._read_snapshot(
+            sid, background=background, before_seq=before_seq, max_messages=min(100, (cmd.limit or 4)*3))
         snapshot = self.sidechats.filter_snapshot(sid, snapshot)
         projection, frames = self._project(snapshot)
         changes = {}
@@ -639,7 +649,7 @@ class DshRuntime:
         else:
             cached = self.history_pages.get(key)
             if cached is None and key in self.history_cursors:
-                snapshot = await self.client.history_snapshot(cmd.session_id,
+                snapshot = await self._read_snapshot(cmd.session_id,
                     through_seq=self.history_cursors[key], max_messages=100)
                 projection, frames = self._project(snapshot)
                 self._cache_history(cmd.session_id, snapshot, projection,
@@ -730,7 +740,7 @@ class DshRuntime:
             key = (cmd.session_id, cmd.run_id, cmd.detail_revision or "")
             before = cmd.before
             if before and before.startswith("native:"):
-                snapshot = await self.client.history_snapshot(cmd.run_id, before_seq=int(before[7:]), max_messages=40)
+                snapshot = await self._read_snapshot(cmd.run_id, before_seq=int(before[7:]), max_messages=40)
                 before = None
             elif before:
                 cached = self.agent_pages.get(key)
@@ -738,7 +748,7 @@ class DshRuntime:
                     raise DshError("detail_expired", "代理记录已更新，请重新打开。")
                 snapshot = cached[1]
             else:
-                snapshot = await self.client.history_snapshot(cmd.run_id, max_messages=40)
+                snapshot = await self._read_snapshot(cmd.run_id, max_messages=40)
             _, frames = self._project(snapshot)
             events = history_events(frames)
             source = f"dsh-agent-{snapshot['cursor']}-{snapshot['records'][0]['event']['seq'] if snapshot['records'] else 0}"
@@ -771,7 +781,7 @@ class DshRuntime:
             raise DshError("history_expired", "图片引用已更新，请刷新对应历史页。")
         attachment = self.image_refs.get((cmd.session_id, cmd.image_id))
         if not attachment and (cursor := self.history_cursors.get((cmd.session_id, cmd.turn_id))) is not None:
-            snapshot = await self.client.history_snapshot(cmd.session_id, through_seq=cursor, max_messages=100)
+            snapshot = await self._read_snapshot(cmd.session_id, through_seq=cursor, max_messages=100)
             snapshot = self.sidechats.filter_snapshot(cmd.session_id, snapshot)
             projection, frames = self._project(snapshot)
             attachment = next((ref["attachment"] for ref in projection.image_refs.get(cmd.turn_id, ())

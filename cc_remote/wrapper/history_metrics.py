@@ -11,7 +11,14 @@ import time
 @dataclass
 class HistoryReadProfile:
     prefetch: bool = False
+    background: bool = False
+    immediate: bool = False
+    # Only bounded refresh tasks may wait outside the scheduler queue.
+    wait_for_space: bool = False
+    claude_index_bytes: int = 0
+    claude_verified_bytes: int = 0
     cache_allowed: bool = True
+    verified_older_page: bool = False
     stages: dict[str, float] = field(default_factory=dict)
     calls: dict[str, int] = field(default_factory=dict)
 
