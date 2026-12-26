@@ -700,6 +700,97 @@ try {
     v: 22, ts: 10, ...body,
   } as ServerEvent);
 
+  for (const engine of ["claude", "codex", "dsh", "antigravity"] as const) {
+    // History can already include the whole turn when a waking phone has
+    // only seen a prefix. Check every replay frame, not just the final count.
+    const sid = engine + "-detail-first", revision = "r", generation = "g";
+    const user = { type: "user_msg", msg_id: "u", prompt: "check" };
+    const call = (id: string) => ({ type: "tool_use", message_id: "msg-" + id,
+      tool_use_id: id, tool: "Bash", input: { command: "pwd" } });
+    const result = (id: string) => ({ type: "tool_result", tool_use_id: id,
+      content: "ok", is_error: false });
+    const text = (id: string, channel = "commentary") => [
+      { type: "assistant_msg_start", message_id: id, channel },
+      { type: "delta", message_id: id, text: "same text" },
+      { type: "assistant_msg_end", message_id: id, channel },
+    ];
+    const events = [call("a"), result("a"), ...text("thought", "thinking"),
+      call("b"), result("b"), ...text("note"),
+      { type: "process", kind: "task", item_id: "task", phase: "snapshot",
+        status: "succeeded", title: "done" }, call("c"), result("c")];
+    const expected = ["a", "thought", "b", "note", "task", "c"];
+    const initial = { ...initialState, focusedSid: sid, sessions: [{ session_id: sid, engine }],
+      runtimes: { [sid]: { ...createRuntime(), syncReady: true } } };
+    let state = initial;
+    const send = (body: Record<string, unknown>) => {
+      state = reduce(state, { type: "event", event: event({ ...body, sid }) });
+    };
+    const current = (): Turn => state.runtimes[sid].turns[0];
+    const visible = () => mergeDetailWithLiveTail(current().detailProjection?.blocks ?? [],
+      current().blocks).map(blockIdentity);
+    const installDetail = (cut: number, source: Record<string, unknown>[] = events,
+      beforeDetail?: Record<string, unknown>) => {
+      state = initial;
+      send(user);
+      send({ type: "state", state: "running", msg_id: "u" });
+      events.slice(0, cut).forEach(send);
+      if (beforeDetail) send(beforeDetail);
+      send({ type: "history", session_id: sid, generation, revision, build_seq: 1,
+        live_seq: 0, authoritative: true, in_progress: true, detail: "summary", events: [],
+        turns: [{ id: "u", prompt: "check", done: false, blocks: [], detailLoaded: false,
+          processDetailState: "present", detailEventCount: events.length + 1 }],
+        oldest_id: "u", newest_id: "u", has_more: false });
+      send({ type: "turn_detail", session_id: sid, revision, turn_id: "u",
+        authoritative: true, has_more: false, events: [user, ...source].map(e => event({ ...e, sid })) });
+    };
+    for (let cut = 0; cut <= events.length; cut++) {
+      installDetail(cut);
+      assert.deepEqual(visible(), expected);
+      for (const e of events.slice(cut)) {
+        send(e);
+        assert.deepEqual(visible(), expected, "replayed " + e.type + " after prefix " + cut);
+      }
+      assert.deepEqual(current().blocks.map(b => b.liveOrder), [0, 1, 2, 3, 4, 5]);
+      text("another-note").forEach(send);
+      send(call("new"));
+      assert.deepEqual(visible(), [...expected, "another-note", "new"]);
+      assert.equal(current().blocks.at(-1)?.liveOrder, expected.length + 1,
+        "an exact replay consumes no additional positions");
+    }
+
+    installDetail(0);
+    // The SDK identifies some streamed messages only on completion.
+    const [start, delta, end] = text("temporary");
+    send(start);
+    send(delta);
+    send({ ...end, canonical_message_id: "note" });
+    assert.deepEqual(current().blocks.find(b => b.kind === "text" && b.stream_message_id === "temporary")
+      ?.liveOrder, expected.indexOf("note"));
+    send(call("next"));
+    assert.deepEqual(visible(), [...expected, "next"]);
+
+    // A compacting status is also temporary. Only its end event binds it
+    // explicitly to the boundary UUID already present in the detail page.
+    const compact = { type: "process", kind: "compaction", turn_id: "u", title: "compact" };
+    const completed = { ...compact, phase: "end", status: "succeeded", item_id: "task" };
+    const starting = { ...compact, phase: "start", status: "running", item_id: "temporary" };
+    const boundary = { ...completed, input: { compaction_started_id: starting.item_id } };
+    for (const startFirst of [false, true]) {
+      installDetail(2, events.map(e => e.type === "process" ? completed : e),
+        startFirst ? starting : undefined);
+      if (!startFirst) send(starting);
+      assert.deepEqual(visible(), [...expected.slice(0, 4), "temporary", "c"]);
+      assert.equal(current().blocks.at(-1)?.done, startFirst,
+        "detail arriving after the temporary status can already settle it");
+      send(boundary);
+      send(boundary);
+      assert.deepEqual(visible(), expected);
+      assert.equal(current().blocks.at(-1)?.liveOrder, expected.indexOf("task"));
+      send(call("after-compact"));
+      assert.deepEqual(visible(), [...expected, "after-compact"]);
+    }
+  }
+
   {
     const { boundCachedTurns } = await reducerHarness.ssrLoadModule("/src/cache.ts");
     const sid = "codex-reload", revision = "r", generation = "g";

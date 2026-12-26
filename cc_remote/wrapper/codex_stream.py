@@ -3344,9 +3344,12 @@ class CodexStreamTranslator:
             raw_content = summary
         elif item_type == "mcpToolCall":
             raw_content = _mcp_result_content(item)
+            result = item.get("result")
             error = item.get("error") if isinstance(item.get("error"), dict) else {}
             summary, _ = bounded_text(error.get("message"), 64 * 1024)
-            if summary:
+            # An MCP request can complete successfully at the transport layer
+            # while the tool explicitly reports a failure.
+            if summary or (isinstance(result, dict) and result.get("isError") is True):
                 status = "failed"
         elif item_type == "dynamicToolCall":
             raw_content = _redact_credentials(item.get("contentItems") or "")
@@ -4159,11 +4162,33 @@ def _artifact_inspection_text(result: dict) -> str:
     )
 
 
-def _ask_result_text(server, tool, result):
-    # Preserve the ask server's literal answer (including its JSON batch).
-    # bounded_text otherwise flattens the MCP envelope into non-JSON prose.
-    if (server in ("cc_remote_ask", "cc-remote-ask") and tool == "ask_user"
-            and isinstance(result, dict)):
+def _message_receipt_tool(server, tool) -> bool:
+    return server == "cc_remote_messages" and tool in ("send_message", "message_status")
+
+
+def _rollout_native_tool(row_type, payload: dict) -> dict | None:
+    """Normalize native edits and nested MCP receipts for the live translator."""
+    if row_type == "response_item":
+        item = payload
+    elif row_type == "event_msg" and payload.get("type") == "item_completed":
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            return None
+        if (item.get("type") in ("McpToolCall", "mcpToolCall")
+                and _message_receipt_tool(item.get("server"), item.get("tool"))):
+            return {**item, "type": "mcpToolCall"}
+    else:
+        return None
+    if str(item.get("type")).lower() == "filechange":
+        return {**item, "type": "fileChange"}
+    return None
+
+
+def _mcp_public_text(server, tool, result):
+    # These tools return a single literal answer or a JSON receipt. Keep the
+    # public text intact before bounded_text flattens the surrounding envelope.
+    ask = server in ("cc_remote_ask", "cc-remote-ask") and tool == "ask_user"
+    if (ask or _message_receipt_tool(server, tool)) and isinstance(result, dict):
         parts = result.get("content")
         if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
                 and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)):
@@ -4186,7 +4211,7 @@ def _mcp_result_content(item: dict):
         key: result.get(key) for key in ("content", "structuredContent")
         if result.get(key) is not None
     })
-    return _ask_result_text(item.get("server"), item.get("tool"), public)
+    return _mcp_public_text(item.get("server"), item.get("tool"), public)
 
 
 def _collab_event(item: dict, turn_id: str | None, completed: bool):
@@ -5215,6 +5240,7 @@ def codex_translate_history(
                         elif category in {"mcp", "server_tool"}:
                             raw_output, structured_error = (
                                 _history_structured_tool_output(raw_output))
+                            raw_output = _mcp_public_text(tool_meta[3], tool_meta[0], raw_output)
                         output, was_truncated = bounded_text(
                             raw_output, tool_result_max)
                         exit_code = _history_exit_code(output)
@@ -5311,7 +5337,7 @@ def codex_translate_history(
                         server, tool_input, line_no, raw_ts)
                     content, is_error = _legacy_mcp_result(
                         p.get("result"), artifact_inspection=artifact_inspection)
-                    output, truncated = bounded_text(_ask_result_text(server, tool, content), tool_result_max)
+                    output, truncated = bounded_text(_mcp_public_text(server, tool, content), tool_result_max)
                     upsert_tool_result(ToolResult(
                         tool_use_id=tool_id,
                         content=output,
@@ -5339,20 +5365,15 @@ def codex_translate_history(
                         image_event.ts = ts if ts is not None else 0
                         append_event(image_event)
                         turn_visible = True
-            elif (
-                (t == "response_item" and str(payload_type).lower() == "filechange")
-                or (t == "event_msg" and payload_type == "item_completed"
-                    and isinstance(p.get("item"), dict)
-                    and str(p["item"].get("type")).lower() == "filechange")
-            ):
-                # The rollout fallback must expose the same native edits as
-                # official paged history, including newer PascalCase items.
+            elif (item := _rollout_native_tool(t, p)) is not None:
+                # Nested exec sends may have only an item_completed row. Use
+                # the same projection as live and official history, upserting
+                # by native ID if the legacy tool record also exists.
                 native_turn = active_turn_id or pending_turn_id
                 if p.get("turn_id") is not None and p["turn_id"] != native_turn:
                     continue
-                item = p["item"] if payload_type == "item_completed" else p
                 tool_id = _history_id(item.get("id"), "tool", line_no, raw_ts)
-                item = {**item, "type": "fileChange", "id": tool_id}
+                item["id"] = tool_id
                 open_assistant_only_turn()
                 translator = CodexStreamTranslator(tool_result_max)
                 use = translator._tool_update(item)
@@ -5360,9 +5381,11 @@ def codex_translate_history(
                     tool_id, use.tool, use.category, use.title, use.server,
                     use.input, line_no, raw_ts,
                 )
-                if item.get("status") in {"completed", "failed", "declined", "cancelled", "interrupted"}:
+                if _process_status(item.get("status")) in {
+                    "succeeded", "failed", "declined", "cancelled", "interrupted",
+                }:
                     result = translator._tool_result(item)
-                    if (isinstance(item.get("changes"), (dict, list))
+                    if (item["type"] == "fileChange" and isinstance(item.get("changes"), (dict, list))
                             and len(item["changes"]) > 64):
                         result.truncated = True
                         result.diff = None
@@ -5799,8 +5822,8 @@ def _history_structured_tool_output(output) -> tuple[object, bool]:
     for source, target in aliases:
         if source in candidate and target not in safe:
             safe[target] = _redact_credentials(candidate[source])
-    failed = parsed.get("success") is False or str(
-        parsed.get("status") or "").lower() in {"failed", "error"}
+    failed = (candidate.get("isError") is True or parsed.get("success") is False
+              or str(parsed.get("status") or "").lower() in {"failed", "error"})
     return (safe or "MCP 工具调用已完成"), failed
 
 

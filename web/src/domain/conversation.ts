@@ -136,6 +136,13 @@ export interface ProcessBlock {
 
 export type Block = TextBlock | ToolBlock | ProcessBlock;
 
+/** Native identity within a turn, shared by detail pages, spill and live replay. */
+export function blockIdentity(block: Block): string {
+  if (block.kind === "text") return `text:${block.message_id}`;
+  if (block.kind === "tool") return `tool:${block.tool_use_id}`;
+  return `process:${block.item_id}`;
+}
+
 export interface TurnDetailSegment {
   pageKey: string;
   before: string | null;
