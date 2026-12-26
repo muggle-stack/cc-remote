@@ -55,6 +55,27 @@ const antigravityCompactSample: Block[] = [
   ...antigravitySample,
 ];
 
+export function ProcessHeightPicker({ appearance }: { appearance: AppearanceController }) {
+  const full = appearance.processHeight === "full";
+  return <div className="proc-height">
+    <div className="proc-choice">
+      <h3>过程高度</h3>
+      <div className="proc-tabs" role="group" aria-label="过程高度">
+        {([["limited", "限高"], ["full", "不限高"]] as const).map(([id, name]) =>
+          <button key={id} type="button" aria-pressed={appearance.processHeight === id}
+            onClick={() => appearance.selectProcessHeight(id)}>{name}</button>)}
+      </div>
+    </div>
+    {full && <button className="header-menu-item proc-pref" type="button" role="switch"
+      aria-label="标题吸顶" aria-checked={appearance.processSticky}
+      onClick={() => appearance.setProcessSticky(!appearance.processSticky)}>
+      <span><b>标题吸顶</b><small>浏览长过程时，处理标题留在顶部。</small></span>
+      <span className="header-menu-switch" aria-hidden="true" />
+    </button>}
+    {!full && <div className="proc-note">长过程在小窗内滚动，滑到尽头继续滚动聊天。</div>}
+  </div>;
+}
+
 export function ClaudeProcessPreview({ appearance, engine }: {
   appearance: AppearanceController;
   engine: "claude" | "codex" | "antigravity";
@@ -96,9 +117,8 @@ export function ClaudeProcessPreview({ appearance, engine }: {
             onClick={() => appearance.selectProcessStyle(id)}>{name}</button>)}
       </div>
     </div>
-    <div className="proc-note" aria-live="polite">{current === "grouped"
-      ? "完成后只显示最终回复，展开可看进度和工具。"
-      : codex ? "按条展示进度，合并连续工具调用。" : "展开思考，连续的工具调用合并显示。"}</div>
+    {current === "grouped" ? <ProcessHeightPicker appearance={appearance} />
+      : <div className="proc-note">{codex ? "按条展示进度，合并连续工具调用。" : "展开思考，连续的工具调用合并显示。"}</div>}
     <div className="proc-sample" aria-label="会话效果预览" role="group">
       <div className="proc-demo-head">
         <span className="proc-demo-brand"><i><Icon name="code" size={14} /></i>Code</span>

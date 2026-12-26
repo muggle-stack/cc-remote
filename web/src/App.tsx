@@ -7760,6 +7760,7 @@ export default function App() {
               completeArchive={!!completeTurns && !navigationArchive.restoring}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationSource?.viewKey ?? turnNavigationKey,
+                loadingArchive: archiveSupported && !navigationArchive.failed && !navigationTurns,
                 retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {

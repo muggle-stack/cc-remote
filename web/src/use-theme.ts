@@ -3,8 +3,8 @@ import {
   LEGACY_THEME_KEY, THEME_STORAGE_KEY, resolveThemeMode, themePalette,
   type ThemeChoice, type ThemeEngine,
 } from "./themes";
-import { APPEARANCE_STORAGE_KEY, appearanceColors, appearanceVariables, readAppearancePreferences,
-  saveAppearanceChange, type AppearanceChange, type AppearanceLook, type ProcessStyle, type SessionLayout } from "./appearance";
+import { APPEARANCE_STORAGE_KEY, appearanceColors, appearanceVariables, readAppearancePreferences, resolveProcessLayout,
+  saveAppearanceChange, type AppearanceChange, type AppearanceLook, type ProcessHeight, type ProcessStyle, type SessionLayout } from "./appearance";
 
 function browserStorage(): Storage | undefined {
   try { return typeof window === "undefined" ? undefined : window.localStorage; }
@@ -72,17 +72,20 @@ export function useTheme(engine: ThemeEngine) {
   const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
   const setTurnNavigation = useCallback((turnNavigation: boolean) => changeAppearance({ turnNavigation }), [changeAppearance]);
   const selectProcessStyle = useCallback((processStyle: ProcessStyle) => changeAppearance({ processStyle }), [changeAppearance]);
+  const selectProcessHeight = useCallback((processHeight: ProcessHeight) => changeAppearance({ processHeight }), [changeAppearance]);
+  const setProcessSticky = useCallback((processSticky: boolean) => changeAppearance({ processSticky }), [changeAppearance]);
   const questionHeader = preference.questionHeader ?? true;
   const setQuestionHeader = useCallback((questionHeader: boolean) => changeAppearance({ questionHeader }), [changeAppearance]);
   const codexStyle = preferences.codex?.processStyle ?? "grouped";
   const antigravityStyle = preferences.antigravity?.processStyle ?? "grouped";
   const claudeStyle = preferences.claude?.processStyle ?? "grouped";
   const keepReplies = preferences.dsh?.keepReplies ?? false;
-  const processAppearance = useMemo(() => ({ claudeStyle, codexStyle, antigravityStyle, keepReplies }),
-    [claudeStyle, codexStyle, antigravityStyle, keepReplies]);
+  const processAppearance = useMemo(() => ({ claudeStyle, codexStyle, antigravityStyle, keepReplies, preferences }),
+    [claudeStyle, codexStyle, antigravityStyle, keepReplies, preferences]);
   const setKeepReplies = useCallback((keepReplies: boolean) => changeAppearance({ keepReplies }), [changeAppearance]);
   return { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook,
     processAppearance, selectProcessStyle, setKeepReplies, questionHeader, setQuestionHeader,
+    ...resolveProcessLayout(preference), selectProcessHeight, setProcessSticky,
     selectSessionLayout, snowEffect: preferences.snowEffect ?? false, setSnowEffect,
     turnNavigation: preferences.turnNavigation ?? false, setTurnNavigation };
 }

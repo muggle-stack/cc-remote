@@ -7,7 +7,7 @@ import type { Turn } from "../src/reducer.ts";
 const harness = await createServer({ root: process.cwd(), appType: "custom",
   logLevel: "silent", server: { middlewareMode: true, watch: null } });
 try {
-  const { dshThinkingPreview, dshThinkingText, dshToolPresentation, dshActivitySummary, groupDshActivity } =
+  const { dshThinkingPreview, dshThinkingText, dshToolPresentation, dshToolStatus, dshToolRoots, groupDshActivity } =
     await harness.ssrLoadModule("/src/dsh-activity.ts");
   const command = { kind: "tool", tool: "bash", tool_use_id: "a", done: true,
     input: { command: "cd /work && npm test", description: "验证移动端\n更多信息" } };
@@ -29,17 +29,116 @@ try {
   ] } };
   assert.equal(dshToolPresentation(todo).summary, "1/2 已完成 · 核对参数");
   assert.equal(dshToolPresentation({ ...todo, input: { todos: [null] } }).todos, undefined);
-  assert.equal(dshActivitySummary([{ kind: "tools", tools: [todo, command] }], false).label, "已更新计划并运行命令");
+  const { processSteps, compactToolLabel, stepSummary } = await harness.ssrLoadModule("/src/process-steps.ts");
+  assert.equal(stepSummary([todo, command], "dsh").label, "更新计划并运行命令");
   const read = { ...command, tool: "Read", input: { file_path: "/workspace/src/export.ts" },
     title: "读取 · /workspace/src/export.ts", category: "file", done: false, parent_id: "b" };
   const claudeTools = [{ kind: "tools", tools: [{ ...todo, tool: "TodoWrite" }, read] }];
-  assert.equal(dshActivitySummary(claudeTools, true, "claude").label, "正在读取文件 · export.ts");
-  assert.equal(dshActivitySummary(claudeTools, false, "claude").label, "已更新计划并读取文件");
-  assert.equal(dshActivitySummary(claudeTools, false, "dsh").label, "已更新计划");
+  assert.equal(dshToolStatus(read, true), "running");
+  assert.equal(dshToolPresentation(read, undefined, false, "claude").summary, "export.ts");
+  assert.equal(stepSummary(claudeTools[0].tools, "claude").label, "更新计划并读取文件");
+  assert.equal(stepSummary(dshToolRoots(claudeTools[0].tools), "dsh").label, "更新计划");
   assert.equal(dshToolPresentation({ ...command, tool: "Bash", title: "运行 · ls", input: { command: "ls" } }).summary, "ls");
   const thoughtRow = (id: string, done: boolean, text = "核对结果") => ({ kind: "item",
     block: { kind: "text", channel: "thinking", message_id: id, done, text } });
   const claudeRun = { kind: "tools", tools: [{ ...command, tool: "Bash" }] };
+  // The visual sections are never disclosures. A long run still exposes all
+  // its calls in source order, including a failed tool and an unfinished one.
+  const longRun = Array.from({ length: 172 }, (_, n) => ({ ...command, tool_use_id: String(n),
+    message_id: "msg-" + n, done: n !== 171, result: n === 5 ? { is_error: true } : undefined }));
+  for (const engine of ["dsh", "antigravity", "codex", "claude"]) {
+    const flow = processSteps([{ kind: "tools", tools: longRun }], engine, 0);
+    assert.equal(flow.count, 172);
+    assert.equal(flow.rows.filter((row: {heading?: unknown}) => row.heading).length, 35);
+    assert.deepEqual(flow.rows.flatMap((row: {tools: unknown[]}) => row.tools), longRun);
+    assert.equal(flow.rows.at(-1).number, 172);
+  }
+  const splitCalls = longRun.slice(0, 4).map((tool, i) => ({ ...tool, activityTs: [0, 500, 4000, 4300][i],
+    parent_id: i === 3 ? "other-agent" : undefined }));
+  const batch = processSteps([thoughtRow("t", true), { kind: "tools", tools: splitCalls }], "claude", 5);
+  assert.equal(batch.rows[0].thought.block.message_id, "t");
+  assert.equal(batch.rows[0].number, 6);
+  assert.deepEqual(batch.rows[0].tools, splitCalls.slice(0, 2));
+  assert.equal(batch.rows[2].tools[0], splitCalls[3]);
+  const nested = { kind: "tools", tools: [command, { ...todo, parent_id: command.tool_use_id }] };
+  assert.equal(processSteps([nested], "dsh", 0).count, 1);
+  assert.equal(processSteps([nested], "codex", 0).count, 2);
+  const childA = { ...command, tool_use_id: "a1", parent_id: "a" };
+  const childB = { ...command, tool_use_id: "b1", parent_id: "b" };
+  const grandchild = { ...command, tool_use_id: "a2", parent_id: "a1" };
+  const ptc = processSteps([{ kind: "tools", tools: [command, todo, childA] },
+    thoughtRow("interleaved", true), { kind: "tools", tools: [childB, grandchild] }], "dsh", 0);
+  assert.equal(ptc.count, 2);
+  assert.deepEqual(ptc.rows[0].tools, [command, childA, grandchild]);
+  assert.deepEqual(ptc.rows[1].tools, [todo, childB]);
+  assert.equal(ptc.rows[2].block.message_id, "interleaved");
+  const late = processSteps([{ kind: "tools", tools: longRun.slice(0, 6) },
+    thoughtRow("separate", true), { kind: "tools", tools: [
+      { ...read, parent_id: longRun[0].tool_use_id, tool_use_id: "late" }, longRun[6],
+    ] }], "dsh", 0);
+  assert.match(late.rows[0].heading.label, /读取/);
+  assert.equal(late.rows[6].block.message_id, "separate");
+  assert.equal(processSteps([{ kind: "tools", tools: [childA] }], "dsh", 0).count, 1);
+  for (const raw of [
+    'cat <<"EOF" > config.json', "cat > output.txt", "git status && git push --force",
+    "cat README.md && rm -rf dist", "sed -n 1,10p app.ts && rm -rf build",
+    'find . -name "*.log" -delete', "find . -execdir echo {} +", "find . -fprint files.txt",
+    "cat README.md | tee saved.txt", "rg TODO >> out.txt", "git status\nother",
+    "cat file.md $(other)", "sed -n -i 1p a.ts", "sed -n '1w other' a.ts",
+    "git status " + " ".repeat(2050) + "&& other",
+    ...["-X DELETE", "-XPOST", "--request=PUT", "-d key=value", "--data-raw=test", "--json {}",
+      "-F name=value", "-T file", "--upload-file file", "-o out", "--output=file", "-sLO", "--remote-name",
+      "--next", "-K options", "https://other.example"].map(options => "curl " + options + " https://example.org"),
+    "curl https://example.org -O",
+  ]) {
+    const block = { ...command, input: { command: raw } };
+    assert.equal(compactToolLabel(block, "claude"), undefined, raw);
+    assert.equal(stepSummary([block], "claude").label, "运行命令");
+    const native = { ...block, tool: "exec_command", category: "command",
+      input: { command: raw, actions: [{ type: "read", path: "README.md" }] } };
+    assert.equal(dshToolPresentation(native, undefined, false, "codex").title, "终端", raw);
+    assert.equal(stepSummary([native], "codex").label, "运行命令", raw);
+  }
+  const mixed = { ...command, tool: "exec_command", category: "command",
+    input: { actions: [{ type: "read", path: "a" }, { type: "unknown" }] } };
+  assert.equal(dshToolPresentation(mixed, undefined, false, "codex").title, "终端");
+  for (const raw of ["python3 -c \"open('a','w').write('x')\"", "curl -fsSL https://example.org"]) {
+    const native = { ...mixed, input: { command: raw, actions: [{ type: "read", path: "a" }] } };
+    assert.equal(dshToolPresentation(native, undefined, false, "codex").title, "终端", raw);
+    assert.equal(stepSummary([native], "codex").label, "运行命令");
+  }
+  for (const flags of ["-fsSL", "-I", "--request HEAD", "-XGET", "-X GET"]) {
+    const block = { ...command, input: { command: "curl " + flags + " https://example.org/path" } };
+    assert.equal(compactToolLabel(block, "claude").summary, "example.org", flags);
+  }
+  assert.equal(compactToolLabel({ ...command, input: { command: 'find . -name "*.log"' } }, "dsh").summary, "*.log");
+  assert.equal(compactToolLabel({ ...command, input: { command: "git status --short" } }, "claude").title, "查看工作区状态");
+  assert.equal(compactToolLabel({ ...command, input: { command: "cd /work && sed -n 1,40p src/main.ts" } },
+    "claude").summary, "main.ts");
+  assert.equal(compactToolLabel({ ...command, input: { command: "echo 'git status'" } }, "dsh"), undefined);
+  assert.equal(compactToolLabel({ ...command, input: { command: "rg -n Layout src" } }, "dsh").summary, "Layout");
+  assert.equal(compactToolLabel({ ...command, input: { command: 'rg -n -C 5 "importing" src' } }, "dsh").summary, "importing");
+  assert.equal(compactToolLabel({ ...command, input: { command: 'rg -n "<ChatView" src' } }, "dsh").summary, "<ChatView");
+  const alternatives = { ...command, input: { command: 'grep -n "TTL\\|valid_for\\|timeout" src' } };
+  assert.equal(compactToolLabel(alternatives, "claude").summary, "TTL…");
+  assert.equal(alternatives.input.command, 'grep -n "TTL\\|valid_for\\|timeout" src');
+  assert.equal(compactToolLabel({ ...command, input: { command: "rg -g '*.ts' api", description: "检查调用" } }, "dsh").summary, "检查调用");
+  assert.equal(dshToolPresentation({ ...command, tool: "shell", category: "command",
+    input: { actions: [{ type: "list_files", path: "src" }] } }, undefined, false, "codex").title, "列出文件");
+  const encodedPath = JSON.stringify("src/export.ts");
+  const fileRead = { ...command, tool: "read_file", input: { Path: encodedPath, file_paths: [encodedPath] } };
+  assert.equal(dshToolPresentation(fileRead, undefined, false, "antigravity").summary, "export.ts");
+  assert.equal(stepSummary([fileRead], "antigravity").label, "读取文件");
+  const nativeInput = { CommandLine: JSON.stringify("rg 'title' src"), toolSummary: JSON.stringify("检查引用") };
+  const nativeCall = { ...command, tool: "execute", input: nativeInput };
+  const nativeSummary = dshToolPresentation(nativeCall, undefined, false, "antigravity");
+  assert.equal(nativeSummary.command, "rg 'title' src");
+  assert.equal(nativeSummary.summary, "检查引用");
+  assert.equal(nativeInput.CommandLine, JSON.stringify("rg 'title' src"));
+  const quoted = { ...nativeCall, input: { CommandLine: '"./my command"' } };
+  assert.equal(dshToolPresentation(quoted, undefined, false, "antigravity").command, '"./my command"');
+  assert.equal(stepSummary([read, read], "claude").label, "读取文件 2 次");
+  assert.equal(stepSummary([read, { ...read, input: { file_path: "other.ts" } }], "claude").label, "读取 2 个文件");
   const script = 'const r=await tools.web__run({search_query:[{q:"docs"}]});text(JSON.stringify(r).slice(0,3000))';
   const shell = { ...command, tool: "shell", category: "command", input: { command: script },
     result: { status: "succeeded", content: "Script completed" } };
@@ -68,27 +167,21 @@ try {
   const steps = groupDshActivity([thoughtRow("a", true), claudeRun, thoughtRow("b", true, "  "),
     thoughtRow("c", false)], "claude");
   assert.equal(steps.length, 1);
-  const analyzing = dshActivitySummary(steps[0].rows, true, "claude");
-  assert.equal(analyzing.label, "正在思考");
-  assert.equal(analyzing.icon, "analysis");
-  assert.equal(analyzing.thoughtCount, 2);
-  const ran = dshActivitySummary(steps[0].rows, false, "claude");
-  assert.equal(ran.label, "已运行命令");
-  assert.equal(ran.icon, "term");
-  assert.equal(ran.thoughtCount, 2);
-  const searchFailed = dshActivitySummary([{ kind: "tools", tools: [
-    { ...command, tool: "WebSearch", result: { is_error: true } }, claudeRun.tools[0],
-  ] }], false, "claude");
+  const analyzing = processSteps(steps[0].rows, "claude", 0);
+  assert.equal(analyzing.rows.length, 2);
+  assert.equal(analyzing.rows[0].thought.block.message_id, "a");
+  assert.equal(analyzing.rows[1].block.message_id, "c");
+  assert.equal(analyzing.rows[1].block.done, false);
+  assert.deepEqual(stepSummary(analyzing.rows[0].tools, "claude"), { label: "运行命令", icon: "term" });
+  const failedTool = { ...command, tool: "WebSearch", result: { is_error: true } };
+  const searchFailed = stepSummary([failedTool, claudeRun.tools[0]], "claude");
   assert.equal(searchFailed.label, "搜索网页并运行命令");
   assert.equal(searchFailed.icon, "globe");
-  assert.equal(searchFailed.outcome, "failed");
-  assert.equal(searchFailed.thoughtCount, 0);
+  assert.equal(dshToolStatus(failedTool, false), "failed");
   for (const tool of ["TaskStop", "KillShell"]) {
     const stop = { ...command, tool, input: { task_id: "job" } };
-    const stopped = dshActivitySummary([{ kind: "tools", tools: [
-      { ...read, done: true }, claudeRun.tools[0], stop,
-    ] }], false, "claude");
-    assert.equal(stopped.label, "已读取文件、运行命令、停止后台任务");
+    const stopped = stepSummary([{ ...read, done: true }, claudeRun.tools[0], stop], "claude");
+    assert.equal(stopped.label, "读取文件、运行命令、停止后台任务");
     assert.equal(stopped.icon, "read");
     assert.equal(dshToolPresentation(stop).title, "停止后台任务");
   }
@@ -98,7 +191,9 @@ try {
     { kind: "item", block: { kind: "text", channel: "commentary", text: "说明" } },
     { kind: "tools", tools: [todo] }]);
   assert.deepEqual(groups.map((g: {kind: string}) => g.kind), ["activity", "item", "activity"]);
-  assert.equal(dshActivitySummary(groups[0].rows, false).label, "已运行命令");
+  const withContext = processSteps(groups[0].rows, "dsh", 0);
+  assert.deepEqual(withContext.rows[0], context);
+  assert.equal(withContext.rows[1].tools[0], command);
   const { producedFiles } = await harness.ssrLoadModule(resolve("../integrations/dsh/cc-remote.mjs"));
   const patchEvents = (text: string, error = false) => [
     { type: "tool/call", data: { callId: "patch", name: "apply_patch", arguments: JSON.stringify({ input: ["created.txt", "moved.txt", "removed.txt", "saved.txt", "forged.txt", "never.txt"].map(path => "*** Add File: " + path).join("\n") }) } },

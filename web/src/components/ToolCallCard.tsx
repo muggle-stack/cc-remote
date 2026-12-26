@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 import type { Engine } from "../protocol";
 import type { ToolBlock } from "../domain/conversation";
 import { supportsProcessStyle } from "../appearance";
@@ -17,7 +17,9 @@ import { sessionMessageForTool } from "../session-message-receipts";
 import type { SessionMessageToolContext } from "../session-messages";
 import { SessionMessageToolDetails, SessionMessageToolStatus } from "./SessionMessageToolDetails";
 import { DshActivityLabel } from "./DshActivityLabel";
+import { OpenProcessTools } from "../process-appearance";
 import { dshToolPresentation, dshToolStatus, geminiToolInput, toolSearchQuery } from "../dsh-activity";
+import { compactToolLabel } from "../process-steps";
 import { ActivityFileDetails, DshCommandDetails, DshStopDetails, DshTodoDetails } from "./DshToolDetails";
 
 function EditDiff({ oldString, newString, serverDiff }: {
@@ -62,8 +64,8 @@ function CodexPatch({ diff, truncated }: { diff: string; truncated?: boolean | n
   </>;
 }
 
-export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, sessionMessages, sessionLink, onOpenSession }: {
-  block: ToolBlock; active?: boolean; groupedEngine?: Engine; liveTodo?: boolean;
+export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, taskTitle, sessionMessages, sessionLink, onOpenSession }: {
+  block: ToolBlock; active?: boolean; groupedEngine?: Engine; liveTodo?: boolean; taskTitle?: string;
 } & SessionMessageToolContext) {
   const dsh = !!groupedEngine;
   const compact = supportsProcessStyle(groupedEngine);
@@ -71,7 +73,9 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   const input = gemini ? geminiToolInput(block.input) : block.input;
   const dshRead = groupedEngine === "dsh" && block.tool === "read";
   const dshStop = groupedEngine === "dsh" && block.tool === "job_kill";
-  const [open, setOpen] = useState(false);
+  const opened = useContext(OpenProcessTools);
+  const itemKey = "tool:" + block.tool_use_id;
+  const [open, setOpen] = useState(() => opened?.current.has(itemKey) ?? false);
   const tapGuard = useRef(new PointerTapGuard());
   const status = !block.done ? "run" : isToolFailure(block) ? "err" : "done";
   const presentation = presentTool(block);
@@ -91,7 +95,7 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
   const file = useMemo((): ActivityFile | undefined => {
     if (!nativeOutput) return;
     if (dshRead) return dshFileRead(nativeOutput.trim());
-    if (!gemini || (block.tool !== "read" && block.tool !== "view_file")) return;
+    if (!gemini || !["read", "view_file", "read_file"].includes(block.tool)) return;
     const path = input.file_path ?? input.path ?? (Array.isArray(input.file_paths)
       && input.file_paths.length === 1 ? input.file_paths[0] : undefined);
     if (typeof path === "string" && path) return { path, code: nativeOutput };
@@ -108,6 +112,7 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
       : compactSearchResult(block.tool, block.input, output);
   }, [compact, codex, gemini, nativeWeb, open, block.done, block.tool, block.category, block.input, dshStatus, output, block.result?.truncated]);
   const activity = dsh && !message && !search ? dshToolPresentation(block, presentation, open, groupedEngine) : null;
+  const short = activity && groupedEngine ? compactToolLabel(block, groupedEngine) : undefined;
   const codeSearch = compact && block.tool === "Grep";
   const fileSearch = compact && block.tool === "Glob";
   const hasBody = !!(
@@ -117,17 +122,19 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
     || (hasInput && (!compact || message || isEdit || isWrite || activity?.todos
       || (!search && readableToolInput(input).length)))
   );
+  const summary = !codex && !gemini && dshStatus === "failed"
+    ? (resultSummary || output || activity?.summary)?.split("\n", 1)[0] : short?.summary || activity?.summary;
   const header = search ? (
     <DshActivityLabel icon="search" title="查找工具" showChevron={false} status={dshStatus}
       summary={toolSearchQuery(block.input, matches?.kind === "tools" ? matches.names.length : undefined)} />
   ) : activity ? (
-    <DshActivityLabel icon={codeSearch ? "research" : fileSearch ? "folder" : activity.icon}
-      title={codeSearch ? "搜索代码" : fileSearch ? "查找文件"
-        : (codex || gemini) && activity.title === "终端" && dshStatus === "running" ? "正在运行命令" : activity.title}
-      showChevron={!compact && hasBody}
+    <DshActivityLabel icon={short?.icon ?? (codeSearch ? "research" : fileSearch ? "folder" : activity.icon)}
+      title={short?.title ?? (codeSearch ? "搜索代码" : fileSearch ? "查找文件"
+        : (codex || gemini) && activity.title === "终端" && dshStatus === "running" ? "正在运行命令" : activity.title)}
+      showChevron={false}
       status={dshStatus}
       summary={receipt || (matches?.kind === "codex-web" && (matches.queries.length === 1 || matches.note === activity.summary)) ? undefined
-        : !codex && !gemini && dshStatus === "failed" ? (resultSummary || output || activity.summary).split("\n", 1)[0] : activity.summary} />
+        : summary === taskTitle ? undefined : summary} />
   ) : (
     <>
       <span className="tool-ic"><Icon name={presentation.icon} size={15} /></span>
@@ -145,17 +152,18 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
       )}
     </>
   );
+  const busy = dshStatus === "running" && <span className="flow-busy">进行中</span>;
   if (!hasBody) {
     return (
-      <div className="tool tool-static">
-        <div className="tool-h">{header}</div>
+      <div className="tool tool-static" data-process-item={dsh ? itemKey : undefined}>
+        <div className="tool-h">{header}{busy}</div>
       </div>
     );
   }
   const panelClass = message ? " session-message-tool" : activity?.todos
     ? " dsh-tool-panel dsh-todo-panel" : activity?.command ? " dsh-tool-panel" : "";
   return (
-    <details className={`tool${panelClass}`} open={open}>
+    <><details className={`tool${panelClass}`} data-process-item={dsh ? itemKey : undefined} open={open}>
       <summary className="tool-h"
         onPointerDown={(event) => {
           tapGuard.current.pointerDown(
@@ -180,9 +188,14 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
           event.preventDefault();
           if (!tapGuard.current.consumeClick(event.detail)) return;
           if (dsh && event.detail > 0) event.currentTarget.blur();
+          if (open) opened?.current.delete(itemKey);
+          else opened?.current.add(itemKey);
           setOpen(!open);
-        }}>{header}</summary>
+        }}>{header}
+        {busy}
+      </summary>
       {open && <div className="tool-b">
+        {short && activity?.summary && activity.summary !== short.summary && <div className="tool-progress">{activity.summary}</div>}
         {message ? <SessionMessageToolDetails block={block} message={message} showRaw={!compact}
           sessionLink={sessionLink} onOpenSession={onOpenSession} /> : <>
         {block.progress && <div className="tool-progress">{block.progress}</div>}
@@ -243,5 +256,8 @@ export function ToolCallCard({ block, active = true, groupedEngine, liveTodo, se
         </>}
       </div>}
     </details>
+    {!open && busy && short?.hint && <div className="flow-hint">
+      <Icon name="term" size={14} /><span>{short.hint}</span>
+    </div>}</>
   );
 }

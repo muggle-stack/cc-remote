@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { PROTOCOL_VERSION, type DshState, type DshItem } from "../src/protocol";
 import { staticPng } from "./fixtures/png";
+import { useLimitedProcess } from "./fixtures/process-height";
 
 const sid = "dsh@native-session";
 const pairingRequired = "此设备尚未连接 DSH。请在设备上完成 DSH 本机配对。";
@@ -563,8 +564,8 @@ test("DSH long running narrative stays in the process timeline across history re
     newest_id: "native-prompt", in_progress: true, has_more: false });
   await expect(page.getByText("该轮未正常结束", { exact: true })).toHaveCount(0);
   await expect(page.locator(".process-commentary").getByText("Checking item 63", { exact: true })).toBeVisible();
-  await expect(page.locator(".dsh-activity > summary").last()).toBeVisible();
-  await expect(page.locator(".process-reasoning")).toHaveCount(0);
+  await expect(page.locator(".process-reasoning > summary").last()).toBeVisible();
+  await expect(page.locator(".process-reasoning-body")).toHaveCount(0);
   await expect(page.getByText("加载更早的历史", { exact: true })).toHaveCount(0);
   emit({ type: "assistant_msg_start", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary" });
   emit({ type: "delta", turn_id: "dsh-seq-5", message_id: "final-step", channel: "commentary", text: "Inspection complete" });
@@ -794,6 +795,37 @@ test("DSH whale shimmers during work, rests on completion and replays on demand"
   expect(relay.commands.some(c => c.type === "query")).toBe(false);
 });
 
+test("DSH activity keeps interleaved PTC children under their roots and reserves the thought button", async ({ page }) => {
+  const relay = await mockDshRelay(page, { running: true });
+  relay.setHistory([{ id: "native-prompt", clientMsgId: "native-prompt", prompt: "并行检查", done: false,
+    ts: Date.now(), forkPointId: "dsh-seq-5", blocks: [] }]);
+  await page.goto("/");
+  await expect(page.getByText("并行检查", { exact: true })).toBeVisible();
+  let seq = 0;
+  const emit = (event: Record<string, unknown>) => relay.emit({ sid, turn_id: "dsh-seq-5", seq: ++seq, ...event });
+  emit({ type: "turn_binding", msg_id: "native-prompt" });
+  const thought = { channel: "thinking", message_id: "thought" };
+  emit({ ...thought, type: "assistant_msg_start" });
+  emit({ ...thought, type: "delta", text: "核对文件" });
+  emit({ ...thought, type: "assistant_msg_end" });
+  for (const id of ["left", "right"]) emit({ type: "tool_use", tool: "run_code", message_id: id,
+    tool_use_id: id, input: { code: "return 1" } });
+  for (const id of ["left", "right"]) emit({ type: "tool_use", tool: "read", message_id: id,
+    tool_use_id: id + "-child", parent_id: id, input: { file_path: id + ".ts" } });
+  const steps = page.locator(".flow-step");
+  await expect(steps.locator(".tool-h")).toHaveCount(4);
+  await expect(steps).toHaveCount(2);
+  await expect(steps.first().locator(".dsh-tool-children")).toContainText("left.ts");
+  await expect(steps.last().locator(".dsh-tool-children")).toContainText("right.ts");
+  const atom = steps.first().locator(".process-reasoning > summary");
+  const busy = steps.first().locator(".flow-busy").first();
+  await expect(busy).toBeVisible();
+  const badge = (await busy.boundingBox())!;
+  expect(badge.x + badge.width).toBeLessThanOrEqual((await atom.boundingBox())!.x);
+  await atom.click();
+  await expect(steps.first().locator(".process-reasoning-body")).toContainText("核对文件");
+});
+
 test("DSH activity summaries follow reply order, reset nested details and respect appearance", async ({ page }, info) => {
   await page.emulateMedia({ colorScheme: info.project.name === "android" ? "light" : "dark" });
   const relay = await mockDshRelay(page, { running: true });
@@ -820,38 +852,41 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   emit({ type: "tool_use", message_id: "cmd", tool_use_id: "cmd-1", tool: "shell", category: "command",
     input: { command: "npm test", description: "验证手机端的插件更新入口" } });
   const groups = page.locator(".dsh-activity");
-  await expect(groups).toHaveCount(2);
-  await expect(groups.first().locator("> summary")).toContainText("已读取文件并搜索代码");
-  await expect(groups.last().locator("> summary")).toContainText("正在运行命令 · 验证手机端的插件更新入口");
+  await expect(groups).toHaveCount(3);
+  await expect(groups.first().locator(".flow-heading")).toContainText("读取文件并搜索代码");
+  await expect(groups.last().locator(".tool-h")).toContainText("验证手机端的插件更新入口");
+  await expect(groups.last().locator(".flow-busy")).toBeVisible();
   const header = page.locator(".turn-process-head");
-  await expect(header).toHaveText(/^正在处理 1m \d+s$/);
+  await expect(header.locator(".turn-process-label")).toHaveText(/^正在处理 1m \d+s$/);
+  await expect(header.locator(".flow-count")).toHaveText("3 步");
   await expect(header).toHaveAttribute("aria-expanded", "true");
   await expect(header).toHaveCSS("border-bottom-width", "1px");
   const working = page.locator(".turn-working");
   await expect(working).toHaveText("深度求索中…");
   await expect(working).toHaveCSS("border-top-width", "0px");
   const rail = page.locator(".claude-process-rail");
+  await expect(page.locator(".turn-process-controls")).toHaveCSS("position", "sticky");
   const headerBounds = (await header.boundingBox())!;
   expect(headerBounds.y + headerBounds.height).toBeLessThanOrEqual((await rail.boundingBox())!.y);
   await expect(page.locator(".process-commentary")).toHaveText("两端共用同一个插件面板。");
-  await expect(page.locator(".process-reasoning, .tool-h")).toHaveCount(0);
+  await expect(page.locator(".process-reasoning-body, .tool-b")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("dsh-activity-running.png"), scale: "css" });
   await header.click();
   await expect(header).toHaveAttribute("aria-expanded", "false");
   await expect(groups).toHaveCount(0);
   await expect(working).toBeVisible();
   await header.click();
-  await expect(groups).toHaveCount(2);
-  await groups.first().locator("> summary").click();
+  await expect(groups).toHaveCount(3);
   const shortGroup = groups.first().locator(".dsh-activity-body");
   const viewport = page.getByRole("group", { name: "本轮处理过程" });
-  await expect(viewport).toHaveAttribute("tabindex", "-1");
+  await expect(viewport).toHaveCSS("max-height", "none");
+  await expect(viewport).toHaveJSProperty("tabIndex", -1);
   await expect(shortGroup).toHaveCSS("overflow-y", "visible");
   await expect(page.locator(".claude-process-rail")).toHaveAttribute("data-live", "true");
   await expect(shortGroup).toHaveCSS("mask-image", "none");
   await page.locator(".process-reasoning > summary").click();
   await expect(page.locator(".process-reasoning-body")).toContainText("先检查插件");
-  await expect(groups.first().locator(".tool-h")).toHaveCount(2);
+  await expect(groups.locator(".tool-h")).toHaveCount(3);
   await groups.first().locator(".tool-h").first().click();
   await expect(groups.first()).toContainText("plugin source");
   emit({ type: "tool_result", tool_use_id: "cmd-1", content: "tests passed", is_error: false });
@@ -866,19 +901,20 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   await page.screenshot({ path: info.outputPath("dsh-activity-finished.png"), scale: "css", animations: "disabled" });
   await header.click();
   await expect(page.locator(".process-commentary")).toHaveCount(1);
-  await expect(groups).toHaveCount(2);
-  await expect(page.locator(".dsh-activity[open]")).toHaveCount(0);
+  await expect(groups).toHaveCount(3);
+  await expect(page.locator(".tool[open]")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("dsh-activity-replies.png"), scale: "css", animations: "disabled" });
-  await groups.last().locator("> summary").click();
   await groups.last().locator(".tool-h").click();
   await expect(groups.last().getByText("tests passed")).toBeVisible();
   await page.screenshot({ path: info.outputPath("dsh-activity-expanded.png"), scale: "css" });
   await header.click();
   await header.click();
-  await expect(page.locator(".dsh-activity[open]")).toHaveCount(0);
+  await expect(page.locator(".tool[open]")).toHaveCount(0);
   await header.click();
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
   await page.getByRole("button", { name: /^外观/ }).click();
+  await expect(page.getByRole("button", { name: "不限高" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("switch", { name: "标题吸顶" })).toHaveAttribute("aria-checked", "true");
   await page.getByRole("switch", { name: "完成后保留全部回复" }).click();
   await page.locator(".appearance-done").click();
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cc_remote_appearance_v2")!).dsh.keepReplies)).toBe(true);
@@ -886,7 +922,7 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   await expect(groups).toHaveCount(0);
   await header.click();
   await expect(page.locator(".process-commentary")).toHaveCount(1);
-  await expect(groups).toHaveCount(2);
+  await expect(groups).toHaveCount(3);
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 });
 
@@ -926,12 +962,11 @@ test("DSH activity previews and typed details stay in source order", async ({ pa
   await page.goto("/");
   await page.locator(".turn-process-head").click();
   const groups = page.locator(".dsh-activity");
-  await expect(groups).toHaveCount(3);
-  const group = groups.nth(1);
-  await expect(group.locator("> summary")).toContainText("已更新计划并运行命令");
-  await group.locator("> summary").click();
-  const rows = group.locator(".tool-h");
-  const thought = group.locator(".process-reasoning");
+  await expect(groups).toHaveCount(4);
+  const group = page.locator(".process-timeline");
+  await expect(groups.first().locator(".flow-heading")).toContainText("更新计划并运行命令");
+  const rows = group.locator('.flow-step:is([data-step="1"],[data-step="2"]) .tool-h');
+  const thought = group.locator(".process-reasoning").last();
   await expect(group.locator(".dsh-process-row")).toContainText("time-context");
   await expect(rows.first()).toContainText("1/4 已完成 · 确认依赖版本");
   await expect(rows.last().locator(".dsh-row-summary")).toHaveText("检查构建目录和源代码");
@@ -983,12 +1018,11 @@ test("DSH activity previews and typed details stay in source order", async ({ pa
   await thought.scrollIntoViewIfNeeded();
   await page.screenshot({ path: info.outputPath("dsh-thought.png"), scale: "css", animations: "disabled" });
   await checkWidth();
-  await groups.last().locator("> summary").click();
-  const last = groups.last().locator(".tool-h");
+  const last = group.locator('.flow-step:is([data-step="3"],[data-step="4"]) .tool-h');
   await expect(last.last()).toContainText("4/4 已完成");
   await expect(last.first().locator(".dsh-row-summary")).toHaveText("config.ts");
   await last.first().click();
-  await expect(groups.last().locator(".tool-b")).toContainText(path);
+  await expect(groups.nth(2).locator(".tool-b")).toContainText(path);
 });
 
 test("DSH activity todo highlights only the latest live snapshot and respects reduced motion", async ({ page }) => {
@@ -1002,7 +1036,6 @@ test("DSH activity todo highlights only the latest live snapshot and respects re
     relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: id, content: "OK", is_error: false });
   };
   update("first", "检查依赖");
-  await page.locator(".dsh-activity > summary").click();
   const rows = page.locator(".dsh-activity .tool-h");
   await rows.first().click();
   const icons = page.locator(".dsh-todos .dsh-todo-icon");
@@ -1019,6 +1052,7 @@ test("DSH activity todo highlights only the latest live snapshot and respects re
 });
 
 test("DSH activity scrolls long history in place with edge fades and accessible details", async ({ page, isMobile }) => {
+  await useLimitedProcess(page, "dsh");
   const relay = await mockDshRelay(page);
   // One uninterrupted group with 3 injections, 31 thoughts, 23 commands and 13 reads.
   const steps: Record<string, unknown>[] = ["runtime-context", "ptc-mode", "time-context"].map(name => ({
@@ -1038,8 +1072,7 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
     blocks: [...steps, { kind: "text", message_id: "answer", channel: "final", done: true, text: "验证结束。\n\n".repeat(24) }] }]);
   await page.goto("/");
   await page.locator(".turn-process-head").click();
-  const summary = page.locator(".dsh-activity > summary");
-  await summary.click();
+  const summary = page.locator(".turn-process-head");
   const body = page.getByRole("group", { name: "本轮处理过程" });
   const rail = page.locator(".claude-process-rail");
   await expect(rail).toHaveAttribute("data-live", "false");
@@ -1049,11 +1082,11 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
     return getComputedStyle(el, "::before").width === "2px"
       && css.getPropertyValue("--rail-color").trim() === css.getPropertyValue("--accent").trim();
   })).toBe(true);
-  await expect(body.locator(".dsh-activity-body")).toHaveCSS("overflow-y", "visible");
+  await expect(body.locator(".dsh-activity-body").first()).toHaveCSS("overflow-y", "visible");
   await expect(body.locator(".assistant-answer-segment")).toHaveCount(0);
   const rows = body.locator(".tool-h, .process-reasoning > summary, .dsh-process-row");
   await expect(rows).toHaveCount(70);
-  await expect(summary).toContainText("有错误");
+  await expect(body.locator(".tool-h .dsh-activity-error")).toHaveText("失败");
   await expect(body.locator(".tool-h").first()).toContainText("权限不足");
   await expect(body).toHaveAttribute("data-scroll-down", "");
   await expect(body).not.toHaveAttribute("data-scroll-up", "");
@@ -1092,13 +1125,14 @@ test("DSH activity scrolls long history in place with edge fades and accessible 
   await body.evaluate(el => { el.scrollTop = 130; });
   await summary.click();
   await expect(body.locator(".dsh-activity-body")).toHaveCount(0);
-  await expect(rail).not.toHaveAttribute("data-overflow", "");
+  await expect(rail).toHaveCount(0);
   await summary.click();
   await expect(rows).toHaveCount(70);
   expect(await top()).toBe(0);
 });
 
 test("DSH activity follows the live tail until the reader scrolls away", async ({ page }) => {
+  await useLimitedProcess(page, "dsh");
   const relay = await openDsh(page, { running: true });
   const turn_id = "dsh-seq-5";
   relay.emit({ type: "turn_binding", sid, turn_id, msg_id: "native-prompt" });
@@ -1109,14 +1143,11 @@ test("DSH activity follows the live tail until the reader scrolls away", async (
     relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: id, content: String(i), is_error: false });
   };
   for (let i = 0; i < 22; i++) add(i);
-  await page.locator(".dsh-activity > summary").click();
   const body = page.getByRole("group", { name: "本轮处理过程" });
   const rows = body.locator(".tool-h");
   const bottom = () => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
   await expect(rows).toHaveCount(22);
-  // Opening a group should hold the clicked row. Scrolling to the end resumes following.
-  await expect(body).toHaveAttribute("data-scroll-down", "");
-  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  // All steps are visible without a second disclosure and initially follow the tail.
   await expect(body).toHaveAttribute("data-scroll-up", "");
   await expect.poll(bottom).toBeLessThanOrEqual(1);
   // WebKit can deliver the previous scroll-to-end event after the next
@@ -1137,7 +1168,7 @@ test("DSH activity follows the live tail until the reader scrolls away", async (
   add(23);
   await expect(rows).toHaveCount(24);
   expect(await body.evaluate(el => el.scrollTop)).toBe(60);
-  await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await page.getByRole("button", { name: "回到最新一步" }).click();
   await expect(body).not.toHaveAttribute("data-scroll-down", "");
   add(24);
   await expect(rows).toHaveCount(25);
@@ -1158,17 +1189,16 @@ test("DSH activity retains failed calls and supports keyboard disclosure", async
   relay.emit({ type: "tool_use", sid, turn_id, message_id: "cmd", tool_use_id: "failed",
     tool: "shell", category: "command", input: { command: "npm test" } });
   relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: "failed", content: "Test failed", is_error: true });
-  const summary = page.locator(".dsh-activity > summary");
-  await expect(summary).toContainText("有错误");
-  await expect(page.locator(".tool-h")).toHaveCount(0);
-  await summary.press("Enter");
+  const summary = page.locator(".tool-h");
+  await expect(summary).toBeVisible();
+  await expect(page.locator(".tool-b")).toHaveCount(0);
   await expect(page.locator(".tool-h .dsh-activity-error")).toHaveText("失败");
   await expect(page.locator(".tool-h .dsh-row-summary")).toHaveText("Test failed");
   await expect(page.locator(".tool-h .tool-st, .tool-h .tool-chev")).toHaveCount(0);
-  await page.locator(".tool-h").click();
+  await summary.press("Enter");
   await expect(page.locator(".dsh-activity-body .tool-b")).toContainText("Test failed");
   await summary.press("Space");
-  await expect(page.locator(".dsh-activity-body")).toHaveCount(0);
+  await expect(page.locator(".tool-b")).toHaveCount(0);
 });
 
 test("DSH retry and command headers use leading disclosures and inline outcomes", async ({ page, isMobile }, info) => {
@@ -1231,9 +1261,7 @@ test("DSH cancelled tools stay neutral and nested icons only change for their ow
     tool: "shell", category: "command", input: { command: "npm test" } });
   relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: "stopped", status: "cancelled",
     content: "Stopped by user", is_error: true });
-  const group = page.locator(".dsh-activity > summary");
-  await expect(group).toContainText("已取消");
-  await group.click();
+  await expect(page.locator(".tool-h")).toContainText("已取消");
   await expect(page.locator(".tool-h .dsh-activity-outcome")).toHaveText("已取消");
   await expect(page.locator(".tool-h .dsh-activity-icon svg").first()).toHaveCSS("opacity", "1");
   await expect(page.locator(".dsh-activity-error, .tool-st.err")).toHaveCount(0);
@@ -2021,9 +2049,7 @@ test("DSH workflow opens exact children and nested work without a model request"
   await panel.getByRole("button", { name: /检查构建.*运行中/ }).click();
   const agent = page.getByLabel("协作代理详情", { exact: true });
   await expect(agent).toContainText("检查构建并验证回归");
-  await agent.locator(".dsh-activity > summary").first().click();
-  await expect(agent.locator(".dsh-tool-children > summary")).toHaveText("1 个内部调用");
-  await agent.locator(".dsh-tool-children > summary").click();
+  await expect(agent.locator(".dsh-tool-children .tool-h")).toHaveCount(1);
   await agent.locator(".dsh-tool-children .tool-h").click();
   await expect(agent.locator(".dsh-tool-children")).toContainText("README.md");
   await expect(agent.locator(".process-agent-card .process-item-status")).toHaveCount(0);
@@ -2686,8 +2712,10 @@ test("DSH side chat uses native draft, grouped activity and saved tabs", async (
   await expect(panel.locator(".turn-working .dsh-whale-motion")).toBeVisible();
   await expect(panel.locator(".turn-working .turn-working-tx")).toHaveText("深度求索中…");
   await expect(panel.locator(".turn-process-head")).toContainText("正在处理");
+  await expect(panel.locator(".turn-process-controls")).toHaveCSS("background-color",
+    await panel.evaluate(el => getComputedStyle(el).backgroundColor));
   await expect(panel.locator(".turn-working")).toHaveCSS("border-top-width", "0px");
-  await expect(panel.locator(".dsh-activity")).toBeVisible();
+  await expect(panel.locator(".dsh-activity")).toHaveCount(2);
   await panel.screenshot({ path: info.outputPath("sidechat-running.png"), scale: "css" });
   emit({ type: "tool_result", turn_id, tool_use_id: "search-1", content: "update", is_error: false });
   const message = { turn_id, message_id: "answer", channel: "final" };
@@ -2701,9 +2729,8 @@ test("DSH side chat uses native draft, grouped activity and saved tabs", async (
   const head = panel.locator(".turn-process-head");
   await expect(head).toHaveAttribute("aria-expanded", "false");
   await head.click();
-  await expect(panel.locator(".dsh-activity[open]")).toHaveCount(0);
-  await panel.locator(".dsh-activity > summary").click();
-  await expect(panel.locator(".dsh-activity-body")).toContainText("plugin.ts");
+  await expect(panel.locator(".tool[open]")).toHaveCount(0);
+  await expect(panel.locator(".dsh-activity-body").first()).toContainText("plugin.ts");
   await panel.getByRole("button", { name: "引用到主对话" }).scrollIntoViewIfNeeded();
   await panel.screenshot({ path: info.outputPath("sidechat-expanded.png"), scale: "css", animations: "disabled" });
   await panel.getByRole("button", { name: "引用到主对话" }).click();
@@ -3315,8 +3342,7 @@ test("DSH compact file reads and stop requests have native details", async ({ pa
   await page.goto("/");
   await page.locator(".turn-process-head").click();
   relay.emit({ ...nativeState, goal: null });
-  const group = page.locator(".dsh-activity");
-  await group.locator("> summary").click();
+  const group = page.locator(".process-timeline");
   const rows = group.locator(".tool-h");
   await rows.last().click();
   await expect(group.locator(".activity-stop")).toBeVisible();
@@ -3351,7 +3377,6 @@ test("DSH compact keeps failed stop and incomplete file diagnostics readable", a
   ] }]);
   await page.goto("/");
   await page.locator(".turn-process-head").click();
-  await page.locator(".dsh-activity > summary").click();
   const rows = page.locator(".dsh-activity .tool-h");
   await rows.first().click();
   await rows.last().click();
