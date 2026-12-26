@@ -320,3 +320,33 @@ def test_session_recovery_cancellation_stops_the_restore_loop(tmp_path, monkeypa
         assert spawn.await_count == 1
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("size,resumed", [(64, True), (4096, False)])
+def test_startup_leaves_a_huge_session_for_its_viewer(size, resumed, tmp_path, monkeypatch):
+    from cc_remote.wrapper import machine as machine_module
+    from tests.test_codex_controls import _FiniteTransport
+    native = "11111111-1111-4111-8111-111111111111"
+    transcript = tmp_path / f"{native}.jsonl"
+    transcript.write_bytes(b"x" * size)
+
+    async def go():
+        machine, _ = _mk_machine()
+        machine.cfg.cc_cwd = str(tmp_path.resolve())
+        machine.cfg.resume_session_id = ""
+        machine.cfg.history_source_max_bytes = 1024
+        machine.transport = _FiniteTransport()
+        profile = machine._claude_profile()
+        monkeypatch.setattr(machine_module, "load_session_state", lambda *_: SimpleNamespace(
+            session_id=native, claude_profile_id=None, claude_profile_revision=None))
+        monkeypatch.setattr(machine, "_claude_bootstrap_target",
+                            lambda *_args, **_kwargs: (profile, native, native))
+        monkeypatch.setattr(machine, "_claude_transcript_path",
+                            lambda *_args, **_kwargs: str(transcript))
+        monkeypatch.setattr(claude_service, "restore", AsyncMock())
+        spawn = AsyncMock(return_value=None)
+        monkeypatch.setattr(machine, "_spawn", spawn)
+        await machine.run()
+        assert spawn.await_args.kwargs["resume_id"] == (native if resumed else None)
+
+    asyncio.run(go())
