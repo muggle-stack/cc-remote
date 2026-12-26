@@ -48,6 +48,7 @@ from cc_remote.wrapper.antigravity_tools import AntigravityTools
 from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE
 from cc_remote.wrapper.claude_questions import AskDeclined, AskUnavailable
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
+from cc_remote.wrapper.history_scheduler import HistoryReadBusy
 from cc_remote.wrapper.dsh_mutations import DshMutationJournal, digest
 from cc_remote.wrapper.engine_capabilities import antigravity_capabilities
 from cc_remote.wrapper.history_store import history_image_id, materialize_history_turns
@@ -278,7 +279,6 @@ class AntigravityRuntime:
         self.client: AcpClient | None = None
         self.connect_lock = asyncio.Lock()
         self.setup_lock = asyncio.Lock()
-        self.history_lock = asyncio.Lock()
         self.controls_lock = asyncio.Lock()
         self.auth_lock = asyncio.Lock()
         self.quota = AntigravityQuotaReader()
@@ -1892,12 +1892,18 @@ class AntigravityRuntime:
         client = ctx.sdk.client if ctx is not None else self.client
         return (_native_home(client.launch) if client is not None else None) or Path.home()
 
-    async def history_source(self, sid, *, revision=None):
+    async def history_source(self, sid, *, revision=None, background=False):
         native_id = sid.removeprefix("agy@")
         if wire_session_id(native_id) != sid:
             raise AcpError("scope", "此操作需要 Gemini 会话。")
         local_revision = (revision or "").startswith(NATIVE_HISTORY_REVISION + "-")
-        async with self.history_lock:
+        ctx = self.machine.sessions.get(sid)
+        if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
+            return ctx.sdk, ctx
+
+        # The shared scheduler preserves the one-native-reader limit. Recheck
+        # the owner after waiting, just as we do after the disk read.
+        async def read():
             ctx = self.machine.sessions.get(sid)
             if ctx and ctx.engine != _ENGINE:
                 raise AcpError("scope", "此操作需要 Gemini 会话。")
@@ -1920,8 +1926,13 @@ class AntigravityRuntime:
                 self.cached_history.popitem(last=False)
             return history, ctx
 
-    async def handle_get_history(self, cmd, *, publish=True, revision=None):
-        handle, ctx = await self.history_source(cmd.session_id, revision=revision)
+        try:
+            return await self.machine._history_scheduler.run(_ENGINE, sid, read, background=background)
+        except HistoryReadBusy as exc:
+            raise AcpError("history_busy", str(exc)) from exc
+
+    async def handle_get_history(self, cmd, *, publish=True, revision=None, background=False):
+        handle, ctx = await self.history_source(cmd.session_id, revision=revision, background=background)
         keys = list(handle.transcript.groups)
         if cmd.before is not None and cmd.before not in keys:
             raise AcpError("history_changed", "Gemini 历史已更新，请重新打开会话。")
@@ -1997,19 +2008,25 @@ class AntigravityRuntime:
 
         known = next(((child, item) for child, item in handle.subagents.items()
                       if item.item_id == cmd.run_id), None) if handle else None
-        if known:
-            child, item = known
-        else:
-            matches = await asyncio.to_thread(
-                read_native_subagent_dispatches, home, parent, set(), run_id=cmd.run_id)
-            dispatch = next(iter(matches.values()), None)
-            if dispatch is None:
-                raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
-            child, item = dispatch.child, None
-        (rows, source_revision), states = await asyncio.gather(
-            asyncio.to_thread(read_native_subagent_detail, home, child, cmd.run_id),
-            asyncio.to_thread(read_native_subagent_statuses, home, parent, {child}),
-        )
+
+        def read_detail():
+            if known:
+                child, item = known
+            else:
+                matches = read_native_subagent_dispatches(home, parent, set(), run_id=cmd.run_id)
+                dispatch = next(iter(matches.values()), None)
+                if dispatch is None:
+                    raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
+                child, item = dispatch.child, None
+            detail = read_native_subagent_detail(home, child, cmd.run_id)
+            states = read_native_subagent_statuses(home, parent, {child})
+            return child, item, detail, states
+
+        try:
+            child, item, (rows, source_revision), states = (
+                await self.machine._history_scheduler.to_thread(_ENGINE, sid, read_detail))
+        except HistoryReadBusy as exc:
+            raise AcpError("history_busy", str(exc)) from exc
         if cmd.detail_revision is not None and cmd.detail_revision != source_revision:
             raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")
         if ctx and (self.machine.sessions.get(sid) is not ctx or ctx.sdk is not handle):

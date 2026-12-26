@@ -65,8 +65,9 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections import OrderedDict
-from contextlib import AsyncExitStack, contextmanager, nullcontext
+import weakref
+from collections import Counter, OrderedDict
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from uuid import uuid4
@@ -114,6 +115,8 @@ from cc_remote.wrapper.history_navigation import (
     HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
+from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
+from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
 )
@@ -152,7 +155,7 @@ from cc_remote.protocol import (
     FileSaveResult, PreviewAsset,
     PreviewAuthorizationRequired, PreviewAuthorizationResult,
     ConversationTurn, CodexTerminalFence, History, GetHistory, TurnNavigation,
-    TurnDetail, AgentDetail,
+    TurnDetail, AgentDetail, Pong,
     HistoryImage,
     HistoryInvalidated, ArtifactInvalidated, AskQuestion, AskUser, AskUserSync,
     AskUserClosed, AssistantMsgEnd,
@@ -2101,6 +2104,7 @@ class WrapperMachine:
     })
     OFFICE_PREVIEW_INPUT_MAX_BYTES = 32 * 1024 * 1024
     OFFICE_PREVIEW_TIMEOUT_SECONDS = 45
+    HISTORY_REFRESH_LIMIT = 128
     HISTORY_REFRESH_MIN_INTERVAL_SECONDS = 1.0
     HISTORY_REFRESH_MAX_INTERVAL_SECONDS = 10.0
     # SessionList is one WebSocket frame. Keep the aggregate comfortably below
@@ -2558,17 +2562,14 @@ class WrapperMachine:
         self._history_command_tasks: dict[
             tuple[str, str], asyncio.Task
         ] = {}
-        self._history_page_tasks: dict[
-            tuple[str, str, int, str], asyncio.Task
-        ] = {}
+        self._resource_counts = Counter()
+        self._history_scheduler = HistoryScheduler()
+        self._history_page_tasks: dict[tuple, asyncio.Task] = {}
         self._history_refresh_tasks: dict[
             tuple[str, str, int, str], asyncio.Task
         ] = {}
         self._history_refresh_dirty: set[tuple[str, str, int, str]] = set()
         self._finished_history_pages = HistoryPageCache()
-        # Hold the permit through translation and serialization as well as
-        # the disk read. A stampede of active tabs must not pin N raw pages.
-        self._claude_history_slots = asyncio.Semaphore(2)
         self._history_navigation = HistoryNavigation()
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:
@@ -2669,6 +2670,7 @@ class WrapperMachine:
             log.exception("session pin store unavailable")
         from .claude_plans import ClaudePlanStore
         self._claude_plan_lock = asyncio.Lock()
+        self._claude_plan_refreshes: dict[str, asyncio.Task] = {}
         try:
             self._claude_plans = ClaudePlanStore(self.cfg.state_dir)
         except (OSError, ValueError, sqlite3.Error):
@@ -4170,6 +4172,9 @@ class WrapperMachine:
 
     def _invalidate_history_pages(self, sid: str) -> None:
         self._finished_history_pages.invalidate(sid)
+        plan_refresh = self._claude_plan_refreshes.pop(sid, None)
+        if plan_refresh is not None:
+            plan_refresh.cancel()
         self._history_navigation.invalidate(sid)
         pending = self._history_page_prefetch
         if pending is not None and pending[0][0] == sid and not pending[1].done():
@@ -5416,7 +5421,9 @@ class WrapperMachine:
             # A source fingerprint cannot detect metadata newly learned outside
             # the transcript. Discard alias-free derived pages and advance the
             # browser revision before any switch-back History is assembled.
+            continuity = self._history_continuity_revisions.get(route_sid, self._history_revision(route_sid))
             self._bump_history_revision(route_sid)
+            self._history_continuity_revisions[route_sid] = continuity
 
     async def _remember_claude_client_message_id(
         self,
@@ -8751,6 +8758,7 @@ class WrapperMachine:
         self,
         ctx: SessionContext,
         broker: object,
+        *, mirrors=None,
     ) -> bool:
         """Atomically resume an exited broker session through Agent SDK.
 
@@ -8947,7 +8955,7 @@ class WrapperMachine:
                     watch["broker_partial"] = b""
                 await self._set_state(ctx, "idle")
                 try:
-                    await self._push_mirrored_history(ctx.session_id)
+                    await self._mirror_or_defer(ctx.session_id, mirrors)
                 except Exception as exc:
                     # The SDK handoff is still the ownership safety boundary;
                     # one failed optional mirror will be recovered by the next
@@ -8996,7 +9004,7 @@ class WrapperMachine:
         return True
 
     async def _refresh_claude_broker_handle(
-        self, ctx: SessionContext,
+        self, ctx: SessionContext, *, mirrors=None,
     ) -> bool:
         """Refresh a broker, recover terminal exits, and fail closed on doubt."""
         if not getattr(ctx.sdk, "is_claude_broker", False):
@@ -9007,7 +9015,7 @@ class WrapperMachine:
         except BrokerClientError as exc:
             if exc.code in {"session_exited", "session_not_found", "stale_generation"}:
                 return await self._restore_sdk_after_claude_broker_exit(
-                    ctx, broker)
+                    ctx, broker, mirrors=mirrors)
             await self._set_claude_broker_unavailable(ctx, exc.code)
             return False
         setattr(broker, "cc_remote_unavailable_reason", None)
@@ -9826,6 +9834,7 @@ class WrapperMachine:
         # `new_session(engine="codex")` command.
         await self.transport.start()
         codex_background_watch = None
+        resource_watch = None
         try:
             if getattr(self.cfg, "dsh_handoff_socket", ""):
                 self._dsh.start()
@@ -9927,6 +9936,7 @@ class WrapperMachine:
                 await self._on_transport_connected()
 
             self._watch_task = asyncio.create_task(self._watch_loop())
+            resource_watch = asyncio.create_task(self._resource_loop())
             codex_background_watch = asyncio.create_task(self._watch_codex_background_processes())
             if self._session_messages is not None:
                 await self._session_messages.start()
@@ -9938,6 +9948,9 @@ class WrapperMachine:
                 await self._dispatch_incoming_command(cmd)
             await self._command_scheduler.drain()
         finally:
+            if resource_watch is not None:
+                resource_watch.cancel()
+                await asyncio.gather(resource_watch, return_exceptions=True)
             if codex_background_watch is not None:
                 codex_background_watch.cancel()
                 await asyncio.gather(codex_background_watch, return_exceptions=True)
@@ -10008,13 +10021,15 @@ class WrapperMachine:
             if page_tasks:
                 await asyncio.gather(*page_tasks, return_exceptions=True)
             self._history_page_tasks.clear()
-            refresh_tasks = list(self._history_refresh_tasks.values())
+            refresh_tasks = [*self._history_refresh_tasks.values(), *self._claude_plan_refreshes.values()]
             for task in refresh_tasks:
                 task.cancel()
             if refresh_tasks:
                 await asyncio.gather(*refresh_tasks, return_exceptions=True)
+            self._claude_plan_refreshes.clear()
             self._history_refresh_tasks.clear()
             self._history_refresh_dirty.clear()
+            await self._history_scheduler.close()
             close_history = getattr(self._codex_history, "close", None)
             if callable(close_history):
                 await close_history()
@@ -11219,7 +11234,7 @@ class WrapperMachine:
                 try:
                     async with self._claude_plan_lock:
                         before = await asyncio.to_thread(plan_store.get, msg.sid)
-                        await self._recover_claude_plan(msg.sid)
+                        await self._recover_live_claude_plan(msg.sid)
                         _, plan = await asyncio.to_thread(plan_store.observe, msg.sid, msg)
                     # Recovery can already contain the incoming native event.
                     # Publish its change even when observe deduplicates it.
@@ -11508,7 +11523,16 @@ class WrapperMachine:
         """For control-path errors with no target ctx (cap reached, bad cwd):
         route to the focused ctx if any, else send unbuffered."""
         ctx = self._focused_ctx()
-        if ctx is not None:
+        if ctx is not None and isinstance(msg, Pong):
+            # Transport liveness never consumes a replay sequence. A slow
+            # plan recovery under emit_lock must not hold up the heartbeat.
+            if ctx.btw:
+                if not ctx.owner_client_id:
+                    return
+                msg.owner_id = ctx.owner_client_id
+            msg.sid = self._ctx_wire_sid(ctx) or ctx.key
+            await self.transport.send(msg)
+        elif ctx is not None:
             await self._emit(ctx, msg)
         else:
             msg.sid = self.focused_sid
@@ -12553,7 +12577,7 @@ class WrapperMachine:
             return
         # DSH streams/export packaging can wait on native I/O. Independent read
         # tasks keep focus/create commands and export cancellation responsive.
-        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_navigation", "get_turn_detail", "get_agent_detail", "get_agent_settings", "get_turn_file_changes", "read_dsh", "download_dsh"}
+        if (cmd.type in {"get_session_artifacts", "get_session_artifact_preview", "get_history", "get_turn_navigation", "get_turn_detail", "get_history_image", "get_agent_detail", "get_agent_settings", "get_turn_file_changes", "read_dsh", "download_dsh"}
                 or (cmd.type == "get_diff" and getattr(cmd, "turn_id", None))):
             self._start_history_command(cmd)
             return
@@ -12888,7 +12912,27 @@ class WrapperMachine:
             await self._send_command_ack(client_id, cmd_id)
             return
 
-        result = await self._handle(cmd)
+        try:
+            result = await self._handle(cmd)
+        except HistoryReadBusy as exc:
+            sid = getattr(cmd, "session_id", None) or getattr(cmd, "sid", None)
+            if sid:
+                sid = self._resolve_session_alias(sid) or sid
+            message = str(exc)
+            if cmd.type == "get_history":
+                result = History(
+                    sid=sid, session_id=sid, revision=self._history_revision(sid),
+                    generation=self.instance_id, authoritative=False, error=message,
+                    before=cmd.before, detail=cmd.detail, to=client_id)
+            elif cmd.type == "get_turn_detail":
+                result = TurnDetail(
+                    sid=sid, session_id=sid, turn_id=cmd.turn_id,
+                    revision=cmd.revision or self._history_revision(sid),
+                    before=cmd.before, authoritative=False, error=message, to=client_id)
+            else:
+                result = Error(code=ERR_BUSY, sid=sid, request_id=cmd_id,
+                               message=message, to=client_id)
+            await self.transport.send(result)
 
         if reliable:
             # Safe commands are recreated on retry, so retaining their response
@@ -14357,12 +14401,22 @@ class WrapperMachine:
             raise RuntimeError("Claude catalog returned an invalid session id")
         return self._claude_wire_sid(profile, sid) if profile else sid
 
+    @asynccontextmanager
+    async def _watch_updates(self):
+        """Commit owner observations together, then mirror outside the global lock."""
+        mirrors = {}
+        async with self._codex_watch_lock:
+            yield mirrors
+        for sid, watch in mirrors.items():
+            if self._watch.get(sid) is watch:
+                await self._mirror_or_defer(sid)
+
     async def _prime_claude_ownership(self, sid: str) -> bool:
         """Synchronously close the watcher interval before History/Query."""
         watch = self._watch.get(sid)
         if not watch or watch.get("engine") != "claude":
             return False
-        async with self._codex_watch_lock:
+        async with self._watch_updates() as mirrors:
             # An unqualified ``claude -c`` means "latest in this cwd". Always
             # resolve it against the complete watched catalog; probing only the
             # requested sid made every same-cwd sid look uniquely eligible and
@@ -14378,9 +14432,10 @@ class WrapperMachine:
                 watch,
                 holders,
                 time.time(),
-                ownership_scan_complete=scan_complete,
+                ownership_scan_complete=scan_complete, mirrors=mirrors,
             )
-            return self._is_external(sid)
+        # An ownership scan can run while the unlocked mirror is in flight.
+        return self._watch.get(sid) is not watch or self._is_external(sid)
 
     @staticmethod
     def _owner_scan_complete_for_sid(scan: HolderScan, sid: str) -> bool:
@@ -14590,7 +14645,7 @@ class WrapperMachine:
         w = self._watch.get(sid)
         if not w or w.get("engine") != "codex":
             return False
-        async with self._codex_watch_lock:
+        async with self._watch_updates() as mirrors:
             if cold_control is not None:
                 scan = await self._probe_codex_holders(
                     {sid: w["path"]},
@@ -14608,10 +14663,11 @@ class WrapperMachine:
             await self._poll_codex_watch(
                 sid, w, holders, time.time(), writers=writers,
                 private_holders=private_holders,
-                ownership_scan_complete=scan_complete, cold_control=cold_control)
-            # Delete, migrate, rewind and private servers require a complete
-            # observation even when the live shared chat can still accept input.
-            return not scan_complete or self._is_external(sid)
+                ownership_scan_complete=scan_complete, mirrors=mirrors, cold_control=cold_control)
+        # Delete, migrate, rewind and private servers require a complete
+        # observation even when the live shared chat can still accept input.
+        return (not scan_complete or self._watch.get(sid) is not w
+                or not w.get("scan_complete") or self._is_external(sid))
 
     @classmethod
     def _read_codex_watch_snapshot(cls, path: str):
@@ -14678,24 +14734,72 @@ class WrapperMachine:
             stream.seek(offset)
             return stream.read(min(max(0, available), cls.WATCH_READ_MAX))
 
+    def _mirror_key(self, sid):
+        # A re-opened watch must not coalesce into a retiring watch's task.
+        return (sid, "", self.MIRROR_LIMIT, f"mirror:{id(self._watch.get(sid))}")
+
+    async def _mirror_or_defer(self, sid: str, mirrors=None) -> None:
+        """Collect ownership changes under the lock. Never queue the caller behind a reader."""
+        watch = self._watch.get(sid)
+        if mirrors is not None:
+            mirrors[sid] = watch
+            return
+        if watch is not None:
+            watch.pop("mirror_retry", None)
+        key = self._mirror_key(sid)
+        pending = self._history_refresh_tasks.get(key)
+        if pending is not None and not pending.done():
+            self._history_refresh_dirty.add(key)
+            return
+        try:
+            history = await self._push_mirrored_history(sid)
+        except HistoryReadBusy:
+            # A mirror is a side effect, never the outcome of the command or
+            # model turn. Retain the last observation until its page is ready.
+            pass
+        else:
+            if history is None or history.authoritative is not False:
+                await self._finish_mirror(sid, watch)
+                return
+            if not watch or not watch.get("mirror_notice"):
+                return
+        if watch is None or self._watch.get(sid) is watch:
+            self._schedule_history_refresh(
+                sid, before=None, limit=self.MIRROR_LIMIT, cwd=None, detail="summary", mirror=True)
+
+    async def _finish_mirror(self, sid, watch):
+        if watch is None or self._watch.get(sid) is not watch:
+            return
+        notice = watch.pop("mirror_notice", None)
+        if notice is not None:
+            owner, message = notice
+            ctx = owner()
+            # Follow History so a cancellation explanation is not erased by it.
+            if ctx and self._ctx_by_sid(sid) is ctx and not watch.get("takeover_pending"):
+                await self._emit(ctx, TakeoverState(pending=False, message=message))
+
     async def _push_mirrored_history(self, sid: str) -> History:
         # Native CLI/Desktop growth is a moving conversation head. Broadcasting
         # the old full translated page made every external append re-send
         # megabytes to every browser. Keep the same authoritative replacement
         # semantics with the lightweight projection; detail remains on demand.
+        watch = self._watch.get(sid)
         hist = await self._build_requested_history(
             sid,
             before=None,
             limit=self.MIRROR_LIMIT,
             cwd=None,
             detail="summary",
+            _profile=HistoryReadProfile(background=True, immediate=True),
         )
+        if watch is not None and self._watch.get(sid) is not watch:
+            return hist
         hist.sid = sid
         await self.transport.send(hist)
-        await self._push_mirrored_claude_plan(sid)
+        await self._push_mirrored_claude_plan(sid, immediate=True)
         return hist
 
-    async def _push_mirrored_claude_plan(self, sid: str) -> None:
+    async def _push_mirrored_claude_plan(self, sid: str, *, immediate=False) -> None:
         """Mirror the canonical plan without attaching to the native owner."""
         ctx = self._ctx_by_sid(sid)
         watch = self._watch.get(sid) or {}
@@ -14704,25 +14808,21 @@ class WrapperMachine:
         if engine != "claude" or (ctx is not None and ctx.btw) or store is None:
             return
 
-        async def publish():
-            async with self._claude_plan_lock:
-                await self._recover_claude_plan(sid, refresh=True)
-                plan = await asyncio.to_thread(store.get, sid)
-                # A targeted client read may already have refreshed the store.
-                # Every watcher still needs this snapshot, even if unchanged.
-                event = ClaudePlanState(plan=plan, sid=sid)
-                if ctx is not None:
-                    await self._emit_locked(ctx, event)
-                else:
-                    await self.transport.send(event)
+        async def publish(_before):
+            plan = await asyncio.to_thread(store.get, sid)
+            # A targeted client read may already have refreshed the store.
+            # Every watcher still needs this snapshot, even if unchanged.
+            event = ClaudePlanState(plan=plan, sid=sid)
+            if ctx is not None:
+                await self._emit_locked(ctx, event)
+            else:
+                await self.transport.send(event)
 
         try:
-            if ctx is not None:
-                async with ctx.emit_lock:
-                    await publish()
-            else:
-                await publish()
-        except (OSError, ValueError, sqlite3.Error):
+            await self._run_claude_plan_action(sid, ctx, publish, background=True, immediate=immediate)
+        except HistoryReadDeferred:
+            self._defer_claude_plan(sid)
+        except (HistoryReadBusy, OSError, ValueError, sqlite3.Error):
             # A failed optional projection must not interrupt history mirroring
             # or replace a retained plan with an invented empty state.
             log.warning("Claude mirrored plan unavailable", session_id=sid)
@@ -14756,7 +14856,7 @@ class WrapperMachine:
                             "sid": ctx.key, "owner_id": ctx.owner_client_id,
                         }))
                 return
-            await self._push_mirrored_history(sid)
+            await self._mirror_or_defer(sid)
             log.info(
                 "codex overflow projection repaired",
                 session_id=sid,
@@ -14853,6 +14953,7 @@ class WrapperMachine:
         private_holders: Optional[set[ProcessIdentity]] = None,
         ownership_scan_complete: bool = True,
         cold_control: CodexHandle | None = None,
+        mirrors=None,
     ) -> None:
         if writers is None:
             writers = set(holders)
@@ -15332,12 +15433,9 @@ class WrapperMachine:
                 active_turns=len(active),
                 visible_user_growth=visible_user_growth,
             )
-            await self._push_mirrored_history(sid)
-        if takeover_cleared and ctx is not None:
-            # This control frame follows History so a cancellation explanation is
-            # not immediately erased by the authoritative history refresh.
-            await self._emit(ctx, TakeoverState(
-                pending=False, message=takeover_clear_message))
+            if takeover_cleared and ctx is not None:
+                w["mirror_notice"] = (weakref.ref(ctx), takeover_clear_message)
+            await self._mirror_or_defer(sid, mirrors)
 
     async def _poll_claude_watch(
         self,
@@ -15347,6 +15445,7 @@ class WrapperMachine:
         now: float,
         *,
         ownership_scan_complete: bool,
+        mirrors=None,
     ) -> None:
         first_scan = not w.get("scan_complete") and not w.get("claude_owner_observed")
         if ownership_scan_complete or w.get("scan_complete"):
@@ -15412,7 +15511,7 @@ class WrapperMachine:
             try:
                 await ctx.sdk.refresh_status()
             except BrokerClientError as exc:
-                if not await self._refresh_claude_broker_handle(ctx):
+                if not await self._refresh_claude_broker_handle(ctx, mirrors=mirrors):
                     log.warning(
                         "Claude broker status unavailable",
                         session_id=sid,
@@ -15429,7 +15528,7 @@ class WrapperMachine:
                 elif not active and ctx.state != "idle":
                     await self._set_state(ctx, "idle")
             if changed:
-                await self._push_mirrored_history(sid)
+                await self._mirror_or_defer(sid, mirrors)
             return
 
         takeover_cleared = False
@@ -15573,12 +15672,11 @@ class WrapperMachine:
                 holders=len(w.get("holders", ())),
                 scan_complete=ownership_scan_complete,
             )
-            await self._push_mirrored_history(sid)
-        if takeover_cleared and ctx is not None:
-            await self._emit(ctx, TakeoverState(
-                pending=False,
-                message="终端进程已退出，会话已安全交给 Remote",
-            ))
+            if takeover_cleared and ctx is not None:
+                w["mirror_notice"] = (weakref.ref(ctx), "终端进程已退出，会话已安全交给 Remote")
+            elif is_external:
+                w.pop("mirror_notice", None)
+            await self._mirror_or_defer(sid, mirrors)
 
     @staticmethod
     def _claude_external_running(watch: dict) -> bool:
@@ -15616,7 +15714,7 @@ class WrapperMachine:
                     self._watch[sid]["darwin_poll"] = ticket
             files = await asyncio.to_thread(darwin_rollout_files, paths.values())
 
-        async with self._codex_watch_lock:
+        async with self._watch_updates() as mirrors:
             if files is not None:
                 paths = {
                     sid: path for sid, path in paths.items()
@@ -15643,13 +15741,13 @@ class WrapperMachine:
                 await self._poll_codex_watch(
                     sid, w, holders, now, writers=writers,
                     private_holders=private_holders,
-                    ownership_scan_complete=scan_complete)
+                    ownership_scan_complete=scan_complete, mirrors=mirrors)
 
     async def _poll_watches_once(self) -> None:
         await self._poll_codex_watches()
         claude_paths, claude_cwds = self._claude_watch_inputs()
         if claude_paths:
-            async with self._codex_watch_lock:
+            async with self._watch_updates() as mirrors:
                 scan = await self._probe_claude_holders(
                     claude_paths, claude_cwds)
                 now = time.time()
@@ -15666,8 +15764,47 @@ class WrapperMachine:
                         watch,
                         holders,
                         now,
-                        ownership_scan_complete=scan_complete,
+                        ownership_scan_complete=scan_complete, mirrors=mirrors,
                     )
+
+        # The watch itself bounds retries when all refresh task keys are busy.
+        for sid, watch in list(self._watch.items()):
+            if len(self._history_refresh_tasks) >= self.HISTORY_REFRESH_LIMIT:
+                break
+            if watch.get("mirror_retry") and self._watch.get(sid) is watch:
+                await self._mirror_or_defer(sid)
+
+    def _resource_snapshot(self) -> dict:
+        readers = getattr(self._codex_history, "_readers", {})
+        dsh = getattr(self._dsh, "primary", self._dsh)
+        return {
+            "commands": self._command_scheduler.snapshot(),
+            "history": {
+                **self._history_scheduler.snapshot(),
+                "pending_refreshes": len(self._history_refresh_tasks),
+                "pending_plan_recoveries": len(self._claude_plan_refreshes),
+            },
+            "sessions": session_snapshot(self.sessions, self.focused_sid, self._session_can_evict),
+            "cache": {
+                "history_page_bytes": self._finished_history_pages.bytes,
+                "codex_detail_bytes": sum(r._detail_cache_bytes for r in readers.values()),
+                "gemini_native_entries": len(self._antigravity.cached_history),
+                "dsh_pages": len(dsh.history_pages),
+                "dsh_agent_pages": len(dsh.agent_pages),
+            },
+            "totals": dict(self._resource_counts),
+        }
+
+    async def _resource_loop(self) -> None:
+        """Sample independently of transcript watches, commands and delivery."""
+        while True:
+            try:
+                host = await asyncio.to_thread(
+                    host_snapshot, self.cfg.state_dir, getattr(self._history_index, "path", None))
+                log.info("wrapper resources", host=host, **self._resource_snapshot())
+            except Exception as exc:
+                log.warning("resource sample unavailable", error_type=type(exc).__name__)
+            await asyncio.sleep(60)
 
     async def _watch_loop(self) -> None:
         """Mirror EXTERNAL appends to watched transcripts.
@@ -15735,17 +15872,34 @@ class WrapperMachine:
                 summaries[turn["id"]] = summary
         return summaries
 
+    async def _run_history_page(self, engine, sid, before, read, *, background=False):
+        profile = history_profile.get()
+        background = background or bool(profile and profile.background)
+        immediate = bool(profile and profile.immediate)
+        revision = self._history_revision(sid)
+
+        async def current_page():
+            if before is not None and revision != self._history_revision(sid):
+                # The cursor was issued for a different history generation.
+                raise HistoryReadBusy
+            return await read()
+
+        return await self._history_scheduler.run(
+            engine, sid, current_page, background=background, wait=not immediate,
+            wait_for_space=bool(profile and profile.wait_for_space),
+        )
+
     async def _build_history(
         self, sid: str, before=None, limit=None, cwd_hint=None,
         detail: str = "full",
         *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
+        background: bool = False,
     ) -> History:
         ctx = self._ctx_by_sid(sid)
-        slots = getattr(self, "_claude_history_slots", None)
-        if slots is not None and ((ctx and ctx.engine == "codex") or
-                                  (self._watch.get(sid) or {}).get("engine") == "codex"):
-            slots = None
-        async with slots if slots is not None else nullcontext():
+        codex = ((ctx and ctx.engine == "codex")
+                 or (self._watch.get(sid) or {}).get("engine") == "codex")
+
+        async def build():
             # Retry a revision race once within this permit. Re-entering
             # _build_history could leave two readers waiting for each other
             # while both still pin the old source page.
@@ -15759,6 +15913,10 @@ class WrapperMachine:
                     allow_uncompacted_page=allow_uncompacted_page,
                 )
                 assert history is not None
+            return history
+
+        history = await self._run_history_page(
+            "codex" if codex else "claude", sid, before, build, background=background)
         return await self._annotate_timed_history(sid, history)
 
     async def _annotate_timed_history(self, sid: str, history: History) -> History:
@@ -16169,6 +16327,7 @@ class WrapperMachine:
                         cwd=cwd_hint,
                         detail=detail,
                     )
+            self._resource_counts["indexed_page_hits"] += 1
             return cached_history
         needs_claude_page = False
         if not is_codex_hist and source_path:
@@ -17107,6 +17266,7 @@ class WrapperMachine:
         limit: int | None,
         cwd: str | None,
         detail: str,
+        mirror: bool = False,
     ) -> None:
         """Refresh one provisional moving-source page off the first-paint path."""
         # Newest-page refreshes are broadcast. Never let an omitted limit turn
@@ -17128,7 +17288,7 @@ class WrapperMachine:
         # prevents clients carrying different cwd hints from starting parallel
         # scans of the same multi-gigabyte rollout.
         refresh_cwd = None if is_codex else cwd
-        key = (
+        key = self._mirror_key(sid) if mirror else (
             sid,
             before or "",
             refresh_limit or 0,
@@ -17138,34 +17298,65 @@ class WrapperMachine:
         if current is not None and not current.done():
             self._history_refresh_dirty.add(key)
             return
+        # Keep a bounded set of distinct producers even while the background
+        # queue is full. Existing keys above always retain their dirty bit.
+        if current is None and len(self._history_refresh_tasks) >= self.HISTORY_REFRESH_LIMIT:
+            self._resource_counts["refresh_overflow"] += 1
+            if mirror and watch:
+                watch["mirror_retry"] = True
+            log.warning("history refresh backlog full")
+            return
+
+        cursor_revision = self._history_revision(sid) if before is not None else None
 
         async def refresh() -> None:
             provisional_attempts = 0
             try:
                 while True:
+                    if mirror and watch and self._watch.get(sid) is not watch:
+                        return
+                    if cursor_revision is not None and cursor_revision != self._history_revision(sid):
+                        return
                     self._history_refresh_dirty.discard(key)
                     scan_started = time.monotonic()
-                    if is_codex and detail == "summary":
-                        # Every published summary must use the same provider
-                        # as GetHistory; rollout cursors cannot be handed to
-                        # the official page reader on the next scroll.
-                        history = await self._build_requested_history(
-                            sid, before=before, limit=refresh_limit,
-                            cwd=refresh_cwd, detail=detail, _background=True,
-                        )
-                    else:
-                        history = await self._build_history(
-                            sid,
-                            before=before,
-                            limit=refresh_limit,
-                            cwd_hint=refresh_cwd,
-                            detail=detail,
-                            allow_stale=False,
-                        )
+                    revision = self._history_revision(sid)
+                    profile = HistoryReadProfile(background=True, wait_for_space=True)
+                    token = history_profile.set(profile)
+                    try:
+                        if mirror or (is_codex and detail == "summary"):
+                            # Every published summary must use the same provider
+                            # as GetHistory; rollout cursors cannot be handed to
+                            # the official page reader on the next scroll.
+                            history = await self._build_requested_history(
+                                sid, before=before, limit=refresh_limit,
+                                cwd=refresh_cwd, detail=detail, _background=True, _profile=profile,
+                            )
+                        else:
+                            history = await self._build_history(
+                                sid,
+                                before=before,
+                                limit=refresh_limit,
+                                cwd_hint=refresh_cwd,
+                                detail=detail,
+                                allow_stale=False,
+                            )
+                    except HistoryReadBusy:
+                        if revision != self._history_revision(sid) and before is not None:
+                            return
+                        raise
+                    finally:
+                        history_profile.reset(token)
                     scan_elapsed = time.monotonic() - scan_started
+                    if mirror and watch and self._watch.get(sid) is not watch:
+                        return
+                    if cursor_revision is not None and cursor_revision != self._history_revision(sid):
+                        return
                     if history.authoritative is not False:
                         history.sid = sid
                         await self.transport.send(history)
+                        if mirror:
+                            await self._push_mirrored_claude_plan(sid)
+                            await self._finish_mirror(sid, watch)
                         log.info(
                             "stale history refreshed",
                             session_id=sid,
@@ -17216,7 +17407,7 @@ class WrapperMachine:
         def forget(done: asyncio.Task) -> None:
             if self._history_refresh_tasks.get(key) is done:
                 self._history_refresh_tasks.pop(key, None)
-            self._history_refresh_dirty.discard(key)
+                self._history_refresh_dirty.discard(key)
 
         task.add_done_callback(forget)
 
@@ -18007,12 +18198,19 @@ class WrapperMachine:
             pass
 
     async def _build_requested_history(
-        self, sid, *, before, limit, cwd, detail, _background=False, _prefetch=False,
+        self, sid, *, before, limit, cwd, detail, _background=False, _prefetch=False, _profile=None,
     ) -> History:
-        profile = HistoryReadProfile(prefetch=_prefetch)
+        profile = _profile or HistoryReadProfile(prefetch=_prefetch, background=_background)
         token = history_profile.set(profile)
         started = time.perf_counter()
         cache_hit = False
+
+        def finish(page):
+            if page.error is None:
+                self._resource_counts["pages"] += 1
+                self._resource_counts["page_cache_hits"] += int(cache_hit)
+            return page
+
         try:
             watch = self._watch.get(sid) or {}
             stable_codex_candidate = bool(
@@ -18054,11 +18252,11 @@ class WrapperMachine:
                         if cached.has_more:
                             watch["saved_head_cursor"] = cached.oldest_id
                         cache_hit = True
-                        return cached.model_copy(update={
+                        return finish(cached.model_copy(update={
                             "revision": revision, "generation": self.instance_id, "build_seq": seq,
                             "continuity_revision": self._history_continuity_revisions.get(sid, revision),
                             "external": self._is_external(sid),
-                        })
+                        }))
             revision = self._history_revision(sid)
             head_stamp = None
             head_size = None
@@ -18100,19 +18298,13 @@ class WrapperMachine:
                             and source == await self._history_page_source(sid, codex)
                             and metadata == await asyncio.to_thread(self._history_projection_stamp, codex)
                             and self._history_revision(sid) == revision):
-                        ctx = self._ctx_by_sid(sid)
-                        watch = self._watch.get(sid) or {}
-                        cached.live_seq = ctx.seq if ctx else None
-                        cached.build_seq = self._history_build_sequences.get(sid, 0)
-                        cached.in_progress = self._history_refresh_in_progress(sid)
-                        cached.control = self._session_control(ctx) if ctx else None
-                        cached.external = self._is_external(sid)
-                        cached.takeover_pending = bool(watch.get("takeover_pending"))
+                        cached = self._with_current_page_state(sid, cached)
                         if codex:
                             cached = await self._annotate_timed_history(sid, cached)
                         if self._history_revision(sid) == revision:
+                            profile.verified_older_page = True
                             cache_hit = True
-                            return cached
+                            return finish(cached)
             history = await self._read_requested_history(
                 sid, before=before, limit=limit, cwd=cwd, detail=detail,
                 _background=_background)
@@ -18128,14 +18320,17 @@ class WrapperMachine:
                     and revision == self._history_revision(sid)
                     and source == await self._history_page_source(sid, codex)
                     and metadata == await asyncio.to_thread(self._history_projection_stamp, codex)):
+                profile.verified_older_page = True
                 native_ids = getattr(self._codex_history, "page_native_ids", None)
                 self._finished_history_pages.put(
                     key, source, history,
                     native_ids=native_ids(sid, [turn.id for turn in history.turns])
                     if codex and callable(native_ids) else frozenset())
-            return history
+            return finish(history)
         finally:
             history_profile.reset(token)
+            self._resource_counts["claude_index_bytes"] += profile.claude_index_bytes
+            self._resource_counts["claude_verified_bytes"] += profile.claude_verified_bytes
             log.info("history page profile", session_id=sid, before=before is not None,
                      prefetch=_prefetch, cache_hit=cache_hit,
                      elapsed_ms=round((time.perf_counter() - started) * 1000),
@@ -18152,6 +18347,8 @@ class WrapperMachine:
             try:
                 # Yield to foreground/live messages before speculative work.
                 await asyncio.sleep(0.1)
+                if not self._history_scheduler.can_prefetch():
+                    return
                 if self._history_refresh_in_progress(sid) or self._history_revision(sid) != revision:
                     return
                 source = await self._history_page_source(sid, True)
@@ -18221,27 +18418,32 @@ class WrapperMachine:
                     limit=limit,
                     cwd_hint=cwd,
                     detail=detail,
-                    allow_stale=not _background,
+                    allow_stale=not _background, background=_background,
                 )
                 return await with_terminal_snapshot(history)
             try:
-                if before is not None and before == watch.get("saved_head_cursor"):
-                    if not self._codex_history.has_summary_cursor(sid, before):
-                        # Cursors remain generation-local. Only explicit older
-                        # paging needs to seed the official cursor after a
-                        # cached head. Complete navigation already has its cut.
-                        path = watch.get("history_path", watch["path"])
-                        aliases = await asyncio.to_thread(self._codex_history_client_message_ids, path)
-                        async with codex_history_rpc_scope():
-                            await self._codex_history.summary_page(
-                                sid, before=None, limit=4, hydrate_recent=2,
-                                client_message_ids=aliases.native_messages,
-                                segment_client_message_ids=aliases.segments,
-                            )
-                    watch.pop("saved_head_cursor", None)
-                history = await self._build_official_codex_history(
-                    sid, before=before, limit=limit,
-                    **({"_index_only": True} if _index_only else {}))
+                async def read_official():
+                    if before is not None and before == watch.get("saved_head_cursor"):
+                        if not self._codex_history.has_summary_cursor(sid, before):
+                            # Cursors remain generation-local. Only explicit older
+                            # paging needs to seed the official cursor after a
+                            # cached head. Complete navigation already has its cut.
+                            path = watch.get("history_path", watch["path"])
+                            aliases = await asyncio.to_thread(self._codex_history_client_message_ids, path)
+                            async with codex_history_rpc_scope():
+                                await self._codex_history.summary_page(
+                                    sid, before=None, limit=4, hydrate_recent=2,
+                                    client_message_ids=aliases.native_messages,
+                                    segment_client_message_ids=aliases.segments,
+                                )
+                        if watch.get("saved_head_cursor") == before:
+                            watch.pop("saved_head_cursor", None)
+                    return await self._build_official_codex_history(
+                        sid, before=before, limit=limit,
+                        **({"_index_only": True} if _index_only else {}))
+
+                history = await self._run_history_page(
+                    "codex", sid, before, read_official, background=_background)
                 if not _index_only:
                     history = await self._annotate_timed_history(sid, history)
                 if (
@@ -18266,7 +18468,7 @@ class WrapperMachine:
                     limit=limit,
                     cwd_hint=cwd,
                     detail=detail,
-                    allow_stale=not _background,
+                    allow_stale=not _background, background=_background,
                 )
                 return await with_terminal_snapshot(history)
             except CodexHistoryUnsupported:
@@ -18334,7 +18536,7 @@ class WrapperMachine:
                 return await with_terminal_snapshot(history)
         history = await self._build_history(
             sid, before=before, limit=limit, cwd_hint=cwd, detail=detail,
-            allow_stale=not _background)
+            allow_stale=not _background, background=_background)
         return await with_terminal_snapshot(history)
 
     def _schedule_official_codex_history_refresh(
@@ -18348,71 +18550,185 @@ class WrapperMachine:
         self._schedule_history_refresh(
             sid, before=None, limit=limit, cwd=cwd, detail="summary")
 
+    def _with_current_page_state(self, sid: str, history: History) -> History:
+        """Only completed, immutable older turns may carry updated control state."""
+        ctx = self._ctx_by_sid(sid)
+        watch = self._watch.get(sid) or {}
+        return history.model_copy(update={
+            "live_seq": ctx.seq if ctx else None,
+            "build_seq": self._history_build_sequences.get(sid, 0),
+            "in_progress": self._history_refresh_in_progress(sid),
+            "control": self._session_control(ctx) if ctx else None,
+            "external": self._is_external(sid),
+            "takeover_pending": bool(watch.get("takeover_pending")),
+        })
+
     async def _history_page_singleflight(self, cmd, sid: str) -> History:
         before = getattr(cmd, "before", None)
         raw_limit = getattr(cmd, "limit", None)
         limit = int(raw_limit) if isinstance(raw_limit, int) else None
         cwd = getattr(cmd, "cwd", None)
         detail = getattr(cmd, "detail", "full")
-        key = (sid, before or "", limit or 0, f"{cwd or ''}\0{detail}")
+        # A live delta changes the head, not completed turns behind an
+        # existing cursor. Check the actual returned page before sharing it.
+        ctx = self._ctx_by_sid(sid)
+        seq = ctx.seq if ctx else None
+        older = before is not None and detail == "summary"
+        revision = self._history_revision(sid)
+        key = (sid, before, limit, cwd, detail, revision,
+               None if older else seq, getattr(cmd, "owner_id", None))
         task = self._history_page_tasks.get(key)
-        if task is None or task.done():
-            task = asyncio.create_task(self._build_requested_history(
-                sid, before=before, limit=limit, cwd=cwd, detail=detail))
+        joined = task is not None and not task.done()
+        if not joined:
+            async def read():
+                # Reuse the page cache's source and receipt checks. A moving
+                # source, even with an unchanged cursor, is no proof of identity.
+                profile = HistoryReadProfile()
+                page = await self._build_requested_history(
+                    sid, before=before, limit=limit, cwd=cwd, detail=detail,
+                    **({"_profile": profile} if older else {}))
+                return page, profile.verified_older_page
+
+            task = asyncio.create_task(read())
             self._history_page_tasks[key] = task
 
             def forget(done: asyncio.Task) -> None:
+                if not done.cancelled():
+                    done.exception()  # All routing clients may have disconnected.
                 if self._history_page_tasks.get(key) is done:
                     self._history_page_tasks.pop(key, None)
 
             task.add_done_callback(forget)
-        # A browser disconnect cancels only its routing handler; other clients
-        # awaiting the same immutable page keep the shared read alive.
-        return await asyncio.shield(task)
+        # A disconnect cancels only this routing handler.
+        page, verified = await asyncio.shield(task)
+        if joined and older and seq != page.live_seq:
+            if (not verified or page.before != before or page.detail != "summary" or page.error
+                    or not page.authoritative or not page.turns
+                    or not all(turn.done for turn in page.turns)
+                    or page.revision != revision or self._history_revision(sid) != revision):
+                return await self._build_requested_history(
+                    sid, before=before, limit=limit, cwd=cwd, detail=detail)
+            page = self._with_current_page_state(sid, page)
+        if joined:
+            self._resource_counts["page_joins"] += 1
+        return page
+
+    async def _recover_live_claude_plan(self, sid: str) -> None:
+        # Live events already hold both locks. Record the event immediately
+        # under load and reconcile against the native transcript once free.
+        if sid in self._claude_plan_refreshes:
+            return
+        try:
+            await self._recover_claude_plan(sid)
+        except HistoryReadDeferred:
+            self._defer_claude_plan(sid)
+
+    def _defer_claude_plan(self, sid):
+        if sid in self._claude_plan_refreshes:
+            return
+
+        async def reconcile():
+            try:
+                await self._push_mirrored_claude_plan(sid)
+            finally:
+                if self._claude_plan_refreshes.get(sid) is asyncio.current_task():
+                    self._claude_plan_refreshes.pop(sid, None)
+
+        self._claude_plan_refreshes[sid] = asyncio.create_task(reconcile())
+
+    async def _run_claude_plan_action(
+        self, sid, ctx, action, *, rollback=False, background=False, immediate=False,
+    ):
+        # Queue the actual read under its own stable key. In particular, ctx.key
+        # can still be temporary after the native session ID has been learned.
+        def lineage():
+            return self._history_continuity_revisions.get(sid, self._history_revision(sid))
+
+        original = lineage()
+        for attempt in range(2):
+            install = await self._history_scheduler.run(
+                "claude", sid,
+                lambda: asyncio.to_thread(self._prepare_claude_plan, sid, True, rollback),
+                background=background, wait=not immediate, wait_for_space=rollback or background)
+            async with ctx.emit_lock if ctx else nullcontext():
+                async with self._claude_plan_lock:
+                    # Learning client aliases invalidates pages, but leaves the
+                    # transcript intact. Never restore across a delete/rewind.
+                    if (lineage() != original or self._ctx_by_sid(sid) is not ctx
+                            or (self._resolve_session_alias(sid) or sid) != sid):
+                        raise HistoryReadBusy
+                    before = await asyncio.to_thread(self._claude_plans.get, sid)
+                    if install is not None:
+                        try:
+                            await asyncio.to_thread(install)
+                        except ValueError:
+                            # A live event or append won the race. Re-read once
+                            # outside both locks, before any action or delivery.
+                            if not attempt:
+                                continue
+                            raise HistoryReadBusy from None
+                    return await action(before)
 
     async def _recover_claude_plan(self, sid: str, *, refresh=False, rollback=False) -> None:
-        """Caller owns _claude_plan_lock. Read local history, never resume."""
+        """Immediate recovery for live events whose caller already owns the locks."""
         store = self._claude_plans
         if store is None:
             raise ValueError("Claude plan store unavailable")
-        known, cached_source, legacy = await asyncio.to_thread(store.recovery_state, sid)
-        if known and not refresh and not rollback and legacy is None:
-            return
         if sid.startswith("tmp-"):
             return
+        state = await asyncio.to_thread(store.recovery_state, sid)
+        known, _, legacy = state
+        if known and not refresh and not rollback and legacy is None:
+            return
+        install = await self._history_scheduler.run(
+            "claude", sid, lambda: asyncio.to_thread(
+                self._prepare_claude_plan, sid, refresh, rollback, state), wait=False)
+        if install is not None:
+            await asyncio.to_thread(install)
+
+    def _prepare_claude_plan(self, sid, refresh, rollback, state=None):
+        """Read and fold on a worker. Only the caller can commit the result."""
+        store = self._claude_plans
+        if store is None:
+            raise ValueError("Claude plan store unavailable")
+        if sid.startswith("tmp-"):
+            return None
+        _, cached_source, legacy = state or store.recovery_state(sid)
         profile, native_sid = self._claude_target(sid)
-        path = await asyncio.to_thread(self._claude_transcript_path, profile, native_sid)
+        path = self._claude_transcript_path(profile, native_sid)
         if path is None:
-            return
-        source_stat = await asyncio.to_thread(os.stat, path)
-        source = [path, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns,
-                  source_stat.st_dev, source_stat.st_ctime_ns]
+            return None
+
+        def fingerprint():
+            st = os.stat(path)
+            return [path, st.st_ino, st.st_size, st.st_mtime_ns, st.st_dev, st.st_ctime_ns]
+
+        source = fingerprint()
         if not rollback and cached_source == source:
-            return
+            return None
 
         def prepare(messages):
-            # Plan ownership lives in fold_plan, not in the history renderer.
-            # Never collect every historical TodoWrite snapshot in a list.
+            # Fold incrementally, without retaining historical TodoWrite snapshots.
             events = (event for message in messages
                       for event in translate_history([message], self.cfg.tool_result_max))
             return store.prepare_recovery(sid, events, rollback=rollback)
 
-        def read():
-            result = transcript_plan_projection(
-                native_sid, path=path, snapshot_size=source_stat.st_size,
-                index_store=self._history_index, legacy_calls=legacy, consume=prepare)
-            if result is None:
-                raise ValueError("Claude plan source unavailable or changed")
-            current = os.stat(path)
-            if source[1:] != [current.st_ino, current.st_size, current.st_mtime_ns,
-                              current.st_dev, current.st_ctime_ns]:
-                raise ValueError("Claude plan changed during recovery")
-            return result
+        result = transcript_plan_projection(
+            native_sid, path=path, snapshot_size=source[2],
+            index_store=self._history_index, legacy_calls=legacy, consume=prepare)
+        if result is None:
+            raise ValueError("Claude plan source unavailable or changed")
+        prepared, team_calls = result
 
-        prepared, team_calls = await asyncio.to_thread(read)
-        await asyncio.to_thread(store.recover, sid, prepared=prepared, source=source,
-                                refresh=refresh or legacy is not None, rollback=rollback,
-                                team_calls=team_calls)
+        def install():
+            # recover also compares the store against prepare_recovery's input.
+            if source != fingerprint():
+                raise ValueError("Claude plan changed during recovery")
+            store.recover(sid, prepared=prepared, source=source,
+                          refresh=refresh or legacy is not None, rollback=rollback,
+                          team_calls=team_calls)
+
+        return install
 
     async def _handle_get_claude_plan(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.sid) or cmd.sid
@@ -18420,60 +18736,48 @@ class WrapperMachine:
         if not sid or (ctx and (ctx.engine != "claude" or ctx.btw)):
             return await self.transport.send(Error(code=ERR_BAD_PROMPT,
                 message="该会话不支持计划查询", sid=sid, to=cmd.client_id))
-        async def read():
-            async with self._claude_plan_lock:
-                current_sid = (self._ctx_wire_sid(ctx) or sid) if ctx else sid
-                before = await asyncio.to_thread(self._claude_plans.get, current_sid)
-                await self._recover_claude_plan(current_sid, refresh=True)
-                plan = await asyncio.to_thread(self._claude_plans.get, current_sid)
-                # Native writes can precede their live events. Recovery updates
-                # the shared projection, so publish its change before those
-                # events are deduplicated by the live consumer.
-                if before != plan:
-                    event = ClaudePlanState(plan=plan, sid=current_sid)
-                    if ctx:
-                        await self._emit_locked(ctx, event)
-                    else:
-                        await self.transport.send(event)
-                log.info("Claude plan read", sid=current_sid, client_id=cmd.client_id,
-                         cmd_id=cmd.cmd_id, plan_id=plan.id if plan else None,
-                         revision=plan.revision if plan else None,
-                         dismissed=plan.dismissed if plan else None)
-                await self.transport.send(ClaudePlanState(plan=plan, sid=current_sid, to=cmd.client_id))
-        if ctx:
-            # Same lock order as live events, mirroring and dismissal. Keep the
-            # read, broadcast and targeted reply ordered with native updates.
-            async with ctx.emit_lock:
-                await read()
-        else:
-            await read()
+
+        async def read(before):
+            plan = await asyncio.to_thread(self._claude_plans.get, sid)
+            # Native writes can precede their live events. Recovery updates
+            # the shared projection, so publish its change before those
+            # events are deduplicated by the live consumer.
+            if before != plan:
+                event = ClaudePlanState(plan=plan, sid=sid)
+                if ctx:
+                    await self._emit_locked(ctx, event)
+                else:
+                    await self.transport.send(event)
+            log.info("Claude plan read", sid=sid, client_id=cmd.client_id,
+                     cmd_id=cmd.cmd_id, plan_id=plan.id if plan else None,
+                     revision=plan.revision if plan else None,
+                     dismissed=plan.dismissed if plan else None)
+            await self.transport.send(ClaudePlanState(plan=plan, sid=sid, to=cmd.client_id))
+
+        await self._run_claude_plan_action(sid, ctx, read)
 
     async def _handle_dismiss_claude_plan(self, cmd) -> None:
         sid = self._resolve_session_alias(cmd.sid) or cmd.sid
         ctx = self._ctx_by_sid(sid)
         if not sid or (ctx and (ctx.engine != "claude" or ctx.btw)):
             return
-        async def dismiss():
-            async with self._claude_plan_lock:
-                await self._recover_claude_plan(sid, refresh=True)
-                plan = await asyncio.to_thread(self._claude_plans.dismiss, sid, cmd.plan_id, cmd.revision)
-                log.info("Claude plan dismissal resolved", sid=sid, client_id=cmd.client_id,
-                         cmd_id=cmd.cmd_id, requested_plan_id=cmd.plan_id,
-                         requested_revision=cmd.revision, plan_id=plan.id if plan else None,
-                         revision=plan.revision if plan else None,
-                         dismissed=plan.dismissed if plan else None)
-                # Broadcast the authoritative receipt, including a rejected
-                # stale click. No optimistic hide, no deletion of native files.
-                event = ClaudePlanState(plan=plan, sid=sid)
-                if ctx:
-                    await self._emit_locked(ctx, event)
-                else:
-                    await self.transport.send(event)
-        if ctx:
-            async with ctx.emit_lock:
-                await dismiss()
-        else:
-            await dismiss()
+
+        async def dismiss(_before):
+            plan = await asyncio.to_thread(self._claude_plans.dismiss, sid, cmd.plan_id, cmd.revision)
+            log.info("Claude plan dismissal resolved", sid=sid, client_id=cmd.client_id,
+                     cmd_id=cmd.cmd_id, requested_plan_id=cmd.plan_id,
+                     requested_revision=cmd.revision, plan_id=plan.id if plan else None,
+                     revision=plan.revision if plan else None,
+                     dismissed=plan.dismissed if plan else None)
+            # Broadcast the authoritative receipt, including a rejected
+            # stale click. No optimistic hide, no deletion of native files.
+            event = ClaudePlanState(plan=plan, sid=sid)
+            if ctx:
+                await self._emit_locked(ctx, event)
+            else:
+                await self.transport.send(event)
+
+        await self._run_claude_plan_action(sid, ctx, dismiss)
 
     def _warm_codex_navigation(self, sid: str) -> None:
         store = self._history_index
@@ -18487,7 +18791,8 @@ class WrapperMachine:
             # in that case and avoid a speculative walk of older pages.
             if (await asyncio.to_thread(store.has_codex_readout, sid, CODEX_NAVIGATION_CACHE_KIND)
                     and self._history_revision(sid) == revision
-                    and not self._history_refresh_in_progress(sid)):
+                    and not self._history_refresh_in_progress(sid)
+                    and self._history_scheduler.can_prefetch()):
                 await self._codex_complete_navigation(sid)
 
         self._history_navigation.warm_native(sid, revision, prepare)
@@ -18533,10 +18838,11 @@ class WrapperMachine:
                 saved_revisions=saved_revisions,
             ).get(turn_id)
 
-        return await self._codex_history.navigation_archive(
-            sid, rollout, cache_inputs=cache_inputs,
-            summarize_changes=summarize_changes if change_archive is not None else None,
-        )
+        return await self._history_scheduler.run(
+            "codex", sid, lambda: self._codex_history.navigation_archive(
+                sid, rollout, cache_inputs=cache_inputs,
+                summarize_changes=summarize_changes if change_archive is not None else None),
+            background=True)
 
     async def _handle_get_turn_navigation(self, cmd) -> None:
         if not cmd.client_id:
@@ -18583,9 +18889,9 @@ class WrapperMachine:
             if dsh:
                 await self._dsh.connection()
                 return await self._dsh.handle_get_history(
-                    page_cmd, publish=False, index_only=indexing)
+                    page_cmd, publish=False, index_only=indexing, background=True)
             return await self._antigravity.handle_get_history(
-                page_cmd, publish=False, revision=cmd.revision)
+                page_cmd, publish=False, revision=cmd.revision, background=True)
 
         if not (dsh or gemini):
             await self._refresh_codex_history_path(sid)
@@ -18776,6 +19082,7 @@ class WrapperMachine:
         hist.sid = sid                     # tag with THIS session (never the focused one)
         await self.transport.send(hist)
         frame_bytes = len(hist.model_dump_json().encode("utf-8"))
+        self._resource_counts["history_wire_bytes"] += frame_bytes
         log.info("history sent", session_id=sid, events=len(hist.events),
                  turns=len(hist.turns), detail=hist.detail,
                  frame_bytes=frame_bytes,
@@ -19012,8 +19319,8 @@ class WrapperMachine:
         # A background reply can extend the same turn after a completed
         # snapshot. Rebuild that turn even if newer prompts already moved it
         # out of the bounded head.
-        before = await asyncio.to_thread(
-            transcript_next_turn_cursor, source.path, turn_id,
+        before = await self._history_scheduler.to_thread(
+            "claude", sid, transcript_next_turn_cursor, source.path, turn_id,
             index_store=index, snapshot_size=source.size,
             max_record_bytes=min(256 * 1024 * 1024, max(
                 64 * 1024 * 1024, self.cfg.history_source_max_bytes,
@@ -19198,8 +19505,8 @@ class WrapperMachine:
         async def read_codex_detail(
             path: str, location: CodexArchiveLocation | None = None,
         ) -> TurnDetail | None:
-            source_page = await asyncio.to_thread(
-                self._codex_detail_pages.read,
+            source_page = await self._history_scheduler.to_thread(
+                "codex", sid, self._codex_detail_pages.read,
                 path, sid, cmd.turn_id, revision,
                 before=raw_before, limit=getattr(cmd, "limit", 192),
                 window_bytes=self.cfg.codex_history_window_max_bytes,
@@ -19220,8 +19527,9 @@ class WrapperMachine:
 
         async def read_archived_codex_detail(path: str) -> TurnDetail | None:
             profile, native_id = self._codex_target(sid)
-            location = await asyncio.to_thread(
-                find_codex_archive_location, profile.home, native_id, path, cmd.turn_id, archive,
+            location = await self._history_scheduler.to_thread(
+                "codex", sid, find_codex_archive_location,
+                profile.home, native_id, path, cmd.turn_id, archive,
             )
             if location is None:
                 return None
@@ -19251,10 +19559,9 @@ class WrapperMachine:
 
         async def send_claude_part(source, snapshot=None):
             try:
-                async with self._claude_history_slots:
-                    part = await asyncio.to_thread(
-                        self._claude_part_detail, sid, cmd, source, snapshot=snapshot,
-                        active=bool(ctx is not None and ctx.state != "idle" and ctx.claude_write_active))
+                part = await self._history_scheduler.to_thread(
+                    "claude", sid, self._claude_part_detail, sid, cmd, source, snapshot=snapshot,
+                    active=bool(ctx is not None and ctx.state != "idle" and ctx.claude_write_active))
                 if self._history_revision(sid) != revision:
                     raise ValueError("history revision changed")
             except (ValueError, OSError):
@@ -19380,8 +19687,8 @@ class WrapperMachine:
             fallback = None
             fallback_required = False
             try:
-                rows = await self._codex_history.turn_events(
-                    sid, cmd.turn_id)
+                rows = await self._history_scheduler.run(
+                    "codex", sid, lambda: self._codex_history.turn_events(sid, cmd.turn_id))
                 detail_source = getattr(
                     self._codex_history, "turn_detail_source", None)
                 if (
@@ -19501,6 +19808,8 @@ class WrapperMachine:
                     fallback_official_rows = official_rows
                     rows = None
                 except Exception as exc:
+                    if isinstance(exc, HistoryReadBusy) and (fallback_required or official_rows is None):
+                        raise
                     log.warning(
                         "Codex rollout detail supplement failed",
                         session_id=sid,
@@ -19553,6 +19862,8 @@ class WrapperMachine:
                         session_id=sid,
                         turn_id=cmd.turn_id,
                     )
+            except HistoryReadBusy:
+                raise
             except Exception as exc:
                 log.warning(
                     "running Claude detail materialization failed",
@@ -19612,6 +19923,8 @@ class WrapperMachine:
                         )
         except OSError:
             rows = None
+        except HistoryReadBusy:
+            raise
         except Exception as exc:
             log.warning(
                 "turn detail index read failed",
@@ -19877,8 +20190,8 @@ class WrapperMachine:
                         self._work.for_engine("codex").get_by_session,
                         native_sid, codex_profile_id=profile.id) is not None:
                     return await send(error="Work 不提供协作代理详情")
-                rows, status, title, source_revision = await asyncio.to_thread(
-                    load_detail, profile.home, native_sid, cmd.run_id,
+                rows, status, title, source_revision = await self._history_scheduler.to_thread(
+                    "codex", sid, load_detail, profile.home, native_sid, cmd.run_id,
                     self.cfg.tool_result_max)
                 if (getattr(cmd, "detail_revision", None)
                         and cmd.detail_revision != source_revision):
@@ -19892,7 +20205,7 @@ class WrapperMachine:
                 return await send(page, title=title, status=status,
                                   detail_revision=source_revision, has_more=more,
                                   oldest_cursor=oldest, has_newer=newer, newer_cursor=newest)
-            except ValueError as exc:
+            except (HistoryReadBusy, ValueError) as exc:
                 return await send(error=str(exc)[:4096])
             except Exception as exc:
                 log.warning("Codex Agent detail read failed", session_id=sid,
@@ -19912,8 +20225,8 @@ class WrapperMachine:
                 return await send(error="Work 不提供协作代理详情")
 
         directory = ctx.cwd if ctx is not None else None
-        main_path = self._claude_transcript_path(
-            claude_profile, native_sid, directory=directory)
+        main_path = await asyncio.to_thread(
+            self._claude_transcript_path, claude_profile, native_sid, directory=directory)
 
         registry = ctx.claude_agents if ctx is not None else None
         run = registry.snapshot(cmd.run_id) if registry is not None else None
@@ -19968,13 +20281,15 @@ class WrapperMachine:
         if main_path is None:
             return await send(error="未找到这个协作代理")
         try:
-            location = await asyncio.to_thread(
-                resolve_source_agent,
+            location = await self._history_scheduler.to_thread(
+                "claude", sid, resolve_source_agent,
                 native_sid,
                 cmd.run_id,
                 directory,
                 main_path=main_path,
             )
+        except HistoryReadBusy as exc:
+            return await send(error=str(exc))
         except Exception as exc:
             log.warning(
                 "Claude Agent identity read failed",
@@ -20014,8 +20329,8 @@ class WrapperMachine:
             )
         if rows is None:
             try:
-                detail = await asyncio.to_thread(
-                    translate_source_agent,
+                detail = await self._history_scheduler.to_thread(
+                    "claude", sid, translate_source_agent,
                     native_sid,
                     location,
                     directory,
@@ -20037,6 +20352,8 @@ class WrapperMachine:
                     detail_revision=detail_revision,
                     error="协作代理记录过大，暂时无法安全读取完整过程",
                 )
+            except HistoryReadBusy as exc:
+                return await send(error=str(exc))
             except Exception as exc:
                 log.warning(
                     "Claude Agent detail translation failed",
@@ -20092,7 +20409,9 @@ class WrapperMachine:
         revision = self._history_revision(sid)
         client_id = getattr(cmd, "client_id", None)
 
-        async def send(
+        size = 0
+
+        def image_reply(
             *,
             media_type: str | None = None,
             width: int | None = None,
@@ -20100,7 +20419,9 @@ class WrapperMachine:
             data: bytes | None = None,
             error: str | None = None,
         ) -> HistoryImage:
-            response = HistoryImage(
+            nonlocal size
+            size = len(data or b"")
+            return HistoryImage(
                 session_id=sid,
                 turn_id=cmd.turn_id,
                 image_id=cmd.image_id,
@@ -20116,35 +20437,47 @@ class WrapperMachine:
                 sid=sid,
                 to=client_id,
             )
-            if publish:
-                await self.transport.send(response)
-            log.info(
-                "history image sent",
-                session_id=sid,
-                turn_id=cmd.turn_id,
-                image_id=cmd.image_id,
-                variant=cmd.variant,
-                bytes=len(data or b""),
-                authoritative=error is None,
-                error=error,
-                request_id=cmd.request_id,
-                client_id=client_id,
-                elapsed_ms=round((time.perf_counter() - started_at) * 1000),
-            )
-            return response
 
         requested_revision = getattr(cmd, "revision", None)
         if requested_revision and requested_revision != revision:
-            return await send(error="会话历史已更新，请重新加载图片")
-
-        await self._watch_session(sid)
-        watch = self._watch.get(sid) or {}
-        ctx = self._ctx_by_sid(sid)
-        is_codex = bool(
-            (ctx is not None and ctx.engine == "codex")
-            or watch.get("engine") == "codex"
+            response = image_reply(error="会话历史已更新，请重新加载图片")
+        else:
+            await self._watch_session(sid)
+            watch = self._watch.get(sid) or {}
+            ctx = self._ctx_by_sid(sid)
+            codex = bool((ctx and ctx.engine == "codex") or watch.get("engine") == "codex")
+            engine = "codex" if codex else "claude"
+            try:
+                response = await self._history_scheduler.run(
+                    engine, sid, lambda: self._read_history_image(
+                        cmd, sid, engine, revision, image_reply))
+            except HistoryReadBusy as exc:
+                response = image_reply(error=str(exc))
+            if self._history_revision(sid) != revision:
+                response = image_reply(error="会话历史已更新，请重新加载图片")
+        if publish:
+            await self.transport.send(response)
+        log.info(
+            "history image sent" if publish else "history image read",
+            session_id=sid,
+            turn_id=cmd.turn_id,
+            image_id=cmd.image_id,
+            variant=cmd.variant,
+            bytes=size,
+            authoritative=response.error is None,
+            error=response.error,
+            request_id=cmd.request_id,
+            client_id=client_id,
+            elapsed_ms=round((time.perf_counter() - started_at) * 1000),
         )
-        engine = "codex" if is_codex else "claude"
+        return response
+
+    async def _read_history_image(self, cmd, sid, engine, revision, image_reply):
+        # A single permit covers locator recovery, native reads and thumbnail
+        # rendering. Slow clients cannot keep it while receiving the image.
+        if self._history_revision(sid) != revision:
+            return image_reply(error="会话历史已更新，请重新加载图片")
+        is_codex = engine == "codex"
         try:
             if is_codex:
                 summary_events = getattr(self._codex_history, "summary_events", None)
@@ -20159,7 +20492,7 @@ class WrapperMachine:
                             official_image,
                             cmd.variant,
                         )
-                        return await send(
+                        return image_reply(
                             media_type=media_type,
                             width=width,
                             height=height,
@@ -20167,14 +20500,14 @@ class WrapperMachine:
                         )
 
             if self._history_index is None:
-                return await send(error="历史图片暂时不可用")
+                return image_reply(error="历史图片暂时不可用")
             source_path = await asyncio.to_thread(
                 self._codex_rollout_for_wire
                 if is_codex else self._claude_transcript_path_for_wire,
                 sid,
             )
             if not source_path:
-                return await send(error="历史图片尚未生成")
+                return image_reply(error="历史图片尚未生成")
             source = await asyncio.to_thread(
                 HistorySourceFingerprint.capture, source_path)
 
@@ -20239,9 +20572,9 @@ class WrapperMachine:
                     if (current_source != source and not await asyncio.to_thread(
                         history_source_extends, source, current_source,
                     )) or self._history_revision(sid) != revision:
-                        return await send(error="会话历史已更新，请重新加载图片")
+                        return image_reply(error="会话历史已更新，请重新加载图片")
                     media_type, width, height, data = cached
-                    return await send(media_type=media_type, width=width, height=height, data=data)
+                    return image_reply(media_type=media_type, width=width, height=height, data=data)
                 uploads = await asyncio.to_thread(
                     codex_history_user_images, source.path, cmd.turn_id,
                 )
@@ -20255,7 +20588,7 @@ class WrapperMachine:
                     if (current_source != source and not await asyncio.to_thread(
                         history_source_extends, source, current_source,
                     )) or self._history_revision(sid) != revision:
-                        return await send(error="会话历史已更新，请重新加载图片")
+                        return image_reply(error="会话历史已更新，请重新加载图片")
                     media_type, width, height, data = await asyncio.to_thread(
                         _render_history_image, recovered, cmd.variant,
                     )
@@ -20264,11 +20597,11 @@ class WrapperMachine:
                         sid, engine, current_source, cmd.turn_id, cmd.image_id,
                         cmd.variant, media_type, width, height, data,
                     )
-                    return await send(media_type=media_type, width=width, height=height, data=data)
+                    return image_reply(media_type=media_type, width=width, height=height, data=data)
             if rows is None and image is None:
-                return await send(error="历史图片已过期，请刷新会话")
+                return image_reply(error="历史图片已过期，请刷新会话")
             if image is None:
-                return await send(error="未找到这张历史图片")
+                return image_reply(error="未找到这张历史图片")
 
             if isinstance(image.get("data"), str):
                 cached = await asyncio.to_thread(
@@ -20278,7 +20611,7 @@ class WrapperMachine:
                 )
                 if cached is not None:
                     media_type, width, height, data = cached
-                    return await send(
+                    return image_reply(
                         media_type=media_type,
                         width=width,
                         height=height,
@@ -20292,7 +20625,7 @@ class WrapperMachine:
                         sid, engine, source, cmd.turn_id, cmd.image_id,
                         cmd.variant, media_type, width, height, data,
                     )
-                return await send(
+                return image_reply(
                     media_type=media_type,
                     width=width,
                     height=height,
@@ -20306,7 +20639,7 @@ class WrapperMachine:
             )
             if cached is not None:
                 media_type, width, height, data = cached
-                return await send(
+                return image_reply(
                     media_type=media_type,
                     width=width,
                     height=height,
@@ -20371,21 +20704,21 @@ class WrapperMachine:
                                 cmd.image_id, "thumbnail", media_type,
                                 width, height, data,
                             )
-                        return await send(
+                        return image_reply(
                             media_type=media_type,
                             width=width,
                             height=height,
                             data=data,
                         )
             if cmd.variant != "thumbnail":
-                return await send(error="历史图片已过期，请重新展开该轮")
+                return image_reply(error="历史图片已过期，请重新展开该轮")
             full = await asyncio.to_thread(
                 self._history_index.get_image_asset,
                 sid, engine, source, cmd.turn_id, cmd.image_id,
                 "full",
             )
             if full is None:
-                return await send(error="历史图片已过期，请重新展开该轮")
+                return image_reply(error="历史图片已过期，请重新展开该轮")
             full_media_type, _full_width, _full_height, full_data = full
             media_type, width, height, data = await asyncio.to_thread(
                 _render_history_image,
@@ -20400,14 +20733,14 @@ class WrapperMachine:
                 sid, engine, source, cmd.turn_id, cmd.image_id,
                 "thumbnail", media_type, width, height, data,
             )
-            return await send(
+            return image_reply(
                 media_type=media_type,
                 width=width,
                 height=height,
                 data=data,
             )
         except ValueError as exc:
-            return await send(error=str(exc))
+            return image_reply(error=str(exc))
         except Exception as exc:
             log.warning(
                 "history image read failed",
@@ -20416,7 +20749,7 @@ class WrapperMachine:
                 image_id=cmd.image_id,
                 error_type=type(exc).__name__,
             )
-            return await send(error="历史图片读取失败，请重试")
+            return image_reply(error="历史图片读取失败，请重试")
 
     async def _handle_takeover(self, cmd):
         """Explicitly transfer a read-only terminal session back to Remote.
@@ -20483,8 +20816,8 @@ class WrapperMachine:
             await self._emit(ctx, error)
             return error
 
-        if ctx.engine == "codex":
-            async with self._codex_watch_lock:
+        async with self._watch_updates() as mirrors:
+            if ctx.engine == "codex":
                 scan = await self._probe_codex_holders({resolved_sid: w["path"]})
                 scan_complete = self._owner_scan_complete_for_sid(
                     scan, resolved_sid)
@@ -20500,7 +20833,7 @@ class WrapperMachine:
                 await self._poll_codex_watch(
                     resolved_sid, w, holders, time.time(), writers=writers,
                     private_holders=private_holders,
-                    ownership_scan_complete=scan_complete)
+                    ownership_scan_complete=scan_complete, mirrors=mirrors)
                 if w.get("desktop_active"):
                     error = Error(
                         code=ERR_BUSY,
@@ -20527,8 +20860,7 @@ class WrapperMachine:
                 self._grant_codex_takeover(w, holders, writers)
                 w["external"] = bool(holders)
                 ctx.needs_reload = True
-        else:
-            async with self._codex_watch_lock:
+            else:
                 paths, cwds = self._claude_watch_inputs()
                 scan = await self._probe_claude_holders(paths, cwds)
                 holders = set(scan.holders.get(resolved_sid, ()))
@@ -20540,7 +20872,7 @@ class WrapperMachine:
                     w,
                     holders,
                     time.time(),
-                    ownership_scan_complete=scan_complete,
+                    ownership_scan_complete=scan_complete, mirrors=mirrors,
                 )
                 if not scan_complete or not w.get("file_available", False):
                     error = Error(
@@ -20621,13 +20953,17 @@ class WrapperMachine:
                         ))
                         return reload_error
 
+            # The final control update below owns the successful takeover's
+            # mirror. Early returns still publish any observed owner changes.
+            mirrors.pop(resolved_sid, None)
+
         await self._sync_external_control(ctx, w)
 
         log.info("session manually taken over", session_id=resolved_sid,
                  engine=ctx.engine)
         # The browser stays read-only until this authoritative History arrives;
         # queued sends cannot overtake the takeover command on the WebSocket.
-        await self._push_mirrored_history(resolved_sid)
+        await self._mirror_or_defer(resolved_sid)
         # Takeover is at-most-once. Do not cache/replay an old external=false
         # History: a new terminal owner may have appeared before an ACK-lost retry.
         # The duplicate receives only its ACK; GetHistory or another explicit click
@@ -21482,7 +21818,7 @@ class WrapperMachine:
         await self._set_state(ctx, "idle")
         if emit_synthetic:
             try:
-                await self._push_mirrored_history(
+                await self._mirror_or_defer(
                     self._ctx_wire_sid(ctx))
             except Exception as exc:
                 log.warning(
@@ -28219,6 +28555,9 @@ class WrapperMachine:
                 error="读取文件失败",
                 to=client_id,
             )
+        self._resource_counts["file_previews"] += 1
+        self._resource_counts["preview_errors"] += int(bool(response.error))
+        self._resource_counts["preview_source_bytes"] += response.size
         await self._emit(ctx, response)
         return response
 
@@ -28988,7 +29327,7 @@ class WrapperMachine:
                 sid = self._ctx_wire_sid(ctx) or ctx.key
                 async with self._claude_plan_lock:
                     before = await asyncio.to_thread(store.get, sid)
-                    await self._recover_claude_plan(sid)
+                    await self._recover_live_claude_plan(sid)
                     if denied:
                         _, plan = await asyncio.to_thread(store.reject, sid, identity)
                     else:
@@ -31797,6 +32136,9 @@ class WrapperMachine:
             if ctx.engine == "claude" and getattr(self, "_claude_plans", None) is not None:
                 try:
                     async with self._claude_plan_lock:
+                        pending = self._claude_plan_refreshes.pop(old_key, None)
+                        if pending is not None:
+                            pending.cancel()
                         await asyncio.to_thread(self._claude_plans.move, old_key, route_sid)
                 except (OSError, ValueError, sqlite3.Error):
                     log.warning("Claude plan rekey failed", session_id=route_sid)
@@ -36200,12 +36542,13 @@ class WrapperMachine:
         if invalidate_conversation:
             ctx.active_msg_id = None
             if ctx.engine == "claude" and getattr(self, "_claude_plans", None) is not None:
+                async def restore(_before):
+                    plan = await asyncio.to_thread(self._claude_plans.get, sid)
+                    await self._emit_locked(ctx, ClaudePlanState(plan=plan))
+
                 try:
-                    async with self._claude_plan_lock:
-                        await self._recover_claude_plan(sid, rollback=True)
-                        restored_plan = await asyncio.to_thread(self._claude_plans.get, sid)
-                    await self._emit(ctx, ClaudePlanState(plan=restored_plan))
-                except (OSError, ValueError, sqlite3.Error):
+                    await self._run_claude_plan_action(sid, ctx, restore, rollback=True)
+                except (HistoryReadBusy, OSError, ValueError, sqlite3.Error):
                     log.warning("Claude plan cleanup after rollback failed", session_id=sid)
             if ctx.engine == "codex" and self._session_plans is not None:
                 try:
@@ -39841,7 +40184,12 @@ class WrapperMachine:
         """Leave the pool first, so no command can reach the departing subprocess."""
         ctx = self.sessions.pop(key)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
-        await ctx.sdk.disconnect()
+        try:
+            await ctx.sdk.disconnect()
+        except BaseException:
+            self._resource_counts["idle_disconnect_unconfirmed"] += 1
+            raise
+        self._resource_counts["idle_disconnect_returned"] += 1
         if (ctx.engine == "codex" and not ctx.btw and key not in self.sessions
                 and ctx.session_id and ctx.codex_profile_id
                 and ((ctx.space == "work" and ctx.work_id)
@@ -41557,14 +41905,49 @@ class WrapperMachine:
     async def _load_history(self, ctx: SessionContext, session_id: Optional[str]) -> None:
         if not session_id or ctx.engine == "codex":
             return  # codex history replay (rollout files) is a later feature
-        async with self._claude_history_slots:
-            await self._preload_claude_history(ctx, session_id)
+        wire_sid = ctx.key or self._claude_wire_sid(self._claude_profile_for_ctx(ctx), session_id)
+        # A resume is already bounded by the session limit. Wait outside the
+        # reader pool on overload. Never publish from a detached read worker.
+        loaded = await self._history_scheduler.run(
+            "claude", wire_sid, lambda: self._preload_claude_history(ctx, session_id),
+            wait_for_space=True)
+        if loaded is None:
+            return
+        events, mdl = loaded
+        for event in events:
+            if isinstance(event, UserMsg):
+                event.prompt, restored_files = self._strip_attachment_paths(event.prompt)
+                if restored_files and not event.files:
+                    event.files = restored_files
+        async with ctx.emit_lock:
+            authoritative_model = _session_model(ctx)
+            history_model = authoritative_model or (
+                mdl if mdl and mdl.startswith("claude-") else None)
+            if history_model and history_model != ctx.announced_model:
+                ctx.announced_model = history_model
+                m = Model(model=history_model)
+                m.seq = ctx.next_seq()
+                m.sid = wire_sid
+                ctx.buffer.append(m)
+            effort = _session_effort(ctx)
+            if effort and effort != ctx.announced_effort:
+                ctx.announced_effort = effort
+                e = Effort(effort=effort)
+                e.seq = ctx.next_seq()
+                e.sid = wire_sid
+                ctx.buffer.append(e)
+            for ev in events:
+                ev.seq = ctx.next_seq()
+                ev.sid = wire_sid
+                ctx.buffer.append(ev)
+        log.info("history loaded", session_id=session_id, events=len(events),
+                 model=mdl, head=ctx.buffer.head_seq, tail=ctx.buffer.tail_seq)
 
-    async def _preload_claude_history(self, ctx: SessionContext, session_id: str) -> None:
+    async def _preload_claude_history(self, ctx: SessionContext, session_id: str):
         profile = self._claude_profile_for_ctx(ctx)
         wire_sid = ctx.key or self._claude_wire_sid(profile, session_id)
-        path = self._claude_transcript_path(
-            profile, session_id, directory=ctx.cwd)
+        path = await asyncio.to_thread(
+            self._claude_transcript_path, profile, session_id, directory=ctx.cwd)
         if self._claude_config_root(profile) is not None and path is None:
             log.warning(
                 "history preload skipped: profile transcript unavailable",
@@ -41681,34 +42064,7 @@ class WrapperMachine:
             # session still connects; the client just won't get the replayed history.
             log.exception("translate_history failed; resuming without replay", session_id=session_id, error=str(e))
             return
-        for event in events:
-            if isinstance(event, UserMsg):
-                event.prompt, restored_files = self._strip_attachment_paths(event.prompt)
-                if restored_files and not event.files:
-                    event.files = restored_files
-        async with ctx.emit_lock:
-            authoritative_model = _session_model(ctx)
-            history_model = authoritative_model or (
-                mdl if mdl and mdl.startswith("claude-") else None)
-            if history_model and history_model != ctx.announced_model:
-                ctx.announced_model = history_model
-                m = Model(model=history_model)
-                m.seq = ctx.next_seq()
-                m.sid = wire_sid
-                ctx.buffer.append(m)
-            effort = _session_effort(ctx)
-            if effort and effort != ctx.announced_effort:
-                ctx.announced_effort = effort
-                e = Effort(effort=effort)
-                e.seq = ctx.next_seq()
-                e.sid = wire_sid
-                ctx.buffer.append(e)
-            for ev in events:
-                ev.seq = ctx.next_seq()
-                ev.sid = wire_sid
-                ctx.buffer.append(ev)
-        log.info("history loaded", session_id=session_id, events=len(events),
-                 model=mdl, head=ctx.buffer.head_seq, tail=ctx.buffer.tail_seq)
+        return events, mdl
 
     # ---- the per-turn consumer (reader task + queue), per ctx ----
 
@@ -42258,10 +42614,10 @@ class WrapperMachine:
                                 # guaranteeing a final authoritative mirror.
                                 if now - last_mirror_at >= 0.1:
                                     await self._watch_session(ctx.session_id)
-                                    await self._push_mirrored_history(ctx.session_id)
+                                    await self._mirror_or_defer(ctx.session_id)
                                     last_mirror_at = now
                                 if terminal_id is not None:
-                                    await self._push_mirrored_history(ctx.session_id)
+                                    await self._mirror_or_defer(ctx.session_id)
                                     interrupted = ctx.state == "interrupting"
                                     await close_turn(
                                         error=interrupted,
@@ -42274,7 +42630,7 @@ class WrapperMachine:
                     deadline = ctx.interrupt_deadline
                     if deadline is not None and now >= deadline:
                         if path:
-                            await self._push_mirrored_history(ctx.session_id)
+                            await self._mirror_or_defer(ctx.session_id)
                         await close_turn(
                             error=True, subtype="error_during_execution")
                         return

@@ -41,6 +41,12 @@ class CommandScheduler:
         self._pending: dict[tuple[str, str], _Pending] = {}
         self._bytes = 0
         self._changed = asyncio.Event()
+        self._dispatched = self._wait_ms = self._max_wait_ms = 0
+
+    def snapshot(self):
+        return {"pending": len(self._pending), "pending_bytes": self._bytes,
+                "dispatched": self._dispatched, "wait_ms": self._wait_ms,
+                "max_wait_ms": self._max_wait_ms}
 
     def owns_target(self, target: str) -> bool:
         """Pin a resident context even before its queued handler takes a lock."""
@@ -117,8 +123,11 @@ class CommandScheduler:
                 # which another client/session is still waiting for.
                 await asyncio.shield(dependency)
             started = asyncio.get_running_loop().time()
-            log.info("command dispatch", **fields,
-                     queued_ms=round((started - received) * 1000))
+            wait_ms = round((started - received) * 1000)
+            self._dispatched += 1
+            self._wait_ms += wait_ms
+            self._max_wait_ms = max(self._max_wait_ms, wait_ms)
+            log.info("command dispatch", **fields, queued_ms=wait_ms)
             try:
                 await self._process(command)
             finally:

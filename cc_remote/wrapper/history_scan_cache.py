@@ -8,7 +8,9 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 import json
+import os
 from threading import RLock
+from weakref import WeakValueDictionary
 
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint,
@@ -30,8 +32,18 @@ class IncrementalJsonlProjection:
         self._entries: OrderedDict[str, _Projection] = OrderedDict()
         self._bytes = 0
         self._lock = RLock()
+        self._reading = WeakValueDictionary()
 
     def read(self, path, factory, update, bounded_lines):
+        # Only concurrent readers hold a strong reference. Recheck the file
+        # after waiting, so an append or replacement cannot reuse a stale row.
+        resolved = os.path.realpath(path)
+        with self._lock:
+            lock = self._reading.setdefault(resolved, RLock())
+        with lock:
+            return self._read(path, factory, update, bounded_lines)
+
+    def _read(self, path, factory, update, bounded_lines):
         source = HistorySourceFingerprint.capture(path)
         with self._lock:
             previous = self._entries.get(source.path)

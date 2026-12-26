@@ -154,3 +154,47 @@ def test_agent_late_completion_and_resume_match_fresh_scan(tmp_path, monkeypatch
     assert ended["status"] == "succeeded" and ended["duration_ms"] == 60000
     append([launch[-1]])
     assert assert_fresh()[0]["status"] == "unknown"
+
+
+def test_projection_serializes_a_cold_source_but_not_another_file(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    cache = IncrementalJsonlProjection()
+    a, b = tmp_path / "a", tmp_path / "b"
+    for path in (a, b):
+        path.write_text(json.dumps({"id": path.name}) + "\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(a)
+    entered, second, release = Event(), Event(), Event()
+    seen = []
+
+    def update(state, row, index):
+        seen.append(row["id"])
+        if row["id"] == "a":
+            entered.set()
+            assert release.wait(3)
+        state[index] = row["id"]
+
+    def read(path):
+        if path == alias:
+            second.set()
+        return cache.read(path, dict, update, stream._bounded_jsonl_lines)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(read, a)
+        try:
+            assert entered.wait(2)
+            duplicate = pool.submit(read, alias)
+            assert second.wait(2)
+            assert pool.submit(read, b).result(2) == {0: "b"}
+        finally:
+            release.set()
+        original, copy = first.result(), duplicate.result()
+        assert original == copy == {0: "a"} and original is not copy
+    assert seen == ["a", "b"]
+    assert not cache._reading
+    with a.open("a") as file:
+        file.write('{"id":"append"}\n')
+    assert read(alias) == {0: "a", 1: "append"}
+    assert seen == ["a", "b", "append"]
