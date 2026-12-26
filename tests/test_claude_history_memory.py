@@ -524,14 +524,16 @@ def test_notification_fingerprint_upgrade_rebuilds_stale_pages_once(tmp_path):
     args = dict(path=str(path), limit=1, include_uncompacted=True)
     store = HistoryIndexStore(tmp_path)
     assert stream.transcript_compact_history_page(SID, index_store=store, **args)
-    for engine in ("claude", "codex"):
-        store.put_page(SID, engine, source, before=None, limit=1, page=_page("note"))
+    for engine in ("claude", "codex", "dsh"):
+        assert store.put_page(SID, engine, source, before=None, limit=1, page=_page("note"))
     with store._connect() as db:
         db.execute("PRAGMA user_version=70")
         db.execute("UPDATE claude_compact_queue SET content_length=1,content_sha256='bad'")
     restored = HistoryIndexStore(tmp_path)
     assert restored.get_page(SID, "claude", source, before=None, limit=1) is None
-    assert restored.get_page(SID, "codex", source, before=None, limit=1)
+    # v73 also invalidates Codex rollout projections that can lack whole MCP calls.
+    assert restored.get_page(SID, "codex", source, before=None, limit=1) is None
+    assert restored.get_page(SID, "dsh", source, before=None, limit=1) == _page("note")
     with restored._connect() as db:
         assert not db.execute("SELECT 1 FROM history_turn_details WHERE engine='claude'").fetchone()
     page = stream.transcript_compact_history_page(SID, index_store=restored, **args)

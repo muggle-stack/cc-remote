@@ -314,7 +314,7 @@ def test_compact_graph_memory_is_bounded_and_rebuildable(tmp_path, monkeypatch):
     assert not store._compact_memory
 
 
-def test_v69_rebuilds_stale_claude_pages_and_details_once(tmp_path):
+def test_v69_rebuilds_stale_claude_and_codex_projections_once(tmp_path):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     src = HistorySourceFingerprint.capture(path)
@@ -328,17 +328,106 @@ def test_v69_rebuilds_stale_claude_pages_and_details_once(tmp_path):
     with sqlite3.connect(store.path) as db:
         db.execute("PRAGMA user_version=69")
     migrated = HistoryIndexStore(state)
-    assert migrated.get_page("sid", "claude", src, before=None, limit=4) is None
-    assert migrated.get_turn_detail("sid", "claude", src, "stale") is None
-    for engine in ("codex", "dsh", "anti"):
+    for engine in ("claude", "codex"):
+        assert migrated.get_page("sid", engine, src, before=None, limit=4) is None
+        assert migrated.get_turn_detail("sid", engine, src, "stale") is None
+    for engine in ("dsh", "anti"):
         assert migrated.get_page("sid", engine, src, before=None, limit=4) == _page("stale")
         assert migrated.get_turn_detail("sid", engine, src, "stale")
     with sqlite3.connect(store.path) as db:
         assert db.execute("SELECT data FROM history_image_assets").fetchall() == [(b"png",)]
-    migrated.put_page("sid", "claude", src, before=None, limit=4, page=_page("fixed"))
+    for engine in ("claude", "codex"):
+        migrated.put_page("sid", engine, src, before=None, limit=4, page=_page("fixed"))
     reopened = HistoryIndexStore(state)
-    assert reopened.get_page("sid", "claude", src, before=None, limit=4) == _page("fixed")
-    assert reopened.get_turn_detail("sid", "claude", src, "fixed")
+    for engine in ("claude", "codex"):
+        assert reopened.get_page("sid", engine, src, before=None, limit=4) == _page("fixed")
+        assert reopened.get_turn_detail("sid", engine, src, "fixed")
+
+
+def test_v72_receipt_migration_reprojects_failed_sends_once(tmp_path):
+    from cc_remote.protocol import History
+    from cc_remote.wrapper.codex_history import (
+        CODEX_HEAD_CACHE_KIND, CODEX_NAVIGATION_CACHE_KIND, CodexHistoryHead, codex_history_head,
+    )
+    from cc_remote.wrapper.rollout_io import rollout_disk_stamp
+
+    path = tmp_path / "source.jsonl"
+    path.write_text(_compact_row("user"))
+    source = HistorySourceFingerprint.capture(path)
+    state = tmp_path / "state"
+    store = HistoryIndexStore(state)
+    assert _compact_index(store, path).leaf == "user"
+    events = (*_page("user").events, {
+        "type": "tool_use", "tool_use_id": "call", "message_id": "reply",
+        "tool": "mcp__cc_remote_messages__send_message",
+        "input": {"session_ref": "ccr:claude:default@other", "message": "hi", "request_id": "r"},
+    }, {"type": "tool_result", "tool_use_id": "call", "content": "unavailable", "is_error": True})
+    turns = materialize_history_turns(events)
+    receipt = turns[0]["sessionMessages"][0]
+    assert receipt["status"] == "failed"
+    stale = ({**turns[0], "sessionMessages": [{**receipt, "status": "sending"}]},)
+    page = MaterializedHistoryPage(events, False, "user", "user", stale)
+    engines = ("codex", "claude", "dsh", "anti")
+    for engine in engines:
+        assert store.put_page("sid", engine, source, before=None, limit=4, page=page)
+        store.put_image_asset("sid", engine, source, "user", "img", "thumbnail", "image/png", 1, 1, b"png")
+        if engine != "codex":
+            assert store.put_page("other", engine, source, before=None, limit=4, page=_page("other"))
+    store.put_agent_detail("sid", source, "child", _page("child").events)
+    head = codex_history_head.dump_json(CodexHistoryHead(
+        rollout_disk_stamp(path), path.stat().st_size, History(session_id="sid", revision="rev", turns=stale),
+    ))
+    store.put_codex_readout("sid", CODEX_HEAD_CACHE_KIND, "stamp", head)
+    assert store.get_codex_readout("sid", CODEX_HEAD_CACHE_KIND) == ("stamp", head)
+    store.put_codex_readout("other", CODEX_HEAD_CACHE_KIND, "stamp", b'{"page":{"turns":[]}}')
+    store.put_codex_readout("sid", CODEX_NAVIGATION_CACHE_KIND, "stamp", b"nav")
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA user_version=72")
+
+    migrated = HistoryIndexStore(state)
+    assert HistorySourceFingerprint.capture(path) == source
+    assert migrated.get_codex_readout("sid", CODEX_HEAD_CACHE_KIND) is None
+    assert migrated.has_codex_readout("other", CODEX_HEAD_CACHE_KIND)
+    assert migrated.get_codex_readout("sid", CODEX_NAVIGATION_CACHE_KIND) == ("stamp", b"nav")
+    assert migrated.get_agent_detail("sid", source, "child") == _page("child").events
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION
+        assert db.execute("SELECT COUNT(*) FROM claude_compact_records").fetchone()[0] == 1
+    for engine in engines:
+        assert migrated.get_page("sid", engine, source, before=None, limit=4, summary_only=True) is None
+        assert migrated.get_image_asset("sid", engine, source, "user", "img", "thumbnail")[-1] == b"png"
+        if engine != "codex":
+            assert migrated.get_page("other", engine, source, before=None, limit=4) == _page("other")
+            assert migrated.get_turn_detail("sid", engine, source, "user") == events
+        migrated.put_page("sid", engine, source, before=None, limit=4,
+                          page=MaterializedHistoryPage(events, False, "user", "user", turns))
+    reopened = HistoryIndexStore(state)
+    for engine in engines:
+        fresh = reopened.get_page("sid", engine, source, before=None, limit=4, summary_only=True)
+        assert fresh.turns[0]["sessionMessages"] == [receipt]
+        assert reopened.get_turn_detail("sid", engine, source, "user") == events
+
+
+def test_v72_receipt_migration_discards_codex_rows_with_no_surviving_tool_marker(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    # A nested item_completed could disappear entirely, leaving only the
+    # user prompt. A detail row can also outlive its corresponding page.
+    assert store.put_page("sid", "codex", source, before="earlier", limit=4, page=_page("lost"))
+    store.put_turn_details("sid", "codex", source, _page("orphan").events)
+    assert store.get_turn_detail("sid", "codex", source, "orphan") == _page("orphan").events
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA user_version=72")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    assert migrated.get_page("sid", "codex", source, before="earlier", limit=4) is None
+    with path.open("a") as output:
+        output.write("{}\n")
+    appended = HistorySourceFingerprint.capture(path)
+    assert migrated.get_append_page("sid", "codex", appended, before="earlier", limit=4) is None
+    for turn_id in ("lost", "orphan"):
+        assert migrated.get_turn_detail("sid", "codex", appended, turn_id) is None
 
 
 def test_web_search_migration_rebuilds_codex_pages_and_details(tmp_path):
@@ -400,7 +489,7 @@ def test_public_summary_cache_skips_legacy_codex_pages_but_keeps_detail(tmp_path
 
 
 @pytest.mark.parametrize("old_version", [64, 65, 66, 67])
-def test_question_migration_preserves_unaffected_codex_and_dsh_pages(tmp_path, old_version):
+def test_question_migration_preserves_dsh_and_rebuilds_legacy_codex_rollouts(tmp_path, old_version):
     path = tmp_path / "source.jsonl"
     path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(path)
@@ -417,8 +506,7 @@ def test_question_migration_preserves_unaffected_codex_and_dsh_pages(tmp_path, o
     migrated = HistoryIndexStore(tmp_path / "state")
     with sqlite3.connect(migrated.path) as connection:
         for table in ("history_pages", "history_turn_details"):
-            assert connection.execute(f"SELECT engine FROM {table} ORDER BY engine").fetchall() == [
-                ("codex",), ("dsh",)]
+            assert connection.execute(f"SELECT engine FROM {table}").fetchall() == [("dsh",)]
 
 
 @pytest.mark.parametrize("old_version", [44, 45, 46, 47, 48, 49])
@@ -2111,14 +2199,8 @@ def test_materialized_turn_defers_images_and_bounds_large_prompt():
         "prompt_truncated", "image_deferred"]
 
 
-@pytest.mark.parametrize(("version", "keep_codex_page", "keep_codex_detail"), [
-    (58, False, False),
-    (59, False, False),
-    (60, False, True),
-    (61, True, True),
-])
-def test_compact_branch_migration_rebuilds_claude_projections(
-        tmp_path, version, keep_codex_page, keep_codex_detail):
+@pytest.mark.parametrize("version", [58, 59, 60, 61])
+def test_compact_branch_migration_rebuilds_claude_and_codex_projections(tmp_path, version):
     source_path = tmp_path / "native.jsonl"
     source_path.write_text("{}\n")
     source = HistorySourceFingerprint.capture(source_path)
@@ -2136,9 +2218,8 @@ def test_compact_branch_migration_rebuilds_claude_projections(
     assert migrated.get_turn_detail("claude", "claude", source, "claude") is None
     assert migrated.get_page("dsh", "dsh", source, before=None, limit=4) == _page("dsh")
     assert migrated.get_turn_detail("dsh", "dsh", source, "dsh") is not None
-    assert migrated.get_page("codex", "codex", source, before=None, limit=4) == (
-        _page("codex") if keep_codex_page else None)
-    assert (migrated.get_turn_detail("codex", "codex", source, "codex") is not None) == keep_codex_detail
+    assert migrated.get_page("codex", "codex", source, before=None, limit=4) is None
+    assert migrated.get_turn_detail("codex", "codex", source, "codex") is None
     for engine in ("claude", "codex", "dsh"):
         assert migrated.get_image_asset(
             engine, engine, source, engine, "image", "thumbnail") == ("image/png", 1, 1, b"image")

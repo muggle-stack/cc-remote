@@ -114,7 +114,8 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # Rebuild Claude pages/details missing split batches or containing teammate messages.
 # v71 uses the complete queued task text for matching, including elided fragments.
 # v72 keeps the original position of byte-identical UUID replays.
-_SCHEMA_VERSION = 72
+# v73 restores session message receipts in summaries and Codex rollout details.
+_SCHEMA_VERSION = 73
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -1672,41 +1673,10 @@ class HistoryIndexStore:
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
             current = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if current in range(60, 69):
-                # Older translators could discard the entire Extension, so
-                # even a completed turn without a tool name can be stale.
-                for table in ("history_pages", "history_turn_details"):
-                    connection.execute(
-                        f"DELETE FROM {table} WHERE engine='codex' AND "
-                        "(instr(payload_json, ?) OR instr(payload_json, ?) OR instr(payload_json, ?))",
-                        (b'"type":"turn_end"', b'"tool":"webSearch"', b'tools.web__run('),
-                    )
-            if current in range(61, 68):
-                # Direct-answer pages cannot acquire a process receipt. Keep
-                # them and all source-bound details across the migration.
-                connection.execute(
-                    "DELETE FROM history_pages WHERE engine='codex' AND "
-                    "(instr(payload_json, ?) OR instr(payload_json, ?) OR instr(payload_json, ?) "
-                    "OR instr(payload_json, ?))",
-                    (b'"processDetailState":"present"', b'"tool":"ask_user"',
-                     b'"tool":"request_user_input"', b'"channel":"commentary"'),
-                )
             if current in range(62, 67):
                 # Only the derived Claude summary changed. Retain source-bound
                 # detail, the compact graph and all other engines.
                 connection.execute("DELETE FROM history_pages WHERE engine='claude'")
-            if current in range(60, 64):
-                # The old translation lost the cause. Only rebuild Codex pages
-                # and details with a generic failure, never the native history.
-                for table in ("history_pages", "history_turn_details"):
-                    connection.execute(
-                        f"DELETE FROM {table} WHERE engine='codex' AND "
-                        "(instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)",
-                        (f'"error":"{_GENERIC_HISTORY_TURN_FAILURE}"'.encode(),
-                         '"message":"Codex 本次回复未完成，请重试。"'.encode()),
-                    )
-            if current == 60:
-                connection.execute("DELETE FROM history_pages WHERE engine='codex'")
             if current in range(10, 60):
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='codex'")
@@ -2145,6 +2115,22 @@ class HistoryIndexStore:
                 # move the page boundary. Keep images, agent detail and other engines.
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(f"DELETE FROM {table} WHERE engine='claude'")
+            if 0 < current < 73:
+                # The rollout reader could discard a whole nested MCP call.
+                # Even a prompt-only Codex page or standalone detail can be
+                # stale. Rebuild these on demand without opening any rollouts.
+                # Other readers retained the events, only their ccr: receipt
+                # summaries (including the separate official head) can be stale.
+                receipt = b'"threadId":"ccr:'
+                connection.execute(
+                    "DELETE FROM history_pages WHERE engine='codex' OR instr(payload_json, ?)",
+                    (receipt,),
+                )
+                connection.execute("DELETE FROM history_turn_details WHERE engine='codex'")
+                connection.execute(
+                    "DELETE FROM codex_history_readouts WHERE kind='history-head-v2' AND instr(payload, ?)",
+                    (receipt,),
+                )
             if current != _SCHEMA_VERSION:
                 if current < 69:
                     connection.execute("DELETE FROM codex_history_readouts")
