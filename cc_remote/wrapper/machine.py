@@ -64,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
 import unicodedata
 from collections import OrderedDict
 from contextlib import AsyncExitStack, contextmanager, nullcontext
@@ -298,6 +299,7 @@ from cc_remote.wrapper.claude_agents import (
     translate_source_agent,
 )
 from cc_remote.wrapper.stream import (
+    keep_history_scans_in,
     ClaudeHistoryImageAsset,
     StreamTranslator, extract_session_id, extract_model,
     claude_background_tasks, claude_task_is_active, replayed_user_message_id,
@@ -2569,6 +2571,10 @@ class WrapperMachine:
         # Hold the permit through translation and serialization as well as
         # the disk read. A stampede of active tabs must not pin N raw pages.
         self._claude_history_slots = asyncio.Semaphore(2)
+        # One source build per session, so a huge one cannot hold both slots.
+        self._history_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary())
+        keep_history_scans_in(cfg.state_dir / "scan-cache")
         self._history_navigation = HistoryNavigation()
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:
@@ -15745,20 +15751,36 @@ class WrapperMachine:
         if slots is not None and ((ctx and ctx.engine == "codex") or
                                   (self._watch.get(sid) or {}).get("engine") == "codex"):
             slots = None
-        async with slots if slots is not None else nullcontext():
-            # Retry a revision race once within this permit. Re-entering
-            # _build_history could leave two readers waiting for each other
-            # while both still pin the old source page.
-            history = await self._build_history_source(
-                sid, before, limit, cwd_hint, detail, allow_stale=allow_stale,
-                allow_uncompacted_page=allow_uncompacted_page,
-            )
-            if history is None:
+        lock = None
+        locks = getattr(self, "_history_build_locks", None)
+        if slots is not None and locks is not None:
+            lock = locks.get(sid)
+            if lock is None:
+                lock = locks[sid] = asyncio.Lock()
+        if lock is not None and lock.locked() and allow_stale:
+            # A cached page need not wait for the build that is running.
+            async with slots:
                 history = await self._build_history_source(
-                    sid, before, limit, cwd_hint, detail, allow_stale=False,
+                    sid, before, limit, cwd_hint, detail, allow_stale=True,
+                    allow_uncompacted_page=allow_uncompacted_page, cache_only=True,
+                )
+            if history is not None:
+                return await self._annotate_timed_history(sid, history)
+        async with lock if lock is not None else nullcontext():
+            async with slots if slots is not None else nullcontext():
+                # Retry a revision race once within this permit. Re-entering
+                # _build_history could leave two readers waiting for each other
+                # while both still pin the old source page.
+                history = await self._build_history_source(
+                    sid, before, limit, cwd_hint, detail, allow_stale=allow_stale,
                     allow_uncompacted_page=allow_uncompacted_page,
                 )
-                assert history is not None
+                if history is None:
+                    history = await self._build_history_source(
+                        sid, before, limit, cwd_hint, detail, allow_stale=False,
+                        allow_uncompacted_page=allow_uncompacted_page,
+                    )
+                    assert history is not None
         return await self._annotate_timed_history(sid, history)
 
     async def _annotate_timed_history(self, sid: str, history: History) -> History:
@@ -15803,6 +15825,7 @@ class WrapperMachine:
         self, sid: str, before=None, limit=None, cwd_hint=None,
         detail: str = "full",
         *, allow_stale: bool = False, allow_uncompacted_page: bool = False,
+        cache_only: bool = False,
     ) -> History | None:
         """Read a session's transcript and assemble ONE History frame. Shared by
         GetHistory (routed to the requester) and the watcher (broadcast on external
@@ -16170,6 +16193,8 @@ class WrapperMachine:
                         detail=detail,
                     )
             return cached_history
+        if cache_only:
+            return None
         needs_claude_page = False
         if not is_codex_hist and source_path:
             if source_fingerprint is not None:

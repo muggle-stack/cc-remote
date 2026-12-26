@@ -706,3 +706,15 @@ def test_image_batch_is_atomic_and_prunes_once(tmp_path, monkeypatch):
             "SELECT data FROM history_image_assets ORDER BY image_id"
         )] == [image[-1] for image in images]
     assert pruned == [True]
+
+
+def test_record_with_many_inline_images_stays_within_the_structure_budget(tmp_path):
+    image = {"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "QUJD" * (150 * 1024)}}
+    raw = (json.dumps({"content": [image] * 24, "uuid": "row", "parentUuid": "parent"})
+           + "\n").encode()
+    projected = claude_index.index_line(io.BytesIO(raw), len(raw) + 100)
+    row = json.loads(projected)
+    assert row["parentUuid"] == "parent" and len(row["content"]) == 24
+    assert all(block["source"]["data"].startswith("QUJD") for block in row["content"])
+    assert len(projected) <= claude_index._MAX_STRUCTURE
