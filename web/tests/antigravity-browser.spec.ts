@@ -1,3 +1,4 @@
+import { openAppearanceFromMenu } from "./fixtures/settings";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { PROTOCOL_VERSION, type AntigravityOption, type NativeCommandInfo } from "../src/protocol";
 import { mockPinnedTurnsApi } from "./fixtures/pinned-turns-api";
@@ -1057,10 +1058,10 @@ test("snow effect persists across the Code composers and respects reduced motion
   const originalVoice = await voiceBackground();
   const toggle = async () => {
     await page.getByRole("button", { name: "更多设置", exact: true }).click();
-    await page.getByRole("button", { name: /^外观/ }).click();
+    await openAppearanceFromMenu(page, "阅读与输入");
     return page.getByRole("switch", { name: "雪景" });
   };
-  const closeAppearance = () => page.getByRole("button", { name: "完成", exact: true }).click();
+  const closeAppearance = () => page.getByRole("button", { name: "关闭设置", exact: true }).click();
   const toggleOn = await toggle();
   await expect(toggleOn).not.toBeChecked();
   await expect(page.locator(".composer-snow")).toHaveCount(0);
@@ -1110,7 +1111,9 @@ test("snow effect persists across the Code composers and respects reduced motion
   await input.fill("");
   await expect(voice).toBeVisible();
   const lightToggle = await toggle();
+  await page.getByRole("button", { name: "配色与字体" }).click();
   await page.getByRole("button", { name: "浅色", exact: true }).click();
+  await page.getByRole("button", { name: "阅读与输入" }).click();
   await lightToggle.click();
   await closeAppearance();
   await expect(snow).toHaveCount(0);
@@ -1275,13 +1278,13 @@ test("Gemini colors carry through empty sessions, appearance and question dialog
   await expect(page.locator(".thread-shell .empty")).toContainText("查看 Gemini 命令");
 
   await press(page.getByRole("button", { name: "更多设置", exact: true }));
-  await press(page.getByRole("button", { name: /^外观/ }));
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
-  const done = picker.getByRole("button", { name: "完成", exact: true });
-  await expect(done).toHaveCSS("background-color", "rgb(168, 199, 250)");
+  await openAppearanceFromMenu(page);
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
+  const done = picker.getByRole("button", { name: "关闭设置", exact: true });
+  await expect(picker.locator(".theme-picker-intro button[aria-pressed=true]")).toHaveCSS("border-bottom-color", "rgb(168, 199, 250)");
   await expect(picker.locator(".appearance-miniature.dark")).toHaveCSS("background-color", "rgb(17, 18, 22)");
   await press(picker.getByRole("button", { name: "浅色", exact: true }));
-  await expect(done).toHaveCSS("background-color", "rgb(57, 95, 168)");
+  await expect(picker.locator(".theme-picker-intro button[aria-pressed=true]")).toHaveCSS("border-bottom-color", "rgb(57, 95, 168)");
   await expect(page.locator(".centered-sheet-scrim")).toHaveCSS("background-color", "rgba(30, 43, 70, 0.34)");
   await press(done);
 
@@ -1559,8 +1562,8 @@ test("Gemini compact activity keeps replies in order, collapses thinking and sho
   await expect(process.locator(".activity-file")).toContainText("return [header(title), body]");
   await expect(process.locator(".activity-file-head bdi")).toHaveText(path);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: /^外观/ }).click();
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  await openAppearanceFromMenu(page, "会话与过程");
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
   await expect(picker.getByRole("button", { name: "简洁", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(picker.getByRole("button", { name: "不限高" })).toHaveAttribute("aria-pressed", "true");
   await expect(picker.getByRole("switch", { name: "标题吸顶" })).toHaveAttribute("aria-checked", "true");
@@ -1572,7 +1575,7 @@ test("Gemini compact activity keeps replies in order, collapses thinking and sho
   await expect(turn.locator(".assistant-answer-segment")).toHaveCount(2);
   await page.reload();
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: /^外观/ }).click();
+  await openAppearanceFromMenu(page, "会话与过程");
   await expect(picker.getByRole("button", { name: "经典", exact: true })).toHaveAttribute("aria-pressed", "true");
 });
 

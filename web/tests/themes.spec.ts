@@ -1,10 +1,11 @@
+import { openAppearanceFromMenu, type AppearanceSection } from "./fixtures/settings";
 import { expect, test, type Page } from "@playwright/test";
 
 const url = "/tests/theme-preview.html?engine=codex";
-const picker = (page: Page) => page.getByRole("dialog", { name: "外观", exact: true });
-async function openPicker(page: Page) {
+const picker = (page: Page) => page.getByRole("dialog", { name: "设置", exact: true });
+async function openPicker(page: Page, section?: AppearanceSection) {
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: /^外观/ }).click();
+  await openAppearanceFromMenu(page, section);
   await expect(picker(page)).toBeVisible();
 }
 const color = (page: Page, name: string) => picker(page).getByRole("textbox", { name: `${name} HEX` });
@@ -21,11 +22,11 @@ test("session layout compact hides repeated paths in every engine including sing
     await expect(page.locator(".sessions")).toHaveAttribute("data-layout", "compact");
     await expect(page.locator(".scard-location, .scard-prev")).toHaveCount(0);
     if (engine === "dsh") await expect(page.locator(".scard-profile-dot")).toHaveCount(0);
-    await openPicker(page);
-    await expect(picker(page).getByRole("region", { name: "处理过程样式" })).toHaveCount(engine === "claude" ? 1 : 0);
+    await openPicker(page, "会话与过程");
+    await expect(picker(page).getByRole("region", { name: "处理过程样式" })).toHaveCount(engine === "dsh" ? 0 : 1);
     await picker(page).getByRole("button", { name: "舒展", exact: true }).click();
     await expect(page.locator(".scard-location")).toHaveCount(engine === "dsh" ? 5 : 3);
-    await picker(page).getByRole("button", { name: "完成", exact: true }).click();
+    await picker(page).getByRole("button", { name: "关闭设置", exact: true }).click();
   }
 });
 
@@ -37,7 +38,7 @@ test("session layout changes live and persists per engine across themes, reloads
   await expect(sidebar.locator(".scard-profile-dot")).toHaveCount(5);
   const compactHeight = await card.evaluate(node => node.getBoundingClientRect().height);
   await page.locator(".inrow textarea").fill("保留排布切换前的草稿");
-  await openPicker(page);
+  await openPicker(page, "会话与过程");
   await expect(picker(page).getByRole("button", { name: "紧凑", exact: true })).toHaveAttribute("aria-pressed", "true");
   await picker(page).getByRole("button", { name: "舒展", exact: true }).click();
   await expect(sidebar).toHaveAttribute("data-layout", "comfortable");
@@ -48,6 +49,7 @@ test("session layout changes live and persists per engine across themes, reloads
   await expect(sidebar.locator('[aria-current="true"] .scard-title')).toHaveText("cc-remote");
   await expect(sidebar.locator(".pill.idle")).toHaveCount(0);
   await expect(page.locator(".inrow textarea")).toHaveValue("保留排布切换前的草稿");
+  await picker(page).getByRole("button", { name: "配色与字体" }).click();
   await picker(page).getByRole("button", { name: "深色", exact: true }).click();
   await picker(page).getByRole("button", { name: "恢复默认", exact: true }).click();
   await expect(sidebar).toHaveAttribute("data-layout", "comfortable");
@@ -61,7 +63,7 @@ test("session layout changes live and persists per engine across themes, reloads
   await expect(sidebar).toHaveAttribute("data-layout", "comfortable");
   const other = await page.context().newPage();
   await other.goto(url);
-  await openPicker(other);
+  await openPicker(other, "会话与过程");
   await other.getByRole("button", { name: "紧凑", exact: true }).click();
   await expect(sidebar).toHaveAttribute("data-layout", "compact");
   await expect(sidebar.locator(".scard-location")).toHaveCount(0);
@@ -72,7 +74,7 @@ test("session layout picker fits narrow screens and keeps both choices reachable
   await page.goto(url);
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: width < 980 ? 740 : 1080 });
-    await openPicker(page);
+    await openPicker(page, "会话与过程");
     for (const label of ["舒展", "紧凑"]) {
       const option = picker(page).getByRole("button", { name: label, exact: true });
       await option.click();
@@ -85,7 +87,7 @@ test("session layout picker fits narrow screens and keeps both choices reachable
       expect(geometry).toEqual({ fits: true, overflow: false, clippedOptions: false });
     }
     await picker(page).screenshot({ path: info.outputPath(`session-layout-${width}.png`), animations: "disabled" });
-    await picker(page).getByRole("button", { name: "完成", exact: true }).click();
+    await picker(page).getByRole("button", { name: "关闭设置", exact: true }).click();
   }
 });
 
@@ -145,7 +147,7 @@ test("preset content keeps emphasis, highlighted code and links distinct in both
       if (engine === "codex" && ["lagoon", "bordeaux", "heritage"].includes(palette)) {
         await page.screenshot({ path: info.outputPath(`readability-${palette}.png`), animations: "disabled" });
       }
-      await openPicker(page);
+      await openPicker(page, "阅读与输入");
       const toggle = page.getByRole("switch", { name: "加粗字体", exact: true });
       await toggle.click();
       const bold = await sample();
@@ -154,7 +156,7 @@ test("preset content keeps emphasis, highlighted code and links distinct in both
       if (engine === "codex" && ["lagoon", "bordeaux", "heritage"].includes(palette)) {
         await page.keyboard.press("Escape");
         await page.screenshot({ path: info.outputPath(`readability-${palette}-bold.png`), animations: "disabled" });
-        await openPicker(page);
+        await openPicker(page, "阅读与输入");
       }
       await toggle.click();
       await page.keyboard.press("Escape");
@@ -216,6 +218,10 @@ test("appearance validates color input and keeps its controls readable for low c
   await expect(picker(page)).toHaveCSS("color", "rgb(37, 35, 52)");
   await picker(page).getByRole("combobox", { name: "配色方案" }).focus();
   await page.keyboard.press("Tab");
+  for (const name of ["默认配色", "奶油琥珀", "森林苔绿", "玫瑰雾"]) {
+    await expect(picker(page).getByRole("button", { name, exact: true })).toBeFocused();
+    await page.keyboard.press("Tab");
+  }
   await expect(picker(page).getByLabel("选择强调色", { exact: true })).toBeFocused();
   await picker(page).getByRole("button", { name: "恢复默认", exact: true }).click();
   await expect(picker(page).getByRole("status")).toHaveCount(0);
@@ -249,7 +255,7 @@ test("appearance remembers each engine across switches and reloads, and syncs ot
   await page.goto(url);
   await openPicker(page);
   await color(page, "强调色").fill("#326B5E");
-  await picker(page).getByRole("button", { name: "完成", exact: true }).click();
+  await picker(page).getByRole("button", { name: "关闭设置", exact: true }).click();
   await page.getByRole("button", { name: "切换新会话引擎" }).click();
   await page.getByRole("menuitemradio", { name: "Claude" }).click();
   await openPicker(page);
@@ -291,9 +297,9 @@ test("appearance remains centered and usable in a narrow or keyboard-height view
   await color(page, "强调色").fill("#824C70");
   await picker(page).getByRole("combobox", { name: "字体", exact: true }).click();
   await picker(page).getByRole("option", { name: "衬线", exact: true }).click();
-  await expect(panel.getByRole("button", { name: "完成", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "关闭设置", exact: true })).toBeVisible();
   expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-  await panel.getByRole("button", { name: "完成", exact: true }).click();
+  await panel.getByRole("button", { name: "关闭设置", exact: true }).click();
   await expect(panel).toHaveCount(0);
 });
 
@@ -359,7 +365,10 @@ test("appearance palettes derive custom status, preserve fonts and restore prese
   await expect(menu.getByRole("option", { name: "森林苔绿" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Tab");
   await expect(menu).toHaveCount(0);
-  await expect(picker(page).getByRole("button", { name: "选择强调色", exact: true })).toBeFocused();
+  await expect(picker(page).getByRole("button", { name: "默认配色", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(scheme).toHaveText("默认配色");
+  await expect(font).toHaveText("衬线");
   await picker(page).getByRole("button", { name: "恢复默认", exact: true }).click();
   await expect(scheme).toHaveText("默认配色");
   await expect(font).toHaveText("系统默认");
@@ -382,7 +391,7 @@ test("appearance palette menu aligns samples and fits desktop and mobile dark mo
   await scheme.click();
   await expect(menu.getByRole("option")).toHaveText(["深海青", "酒红夜色", "复古终端绿"]);
   await expect(menu.getByRole("option", { name: "深海青" })).toHaveAttribute("aria-selected", "true");
-  await expect(menu).toHaveCSS("background-color", "rgb(32, 33, 40)");
+  await expect(menu).toHaveCSS("background-color", "rgb(23, 24, 32)");
   const samples = await menu.getByRole("option").evaluateAll(rows => rows.map(row => ({
     text: row.firstElementChild!.getBoundingClientRect().left,
     samples: row.lastElementChild!.getBoundingClientRect().right,
@@ -411,9 +420,10 @@ test("appearance palette menu aligns samples and fits desktop and mobile dark mo
   await expect(scheme).toHaveText("复古终端绿");
   // Restore desktop width before leaving the sheet: the fixture retains its open sidebar.
   if (info.project.name === "chromium") await page.setViewportSize({ width: 1440, height: 1000 });
-  await picker(page).getByRole("button", { name: "完成", exact: true }).click();
+  await picker(page).getByRole("button", { name: "关闭设置", exact: true }).click();
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^外观/ })).toContainText("复古终端绿");
+  await openAppearanceFromMenu(page);
+  await expect(scheme).toHaveText("复古终端绿");
   expect(errors).toEqual([]);
 });
 
@@ -445,10 +455,6 @@ test("appearance font menu supports keyboard selection, dismissal and themed sam
   await font.click();
   await page.keyboard.press("Tab");
   await expect(menu).toHaveCount(0);
-  await expect(picker(page).getByRole("button", { name: "舒展", exact: true })).toBeFocused();
-  await page.keyboard.press("Tab");
-  await expect(picker(page).getByRole("button", { name: "紧凑", exact: true })).toBeFocused();
-  await page.keyboard.press("Tab");
   await expect(picker(page).getByRole("button", { name: "恢复默认", exact: true })).toBeFocused();
   await font.click();
   await picker(page).locator(".theme-picker-intro").click();
@@ -531,7 +537,7 @@ test("appearance popovers fit small viewports, support touch and retain dark-the
   const trigger = picker(page).getByRole("button", { name: "选择强调色", exact: true });
   await trigger.click();
   const palette = picker(page).getByRole("dialog", { name: "强调色取色器", exact: true });
-  await expect(palette).toHaveCSS("background-color", "rgb(32, 33, 40)");
+  await expect(palette).toHaveCSS("background-color", "rgb(23, 24, 32)");
   const area = palette.getByRole("group", { name: "饱和度与亮度" });
   if (info.project.name === "webkit") await area.tap({ position: { x: 50, y: 50 } });
   else await area.click({ position: { x: 50, y: 50 } });
@@ -579,7 +585,7 @@ test("bold text preserves hierarchy and drafts across engines, themes and reload
   await page.goto(url);
   const input = page.locator(".inrow textarea");
   await input.fill("保留草稿，调整阅读效果");
-  await openPicker(page);
+  await openPicker(page, "阅读与输入");
   const toggle = page.getByRole("switch", { name: "加粗字体", exact: true });
   await expect(toggle).not.toBeChecked();
   const normal = await sampleTypography(page);
@@ -628,7 +634,7 @@ test("bold text preserves hierarchy and drafts across engines, themes and reload
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-bold-text", "true");
   await expect(page.locator("html")).toHaveAttribute("data-palette", "moss");
-  await openPicker(page);
+  await openPicker(page, "阅读与输入");
   await expect(toggle).toBeChecked();
   await toggle.click();
   await expect(page.locator("html")).toHaveAttribute("data-bold-text", "false");
@@ -641,10 +647,10 @@ test("bold text syncs between browser tabs and works without storage", async ({ 
   await page.goto(url);
   const other = await page.context().newPage();
   await other.goto("/tests/theme-preview.html?engine=claude");
-  await openPicker(page);
+  await openPicker(page, "阅读与输入");
   await page.getByRole("switch", { name: "加粗字体", exact: true }).click();
   await expect(other.locator(".prose p").first()).toHaveCSS("font-weight", "700");
-  await openPicker(other);
+  await openPicker(other, "阅读与输入");
   await expect(other.getByRole("switch", { name: "加粗字体", exact: true })).toBeChecked();
   await other.getByRole("switch", { name: "加粗字体", exact: true }).click();
   await expect(page.getByRole("switch", { name: "加粗字体", exact: true })).not.toBeChecked();
@@ -656,7 +662,7 @@ test("bold text syncs between browser tabs and works without storage", async ({ 
     get() { throw new DOMException("Storage unavailable", "SecurityError"); },
   }));
   await page.reload();
-  await openPicker(page);
+  await openPicker(page, "阅读与输入");
   await page.getByRole("switch", { name: "加粗字体", exact: true }).click();
   await expect(page.locator(".prose p").first()).toHaveCSS("font-weight", "700");
   expect(errors).toEqual([]);

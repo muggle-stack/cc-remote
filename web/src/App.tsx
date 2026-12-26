@@ -5294,6 +5294,7 @@ export default function App() {
       }
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const k = e.key.toLowerCase();
+      if (k === "b" && document.querySelector(".settings-center")) return;
       // Let a nested picker/confirmation finish before moving its owner panel.
       if ((k === "e" || k === "k") && e.shiftKey
           && hasOtherOverlay(document.querySelector('.btw-panel[aria-modal="true"]')
@@ -7600,6 +7601,8 @@ export default function App() {
           <EngineSelector engine={engine} onChange={toggleEngine} />
           <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="settings" /></span>}><HeaderMenu
             engine={engine}
+            onOpenDevices={() => setDeviceSheetOpen(true)}
+            deviceLabel={activeDevice?.label}
             appearance={appearance}
             boldText={boldText} onBoldText={setBoldText}
             onOpenUpdates={() => setAppUpdateOpen(true)} currentVersion={WEB_BUILD.version}

@@ -1,7 +1,7 @@
 # Theme review preview
 
 The theme fixture uses production UI components with example conversations.
-The **More settings → Appearance** panel edits colors and fonts live,
+The **Gear → Settings → Appearance** panel edits colors and fonts live,
 keeps each engine’s light/dark appearance separate, and restores only the visible
 mode. Existing theme choices are retained. Preferences stay in the current browser.
 Font choices and color controls use themed, keyboard-accessible popovers. The
@@ -29,8 +29,8 @@ development server. If registering it manually, use `web/dist-theme-preview`
 as the resource root and allow only `/tests/theme-preview.html` and `/assets/`.
 Keep the Wrapper online and reopen the preview after rebuilding the files.
 
-The export retains the production theme controls and UI components, but omits
-diagram and equation renderers unused by the fixed example conversation. It
+The export retains the production theme controls and UI components. It omits
+the voice input client and diagram and equation renderers unused by the fixed example conversation. It
 bundles scripts together and enforces at most six files, each below 1.5 MiB:
 Bridge reads and revalidates even lazy dependencies before the first paint, so
 testing a large graph only on loopback would hide mobile relay startup delays.

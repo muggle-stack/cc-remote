@@ -48,12 +48,14 @@ paging and the dark-theme snow effect.
 - **Connect machines and accounts.** Pair, switch and revoke devices in Device
   Center. Built-in Claude/Codex multi-account support lets you use OAuth accounts
   and third-party API gateway accounts in one interface.
-- **Customize appearance.** More settings → Appearance adjusts accent, background,
-  text and fonts. Each engine’s light/dark styles are saved separately in the
-  current browser; reset restores only the visible style.
+- **Find your settings.** Select the gear in the top right and choose Settings,
+  or press `⌘ ,` on Mac or `Ctrl+,` on Windows and Linux. Press `/` to search.
+- **Customize appearance.** Settings → Appearance lets you change colors, fonts,
+  session layout and activity display. This browser remembers light and dark
+  colors and fonts separately for each engine.
 - **Work from a phone.** Compact engine menus, light/dark themes, image zoom, PWA
-  installation and optional background notifications. Notifications default to
-  generic status; showing a session name requires an explicit opt-in.
+  installation and optional background notifications. Open Settings → Notifications
+  to turn reminders off, show generic status or opt in to session names.
 - **Continue in a terminal.** The full-screen TUI supports Claude/Codex Code and
   Work as well as Gemini Code. It shares Web sessions, running state and queues.
   Use Vim-style controls, a searchable session tree, tabs and tool details.
@@ -399,7 +401,7 @@ cc-remote update           # Install the latest stable Release; no latest argume
 
 Standard Release installs configure **Check for updates** automatically. Older installations may need one-time system authorization.
 See [in-app update setup and recovery](docs/in-app-updates.md) for supported installations and authorization.
-The global bold-text preference now lives in Appearance → Reading settings.
+Find the global bold-text preference under Settings → Appearance → Reading and input.
 
 Each device checks its paired VPS first, updating Relay + Web when necessary.
 An already-current compatible Relay is skipped. Use
@@ -614,7 +616,7 @@ for supported capabilities.
 
 ![Snow and frost around the Gemini composer in the dark theme](assets/readme-snow-dark.png)
 
-Enable Snow in **More settings → Appearance** to add snow and frost to the Code composer.
+Enable Snow under **Settings → Appearance → Reading and input** to add snow and frost to the Code composer.
 
 <details>
 <summary>Long sessions · Load earlier history</summary>

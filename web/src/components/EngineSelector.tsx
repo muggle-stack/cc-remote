@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ENGINE_LABELS, type Engine } from "../protocol";
 import { EngineIcon } from "../icons";
+import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
 
 const EngineMenu = lazy(() => import("./EngineMenu"));
 
@@ -10,23 +11,20 @@ export function EngineSelector({ engine, onChange }: {
 }) {
   const button = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState<boolean | null>(null);
-  const altShortcuts = typeof navigator !== "undefined"
-    && navigator.platform.startsWith("Linux")
-    && !/Android|CrOS/.test(navigator.userAgent);
+  const altShortcuts = usesAltEngineShortcuts();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.repeat
-          || event.shiftKey
-          || (event.key !== "1" && event.key !== "2" && event.key !== "3" && event.key !== "4")) return;
+      if (event.isComposing || event.keyCode === 229 || event.repeat || event.shiftKey) return;
       if (altShortcuts
           ? !event.altKey || event.ctrlKey || event.metaKey
           : !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const next = ENGINE_SHORTCUTS[Number(event.key) - 1];
+      if (!next) return;
       // Harness navigation belongs to the app, even inside a modal or editor.
       // Capture before their key handlers; never submit or dismiss their work.
       event.preventDefault();
       event.stopPropagation();
       setMenu(null);
-      const next = event.key === "1" ? "claude" : event.key === "2" ? "codex" : event.key === "3" ? "dsh" : "antigravity";
       if (next !== engine) onChange(next);
     };
     window.addEventListener("keydown", onKey, true);
