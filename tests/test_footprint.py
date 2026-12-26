@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cc_remote.protocol import (
-    Delta, Query, SetModel, StateEvent, ToolResult, ToolUse, UserMsg,
+    Delta, OpenBtw, Query, SetModel, StateEvent, ToolResult, ToolUse, UserMsg,
 )
 from cc_remote.wrapper import footprint, history_store
 from cc_remote.wrapper import machine as machine_module
@@ -115,14 +115,18 @@ async def test_tools_that_live_inside_the_process_pin_it(tool, arguments, held):
 
 
 @pytest.mark.asyncio
-async def test_session_control_resumes_a_released_session(monkeypatch):
+@pytest.mark.parametrize("command", [
+    SetModel(sid="idle", model="claude-sonnet-5"),
+    OpenBtw(sid="idle", request_id="r", client_id="c"),
+], ids=lambda command: command.type)
+async def test_session_control_resumes_a_released_session(monkeypatch, command):
     machine, _ = _mk_machine()
     _claude(machine)
     resumed = AsyncMock(return_value=None)
     monkeypatch.setattr(machine, "_resume_released_claude_session", resumed)
     for now in (0.0, 60.0, 2 * HOUR):
         await machine._release_idle_claude_processes(now)
-    await machine._handle(SetModel(sid="idle", model="claude-sonnet-5"))
+    await machine._handle(command)
     resumed.assert_awaited_once_with("idle")
     await machine._command_scheduler.close()
 
