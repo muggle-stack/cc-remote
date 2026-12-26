@@ -103,6 +103,7 @@ import {
   type QueryAcceptanceHistoryHead,
 } from "./outbox";
 import {
+  blockIdentity,
   UNKNOWN_TERMINAL_ERROR,
   type Block,
   type ProcessBlock,
@@ -786,6 +787,9 @@ function matchesTextMessage(block: TextBlock, id: string): boolean {
  * may already have arrived, so rebind every retained window before rendering. */
 function bindTurnMessageIdentity(turn: Turn, streamId: string, canonicalId: string): void {
   if (streamId === canonicalId) return;
+  // The stream alias may only acquire its native position at message end.
+  const detailOrder = turn.detailProjection?.blocks.find(block =>
+    block.kind === "text" && block.message_id === canonicalId)?.liveOrder;
   const rebind = (blocks: Block[]): Block[] => {
     const out: Block[] = [];
     let bound: TextBlock | undefined;
@@ -814,6 +818,7 @@ function bindTurnMessageIdentity(turn: Turn, streamId: string, canonicalId: stri
         }
       }
     }
+    if (bound && detailOrder != null) bound.liveOrder = detailOrder;
     return out;
   };
   turn.blocks = rebind(turn.blocks);
@@ -847,8 +852,10 @@ function appendLiveBlock<T extends Block>(turn: Turn, block: T): T {
   // this browser saw any stream frames. Establish one chronology for that
   // source prefix and the new tail now, not only when the row spills. Otherwise
   // a later answer-only summary can put the retained tools after their answer.
-  ensureLiveBlockOrder(turn);
-  if (block.liveOrder == null) block.liveOrder = allocateLiveOrder(turn);
+  // A detail page can overtake replay. Its exact native matches are updates
+  // to existing positions, even when this live slice hasn't seen them yet.
+  const orders = ensureLiveBlockOrder(turn);
+  block.liveOrder = orders?.get(blockIdentity(block)) ?? block.liveOrder ?? allocateLiveOrder(turn);
   turn.blocks.push(block);
   return block;
 }
@@ -1721,7 +1728,7 @@ function archiveLiveSpillBlocks(turn: Turn, spilled: Block[]): void {
   turn.liveSpillBlocks = merged.slice(start);
 }
 
-function ensureLiveBlockOrder(turn: Turn): void {
+function ensureLiveBlockOrder(turn: Turn): ReadonlyMap<string, number> | undefined {
   const archive = turn.liveSpillBlocks ?? [];
   const detail = turn.detailProjection?.blocks ?? [];
   if (detail.length > 0) {
@@ -1729,16 +1736,13 @@ function ensureLiveBlockOrder(turn: Turn): void {
     // final loses liveOrder. Numbering only turn.blocks from zero then collides
     // with that prefix; the next summary paints the answer before its tools.
     // All three render slices must share one chronology before appending.
-    const identity = (block: Block): string => block.kind === "text"
-      ? `text:${block.message_id}` : block.kind === "tool"
-        ? `tool:${block.tool_use_id}` : `process:${block.item_id}`;
     const all = [...detail, ...archive, ...turn.blocks];
     const orderById = new Map<string, number>();
     const idByOrder = new Map<number, string>();
     let coherent = true;
     let maximum = -1;
     for (const block of all) {
-      const id = identity(block);
+      const id = blockIdentity(block);
       const order = block.liveOrder;
       if (order == null || !Number.isFinite(order)) {
         coherent = false;
@@ -1760,12 +1764,12 @@ function ensureLiveBlockOrder(turn: Turn): void {
         turn.blocks, preferCompleted,
       );
       orderById.clear();
-      timeline.forEach((block, index) => orderById.set(identity(block), index));
-      for (const block of all) block.liveOrder = orderById.get(identity(block));
+      timeline.forEach((block, index) => orderById.set(blockIdentity(block), index));
+      for (const block of all) block.liveOrder = orderById.get(blockIdentity(block));
       maximum = timeline.length - 1;
     }
     turn.nextLiveBlockOrder = Math.max(turn.nextLiveBlockOrder ?? 0, maximum + 1);
-    return;
+    return orderById;
   }
   const allBlocks = [...archive, ...turn.blocks];
   if (allBlocks.every((block) => block.liveOrder != null)) return;
@@ -7189,11 +7193,18 @@ function reduceEvent(
         for (const candidate of turns) {
           const found = mutableTurnBlocks(candidate).find((b) => b.kind === "process"
             && (b.item_id === e.item_id
+              // Detail may already have completed the temporary block before
+              // the live end event supplies its persisted ID.
               || b.item_id === compactStart && b.processKind === "compaction"
-                && !b.done && b.turn_id === e.turn_id)) as ProcessBlock | undefined;
+                && b.turn_id === e.turn_id)) as ProcessBlock | undefined;
           if (found) {
             owner = candidate; block = found;
-            block.item_id = e.item_id;
+            if (block.item_id !== e.item_id) {
+              // The compacting status is now bound to its persisted boundary.
+              block.item_id = e.item_id;
+              block.liveOrder = candidate.detailProjection?.blocks.find(b =>
+                b.kind === "process" && b.item_id === e.item_id)?.liveOrder ?? block.liveOrder;
+            }
             break;
           }
         }

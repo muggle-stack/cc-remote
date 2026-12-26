@@ -39,6 +39,7 @@ from cc_remote.attachments import (
     image_dimensions,
 )
 from cc_remote.protocol import ConversationTurn, TimedMessage
+from cc_remote.session_messages import receipt_status
 from cc_remote.wrapper.usage_limit import is_usage_limit_failure
 from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_process_summaries
 
@@ -1098,11 +1099,14 @@ def materialize_history_turns(
                     })
             elif event_type == "tool_result" and event.get("tool_use_id") in session_messages:
                 receipt = session_messages[event["tool_use_id"]]
-                from cc_remote.session_messages import receipt_status
-                receipt["status"] = receipt_status(event.get("content")) if receipt["threadId"].startswith("ccr:") else (
-                    "failed" if event.get("is_error") or event.get("status") in {
-                        "failed", "cancelled", "declined", "interrupted",
-                    } else "sent")
+                if event.get("is_error") or event.get("status") in {
+                    "failed", "cancelled", "declined", "interrupted",
+                }:
+                    receipt["status"] = "failed"
+                elif receipt["threadId"].startswith("ccr:"):
+                    receipt["status"] = receipt_status(event.get("content"))
+                else:
+                    receipt["status"] = "sent"
             if include_live_detail and event_type == "tool_use":
                 tool_id = event.get("tool_use_id")
                 message_id = event.get("message_id")

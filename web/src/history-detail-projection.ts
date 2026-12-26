@@ -1,10 +1,11 @@
 import type { ServerEvent } from "./protocol";
-import type {
-  Block,
-  Turn,
-  TurnDetailProjection,
-  TurnDetailSegment,
-} from "./domain/conversation";
+import {
+  blockIdentity,
+  type Block,
+  type Turn,
+  type TurnDetailProjection,
+  type TurnDetailSegment,
+} from "./domain/conversation.ts";
 export type {
   TurnDetailProjection,
   TurnDetailSegment,
@@ -163,12 +164,6 @@ function insertSegment(
   return incoming.hasNewer
     ? [incoming, ...withoutSamePage]
     : [...withoutSamePage, incoming];
-}
-
-function blockIdentity(block: Block): string {
-  if (block.kind === "text") return `text:${block.message_id}`;
-  if (block.kind === "tool") return `tool:${block.tool_use_id}`;
-  return `process:${block.item_id}`;
 }
 
 function materializeSegments(

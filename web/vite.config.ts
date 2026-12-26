@@ -76,10 +76,10 @@ export default defineConfig({
             },
             {
               name: "initial-vendor",
-              // Keep relay delivery, reducer and projection primitives together.
+              // Keep relay delivery, replay caches and projections together.
               // This compresses their common field names without increasing
               // startup requests or pulling any lazy UI into the initial load.
-              test: /node_modules[\\/]|preload-helper|src[\\/](?:compaction-orphans|history-browse|history-requests|history-detail-projection|reducer|runtime-bounds|remote-viewer|file-changes|tool-command|use-link-popover|web-link-url|ws)\.ts$|src[\\/]icons\.tsx$/,
+              test: /node_modules[\\/]|preload-helper|src[\\/](?:cache|device-view-cache|history-page-cache|compaction-orphans|history-browse|history-requests|history-detail-projection|reducer|runtime-bounds|remote-viewer|file-changes|tool-command|use-link-popover|web-link-url|replay-catchup|ws)\.ts$|src[\\/]icons\.tsx$/,
               tags: ["$initial"],
               priority: 10,
             },

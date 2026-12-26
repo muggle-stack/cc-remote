@@ -26903,3 +26903,132 @@ for (const source of ["head", "archive only", "older page", "partial older page"
     }
   });
 }
+
+test("turn regressions restore Claude steps when live settings overtake phone wake replay", async ({ page }) => {
+  await useClassicProcess(page, "claude");
+  const sid = "layout-parent", generation = "layout-generation";
+  let resuming = false;
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false, holdSnapshot: () => resuming,
+    historyReply: () => resuming ? null : {
+      type: "history", sid, session_id: sid, generation, revision: "wake",
+      detail: "summary", events: [], turns: [], has_more: false,
+    },
+  });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  relay.emit({ type: "user_msg", sid, msg_id: "wake-turn", seq: 1, prompt: "Check progress" });
+  relay.emit({ type: "state", sid, state: "running", msg_id: "wake-turn", seq: 2 });
+  const turn = page.locator('[data-turn-id="wake-turn"]');
+  const groups = turn.locator(".tool-group-nm");
+  let seq = 2;
+  const tool = (n: number): PanelRelayEvent => ({
+    type: "tool_use", sid, seq: ++seq, tool: "Bash",
+    message_id: "m" + n, tool_use_id: "t" + n, input: { command: "echo " + n },
+  });
+  for (let n = 1; n <= 5; n++) relay.emit(tool(n));
+  await expect(groups).toHaveText(["正在调用 5 个工具"]);
+  resuming = true;
+  // Two sleeps in a single turn. Five tools precede the first sleep, then
+  // tools 8 and 21 arrive live. Losing both replays leaves exactly seven.
+  for (const [first, last] of [[6, 7], [9, 20]]) {
+    relay.disconnect(1001);
+    await expect.poll(() => relay.commands.filter(c => c.type === "hello").at(-1)?.cursors)
+      .toMatchObject({ [sid]: seq });
+    const from = seq + 1;
+    const missed: PanelRelayEvent[] = [];
+    for (let n = first; n <= last; n++) {
+      if (n === 10 || n === 20) missed.push(
+        { type: "assistant_msg_start", sid, seq: ++seq, message_id: "a" + n, channel: "commentary" },
+        { type: "delta", sid, seq: ++seq, message_id: "a" + n, text: "Progress update " + n },
+        { type: "assistant_msg_end", sid, seq: ++seq, message_id: "a" + n, channel: "commentary" },
+      );
+      missed.push(tool(n));
+    }
+    const early: PanelRelayEvent[] = [
+      { type: "session_control", sid, seq: ++seq, generation, revision: first,
+        control_mode: "remote", write_state: "writable", terminal_attached: false },
+      { type: "model", sid, seq: ++seq, model: "opus" },
+    ];
+    for (const event of early) relay.emit(event);
+    relay.emit({ type: "replay_start", sid, generation, from_seq: from, to_seq: seq, truncated: false });
+    for (const event of [...missed, ...early]) relay.emit(event);
+    relay.emit({ type: "replay_end", sid, to_seq: seq, truncated: false });
+    relay.emit(tool(last + 1));
+    await expect(groups).toHaveText(last === 7
+      ? ["正在调用 8 个工具"]
+      : ["正在调用 9 个工具", "正在调用 10 个工具", "正在调用 2 个工具"]);
+  }
+  for (const summary of await turn.locator(".tool-group-h").all()) await summary.click();
+  await expect(turn.locator(".tool-nm")).toHaveText(Array.from({ length: 21 }, (_, i) => "运行 echo " + (i + 1)));
+  await expect(turn.locator(".process-commentary")).toHaveText(["Progress update 10", "Progress update 20"]);
+  await expect(turn.locator(".turn-working")).toBeVisible();
+});
+
+test("turn regressions keep Claude commentary in place when detail overtakes replay", async ({ page }) => {
+  await useClassicProcess(page, "claude");
+  const sid = "layout-parent", id = "detail-first", generation = "layout-generation";
+  const revision = "layout-history";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const user = { type: "user_msg" as const, sid, msg_id: id, prompt: "check" };
+  const tool = (n: number): PanelRelayEvent => ({ type: "tool_use", sid, tool: "Bash",
+    message_id: "m" + n, tool_use_id: "t" + n, input: { command: "echo " + n } });
+  const text = (channel: "thinking" | "commentary"): PanelRelayEvent[] => [
+    { type: "assistant_msg_start", sid, message_id: channel, channel },
+    { type: "delta", sid, message_id: channel, channel, text: "Progress update" },
+    { type: "assistant_msg_end", sid, message_id: channel, channel },
+  ];
+  const suffix = [...text("thinking"), tool(2), ...text("commentary"), tool(3)];
+  const events = [user, tool(1), ...suffix].map((e, i) => ({ v: PROTOCOL_VERSION, ts: 100 + i, ...e }));
+  relay.emit({ ...user, seq: 1 });
+  relay.emit({ type: "state", sid, state: "running", msg_id: id, seq: 2 });
+  relay.emit({ ...tool(1), seq: 3 });
+  const turn = page.locator('[data-turn-id="detail-first"]');
+  await expect(turn.locator(".tool-group")).toHaveCount(1);
+  relay.emit({ type: "history", sid, session_id: sid, generation, revision,
+    build_seq: 2, live_seq: 3, detail: "summary", authoritative: true, in_progress: true,
+    newest_id: id, oldest_id: id, has_more: false, events: [], turns: [{
+      id, prompt: user.prompt, blocks: [], done: false, detailLoaded: false,
+      processDetailState: "present", detailEventCount: events.length,
+    }] });
+  await expect.poll(() => relay.commands.some(c => c.type === "get_turn_detail" && c.turn_id === id))
+    .toBe(true);
+  relay.emit({ type: "turn_detail", sid, session_id: sid, revision, turn_id: id,
+    authoritative: true, has_more: false, events });
+  const order = turn.locator(".tool-group-nm, .process-reasoning, .process-commentary");
+  const one = "正在调用 1 个工具";
+  await expect(order).toContainText([one, "Progress update", one, "Progress update", one]);
+  let seq = 3;
+  for (const e of suffix) relay.emit({ ...e, seq: ++seq });
+  relay.emit({ ...tool(4), seq: ++seq });
+  await expect(order).toContainText([one, "Progress update", one, "Progress update", "正在调用 2 个工具"]);
+  await expect(turn.locator(".process-reasoning")).toHaveCount(1);
+  for (const summary of await turn.locator(".tool-group-h").all()) await summary.click();
+  await expect(turn.locator(".tool-nm")).toHaveText(["运行 echo 1", "运行 echo 2", "运行 echo 3", "运行 echo 4"]);
+});
+
+test("turn regressions show queued Codex session messages for current and older wrappers", async ({ page }) => {
+  await useClassicProcess(page, "codex");
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false, historyReply: () => null });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent", turn_id = "handoff", session_ref = "ccr:claude:default@other";
+  relay.emit({ type: "user_msg", sid, msg_id: turn_id, prompt: "Send a handoff" });
+  relay.emit({ type: "turn_binding", sid, msg_id: turn_id, turn_id });
+  relay.emit({ type: "state", sid, state: "running" });
+  for (const id of ["current", "legacy"]) {
+    const receipt = JSON.stringify({ request_id: id, message_id: "message-" + id, session_ref, status: "queued", reason: null });
+    relay.emit({ type: "tool_use", sid, turn_id, message_id: id, tool_use_id: id,
+      server: "cc_remote_messages", tool: "send_message", category: "mcp",
+      input: { session_ref, request_id: id, message: "Handoff " + id } });
+    relay.emit({ type: "tool_result", sid, turn_id, tool_use_id: id, status: "succeeded", is_error: false,
+      content: id === "legacy" ? "{content: {type: text, text: " + receipt + "}}" : receipt });
+  }
+  const turn = page.locator('[data-turn-id="handoff"]');
+  await turn.locator(".tool-group-h").click();
+  await expect(turn.locator(".session-message-tool-status")).toHaveText(["已排队", "已排队"]);
+  await expect(turn.locator(".turn-working")).toBeVisible();
+  expect(relay.commands.some(c => c.type === "query")).toBe(false);
+});
