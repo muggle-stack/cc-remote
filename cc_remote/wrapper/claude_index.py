@@ -14,6 +14,9 @@ from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 # tool output or file body. The full byte range remains addressable on disk.
 _CHUNK = 128 * 1024
 _MAX_STRUCTURE = 2 * 1024 * 1024
+# Kept from each further inline blob once a record's view has grown this large.
+_BLOB_PREFIX = 1024
+_BLOB_BUDGET = _MAX_STRUCTURE // 4
 _B64 = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
 _STRING = re.compile(rb'"|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|\\|[\x00-\x1f]')
 # Tool schemas are open-ended. Keep identifiers and routing fields exact;
@@ -105,8 +108,17 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
                 data = json.dumps(text[:remaining], ensure_ascii=False)[1:-1].encode("utf-8")
             remaining = max(0, remaining - len(text))
             out.extend(data)
-        elif payload_start is None or len(out) - payload_start < _CHUNK:
+        elif payload_start is None:
             out.extend(data)
+        else:
+            # Nothing reads images from this view, and a message carrying a
+            # dozen of them must not exceed the structure budget.
+            keep = _CHUNK
+            if len(out) > _BLOB_BUDGET and not data.translate(None, _B64):
+                keep = _BLOB_PREFIX
+                data = data[:keep]
+            if len(out) - payload_start < keep:
+                out.extend(data)
 
     while part:
         limit -= len(part)
@@ -177,6 +189,82 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
         part = part[end:] + rest
         limit += len(part) - len(rest)
     return bytes(out)
+
+
+# A transcript this large is verified in pieces: one append must not reread it all.
+CHUNKED_PREFIX_ABOVE = 64 * 1024 * 1024
+PREFIX_CHUNK = 8 * 1024 * 1024
+_CHUNKED = "c1:"
+
+
+class ChunkedDigest:
+    """hashlib-shaped digest that keeps one SHA-256 per PREFIX_CHUNK."""
+    def __init__(self, chunks: tuple[str, ...] = (), tail=None, filled: int = 0):
+        self.chunks, self.filled = chunks, filled
+        self.tail = tail if tail is not None else hashlib.sha256()
+
+    def update(self, data) -> None:
+        view = memoryview(data)
+        while view:
+            piece = view[:PREFIX_CHUNK - self.filled]
+            self.tail.update(piece)
+            self.filled += len(piece)
+            view = view[len(piece):]
+            if self.filled == PREFIX_CHUNK:
+                self.chunks += (self.tail.hexdigest(),)
+                self.tail, self.filled = hashlib.sha256(), 0
+
+    def copy(self) -> "ChunkedDigest":
+        return ChunkedDigest(self.chunks, self.tail.copy(), self.filled)
+
+    def hexdigest(self) -> str:
+        return _CHUNKED + "".join(self.chunks) + (self.tail.hexdigest() if self.filled else "")
+
+
+def new_prefix_digest(size: int):
+    return ChunkedDigest() if size > CHUNKED_PREFIX_ABOVE else hashlib.sha256()
+
+
+def _feed(source: BinaryIO, offset: int, size: int, *digests) -> None:
+    source.seek(offset)
+    while size:
+        chunk = source.read(min(size, 512 * 1024))
+        if not chunk:
+            raise OSError("Claude transcript shortened during index verification")
+        for digest in digests:
+            digest.update(chunk)
+        size -= len(chunk)
+
+
+def verify_prefix(source: BinaryIO, size: int, stored: str, turn: int):
+    """Digest positioned at ``size`` if the indexed bytes still match, else None.
+
+    A large prefix rereads only its partial tail, its last whole chunk (where
+    the CLI rewrites) and one more chunk chosen by ``turn``, so an edit deep
+    inside is found by a later refresh instead of costing a full read each time.
+    """
+    if not stored.startswith(_CHUNKED):
+        if size <= CHUNKED_PREFIX_ABOVE:
+            digest = prefix_digest(source, size)
+            return digest if digest.hexdigest() == stored else None
+        # Saved before chunking: check it whole once and convert on the way.
+        whole, chunked = hashlib.sha256(), ChunkedDigest()
+        _feed(source, 0, size, whole, chunked)
+        return chunked if whole.hexdigest() == stored else None
+    saved = tuple(stored[at:at + 64] for at in range(len(_CHUNKED), len(stored), 64))
+    full, rest = divmod(size, PREFIX_CHUNK)
+    if len(saved) != full + bool(rest):
+        return None
+    for index in {full - 1, turn % full} if full else ():
+        digest = hashlib.sha256()
+        _feed(source, index * PREFIX_CHUNK, PREFIX_CHUNK, digest)
+        if digest.hexdigest() != saved[index]:
+            return None
+    tail = hashlib.sha256()
+    _feed(source, full * PREFIX_CHUNK, rest, tail)
+    if rest and tail.hexdigest() != saved[full]:
+        return None
+    return ChunkedDigest(saved[:full], tail, rest)
 
 
 def prefix_digest(source: BinaryIO, size: int):

@@ -21,6 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal, Mapping
 
@@ -4288,6 +4289,10 @@ def _parse_timestamp(value: Any) -> float | None:
 
 
 _subagent_projection = IncrementalJsonlProjection()
+
+
+def keep_history_scans_in(directory: Path) -> None:
+    _subagent_projection.directory = directory
 
 
 def _new_subagent_projection():

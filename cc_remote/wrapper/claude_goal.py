@@ -7,19 +7,26 @@ transcript the only stable source of truth across wrapper restarts.
 """
 from __future__ import annotations
 
-import json
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk.types import AssistantMessage, SystemMessage, UserMessage
 
+from cc_remote.wrapper.history_scan_cache import IncrementalJsonlProjection
 from cc_remote.wrapper.sanitize import bounded_text
 from cc_remote.wrapper.stream import _bounded_jsonl_lines, transcript_path
 
 _MAX_GOAL_RECORDS = 200_000
 _GOAL_TEXT_MAX = 16 * 1024
 NO_GOAL_EVENT = object()
+# Goal state is re-read after turns; only bytes appended since are parsed.
+_goal_projection = IncrementalJsonlProjection(max_bytes=2 * 1024 * 1024)
+
+
+def keep_goal_scans_in(directory: Path) -> None:
+    _goal_projection.directory = directory
 
 
 def _epoch_seconds(value: Any, default: float) -> float:
@@ -110,6 +117,54 @@ def current_goal(goal: dict[str, Any] | None, now: float | None = None):
     return out
 
 
+def _apply_goal_record(state: dict[str, Any], record: dict[str, Any],
+                       session_id: str, now: float | None) -> None:
+    goal, message_tokens = state["goal"], state["tokens"]
+    attachment = record.get("attachment")
+    if (record.get("type") == "attachment"
+            and isinstance(attachment, dict)
+            and attachment.get("type") == "goal_status"):
+        met = attachment.get("met") is True
+        condition = _safe_text(attachment.get("condition")).strip()
+        stamp = _epoch_seconds(
+            record.get("timestamp"), time.time() if now is None else now)
+        if met:
+            state["goal"] = None
+            message_tokens.clear()
+            return
+        if attachment.get("sentinel") is True or goal is None:
+            if condition:
+                state["goal"] = _new_goal(
+                    session_id, condition, set_at=stamp)
+                message_tokens.clear()
+            return
+        if condition and condition != goal.get("objective"):
+            # Be defensive if a future CLI omits the replacement
+            # sentinel: a changed condition still starts a new goal.
+            state["goal"] = _new_goal(session_id, condition, set_at=stamp)
+            message_tokens.clear()
+            return
+        goal["iterations"] = int(goal.get("iterations", 0)) + 1
+        reason = _safe_text(attachment.get("reason")).strip()
+        if reason:
+            goal["lastReason"] = reason
+        goal["updatedAt"] = stamp
+        return
+
+    if goal is None or record.get("type") != "assistant":
+        return
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return
+    message_id = message.get("id")
+    if not isinstance(message_id, str) or not message_id:
+        return
+    message_tokens[message_id] = max(
+        message_tokens.get(message_id, 0),
+        _usage_tokens(message.get("usage")),
+    )
+
+
 def read_claude_goal(
     session_id: str,
     *,
@@ -126,72 +181,22 @@ def read_claude_goal(
     if not source_path:
         return False, None
 
-    goal: dict[str, Any] | None = None
-    message_tokens: dict[str, int] = {}
-    records = 0
+    def update(state, record, index):
+        if index < _MAX_GOAL_RECORDS:
+            _apply_goal_record(state, record, session_id, now)
+
     try:
-        with open(source_path, encoding="utf-8") as transcript:
-            for line in _bounded_jsonl_lines(transcript):
-                records += 1
-                if records > _MAX_GOAL_RECORDS:
-                    break
-                try:
-                    record = json.loads(line)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(record, dict):
-                    continue
-
-                attachment = record.get("attachment")
-                if (record.get("type") == "attachment"
-                        and isinstance(attachment, dict)
-                        and attachment.get("type") == "goal_status"):
-                    met = attachment.get("met") is True
-                    condition = _safe_text(attachment.get("condition")).strip()
-                    stamp = _epoch_seconds(
-                        record.get("timestamp"), time.time() if now is None else now)
-                    if met:
-                        goal = None
-                        message_tokens.clear()
-                        continue
-                    if attachment.get("sentinel") is True or goal is None:
-                        if condition:
-                            goal = _new_goal(
-                                session_id, condition, set_at=stamp)
-                            message_tokens.clear()
-                        continue
-                    if condition and condition != goal.get("objective"):
-                        # Be defensive if a future CLI omits the replacement
-                        # sentinel: a changed condition still starts a new goal.
-                        goal = _new_goal(session_id, condition, set_at=stamp)
-                        message_tokens.clear()
-                        continue
-                    goal["iterations"] = int(goal.get("iterations", 0)) + 1
-                    reason = _safe_text(attachment.get("reason")).strip()
-                    if reason:
-                        goal["lastReason"] = reason
-                    goal["updatedAt"] = stamp
-                    continue
-
-                if goal is None or record.get("type") != "assistant":
-                    continue
-                message = record.get("message")
-                if not isinstance(message, dict):
-                    continue
-                message_id = message.get("id")
-                if not isinstance(message_id, str) or not message_id:
-                    continue
-                message_tokens[message_id] = max(
-                    message_tokens.get(message_id, 0),
-                    _usage_tokens(message.get("usage")),
-                )
+        state = _goal_projection.read(
+            source_path, lambda: {"goal": None, "tokens": {}}, update,
+            _bounded_jsonl_lines)
     except (OSError, UnicodeError):
         # Preserve an in-memory state when a concurrent transcript replace or
         # transient I/O failure prevents an authoritative refresh.
         return False, None
 
+    goal = state["goal"]
     if goal is not None:
-        goal["tokensUsed"] = sum(message_tokens.values())
+        goal["tokensUsed"] = sum(state["tokens"].values())
     return True, current_goal(goal, now)
 
 

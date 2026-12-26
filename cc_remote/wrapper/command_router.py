@@ -116,7 +116,11 @@ class CommandRouter:
             return await self._target._handle_client_hello(command)
 
         if command_type == "ping":
-            await self._target._emit_focused(Pong(n=command.n))
+            # The client discards it, so it takes no sequence and must not wait
+            # for a session's emit lock behind a slow history or plan read.
+            pong = Pong(n=command.n)
+            pong.sid = self._target.focused_sid
+            await self._target.transport.send(pong)
             return None
 
         if command_type in WORK_MUTATION_COMMANDS:

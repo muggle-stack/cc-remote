@@ -616,13 +616,13 @@ def test_simultaneous_old_and_new_snapshots_verify_each_prefix_once(tmp_path, mo
     old_end = path.stat().st_size
     assert stream.transcript_plan_messages(SID, **opts)
     checks = []
-    original = history_store.prefix_digest
+    original = claude_index.prefix_digest
 
     def trace(file, size):
         checks.append(size)
         return original(file, size)
 
-    monkeypatch.setattr(history_store, "prefix_digest", trace)
+    monkeypatch.setattr(claude_index, "prefix_digest", trace)
     with path.open("a") as out:
         out.write(json.dumps(_receipt("plan")) + "\n")
     assert len(stream.transcript_plan_messages(SID, **opts, snapshot_size=old_end)) == 1
@@ -706,3 +706,15 @@ def test_image_batch_is_atomic_and_prunes_once(tmp_path, monkeypatch):
             "SELECT data FROM history_image_assets ORDER BY image_id"
         )] == [image[-1] for image in images]
     assert pruned == [True]
+
+
+def test_record_with_many_inline_images_stays_within_the_structure_budget(tmp_path):
+    image = {"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "QUJD" * (150 * 1024)}}
+    raw = (json.dumps({"content": [image] * 24, "uuid": "row", "parentUuid": "parent"})
+           + "\n").encode()
+    projected = claude_index.index_line(io.BytesIO(raw), len(raw) + 100)
+    row = json.loads(projected)
+    assert row["parentUuid"] == "parent" and len(row["content"]) == 24
+    assert all(block["source"]["data"].startswith("QUJD") for block in row["content"])
+    assert len(projected) <= claude_index._MAX_STRUCTURE
