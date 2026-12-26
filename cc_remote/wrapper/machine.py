@@ -114,6 +114,9 @@ from cc_remote.wrapper.history_navigation import (
     HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
+from cc_remote.wrapper.footprint import (
+    IdleSelection, memory_is_low, release_free_memory, transcript_stamp,
+)
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
 )
@@ -572,6 +575,19 @@ changed. Continue the same user task from the durable conversation and workspace
 state. Do not repeat work that is already complete. Do not discuss the account
 switch unless it prevents completion.
 </codex_internal_context>"""
+# Idle-process release and allocator trimming share one low-frequency timer.
+_FOOTPRINT_SWEEP_SECONDS = 60.0
+# Short of memory, an unfocused idle child is released after this long instead.
+_LOW_MEMORY_IDLE_SECONDS = 5 * 60.0
+_RETIRED_SEQS_MAX = 4096
+# Timers and monitors die with the Claude process and cannot be restored.
+_PROCESS_BOUND_TOOLS = frozenset({"CronCreate", "ScheduleWakeup", "Monitor"})
+# Session controls a viewer may send to a released session; queries and
+# session switches already resume it on their own.
+_RESUMES_RELEASED_COMMANDS = frozenset({
+    "set_model", "set_effort", "set_auto_compact", "set_perm", "compact_session",
+    "open_btw", "set_goal", "clear_goal",
+})
 _CODEX_DAEMON_UNMARKED_EPOCH = "unmarked"
 _CODEX_DELETE_ANCESTRY_LIMIT = 256
 _CODEX_ARCHIVE_NOFILE_SOFT_LIMIT = 4096
@@ -2463,6 +2479,9 @@ class WrapperMachine:
         # pool key -> (confirmed subprocess exit, cwd). False retains an
         # uncertain close: neither a retry nor a cold resume may assume exit.
         self._released_claude_sessions: dict[str, tuple[asyncio.Future[bool], str]] = {}
+        # Last event sequence of each session that left the pool this lifetime.
+        self._retired_seqs: OrderedDict[str, int] = OrderedDict()
+        self._idle_selections: dict[str, IdleSelection] = {}
         # Side chats are resident, owner-scoped state rather than one-shot UI
         # events. Serialize their catalog mutations with reconnect snapshots so
         # Hello can never publish a half-open or already-closed fork.
@@ -9826,6 +9845,7 @@ class WrapperMachine:
         # `new_session(engine="codex")` command.
         await self.transport.start()
         codex_background_watch = None
+        footprint_task = None
         try:
             if getattr(self.cfg, "dsh_handoff_socket", ""):
                 self._dsh.start()
@@ -9934,10 +9954,14 @@ class WrapperMachine:
             await self._ui_updates.start()
             self._work_schedule_task = asyncio.create_task(
                 self._work_schedule_loop())
+            footprint_task = asyncio.create_task(self._footprint_loop())
             async for cmd in self.transport.incoming():
                 await self._dispatch_incoming_command(cmd)
             await self._command_scheduler.drain()
         finally:
+            if footprint_task is not None:
+                footprint_task.cancel()
+                await asyncio.gather(footprint_task, return_exceptions=True)
             if codex_background_watch is not None:
                 codex_background_watch.cancel()
                 await asyncio.gather(codex_background_watch, return_exceptions=True)
@@ -11439,6 +11463,10 @@ class WrapperMachine:
         return None
 
     async def _emit(self, ctx: SessionContext, msg) -> None:
+        if isinstance(msg, ToolUse) and (
+                msg.tool in _PROCESS_BOUND_TOOLS
+                or (msg.tool == "Bash" and msg.input.get("run_in_background"))):
+            ctx.claude_holds_process_state = True
         try:
             await self._observe_codex_process_clock(ctx, msg)
         except Exception as exc:
@@ -12942,6 +12970,10 @@ class WrapperMachine:
             return error
         if cmd.type == "get_antigravity_quota":
             return await self._antigravity.dispatch(cmd)
+        sid = getattr(cmd, "sid", None)
+        if (cmd.type in _RESUMES_RELEASED_COMMANDS and sid not in self.sessions
+                and sid in self._released_claude_sessions):
+            await self._resume_released_claude_session(sid)
         if self._gemini_controller and self._antigravity.targets(cmd):
             return await self._gemini_controller.dispatch(cmd)
         result = await self._antigravity.dispatch(cmd)
@@ -39840,6 +39872,12 @@ class WrapperMachine:
     async def _detach_idle_session(self, key: str) -> None:
         """Leave the pool first, so no command can reach the departing subprocess."""
         ctx = self.sessions.pop(key)
+        # Viewers keep their cursor. A resumed context that restarted at zero
+        # would have its new events discarded as already seen.
+        self._retired_seqs.pop(key, None)
+        self._retired_seqs[key] = ctx.seq
+        while len(self._retired_seqs) > _RETIRED_SEQS_MAX:
+            self._retired_seqs.popitem(last=False)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
         await ctx.sdk.disconnect()
         if (ctx.engine == "codex" and not ctx.btw and key not in self.sessions
@@ -39878,13 +39916,20 @@ class WrapperMachine:
             return "not_resident"
         if ctx.space != "code" or not self._session_idle(key, ctx):
             return "busy"
+        if not await self._release_claude_process(key, ctx):
+            return "unknown"
+        log.info("released idle session for a local process", key=key)
+        return "released"
+
+    async def _release_claude_process(self, key: str, ctx: SessionContext) -> bool:
+        """Close one idle Claude child; its viewers' next action resumes it."""
         exited = asyncio.get_running_loop().create_future()
         self._released_claude_sessions[key] = (exited, ctx.cwd)
         try:
             await self._detach_idle_session(key)
         except Exception:
-            log.exception("local session release could not confirm native exit", key=key)
-            return "unknown"
+            log.exception("session release could not confirm native exit", key=key)
+            return False
         else:
             exited.set_result(True)
         finally:
@@ -39892,8 +39937,57 @@ class WrapperMachine:
             # Viewer waits use shield so they cannot cancel this shared result.
             if not exited.done():
                 exited.set_result(False)
-        log.info("released idle session for a local process", key=key)
-        return "released"
+        return True
+
+    def _idle_releasable(self, key: str, ctx: SessionContext) -> bool:
+        """A child that costs memory and can be recreated without losing anything."""
+        return (ctx.engine == "claude" and ctx.space == "code" and not ctx.btw
+                and bool(ctx.session_id)
+                and not ctx.claude_holds_process_state
+                # Detaching from a broker or session service frees no process.
+                and not getattr(ctx.sdk, "is_claude_broker", False)
+                and not self.cfg.claude_service_socket
+                and self._session_can_evict(key, ctx))
+
+    async def _release_idle_claude_processes(self, now: float) -> None:
+        ttl = self.cfg.claude_idle_release_minutes * 60
+        if ttl <= 0:
+            return
+        if memory_is_low():
+            ttl = min(ttl, _LOW_MEMORY_IDLE_SECONDS)
+        for key, ctx in list(self.sessions.items()):
+            # Re-read after every await: closing an earlier child takes time.
+            if self.sessions.get(key) is not ctx:
+                continue
+            if not self._idle_releasable(key, ctx):
+                ctx.idle_since = None
+            elif ctx.idle_since is None or ctx.seq != ctx.idle_seq:
+                ctx.idle_since, ctx.idle_seq = now, ctx.seq
+            elif now - ctx.idle_since >= ttl:
+                model = getattr(ctx.sdk, "model", None)
+                effort = getattr(ctx.sdk, "effort", None)
+                if await self._release_claude_process(key, ctx):
+                    self._idle_selections[key] = IdleSelection(
+                        model, effort, await self._claude_stamp(
+                            self._claude_profile_for_ctx(ctx), ctx.session_id, ctx.cwd))
+                    log.info("released idle Claude process", key=key)
+
+    async def _claude_stamp(
+        self, profile: ClaudeProfile, session_id: str, cwd: Optional[str],
+    ) -> tuple[int, int] | None:
+        return await asyncio.to_thread(lambda: transcript_stamp(
+            self._claude_transcript_path(profile, session_id, directory=cwd)))
+
+    async def _footprint_loop(self) -> None:
+        while True:
+            await asyncio.sleep(_FOOTPRINT_SWEEP_SECONDS)
+            try:
+                await self._release_idle_claude_processes(time.monotonic())
+                await asyncio.to_thread(release_free_memory)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("footprint maintenance failed")
 
     async def _resume_released_claude_session(self, sid: str) -> Optional[SessionContext]:
         """Resume a released session for its viewer, as a message delivery would."""
@@ -40319,6 +40413,13 @@ class WrapperMachine:
             saved_controls = await self._load_claude_session_controls(
                 wire_resume_id)
             saved_claude_controls = saved_controls
+            if (kept := self._idle_selections.get(wire_resume_id)) is not None:
+                # An idle release is invisible to the user, so a choice no turn
+                # has recorded yet survives it, unless someone else wrote since.
+                if kept.transcript == await self._claude_stamp(
+                        claude_profile, resume_id, target_cwd):
+                    model = model or kept.model
+                    effort = effort or kept.effort
             if space == "code":
                 if model is None:
                     try:
@@ -40749,6 +40850,10 @@ class WrapperMachine:
                 and resume_id is None
             ),
         )
+        self._idle_selections.pop(wire_resume_id or "", None)
+        if retired_seq := self._retired_seqs.get(wire_resume_id or ""):
+            ctx.seq = retired_seq
+            ctx.buffer.resume_after(retired_seq)
         # Per-ctx MCP ask server is Claude-only (the cc-remote-ask tools). Codex
         # handles approvals through its own app-server protocol, so skip it.
         if engine != "codex" and broker_handle is None:
@@ -41192,7 +41297,10 @@ class WrapperMachine:
                     and self._claude_profiles_explicit else {}
                 ),
             )
-        if preload_history or service_attached or broker_handle is not None:
+        # Past a retired sequence, preloaded rows would be numbered as new and
+        # reach a reconnecting browser twice; it reads them with GetHistory.
+        if (preload_history or service_attached
+                or broker_handle is not None) and not retired_seq:
             await self._load_history(ctx, resume_id)
         if bootstrap:
             ctx.announced_perm = _session_permission_mode(ctx)

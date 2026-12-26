@@ -242,6 +242,10 @@ def _build_venv(
         ],
         environment=environment,
     )
+    # A persistent uv cache would keep a copy of every wheel installed here.
+    cache = stage / ".uv-cache"
+    if not environment.get("UV_CACHE_DIR") and not environment.get("UV_OFFLINE"):
+        environment["UV_CACHE_DIR"] = str(cache)
     _run_checked(
         [
             *uv,
@@ -257,6 +261,8 @@ def _build_venv(
         ],
         environment=environment,
     )
+    if cache.is_dir():
+        shutil.rmtree(cache)
     return uv_pin
 
 
@@ -509,6 +515,11 @@ def prepare_stage(
             venv=validation_stage_venv,
         )
         if created_venv:
+            _run_checked(
+                [str(validation_python), "-I", "-B",
+                 str(Path(__file__).with_name("slim_release.py")), "trim", str(stage)],
+                environment=environment,
+            )
             _normalize_venv_permissions(venv)
         payload: dict[str, object] = {
             "schema": MANIFEST_SCHEMA,

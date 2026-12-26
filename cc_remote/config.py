@@ -408,6 +408,11 @@ class WrapperConfig:
     # idle one (client keeps its cached history; viewing stays instant). Raised
     # from 4 so browsing many sessions doesn't thrash-respawn. Tune via env.
     max_concurrent_sessions: int = field(default_factory=lambda: _int("MAX_CONCURRENT_SESSIONS", 20))
+    # Opt-in: an unfocused Claude session idle this long gives up its child
+    # process and resumes on the next message. State living only in that process
+    # (session permission grants, stateful MCP servers) does not come back.
+    claude_idle_release_minutes: int = field(
+        default_factory=lambda: _int("CLAUDE_IDLE_RELEASE_MINUTES", 0))
     state_dir: Path = field(default_factory=lambda: Path(_env("CC_REMOTE_STATE_DIR", str(Path.home() / ".cc-remote"))))
     # Work uses native engine sessions, but gives them private provider-scoped
     # working directories and a cc-remote metadata registry.
@@ -784,6 +789,8 @@ def validate_wrapper_config(cfg: WrapperConfig) -> None:
         errors.append("WRAPPER_SEND_QUEUE_BYTES must be at least WS_MAX_SIZE_BYTES")
     if not (1 <= cfg.max_concurrent_sessions <= 64):
         errors.append("MAX_CONCURRENT_SESSIONS must be between 1 and 64")
+    if not (0 <= cfg.claude_idle_release_minutes <= 10_080):
+        errors.append("CLAUDE_IDLE_RELEASE_MINUTES must be between 0 and 10080")
     if not (4 <= cfg.ring_max_events <= 1_000_000):
         errors.append("RING_MAX_EVENTS must be between 4 and 1000000")
     if not (cfg.ws_max_size_bytes <= cfg.ring_max_bytes <= 1024 * 1024 * 1024):

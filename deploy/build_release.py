@@ -57,6 +57,7 @@ _RELAY_DEPLOY = (
     "release_manifest.py",
     "setup-vps.sh",
     "setup_transaction.sh",
+    "slim_release.py",
     "validate_protocol_bundle.py",
 )
 _WRAPPER_DEPLOY = (
@@ -94,6 +95,7 @@ _WRAPPER_DEPLOY = (
     "dsh_profiles.cjs",
     "claude_service_upgrade.py",
     "prepare_wrapper_stage.py",
+    "slim_release.py",
     "python-version.txt",
     "release_manifest.py",
     "validate_protocol_bundle.py",
