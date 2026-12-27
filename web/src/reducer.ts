@@ -49,7 +49,7 @@ import {
 } from "./runtime-drain";
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
-  mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
+  mergeAuthoritativeTurnDetail, mergeCompactionSummary, mergeDetailWithLiveTail, mergeInitialHistory,
   reconcileCodexModerationReplay, reconcileCodexToolReplay, restoreCodexReplayCache,
   reconcileSteeredToolReplay, revalidateClosedDetail,
   restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
@@ -7267,13 +7267,17 @@ function reduceEvent(
             parent_id: e.parent_id, title: e.title, done: false };
           appendLiveBlock(owner, block);
         }
+        const enrichCompaction = e.kind === "compaction" && e.status === "succeeded"
+          && block.processKind === "compaction" && block.status === "succeeded"
+          && block.turn_id === e.turn_id;
         block.processKind = e.kind;
         block.phase = e.phase;
         block.status = e.status;
         block.turn_id = e.turn_id ?? block.turn_id;
         block.parent_id = e.parent_id ?? block.parent_id;
         block.title = e.title || block.title;
-        if (e.summary != null) block.summary = e.summary;
+        if (e.summary != null) block.summary = enrichCompaction
+          ? mergeCompactionSummary(block.summary, e.summary) : e.summary;
         if (e.detail != null) block.detail = e.detail;
         if (e.input != null && !compactStart) block.input = e.input;
         if (e.output != null) block.output = e.output;

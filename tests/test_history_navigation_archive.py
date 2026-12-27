@@ -243,6 +243,30 @@ async def test_native_archive_public_summary_follows_its_own_steer(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("work_first", [True, False])
+async def test_navigation_receipt_uses_native_opener_even_when_filtered(tmp_path, work_first):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    work = {"type": "commandExecution", "id": "hidden"}
+    output = {"type": "functionCallOutput", "id": "callback", "namespace": "cc_remote_tasks",
+              "name": "task_result", "output": json.dumps({
+                  "task_id": "01a278b6-dccb-7850-85bc-b71422c5af79", "state": "completed"})}
+    _write_native_history(rollout, [
+        *([work, output] if work_first else [output, work]),
+        {"id": "answer-b", "type": "agentMessage", "text": "Result", "phase": "final_answer"},
+    ])
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as conn, conn:
+        conn.execute("UPDATE thread_turns SET first_user_item_id=NULL")
+    reader = CodexOfficialHistory(tool_result_max=1024)
+    try:
+        turn, = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+        assert not turn.prompt
+        assert turn.blocks[0]["input"] == {"task_origin": "in_turn" if work_first else "callback"}
+    finally:
+        await reader.close()
+
+
+@pytest.mark.asyncio
 async def test_native_archive_keeps_task_receipts_between_complete_answers(tmp_path):
     rollout = tmp_path / "session.jsonl"
     rollout.write_bytes(b"{}\n")

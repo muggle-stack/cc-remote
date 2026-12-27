@@ -7668,6 +7668,47 @@ for (const style of ["grouped", "classic"] as const) {
   });
 }
 
+for (const mode of ["resumed", "single"]) test(`Codex Goal keeps one disclosure on expansion (${mode})`, async ({ page }) => {
+  const sid = "layout-parent", id = "goal-resume";
+  const forkPointId = mode === "resumed" ? "goal-next" : id;
+  const receipt = { kind: "process", item_id: "result", processKind: "task", phase: "end",
+    turn_id: mode === "resumed" ? id : undefined,
+    done: true, status: "succeeded", server: "cc_remote_tasks", tool: "task_result",
+    title: "验证返回", input: { task_origin: "in_turn" } } as const;
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [
+    { id, prompt: "", forkPointId, done: true, detailLoaded: false, processDetailState: "present",
+      detailEventCount: 1, detailReasons: ["process"], blocks: [receipt,
+        { kind: "text", channel: "final", message_id: "answer", text: "验证结束。", done: true }] },
+  ] });
+  await page.goto("/");
+  const turn = page.locator('[data-turn-id="goal-resume"]');
+  const head = turn.locator(".turn-process-head");
+  const requests = () => relay.commands.filter(c => c.type === "get_turn_detail" && c.turn_id === id);
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".background-followup")).toHaveCount(0);
+  await head.click();
+  await expect.poll(() => requests().length).toBe(1);
+  const event = { v: PROTOCOL_VERSION, sid, ts: 2, turn_id: id };
+  relay.emit({ type: "turn_detail", sid, session_id: sid, turn_id: id, revision: String(requests()[0].revision),
+    authoritative: true, events: [
+      { ...event, type: "user_msg", msg_id: id, prompt: "" },
+      { ...event, type: "assistant_msg_start", message_id: "comment", channel: "commentary" },
+      { ...event, type: "delta", message_id: "comment", channel: "commentary", text: "我先核对报告。" },
+      { ...event, type: "assistant_msg_end", message_id: "comment", channel: "commentary" },
+      { ...event, type: "process", kind: "command", phase: "end", item_id: "work", title: "核对",
+        command: "cat report", status: "succeeded" },
+      { ...receipt, ...event, type: "process", kind: "task" },
+      { ...event, type: "turn_end", turn_id: forkPointId, result: { subtype: "success", duration_ms: 2000, is_error: false } },
+    ] });
+  await expect(turn).toContainText("我先核对报告。");
+  await expect(head).toHaveCount(1);
+  await expect(head).toHaveAttribute("aria-expanded", "true");
+  await expect(turn.locator(".background-followup")).toHaveCount(0);
+  await head.click();
+  await expect(turn).not.toContainText("我先核对报告。");
+  await expect(turn).toContainText("验证结束。");
+});
+
 test("Codex public summary is fetched on expansion and stays separate from the answer", async ({ page }) => {
   const sid = "layout-parent", id = "summary-history";
   const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [
@@ -10215,7 +10256,10 @@ test("Claude overlapping return links recover from legacy live order across refr
   const check = async () => {
     await expect(followups).toHaveCount(2);
     for (const [index, id] of ["A", "B"].entries()) {
-      await expect(followups.nth(index).locator(".agent-return-link")).toHaveText(`代理返回 · 检查 ${id}`);
+      // Both replies exist before the history frame moves the second link.
+      const links = followups.nth(index).locator(".agent-return-link");
+      await expect(links).toHaveCount(1);
+      await expect(links).toHaveText(`代理返回 · 检查 ${id}`);
       await expect(followups.nth(index)).toContainText(`检查 ${id} 的回复。`);
     }
   };
@@ -10317,11 +10361,11 @@ async function seekEarlierAgentPage(panel: Locator, touch = false) {
   } else await body.dispatchEvent("wheel", { deltaY: -120 });
 }
 
-for (const [engine, summary] of [
-  ["claude", "自动压缩 · 367,604 → 8,202 tokens"],
-  ["codex", "输入 243,583 → 压缩后约 97,261 tokens"],
-  ["dsh", "自动压缩 · 覆盖约 123,456 tokens"],
-  ["antigravity", "请求输入 516,916 → 38,313 tokens"],
+for (const [engine, summary, short] of [
+  ["claude", "自动压缩 · 367,604 → 8,202 tokens", "367,604 → 8,202"],
+  ["codex", "自动压缩 · 输入 245,120 → 压缩后约 98,003 tokens", "245,120 → 98,003"],
+  ["dsh", "自动压缩 · 覆盖约 123,456 tokens", "覆盖约 123,456"],
+  ["antigravity", "请求输入 516,916 → 38,313 tokens", "516,916 → 38,313"],
 ] as const) {
   test(`${engine} shows compaction usage inline on the same process row`, async ({ page }) => {
     const relay = await mockRightPanelRelay(page, { engine, parentState: "running" });
@@ -10333,16 +10377,52 @@ for (const [engine, summary] of [
       title: "压缩上下文" } as const;
     const row = page.locator(".thread .dsh-process-row").filter({ hasText: "压缩上下文" });
     if (engine !== "antigravity") {
-      relay.emit({ ...event, phase: "start", status: "running" });
-      await expect(row).toBeVisible();
+      relay.emit({ ...event, phase: "start", status: "running", summary: "过渡信息" });
+      await expect(row).toHaveText("压缩上下文");
+      await expect(row.locator(".status-shimmer.is-active")).toHaveCount(1);
+      await expect(row.locator("summary")).toHaveCount(0);
     }
     relay.emit({ ...event, phase: "end", status: "succeeded", summary,
-      ...(engine === "claude" ? { duration_ms: 2500 } : {}) });
+      ...(engine !== "antigravity" ? { duration_ms: 70865 } : {}) });
     await expect(row).toHaveCount(1);
     const label = row.locator(".dsh-row-summary");
-    await expect(label).toHaveText(summary);
     await expect(label).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    if (engine === "codex") {
+      await page.setViewportSize({ width: 320, height: 690 });
+      await expect(label).toHaveText(short, { useInnerText: true });
+      expect(await label.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(24);
+    }
+    // Fit the actual reading column, including narrow drawers on wide screens.
+    await label.evaluate(el => { el.style.maxWidth = "160px"; });
+    await expect(label).toHaveText(short, { useInnerText: true });
+    await expect(label).toHaveAttribute("title", summary);
     expect(await label.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await label.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(24);
+    await expect(row.locator(".status-shimmer.is-active")).toHaveCount(0);
+    if (engine === "antigravity") {
+      await expect(row.locator("summary")).toHaveCount(0);
+    } else {
+      await row.locator("summary").click();
+      await expect(row.locator(".tool-meta")).toHaveText("1m 11s");
+      await expect(row.locator(".compaction-description")).toBeVisible();
+      await expect(row.locator(".compaction-description")).toHaveText(summary);
+      await row.locator("summary").click();
+      await expect(row.locator(".tool-meta")).toHaveCount(0);
+    }
+    await page.setViewportSize({ width: 900, height: 720 });
+    await label.evaluate(el => el.style.removeProperty("max-width"));
+    await expect(label).toHaveText(summary, { useInnerText: true });
+    if (engine !== "antigravity") {
+      await row.locator("summary").click();
+      await expect(row.locator(".compaction-description")).toBeHidden();
+      await row.locator("summary").click();
+    }
+    relay.emit({ ...event, item_id: "failed", phase: "end", status: "failed",
+      summary: "写入失败", detail: "写入失败", duration_ms: 2500 });
+    const failure = row.filter({ hasText: "写入失败" });
+    await failure.locator("summary").click();
+    expect((await failure.innerText()).split("写入失败")).toHaveLength(2);
   });
 }
 

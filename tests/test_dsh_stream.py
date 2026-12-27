@@ -344,9 +344,21 @@ def test_compaction_reports_only_the_replaced_span(turn, command, mode):
     end, = record(p, "compaction/end", data)
     assert start.item_id == end.item_id and start.turn_id == end.turn_id == p.owner
     assert start.phase == "start" and end.phase == "end"
+    assert start.summary is None and start.duration_ms is None
+    assert end.duration_ms == 3000
     assert end.summary == f"{mode} · 覆盖约 123,456 tokens"
     assert "private" not in end.model_dump_json()
-    assert record(p, "compaction/end", data)[0].summary == mode
+    again, = record(p, "compaction/end", data)
+    assert again.summary == mode and again.duration_ms is None
+
+
+@pytest.mark.parametrize(("key", "clock"), [("other", 2100), ("c", 1200), ("c", True), ("c", None)])
+def test_compaction_rejects_other_spans_and_invalid_clocks(key, clock):
+    p = DshProjection()
+    user(p, "prompt")
+    record(p, "compaction/start", {"compactionId": "c", "turn": 1}, time=2000)
+    end, = record(p, "compaction/end", {"compactionId": key, "turn": 1}, time=clock)
+    assert end.duration_ms is None
 
 
 def test_compaction_does_not_borrow_a_count_or_hide_an_error():

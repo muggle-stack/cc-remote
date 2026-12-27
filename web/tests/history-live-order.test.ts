@@ -293,7 +293,7 @@ assert.equal(
 );
 
 const compactionNativeId = "repeated-compaction-native-turn";
-const compaction = (item_id: string): Block => ({
+const compaction = (item_id: string): Extract<Block, { kind: "process" }> => ({
   kind: "process", item_id, processKind: "compaction", phase: "end",
   status: "succeeded", turn_id: compactionNativeId,
   title: "压缩上下文", done: true,
@@ -305,6 +305,18 @@ for (const preferDetail of [true, false]) {
   assert.equal(complete.kind === "process" && complete.summary, usageRow.summary);
   const [fallback] = mergeDetailWithLiveTail([compaction("compact")], [resetRow], preferDetail);
   assert.equal(fallback.kind === "process" && fallback.summary, resetRow.summary);
+  const manual = { ...resetRow, summary: "手动压缩", duration_ms: 70865 };
+  for (const [history, live] of [[manual, usageRow], [usageRow, manual], [resetRow, usageRow]]) {
+    const [row] = mergeDetailWithLiveTail([history], [live], preferDetail);
+    assert.ok(row.kind === "process");
+    assert.equal(row.summary, history === resetRow ? usageRow.summary : "手动压缩 · " + usageRow.summary);
+    assert.equal(row.duration_ms, history === resetRow ? undefined : 70865);
+  }
+  const [foreign] = mergeDetailWithLiveTail([manual], [compaction("unrelated")], preferDetail);
+  assert.ok(foreign.kind === "process");
+  assert.equal(foreign.summary, preferDetail ? manual.summary : undefined);
+  assert.equal(foreign.duration_ms, preferDetail ? manual.duration_ms : undefined,
+    "occurrence-only matching cannot transfer manual mode or timing");
 }
 const compactionOwner: Turn = {
   id: "source-compaction-owner", forkPointId: compactionNativeId,

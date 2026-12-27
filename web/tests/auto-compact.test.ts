@@ -700,6 +700,15 @@ try {
   const end = { ...start, item_id: "native-boundary", phase: "end", status: "succeeded",
     summary: "手动压缩 · 600,000 → 8,000 tokens", duration_ms: 20_000,
     input: { compaction_started_id: "compact-status" } };
+  // A detail response can finish the live placeholder before the final
+  // native id is bound. The late receipt must keep the full reading.
+  let late = reduce(compactState, compactEvent({ ...end, item_id: "compact-status", input: undefined }));
+  late = reduce(late, compactEvent({ ...end, summary: "手动压缩", duration_ms: null }));
+  const bound = late.runtimes["compact-session"].turns[0].blocks;
+  assert.equal(bound.length, 1);
+  assert.equal(bound[0].item_id, end.item_id);
+  assert.equal(bound[0].summary, end.summary);
+  assert.equal(bound[0].duration_ms, 20_000);
   compactState = reduce(compactState, compactEvent(end));
   compactState = reduce(compactState, compactEvent(end));
   assert.equal(compactState.runtimes["compact-session"].turns.length, 1);

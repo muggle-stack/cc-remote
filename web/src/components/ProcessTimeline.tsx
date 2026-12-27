@@ -79,6 +79,35 @@ function durationLabel(ms: number): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
+// Only shorten known token readings. A single count is never a before/after pair.
+function shortCompactionUsage(summary: string) {
+  const usage = summary.replace(/^(?:自动|手动)压缩 · /, "");
+  const pair = /^(?:请求输入 |输入 )?(\d[\d,]*) → (?:压缩后约 )?(\d[\d,]*) tokens$/.exec(usage);
+  if (pair) return `${pair[1]} → ${pair[2]}`;
+  return /^((?:覆盖约|压缩后约|压缩输入|压缩后请求输入) \d[\d,]*) tokens$/.exec(usage)?.[1];
+}
+
+function CompactionUsage({ full, short }: { full: string; short: string }) {
+  const box = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const area = box.current!;
+    const text = area.firstElementChild!;
+    // Keep the full reading measurable even while abbreviated. Changing the
+    // visible text cannot change the width used for the next fit decision.
+    const fit = () => area.toggleAttribute("data-short", text.scrollWidth > area.clientWidth);
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(area);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [full]);
+  return <span className="dsh-row-summary compaction-usage" title={full}>
+    <span className="compaction-reading" ref={box}>
+      <span>{full}</span><span aria-label={full}>{short}</span>
+    </span>
+  </span>;
+}
+
 function statusIcon({ status, done, background, processKind }: ProcessBlock) {
   if (!done && (status === "running" || status === "pending" || status === "unknown")) {
     return <span className="process-spin" />;
@@ -457,6 +486,27 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   onOpenAgent?: (runId: string, title?: string) => void;
 }) {
   const compact = supportsProcessStyle(groupedEngine);
+  if (groupedEngine && block.processKind === "compaction" && block.phase !== "snapshot") {
+    // Keep the running row stable. Internal correlation IDs never form a body.
+    const busy = block.status === "running" || block.status === "pending";
+    const summary = busy ? undefined : block.summary?.trim() || block.detail?.trim();
+    const short = block.status === "succeeded" && summary && shortCompactionUsage(summary);
+    const label = <>
+      <DshActivityLabel icon="simplify" title={block.title} status={block.status}
+        summary={short ? undefined : summary} showChevron={false} />
+      {short && summary && <CompactionUsage full={summary} short={short} />}
+    </>;
+    const className = "dsh-process-row dsh-compaction";
+    if (busy || block.duration_ms == null) return <div className={className}>{label}</div>;
+    return <ProcessDisclosure className={className} summary={label} unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
+      <div className="dsh-row-body">
+        {short && <span className="compaction-description">{summary}</span>}
+        <div className="tool-meta">{durationLabel(block.duration_ms)}</div>
+      </div>
+    </ProcessDisclosure>;
+  }
   if (groupedEngine === "codex" && isCodexTaskReceipt(block)) {
     // Task callbacks contain a status label and plain output, not command parameters.
     const timeout = block.status === "failed" && block.summary === "任务超时";
@@ -538,6 +588,8 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   }
   const displayInput = { ...block.input };
   if (block.processKind === "agent") delete displayInput.agent_run_id;
+  if (block.processKind === "task") delete displayInput.task_origin;
+  if (block.processKind === "compaction") delete displayInput.compaction_started_id;
   const imageView = block.tool?.toLowerCase().replaceAll("_", "") === "viewimage";
   const imagePath = imageView
     ? filePathsFromInput(block.input)[0] ?? ""

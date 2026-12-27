@@ -354,7 +354,7 @@ from cc_remote.wrapper.codex_permissions import codex_permission_profiles
 from cc_remote.wrapper.codex_delegation import is_codex_delegation_output
 from cc_remote.wrapper.codex_tasks import TASK_ITEM_PREFIX
 from cc_remote.wrapper.codex_stream import (
-    CodexHistoryImageView, CodexHistoryNativeWitness,
+    CodexCompactionReading, CodexHistoryImageView, CodexHistoryNativeWitness,
     CodexHistoryProcessPageWitness, CodexLiveUserMessage,
     CodexStreamTranslator,
     MIN_PROCESS_DURATION_MS,
@@ -362,7 +362,7 @@ from cc_remote.wrapper.codex_stream import (
     codex_cold_turn_start,
     codex_live_user_message,
     codex_rollout_task_bindings,
-    codex_history_image_views, codex_session_id, is_turn_terminal,
+    codex_history_image_views, codex_session_id, is_turn_terminal, recent_codex_compaction,
     codex_generated_image_ref,
     codex_history_boundary_process_start, codex_history_boundary_user,
     codex_history_turn_user,
@@ -1810,7 +1810,12 @@ def _apply_codex_process_witness(
         # compact receipt before its own answer without fetching heavy detail.
         blocks = turn.get("blocks", [])
         for _offset, anchor, receipt in process.task_receipts:
-            if len(blocks) >= 32 or any(block.get("item_id") == receipt["item_id"] for block in blocks):
+            existing = next((block for block in blocks if block.get("item_id") == receipt["item_id"]), None)
+            if existing is not None:
+                if receipt.get("input") and existing.get("tool") == "task_result":
+                    existing["input"] = {**(existing.get("input") or {}), **receipt["input"]}
+                continue
+            if len(blocks) >= 32:
                 continue
             position = next((index for index, block in enumerate(blocks)
                              if block.get("message_id") == anchor), None) if anchor else len(blocks)
@@ -2476,7 +2481,7 @@ class WrapperMachine:
             tuple[
                 HistorySourceFingerprint,
                 tuple[CodexHistoryImageView, ...],
-                dict[str, str],
+                dict[str, CodexCompactionReading],
             ],
         ] = OrderedDict()
         # Goal metadata may be appended just after an official summary page is
@@ -11504,7 +11509,34 @@ class WrapperMachine:
                     return TurnFileChanges(turn_id=turn_id, changes=summary)
         return None
 
+    async def _complete_codex_compaction(self, ctx: SessionContext, msg: ProcessEvent) -> None:
+        sid = self._ctx_wire_sid(ctx)
+        if not sid or not msg.turn_id:
+            return
+
+        def read():
+            path = self._codex_rollout_for_wire(sid)
+            if path:
+                return recent_codex_compaction(path, self._codex_target(sid)[1], msg.turn_id, msg.item_id)
+
+        # A missing or not-yet-flushed rollout must not stall the live turn.
+        try:
+            async with asyncio.timeout(0.25):
+                reading = await self._history_scheduler.run(
+                    "codex", sid, lambda: asyncio.to_thread(read), background=True, wait=False)
+            if reading and reading.status == "succeeded":
+                msg.summary = reading.summary(msg.summary)
+                if reading.duration_ms is not None:
+                    msg.duration_ms = reading.duration_ms
+        except (HistoryReadBusy, TimeoutError, OSError, ValueError):
+            pass
+        except Exception as exc:
+            log.warning("Codex compaction metadata unavailable", error_type=type(exc).__name__)
+
     async def _emit(self, ctx: SessionContext, msg) -> None:
+        if (isinstance(msg, ProcessEvent) and msg.kind == "compaction" and ctx.engine == "codex"
+                and msg.phase == "end" and msg.status == "succeeded"):
+            await self._complete_codex_compaction(ctx, msg)
         try:
             await self._observe_codex_process_clock(ctx, msg)
         except Exception as exc:
@@ -19260,7 +19292,7 @@ class WrapperMachine:
             cached = self._codex_history_image_views.get(cache_key)
             views: tuple[CodexHistoryImageView, ...] | None = None
             parsed = False
-            compactions: dict[str, str] = {}
+            compactions: dict[str, CodexCompactionReading] = {}
             if cached is not None:
                 cached_source, cached_views, cached_compactions = cached
                 # Appends can contain a new image in this same active segment.
@@ -19329,9 +19361,10 @@ class WrapperMachine:
                 for row in merged:
                     if (row.get("type") == "process" and row.get("kind") == "compaction"
                             and row.get("turn_id") == native_turn_id and row.get("status") == "succeeded"
-                            and row.get("summary") in (None, "", "手动压缩")
-                            and (usage := compactions.get(row.get("item_id")))):
-                        row["summary"] = " · ".join(filter(None, (row.get("summary"), usage)))
+                            and (usage := compactions.get(row.get("item_id"))) and usage.status == "succeeded"):
+                        row["summary"] = usage.summary(row.get("summary"))
+                        if usage.duration_ms is not None:
+                            row["duration_ms"] = usage.duration_ms
             if self._history_index is None:
                 return merged
             views_to_store = list(views)

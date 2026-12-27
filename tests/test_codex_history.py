@@ -3028,7 +3028,7 @@ def test_detail_prefers_items_list_and_preserves_rich_official_items():
         assert method == "thread/items/list"
         return {
             "data": [
-                {"turnId": "native-1", "item": item}
+                {"turnId": "native-1", "item": item, "startedAtMs": 1000, "completedAtMs": 71865}
                 for item in full_items
             ],
             "nextCursor": None,
@@ -3050,6 +3050,7 @@ def test_detail_prefers_items_list_and_preserves_rich_official_items():
         assert any(
             event.get("item_id") == "compact-1"
             and event.get("kind") == "compaction"
+            and event["duration_ms"] == 70865 and event["summary"] == "自动压缩"
             for event in events
         )
         assert any(

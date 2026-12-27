@@ -45,14 +45,22 @@ export function anchorClaudeReturnReceipts(blocks: readonly Block[]): Block[] {
   });
 }
 
+export function taskOrigin(block: ProcessBlock) {
+  const origin = block.input?.task_origin;
+  return block.server === "cc_remote_tasks" && block.tool === "task_result"
+    && (origin === "in_turn" || origin === "callback") ? origin : undefined;
+}
+
 /** Return attribution is narrative metadata; child output remains in detail. */
 export function compactReturnReceipt(block: ProcessBlock): ProcessBlock {
+  const origin = taskOrigin(block);
   return {
     kind: "process", item_id: block.item_id, processKind: block.processKind,
     phase: block.phase, status: block.status, done: block.done,
     title: block.title.slice(0, 4096), summary: block.summary?.slice(0, 4096),
     server: block.server, tool: block.tool, turn_id: block.turn_id,
-    parent_id: block.parent_id, input: { agent_run_id: returnRunId(block) ?? null },
+    parent_id: block.parent_id,
+    input: origin ? { task_origin: origin } : { agent_run_id: returnRunId(block) ?? null },
     background: block.background, startedTs: block.startedTs,
     updatedTs: block.updatedTs, terminalTs: block.terminalTs,
     liveOrder: block.liveOrder,

@@ -412,6 +412,7 @@ class _HistoryProcessAccumulator:
     file_change_offsets: set[int] = field(default_factory=set)
     file_changes_truncated: bool = False
     task_receipts: dict[int, tuple[str | None, dict]] = field(default_factory=dict)
+    task_origin: str | None = None
     next_answer_id: str | None = None
     next_answer_unknown: bool = False
 
@@ -421,7 +422,12 @@ class _HistoryProcessAccumulator:
         # tools. Never infer order from equal clocks or assistant prose.
         header = line[:1024]
         answer_hint = b'"message"' in header and b'"assistant"' in header
-        if b'"response_item"' not in header or not (b'"cc_remote_tasks"' in header or answer_hint):
+        # The scan runs backwards. An earlier native work item can prove that
+        # the callback joined an existing turn even when the summary omits it.
+        check_opener = self.task_origin == "callback" and (
+            b'"response_item"' in header or b'"event_msg"' in header)
+        if not check_opener and not (b'"response_item"' in header
+                                     and (b'"cc_remote_tasks"' in header or answer_hint)):
             return
         if len(line) > _MAX_HISTORY_REVERSE_RECORD_BYTES:
             self.next_answer_unknown |= answer_hint
@@ -431,10 +437,14 @@ class _HistoryProcessAccumulator:
         except (ValueError, TypeError):
             self.next_answer_unknown |= answer_hint
             return
-        if not isinstance(row, dict) or row.get("type") != "response_item":
+        if not isinstance(row, dict):
             return
         payload = row.get("payload")
         if not isinstance(payload, dict):
+            return
+        if check_opener and _rollout_work_item(row.get("type"), payload):
+            self.task_origin = "in_turn"
+        if row.get("type") != "response_item":
             return
         if payload.get("type") == "message" and payload.get("role") == "assistant":
             if _assistant_channel(payload.get("phase")) != "commentary":
@@ -442,8 +452,7 @@ class _HistoryProcessAccumulator:
                 self.next_answer_id = key if isinstance(key, str) and _SAFE_WIRE_ID.fullmatch(key) else None
                 self.next_answer_unknown = self.next_answer_id is None
             return
-        if (payload.get("type") != "function_call_output" or len(self.task_receipts) >= 16
-                or self.next_answer_unknown):
+        if payload.get("type") != "function_call_output":
             return
         key = payload.get("id")
         if not isinstance(key, str) or not _SAFE_WIRE_ID.fullmatch(key):
@@ -451,6 +460,9 @@ class _HistoryProcessAccumulator:
         receipt = task_receipt_event(
             payload, item_id=key, turn_id=None, detail_limit=0)
         if receipt is None:
+            return
+        self.task_origin = "callback"
+        if len(self.task_receipts) >= 16 or self.next_answer_unknown:
             return
         stamp = _history_record_timestamp(line)
         block = {
@@ -511,7 +523,12 @@ class _HistoryProcessAccumulator:
             if stamp_ms is not None:
                 self.observe(stamp_ms)
 
-    def take(self) -> CodexHistoryProcessWitness | None:
+    def clear_receipt_context(self) -> None:
+        self.task_origin = None
+        self.next_answer_id = None
+        self.next_answer_unknown = False
+
+    def take(self, *, pending_continuation: bool = False) -> CodexHistoryProcessWitness | None:
         witness = self.snapshot()
         self.present = False
         self.started_ms = None
@@ -520,8 +537,11 @@ class _HistoryProcessAccumulator:
         self.file_change_offsets.clear()
         self.file_changes_truncated = False
         self.task_receipts.clear()
-        self.next_answer_id = None
-        self.next_answer_unknown = False
+        # A second task_started can continue one open reply. Look for its
+        # original opener and retain the next answer across the provisional
+        # boundary, without carrying any receipt bodies into the older task.
+        if not pending_continuation:
+            self.clear_receipt_context()
         return witness
 
     def snapshot(self) -> CodexHistoryProcessWitness | None:
@@ -533,8 +553,10 @@ class _HistoryProcessAccumulator:
             generated_images=self.generated_images,
             file_change_offsets=tuple(sorted(self.file_change_offsets)),
             file_changes_truncated=self.file_changes_truncated,
-            task_receipts=tuple((offset, anchor, block) for offset, (anchor, block)
-                                in sorted(self.task_receipts.items())),
+            task_receipts=tuple(
+                (offset, anchor, {**block, "input": {"task_origin": self.task_origin}}
+                 if self.task_origin else block)
+                for offset, (anchor, block) in sorted(self.task_receipts.items())),
         )
 
 
@@ -936,6 +958,19 @@ def _history_generated_image_record(line: bytes) -> bool:
             and re.search(rb'"kind"\s*:\s*"image_gen\.generation"', header)
         )
     )
+
+
+def _rollout_work_item(kind: str | None, payload: dict) -> bool:
+    item = payload.get("type")
+    if not isinstance(item, str):
+        return False
+    if kind == "event_msg":
+        return item in _HISTORY_VISIBLE_PROCESS_EVENT_TYPES or item in (
+            "agent_message", "agent_reasoning", "user_message")
+    return kind == "response_item" and (
+        item == "reasoning" or (item == "message" and payload.get("role") == "assistant")
+        or (item in _HISTORY_VISIBLE_PROCESS_RESPONSE_TYPES
+            and item not in ("function_call_output", "functionCallOutput")))
 
 
 def _history_visible_process_stamp(line: bytes) -> tuple[bool, int | None]:
@@ -1398,7 +1433,7 @@ def _history_boundary_records(
                 # this task. This is the persisted automatic-continuation shape.
                 _offset, _turn, continuation = pending_assistant_only
                 if segment_users:
-                    current = _HistoryProcessAccumulator()
+                    current = _HistoryProcessAccumulator(task_origin="in_turn")
                     current.merge(segment_users[0][4])
                     current.merge(continuation)
                     segment_users[0] = (
@@ -1460,7 +1495,7 @@ def _history_boundary_records(
                 )
             elif not segment_account_switch:
                 pending_assistant_only = (
-                    offset, turn_cursor, process.take(),
+                    offset, turn_cursor, process.take(pending_continuation=True),
                 )
             else:
                 pending_account_switch.merge(process.take())
@@ -1470,6 +1505,7 @@ def _history_boundary_records(
 
         if (pending_assistant_only is not None
                 and _history_terminal_marker(line)):
+            process.clear_receipt_context()
             offset, turn_cursor, process_witness = pending_assistant_only
             yield _CodexHistoryBoundary(
                 offset, turn_cursor, turn_cursor,
@@ -2548,12 +2584,49 @@ def _compaction_input(payload: dict) -> tuple[str, int] | None:
     return None
 
 
-def _compaction_summary(after: int | None, *, before: int | None = None, manual=False) -> str | None:
-    parts = ["手动压缩"] if manual else []
-    if after is not None:
-        prefix = f"输入 {before:,} → " if before is not None else ""
-        parts.append(f"{prefix}压缩后约 {after:,} tokens")
-    return " · ".join(parts) or None
+def _elapsed_ms(start, end) -> int | None:
+    if type(start) is int and type(end) is int and 0 < start <= end <= MAX_SAFE_WIRE_INTEGER:
+        return end - start
+    return None
+
+
+def _work_before_compaction(item: dict) -> bool:
+    # A standalone native manual compact has no preceding model work.
+    # Missing /compact alone cannot prove that an operation was automatic.
+    return str(item.get("type")).lower() in {
+        "agentmessage", "reasoning", "commandexecution", "mcptoolcall",
+        "filechange", "websearch", "dynamictoolcall", "collabagenttoolcall",
+    }
+
+
+def _compaction_outcome(item: dict) -> str:
+    status = _process_status(item.get("status"))
+    return status if status in ("failed", "interrupted", "cancelled", "declined") else "succeeded"
+
+
+@dataclass(frozen=True)
+class CodexCompactionReading:
+    before: int | None = None
+    after: int | None = None
+    duration_ms: int | None = None
+    automatic: bool = False
+    status: str = "succeeded"
+
+    def summary(self, previous: str | None = None) -> str | None:
+        if self.status != "succeeded":
+            return None
+        usage = previous or ""
+        manual = usage.startswith("手动压缩")
+        auto = self.automatic or usage.startswith("自动压缩")
+        parts = ["手动压缩"] if manual else ["自动压缩"] if auto else []
+        if manual or usage.startswith("自动压缩"):
+            usage = usage.partition(" · ")[2]
+        if self.after is not None and (self.before is not None or " → " not in usage):
+            prefix = f"输入 {self.before:,} → " if self.before is not None else ""
+            usage = f"{prefix}压缩后约 {self.after:,} tokens"
+        if usage:
+            parts.append(usage)
+        return " · ".join(parts) or None
 
 
 @dataclass
@@ -2561,10 +2634,13 @@ class _RolloutCompaction:
     """Keep only counts across adjacent compacted → metadata → reset → end rows."""
     request: tuple[str, int] | None = None
     reset: tuple[str, int | None, int] | None = None
+    work_turn: str | None = None
 
-    def observe(self, kind: str, payload: dict, turn_id: str | None) -> str | None:
+    def observe(self, kind: str, payload: dict, turn_id: str | None) -> CodexCompactionReading | None:
         previous, self.reset = self.reset, None
         event = payload.get("type") if kind == "event_msg" else None
+        if event in ("task_started", "task_complete", "turn_aborted"):
+            self.work_turn = None
         if kind == "compacted":
             self.request = _compaction_input(payload)
         elif event == "token_count":
@@ -2576,16 +2652,76 @@ class _RolloutCompaction:
             self.request = None
         elif kind not in ("world_state", "turn_context") and event != "thread_settings_applied":
             self.request = None
-        if previous and event in ("item_completed", "context_compacted"):
+        if event in ("item_completed", "context_compacted"):
+            item = payload.get("item")
+            if event == "item_completed":
+                if not isinstance(item, dict):
+                    return None
+                if _work_before_compaction(item):
+                    self.work_turn = payload.get("turn_id")
+                if item.get("type") not in ("ContextCompaction", "contextCompaction"):
+                    return None
             owner = payload.get("turn_id") or (turn_id if event == "context_compacted" else None)
-            if previous[0] == owner:
-                return _compaction_summary(previous[2], before=previous[1])
+            matched = previous and previous[0] == owner
+            return CodexCompactionReading(
+                before=previous[1] if matched else None, after=previous[2] if matched else None,
+                duration_ms=_elapsed_ms(payload.get("started_at_ms"), payload.get("completed_at_ms")),
+                automatic=bool(owner and owner == self.work_turn),
+                status=_compaction_outcome(item) if event == "item_completed" else "succeeded",
+            )
         return None
+
+
+def recent_codex_compaction(path: str, thread_id: str, turn_id: str, item_id: str) -> CodexCompactionReading | None:
+    """Read a bounded tail only at completion. Never reuse a nearby item's reset."""
+    rows = []
+    boundary = None
+    records = _reverse_jsonl_records(
+        path, max_scan_bytes=_MAX_HISTORY_RECORD_CHARS + 1024 * 1024,
+        max_record_bytes=_MAX_HISTORY_RECORD_CHARS,
+    )
+    for index, (offset, line) in enumerate(records):
+        if boundary is not None and offset + len(line) + 1 != boundary:
+            return None
+        if not rows and (b'"item_completed"' not in line[:512] or b'Compaction"' not in line[:1024]):
+            if index >= 64 or len(line) > 1024 * 1024:
+                return None
+            boundary = offset
+            continue
+        record = json.loads(line)
+        payload = record.get("payload") if isinstance(record, dict) else None
+        if not isinstance(payload, dict):
+            return None
+        kind = record.get("type")
+        if kind == "compacted":
+            usage = payload.get("latest_token_usage_record")
+            if isinstance(usage, dict) and usage.get("thread_id") not in (None, thread_id):
+                return None
+        if not rows:
+            item = payload.get("item")
+            if (kind != "event_msg" or payload.get("type") != "item_completed"
+                    or payload.get("thread_id") not in (None, thread_id)
+                    or payload.get("turn_id") != turn_id or not isinstance(item, dict)
+                    or item.get("id") != item_id
+                    or item.get("type") not in ("ContextCompaction", "contextCompaction")):
+                return None
+        rows.append((kind, payload))
+        boundary = offset
+        if kind == "compacted" or len(rows) >= 12:
+            break
+    usage = _RolloutCompaction()
+    reading = None
+    for kind, payload in reversed(rows):
+        reading = usage.observe(kind, payload, turn_id)
+    return reading
 
 
 class CodexStreamTranslator:
     def __init__(self, tool_result_max: int):
         self.manual_compact = False
+        self._compaction_start: tuple[str, str | None, str | None, int] | None = None
+        self._work_owner: tuple[str, str | None] | None = None
+        self.task_origin: str | None = None
         self._reset_usage: tuple[str, str | None, int] | None = None
         self.tool_result_max = tool_result_max
         self._started: set[str] = set()
@@ -2637,6 +2773,12 @@ class CodexStreamTranslator:
         p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         out: list = []
 
+        if self.task_origin is None:
+            item = p.get("item")
+            if (method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta")
+                    or (method in ("item/started", "item/completed") and isinstance(item, dict)
+                        and item.get("type") and item["type"] != "functionCallOutput")):
+                self.task_origin = "in_turn"
         if self._retrying_finals and codex_live_user_message(msg) is not None:
             # A later steer owns a separate answer within the same native turn.
             self._finish_retrying_finals(out)
@@ -3234,13 +3376,19 @@ class CodexStreamTranslator:
             self._completed_plan = None
             self._turn_closed = True
 
+        if method == "item/completed" and isinstance(p.get("item"), dict) and _work_before_compaction(p["item"]):
+            owner_turn = _optional_wire_id(p.get("turnId"), "turn")
+            if owner_turn:
+                self._work_owner = (owner_turn, _optional_wire_id(p.get("threadId"), "thread"))
         if method in ("item/completed", "thread/compacted"):
             for frame in out:
                 if (isinstance(frame, ProcessEvent) and frame.kind == "compaction"
                         and frame.phase == "end" and frame.status == "succeeded"):
                     owner = (frame.turn_id, _optional_wire_id(p.get("threadId"), "thread"))
                     after = reset[2] if reset and reset[:2] == owner else None
-                    frame.summary = _compaction_summary(after, manual=self.manual_compact)
+                    frame.summary = CodexCompactionReading(
+                        after=after, automatic=owner == self._work_owner,
+                    ).summary("手动压缩" if self.manual_compact else None)
 
         # everything else (raw reasoning, userMessage, mcpServer/startupStatus,
         # thread/status, account/rateLimits, remoteControl…) -> skip.
@@ -3501,9 +3649,13 @@ class CodexStreamTranslator:
         phase = "end" if completed else "start"
         status = "succeeded" if completed else "running"
         if item_type == "functionCallOutput":
-            return task_receipt_event(
+            receipt = task_receipt_event(
                 item, item_id=iid, turn_id=turn_id,
                 detail_limit=self.tool_result_max)
+            if receipt is not None:
+                self.task_origin = self.task_origin or "callback"
+                receipt.input["task_origin"] = self.task_origin
+            return receipt
         if item_type == "reasoning":
             summary = reasoning_summary(item)
             if completed:
@@ -3535,9 +3687,20 @@ class CodexStreamTranslator:
         if item_type == "subAgentActivity":
             return _subagent_event(item, turn_id, completed)
         if item_type == "contextCompaction":
+            key = (iid, turn_id, _optional_wire_id(params.get("threadId"), "thread"))
+            start = params.get("startedAtMs")
+            if not completed:
+                if type(start) is int and turn_id:
+                    self._compaction_start = (*key, start)
+            else:
+                if self._compaction_start and self._compaction_start[:3] == key:
+                    start = self._compaction_start[3]
+                    self._compaction_start = None
+                status = _compaction_outcome(item)
             return ProcessEvent(
                 item_id=iid, kind="compaction", phase=phase, status=status,
-                turn_id=turn_id, title="压缩上下文")
+                turn_id=turn_id, title="压缩上下文",
+                duration_ms=_elapsed_ms(start, params.get("completedAtMs")) if completed else None)
         if item_type == "imageView":
             path, _ = bounded_text(item.get("path"), 16 * 1024)
             image_status = _process_status(item.get("status"))
@@ -4513,8 +4676,9 @@ def codex_translate_history(
     source_stamp = 0.0
     pending_images: list = []   # input_image blocks seen before the next user_message
     pending_legacy_user_item_id: str | None = None
-    pending_compactions: list[tuple[str, float | None, str | None, str | None]] = []
+    pending_compactions: list[tuple[str, float | None, str | None, CodexCompactionReading | None]] = []
     compact_usage = _RolloutCompaction()
+    task_origin = None
     pending_agent_message: tuple[dict, int, str] | None = None
     goal_baseline_known, goal_objective = (
         _history_goal_objective_before_offset(path, start_offset)
@@ -4627,18 +4791,19 @@ def codex_translate_history(
         cur_channel = "unknown"
 
     def append_compaction(
-        marker: tuple[str, float | None, str | None, str | None],
+        marker: tuple[str, float | None, str | None, CodexCompactionReading | None],
     ) -> None:
         nonlocal turn_visible
-        item_id, stamp, owner, summary = marker
+        item_id, stamp, owner, reading = marker
         event = ProcessEvent(
             item_id=item_id,
             kind="compaction",
             phase="end",
-            status="succeeded",
+            status=reading.status if reading else "succeeded",
             turn_id=owner,
             title="压缩上下文",
-            summary=summary,
+            summary=reading.summary() if reading else None,
+            duration_ms=reading.duration_ms if reading else None,
         )
         if stamp is not None:
             event.ts = stamp
@@ -5000,7 +5165,14 @@ def codex_translate_history(
             ts = _ts(raw_ts)
             source_stamp = ts if ts is not None else last_ts or 0.0
             payload_type = p.get("type")
-            compact_summary = compact_usage.observe(t, p, pending_turn_id or active_turn_id)
+            # The first task owns the narrative, even if compaction replaces
+            # its native id. Only a real terminal fences off a new callback.
+            if (t == "event_msg" and isinstance(payload_type, str)
+                    and payload_type in _HISTORY_TERMINAL_TYPES):
+                task_origin = None
+            elif task_origin is None and _rollout_work_item(t, p):
+                task_origin = "in_turn"
+            compact_reading = compact_usage.observe(t, p, pending_turn_id or active_turn_id)
             paired_legacy_user_item_id = None
             if pending_legacy_user_item_id is not None:
                 if t == "event_msg" and payload_type == "user_message":
@@ -5164,6 +5336,7 @@ def codex_translate_history(
                     # replacement terminal below becomes its sole boundary.
                     events.pop()
                 if msg:
+                    task_origin = "in_turn"
                     next_turn_id = user_record.turn_id or pending_turn_id
                     if turn_open:
                         # Codex accepts another user message while the same
@@ -5315,6 +5488,8 @@ def codex_translate_history(
                     detail_limit=tool_result_max,
                 )
                 if receipt is not None:
+                    task_origin = task_origin or "callback"
+                    receipt.input["task_origin"] = task_origin
                     turn_visible = True
                     append_event(receipt)
                     continue
@@ -5563,7 +5738,7 @@ def codex_translate_history(
                         _history_id(item.get("id"), "compaction", line_no, raw_ts),
                         ts,
                         _history_optional_turn_id(p.get("turn_id") or active_turn_id or pending_turn_id),
-                        compact_summary,
+                        compact_reading,
                     )
                     if turn_open:
                         append_compaction(marker)
@@ -5714,7 +5889,7 @@ def codex_translate_history(
                     ts,
                     _history_optional_turn_id(
                         active_turn_id or pending_turn_id),
-                    compact_summary,
+                    compact_reading,
                 )
                 if turn_open:
                     open_assistant_only_turn("context_compacted")
@@ -6300,7 +6475,7 @@ def codex_history_image_views(
     segment_index: int = 0,
     source_start: int | None = None,
     source_end: int | None = None,
-    compactions: dict[str, str] | None = None,
+    compactions: dict[str, CodexCompactionReading] | None = None,
 ) -> tuple[CodexHistoryImageView, ...]:
     """Recover image reads/generation from one exact native rollout segment.
 
@@ -6362,13 +6537,13 @@ def codex_history_image_views(
             payload_type = payload.get("type")
             if (compactions is not None and current_segment == segment_index
                     and len(compactions) < _MAX_SEGMENT_COMPACTION_READINGS):
-                summary = compact_usage.observe(row_type, payload, native_turn_id)
-                if summary and payload_type == "item_completed" and payload.get("turn_id") == native_turn_id:
+                reading = compact_usage.observe(row_type, payload, native_turn_id)
+                if reading and payload_type == "item_completed" and payload.get("turn_id") == native_turn_id:
                     item = payload.get("item")
                     if isinstance(item, dict) and item.get("type") in ("ContextCompaction", "contextCompaction"):
                         key = item.get("id")
                         if isinstance(key, str) and _SAFE_WIRE_ID.fullmatch(key):
-                            compactions[key] = summary
+                            compactions[key] = reading
             metadata = payload.get("internal_chat_message_metadata_passthrough")
             metadata_turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
             exact_turn = metadata_turn in (None, native_turn_id)

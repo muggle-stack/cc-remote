@@ -11,7 +11,7 @@ import {
 import { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
 import { generatedImageIdentity, generatedOutputImages, isCodexTaskReceipt, isPresentableProcessBlock } from "./process-blocks.ts";
 import { codexTransportInterruption } from "./problem-presentation.ts";
-import { anchorClaudeReturnReceipts, compactReturnReceipt, isSyntheticReturnReceipt, restoreReturnReceipts } from "./agent-returns.ts";
+import { anchorClaudeReturnReceipts, compactReturnReceipt, isSyntheticReturnReceipt, restoreReturnReceipts, taskOrigin } from "./agent-returns.ts";
 export { reconcileProvenCompactionOrphans } from "./compaction-orphans.ts";
 
 function combineText(first: string, second: string): string {
@@ -271,6 +271,20 @@ function processBlockMatches(
   return matches;
 }
 
+// The mode and token readings can arrive independently. Keep a complete
+// measurement intact; never manufacture a pair from two different samples.
+export function mergeCompactionSummary(first?: string | null, second?: string | null) {
+  if (!first || !second || first === second) return first || second;
+  const split = (text: string) => {
+    const mode = /^(手动压缩|自动压缩)(?: · |$)/.exec(text);
+    const usage = text.slice(mode?.[0].length ?? 0);
+    const rank = usage.endsWith(" tokens") ? usage.includes(" → ") ? 3 : 2 : usage ? 1 : 0;
+    return { mode: mode?.[1], usage, rank };
+  };
+  const a = split(first), b = split(second);
+  return [a.mode || b.mode, b.rank > a.rank ? b.usage : a.usage].filter(Boolean).join(" · ");
+}
+
 function mergeBlocks(
   history: Block[],
   live: Block[],
@@ -313,6 +327,7 @@ function mergeBlocks(
           ? existing.returnAnchorId ? existing : block.returnAnchorId ? block : undefined
           : undefined;
         const returnMetadata = returnSource && compactReturnReceipt(returnSource);
+        const origin = taskOrigin(existing) ?? taskOrigin(block);
         const sourceOrder = existing.sourceOrder ?? block.sourceOrder;
         // processBlockMatches also pairs compactions by occurrence while
         // their live status still has a temporary ID. Keep the paired slot.
@@ -327,12 +342,22 @@ function mergeBlocks(
           ? existing.plan : block.plan ?? existing.plan;
         // A rollout can add the compaction input to a live reset reading.
         // Never transfer readings based on occurrence order alone.
-        const compactionSummary = existing.processKind === "compaction" && block.processKind === "compaction"
-          && existing.item_id === block.item_id && existing.turn_id === block.turn_id
+        const bothCompactions = existing.processKind === "compaction" && block.processKind === "compaction";
+        const sameCompaction = bothCompactions && existing.item_id === block.item_id
+          && existing.turn_id === block.turn_id;
+        const compaction = sameCompaction
           && existing.status === "succeeded" && block.status === "succeeded"
-          ? existing.summary || block.summary : undefined;
-        if (!keepHistoryPayload) Object.assign(existing, block);
-        if (compactionSummary) existing.summary = compactionSummary;
+          ? { summary: mergeCompactionSummary(existing.summary, block.summary),
+              duration_ms: existing.duration_ms ?? block.duration_ms } : undefined;
+        if (!keepHistoryPayload) {
+          if (bothCompactions && !sameCompaction) {
+            delete existing.summary;
+            delete existing.duration_ms;
+          }
+          Object.assign(existing, block);
+        }
+        if (origin) existing.input = { ...existing.input, task_origin: origin };
+        if (compaction) Object.assign(existing, compaction);
         if (sourceOrder != null) existing.sourceOrder = sourceOrder;
         if (pairedOrder != null) existing.liveOrder = pairedOrder;
         if (returnMetadata) Object.assign(existing, returnMetadata);

@@ -185,6 +185,15 @@
 .dsh-process-row.dsh-compaction .dsh-row-summary {
   white-space:normal; word-break:keep-all; text-wrap:balance; overflow-wrap:anywhere;
 }
+.dsh-compaction .compaction-usage { display:flex; align-items:center; }
+.dsh-compaction .compaction-usage::before { flex:none; margin-bottom:0; }
+.compaction-reading { display:grid; grid-template-columns:minmax(0,1fr); min-width:0; overflow:hidden; }
+.compaction-reading > span { grid-area:1 / 1; }
+.compaction-reading > :first-child { width:max-content; white-space:nowrap; }
+.compaction-reading[data-short] > :first-child { visibility:hidden; }
+.compaction-reading:not([data-short]) > :last-child,
+.compaction-description { display:none; }
+.dsh-compaction > summary:has(> .compaction-usage > [data-short]) + .dsh-row-body .compaction-description { display:block; }
 .dsh-process-row:not(details) .dsh-row-summary, .dsh-process-row .dsh-activity-label {
   white-space:normal; overflow-wrap:anywhere;
 }
@@ -359,7 +368,7 @@
   .claude-command-more { padding-left:10px; }
   .claude-command-bar button { min-height:40px; min-width:32px; justify-content:center; }
   .dsh-command pre.claude-command-code { font-size:12px; line-height:19px; }
-  .claude-process-viewport .dsh-process-row .dsh-row-body { padding-left:0; }
+  .claude-process-viewport .dsh-process-row:not(.dsh-compaction) .dsh-row-body { padding-left:0; }
 }
 .dsh-todo-panel { position:relative; }
 .dsh-todo-panel[open]:has(.tool-raw[data-icon-only]) > .tool-h { padding-right:calc(40px + var(--thought-offset,0px)); }

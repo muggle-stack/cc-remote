@@ -120,6 +120,7 @@ class DshProjection:
         self.context_estimated = False
         self.context_projection_seq = -1
         self.compaction_span: tuple[str, int] | None = None
+        self.compaction_start: tuple[str, int] | None = None
         self.image_refs: dict[str, list[dict]] = {}
         self.fork_seqs: dict[str, int] = {}
         self.change_refs: dict[str, tuple[int, int]] = {}
@@ -262,6 +263,7 @@ class DshProjection:
             self.turn = data["turn"]
             self.started = stamp
             self.compaction_span = None
+            self.compaction_start = None
             # Goal continuation can start a physical turn without a new human
             # prompt. Never attach its output to a completed previous turn.
             self.owner = None
@@ -553,9 +555,17 @@ class DshProjection:
         if kind in {"compaction/start", "compaction/end"}:
             ended = kind == "compaction/end"
             span, self.compaction_span = self.compaction_span, None
+            started, self.compaction_start = self.compaction_start, None
+            key, now = data.get("compactionId"), event.get("time")
+            duration = None
+            if isinstance(key, str) and key and type(now) is int and 0 < now <= MAX_SAFE_WIRE_INTEGER:
+                if not ended:
+                    self.compaction_start = (key, now)
+                elif started and started[0] == key and now >= started[1]:
+                    duration = now - started[1]
             turn = data.get("turn")
             opening = self.autonomous(turn) if self.running and type(turn) is int and turn == self.turn else []
-            summary = str(data.get("error") or "")[:4096]
+            summary = str(data.get("error") or "")[:4096] if ended else ""
             if ended and not summary:
                 if data.get("sourceCommandId") or ("turn" in data and turn is None):
                     summary = "手动压缩"
@@ -567,7 +577,7 @@ class DshProjection:
                 item_id=identity(data.get("compactionId", seq), "dsh-compact"),
                 turn_id=self.owner, kind="compaction", phase="end" if ended else "start",
                 status=("failed" if data.get("error") else "succeeded") if ended else "running",
-                title="压缩上下文", summary=summary or None)]
+                title="压缩上下文", summary=summary or None, duration_ms=duration)]
         if kind == "todo/write":
             todos = data.get("todos", [])
             return [TurnPlan(item_id="dsh-todo", turn_id=self.owner, plan=[{
