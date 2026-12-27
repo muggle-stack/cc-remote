@@ -2476,6 +2476,7 @@ class WrapperMachine:
             tuple[
                 HistorySourceFingerprint,
                 tuple[CodexHistoryImageView, ...],
+                dict[str, str],
             ],
         ] = OrderedDict()
         # Goal metadata may be appended just after an official summary page is
@@ -19222,7 +19223,7 @@ class WrapperMachine:
         *,
         required_image_id: str | None = None,
     ) -> list[dict]:
-        """Add rollout-only image views while preserving official detail."""
+        """Fill image views and same-item compaction usage omitted by official detail."""
         try:
             try:
                 locator = self._codex_history.rollout_fallback(sid, visible_turn_id)
@@ -19259,8 +19260,9 @@ class WrapperMachine:
             cached = self._codex_history_image_views.get(cache_key)
             views: tuple[CodexHistoryImageView, ...] | None = None
             parsed = False
+            compactions: dict[str, str] = {}
             if cached is not None:
-                cached_source, cached_views = cached
+                cached_source, cached_views, cached_compactions = cached
                 # Appends can contain a new image in this same active segment.
                 # Source extension is sufficient for existing binary assets,
                 # but not for reusing an exhaustive list of image activities.
@@ -19270,6 +19272,7 @@ class WrapperMachine:
                         history_source_extends, cached_source, source)
                 ):
                     views = cached_views
+                    compactions = cached_compactions
                     self._codex_history_image_views.move_to_end(cache_key)
                 else:
                     self._codex_history_image_views.pop(cache_key, None)
@@ -19279,6 +19282,7 @@ class WrapperMachine:
                     path,
                     native_turn_id,
                     segment_index=segment_index,
+                    compactions=compactions,
                     **image_range,
                 )
                 parsed = True
@@ -19310,15 +19314,24 @@ class WrapperMachine:
                     "full",
                 )
                 if cached_asset is None:
+                    compactions = {}
                     views = await asyncio.to_thread(
                         codex_history_image_views,
                         path,
                         native_turn_id,
                         segment_index=segment_index,
+                        compactions=compactions,
                         **image_range,
                     )
                     parsed = True
             merged = _merge_codex_history_image_views(rows, views)
+            if compactions:
+                for row in merged:
+                    if (row.get("type") == "process" and row.get("kind") == "compaction"
+                            and row.get("turn_id") == native_turn_id and row.get("status") == "succeeded"
+                            and row.get("summary") in (None, "", "手动压缩")
+                            and (usage := compactions.get(row.get("item_id")))):
+                        row["summary"] = " · ".join(filter(None, (row.get("summary"), usage)))
             if self._history_index is None:
                 return merged
             views_to_store = list(views)
@@ -19375,6 +19388,7 @@ class WrapperMachine:
                         )
                         for view in views
                     ),
+                    compactions,
                 )
                 self._codex_history_image_views.move_to_end(cache_key)
                 while (
@@ -26650,6 +26664,7 @@ class WrapperMachine:
                 if is_compaction and not manual_compact and manual is not None:
                     manual_compact = await manual(current_turn_id)
                     if manual_compact:
+                        translator.manual_compact = True
                         user = UserMsg(msg_id=logical_msg_id, prompt="/compact")
                         sid = self._ctx_wire_sid(ctx) or ctx.key
                         store = getattr(self, "_codex_controls", None)

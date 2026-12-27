@@ -563,7 +563,9 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   const icon = compactCommand ? "term" : semanticIcon ?? PROCESS_IC[block.processKind];
   const inlineSummary = groupedEngine && block.processKind === "command" && !block.summary?.includes("\n");
   const omitInput = [...(block.command ? ["command", "cmd"] : []), ...(block.cwd ? ["cwd", "workdir"] : [])];
-  const summaryInLabel = groupedEngine === "codex" && (inlineAgent || block.processKind === "compaction");
+  const compactSummary = !!groupedEngine && block.processKind === "compaction"
+    && block.status === "succeeded" && !block.summary?.includes("\n");
+  const summaryInLabel = (groupedEngine === "codex" && inlineAgent) || compactSummary;
   const hasBody = !!((!inlineSummary && !summaryInLabel && block.summary) || block.detail || block.output || block.diff
     || block.progress || block.explanation || block.command || block.cwd
     || block.plan?.length || block.exit_code != null || block.duration_ms != null
@@ -629,8 +631,9 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
     const label = compact && block.processKind === "task"
       ? <DshActivityLabel icon={icon} title={block.title} showChevron={false} status={block.status} />
       : <DshProcessLabel block={block} icon={icon} expandable={!compact && hasBody} />;
-    if (!hasBody) return <div className="dsh-process-row">{label}</div>;
-    return <ProcessDisclosure className="dsh-process-row" summary={label} unmountOnClose
+    const rowClass = compactSummary ? "dsh-process-row dsh-compaction" : "dsh-process-row";
+    if (!hasBody) return <div className={rowClass}>{label}</div>;
+    return <ProcessDisclosure className={rowClass} summary={label} unmountOnClose
       openOverride={openOverride} onOpenChange={onOpenChange}
       onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
       <div className="dsh-row-body">

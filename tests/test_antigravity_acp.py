@@ -34,7 +34,7 @@ from cc_remote.antigravity_service import (
 )
 from cc_remote.claude_service.wire import read_frame, write_frame
 from cc_remote.session_messages import parse_message, reference
-from cc_remote.wrapper import antigravity_quota, antigravity_runtime, antigravity_stream
+from cc_remote.wrapper import antigravity_history, antigravity_quota, antigravity_runtime, antigravity_stream
 from cc_remote.wrapper import session_presentation
 from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, AntigravityLaunch
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
@@ -805,6 +805,83 @@ def test_gemini_coalesced_deltas_charge_only_retained_text(monkeypatch, replay):
     assert reply["text"] == expected.text
     assert transcript.sizes["current"] == turn_budget
     assert transcript.total_bytes == history_budget
+
+
+def checkpoint_rows(created_at):
+    return [
+        {"type": "USER_INPUT", "content": "saved question"},
+        {"type": "CHECKPOINT", "step_index": 12, "status": "DONE", "source": "SYSTEM",
+         "created_at": created_at, "input_tokens": 4910, "cache_read_tokens": 512006,
+         "output_tokens": 4403, "content": "private checkpoint"},
+        {"type": "PLANNER_RESPONSE", "step_index": 13, "status": "DONE", "source": "MODEL",
+         "input_tokens": 38313, "cache_read_tokens": 0, "content": "saved answer"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_compaction_in_native_history_acp_replay_and_agent_detail(wire):
+    machine, _, _, client = wire
+    ctx = await new_session(machine)
+    native = ctx.sdk.native_id
+    client.rows[native] = {"sessionId": native, "cwd": client.cwd}
+    write_native_history(client, native, *checkpoint_rows("2026-01-01T00:00:01Z"))
+    await machine._detach_idle_session(ctx.key)
+    history = await machine._handle(GetHistory(session_id=ctx.key))
+    client.capabilities["sessionCapabilities"]["resume"] = {}
+    await machine._handle(SwitchSession(session_id=ctx.key, engine="antigravity"))
+    replay = await machine._handle(GetHistory(session_id=ctx.key))
+    home = Path(client.launch.environment["HOME"])
+    child, _ = antigravity_history.read_native_subagent_detail(home, native, "child")
+    ids = set()
+    for events in [history.events, replay.events, child]:
+        event, = [e for e in events if e["type"] == "process" and e["kind"] == "compaction"]
+        ids.add(event["item_id"])
+        assert event["summary"] == "请求输入 516,916 → 38,313 tokens"
+        assert events.index(event) < next(i for i, e in enumerate(events) if e["type"] == "delta")
+        assert "private checkpoint" not in str(events)
+    assert len(ids) == 1
+
+
+@pytest.mark.asyncio
+async def test_gemini_usage_drop_needs_a_current_native_checkpoint_and_cannot_repeat(wire):
+    machine, transport, _, client = wire
+    ctx = await new_session(machine)
+    await machine._handle(Query(sid=ctx.key, msg_id="test-turn", prompt="saved question"))
+    native = ctx.sdk.native_id
+
+    async def usage(used):
+        await client.update(native, "usage_update", used=used, size=1048576)
+
+    def markers():
+        return [e for e in transport.sent if isinstance(e, protocol.ProcessEvent) and e.kind == "compaction"]
+
+    try:
+        await usage(516916)
+        await usage(500000)
+        write_native_history(client, native, *checkpoint_rows("2020-01-01T00:00:01Z"))
+        await usage(480000)
+        assert not markers()
+        write_native_history(client, native, *checkpoint_rows(datetime.now(timezone.utc).isoformat()))
+        await usage(38313)
+        await usage(38000)
+        event, = markers()
+        assert event.turn_id == "test-turn" and event.summary == "请求输入 516,916 → 38,313 tokens"
+        assert "private checkpoint" not in event.model_dump_json()
+    finally:
+        client.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+
+
+def test_gemini_checkpoint_rejects_wrong_owner_error_and_nonadjacent_usage():
+    prompt, checkpoint, planner = checkpoint_rows("2026-01-01T00:00:00Z")
+    rows = [prompt, {**checkpoint, "source": "MODEL"}, {**checkpoint, "status": "ERROR"},
+            checkpoint, {"type": "GENERIC"}, planner, {**checkpoint, "step_index": 18, "input_tokens": True},
+            {**planner, "step_index": 20}]
+    body = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+    transcript = antigravity_history._project_history("session", 0, body)
+    events, = transcript.groups.values()
+    assert [e.get("summary") for e in events if e["type"] == "process"] == ["压缩输入 516,916 tokens", None]
+    assert "private checkpoint" not in str(events)
 
 
 @pytest.mark.asyncio

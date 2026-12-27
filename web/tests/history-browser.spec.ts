@@ -3694,6 +3694,7 @@ for (const width of [390, 1280]) {
     });
     const turn = page.locator(`.turn[data-turn-id="${turnId}"]`);
     await expect(turn).toHaveCount(1);
+    await turn.locator(".process-reasoning > summary").click();
     await expect(turn).toContainText("分页后的过程内容");
     await expect(turn.locator(".turn-process-label")).toContainText("正在处理");
     await expect(turn.locator(".turn-working")).toBeVisible();
@@ -10316,6 +10317,35 @@ async function seekEarlierAgentPage(panel: Locator, touch = false) {
   } else await body.dispatchEvent("wheel", { deltaY: -120 });
 }
 
+for (const [engine, summary] of [
+  ["claude", "自动压缩 · 367,604 → 8,202 tokens"],
+  ["codex", "输入 243,583 → 压缩后约 97,261 tokens"],
+  ["dsh", "自动压缩 · 覆盖约 123,456 tokens"],
+  ["antigravity", "请求输入 516,916 → 38,313 tokens"],
+] as const) {
+  test(`${engine} shows compaction usage inline on the same process row`, async ({ page }) => {
+    const relay = await mockRightPanelRelay(page, { engine, parentState: "running" });
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+    const sid = "layout-parent";
+    relay.emit({ type: "user_msg", sid, msg_id: "turn", prompt: "继续" });
+    const event = { type: "process", sid, turn_id: "turn", item_id: "compact", kind: "compaction",
+      title: "压缩上下文" } as const;
+    const row = page.locator(".thread .dsh-process-row").filter({ hasText: "压缩上下文" });
+    if (engine !== "antigravity") {
+      relay.emit({ ...event, phase: "start", status: "running" });
+      await expect(row).toBeVisible();
+    }
+    relay.emit({ ...event, phase: "end", status: "succeeded", summary,
+      ...(engine === "claude" ? { duration_ms: 2500 } : {}) });
+    await expect(row).toHaveCount(1);
+    const label = row.locator(".dsh-row-summary");
+    await expect(label).toHaveText(summary);
+    await expect(label).toBeVisible();
+    expect(await label.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  });
+}
+
 async function openRunningChild(page: Page, engine: "codex" | "dsh" | "antigravity") {
   await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
   const relay = await mockRightPanelRelay(page, { engine, parentState: "running" });
@@ -12052,6 +12082,7 @@ test("async question dialog retains an IME draft when control becomes read-only"
 
 for (const managed of [false, true]) {
 test(`Claude native compaction animates once and settles at the persisted boundary (${managed ? "maintenance" : "turn"})`, async ({ page }, testInfo) => {
+  await useClassicProcess(page, "claude");
   const relay = await mockRightPanelRelay(page, {
     engine: "claude", retained: false, historyReply: () => null,
   });
@@ -12110,6 +12141,7 @@ test(`Claude native compaction animates once and settles at the persisted bounda
 
 for (const engine of ["claude", "codex"] as const) {
 test(`manual compact stays inline, keeps the existing spark and accepts the next message (${engine})`, async ({ page }, testInfo) => {
+  await useClassicProcess(page, engine);
   const relay = await mockRightPanelRelay(page, {
     engine, retained: false, historyReply: () => null,
   });

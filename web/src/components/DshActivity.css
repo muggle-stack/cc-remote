@@ -182,6 +182,9 @@
 .dsh-activity-body .dsh-activity-label { flex-shrink:0; max-width:55%; }
 .dsh-row-summary::before { content:""; display:inline-block; width:3px; height:3px;
   margin:0 7px 3px 0; border-radius:50%; background:currentColor; opacity:.65; }
+.dsh-process-row.dsh-compaction .dsh-row-summary {
+  white-space:normal; word-break:keep-all; text-wrap:balance; overflow-wrap:anywhere;
+}
 .dsh-process-row:not(details) .dsh-row-summary, .dsh-process-row .dsh-activity-label {
   white-space:normal; overflow-wrap:anywhere;
 }

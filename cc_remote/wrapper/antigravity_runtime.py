@@ -36,7 +36,7 @@ from cc_remote.wrapper.antigravity_controls import CONTROL_CATEGORIES, Antigravi
 from cc_remote.wrapper.antigravity_history import (
     NATIVE_HISTORY_REVISION, NativeHistory, apply_native_turn_times, read_native_history,
     read_native_subagent_detail, read_native_subagent_dispatches,
-    read_native_subagent_statuses, read_native_turn_times,
+    read_native_subagent_statuses, read_native_turn_times, read_recent_checkpoint,
 )
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
 from cc_remote.wrapper.antigravity_quota import AntigravityQuotaReader
@@ -123,6 +123,8 @@ class PromptTurn:
     waiting_for_subagents: bool = False
     offered_background_wait: bool = False
     cursor_run_id: str | None = field(default_factory=lambda: uuid4().hex)
+    checkpoint_step: int = -1
+    started_at: float = field(default_factory=time.time)
 
     @property
     def responses_done(self):
@@ -1216,6 +1218,7 @@ class AntigravityRuntime:
                 and len(turn.responses) == 1 and not turn.stopping
                 and kind in {"agent_message_chunk", "agent_thought_chunk", "tool_call", "plan"}):
             messages.accepted(turn.delivery_msg_id)
+        previous_usage = handle.usage
         handle.update(update)
         active_tasks = len(handle.transcript.background)
         native_tool = text(update.get("toolCallId"), 512)
@@ -1237,6 +1240,9 @@ class AntigravityRuntime:
             await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
         if kind == "usage_update" and handle.usage:
             await self.send(handle.usage.model_copy(update={"sid": ctx.key, "model": handle.model}))
+            if (turn and previous_usage and previous_usage.max_tokens == handle.usage.max_tokens
+                    and previous_usage.total_tokens > handle.usage.total_tokens):
+                await self.confirm_checkpoint(ctx, handle, turn)
         if kind in {"config_option_update", "current_mode_update"}:
             await self.persist_controls(ctx)
         if kind in {"config_option_update", "available_commands_update", "current_mode_update"}:
@@ -1244,6 +1250,29 @@ class AntigravityRuntime:
         if kind == "session_info_update":
             await self.send(SessionListInvalidated(engine=_ENGINE))
         await self.publish_waiting_change(ctx, was_waiting)
+
+    async def confirm_checkpoint(self, ctx, handle, turn):
+        # ACP reports usage changes but no compaction event. A decrease only
+        # triggers a bounded look-up, never a synthetic completion or a wait
+        # behind a busy history reader.
+        owner = handle.transcript.turn_id
+        home = _native_home(handle.client.launch)
+        if not owner or not home:
+            return
+        try:
+            checkpoint = await self.machine._history_scheduler.run(
+                _ENGINE, ctx.key, lambda: asyncio.to_thread(
+                    read_recent_checkpoint, home, handle.native_id, turn.started_at),
+                background=True, wait=False)
+        except HistoryReadBusy:
+            return
+        if (checkpoint is None or checkpoint.step <= turn.checkpoint_step or handle.turn is not turn
+                or handle.transcript.turn_id != owner or ctx.sdk is not handle):
+            return
+        turn.checkpoint_step = checkpoint.step
+        for frame in handle.transcript.close_message():
+            await self.emit(ctx, frame)
+        await self.emit(ctx, checkpoint.frame(handle.native_id, owner))
 
     async def start_followup(self, ctx, handle):
         turn_id = event_id("agy-followup", handle.native_id, uuid4().hex)

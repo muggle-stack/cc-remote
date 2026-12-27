@@ -325,7 +325,14 @@ function mergeBlocks(
           && existing.done && block.done;
         const plan = keepHistoryPayload
           ? existing.plan : block.plan ?? existing.plan;
+        // A rollout can add the compaction input to a live reset reading.
+        // Never transfer readings based on occurrence order alone.
+        const compactionSummary = existing.processKind === "compaction" && block.processKind === "compaction"
+          && existing.item_id === block.item_id && existing.turn_id === block.turn_id
+          && existing.status === "succeeded" && block.status === "succeeded"
+          ? existing.summary || block.summary : undefined;
         if (!keepHistoryPayload) Object.assign(existing, block);
+        if (compactionSummary) existing.summary = compactionSummary;
         if (sourceOrder != null) existing.sourceOrder = sourceOrder;
         if (pairedOrder != null) existing.liveOrder = pairedOrder;
         if (returnMetadata) Object.assign(existing, returnMetadata);

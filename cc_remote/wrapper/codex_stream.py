@@ -37,7 +37,7 @@ from cc_remote.attachments import (
 )
 from cc_remote.media_upload import original_chat_images
 from cc_remote.protocol import (
-    AssistantMsgStart, Delta, ToolUse, ToolDelta, ToolResult, AssistantMsgEnd,
+    MAX_SAFE_WIRE_INTEGER, AssistantMsgStart, Delta, ToolUse, ToolDelta, ToolResult, AssistantMsgEnd,
     AsyncQuestionSpec,
     ProcessEvent, TurnPlan, TurnDiff, TurnEnd, TurnResult, TurnBinding, TurnUsage, UserMsg, Error,
     StateEvent, ERR_CC_CRASH,
@@ -255,6 +255,7 @@ def codex_rollout_task_bindings(
     return bindings
 _GOAL_TURN_CORRELATION_SECONDS = 5.0
 _MAX_PENDING_HISTORY_COMPACTIONS = 32
+_MAX_SEGMENT_COMPACTION_READINGS = 64
 _MAX_HISTORY_IMAGE_VIEWS_PER_SEGMENT = 128
 _MAX_HISTORY_IMAGE_BYTES_PER_SEGMENT = 64 * 1024 * 1024
 _HISTORY_TURN_SEARCH_CHUNK_BYTES = 4 * 1024 * 1024
@@ -2506,8 +2507,86 @@ async def coalesce_codex_live_notifications(
             await asyncio.gather(next_task, return_exceptions=True)
 
 
+def _compaction_reset(usage, *, live: bool) -> int | None:
+    """Recognize Codex's context reset, never a last request or cumulative usage."""
+    if not isinstance(usage, dict):
+        return None
+    last = usage.get("last" if live else "last_token_usage")
+    if not isinstance(last, dict):
+        return None
+    for snake, camel, default in (
+        ("input_tokens", "inputTokens", None),
+        ("output_tokens", "outputTokens", None),
+        ("cached_input_tokens", "cachedInputTokens", 0),
+        ("cache_write_input_tokens", "cacheWriteInputTokens", 0),
+        ("reasoning_output_tokens", "reasoningOutputTokens", 0),
+    ):
+        count = last.get(camel if live else snake, default)
+        if type(count) is not int or count != 0:
+            return None
+    total = last.get("totalTokens" if live else "total_tokens")
+    window = usage.get("modelContextWindow" if live else "model_context_window")
+    if type(total) is int and 0 < total <= MAX_SAFE_WIRE_INTEGER and (
+        window is None or (type(window) is int and total <= window)
+    ):
+        return total
+    return None
+
+
+def _compaction_input(payload: dict) -> tuple[str, int] | None:
+    """Only retain the input count of this exact compaction request."""
+    record = payload.get("latest_token_usage_record")
+    response = payload.get("compaction_response_id")
+    if (not isinstance(response, str) or not response or not isinstance(record, dict)
+            or record.get("response_id") != response):
+        return None
+    turn, usage = record.get("turn_id"), record.get("usage")
+    count = usage.get("input_tokens") if isinstance(usage, dict) else None
+    if (isinstance(turn, str) and _SAFE_WIRE_ID.fullmatch(turn)
+            and type(count) is int and 0 < count <= MAX_SAFE_WIRE_INTEGER):
+        return turn, count
+    return None
+
+
+def _compaction_summary(after: int | None, *, before: int | None = None, manual=False) -> str | None:
+    parts = ["手动压缩"] if manual else []
+    if after is not None:
+        prefix = f"输入 {before:,} → " if before is not None else ""
+        parts.append(f"{prefix}压缩后约 {after:,} tokens")
+    return " · ".join(parts) or None
+
+
+@dataclass
+class _RolloutCompaction:
+    """Keep only counts across adjacent compacted → metadata → reset → end rows."""
+    request: tuple[str, int] | None = None
+    reset: tuple[str, int | None, int] | None = None
+
+    def observe(self, kind: str, payload: dict, turn_id: str | None) -> str | None:
+        previous, self.reset = self.reset, None
+        event = payload.get("type") if kind == "event_msg" else None
+        if kind == "compacted":
+            self.request = _compaction_input(payload)
+        elif event == "token_count":
+            owner = payload.get("turn_id") or turn_id
+            after = _compaction_reset(payload.get("info"), live=False)
+            if after is not None and isinstance(owner, str) and owner:
+                before = self.request[1] if self.request and self.request[0] == owner else None
+                self.reset = (owner, before, after)
+            self.request = None
+        elif kind not in ("world_state", "turn_context") and event != "thread_settings_applied":
+            self.request = None
+        if previous and event in ("item_completed", "context_compacted"):
+            owner = payload.get("turn_id") or (turn_id if event == "context_compacted" else None)
+            if previous[0] == owner:
+                return _compaction_summary(previous[2], before=previous[1])
+        return None
+
+
 class CodexStreamTranslator:
     def __init__(self, tool_result_max: int):
+        self.manual_compact = False
+        self._reset_usage: tuple[str, str | None, int] | None = None
         self.tool_result_max = tool_result_max
         self._started: set[str] = set()
         self._text_seen: set[str] = set()
@@ -2562,8 +2641,14 @@ class CodexStreamTranslator:
             # A later steer owns a separate answer within the same native turn.
             self._finish_retrying_finals(out)
 
+        # Only trust a reset immediately preceding a completion from the
+        # same thread and turn. Never reuse it for a later compaction.
+        reset, self._reset_usage = self._reset_usage, None
         if method == "thread/tokenUsage/updated":
             owner = _optional_wire_id(p.get("turnId"), "turn")
+            after = _compaction_reset(p.get("tokenUsage"), live=True)
+            if owner and after is not None and not self._turn_closed:
+                self._reset_usage = (owner, _optional_wire_id(p.get("threadId"), "thread"), after)
             usage = msg.get("_cc_remote_usage")
             if owner and isinstance(usage, dict) and not self._turn_closed:
                 out.append(TurnUsage(turn_id=owner, usage=usage))
@@ -3148,6 +3233,14 @@ class CodexStreamTranslator:
             self._text_digests.clear()
             self._completed_plan = None
             self._turn_closed = True
+
+        if method in ("item/completed", "thread/compacted"):
+            for frame in out:
+                if (isinstance(frame, ProcessEvent) and frame.kind == "compaction"
+                        and frame.phase == "end" and frame.status == "succeeded"):
+                    owner = (frame.turn_id, _optional_wire_id(p.get("threadId"), "thread"))
+                    after = reset[2] if reset and reset[:2] == owner else None
+                    frame.summary = _compaction_summary(after, manual=self.manual_compact)
 
         # everything else (raw reasoning, userMessage, mcpServer/startupStatus,
         # thread/status, account/rateLimits, remoteControl…) -> skip.
@@ -4420,9 +4513,8 @@ def codex_translate_history(
     source_stamp = 0.0
     pending_images: list = []   # input_image blocks seen before the next user_message
     pending_legacy_user_item_id: str | None = None
-    pending_compactions: list[
-        tuple[str, float | None, str | None]
-    ] = []
+    pending_compactions: list[tuple[str, float | None, str | None, str | None]] = []
+    compact_usage = _RolloutCompaction()
     pending_agent_message: tuple[dict, int, str] | None = None
     goal_baseline_known, goal_objective = (
         _history_goal_objective_before_offset(path, start_offset)
@@ -4535,10 +4627,10 @@ def codex_translate_history(
         cur_channel = "unknown"
 
     def append_compaction(
-        marker: tuple[str, float | None, str | None],
+        marker: tuple[str, float | None, str | None, str | None],
     ) -> None:
         nonlocal turn_visible
-        item_id, stamp, owner = marker
+        item_id, stamp, owner, summary = marker
         event = ProcessEvent(
             item_id=item_id,
             kind="compaction",
@@ -4546,6 +4638,7 @@ def codex_translate_history(
             status="succeeded",
             turn_id=owner,
             title="压缩上下文",
+            summary=summary,
         )
         if stamp is not None:
             event.ts = stamp
@@ -4893,6 +4986,7 @@ def codex_translate_history(
             try:
                 d = json.loads(line)
             except Exception:
+                compact_usage = _RolloutCompaction()
                 pending_legacy_user_item_id = None
                 if pending_agent_message is not None:
                     payload, pending_line, pending_ts = pending_agent_message
@@ -4906,6 +5000,7 @@ def codex_translate_history(
             ts = _ts(raw_ts)
             source_stamp = ts if ts is not None else last_ts or 0.0
             payload_type = p.get("type")
+            compact_summary = compact_usage.observe(t, p, pending_turn_id or active_turn_id)
             paired_legacy_user_item_id = None
             if pending_legacy_user_item_id is not None:
                 if t == "event_msg" and payload_type == "user_message":
@@ -5468,6 +5563,7 @@ def codex_translate_history(
                         _history_id(item.get("id"), "compaction", line_no, raw_ts),
                         ts,
                         _history_optional_turn_id(p.get("turn_id") or active_turn_id or pending_turn_id),
+                        compact_summary,
                     )
                     if turn_open:
                         append_compaction(marker)
@@ -5618,6 +5714,7 @@ def codex_translate_history(
                     ts,
                     _history_optional_turn_id(
                         active_turn_id or pending_turn_id),
+                    compact_summary,
                 )
                 if turn_open:
                     open_assistant_only_turn("context_compacted")
@@ -6203,13 +6300,15 @@ def codex_history_image_views(
     segment_index: int = 0,
     source_start: int | None = None,
     source_end: int | None = None,
+    compactions: dict[str, str] | None = None,
 ) -> tuple[CodexHistoryImageView, ...]:
     """Recover image reads/generation from one exact native rollout segment.
 
     Official app-server 0.147 can return a successful full turn while omitting
     ``imageView`` items. This deliberately narrow supplement never translates
     ordinary messages/tools and never puts an ``input_image`` base64 body into
-    a history event.
+    a history event. Collect same-id compaction metrics in the same pass when
+    requested, so official detail does not need another rollout scan.
     """
     if (
         not isinstance(native_turn_id, str)
@@ -6239,6 +6338,7 @@ def codex_history_image_views(
     source_complete = False
     open_calls: set[str] = set()
     track_exec_calls = True
+    compact_usage = _RolloutCompaction()
     exec_batch: dict | None = None
     try:
         source = rollout_open(path, "rb")
@@ -6252,12 +6352,23 @@ def codex_history_image_views(
             try:
                 row = json.loads(line)
             except (json.JSONDecodeError, ValueError):
+                compact_usage = _RolloutCompaction()
                 continue
             payload = row.get("payload") if isinstance(row, dict) else None
             if not isinstance(payload, dict):
+                compact_usage = _RolloutCompaction()
                 continue
             row_type = row.get("type")
             payload_type = payload.get("type")
+            if (compactions is not None and current_segment == segment_index
+                    and len(compactions) < _MAX_SEGMENT_COMPACTION_READINGS):
+                summary = compact_usage.observe(row_type, payload, native_turn_id)
+                if summary and payload_type == "item_completed" and payload.get("turn_id") == native_turn_id:
+                    item = payload.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("ContextCompaction", "contextCompaction"):
+                        key = item.get("id")
+                        if isinstance(key, str) and _SAFE_WIRE_ID.fullmatch(key):
+                            compactions[key] = summary
             metadata = payload.get("internal_chat_message_metadata_passthrough")
             metadata_turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
             exact_turn = metadata_turn in (None, native_turn_id)

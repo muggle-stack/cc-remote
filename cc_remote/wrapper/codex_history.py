@@ -455,6 +455,7 @@ def _translate_segment(
             item = image
         if item.get("type") == "userMessage":
             event = _user_message(item, ts=started_ts)
+            translator.manual_compact = event.prompt == "/compact"
             events.append(serialized(event, started_ts))
             continue
         if (
@@ -481,10 +482,8 @@ def _translate_segment(
     final_segment = segment_index == segment_count - 1
     status = turn["status"]
     if final_segment and status != "inProgress":
-        if (status == "completed"
-                and any(item.get("type") == "contextCompaction" for item in segment)
-                and any(item.get("type") == "userMessage"
-                        and _user_message(item, ts=started_ts).prompt == "/compact" for item in segment)):
+        if (status == "completed" and translator.manual_compact
+                and any(item.get("type") == "contextCompaction" for item in segment)):
             events.extend(serialized(event, completed_ts)
                           for event in compact_completion_events(native_turn_id, native_turn_id))
         translated = translator.feed({

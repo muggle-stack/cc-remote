@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
@@ -15,7 +15,9 @@ import sqlite3
 import stat
 from uuid import UUID
 
-from cc_remote.protocol import AssistantMsgEnd, Delta, ProcessStatus, ToolResult, ToolUse, UserMsg
+from cc_remote.protocol import (
+    MAX_SAFE_WIRE_INTEGER, AssistantMsgEnd, Delta, ProcessEvent, ProcessStatus, ToolResult, ToolUse, UserMsg,
+)
 from cc_remote.session_messages import parse_message
 from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, event_id, records, text, wire_session_id
 from cc_remote.wrapper.sanitize import bounded_tool_input
@@ -30,6 +32,82 @@ class NativeTurnTime:
     sent_at: float | None
     answer: bytes | None = None
     answered_at: float | None = None
+    tool_count: int = 0
+    checkpoints: list[tuple[int, _Checkpoint]] = field(default_factory=list)
+
+
+@dataclass
+class _Checkpoint:
+    step: int
+    stamp: float | None
+    before: int | None
+    after: int | None = None
+
+    def frame(self, native_id: str, turn: str) -> ProcessEvent:
+        summary = None
+        if self.before is not None and self.after is not None:
+            summary = f"请求输入 {self.before:,} → {self.after:,} tokens"
+        elif self.before is not None:
+            summary = f"压缩输入 {self.before:,} tokens"
+        elif self.after is not None:
+            summary = f"压缩后请求输入 {self.after:,} tokens"
+        return ProcessEvent(
+            item_id=event_id("agy-compact", native_id, self.step), turn_id=turn,
+            kind="compaction", phase="end", status="succeeded", title="压缩上下文", summary=summary,
+            **({"ts": self.stamp} if self.stamp is not None else {}),
+        )
+
+
+def _request_input(row: dict) -> int | None:
+    # Native log counters, like ACP prompt usage, separate uncached input
+    # from cache reads/writes. Output is the summary, not the new context.
+    counts = (row.get("input_tokens"), row.get("cache_read_tokens", 0), row.get("cache_write_tokens", 0))
+    if all(type(n) is int and n >= 0 for n in counts) and 0 < sum(counts) <= MAX_SAFE_WIRE_INTEGER:
+        return sum(counts)
+    return None
+
+
+def _native_steps(lines):
+    """Look ahead just one step. Never pass through a checkpoint's private text."""
+    pending = None
+    position = 0
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict):
+            row = {}
+        step = row.get("step_index")
+        if pending is not None:
+            if (row.get("type") == "PLANNER_RESPONSE" and row.get("source") == "MODEL"
+                    and row.get("status") == "DONE" and type(step) is int and step == pending.step + 1):
+                pending.after = _request_input(row)
+            yield position, b"", pending
+            pending = None
+        position += len(raw)
+        if row.get("type") == "CHECKPOINT":
+            if (row.get("source") == "SYSTEM" and row.get("status") == "DONE"
+                    and type(step) is int and 0 <= step <= MAX_SAFE_WIRE_INTEGER):
+                pending = _Checkpoint(step, _time(row.get("created_at")), _request_input(row))
+            continue
+        yield position, raw, row
+    if pending is not None:
+        yield position, b"", pending
+
+
+def read_recent_checkpoint(home: Path, native_id: str, since: float) -> _Checkpoint | None:
+    tail = _read_transcript_tail(home, native_id, 256 * 1024)
+    if b"CHECKPOINT" not in tail:
+        return None
+    latest = None
+    for _, _, row in _native_steps(BytesIO(tail)):
+        if isinstance(row, _Checkpoint):
+            if row.stamp is not None and row.stamp >= since:
+                latest = row
+        elif row.get("type") == "USER_INPUT":
+            latest = None
+    return latest
 
 
 def _fingerprint(value: str) -> bytes:
@@ -170,18 +248,16 @@ def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTra
         if turn and answered_at is not None:
             transcript.groups[turn][-1]["ts"] = answered_at
 
-    for line in stream:
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            pending_tool = None
-            continue
-        if not isinstance(row, dict):
-            pending_tool = None
+    for end, _, row in _native_steps(stream):
+        previous_tool, pending_tool = pending_tool, None
+        if isinstance(row, _Checkpoint):
+            if turn := transcript.turn_id:
+                for frame in transcript.close_message():
+                    transcript.remember(frame, replay=True)
+                transcript.remember(row.frame(native_id, turn), replay=True)
             continue
         kind = row.get("type")
-        position = offset + stream.tell()
-        previous_tool, pending_tool = pending_tool, None
+        position = offset + end
         if kind == "USER_INPUT" and isinstance(row.get("content"), str):
             finish_turn()
             answered_at = None
@@ -311,12 +387,16 @@ def read_native_subagent_detail(home: Path, child: str, run_id: str) -> tuple[li
     """Read events and their revision from the same bounded transcript window."""
     events = []
     revision = sha256(run_id.encode("utf-8"))
-    for raw in _read_transcript_tail(home, child, 2 * 1024 * 1024).splitlines()[-512:]:
-        try:
-            row = json.loads(raw)
-        except (ValueError, RecursionError):
+    lines = _read_transcript_tail(home, child, 2 * 1024 * 1024).splitlines()[-512:]
+    for _, raw, row in _native_steps(lines):
+        if isinstance(row, _Checkpoint):
+            event = row.frame(child, run_id).model_dump(mode="json", exclude_none=True, exclude={"ts"})
+            if row.stamp is not None:
+                event["ts"] = row.stamp
+            events.append(event)
+            revision.update(json.dumps(event, sort_keys=True).encode())
             continue
-        if not isinstance(row, dict) or row.get("type") != "PLANNER_RESPONSE":
+        if row.get("type") != "PLANNER_RESPONSE":
             continue
         step = row.get("step_index")
         if type(step) is not int or step < 0:
@@ -351,18 +431,19 @@ def read_native_subagent_detail(home: Path, child: str, run_id: str) -> tuple[li
 
 def read_native_turn_times(home: Path, native_id: str) -> list[NativeTurnTime]:
     turns: list[NativeTurnTime] = []
-    for line in _read_transcript_tail(home, native_id).splitlines():
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
+    for _, _, row in _native_steps(BytesIO(_read_transcript_tail(home, native_id))):
+        if isinstance(row, _Checkpoint):
+            if turns:
+                turns[-1].checkpoints.append((turns[-1].tool_count, row))
             continue
-        if not isinstance(row, dict) or not isinstance(content := row.get("content"), str):
-            continue
-        if row.get("type") == "USER_INPUT":
+        content = row.get("content")
+        if row.get("type") == "USER_INPUT" and isinstance(content, str):
             turns.append(NativeTurnTime(_fingerprint(_prompt_text(content)), _time(row.get("created_at"))))
-        elif row.get("type") == "PLANNER_RESPONSE" and turns and content.strip():
-            turns[-1].answer = _fingerprint(content)
-            turns[-1].answered_at = _time(row.get("created_at"))
+        elif row.get("type") == "PLANNER_RESPONSE" and turns:
+            turns[-1].tool_count += sum(1 for call in records(row.get("tool_calls")) if call.get("name"))
+            if isinstance(content, str) and content.strip():
+                turns[-1].answer = _fingerprint(content)
+                turns[-1].answered_at = _time(row.get("created_at"))
     return turns
 
 
@@ -398,6 +479,14 @@ def apply_native_turn_times(transcript: AntigravityTranscript, native: list[Nati
             continue
         if match.sent_at is not None:
             group[0].setdefault("ts", match.sent_at)
+        if match.checkpoints:
+            # ACP replay omits checkpoints. Only insert at a verified turn
+            # boundary when the tool sequence can be reconciled.
+            boundaries = [1] + [i + 1 for i, row in enumerate(group) if row["type"] == "tool_result"]
+            if len(boundaries) == match.tool_count + 1:
+                for count, checkpoint in reversed(match.checkpoints):
+                    frame = checkpoint.frame(transcript.native_id, group[0]["msg_id"])
+                    transcript.remember(frame, replay=True, before=boundaries[count])
         if (key[1] is not None and key[1] == match.answer and match.answered_at is not None
                 and (match.sent_at is None or match.answered_at >= match.sent_at)):
             for entry in group:

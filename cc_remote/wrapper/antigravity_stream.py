@@ -184,7 +184,7 @@ class AntigravityTranscript:
         self.detachable: dict[str, BackgroundProcessItem] = {}
         self.background: dict[str, BackgroundProcessItem] = {}
 
-    def remember(self, frame, *, replay=False) -> None:
+    def remember(self, frame, *, replay=False, before: int | None = None) -> None:
         owner = getattr(frame, "turn_id", None) or self.turn_id
         group = self.groups.get(owner)
         if group is None:
@@ -216,7 +216,9 @@ class AntigravityTranscript:
             size = len(frame.model_copy(update={"prompt": entry["prompt"]}).model_dump_json(exclude_none=True).encode())
         if self.sizes[owner] + size > _MAX_TURN_BYTES and entry["type"] not in {"turn_end", "assistant_msg_end", "turn_usage"}:
             return
-        if previous.get("type") == "turn_end":
+        if before is not None:
+            group.insert(before, entry)
+        elif previous.get("type") == "turn_end":
             group.insert(len(group) - 1, entry)
         else:
             group.append(entry)

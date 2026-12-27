@@ -298,6 +298,14 @@ const compaction = (item_id: string): Block => ({
   status: "succeeded", turn_id: compactionNativeId,
   title: "压缩上下文", done: true,
 });
+const resetRow = { ...compaction("compact"), summary: "压缩后约 9,000 tokens" };
+const usageRow = { ...compaction("compact"), summary: "输入 100,000 → 压缩后约 9,000 tokens" };
+for (const preferDetail of [true, false]) {
+  const [complete] = mergeDetailWithLiveTail([usageRow], [resetRow], preferDetail);
+  assert.equal(complete.kind === "process" && complete.summary, usageRow.summary);
+  const [fallback] = mergeDetailWithLiveTail([compaction("compact")], [resetRow], preferDetail);
+  assert.equal(fallback.kind === "process" && fallback.summary, resetRow.summary);
+}
 const compactionOwner: Turn = {
   id: "source-compaction-owner", forkPointId: compactionNativeId,
   prompt: "long task", done: true,
