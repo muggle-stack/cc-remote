@@ -93,7 +93,7 @@ import { bumpSessionActivity, setSessionPinned } from "./session-order";
 import { normalizeSessionList } from "./session-list";
 import { BTW_SPEED_NOTICE_ID } from "./notice-presentation";
 import {
-  CODEX_SPEED_PROBLEMS, codexTransportInterruption, engineSetupProblem,
+  CODEX_READ_NOTICE_ID, CODEX_READ_PROBLEM, CODEX_SPEED_PROBLEMS, codexTransportInterruption, engineSetupProblem,
   presentCommandProblem, presentTurnProblem,
 } from "./problem-presentation";
 import { isUpdateMaintenance, UPDATE_MAINTENANCE_MESSAGE } from "./update-maintenance.ts";
@@ -2444,6 +2444,9 @@ function applyCompletionProjection(
   if (!runtime.completion
       || incoming.revision > runtime.completion.revision) {
     runtime.completion = incoming;
+    if (!incoming.unread) {
+      runtime.notices = runtime.notices.filter(notice => notice.notice_id !== CODEX_READ_NOTICE_ID);
+    }
     return;
   }
   if (incoming.revision === runtime.completion.revision
@@ -6661,6 +6664,17 @@ function reduceEvent(
       }
       if (!e.msg_id) {
         const problem = presentCommandProblem(e);
+        // Read receipts are automatic, scoped to one session, and recoverable
+        // via the next authoritative read projection (including older wrappers).
+        if (e.sid && problem === CODEX_READ_PROBLEM) {
+          return patch(state, e.sid, rt => {
+            if (rt.completion?.unread === false) return;
+            rt.notices = mergeNotices(rt.notices, [{
+              v: e.v, ts: e.ts, type: "notice", sid: e.sid, notice_id: CODEX_READ_NOTICE_ID,
+              severity: "warning", category: "runtime", title: "已读未同步", message: problem,
+            }]);
+          });
+        }
         // Centered side chats cover the main header. Keep a rejection in
         // its own fork, until dismissed or superseded by a native tier.
         const title = CODEX_SPEED_PROBLEMS.get(problem);

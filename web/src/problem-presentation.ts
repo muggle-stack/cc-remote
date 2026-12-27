@@ -53,8 +53,10 @@ const STOP_TIMEOUT_FAILURE = "停止确认超时，本轮未确认完成。";
 const CODEX_PROVIDER_MISMATCH =
   "当前模型服务商与此会话保存的服务商不同，本次未发送。"
   + "历史仍可查看；请切回原服务商继续，或使用分支功能在当前服务商下创建新会话。";
+export const CODEX_READ_PROBLEM = "已读状态暂未确认，请重新打开会话确认。";
+export const CODEX_READ_NOTICE_ID = "codex-read-receipt";
 const CODEX_METADATA_PROBLEMS = new Set([
-  "已读状态暂未确认，请重新打开会话确认。",
+  CODEX_READ_PROBLEM,
   "Codex 置顶状态暂未确认，请刷新列表查看。",
 ]);
 // Speed controls share the internal error code with private diagnostics.

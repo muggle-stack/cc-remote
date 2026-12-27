@@ -10643,6 +10643,32 @@ for (const engine of ["codex", "claude", "dsh", "antigravity"] as const) {
   });
 }
 
+test("Codex automatic read receipt feedback stays local and clears on confirmation", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", parentState: "running" });
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  const sid = "layout-parent";
+  relay.emit({ type: "user_msg", sid, msg_id: "turn", prompt: "继续处理任务" });
+  const acks = () => relay.commands.filter(c => c.type === "acknowledge_completion");
+  relay.emit({ type: "completion_state", sid, completion_id: "completed-A", unread: true, revision: 278 });
+  await expect.poll(() => acks().length).toBeGreaterThan(0);
+  const ack = acks().at(-1)!;
+  const badge = page.getByRole("button", { name: "状态详情：已读未同步" });
+  const failure = { type: "error" as const, sid, request_id: ack.cmd_id, to: ack.client_id,
+    code: "busy", message: "已读状态暂未确认，请重新打开会话确认。" };
+  relay.emit(failure);
+  await expect(badge).toBeVisible();
+  await expect(page.getByRole("button", { name: "状态详情：操作未完成" })).toHaveCount(0);
+  relay.emit({ type: "completion_state", sid, completion_id: "older", unread: false, revision: 270 });
+  await expect(badge).toBeVisible();
+  relay.emit({ type: "completion_state", sid, completion_id: "codex-read-test", unread: false, revision: 279 });
+  await expect(badge).toHaveCount(0);
+  relay.emit(failure);
+  relay.emit({ type: "completion_state", sid, completion_id: "completed-B", unread: true, revision: 280 });
+  await expect.poll(() => acks().some(c => c.completion_id === "completed-B")).toBe(true);
+  await expect(badge).toHaveCount(0);
+});
+
 test("Codex agent detail expands parent reports and still opens nested children", async ({ page }) => {
   await useClassicProcess(page, "codex");
   const relay = await mockRightPanelRelay(page, { engine: "codex" });
@@ -16476,6 +16502,24 @@ test("HTML preview opens interactive by default and stays isolated under product
     "data-script-ran",
     "yes",
   );
+});
+
+test("local Markdown file links recover a missing closing angle in saved replies", async ({ page }) => {
+  const path = "/Users/dev/project/codex_agent_activity.py";
+  const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
+    id: "review", prompt: "审查", done: true,
+    blocks: [{ kind: "text", message_id: "reply", channel: "final", done: true,
+      text: `[源码](<${path}#L249-L251) 和 \`[代码](<${path})\`` }],
+  }] });
+  await page.goto("/");
+  const link = page.getByRole("button", { name: `在 Remote 中打开 ${path}:249`, exact: true });
+  await expect(link).toHaveCount(1);
+  await expect(page.locator(".message-file-link")).toHaveCount(1);
+  const requests = () => relay.commands.filter(c => c.type === "get_file_preview");
+  expect(requests()).toHaveLength(0);
+  await link.click();
+  await expect.poll(requests).toHaveLength(1);
+  expect(requests()[0]).toMatchObject({ path, sid: "layout-parent" });
 });
 
 test("local Markdown file links recover a repeated path with an extra slash in saved replies", async ({ page }) => {

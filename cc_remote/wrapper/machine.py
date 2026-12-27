@@ -27692,6 +27692,7 @@ class WrapperMachine:
             state = native_read_state(response.get("readState"))
             if state is None:
                 raise ValueError("native read state unavailable")
+            superseded = False
             if native_receipt:
                 if read_receipt_id(state) != cmd.completion_id:
                     raise ValueError("seen native read revision changed")
@@ -27708,11 +27709,20 @@ class WrapperMachine:
                 })
                 turns = page.get("data") if isinstance(page, dict) else None
                 latest = turns[0] if isinstance(turns, list) and len(turns) == 1 else None
-                if (not isinstance(latest, dict) or latest.get("id") != cmd.completion_id
-                        or latest.get("status") != "completed"):
-                    raise ValueError("seen live terminal is no longer the latest result")
+                if (not isinstance(latest, dict) or not isinstance(latest.get("id"), str)
+                        or not latest["id"] or latest.get("status") not in
+                        ("completed", "inProgress", "failed", "interrupted")):
+                    raise ValueError("invalid latest Codex turn")
+                # A goal may already have advanced by the time the browser
+                # acknowledges the previous terminal. Never read the new turn
+                # on its behalf or turn a stale receipt into a command error.
+                superseded = latest["id"] != cmd.completion_id or latest["status"] == "inProgress"
+                if not superseded and latest["status"] != "completed":
+                    raise ValueError("inconsistent live completion")
+                if superseded:
+                    self._invalidate_codex_session_catalog()
             current = self._session_presentation.get("codex", sid)
-            if (current.completion_revision != observed.completion_revision
+            if (superseded or current.completion_revision != observed.completion_revision
                     or current.completion_id != observed.completion_id):
                 event = self._completion_state(current)
                 if ctx is not None:

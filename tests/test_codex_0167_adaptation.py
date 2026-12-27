@@ -433,7 +433,7 @@ def test_live_completion_ack_updates_native_state_before_catalog_refresh(tmp_pat
 
 
 @pytest.mark.parametrize("race", [
-    "newer-turn", "manual-unread", "in-progress", "newer-local",
+    "newer-turn", "goal-continued", "manual-unread", "in-progress", "newer-local", "invalid-latest",
     "newer-during-write", "conflict", "timeout",
 ])
 def test_live_read_ack_cannot_clear_unseen_activity(tmp_path, race):
@@ -454,8 +454,12 @@ def test_live_read_ack_cannot_clear_unseen_activity(tmp_path, race):
             if method == "thread/turns/list":
                 if race == "newer-local":
                     machine._session_presentation.mark_completion("codex", sid, "new-turn")
-                return {"data": [{"id": "new-turn" if race == "newer-turn" else "seen-turn",
-                                  "status": "inProgress" if race == "in-progress" else "completed"}]}
+                if race == "invalid-latest":
+                    return {"data": [{}]}
+                new = race in {"newer-turn", "goal-continued"}
+                running = race in {"in-progress", "goal-continued"}
+                return {"data": [{"id": "new-turn" if new else "seen-turn",
+                                  "status": "inProgress" if running else "completed"}]}
             assert method == "thread/readState/update" and params["expectedRevision"] == "observed"
             if race == "newer-during-write":
                 machine._session_presentation.mark_completion("codex", sid, "new-turn")
@@ -467,8 +471,12 @@ def test_live_read_ack_cannot_clear_unseen_activity(tmp_path, race):
             raise AssertionError("unseen activity must not be acknowledged")
 
         machine._codex_rpc_for_profile = rpc
-        await machine._handle_acknowledge_completion(AcknowledgeCompletion(
+        event = await machine._handle_acknowledge_completion(AcknowledgeCompletion(
             sid=sid, completion_id="seen-turn"))
+        if race in {"newer-turn", "in-progress", "goal-continued", "newer-local", "newer-during-write"}:
+            assert event.type == "completion_state" and event.unread
+        else:
+            assert event.type == "error"
         assert machine._session_presentation.get("codex", sid).completion_unread
         assert calls.count("thread/readState/update") == int(race in {"newer-during-write", "conflict", "timeout"})
     asyncio.run(run())
