@@ -4235,15 +4235,24 @@ def _collab_event(item: dict, turn_id: str | None, completed: bool):
             safe_states[str(agent_id)[:128]] = {
                 "status": _process_status(state.get("status")),
             }
+    receivers = item.get("receiverThreadIds")
+    if receivers is None:
+        receivers = item.get("receiver_thread_ids")
     input_value = bounded_tool_input({
         "prompt": item.get("prompt"),
         "model": item.get("model"),
         "reasoning_effort": item.get("reasoningEffort"),
-        "receivers": item.get("receiverThreadIds"),
+        "receivers": receivers,
         "agents": safe_states,
     }, 64 * 1024)
-    receivers = item.get("receiverThreadIds")
-    if isinstance(receivers, list) and len(receivers) == 1 and isinstance(receivers[0], str):
+    # Keep validated routing metadata even when an oversized prompt was elided.
+    if (isinstance(receivers, list) and len(receivers) <= 32
+            and all(isinstance(s, str) and _SAFE_WIRE_ID.fullmatch(s) for s in receivers)):
+        input_value["receivers"] = receivers
+    if tool in {"wait", "wait_agent", "waitAgent"} and receivers in (None, []):
+        # A timeout-only wait has no child transcript of its own.
+        input_value["agent_run_id"] = None
+    elif isinstance(receivers, list) and len(receivers) == 1 and isinstance(receivers[0], str):
         input_value["agent_run_id"] = f"codex-agent:{receivers[0]}"
     return ProcessEvent(
         item_id=_live_id(item.get("id"), "collab-agent"),
@@ -4381,6 +4390,7 @@ def codex_translate_history(
     active_task_ids: set[str] | frozenset[str] | tuple[str, ...] = (),
     client_message_ids: dict[str, str] | None = None,
     segment_client_message_ids: dict[tuple[str, int], str] | None = None,
+    agent_sink=None,
 ) -> tuple[list, str | None]:
     """Translate a Codex rollout .jsonl into wire events (same vocabulary as the
     live stream) + the model used. Codex analog of stream.translate_history.
@@ -4388,7 +4398,8 @@ def codex_translate_history(
     A turn = persisted user boundary -> (function_call/reasoning...) -> agent_message.
     Skips the <environment_context>/<permissions> developer/user envelope messages;
     uses the clean event_msg user_message / agent_message text. Returns
-    (events, model)."""
+    (events, model). With an agent sink, stream public events to the
+    detail index and retain only the last event for terminal look-behind."""
     events: list = []
     model: str | None = None
     turn_open = False
@@ -4443,6 +4454,12 @@ def codex_translate_history(
     seen_agent_item_ids: set[str] = set()
     seen_reasoning: set[tuple[str, str]] = set()
 
+    def text_key(text):
+        # The agent index may span many megabytes of answers and summaries.
+        if agent_sink is not None and isinstance(text, str):
+            return hashlib.sha256(text.encode()).hexdigest()
+        return text
+
     def _ts(iso: str):
         try:
             return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
@@ -4455,6 +4472,9 @@ def codex_translate_history(
         # win; other events inherit their current JSONL record's timestamp.
         if "ts" not in event.model_fields_set:
             event.ts = source_stamp
+        if agent_sink is not None:
+            agent_sink.append(event)
+            events.clear()
         events.append(event)
 
     def _stable_id(kind: str, line_no: int, raw_ts: str = "", identity=None) -> str:
@@ -4562,8 +4582,12 @@ def codex_translate_history(
     ) -> None:
         nonlocal turn_visible
         history_tools[tool_id] = (
-            tool, category, title, server, tool_input)
+            tool, category, title, server, tool_input if agent_sink is None else {})
         if tool_id in seen_tool_uses:
+            if agent_sink is not None:
+                agent_sink.update_tool(tool_id, tool, category, title, server, tool_input)
+                turn_visible = True
+                return
             for event in reversed(events):
                 if isinstance(event, ToolUse) and event.tool_use_id == tool_id:
                     event.tool = tool
@@ -4592,6 +4616,10 @@ def codex_translate_history(
         if "ts" not in result.model_fields_set:
             result.ts = source_stamp
         if result.tool_use_id in seen_tool_results:
+            if agent_sink is not None:
+                agent_sink.replace_result(result)
+                turn_visible = True
+                return
             for index in range(len(events) - 1, -1, -1):
                 event = events[index]
                 if (isinstance(event, ToolResult)
@@ -4727,7 +4755,7 @@ def codex_translate_history(
             str(active_turn_id or pending_turn_id or ""),
             (f"async:{channel}:{item_id or payload.get('id') or line_no}"
              if payload.get("delivery") == "async" else channel),
-            text,
+            text_key(text),
         )
         if not text or (native_id is None and key in seen_agent_messages):
             return
@@ -4771,7 +4799,7 @@ def codex_translate_history(
         append_event(Delta(
             message_id=cur_mid, text=text, channel="final"))
         close_assistant()
-        seen_agent_messages.add((turn_key, "final", text))
+        seen_agent_messages.add((turn_key, "final", text_key(text)))
         turn_visible = True
         turn_text_visible = True
         turn_final_visible = True
@@ -4855,6 +4883,8 @@ def codex_translate_history(
     try:
         f = rollout_open(path, "rb")
     except Exception:
+        if agent_sink is not None:
+            raise
         return [], None
     with f:
         if start_offset > 0:
@@ -5166,7 +5196,7 @@ def codex_translate_history(
                     tool, category, title, server = _hist_tool_presentation(
                         p.get("name"), hist_input)
                     history_tools[tool_id] = (
-                        tool, category, title, server, hist_input)
+                        tool, category, title, server, hist_input if agent_sink is None else {})
                     if tool_id not in seen_tool_uses:
                         seen_tool_uses.add(tool_id)
                         turn_visible = True
@@ -5456,7 +5486,6 @@ def codex_translate_history(
                     open_assistant_only_turn()
                     append_event(_collab_event({
                         **item,
-                        "receiverThreadIds": item.get("receiverThreadIds") or item.get("receiver_thread_ids"),
                         "senderThreadId": item.get("senderThreadId") or item.get("sender_thread_id"),
                         "agentsStates": item.get("agentsStates") or item.get("agents_states"),
                         "reasoningEffort": item.get("reasoningEffort") or item.get("reasoning_effort"),
@@ -5488,7 +5517,7 @@ def codex_translate_history(
                         turn_visible = True
             elif t == "response_item" and payload_type == "reasoning":
                 summary = reasoning_summary(p)
-                key = (str(active_turn_id or pending_turn_id or ""), summary)
+                key = (str(active_turn_id or pending_turn_id or ""), text_key(summary))
                 if summary and key not in seen_reasoning:
                     seen_reasoning.add(key)
                     open_assistant_only_turn()
@@ -5505,7 +5534,7 @@ def codex_translate_history(
                     ))
             elif t == "event_msg" and payload_type == "agent_reasoning":
                 summary = _agent_reasoning_summary(p)
-                key = (str(active_turn_id or pending_turn_id or ""), summary)
+                key = (str(active_turn_id or pending_turn_id or ""), text_key(summary))
                 if summary and key not in seen_reasoning:
                     seen_reasoning.add(key)
                     open_assistant_only_turn()
@@ -5607,8 +5636,9 @@ def codex_translate_history(
                     open_assistant_only_turn()
                 if turn_open:
                     turn_key = str(active_turn_id or pending_turn_id or "")
+                    last_key = text_key(last)
                     last_already_visible = any(
-                        key[0] == turn_key and key[2] == last
+                        key[0] == turn_key and key[2] == last_key
                         for key in seen_agent_messages)
                     if (not turn_final_visible and isinstance(last, str) and last
                             and not last_already_visible):
@@ -5618,7 +5648,7 @@ def codex_translate_history(
                         append_event(Delta(
                             message_id=cur_mid, text=last, channel="final"))
                         close_assistant()
-                        seen_agent_messages.add((turn_key, "final", last))
+                        seen_agent_messages.add((turn_key, "final", last_key))
                         turn_visible = True
                         turn_text_visible = True
                         turn_final_visible = True
@@ -5679,7 +5709,7 @@ def codex_translate_history(
         # A following user record closes this visible segment, not the native
         # task. Never emit a native terminal id/fork point for this boundary.
         close_turn("steered", 0, False, segment_end_ts, authoritative_boundary=False)
-    return events, model
+    return events if agent_sink is None else [], model
 
 
 def _hist_tool_name(name) -> str:

@@ -91,6 +91,63 @@ const advancedLive = acceptAgentDetail(duplicateLive, {
 assert.equal(advancedLive.detailRevision, "agent-revision-2");
 assert.equal(advancedLive.status, "succeeded");
 
+// 10,600 calls exceed the former 12,000-event slice. Both edges must remain
+// reachable even when the latest incoming page is the only retained page.
+{
+  const { setBrowserResourceMode } = await import("../src/resource-profiles.ts");
+  for (const [mode, cap] of [["performance", 3], ["balanced", 2], ["low_memory", 1]] as const) {
+    setBrowserResourceMode(mode);
+    const total = 10600;
+    let run = emptyAgentRun("agent-run");
+    function read(end: number, first = false) {
+      const start = Math.max(0, end - 192);
+      const events: ServerEvent[] = [];
+      for (let i = start; i < end; i++) {
+        const id = String(i + 1);
+        events.push({ type: "tool_use", v: 107, ts: 1, tool_use_id: id, message_id: id,
+          tool: "shell", input: {} }, { type: "tool_result", v: 107, ts: 1,
+          tool_use_id: id, content: id, is_error: false });
+      }
+      run = acceptAgentDetail(run, { ...initialAgentDetail, events, before: first ? null : String(end),
+        has_more: !!start, oldest_cursor: start ? String(start) : null,
+        has_newer: end < total, newer_cursor: end < total ? String(end + 192) : null });
+      assert.ok(run.blocks.length <= 192 * cap);
+      assert.ok(run.blocks.every(b => b.kind === "tool" && b.result?.content === b.tool_use_id));
+    }
+    read(total, true);
+    let end = total;
+    while (run.hasMore) {
+      assert.equal(Number(run.oldestCursor), end -= 192);
+      read(end);
+      assert.equal((run.events[0] as { tool_use_id: string }).tool_use_id, String(Math.max(0, end - 192) + 1));
+    }
+    let count = 0;
+    while (run.hasNewer) {
+      assert.ok(++count < 60);
+      const next = Number(run.newerCursor);
+      read(next);
+      assert.equal((run.events.at(-1) as { tool_use_id: string }).tool_use_id, String(next));
+    }
+    assert.equal((run.events.at(-1) as { tool_use_id: string }).tool_use_id, String(total));
+  }
+  setBrowserResourceMode("performance");
+}
+
+{
+  const tools = projectAgentEvents([398, 399, 400].map(n => ({
+    type: "tool_use", v: PROTOCOL_VERSION, ts: n, tool_use_id: String(n),
+    message_id: "row-" + n, tool: "Read", input: {}, agent_step: n === 400 ? undefined : n,
+  })));
+  assert.deepEqual(tools.map(b => b.kind === "tool" && b.agentStep), [398, 399, 400]);
+  const pending = { ...acceptedAgent, pendingCursor: "older", pendingDirection: "older" as const,
+    pendingRevision: "agent-revision", loading: true };
+  const changed = acceptAgentDetail(pending, {
+    ...initialAgentDetail, detail_revision: "new", before: "older",
+  });
+  assert.equal(changed.events, pending.events);
+  assert.ok(changed.error && !changed.loading);
+}
+
 const opaqueDirectSummary: Turn = {
   id: "opaque-direct", prompt: "hello", done: true,
   processDetailState: "unknown", detailReasons: [],

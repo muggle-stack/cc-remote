@@ -125,7 +125,8 @@ class DshRuntime:
         self.default_model: str | None = None
         self.default_effort: str | None = None
         self.history_pages: OrderedDict[tuple[str, str], tuple[list, int]] = OrderedDict()
-        self.agent_pages: OrderedDict[tuple[str, str, str], tuple[list, dict]] = OrderedDict()
+        self.agent_links: OrderedDict[tuple[str, str, int, int], int] = OrderedDict()
+        self.agent_pages: OrderedDict[tuple[str, str, str], tuple[list, int | None, int]] = OrderedDict()
         self.changes = DshChanges(self)
         self.history_cursors: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.fork_boundaries: OrderedDict[tuple[str, str], int] = OrderedDict()
@@ -737,30 +738,66 @@ class DshRuntime:
             entry = next((r for r in catalog["entries"] if r["id"] == row["sessionId"]), {})
             result.title = str(entry.get("label") or "DSH 子代理")[:1024]
             result.parent_run_id = parent if parent != cmd.session_id else None
-            key = (cmd.session_id, cmd.run_id, cmd.detail_revision or "")
-            before = cmd.before
-            if before and before.startswith("native:"):
-                snapshot = await self._read_snapshot(cmd.run_id, before_seq=int(before[7:]), max_messages=40)
-                before = None
-            elif before:
+            # Native pages run backwards. Keep only their adjacent cut points
+            # beyond the payload LRU, and always replay against the same asOfSeq.
+            cursor = cmd.before
+            before, earliest = None, False
+            if cursor and cursor.startswith("ds1:"):
+                _, high, cut, part = cursor.split(":")
+                through, stop = int(high), int(cut)
+                source = f"dsh-agent-{through}"
+                if cmd.detail_revision != source or not 0 <= stop <= through + 1:
+                    raise DshError("detail_expired", "代理记录已更新，请重新打开。")
+                earliest = part == "head"
+                before = None if part in {"head", "tail"} else part
+                key = (cmd.session_id, cmd.run_id, f"{source}:{stop}")
                 cached = self.agent_pages.get(key)
                 if cached is None:
-                    raise DshError("detail_expired", "代理记录已更新，请重新打开。")
-                snapshot = cached[1]
+                    snapshot = await self._read_snapshot(cmd.run_id, through_seq=through,
+                        before_seq=stop if stop <= through else None, max_messages=40)
+            elif cursor:
+                raise DshError("detail_expired", "代理记录已更新，请重新打开。")
             else:
                 snapshot = await self._read_snapshot(cmd.run_id, max_messages=40)
-            _, frames = self._project(snapshot)
-            events = history_events(frames)
-            source = f"dsh-agent-{snapshot['cursor']}-{snapshot['records'][0]['event']['seq'] if snapshot['records'] else 0}"
-            key = (cmd.session_id, cmd.run_id, source)
-            self.agent_pages[key] = (events, snapshot)
-            self.agent_pages.move_to_end(key)
-            while len(self.agent_pages) > 12 or sum(len(json.dumps(p).encode()) for p in self.agent_pages.values()) > 32 * 1024 * 1024:
-                self.agent_pages.popitem(last=False)
+                through = snapshot["cursor"]
+                stop = through + 1
+                source = f"dsh-agent-{through}"
+                key = (cmd.session_id, cmd.run_id, f"{source}:{stop}")
+                cached = None
+            if cached is None:
+                _, frames = self._project(snapshot)
+                events = history_events(frames)
+                lower = (snapshot["records"][0]["event"]["seq"]
+                         if snapshot.get("hasMore") and snapshot["records"] else None)
+                size = len(json.dumps(events, ensure_ascii=False).encode())
+                self.agent_pages[key] = (events, lower, size)
+                while (len(self.agent_pages) > 12 or
+                       sum(p[2] for p in self.agent_pages.values()) > 32 * 1024 * 1024):
+                    self.agent_pages.popitem(last=False)
+            else:
+                events, lower, _ = cached
+                self.agent_pages.move_to_end(key)
             page, more, oldest, newer, newest = _turn_detail_page(events, before=before,
-                limit=cmd.limit or 192, max_bytes=2 * 1024 * 1024)
-            if not more and snapshot.get("hasMore") and snapshot["records"]:
-                more, oldest = True, f"native:{snapshot['records'][0]['event']['seq']}"
+                limit=cmd.limit or 192, max_bytes=2 * 1024 * 1024, earliest=earliest, agent=True)
+            prefix = f"ds1:{through}:"
+            if more:
+                oldest = f"{prefix}{stop}:{oldest}"
+            elif lower is not None:
+                if lower >= stop:
+                    raise DshError("invalid_history", "代理记录分页未前进。")
+                link = (cmd.session_id, cmd.run_id, through, lower)
+                self.agent_links[link] = stop
+                self.agent_links.move_to_end(link)
+                if len(self.agent_links) > 4096:
+                    self.agent_links.popitem(last=False)
+                more, oldest = True, f"{prefix}{lower}:tail"
+            if newer:
+                newest = f"{prefix}{stop}:{newest}"
+            elif stop <= through:
+                upper = self.agent_links.get((cmd.session_id, cmd.run_id, through, stop))
+                if upper is None:
+                    raise DshError("detail_expired", "代理记录已更新，请重新打开。")
+                newer, newest = True, f"{prefix}{upper}:head"
             terminal = next((e for e in reversed(events) if e["type"] == "turn_end"), None)
             result.status = "running" if row.get("running") else (
                 "failed" if terminal and terminal["result"].get("is_error") else

@@ -193,7 +193,259 @@ async def test_machine_pages_and_invalidates_details_without_engine_access(tmp_p
     page = await machine._handle_get_agent_detail(cmd)
     assert page.authoritative and page.events != detail.events
     assert len(page.events) == 1 and page.events[0]["type"] == "tool_use"
-    child.write_text(child.read_text() + json.dumps({"type": "event_msg", "payload": {
-        "type": "task_complete", "turn_id": "t"}}) + "\n")
+    prefix = child.read_bytes()
+    with child.open("a") as stream:
+        for kind, body in [("event_msg", {"type": "task_complete", "turn_id": "t"}),
+                           task("later"), answer("new answer")]:
+            stream.write(json.dumps({"type": kind, "payload": body}) + "\n")
+    again = await machine._handle_get_agent_detail(cmd)
+    assert again.authoritative and again.detail_revision == detail.detail_revision
+    assert again.events == page.events and again.oldest_cursor == page.oldest_cursor
+    cmd.before = page.oldest_cursor
+    first = await machine._handle_get_agent_detail(cmd)
+    assert first.authoritative and not first.has_more and not first.oldest_cursor
+    assert "new answer" not in json.dumps(first.events)
+    # An edit inside the prefix must invalidate even if followed by an append.
+    child.write_bytes(child.read_bytes().replace(b"answer", b"edited", 1))
     stale = await machine._handle_get_agent_detail(cmd)
     assert not stale.authoritative and "已更新" in stale.error
+    child.write_bytes(prefix[:-1])
+    truncated = await machine._handle_get_agent_detail(cmd)
+    assert not truncated.authoritative and "已更新" in truncated.error
+
+
+@pytest.mark.asyncio
+async def test_codex_pages_count_only_real_blocks_and_keep_tool_ordinals(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path, id="primary"), sid))
+    ctx = _mk_ctx("parent", "parent")
+    ctx.engine = "codex"
+    machine.sessions[ctx.key] = ctx
+    rollout(tmp_path, "parent")
+
+    def call(i):
+        return "response_item", {"type": "function_call", "name": "exec_command",
+                                 "call_id": f"cmd-{i}", "arguments": '{"cmd":"pwd"}'}
+
+    path = rollout(tmp_path, "child", "parent", rows=[task("first"), call(1)])
+    cmd = SimpleNamespace(session_id="parent", run_id="codex-agent:child", request_id="r",
+                          client_id="browser", revision=None, detail_revision=None, before=None, limit=1)
+    short = await machine._handle_get_agent_detail(cmd)
+    assert short.authoritative and not short.has_more and short.oldest_cursor is None
+    assert [e["agent_step"] for e in short.events if e["type"] == "tool_use"] == [1]
+    with path.open("a") as stream:
+        for kind, body in [activity("other"), call(2), call(3)]:
+            stream.write(json.dumps({"type": kind, "payload": body}) + "\n")
+    cmd.limit = 2
+    tail = await machine._handle_get_agent_detail(cmd)
+    assert tail.authoritative and tail.has_more
+    assert [e["agent_step"] for e in tail.events if e["type"] == "tool_use"] == [2, 3]
+    cmd.before, cmd.detail_revision = tail.oldest_cursor, tail.detail_revision
+    start = await machine._handle_get_agent_detail(cmd)
+    assert start.authoritative and not start.has_more and start.oldest_cursor is None
+    assert [e["type"] for e in start.events] == ["tool_use", "process"]
+    assert start.events[0]["agent_step"] == 1
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_codex_agent_append_during_translation_rechecks_the_exact_prefix(tmp_path, monkeypatch, edit):
+    from cc_remote.wrapper import codex_agents
+    rollout(tmp_path, "parent")
+    child = rollout(tmp_path, "child", "parent", rows=[
+        task("first"), answer("original"),
+        ("event_msg", {"type": "task_complete", "turn_id": "first"})])
+    args = tmp_path, "parent", "codex-agent:child", 8000
+    rows, _, _, revision = load_detail(*args)
+
+    def translate(*args, **kwargs):
+        if edit:
+            child.write_bytes(child.read_bytes().replace(b"original", b"rewritten"))
+        with child.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": task("new")[1]}) + "\n")
+        return codex_translate_history(*args, **kwargs)
+
+    monkeypatch.setattr(codex_agents, "codex_translate_history", translate)
+    if edit:
+        with pytest.raises(ValueError, match="已更新"):
+            load_detail(*args, revision)
+    else:
+        result = load_detail(*args, revision)
+        assert result[0] == rows and result[1] == "succeeded" and result[3] == revision
+
+
+@pytest.mark.parametrize("key", ["receiverThreadIds", "receiver_thread_ids"])
+def test_empty_wait_is_inline_in_live_and_history(tmp_path, key):
+    item = {"type": "collabAgentToolCall", "id": "timeout", "tool": "wait",
+            "status": "completed", "receiverThreadIds": []}
+    native = {"method": "item/completed", "params": {"threadId": "parent", "turnId": "t", "item": item}}
+    live = CodexStreamTranslator(8000).feed(native)[0]
+    assert live.input["agent_run_id"] is None
+    item[key] = item.pop("receiverThreadIds")
+    parent = rollout(tmp_path, "parent", rows=[task("t"), ("event_msg", {
+        "type": "item_completed", "turn_id": "t", "item": item})])
+    event = next(e for e in codex_translate_history(parent, 8000)[0] if e.type == "process")
+    assert event.input == live.input
+
+
+def test_wait_keeps_targets_when_prompt_is_elided():
+    item = {"type": "collabAgentToolCall", "id": "many", "tool": "wait",
+            "status": "completed", "receiverThreadIds": None, "prompt": "a" * 10000}
+    native = {"method": "item/completed", "params": {"threadId": "parent", "turnId": "t", "item": item}}
+    assert CodexStreamTranslator(8000).feed(native)[0].input["agent_run_id"] is None
+    item["receiver_thread_ids"] = ["one", "two"]
+    result = CodexStreamTranslator(8000).feed(native)[0]
+    assert result.input["_truncated"] and result.input["receivers"] == ["one", "two"]
+
+
+def test_indexed_agent_pages_equal_full_projection_and_reuse_verified_prefix(tmp_path, monkeypatch):
+    from contextlib import closing
+    from cc_remote.wrapper import codex_agents
+    from cc_remote.wrapper.codex_agent_index import AgentIndexCache
+    from cc_remote.wrapper.machine import _turn_detail_page
+    pad = ("response_item", {"type": "function_call_output", "output": "x" * 1000})
+    parent = rollout(tmp_path, "parent", rows=[task("inherited"), pad, activity("child")])
+    records = [task("inherited"), answer("private"), task("first"), answer("hello"),
+               ("response_item", {"type": "function_call", "name": "send_message",
+                                  "arguments": '{"message":"exact report"}', "call_id": "report"})]
+    for i in range(10):
+        records.extend([("response_item", {"type": "function_call", "call_id": str(i),
+                                           "name": "exec_command", "arguments": '{"cmd":"pwd"}'}),
+                        ("response_item", {"type": "function_call_output", "call_id": str(i),
+                                           "output": "y" * (30 * i)})])
+    records.extend([activity("parent", "report"), answer("world"),
+                    ("event_msg", {"type": "task_complete", "turn_id": "first"})])
+    child = rollout(tmp_path, "child", "parent", rows=records)
+    args = tmp_path, "parent", "activity", 8000
+    events, _, _, revision = load_detail(*args)
+    assert "private" not in json.dumps(events)
+    assert any(row.get("detail") == "exact report" for row in events)
+    monkeypatch.setattr(codex_agents, "_MAX_BYTES", 512)
+    assert min(parent.stat().st_size, child.stat().st_size) > 512
+    translated = []
+    def translate(*args, **kwargs):
+        translated.append(1)
+        return codex_translate_history(*args, **kwargs)
+    monkeypatch.setattr(codex_agents, "codex_translate_history", translate)
+    with closing(AgentIndexCache()) as cache:
+        def read(before, rev=revision):
+            window, _, _, actual = load_detail(*args, rev, cache=cache, before=before,
+                                                limit=4, max_bytes=1180)
+            assert actual == revision
+            assert window == _turn_detail_page(events, before=before, limit=4, max_bytes=1180)
+            return window
+        tail = read(None, None)
+        assert tail[1]
+        with child.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": task("new")[1]}) + "\n")
+        page, count = tail, 0
+        while page[1]:
+            page = read(page[2])
+            count += 1
+            assert count < 15
+        while page[3]:
+            page = read(page[4])
+            count -= 1
+        assert page == tail and count == 0 and len(translated) == 1
+        parent.write_bytes(parent.read_bytes().replace(b"inherited", b"other-one"))
+        with pytest.raises(ValueError, match="已更新"):
+            read(tail[2])
+
+
+def test_agent_index_preserves_late_authoritative_results(tmp_path):
+    from contextlib import closing
+    from cc_remote.wrapper.codex_agent_index import AgentIndexCache
+    from cc_remote.wrapper.machine import _turn_detail_page
+
+    rollout(tmp_path, "parent")
+    rollout(tmp_path, "child", "parent", rows=[task("t"),
+        ("response_item", {"type": "function_call", "name": "exec_command",
+                           "arguments": '{"cmd":"pwd"}', "call_id": "exec"}),
+        ("response_item", {"type": "function_call_output", "call_id": "exec", "output": "old"}),
+        ("event_msg", {"type": "exec_command_end", "call_id": "exec", "command": ["echo", "ok"],
+                       "exit_code": 0, "aggregated_output": "authoritative"})])
+    args = tmp_path, "parent", "codex-agent:child", 8000
+    rows = load_detail(*args)[0]
+    assert "authoritative" in json.dumps(rows)
+    with closing(AgentIndexCache()) as cache:
+        page = load_detail(*args, cache=cache)[0]
+        assert page == _turn_detail_page(rows, before=None, limit=192, max_bytes=8 << 20)
+
+
+def test_agent_index_skips_unkeyed_rows_and_missing_send_input():
+    import sqlite3
+    from contextlib import closing
+    from cc_remote.protocol import ToolUse
+    from cc_remote.wrapper.codex_agent_index import _Staging
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        staging = _Staging(db)
+        send = ToolUse(message_id="m", tool_use_id="send", tool="send_input", input={"message": "ok"})
+        staging.append(send)
+        assert staging.message("send") == "ok"
+        staging.update_tool("send", "send_message", "tool", None, None, None)
+        assert staging.message("send") is None
+        staging.append(send.model_copy(update={"tool_use_id": None}))
+        assert staging.count == 1
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_agent_index_identifies_sqlite_capacity_errors_only(full):
+    import sqlite3
+    from cc_remote.protocol import ToolUse
+    from cc_remote.wrapper.codex_agent_index import AgentIndex
+
+    def translate(staging):
+        if not full:
+            staging.db.execute("SELECT * FROM missing_table")
+        staging.db.execute("PRAGMA max_page_count=8")
+        staging.append(ToolUse(message_id="m", tool_use_id="tool", tool="exec_command",
+                               input={"cmd": "x" * 65536}))
+
+    index = AgentIndex(None, None, "token", "running")
+    with index.file:
+        with pytest.raises(ValueError if full else sqlite3.OperationalError,
+                           match="索引预算" if full else "missing_table") as error:
+            index.build(translate, "parent", set(), 65536)
+        if full:
+            assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_FULL
+
+
+@pytest.mark.parametrize("change", ["append", "rewrite-append", "finish-inherited", "rotate"])
+def test_legacy_parent_writes_during_agent_read(tmp_path, monkeypatch, change):
+    from contextlib import closing
+    from cc_remote.wrapper import codex_agents
+    from cc_remote.wrapper.codex_agent_index import AgentIndexCache
+
+    parent = rollout(tmp_path, "parent", rows=[task("old"), answer("parent text")])
+    rollout(tmp_path, "child", "parent", rows=[
+        task("old"), answer("private"), task("own"), answer("child text"),
+        ("event_msg", {"type": "task_complete", "turn_id": "own"}),
+    ])
+    extra = json.dumps({"type": "event_msg", "payload": task("own")[1]}).encode() + b"\n"
+    if change == "finish-inherited":
+        with parent.open("ab") as stream:
+            stream.write(extra[:15])
+
+    def translate(*args, **kwargs):
+        result = codex_translate_history(*args, **kwargs)
+        if change == "rewrite-append":
+            parent.write_bytes(parent.read_bytes().replace(b"parent text", b"edited text"))
+        if change == "rotate":
+            parent.rename(parent.with_suffix(".old"))
+            rollout(tmp_path, "parent", rows=[task("old"), answer("replacement" * 20)])
+        with parent.open("ab") as stream:
+            stream.write(extra[15:] if change == "finish-inherited" else
+                         b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"later"}}\n')
+        return result
+
+    monkeypatch.setattr(codex_agents, "codex_translate_history", translate)
+    with closing(AgentIndexCache()) as cache:
+        args = tmp_path, "parent", "codex-agent:child", 8000
+        if change == "append":
+            page, _, _, revision = load_detail(*args, cache=cache)
+            assert "private" not in json.dumps(page) and "child text" in json.dumps(page)
+            assert load_detail(*args, revision, cache=cache)[0] == page
+        else:
+            with pytest.raises(ValueError, match="已更新"):
+                load_detail(*args, cache=cache)

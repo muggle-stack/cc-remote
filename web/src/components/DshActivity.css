@@ -48,7 +48,7 @@
   align-items:start; column-gap:8px; position:relative;
   padding:0; margin:0 0 0 var(--step-inset);
 }
-.flow-step:has(+ .flow-step > .flow-line:first-child) .flow-line::before {
+.flow-step[data-connected] > .flow-line::before {
   content:""; position:absolute; left:calc(var(--step-gutter) / 2);
   top:calc(var(--step-line) / 2 + 11px); bottom:calc(10px - var(--step-line) / 2);
   width:1px; background:color-mix(in srgb,var(--dim) 30%,transparent);

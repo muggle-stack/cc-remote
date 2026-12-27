@@ -27,7 +27,7 @@ import { useProcessAppearance } from "../process-appearance";
 import { ActivityViewport, DshActivityLabel, DshOutcome, DshProcessLabel } from "./DshActivityLabel";
 import { processSteps, stepSummary, type ProcessStep } from "../process-steps";
 import "./DshActivity.css";
-import { AgentSettingsLabel } from "./AgentSettings";
+import { AgentSettingsLabel, AgentTargets } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
 import { useProcessFold, type BeginProcessRead, type ProcessPages, type ViewportPages } from "../claude-process-pages";
 import { MessageBlock } from "./MessageBlock";
@@ -489,18 +489,38 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
       </div>
     );
   }
-  const inlineAgent = block.processKind === "agent" && block.input?.agent_run_id === null;
+  // Older cached Codex cards include receivers but no explicit drill-down ID.
+  const receivers = block.processKind === "agent" && Array.isArray(block.input?.receivers)
+    ? block.input.receivers : undefined;
+  const targets = receivers && receivers.length <= 32
+    ? [...new Set(receivers.filter((id): id is string =>
+      typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id)))] : [];
+  // Old history projections could collapse an empty receiver list to null.
+  const emptyWait = ["wait", "wait_agent", "waitAgent"].includes(block.tool ?? "")
+    && typeof block.input?.agent_run_id !== "string"
+    && (block.input?.receivers === null || (receivers !== undefined && !targets.length));
+  const inlineAgent = block.processKind === "agent" && (block.input?.agent_run_id === null || emptyWait);
+  if (!inlineAgent && targets.length > 1 && onOpenAgent) {
+    return <ProcessDisclosure className="process-activity" unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
+      summary={<><Icon name="spark" size={15} />{block.title} · {targets.length} 个代理
+        <span className="process-item-status">{statusIcon(block)}</span><Icon name="chev" size={14} /></>}>
+      <AgentTargets targets={targets} onOpen={onOpenAgent} />
+    </ProcessDisclosure>;
+  }
+  const runId = typeof block.input?.agent_run_id === "string" ? block.input.agent_run_id
+    : targets.length === 1 ? "codex-agent:" + targets[0] : block.item_id;
   if ((block.processKind === "agent" && !inlineAgent || block.processKind === "task" && block.item_id.startsWith("dsh-job-")) && onOpenAgent) {
     return (
       <button type="button"
         className={`process-activity process-agent-card process-${block.status}`}
-        onClick={() => onOpenAgent(typeof block.input?.agent_run_id === "string"
-          ? block.input.agent_run_id : block.item_id, block.title)}>
+        onClick={() => onOpenAgent(runId, block.title)}>
         <span className="process-item-ic"><Icon name="spark" size={15} /></span>
         <span className="process-agent-copy">
           <span className="process-item-title">{block.title}</span>
           {block.processKind === "agent" && <AgentSettingsLabel
-            runId={typeof block.input?.agent_run_id === "string" ? block.input.agent_run_id : block.item_id}
+            runId={runId}
             running={!block.done} />}
           {(block.progress || block.summary) && (
             <span className="process-agent-summary">
@@ -1086,12 +1106,18 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // Step numbers continue across commentary, questions and compression.
   let stepCount = 0;
   let callCount = 0;
+  let firstStep = 0;
+  let lastStep = 0;
   type FlowRow = TimelineRow | ProcessStep | { kind: "question"; entry: QuestionRecord };
   const flow = displayRows.flatMap<FlowRow>(row => {
     if (row.kind !== "activity") return [row];
     const steps = processSteps(row.rows, engine, stepCount);
     stepCount = steps.count;
-    for (const step of steps.rows) if (step.kind === "step") callCount += step.tools.length;
+    for (const step of steps.rows) if (step.kind === "step") {
+      callCount += step.tools.length;
+      firstStep ||= step.number;
+      lastStep = step.number;
+    }
     return steps.rows;
   });
   // Previous to-do calls are snapshots, even while this turn is running.
@@ -1238,7 +1264,10 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           {(!grouped || (visibleDetailError && !compact)) &&
             <span className={separateCount ? "proc-count-a11y" : "turn-process-count"}>{countLabel}</span>}
           {!classic && <Icon name="chev" size={15} />}
-          {grouped && !canLoadEarlier && !canLoadNewer && stepCount > 0 && <span className="flow-count">{stepCount} 步{callCount !== stepCount && ` · ${callCount} 次调用`}</span>}
+          {grouped && !canLoadEarlier && !canLoadNewer && stepCount > 0 && <span className="flow-count">
+            {firstStep > 1 ? `第 ${firstStep === lastStep ? lastStep : `${firstStep}–${lastStep}`} 步` : `${stepCount} 步`}
+            {callCount !== stepCount && ` · ${callCount} 次调用`}
+          </span>}
         </button>}
         {questions.length > 0 && <button type="button" className="qa-badge"
           aria-label="查看本轮提问" onClick={() => setLocalTarget({ key: questions[0].key })}>
@@ -1331,7 +1360,8 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             const busy = processActive && tools.some(tool => !tool.done);
             const multi = tools.length > 1 && engine !== "dsh";
             return <div key={"step:" + row.key} className="dsh-activity flow-step"
-              data-step={row.number} data-running={busy || undefined}>
+              data-step={row.number} data-running={busy || undefined}
+              data-connected={next?.kind === "step" && !next.heading || undefined}>
               {heading && <div className="flow-heading"><Icon name={heading.icon} size={16} />
                 <span>{heading.label}</span>
                 {!!time && <time>{new Date(time).toTimeString().slice(0, 8)}</time>}

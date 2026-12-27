@@ -7418,6 +7418,7 @@ export default function App() {
     <ViewerPagesProvider scope={visibleParentSid && authed
       ? { machineId, sid: visibleParentSid, space, engine } : null} onOpen={openViewerPage}>
     <AgentSettingsProvider listener={agentSettingsListenerRef} claude={focusedEngine === "claude"}
+      processes={rt.backgroundProcesses}
       sid={space === "code" && (focusedEngine === "claude" || focusedEngine === "codex" || focusedEngine === "dsh")
         ? visibleParentSid ?? null : null}
       ws={activeDeviceOnline ? wsRef.current : null}>

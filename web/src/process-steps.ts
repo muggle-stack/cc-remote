@@ -156,7 +156,9 @@ export function processSteps(rows: TimelineRow[], engine: Engine, offset: number
       const thought = tool === row.tools[0] && prev?.kind === "item" && prev.block.kind === "text"
         && prev.block.channel === "thinking" && prev.block.done ? prev : undefined;
       if (thought) out.pop();
-      const step: ProcessStep = { kind: "step", key: tool.tool_use_id, number: ++count, tools: [tool], thought };
+      count++;
+      const step: ProcessStep = { kind: "step", key: tool.tool_use_id,
+        number: tool.agentStep ?? count, tools: [tool], thought };
       if (engine === "dsh") byId.set(tool.tool_use_id, step);
       group.push(step);
       out.push(step);

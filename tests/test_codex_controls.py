@@ -7914,8 +7914,8 @@ def test_client_hello_seeds_codex_defaults_without_control_plane_probes(monkeypa
     monkeypatch.setattr(
         "cc_remote.wrapper.codex_tasks.read_task_activity", lambda _home: {})
     monkeypatch.setattr(
-        "cc_remote.wrapper.codex_agent_activity.CodexAgentActivity.read",
-        lambda _reader, _home, _parents: {})
+        "cc_remote.wrapper.codex_agent_activity.CodexAgentActivity.read_with_progress",
+        lambda _reader, _home, _parents: ({}, True))
 
     async def run():
         machine, transport = _mk_machine()

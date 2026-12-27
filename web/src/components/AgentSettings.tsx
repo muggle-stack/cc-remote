@@ -3,7 +3,9 @@ import {
   type ReactNode, type RefObject,
 } from "react";
 import type { AgentRuntimeSettings, AgentSettings } from "../protocol";
+import type { ProcessBlock } from "../domain/conversation";
 import { uuid } from "../util";
+import { Icon } from "../icons";
 import type { RelayWs } from "../ws";
 import { PanelVisible } from "../right-panel-presentation";
 
@@ -186,7 +188,27 @@ function createStore(sid: string, ws: RelayWs, claude: boolean) {
 
 const AgentSettingsContext = createContext<ReturnType<typeof createStore> | null>(null);
 
-export function AgentSettingsProvider({ sid, ws, claude, listener, children }: {
+const AgentNames = createContext<readonly ProcessBlock[]>([]);
+
+export function AgentTargets({ targets, onOpen }: {
+  targets: string[];
+  onOpen: (id: string, title?: string) => void;
+}) {
+  const agents = useContext(AgentNames);
+  return targets.map((id, i) => {
+    const runId = "codex-agent:" + id;
+    const name = agents.find(agent => agent.processKind === "agent" && agent.item_id === runId)?.title;
+    const short = id.length > 16 ? id.slice(0, 4) + "…" + id.slice(-6) : id;
+    const title = name && name !== "协作代理" ? name : `协作代理 ${i + 1} · ${short}`;
+    return <button type="button" key={id} className="process-agent-card" title={id}
+      onClick={() => onOpen(runId, title)}>
+      <Icon name="spark" size={15} /><span className="process-item-title">{title}</span>
+    </button>;
+  });
+}
+
+export function AgentSettingsProvider({ sid, ws, claude, listener, processes, children }: {
+  processes: readonly ProcessBlock[];
   sid: string | null; ws: RelayWs | null; claude: boolean; listener: RefObject<Listener | null>; children: ReactNode;
 }) {
   const store = useMemo(() => sid && ws ? createStore(sid, ws, claude) : null, [sid, ws, claude]);
@@ -196,11 +218,15 @@ export function AgentSettingsProvider({ sid, ws, claude, listener, children }: {
     const disconnect = store.connect();
     return () => { listener.current = null; disconnect(); };
   }, [store, listener]);
-  return <AgentSettingsContext.Provider value={store}>{children}</AgentSettingsContext.Provider>;
+  return <AgentSettingsContext.Provider value={store}>
+    <AgentNames.Provider value={processes}>{children}</AgentNames.Provider>
+  </AgentSettingsContext.Provider>;
 }
 
 export function WithoutAgentSettings({ children }: { children: ReactNode }) {
-  return <AgentSettingsContext.Provider value={null}>{children}</AgentSettingsContext.Provider>;
+  return <AgentSettingsContext.Provider value={null}>
+    <AgentNames.Provider value={[]}>{children}</AgentNames.Provider>
+  </AgentSettingsContext.Provider>;
 }
 
 function claudeModelLabel(model: string) {

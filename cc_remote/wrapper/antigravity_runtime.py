@@ -2037,7 +2037,7 @@ class AntigravityRuntime:
         if native and (not item or (item.status == "running" and native.updated_at >= (item.started_at or 0))):
             status = native.status
         page, more, older, later, newer = _turn_detail_page(
-            rows, before=cmd.before, limit=cmd.limit,
+            rows, agent=True, before=cmd.before, limit=cmd.limit,
             max_bytes=min(2 * 1024 * 1024, self.machine.cfg.ws_max_size_bytes // 2))
         if cmd.before and not page:
             raise AcpError("agent_changed", "Gemini 子代理详情已更新，请重新打开。")

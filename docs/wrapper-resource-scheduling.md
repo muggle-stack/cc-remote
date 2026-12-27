@@ -46,6 +46,8 @@ stay the same. RSS also depends on active work and external services.
 | Browser · history and inline images | 48 + 24 | 24 + 12 | 12 + 6 |
 | Browser · session runtimes | 64 | 24 | 10 |
 | Browser · parked previews | 8 | 3 | 1 |
+| Browser · pages per agent detail window | 3 | 2 | 1 |
+| Browser · serialized events per agent detail window | 16 MiB | 8 MiB | 4 MiB |
 | Browser · older page prefetch | on | on | off |
 
 The Wrapper persists only the mode and schema in `resource-profile.json` in
@@ -75,3 +77,27 @@ previews leave first. If all eight slots hold pending work, a new pending
 preview replaces the oldest read before a save or authorization. If all
 are awaiting save or authorization results, the oldest slot leaves first.
 A cache miss may require reloading the content from the device.
+
+### Agent detail
+
+The browser evicts whole pages from the edge opposite the requested direction.
+One complete page can exceed the byte target. Both edges retain their own
+cursor and snapshot revision. Reading older pages pauses automatic refresh.
+The panel opens at the latest output. Scrolling toward the top reveals the
+older-page button, even if the current page fits on screen. Only a click
+fetches the page. Navigating toward newer steps preserves the page boundary
+even when the browser clamps the scroll offset. Moving away during a request
+discards the late page. A failed request leaves the existing events visible
+for retry.
+
+Codex activity and settings share a background scheduler key per account.
+The activity reader still reads native bytes, but skips decoding recognized
+response items. After catching up with no active children or running parents,
+periodic checks can back off to 15 seconds. Explicit refreshes bypass the delay.
+
+Opening a Codex agent builds a temporary index of public display groups.
+The Wrapper retains at most two idle indexes, each with at most 200,000 groups
+and 256 MiB of packed data. The translator uses a temporary SQLite database
+during construction. These are separate from the official turn detail cache.
+Paging reuses the index for the same verified prefix. An updated latest view
+can require a fresh build. Closing the Wrapper releases the temporary files.

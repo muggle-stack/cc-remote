@@ -1950,6 +1950,11 @@ async def test_native_child_detail_is_parent_bound_and_does_not_open_acp(wire, t
         "before": detail.oldest_cursor, "revision": detail.revision, "detail_revision": detail.detail_revision,
     }))
     assert any(e.get("text") == "Check the fixture." for e in earlier.events)
+    assert earlier.has_newer and earlier.newer_cursor
+    latest = await machine._handle(cmd.model_copy(update={
+        "before": earlier.newer_cursor, "revision": detail.revision, "detail_revision": detail.detail_revision,
+    }))
+    assert latest.authoritative and latest.events == detail.events and not latest.has_newer
     assert "private instructions" not in detail.model_dump_json() + earlier.model_dump_json()
     denied = await machine._handle(cmd.model_copy(update={"session_id": f"agy@{child}"}))
     assert not denied.authoritative and not denied.events

@@ -230,6 +230,7 @@ from cc_remote.wrapper.claude_rate_limits import (
     read_cached_claude_plan,
 )
 from cc_remote.wrapper.claude_usage import ClaudeUsageError, ClaudeUsageReader
+from cc_remote.wrapper.codex_agent_index import AgentIndexCache
 from cc_remote.wrapper.codex_controls import (
     CODEX_WEB_SEARCH_MODES,
     CodexControls,
@@ -885,12 +886,20 @@ def _turn_detail_page(
     bind_source_turn: bool = False,
     include_source_order: bool = False,
     earliest: bool = False,
+    agent: bool = False,
 ) -> tuple[list[dict], bool, str | None, bool, str | None]:
     """Select a source-ordered, block-complete detail window."""
+    def identity(row):
+        # DSH shows the conversation inside the agent panel. A prompt belongs
+        # to one page only, unlike the repeated envelope of a main turn.
+        if agent and row.get("type") in {"user_msg", "turn_steered"}:
+            return "prompt:" + row["msg_id"]
+        return _turn_detail_event_group(row)
+
     grouped_rows: dict[str, list[dict]] = {}
     source_order: dict[str, int] = {}
     for row in rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         if group is not None:
             grouped_rows.setdefault(group, []).append(row)
             if include_source_order:
@@ -929,14 +938,16 @@ def _turn_detail_page(
                 "autonomous": True,
             })
     for row in rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         if group is None:
-            source_rows.append(row)
+            if not agent:
+                source_rows.append(row)
         elif group not in emitted_groups:
             emitted_groups.add(group)
             source_rows.extend(coalesced_groups[group])
+    tool_steps: dict[str, int] = {}
     for row in source_rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         event_groups.append(group)
         wire_row = {
             **row,
@@ -946,6 +957,11 @@ def _turn_detail_page(
             **({"images": None} if row.get("type") == "user_msg"
                and row.get("images") else {}),
         }
+        if agent and group:
+            if group.startswith("prompt:"):
+                tool_steps.clear()
+            elif row["type"] == "tool_use":
+                wire_row["agent_step"] = tool_steps.setdefault(group, len(tool_steps) + 1)
         if group in source_order:
             wire_row["source_order"] = source_order[group]
         wire_rows.append(wire_row)
@@ -960,22 +976,27 @@ def _turn_detail_page(
             seen.add(group)
             ordered_groups.append(group)
 
-    total = len(ordered_groups)
-    requested_end: int | None = None
-    if before is not None:
-        if not before.isascii() or not before.isdigit():
-            raise ValueError("invalid turn detail cursor")
-        requested_end = int(before)
-        if requested_end < 0 or requested_end > total:
-            raise ValueError("turn detail cursor is out of range")
+    boundaries = _detail_boundaries(
+        [group_bytes[group] for group in ordered_groups], limit, max_bytes, envelope_bytes)
+    start, end, newer_cursor = _detail_bounds(boundaries, before, earliest=earliest)
+    selected = set(ordered_groups[start:end])
+    page = [
+        dict(row) for row, group in zip(wire_rows, event_groups)
+        if group is None or group in selected
+    ]
+    return page, start > 0, str(start) if start else None, newer_cursor is not None, newer_cursor
+
+
+def _detail_boundaries(sizes, limit, max_bytes, envelope_bytes=0):
+    """One canonical chain for both in-memory and indexed display groups."""
+    total = len(sizes)
     page_limit = max(1, limit)
 
     def page_start(end: int) -> int:
         start = end
         page_bytes = envelope_bytes
         while start > 0 and end - start < page_limit:
-            candidate = ordered_groups[start - 1]
-            candidate_bytes = group_bytes.get(candidate, 0)
+            candidate_bytes = sizes[start - 1]
             if (max_bytes is not None and start < end
                     and page_bytes + candidate_bytes > max_bytes):
                 break
@@ -990,6 +1011,18 @@ def _turn_detail_page(
     boundaries = [total]
     while boundaries[-1] > 0:
         boundaries.append(page_start(boundaries[-1]))
+    return boundaries
+
+
+def _detail_bounds(boundaries, before, *, earliest=False):
+    total = boundaries[0]
+    requested_end: int | None = None
+    if before is not None:
+        if not before.isascii() or not before.isdigit():
+            raise ValueError("invalid turn detail cursor")
+        requested_end = int(before)
+        if requested_end < 0 or requested_end > total:
+            raise ValueError("turn detail cursor is out of range")
     end = total if requested_end is None else requested_end
     if earliest and len(boundaries) > 1:
         end = boundaries[-2]
@@ -1002,18 +1035,7 @@ def _turn_detail_page(
         if boundary_index + 1 < len(boundaries)
         else end
     )
-    selected = set(ordered_groups[start:end])
-    page = [
-        dict(row) for row, group in zip(wire_rows, event_groups)
-        if group is None or group in selected
-    ]
-    has_more = start > 0
-    oldest_cursor = str(start) if has_more else None
-    has_newer = boundary_index > 0
-    newer_cursor = (
-        str(boundaries[boundary_index - 1]) if has_newer else None
-    )
-    return page, has_more, oldest_cursor, has_newer, newer_cursor
+    return start, end, str(boundaries[boundary_index - 1]) if boundary_index else None
 
 
 _TURN_DETAIL_SNAPSHOT_CURSOR_PREFIX = "td1"
@@ -2504,6 +2526,7 @@ class WrapperMachine:
         self._codex_task_read_errors: set[Path] = set()
         self._codex_agent_read_errors: set[Path] = set()
         self._codex_agent_activity: dict[Path, object] = {}
+        self._codex_agent_idle: dict[Path, tuple[set[str], float]] = {}
         self._codex_probe_warned = False
         self._codex_tui_log_trackers = {
             profile.id: CodexTuiLogTracker(
@@ -2573,6 +2596,7 @@ class WrapperMachine:
         ] = {}
         self._resource_counts = Counter()
         self._history_scheduler = HistoryScheduler()
+        self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
         self._history_refresh_tasks: dict[
             tuple[str, str, int, str], asyncio.Task
@@ -7274,7 +7298,7 @@ class WrapperMachine:
         return True
 
     async def _refresh_codex_background_processes(
-        self, contexts: list[SessionContext] | None = None,
+        self, contexts: list[SessionContext] | None = None, *, periodic: bool = False,
     ) -> None:
         """Project detached task state without querying or waking an engine."""
         from cc_remote.wrapper.codex_tasks import read_task_activity
@@ -7310,8 +7334,20 @@ class WrapperMachine:
                     reader = self._codex_agent_activity.setdefault(home, CodexAgentActivity())
                     # The reader replaces an account-wide cache. Focus/BTW
                     # limits publication, not the resident set retained there.
-                    agents = await asyncio.to_thread(
-                        reader.read, home, {sid for _, sid in account_residents})
+                    parents = {sid for _, sid in account_residents}
+                    idle, until = self._codex_agent_idle.get(home, (set(), 0.0))
+                    if not periodic or parents != idle or time.monotonic() >= until or any(
+                            ctx.state == "running" for ctx, _ in account_residents):
+                        agents, caught_up = await self._history_scheduler.run(
+                            "codex", f"agent-activity:{home}",
+                            lambda: asyncio.to_thread(reader.read_with_progress, home, parents),
+                            background=True, wait=False)
+                        if caught_up and not any(agents.values()):
+                            self._codex_agent_idle[home] = (parents, time.monotonic() + 15)
+                        else:
+                            self._codex_agent_idle.pop(home, None)
+                except HistoryReadBusy:
+                    pass  # Keep the last published membership until the next poll.
                 except Exception as exc:
                     if home not in self._codex_agent_read_errors:
                         log.warning("Codex native agent snapshot unavailable",
@@ -7359,9 +7395,10 @@ class WrapperMachine:
                 await asyncio.wait_for(self._codex_task_refresh_requested.wait(), timeout=1.5)
             except TimeoutError:
                 pass
+            periodic = not self._codex_task_refresh_requested.is_set()
             self._codex_task_refresh_requested.clear()
             try:
-                await self._refresh_codex_background_processes()
+                await self._refresh_codex_background_processes(periodic=periodic)
             except Exception:
                 log.exception("Codex background process refresh failed")
 
@@ -10042,6 +10079,7 @@ class WrapperMachine:
             self._history_refresh_tasks.clear()
             self._history_refresh_dirty.clear()
             await self._history_scheduler.close()
+            self._codex_agent_indexes.close()
             close_history = getattr(self._codex_history, "close", None)
             if callable(close_history):
                 await close_history()
@@ -20136,8 +20174,14 @@ class WrapperMachine:
                     **{f"{engine}_profile_id": profile.id}) is not None
                 if not work and engine == "codex":
                     reader = self._codex_agent_activity.setdefault(profile.home, CodexAgentActivity())
-                    response.items = await asyncio.to_thread(
-                        reader.settings, profile.home, native, cmd.run_ids, scanning=response.scanning)
+                    try:
+                        response.items = await self._history_scheduler.run(
+                            "codex", f"agent-activity:{profile.home}",
+                            lambda: asyncio.to_thread(reader.settings, profile.home, native,
+                                                      cmd.run_ids, scanning=response.scanning),
+                            background=True)
+                    except HistoryReadBusy:
+                        response.scanning = list(cmd.run_ids)
                 elif not work:
                     registry = ctx.claude_agents if ctx else None
                     path = await asyncio.to_thread(
@@ -20255,18 +20299,18 @@ class WrapperMachine:
                         self._work.for_engine("codex").get_by_session,
                         native_sid, codex_profile_id=profile.id) is not None:
                     return await send(error="Work 不提供协作代理详情")
-                rows, status, title, source_revision = await self._history_scheduler.to_thread(
+                window, status, title, source_revision = await self._history_scheduler.to_thread(
                     "codex", sid, load_detail, profile.home, native_sid, cmd.run_id,
-                    self.cfg.tool_result_max)
+                    self.cfg.tool_result_max, getattr(cmd, "detail_revision", None),
+                    cache=self._codex_agent_indexes, before=getattr(cmd, "before", None),
+                    limit=getattr(cmd, "limit", 192),
+                    max_bytes=min(8 * 1024 * 1024,
+                                  max(512 * 1024, self.cfg.ws_max_size_bytes // 2)))
                 if (getattr(cmd, "detail_revision", None)
                         and cmd.detail_revision != source_revision):
                     return await send(error="协作代理详情已更新，请重新打开",
                                       detail_revision=source_revision)
-                page, more, oldest, newer, newest = _turn_detail_page(
-                    rows, before=getattr(cmd, "before", None),
-                    limit=getattr(cmd, "limit", 192),
-                    max_bytes=min(8 * 1024 * 1024,
-                                  max(512 * 1024, self.cfg.ws_max_size_bytes // 2)))
+                page, more, oldest, newer, newest = window
                 return await send(page, title=title, status=status,
                                   detail_revision=source_revision, has_more=more,
                                   oldest_cursor=oldest, has_newer=newer, newer_cursor=newest)
@@ -20310,9 +20354,18 @@ class WrapperMachine:
             if client_id:
                 run.subscribe(client_id)
             try:
+                # Freeze the exact resident prefix. An append would otherwise
+                # shift every byte-bounded boundary computed from the tail.
+                before = getattr(cmd, "before", None)
+                length = len(run.events)
+                if before and before.startswith("ca-live:"):
+                    _, epoch, count, before = before.split(":")
+                    length = int(count)
+                    if int(epoch) != run.revision_epoch or not 0 < length <= len(run.events):
+                        raise ValueError("expired live prefix")
                 page, has_more, oldest, has_newer, newer = _turn_detail_page(
-                    run.events,
-                    before=getattr(cmd, "before", None),
+                    run.events[:length], agent=True,
+                    before=before,
                     limit=getattr(cmd, "limit", 192),
                     max_bytes=min(
                         8 * 1024 * 1024,
@@ -20328,6 +20381,9 @@ class WrapperMachine:
                     through_seq=run.through_seq,
                     error="协作代理分页位置已失效，请重新打开",
                 )
+            prefix = f"ca-live:{run.revision_epoch}:{length}:"
+            oldest = prefix + oldest if oldest else None
+            newer = prefix + newer if newer else None
             if getattr(cmd, "before", None) is None and run.quota_notice is not None:
                 page.append(agent_quota_event(run.quota_notice).model_dump(mode="json"))
             return await send(
@@ -20439,7 +20495,7 @@ class WrapperMachine:
                     sid, source, cache_run_id, rows)
         try:
             page, has_more, oldest, has_newer, newer = _turn_detail_page(
-                rows,
+                rows, agent=True,
                 before=getattr(cmd, "before", None),
                 limit=getattr(cmd, "limit", 192),
                 max_bytes=min(
