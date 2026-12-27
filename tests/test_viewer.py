@@ -262,7 +262,7 @@ async def live_viewer(tmp_path, publication, mode="isolated", home_pages=None, m
 
 
 @pytest.mark.parametrize(("version", "suffix", "mime"), [
-    (104, "mp4", "video/mp4"), (105, "mp4", "video/mp4"),
+    (104, "mp4", "video/mp4"), (105, "mp4", "video/mp4"), (106, "MOV", "video/quicktime"),
     (PROTOCOL_VERSION, "mp4", "video/mp4"), (PROTOCOL_VERSION, "MOV", "video/quicktime"),
 ])
 def test_chat_media_resumes_and_plays_over_the_real_resource_channel(

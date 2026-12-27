@@ -60,6 +60,8 @@ import {
   modelCatalogScopeKey,
   nativeProfileSessionId,
   reduce,
+  type Action,
+  type AppState,
   type FilePreviewSource,
   type PendingQuery,
   type PreviewAuthorizationState,
@@ -102,7 +104,8 @@ const QuestionSheet = lazy(() => import("./components/QuestionSheet").then(
 const WorkDashboardSheet = lazy(() => import("./components/WorkDashboardSheet").then(m => ({ default: m.WorkDashboardSheet })));
 import type { HookDraft, SkillDraft } from "./components/CapabilitiesSheet";
 import { TerminalControl, TerminalControlPlaceholder } from "./components/TerminalControl";
-import { DeviceSheet, type PairingState, type RemoteDevice } from "./components/DeviceSheet";
+import type { PairingState, RemoteDevice } from "./components/DeviceSheet";
+const DeviceSheet = lazy(() => import("./components/DeviceSheet").then(m => ({ default: m.DeviceSheet })));
 import { deviceProtocolBlocked, deviceVersionNotice } from "./device-version";
 import { EngineSelector } from "./components/EngineSelector";
 import {
@@ -148,7 +151,8 @@ import {
   canEnqueueQuery,
   collectUnconfirmedQueries,
 } from "./runtime-drain";
-import { MAX_RUNTIME_SESSIONS } from "./runtime-bounds";
+import { browserResourceMode, subscribeResourceMode, WEB_RESOURCE_PROFILES } from "./resource-profiles";
+import type { ResourceProfile } from "./protocol";
 import {
   FORK_FOCUS_REFRESH_MS,
   forkFocusLeaseSession,
@@ -562,7 +566,8 @@ export default function App() {
   } | null>(null);
   const [capabilitiesKind, setCapabilitiesKind] = useState<EngineCapabilityKind | "all">("all");
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
-  const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
+  // Load on first open, then keep the active pairing code across reopenings.
+  const [deviceSheetOpen, setDeviceSheetOpen] = useState<boolean>();
   const [capabilitiesByScope, setCapabilitiesByScope] =
     useState<Record<string, EngineCapabilities>>({});
   const [skillCatalogs, setSkillCatalogs] =
@@ -642,7 +647,10 @@ export default function App() {
     codexProfileId: string | null;
     profiles: PermissionProfileInfo[];
   } | null>(null);
-  const [state, dispatch] = useReducer(reduce, initialState);
+  const browserMode = useSyncExternalStore(subscribeResourceMode, browserResourceMode);
+  const budget = WEB_RESOURCE_PROFILES[browserMode];
+  const [state, dispatch] = useReducer(
+    (s: AppState, action: Action) => reduce(s, action, budget.previews), initialState);
   const deviceFileRead = useRef<{ id: string; controller: AbortController } | null>(null);
   const fileRequestId = state.artifact?.requestId;
   useEffect(() => () => {
@@ -651,9 +659,10 @@ export default function App() {
       deviceFileRead.current = null;
     }
   }, [fileRequestId]);
-  const inlineImageAssetsRef = useRef(new InlineImageAssetCache());
+  const resourceListener = useRef<((event: ResourceProfile) => boolean) | null>(null);
+  const inlineImageAssetsRef = useRef(new InlineImageAssetCache(budget.inlineImages));
   const [, bumpInlineImageRevision] = useReducer((value: number) => value + 1, 0);
-  const historyImageAssetsRef = useRef(new HistoryImageAssetCache());
+  const historyImageAssetsRef = useRef(new HistoryImageAssetCache(budget.historyImages));
   const composerDraftsRef = useRef(new ComposerDraftStore());
   const btwDraftsRef = useRef(new ComposerDraftStore());
   const questionDraftsRef = useRef(new Map<string, QuestionDraft>());
@@ -697,7 +706,9 @@ export default function App() {
     id: "maintenance:recovering", label: "正在更新", tone: "info" as const,
     message: "设备正在更新，完成后会自动恢复会话。",
   } : serverUpdateActive ? serverUpdateFeedback : appUpdateFeedback(appUpdates.data) ?? serverUpdateFeedback;
-  useEffect(() => {
+  // Release the socket guard before device settings re-read their state
+  // in a child effect, including when maintenance ended without reconnecting.
+  useLayoutEffect(() => {
     wsRef.current?.setMaintenance(appUpdates.maintenance);
   }, [appUpdates.maintenance, machineId, state.connState]);
   const finishedUpdate = !appUpdates.maintenance && appUpdates.data?.job?.phase === "succeeded" ? appUpdates.data.job.id : null;
@@ -810,7 +821,11 @@ export default function App() {
   const historyPrefetchLoaderRef = useRef<Promise<HistoryPagePrefetch> | null>(null);
   useEffect(() => {
     historyPrefetchRef.current?.clear();
-  }, [machineId, engine, space, state.focusedSid]);
+  }, [machineId, engine, space, state.focusedSid, budget.prefetch]);
+  useLayoutEffect(() => {
+    if (inlineImageAssetsRef.current.setLimit(budget.inlineImages)) bumpInlineImageRevision();
+    if (historyImageAssetsRef.current.setLimit(budget.historyImages)) bumpHistoryImageRevision();
+  }, [budget]);
   const turnFileRequestsRef = useRef(new TurnFilePageRequests());
   const terminalHistoryRepairRef = useRef<Map<
     string, TerminalHistoryRepairAttempt
@@ -3063,6 +3078,13 @@ export default function App() {
         },
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
+          if (msg.type === "resource_profile") {
+            resourceListener.current?.(msg);
+            return;
+          }
+          if (msg.type === "error" && msg.request_id && resourceListener.current?.({
+            type: "resource_profile", v: msg.v, ts: msg.ts, request_id: msg.request_id, error: msg.message,
+          })) return;
           queryRecovery.observe(msg);
           if (msg.type === "turn_navigation") {
             turnNavigationFrames.current.get(msg.request_id)?.(msg);
@@ -4907,7 +4929,7 @@ export default function App() {
         },
         onOutboxChanged: (protectedSids) => {
           if (!acceptsLifecycle()) return;
-          dispatch({ type: "prune_runtimes", protectedSids });
+          dispatch({ type: "prune_runtimes", protectedSids, budget: WEB_RESOURCE_PROFILES[browserResourceMode()] });
         },
         onCommandCompleted: (commandId) => {
           if (!acceptsLifecycle()) return;
@@ -5168,13 +5190,17 @@ export default function App() {
   // Keep a long-lived tab bounded without evicting anything that can still be
   // acted on. ACK callbacks run the same prune when an outbox target becomes
   // reclaimable; otherwise an idle runtime protected during retry would linger.
+  const lastPreviewLimit = useRef(budget.previews);
   useEffect(() => {
-    if (Object.keys(state.runtimes).length <= MAX_RUNTIME_SESSIONS) return;
+    // Navigation and completions already applied this limit in the reducer.
+    const shrinking = lastPreviewLimit.current > budget.previews;
+    lastPreviewLimit.current = budget.previews;
+    if (!shrinking && Object.keys(state.runtimes).length <= budget.runtimes) return;
     dispatch({
-      type: "prune_runtimes",
+      type: "prune_runtimes", budget,
       protectedSids: wsRef.current?.pendingSessionIds() ?? [],
     });
-  }, [state.runtimes, focusedSid, state.btwByParentSid, state.artifact?.sid]);
+  }, [budget, state.runtimes, focusedSid, state.btwByParentSid, state.artifact?.sid]);
 
   // Persist the focused session's turns to IndexedDB (Phase-2 will write through
   // background sessions too). Coalesced in cache.ts.
@@ -6241,6 +6267,8 @@ export default function App() {
     };
   };
   const prefetchOlderHistoryPage = async () => {
+    // Keep the existing foreground scroll/anchor policy in every profile.
+    if (!WEB_RESOURCE_PROFILES[browserResourceMode()].prefetch) return;
     const started = olderHistoryRequest();
     if (!started) return;
     try {
@@ -6249,6 +6277,7 @@ export default function App() {
           .then(({ HistoryPagePrefetch }) =>
             historyPrefetchRef.current = new HistoryPagePrefetch())
       );
+      if (!WEB_RESOURCE_PROFILES[browserResourceMode()].prefetch) return;
       const request = olderHistoryRequest();
       if (!request || request.before !== started.before || request.sid !== started.sid
           || request.revision !== started.revision || request.generation !== started.generation
@@ -7603,6 +7632,8 @@ export default function App() {
             engine={engine}
             onOpenDevices={() => setDeviceSheetOpen(true)}
             deviceLabel={activeDevice?.label}
+            resourceDevice={{ machineId, online: activeDeviceOnline, maintenance: appUpdates.maintenance,
+              ws: wsRef, listener: resourceListener }}
             appearance={appearance}
             boldText={boldText} onBoldText={setBoldText}
             onOpenUpdates={() => setAppUpdateOpen(true)} currentVersion={WEB_BUILD.version}
@@ -8627,7 +8658,7 @@ export default function App() {
         }}
         onClose={() => setCapabilitiesOpen(false)} />
       </Suspense>
-      <DeviceSheet open={deviceSheetOpen}
+      {deviceSheetOpen !== undefined && <Suspense fallback={null}><DeviceSheet open={deviceSheetOpen}
         currentId={machineId}
         devices={remoteDevices}
         surfaceFor={id => id === machineId ? { engine, space } : deviceSurfaceFor(id)}
@@ -8642,7 +8673,7 @@ export default function App() {
           if (nextMachineId !== machineId) openRememberedDevice(nextMachineId);
           setDeviceSheetOpen(false);
         }}
-        onClose={() => setDeviceSheetOpen(false)} />
+        onClose={() => setDeviceSheetOpen(false)} /></Suspense>}
     </SidebarShell>
     </ProcessAppearance>
     </RemoteViewerContext.Provider>

@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    GetAgentSettings,
+    GetAgentSettings, GetResourceProfile, SetResourceProfile,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
     deserialize, serialize,
@@ -164,7 +164,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105])
+@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105, 106])
 def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
@@ -221,6 +221,14 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
 
+                for request in (GetResourceProfile(request_id="get"),
+                                SetResourceProfile(request_id="set", mode="balanced", cmd_id="change")):
+                    browser.send_text(serialize(request))
+                    unsupported = browser.receive_json()
+                    assert unsupported["type"] == "resource_profile" and unsupported["error"]
+                    assert unsupported["request_id"] == request.request_id
+                    if request.cmd_id:
+                        assert browser.receive_json()["cmd_id"] == request.cmd_id
                 browser.send_text(serialize(GetAgentSettings(
                     session_id="session", request_id="labels", run_ids=["agent"])))
                 if legacy_version < 104:
@@ -261,8 +269,11 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                     sid="session", msg_id="mov-message", prompt="read MOV", cmd_id="mov-command",
                     files=[{"filename": "clip.MOV", "upload_id": "b" * 32, "media_type": "video/quicktime"}],
                 )))
-                assert browser.receive_json()["code"] == "wrapper_upgrade_required"
-                assert browser.receive_json()["cmd_id"] == "mov-command"
+                if legacy_version < 106:
+                    assert browser.receive_json()["code"] == "wrapper_upgrade_required"
+                    assert browser.receive_json()["cmd_id"] == "mov-command"
+                else:
+                    assert wrapper.receive_json()["cmd_id"] == "mov-command"
 
                 browser.send_text(serialize(AnswerQuestion(
                     sid="session", ask_id="question", answer="Yes", cmd_id="answer",
@@ -292,6 +303,39 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
             with client.websocket_connect(browser_url, headers=browser_headers) as browser:
                 browser.send_text(serialize(Hello(role="client", client_id="browser")))
                 assert wrapper.receive_json()["v"] == PROTOCOL_VERSION
+
+
+def test_resource_mode_is_confirmed_to_writer_and_synced_to_other_device_viewers(tmp_path, monkeypatch):
+    from tests.test_multisession import _mk_machine
+
+    monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
+    cfg = _cfg(tmp_path)
+    machine, transport = _mk_machine()
+    with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
+        assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
+        with client.websocket_connect("/ws", headers={"authorization": f"Bearer {cfg.wrapper_token}"}) as wrapper:
+            wrapper.send_text(serialize(Hello(role="wrapper", wrapper_generation="profile-test")))
+            _wait_for_device_online(client, "default")
+            url = "wss://remote.example/ws"
+            headers = {"origin": cfg.public_origin}
+            with (client.websocket_connect(url, headers=headers) as writer,
+                  client.websocket_connect(url, headers=headers) as reader):
+                for socket, cid in ((writer, "desktop"), (reader, "phone")):
+                    socket.send_text(serialize(Hello(role="client", client_id=cid)))
+                    assert wrapper.receive_json()["type"] == "hello"
+                writer.send_text(serialize(SetResourceProfile(
+                    client_id="phone", route_id="spoofed", mode="balanced", request_id="write")))
+                command = deserialize(wrapper.receive_text())
+                assert command.client_id == "desktop" and command.route_id not in (None, "spoofed")
+                asyncio.run(machine._process_command(command))
+                assert len(transport.sent) == 2
+                for event in transport.sent:
+                    wrapper.send_text(serialize(event))
+                reply = deserialize(writer.receive_text())
+                assert reply.request_id == "write" and reply.mode == "balanced"
+                for socket in (writer, reader):
+                    update = deserialize(socket.receive_text())
+                    assert update.mode == "balanced" and update.request_id is None
 
 
 @pytest.mark.parametrize("supported", [False, True])

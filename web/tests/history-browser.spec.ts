@@ -17564,6 +17564,174 @@ test("Codex settings opens the responsive daily usage activity view", async ({
 });
 
 
+test("settings center keeps browser and device budgets independent until the device confirms", async ({ page }, info) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  await mockPinnedTurnsApi(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const openResources = async () => {
+    await button("更多设置").click();
+    await button("设置").click();
+    const search = dialog.getByRole("searchbox");
+    await search.fill("节省内存");
+    await search.press("Enter");
+  };
+  const device = dialog.getByRole("radiogroup", { name: "运行设备" });
+  const browser = dialog.getByRole("radiogroup", { name: "本浏览器" });
+  const commands = (type: string) => relay.commands.filter(cmd => cmd.type === type);
+  const request = async (type: string, previous = 0) => {
+    await expect.poll(() => commands(type).length).toBeGreaterThan(previous);
+    const frame = commands(type).at(-1)!;
+    expect(frame.cmd_id).toBeUndefined();
+    expect(frame.request_id).toBeTruthy();
+    return String(frame.request_id);
+  };
+  const report = (mode: "performance" | "balanced" | "low_memory", request_id?: string, error?: string) => {
+    const [replay, detail] = { performance: [24, 64], balanced: [12, 32], low_memory: [8, 16] }[mode];
+    relay.emit({ type: "resource_profile", mode, request_id, error,
+      replay_bytes: replay * 1024 ** 2, detail_bytes: detail * 1024 ** 2, prefetch: mode !== "low_memory" });
+  };
+
+  await page.goto("/");
+  await openResources();
+  const initial = await request("get_resource_profile");
+  await expect(device.getByLabel("平衡")).toBeDisabled();
+  await expect(browser.getByLabel("高性能")).toBeChecked();
+  report("performance", initial);
+  await expect(device.getByLabel("高性能")).toBeChecked();
+  await device.getByLabel("平衡").click();
+  const write = await request("set_resource_profile");
+  expect(commands("set_resource_profile").at(-1)?.mode).toBe("balanced");
+  report("low_memory", "other-request");
+  await expect(device.getByLabel("高性能")).toBeChecked();
+  await expect(device.getByLabel("平衡")).toBeDisabled();
+  report("balanced", write);
+  await expect(device.getByLabel("平衡")).toBeChecked();
+  await expect(dialog.locator(".resource-summary").first()).toContainText("12 MiB");
+  await browser.getByLabel("节省内存").click();
+  await expect(browser.getByLabel("节省内存")).toBeChecked();
+  await expect(dialog.locator(".resource-summary").last()).toContainText("18 张");
+  await expect(device.getByLabel("平衡")).toBeChecked();
+  expect(commands("set_resource_profile")).toHaveLength(1);
+  await expect(dialog.locator(".resource-settings")).toBeVisible();
+  expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: info.outputPath("resources.png"), animations: "disabled", scale: "css" });
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.screenshot({ path: info.outputPath("resources-light.png"), animations: "disabled", scale: "css" });
+
+  // A sibling client's notification must not change this browser's mode.
+  report("low_memory");
+  await expect(device.getByLabel("节省内存")).toBeChecked();
+  await device.getByLabel("高性能").click();
+  report("low_memory", await request("set_resource_profile", 1), "设备未能保存设置");
+  await expect(dialog.getByRole("alert")).toContainText("设备未能保存设置");
+  await expect(device.getByLabel("节省内存")).toBeChecked();
+  const reads = commands("get_resource_profile").length;
+  await button("重新读取").click();
+  report("balanced", await request("get_resource_profile", reads));
+  await expect(device.getByLabel("平衡")).toBeChecked();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+
+  await page.reload();
+  await openResources();
+  await expect(browser.getByLabel("节省内存")).toBeChecked();
+  expect(commands("set_resource_profile")).toHaveLength(2);
+  relay.emit({ type: "wrapper_disconnected" });
+  await expect(device.getByLabel("平衡")).toBeDisabled();
+  await expect(dialog.getByText("离线", { exact: true })).toBeVisible();
+  await browser.getByLabel("平衡").click();
+  await expect(browser.getByLabel("平衡")).toBeChecked();
+
+  const sibling = await page.context().newPage();
+  try {
+    await sibling.route("**/resource-mode-tab", route => route.fulfill({ contentType: "text/html", body: "" }));
+    await sibling.goto("/resource-mode-tab");
+    await sibling.evaluate(() => localStorage.setItem("cc-remote:browser-resource-mode", "performance"));
+    await expect(browser.getByLabel("高性能")).toBeChecked();
+    expect(commands("set_resource_profile")).toHaveLength(2);
+  } finally {
+    await sibling.close();
+  }
+});
+
+test("settings center handles an update during a save and reads once when maintenance ends", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false });
+  let maintenance = false;
+  await page.route("**/api/updates/layout-machine", route => route.fulfill({ json: {
+    managed: true, enabled: true, allow_relay_update: true, online: true, current: "6.0.24",
+    relay_version: "6.0.24", busy_count: 0, maintenance, latest: null, job: null,
+  } }));
+  await page.clock.install();
+  await page.goto("/");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("更多设置").click();
+  await button("设置").click();
+  await button("性能与资源").click();
+  const device = page.locator(".resource-settings section").first();
+  const browser = page.getByRole("radiogroup", { name: "本浏览器" });
+  const commands = (type: string) => relay.commands.filter(cmd => cmd.type === type);
+  const reads = () => commands("get_resource_profile");
+  await expect.poll(reads).toHaveLength(1);
+  relay.emit({ type: "resource_profile", request_id: String(reads()[0].request_id), mode: "performance" });
+  await device.getByLabel("平衡").click();
+  await expect.poll(() => commands("set_resource_profile")).toHaveLength(1);
+  const pending = String(commands("set_resource_profile")[0].request_id);
+  const switches = commands("switch_session").length;
+  maintenance = true;
+  relay.emit({ type: "error", code: "update_in_progress", request_id: pending,
+    message: "设备正在安装更新，请在重新连接后继续。" });
+  await expect(device.getByRole("status")).toHaveText("更新中");
+  await expect(device.getByLabel("平衡")).toBeDisabled();
+  await browser.getByLabel("节省内存").click();
+  await expect(browser.getByLabel("节省内存")).toBeChecked();
+  await page.clock.fastForward(11_000);
+  await expect(device.getByRole("alert")).toHaveCount(0);
+  await button("关闭设置").click();
+  await button("更多设置").click();
+  await button("设置").click();
+  await button("性能与资源").click();
+  await expect(device.getByRole("status")).toHaveText("更新中");
+  await expect(device.getByRole("alert")).toHaveCount(0);
+  expect(reads()).toHaveLength(1);
+
+  maintenance = false;
+  await page.clock.fastForward(5_100);
+  await expect.poll(reads).toHaveLength(2);
+  const current = String(reads()[1].request_id);
+  expect(current).not.toBe(pending);
+  relay.emit({ type: "resource_profile", request_id: pending, mode: "balanced" });
+  await expect(device.getByLabel("平衡")).toBeDisabled();
+  relay.emit({ type: "resource_profile", request_id: current, mode: "performance" });
+  await expect(device.getByLabel("高性能")).toBeChecked();
+  await expect(device.getByLabel("平衡")).toBeEnabled();
+  await expect(browser.getByLabel("节省内存")).toBeChecked();
+  expect(reads()).toHaveLength(2);
+  expect(commands("set_resource_profile")).toHaveLength(1);
+  expect(commands("switch_session")).toHaveLength(switches);
+});
+
+test("low memory skips history prefetch but still loads the page on scroll", async ({ page, isMobile }) => {
+  await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
+  const relay = await mockTurnNavigationRelay(page, { head: "scrollable" });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  await waitForScrollIdle(page);
+  expect(relay.olderRequests()).toEqual([]);
+  if (isMobile) {
+    await dispatchTouchPhase(page, "touchstart", 100);
+    await dispatchTouchPhase(page, "touchmove", 400);
+  } else {
+    await thread.dispatchEvent("wheel", { deltaY: -800 });
+  }
+  await thread.evaluate(el => { el.scrollTop = 20; el.dispatchEvent(new Event("scroll")); });
+  if (isMobile) await dispatchTouchPhase(page, "touchend", 400);
+  await expect(thread.locator('[data-turn-id="nav-80"]')).toBeAttached();
+  await waitForScrollIdle(page);
+  expect(relay.olderRequests()).toEqual(["nav-81"]);
+});
+
 test("settings center opens from the gear and keyboard, filters preferences and keeps device and update actions", async ({ page, isMobile }, info) => {
   await page.emulateMedia({ colorScheme: "dark" });
   await mockTurnNavigationRelay(page);

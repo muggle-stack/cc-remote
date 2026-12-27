@@ -700,7 +700,7 @@ class AntigravityRuntime:
             session_id=sid, key=sid, engine=_ENGINE, sdk=handle, cwd=cwd,
             buffer=RingBuffer(self.machine.cfg.ring_max_events, self.machine.cfg.ring_max_bytes),
         )
-        self.machine.sessions[sid] = ctx
+        self.machine._register_resident(sid, ctx)
         if handle.tools:
             handle.tools.bind(ctx)
         return ctx

@@ -1,0 +1,37 @@
+.resource-settings section { padding:6px 0 22px; }
+.resource-settings section + section { border-top:1px solid var(--border); padding-top:22px; }
+.resource-settings section h3 { display:flex; align-items:center; gap:9px; margin:0; }
+.resource-settings h3 svg { color:var(--accent-ink); }
+.resource-settings h3 span { color:var(--dim); font-size:13px; font-weight:500; max-width:48%;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.resource-settings h3 small { font-weight:400; margin-left:auto; font-size:12px; color:var(--dim); }
+.resource-picker { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; padding:4px;
+  margin:15px 0 12px; background:var(--raised); border-radius:13px; }
+.resource-picker label { display:flex; position:relative; align-items:center; justify-content:center; gap:7px;
+  border:1px solid transparent; border-radius:10px; font-size:14px; font-weight:var(--font-weight-500);
+  min-height:43px; color:var(--dim); }
+.resource-picker input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+.resource-picker label:has(:disabled) input { cursor:default; }
+.resource-picker label:has(:disabled) { opacity:.55; }
+.resource-picker label:hover:has(:enabled) { color:var(--text); }
+.resource-picker label:has(:checked), .resource-picker label:has(:checked):hover {
+  background:var(--surface); color:var(--accent-ink); border-color:var(--accent); box-shadow:0 1px 5px #0001; }
+.resource-picker label:has(:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+.resource-summary { display:flex; flex-wrap:wrap; align-items:center; gap:6px 18px;
+  font-size:12px; line-height:1.7; color:var(--dim); font-variant-numeric:tabular-nums; }
+.resource-summary span { white-space:nowrap; }
+.resource-summary b { color:var(--text); font-weight:var(--font-weight-500); margin-inline-start:3px; }
+.resource-settings aside { display:flex; gap:8px; align-items:flex-start; padding:11px 14px;
+  border-radius:12px; background:var(--raised); color:var(--dim); }
+.resource-settings aside svg { flex:none; margin-top:3px; }
+.resource-settings aside p { margin:0; font-size:12px; }
+.resource-settings p[role="alert"] { color:var(--warn); }
+.resource-settings p[role="alert"] button { color:var(--accent-ink); text-decoration:underline; }
+@media(max-width:699px) {
+  .resource-picker label { font-size:13px; min-height:46px; gap:5px; }
+  .resource-summary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+}
+@media(max-width:380px) {
+  .resource-picker label { flex-direction:column; gap:3px; min-height:58px; }
+  .resource-summary { display:flex; column-gap:14px; }
+}

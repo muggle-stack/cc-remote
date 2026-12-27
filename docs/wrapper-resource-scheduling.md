@@ -30,4 +30,48 @@ The Wrapper writes a `wrapper resources` log entry on startup and then every 60 
 - `ring_wire_bytes` counts serialized replay entries. DSH page and agent page counts cover the shared cache once. The history index and its WAL report separate file sizes. The process tree sums sampled RSS, including shared pages once per process. Independently hosted services are outside that tree. Never base eviction on this sum alone. Service ownership, external service usage, system pressure and cgroup headroom require separate checks. Linux reports host available memory and cgroup v2 counters where readable. macOS reports the native pressure level. Missing probes and unlimited cgroup limits are null.
 - `sessions.capacity` describes the existing resident pool checks. A candidate can still be visible to another client. Observation does not close any session. Disconnect counters distinguish a returned SDK call from an unconfirmed outcome.
 
-The existing session cap, replay budget, idle behavior and client settings remain unchanged.
+## Resource profiles
+
+Choose a mode for the running device and a separate mode for the current browser
+under Settings → Performance and resources. Both start in high performance.
+These are cache targets. The default 20-session resident pool, native process
+lifetimes, history retention, maximum file sizes and scheduler admission limits
+stay the same. RSS also depends on active work and external services.
+
+| Scope and target | High performance | Balanced | Low memory |
+| --- | ---: | ---: | ---: |
+| Device · replay per session, all engines | configured ceiling (default 24 MiB) | 12 MiB | 8 MiB |
+| Device · Codex details per account | 64 MiB | 32 MiB | 16 MiB |
+| Device · speculative Codex history reads | on | on | off |
+| Browser · history and inline images | 48 + 24 | 24 + 12 | 12 + 6 |
+| Browser · session runtimes | 64 | 24 | 10 |
+| Browser · parked previews | 8 | 3 | 1 |
+| Browser · older page prefetch | on | on | off |
+
+The Wrapper persists only the mode and schema in `resource-profile.json` in
+its state directory. A successful write applies to resident and new sessions,
+then notifies clients connected to that device. A separately hosted Gemini
+worker checks its owner's setting every five seconds. An older Wrapper can
+still chat during an upgrade. Device settings require wire protocol v107.
+The Relay does not store preferences. Device settings use an ordered lane in
+the bounded command scheduler, independent of the focused engine and session
+startup. Pending writes count as device activity during update admission.
+During maintenance only the device controls are disabled. When the device
+is available again the browser reads the confirmed mode without resubmitting
+a previous write.
+
+An operator's replay ceiling always wins. A single newest frame can exceed
+the soft target if it fits under that ceiling. Lowering a target discards older
+frames first, preserving sequence numbers and normal replay gap reporting.
+The Codex detail cache retains source locators so discarded events can be read
+again. Explicit history requests continue to work with prefetch off.
+
+The browser saves its mode per origin in local storage and synchronizes tabs.
+If storage is blocked, the current page can still switch modes. Active work,
+outstanding sends and in-flight image requests may temporarily exceed the
+targets. The current preview stays open. Navigation, budget changes and
+background replies use the same eviction order for parked previews. Idle
+previews leave first. If all eight slots hold pending work, a new pending
+preview replaces the oldest read before a save or authorization. If all
+are awaiting save or authorization results, the oldest slot leaves first.
+A cache miss may require reloading the content from the device.

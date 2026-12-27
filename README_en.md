@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.24** · Current source uses wire protocol v106
+**Product version: v6.0.24** · Current source uses wire protocol v107
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -50,6 +50,10 @@ paging and the dark-theme snow effect.
   and third-party API gateway accounts in one interface.
 - **Find your settings.** Select the gear in the top right and choose Settings,
   or press `⌘ ,` on Mac or `Ctrl+,` on Windows and Linux. Press `/` to search.
+- **Adjust cache usage.** In Settings → Performance and resources, choose High performance
+  (default), Balanced or Low memory independently for the device and this browser.
+  Connected clients share the device setting. Changing profiles keeps sessions open.
+  See the [cache targets](docs/wrapper-resource-scheduling.md#resource-profiles).
 - **Customize appearance.** Settings → Appearance lets you change colors, fonts,
   session layout and activity display. This browser remembers light and dark
   colors and fonts separately for each engine.

@@ -266,6 +266,51 @@ try {
     assert.equal(state.artifact.content, "# Readme");
     state = reduce(state, { type: "focus_session", sid: "claude" });
     assert.equal(state.artifact.content, "# Readme", "reconfirming focus must preserve the preview");
+    const prune = { type: "prune_runtimes", protectedSids: [], budget: { previews: 1, runtimes: 10 } };
+    const trimmed = reduce({ ...state, retainedArtifacts: {
+      older: { ...preview, sid: "older", loading: false },
+      newest: { ...preview, sid: "newest", loading: false },
+    } }, prune);
+    assert.equal(trimmed.artifact, state.artifact);
+    assert.deepEqual(Object.keys(trimmed.retainedArtifacts), ["newest"]);
+    const pending = { ...state, retainedArtifacts: {
+      reading: { ...preview, sid: "reading" }, saving: { ...preview, sid: "saving", loading: false, saving: true },
+    } };
+    assert.equal(reduce(pending, prune), pending, "keep pending replies and do not loop on a protected overflow");
+    const parked = {
+      ...state, artifact: { ...preview, loading: false },
+      retainedArtifacts: {
+        saving: { ...preview, sid: "saving", loading: false, saving: true, saveRequestId: "saving-1" },
+        ...Object.fromEntries(Array.from({ length: 7 }, (_, i) =>
+          [`old-${i}`, { ...preview, sid: `old-${i}`, loading: false }])),
+      },
+    };
+    for (const limit of [1, 3, 8]) {
+      const next = reduce(parked, { type: "focus_session", sid: "next" }, limit);
+      assert.equal(Object.keys(next.retainedArtifacts).length, limit, "apply the active budget during navigation");
+      assert.ok(next.retainedArtifacts.saving.saving, "prefer the oldest pending save over an idle preview");
+      if (limit > 1) assert.ok(next.retainedArtifacts.claude, "keep the most recent idle preview");
+      const ack = reduce(next, { type: "event", event: { type: "file_save_result",
+        sid: "saving", request_id: "saving-1", status: "saved" } }, limit);
+      assert.equal(ack.retainedArtifacts.saving.saveStatus, "saved");
+    }
+    const paused = reduce({ ...pending, artifact: { ...preview, loading: false,
+      authorization: { status: "submitting" } } }, { type: "focus_session", sid: "next" }, 1);
+    assert.deepEqual(Object.keys(paused.retainedArtifacts), ["reading", "saving", "claude"]);
+    const settled = reduce(paused, { type: "event", event: { type: "file_preview",
+      sid: "reading", request_id: "preview-1", path: preview.file, format: "markdown", content: "done" } }, 1);
+    assert.deepEqual(Object.keys(settled.retainedArtifacts), ["saving", "claude"]);
+    const saturated = reduce({ ...paused, focusedSid: "last", artifact: { ...preview, sid: "last" },
+      retainedArtifacts: {
+        saving: paused.retainedArtifacts.saving,
+        authorizing: { ...preview, sid: "authorizing", loading: false,
+          assets: { image: { authorization: { status: "submitting" } } } },
+        ...Object.fromEntries(Array.from({ length: 6 }, (_, i) =>
+          [`read-${i}`, { ...preview, sid: `read-${i}` }])),
+      } }, { type: "focus_session", sid: "next" }, 1);
+    assert.deepEqual(Object.keys(saturated.retainedArtifacts),
+      ["saving", "authorizing", "read-1", "read-2", "read-3", "read-4", "read-5", "last"],
+      "a stalled device cannot grow the cache past eight, evict a read before a pending write");
     state = reduce(state, { type: "clear_artifact" });
     state = reduce(state, { type: "focus_session", sid: "codex" });
     assert.equal(state.artifact.content, "Codex file");

@@ -31,6 +31,7 @@ from cc_remote.media_upload import original_chat_images, split_chat_media_prompt
 from cc_remote.protocol import History, NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
+from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from cc_remote.wrapper.codex_navigation import (
     CodexArchiveLocation, ReadNavigationItem, read_codex_navigation,
 )
@@ -82,7 +83,6 @@ _MAX_ITEM_PAGES = 16
 _MAX_DETAIL_ITEMS = 4096
 _MAX_LOCATORS = 8192
 _MAX_DETAIL_CACHE_ENTRIES = 64
-_MAX_DETAIL_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_ACTIVE_TURN_CACHE_ENTRIES = 4
 _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 # Base64 for one supported image plus the native JSON envelope and caption.
@@ -648,6 +648,7 @@ class CodexOfficialHistory:
         ] = OrderedDict()
         self._detail_event_bytes: dict[tuple[str, str], int] = {}
         self._detail_cache_bytes = 0
+        self._detail_limit = RESOURCE_PROFILES["performance"].codex_detail_bytes
         self._read_sources: OrderedDict[str, HistorySourceFingerprint] = OrderedDict()
         self._prefetch = CodexHistoryPrefetch(
             self._fetch_summary, self._cacheable_summary)
@@ -1624,7 +1625,7 @@ class CodexOfficialHistory:
             separators=(",", ":"),
         ).encode("utf-8"))
         self._drop_detail(key)
-        if encoded_bytes > _MAX_DETAIL_CACHE_BYTES:
+        if encoded_bytes > self._detail_limit:
             return
         self._detail_events[key] = events
         self._detail_events.move_to_end(key)
@@ -1632,15 +1633,16 @@ class CodexOfficialHistory:
         self._detail_sources.move_to_end(key)
         self._detail_event_bytes[key] = encoded_bytes
         self._detail_cache_bytes += encoded_bytes
-        while (
-            len(self._detail_events) > _MAX_DETAIL_CACHE_ENTRIES
-            or self._detail_cache_bytes > _MAX_DETAIL_CACHE_BYTES
-        ):
-            oldest, _events = self._detail_events.popitem(last=False)
-            self._detail_sources.pop(oldest, None)
-            size = self._detail_event_bytes.pop(oldest, 0)
-            self._detail_cache_bytes = max(
-                0, self._detail_cache_bytes - size)
+        self._trim_details()
+
+    def set_detail_limit(self, limit: int) -> None:
+        self._detail_limit = limit
+        self._trim_details()
+
+    def _trim_details(self) -> None:
+        while (len(self._detail_events) > _MAX_DETAIL_CACHE_ENTRIES
+               or self._detail_cache_bytes > self._detail_limit):
+            self._drop_detail(next(iter(self._detail_events)))
 
     async def _restore_steered_turn(
         self,

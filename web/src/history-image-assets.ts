@@ -1,3 +1,4 @@
+import { WEB_RESOURCE_PROFILES } from "./resource-profiles.ts";
 import type { HistoryImage } from "./protocol";
 
 export type HistoryImageVariant = "thumbnail" | "full";
@@ -39,7 +40,7 @@ interface PendingAsset extends HistoryImageRequest {
   requestGeneration: number;
 }
 
-export const MAX_HISTORY_IMAGE_ASSETS = 48;
+export const MAX_HISTORY_IMAGE_ASSETS = WEB_RESOURCE_PROFILES.performance.historyImages;
 export const HISTORY_IMAGE_REQUEST_TIMEOUT_MS = 15_000;
 
 interface HistoryImageWakeScheduler {
@@ -113,7 +114,7 @@ export function readyGeneratedImageAsset(
 export class HistoryImageAssetCache {
   private readonly entries = new Map<string, AssetEntry>();
   private readonly pending = new Map<string, PendingAsset>();
-  private readonly limit: number;
+  private limit: number;
   private readonly now: () => number;
   private readonly wakeScheduler: HistoryImageWakeScheduler;
   private capacityWakeHandle: unknown = null;
@@ -180,6 +181,38 @@ export class HistoryImageAssetCache {
     }, Math.max(0, wakeAt - now));
   }
 
+  setLimit(limit: number): boolean {
+    const previous = this.limit;
+    this.limit = Math.max(0, Math.floor(limit));
+    const changed = this.trimToLimit();
+    if (this.limit > previous) this.cancelCapacityWake();
+    if (changed || this.limit > previous) publishHistoryImageAssetCacheChange();
+    return changed;
+  }
+
+  private trimToLimit(): boolean {
+    const before = this.entries.size;
+    // Let in-flight work finish. New admissions still count pending entries.
+    while (this.entries.size - this.pending.size > this.limit && this.evictOneSettled(true)) { /* trim */ }
+    return before !== this.entries.size;
+  }
+
+  private evictOneSettled(resizing = false): boolean {
+    const now = this.now();
+    let oldestKey: string | null = null;
+    let oldestTick = Number.POSITIVE_INFINITY;
+    for (const [candidateKey, entry] of this.entries) {
+      if (resizing && entry.status === "loading") continue;
+      const activeLoading = entry.status === "loading"
+        && now - (entry.startedAt ?? 0)
+          < HISTORY_IMAGE_REQUEST_TIMEOUT_MS;
+      if (activeLoading || entry.lastUsed >= oldestTick) continue;
+      oldestKey = candidateKey;
+      oldestTick = entry.lastUsed;
+    }
+    return oldestKey !== null && this.removeKey(oldestKey);
+  }
+
   begin(request: HistoryImageRequest): boolean {
     if (this.limit === 0 || this.pending.has(request.requestId)) return false;
     const key = this.key(
@@ -195,22 +228,12 @@ export class HistoryImageAssetCache {
     )) return false;
     let changed = existing ? this.removeKey(key) : false;
     while (this.entries.size >= this.limit) {
-      let oldestKey: string | null = null;
-      let oldestTick = Number.POSITIVE_INFINITY;
-      for (const [candidateKey, entry] of this.entries) {
-        const activeLoading = entry.status === "loading"
-          && now - (entry.startedAt ?? 0)
-            < HISTORY_IMAGE_REQUEST_TIMEOUT_MS;
-        if (activeLoading || entry.lastUsed >= oldestTick) continue;
-        oldestKey = candidateKey;
-        oldestTick = entry.lastUsed;
-      }
-      if (!oldestKey) {
+      if (!this.evictOneSettled()) {
         if (changed) publishHistoryImageAssetCacheChange();
         this.scheduleCapacityWake(now);
         return false;
       }
-      changed = this.removeKey(oldestKey) || changed;
+      changed = true;
     }
     this.cancelCapacityWake();
     const requestGeneration = ++this.requestGeneration;
@@ -295,6 +318,7 @@ export class HistoryImageAssetCache {
       lastUsed: ++this.tick,
       requestGeneration: request.requestGeneration,
     });
+    this.trimToLimit();
     publishHistoryImageAssetCacheChange();
     return true;
   }

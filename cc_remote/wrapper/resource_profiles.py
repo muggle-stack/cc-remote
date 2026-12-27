@@ -1,0 +1,52 @@
+"""Per-device cache targets. They do not control native session lifetimes."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from cc_remote.log import logger
+from cc_remote.protocol import ResourceMode
+from cc_remote.update import UpdateError
+from cc_remote.update_jobs import read_json, write_json
+
+log = logger("cc_remote.resources")
+RESOURCE_PROFILE_COMMANDS = frozenset({"get_resource_profile", "set_resource_profile"})
+_MIB = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ResourceBudget:
+    mode: ResourceMode
+    replay_target: int | None
+    codex_detail_bytes: int
+    prefetch: bool
+
+    def replay_bytes(self, ceiling: int) -> int:
+        return min(self.replay_target or ceiling, ceiling)
+
+
+# An explicit operator setting remains the hard frame ceiling in all modes.
+RESOURCE_PROFILES = {p.mode: p for p in (
+    ResourceBudget("performance", None, 64 * _MIB, True),
+    ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True),
+    ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False),
+)}
+
+
+def read_budget(path: Path) -> ResourceBudget:
+    try:
+        record = read_json(path, os.geteuid(), limit=1024)
+        if record.get("schema") != 1:
+            raise ValueError("unknown resource profile format")
+        return RESOURCE_PROFILES[record["mode"]]
+    except FileNotFoundError:
+        pass
+    except (KeyError, TypeError, OSError, ValueError, UpdateError) as exc:
+        log.warning("invalid resource profile, using defaults", error_type=type(exc).__name__)
+    return RESOURCE_PROFILES["performance"]
+
+
+def save_budget(path: Path, budget: ResourceBudget) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_json(path, {"schema": 1, "mode": budget.mode}, mode=0o600)

@@ -150,6 +150,18 @@ class GeminiService:
             "release": str(Path(__file__).resolve().parents[1]),
         }
 
+    async def follow_resource_profile(self, stopped: asyncio.Event, interval: float = 5) -> None:
+        """The independent worker can outlive its owner and has its own rings."""
+        from cc_remote.wrapper.resource_profiles import read_budget
+
+        while not stopped.is_set():
+            try:
+                await asyncio.wait_for(stopped.wait(), interval)
+            except TimeoutError:
+                budget = await asyncio.to_thread(read_budget, self.machine._resource_path)
+                if budget != self.machine._resource_budget:
+                    self.machine._apply_resource_budget(budget)
+
     def _import_completion_receipts(self):
         owner = self.machine.cfg.antigravity_owner_state_dir
         store = self.machine._session_presentation
@@ -568,7 +580,7 @@ async def serve(directory: Path, *, wrapper_state: Path | None = None, machine_i
                 loop = asyncio.get_running_loop()
                 for signum in (signal.SIGTERM, signal.SIGINT):
                     loop.add_signal_handler(signum, stopped.set)
-                await stopped.wait()
+                await service.follow_resource_profile(stopped)
             finally:
                 server.close()
                 await server.wait_closed()

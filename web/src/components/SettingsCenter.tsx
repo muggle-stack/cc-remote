@@ -8,6 +8,7 @@ import { THEME_PALETTES } from "../themes";
 import { CenteredSheet } from "./CenteredSheet";
 import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
 import ThemePicker, { type ThemePickerProps, type AppearanceTab } from "./ThemePicker";
+import { ResourceSettings, type ResourceDevice } from "./ResourceSettings";
 import "./SettingsCenter.css";
 
 interface NotificationProps {
@@ -22,6 +23,7 @@ interface NotificationProps {
 export interface SettingsProps extends ThemePickerProps, NotificationProps {
   onOpenDevices?: () => void;
   deviceLabel?: string;
+  resourceDevice?: ResourceDevice;
   onOpenUpdates?: () => void;
   updateAvailable?: boolean;
   currentVersion?: string;
@@ -114,6 +116,7 @@ const categories = {
   appearance: { name: "外观", icon: "palette" },
   notifications: { name: "通知", icon: "notify" },
   shortcuts: { name: "快捷键", icon: "keyboard" },
+  resources: { name: "性能与资源", icon: "cpu" },
   devices: { name: "设备管理", icon: "devices" },
   about: { name: "关于与更新", icon: "info" },
 };
@@ -152,6 +155,7 @@ export default function SettingsCenter(props: Props) {
     { page: "notifications", summary: MODES[props.notificationMode],
       keywords: "会话通知 推送 消息 隐私 " + Object.values(MODES).join(" ") },
     { page: "shortcuts", keywords: rows.map(row => row.join(" ")).join(" ") },
+    { page: "resources", keywords: "高性能 平衡 节省内存 运行设备 浏览器 图片缓存 回放 详情缓存 历史预取 后台预览" },
   ];
   if (onOpenDevices) entries.push({ page: "devices", keywords: "设备中心 主机 连接", summary: props.deviceLabel });
   if (onOpenUpdates || currentVersion) entries.push({ page: "about", keywords: "版本 检查更新 cc-remote", summary: currentVersion });
@@ -207,7 +211,7 @@ export default function SettingsCenter(props: Props) {
         {visible.map(entry => {
           const { page: id, title, summary } = entry;
           const { name, icon } = categories[id];
-          const group = term ? "" : id === "appearance" ? "偏好设置" : id === "devices" ? "设备与服务" : id === "about" ? "系统" : "";
+          const group = term ? "" : id === "appearance" ? "偏好设置" : id === "resources" ? "设备与服务" : id === "about" ? "系统" : "";
           return <div key={entry.tab ?? id}>
             {group && <small>{group}</small>}
             <button type="button" aria-label={title ?? name} data-page={id}
@@ -232,6 +236,7 @@ export default function SettingsCenter(props: Props) {
       </header>
       {active === "appearance" && <ThemePicker {...props} tab={tab} onTab={setTab} />}
       {active !== "appearance" && <div className="settings-page" key={active}>
+        {active === "resources" && <ResourceSettings device={props.resourceDevice} name={props.deviceLabel} />}
         {active === "notifications" && <Notifications {...props} />}
         {active === "shortcuts" && <ShortcutList rows={rows} />}
         {active === "about" && <>

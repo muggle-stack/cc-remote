@@ -24,6 +24,9 @@ class RingBuffer:
         self.max_events = max_events
         self.max_bytes = max_bytes
         self._buf: deque[tuple[int, object]] = deque()
+        # Resizing every resident ring must not reserialize the whole pool.
+        self._sizes: deque[int] = deque()
+        self.target_bytes = max_bytes
         self._bytes = 0
         self._logical_tail_seq = 0
         self._dropped_through_seq = 0
@@ -58,12 +61,20 @@ class RingBuffer:
             else:
                 msg._claude_task_id = None
         self._buf.append((seq, msg))
+        self._sizes.append(size)
         self._bytes += size
-        while (len(self._buf) > self.max_events or self._bytes > self.max_bytes) and len(self._buf) > 1:
-            dropped_seq, old = self._buf.popleft()
-            self._dropped_through_seq = max(
-                self._dropped_through_seq, dropped_seq)
-            self._bytes -= self._size(old)
+        self._trim()
+
+    def set_target_bytes(self, target: int) -> None:
+        self.target_bytes = min(target, self.max_bytes)
+        self._trim()
+
+    def _trim(self) -> None:
+        # Keep the newest legal frame even if it alone exceeds the soft target.
+        while len(self._buf) > 1 and (len(self._buf) > self.max_events or self._bytes > self.target_bytes):
+            dropped_seq, _ = self._buf.popleft()
+            self._dropped_through_seq = max(self._dropped_through_seq, dropped_seq)
+            self._bytes -= self._sizes.popleft()
 
     @property
     def retained_bytes(self) -> int:
