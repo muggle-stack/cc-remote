@@ -17,6 +17,7 @@ from cc_remote.claude_service.wire import private_directory, read_frame, same_us
 from cc_remote.log import logger
 from cc_remote import protocol
 from cc_remote.protocol import AntigravityAuthResult, AntigravityAvailability, FilePreview, SessionInfo
+from cc_remote.rpc_reply import release_reply
 from cc_remote.update import UpdateError
 from cc_remote.update_jobs import read_json, write_json
 from cc_remote.wrapper.antigravity_client import (
@@ -456,9 +457,7 @@ class GeminiController:
                 writer.transport.abort()
             raise AcpError("service", "本机 Gemini 服务响应中断。", unknown=True) from None
         finally:
-            self.pending.pop(key, None)
-            if not future.done():
-                future.cancel()
+            release_reply(self.pending, key, future)
 
     async def _request_command(self, cmd, *, reliable=False):
         payload = {"command": service_message(cmd)}

@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from cc_remote import __version__
 from cc_remote.media_upload import MEDIA_PROMPT_MARKER
+from cc_remote.rpc_reply import release_reply
 from cc_remote.wrapper.artifact_inspection import SERVER_NAME as ARTIFACT_PREVIEW_SERVER
 from cc_remote.wrapper.artifact_inspection import (
     CodexArtifactScope,
@@ -6592,7 +6593,7 @@ class CodexHandle:
             completed = True
             return result
         finally:
-            self._pending.pop(rid, None)
+            release_reply(self._pending, rid, fut)
             boundary = self._pending_response_boundaries.pop(rid, None)
             if boundary is not None and not completed:
                 boundary.release()

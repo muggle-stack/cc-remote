@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from cc_remote.claude_steering import ClaudeSteerRejected
 from cc_remote.log import logger
+from cc_remote.rpc_reply import release_reply
 
 from .wire import ControllerLeaseConflict, decode_sdk, encode_sdk, read_frame, write_frame
 
@@ -82,10 +83,11 @@ class Connection:
         self.pending[key] = future
         try:
             async with self.lock:
-                await write_frame(self.writer, {"id": key, "method": method, "params": params or {}})
+                if not future.done():
+                    await write_frame(self.writer, {"id": key, "method": method, "params": params or {}})
             return await asyncio.wait_for(future, timeout)
         finally:
-            self.pending.pop(key, None)
+            release_reply(self.pending, key, future)
 
     async def disconnect(self) -> None:
         if self.writer is not None:
