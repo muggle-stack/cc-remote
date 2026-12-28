@@ -30,7 +30,9 @@ _TRIM_INTERVAL_SECONDS = 60.0
 # VACUUM rewrites the whole file, so require a worthwhile gain.
 _COMPACT_MIN_FREE_BYTES = 4 * 1024 * 1024
 _COMPACT_MIN_FREE_RATIO = 0.25
-_STATE_DATABASES = ("*.sqlite3", "session-artifacts/*.sqlite3")
+# Uploads are kept beside the artifact index under their own names, so that
+# directory must be named file by file.
+_STATE_DATABASES = ("*.sqlite3", "session-artifacts/index.sqlite3")
 # Fixing these also disables glibc's growth of the mmap threshold, so large
 # transcript buffers go back to the kernel as soon as they are freed.
 _THRESHOLD_BYTES = 1024 * 1024

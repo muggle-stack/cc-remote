@@ -75,3 +75,15 @@ def test_compaction_does_not_follow_a_linked_directory_out_of_the_state_dir(tmp_
 
     assert footprint.compact_databases(state) == 0
     assert database.stat().st_size == before
+
+
+def test_compaction_never_touches_an_uploaded_database(tmp_path):
+    root = tmp_path / "session-artifacts"
+    root.mkdir()
+    upload, index = root / "upload-report.sqlite3", root / "index.sqlite3"
+    _database(upload, 200, 0)
+    _database(index, 200, 0)
+    original = upload.read_bytes()
+
+    assert footprint.compact_databases(tmp_path) > 0
+    assert upload.read_bytes() == original
