@@ -286,6 +286,7 @@ from cc_remote.wrapper.history_store import (
     history_image_from_events,
     history_source_extends,
     history_turn_id,
+    prefix_rejections,
     history_turn_snapshot_hash,
     materialize_history_turns,
     group_history_events,
@@ -2517,6 +2518,7 @@ class WrapperMachine:
         # an older build that completes after a newer one. Pagination echoes the
         # current sequence instead of advancing it.
         self._history_build_sequences: dict[str, int] = {}
+        self._claude_history_rejections: dict[str, int] = {}
         # Code and Work are two filtered views over the same native Codex
         # catalog. The browser warms both back-to-back, so briefly reuse one
         # authoritative read instead of starting app-server twice.
@@ -4146,6 +4148,17 @@ class WrapperMachine:
                     error=str(exc),
                 )
         return self._history_revision(sid)
+
+    def _retire_rejected_history(self, sid: str, path: str) -> None:
+        """A failed transcript check can follow pages a browser already holds.
+
+        A bounded newest page only adds to those within one revision, so their
+        rejected turns go away with a new revision.
+        """
+        rejected = prefix_rejections(path)
+        if rejected != self._claude_history_rejections.get(sid, 0):
+            self._claude_history_rejections[sid] = rejected
+            self._bump_history_revision(sid)
 
     def _bump_codex_projection_revision(
         self, sid: str, *, aliases_only: bool = False,
@@ -17128,6 +17141,8 @@ class WrapperMachine:
                     cwd=cwd_hint,
                     detail=detail,
                 )
+        if source_fingerprint is not None and not is_codex_hist:
+            self._retire_rejected_history(sid, source_fingerprint.path)
         if self._history_revision(sid) != revision:
             if allow_stale:
                 return None

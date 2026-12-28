@@ -241,6 +241,11 @@ _PREFIX_REJECTIONS: dict[str, int] = {}
 _PUBLISH_LOCK = Lock()
 
 
+def prefix_rejections(path: str) -> int:
+    """Failed checks so far for one resolved transcript path."""
+    return _PREFIX_REJECTIONS.get(path, 0)
+
+
 def history_rejections() -> int:
     """All failed checks so far, for caches that hold no source fingerprint."""
     return sum(tuple(_PREFIX_REJECTIONS.values()))
@@ -264,7 +269,7 @@ class HistorySourceFingerprint:
 
     def superseded(self) -> bool:
         """Whether a check has failed since this fingerprint was captured."""
-        return self.rejections != _PREFIX_REJECTIONS.get(self.path, 0)
+        return self.rejections != prefix_rejections(self.path)
 
     @classmethod
     def capture(cls, path: str | os.PathLike[str]) -> "HistorySourceFingerprint":

@@ -366,6 +366,39 @@ def test_the_rejection_count_moves_after_the_commit_and_before_any_publish(
         assert not other.execute("SELECT COUNT(*) FROM history_pages").fetchone()[0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_build", [False, True])
+async def test_a_failed_check_starts_a_new_history_revision(
+        chunked_session, monkeypatch, during_build):
+    store, path = chunked_session
+    machine, _ = _mk_machine()
+    machine._history_index = store
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
+    sid = "00000000-0000-4000-8000-000000000001"
+
+    async def build():
+        return await machine._build_history(
+            sid, limit=4, detail="summary", allow_stale=True)
+
+    held = (await build()).revision
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    if during_build:
+        # Point the cursor at the edited chunk: the build itself finds it.
+        bad = path.read_bytes().index(b'"uuid": "u030"') // CHUNK
+        with closing(sqlite3.connect(store.path)) as other, other:
+            other.execute("UPDATE claude_compact_sources SET prefix_turn=?", (bad,))
+    else:
+        for _ in range(20):
+            store._verify_pending_prefix(str(path))
+
+    history = await build()
+
+    # Only a new revision makes a browser drop the turns it already holds.
+    assert history.revision != held and history.authoritative
+    assert (await build()).revision == history.revision
+
+
 @pytest.mark.parametrize("edited", range(5, 56, 3))
 def test_two_first_checks_of_one_change_skip_no_chunk(chunked_session, monkeypatch, edited):
     store, path = chunked_session
