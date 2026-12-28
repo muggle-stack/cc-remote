@@ -36,6 +36,15 @@ the original full checksum in SQLite must match, and the source must remain
 stable. The first verification after a restart or a large size change seeds
 the midpoint serially. The index format and total bytes checked are unchanged.
 
+## Codex rollout fallback
+
+When looking for a page boundary in reverse, the reader can identify a legacy
+user message from the immediately preceding complete line in the same chunk.
+It falls back to the existing byte-offset lookup when that line crosses the
+chunk boundary. Blank lines still break adjacency. Both plain and compressed
+rollouts use decoded byte offsets. This saves repeated reads during a scan.
+Locating a distant cursor can still require walking back from the tail.
+
 ## Adding a reader
 
 - Perform permission checks before sharing work. Use the scoped wire session ID. Keep owner, revision and page parameters in the sharing key. Head and full event pages also require the same live sequence. Across live deltas only share authoritative older summaries with completed turns and verified source and projection receipts. Refresh control fields on a separate reply. Copy the page before adding recipient-specific fields. DSH and Gemini keep their native snapshot and ownership checks.
