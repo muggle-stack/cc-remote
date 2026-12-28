@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import threading
+from contextlib import closing
 
 import pytest
 
@@ -331,6 +333,37 @@ async def test_a_failed_check_also_retires_navigation_indexes(chunked_session, d
     # One walk from the rejected graph, one from the rebuilt one, then cached.
     assert len(walks) == 2
     await navigation.close()
+
+
+def test_the_rejection_count_moves_after_the_commit_and_before_any_publish(
+        chunked_session, monkeypatch):
+    store, path = chunked_session
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    source = HistorySourceFingerprint.capture(path)
+    publisher = threading.Thread(
+        target=store.put_page, args=("sid", "claude", source),
+        kwargs={"before": None, "limit": 4, "page": _page("stale")})
+    visible_at_count = []
+
+    class Watched(dict):
+        def __setitem__(self, key, value):
+            # What a reader that gets the new count would find in SQLite.
+            with closing(sqlite3.connect(store.path)) as other:
+                visible_at_count.append(other.execute(
+                    "SELECT prefix_digest FROM claude_compact_sources").fetchone()[0])
+            publisher.start()
+            publisher.join(0.5)
+            super().__setitem__(key, value)
+
+    monkeypatch.setattr(history_store, "_PREFIX_REJECTIONS", Watched())
+    for _ in range(20):
+        store._verify_pending_prefix(str(path))
+    publisher.join()
+
+    assert visible_at_count == [""]
+    with closing(sqlite3.connect(store.path)) as other:
+        assert not other.execute("SELECT COUNT(*) FROM history_pages").fetchone()[0]
 
 
 @pytest.mark.parametrize("edited", range(5, 56, 3))

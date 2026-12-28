@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from threading import BoundedSemaphore, RLock
+from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Callable
 
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
@@ -235,6 +235,10 @@ def _historical_turn_failure(value: Any) -> str:
 # Failed deferred prefix checks per transcript in this process. What was built
 # from the rejected index must not be published, though the file is unchanged.
 _PREFIX_REJECTIONS: dict[str, int] = {}
+# Held by a check while it records its result and by a publisher while it
+# rechecks and writes, so the count can move after the rows are committed
+# without letting an older build in between.
+_PUBLISH_LOCK = Lock()
 
 
 def history_rejections() -> int:
@@ -2206,29 +2210,31 @@ class HistoryIndexStore:
                     return  # A replaced or shortened file is rebuilt by the reader.
                 intact = verify_chunk(source, state["indexed_size"], state["prefix_digest"],
                                       state["prefix_turn"])
-            # Publishers recheck under this same write lock, so none can
-            # commit a page from the rejected index after it is cleared.
-            with self._connect(write=True) as connection:
-                if intact:
-                    # Readers that checked the same chunk count it only once.
-                    connection.execute(
-                        "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
-                        "prefix_pending=MAX(prefix_pending-1, 0) "
-                        "WHERE source_path=? AND prefix_digest=? AND prefix_turn=?",
-                        (resolved, state["prefix_digest"], state["prefix_turn"]),
-                    )
-                else:
-                    _PREFIX_REJECTIONS[resolved] = _PREFIX_REJECTIONS.get(resolved, 0) + 1
-                    connection.execute(
-                        "UPDATE claude_compact_sources SET prefix_digest='', "
-                        "prefix_pending=0 WHERE source_path=? AND prefix_digest=?",
-                        (resolved, state["prefix_digest"]),
-                    )
-                    # Pages keep the unchanged file's token, so they go too.
-                    for table in ("history_pages", "history_turn_details",
-                                  "history_image_assets"):
+            with _PUBLISH_LOCK:
+                with self._connect(write=True) as connection:
+                    if intact:
+                        # Readers that checked the same chunk count it only once.
                         connection.execute(
-                            f"DELETE FROM {table} WHERE source_path=?", (resolved,))
+                            "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
+                            "prefix_pending=MAX(prefix_pending-1, 0) "
+                            "WHERE source_path=? AND prefix_digest=? AND prefix_turn=?",
+                            (resolved, state["prefix_digest"], state["prefix_turn"]),
+                        )
+                    else:
+                        connection.execute(
+                            "UPDATE claude_compact_sources SET prefix_digest='', "
+                            "prefix_pending=0 WHERE source_path=? AND prefix_digest=?",
+                            (resolved, state["prefix_digest"]),
+                        )
+                        # Pages keep the unchanged file's token, so they go too.
+                        for table in ("history_pages", "history_turn_details",
+                                      "history_image_assets"):
+                            connection.execute(
+                                f"DELETE FROM {table} WHERE source_path=?", (resolved,))
+                if not intact:
+                    # Only after the commit: whoever captures the new count
+                    # must not be able to read the rejected rows.
+                    _PREFIX_REJECTIONS[resolved] = _PREFIX_REJECTIONS.get(resolved, 0) + 1
         except (OSError, sqlite3.Error):
             return  # Still pending: the next read retries.
         if not intact:
@@ -2972,7 +2978,7 @@ class HistoryIndexStore:
             claude_parts=page.claude_parts,
         )
         now = time.time()
-        with self._connect(write=True) as connection:
+        with _PUBLISH_LOCK, self._connect() as connection:
             if source.superseded():
                 return False
             self._put_turn_details(
@@ -3091,7 +3097,7 @@ class HistoryIndexStore:
         """
         details = self._prepare_turn_details(events)
         now = time.time()
-        with self._connect(write=True) as connection:
+        with _PUBLISH_LOCK, self._connect() as connection:
             if source.superseded():
                 return
             self._put_turn_details(
@@ -3485,7 +3491,7 @@ class HistoryIndexStore:
         if not images:
             return
         now = time.time()
-        with self._connect(write=True) as connection:
+        with _PUBLISH_LOCK, self._connect() as connection:
             if source.superseded():
                 return
             connection.executemany(
