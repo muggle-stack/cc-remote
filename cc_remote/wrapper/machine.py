@@ -572,6 +572,7 @@ changed. Continue the same user task from the durable conversation and workspace
 state. Do not repeat work that is already complete. Do not discuss the account
 switch unless it prevents completion.
 </codex_internal_context>"""
+_RETIRED_SEQS_MAX = 4096
 _CODEX_DAEMON_UNMARKED_EPOCH = "unmarked"
 _CODEX_DELETE_ANCESTRY_LIMIT = 256
 _CODEX_ARCHIVE_NOFILE_SOFT_LIMIT = 4096
@@ -2463,6 +2464,8 @@ class WrapperMachine:
         # pool key -> (confirmed subprocess exit, cwd). False retains an
         # uncertain close: neither a retry nor a cold resume may assume exit.
         self._released_claude_sessions: dict[str, tuple[asyncio.Future[bool], str]] = {}
+        # Last event sequence of each session that left the pool this lifetime.
+        self._retired_seqs: OrderedDict[str, int] = OrderedDict()
         # Side chats are resident, owner-scoped state rather than one-shot UI
         # events. Serialize their catalog mutations with reconnect snapshots so
         # Hello can never publish a half-open or already-closed fork.
@@ -39840,6 +39843,12 @@ class WrapperMachine:
     async def _detach_idle_session(self, key: str) -> None:
         """Leave the pool first, so no command can reach the departing subprocess."""
         ctx = self.sessions.pop(key)
+        # Viewers keep their cursor. A resumed context that restarted at zero
+        # would have its new events discarded as already seen.
+        self._retired_seqs.pop(key, None)
+        self._retired_seqs[key] = ctx.seq
+        while len(self._retired_seqs) > _RETIRED_SEQS_MAX:
+            self._retired_seqs.popitem(last=False)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
         await ctx.sdk.disconnect()
         if (ctx.engine == "codex" and not ctx.btw and key not in self.sessions
@@ -40749,6 +40758,9 @@ class WrapperMachine:
                 and resume_id is None
             ),
         )
+        if retired_seq := self._retired_seqs.get(wire_resume_id or ""):
+            ctx.seq = retired_seq
+            ctx.buffer.resume_after(retired_seq)
         # Per-ctx MCP ask server is Claude-only (the cc-remote-ask tools). Codex
         # handles approvals through its own app-server protocol, so skip it.
         if engine != "codex" and broker_handle is None:
@@ -41192,7 +41204,10 @@ class WrapperMachine:
                     and self._claude_profiles_explicit else {}
                 ),
             )
-        if preload_history or service_attached or broker_handle is not None:
+        # Past a retired sequence, preloaded rows would be numbered as new and
+        # reach a reconnecting browser twice; it reads them with GetHistory.
+        if (preload_history or service_attached
+                or broker_handle is not None) and not retired_seq:
             await self._load_history(ctx, resume_id)
         if bootstrap:
             ctx.announced_perm = _session_permission_mode(ctx)
