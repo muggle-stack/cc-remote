@@ -117,6 +117,7 @@ from cc_remote.wrapper.history_navigation import (
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
+from cc_remote.wrapper.claude_idle import ClaudeIdleObserver
 from cc_remote.wrapper.resource_profiles import (
     RESOURCE_PROFILE_COMMANDS, RESOURCE_PROFILES, ResourceBudget, read_budget, save_budget,
 )
@@ -2601,6 +2602,7 @@ class WrapperMachine:
             tuple[str, str], asyncio.Task
         ] = {}
         self._resource_counts = Counter()
+        self._claude_idle = ClaudeIdleObserver()
         self._history_scheduler = HistoryScheduler()
         self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
@@ -5539,6 +5541,13 @@ class WrapperMachine:
     def _focused_ctx(self) -> Optional[SessionContext]:
         return self.sessions.get(self.focused_sid) if self.focused_sid else None
 
+    def _focus_session(self, ctx: SessionContext) -> None:
+        # Routing focus can outlive every viewer. Grant a finite initial
+        # lease even when a cold switch arrived before its context existed.
+        self.focused_sid = ctx.key
+        if ctx.engine == "claude":
+            ctx.claude_idle.renew_view()
+
     def _bind_control_revision(self, ctx: SessionContext) -> None:
         """Bind one resident context to the machine-local monotonic sid epoch."""
         key = self._ctx_wire_sid(ctx) or ctx.key
@@ -6924,6 +6933,7 @@ class WrapperMachine:
         return permission, model, effort
 
     def _reset_claude_task_lifecycle(self, ctx: SessionContext) -> None:
+        ctx.claude_idle.reset()
         watchdog = ctx.claude_autonomous_interrupt_task
         ctx.claude_autonomous_interrupt_wakeup.set()
         try:
@@ -9979,7 +9989,7 @@ class WrapperMachine:
                     cap=self.cfg.max_concurrent_sessions,
                 )
             if ctx is not None:
-                self.focused_sid = ctx.key
+                self._focus_session(ctx)
                 log.info("wrapper running", session_id=ctx.session_id,
                          key=self.focused_sid)
                 # If the transport connected while bootstrap was still spawning, its
@@ -10523,6 +10533,7 @@ class WrapperMachine:
             )
 
     async def _on_transport_connected(self) -> None:
+        self._claude_idle.last_sample = None
         ctx = self._focused_ctx()
         await self.transport.send(Hello(
             role="wrapper",
@@ -12482,6 +12493,8 @@ class WrapperMachine:
         continuation: bool = False,
     ) -> None:
         ctx.state = state
+        if ctx.engine == "claude":
+            ctx.claude_idle.reset()
         ctx.queued_query_wakeup.set()
         await self._emit(ctx, StateEvent(state=state, msg_id=msg_id, continuation=continuation))
         log.info("state transition", sid=ctx.session_id, state=state)
@@ -12655,6 +12668,10 @@ class WrapperMachine:
 
     async def _dispatch_incoming_command(self, cmd) -> None:
         """Admit commands without waiting for SDK I/O on the receive loop."""
+        self._claude_idle.observe_command(self, cmd)
+        if cmd.type in {"hello", "ping"} and getattr(cmd, "sid", None):
+            # The view hint is not a routing override for heartbeat or replay.
+            cmd = cmd.model_copy(update={"sid": None})
         if cmd.type in RESOURCE_PROFILE_COMMANDS:
             # Keep reads and writes ordered across clients, independent of
             # session focus changes and native engine startup.
@@ -15936,7 +15953,12 @@ class WrapperMachine:
             try:
                 host = await asyncio.to_thread(
                     host_snapshot, self.cfg.state_dir, getattr(self._history_index, "path", None))
-                log.info("wrapper resources", host=host, **self._resource_snapshot())
+                try:
+                    idle = await self._claude_idle.sample(self)
+                except Exception as exc:
+                    self._claude_idle.last_sample = None
+                    idle = {"observe_only": True, "unavailable": type(exc).__name__}
+                log.info("wrapper resources", host=host, claude_idle=idle, **self._resource_snapshot())
             except Exception as exc:
                 log.warning("resource sample unavailable", error_type=type(exc).__name__)
             await asyncio.sleep(60)
@@ -32066,7 +32088,7 @@ class WrapperMachine:
             if not newly_spawned and ctx.state == "idle":
                 async with ctx.query_lock:
                     await self._recover_codex_owned_turn(ctx, sid)
-        self.focused_sid = ctx.key
+        self._focus_session(ctx)
         # A newly-spawned session isn't tracked by the client yet — send its
         # snapshot + full replay so the client builds a runtime for it (else the
         # client would show an empty/wrong view).
@@ -32551,7 +32573,7 @@ class WrapperMachine:
             )
             await self.transport.send(error)
             return error
-        self.focused_sid = ctx.key
+        self._focus_session(ctx)
         # Establish the temp runtime's wrapper lifetime before any other
         # sequenced frame. Otherwise its cursor has no paired generation and a
         # normal transport reconnect is mistaken for a wrapper restart.

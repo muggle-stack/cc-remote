@@ -662,6 +662,20 @@ class Service:
                     "strict_controller_leases": True,
                     "source": str(Path(__file__).resolve().parents[2])}
         if method == "list":
+            if params.get("activity_only"):
+                # Never transport prompts, callback payloads or SDK initializers for a sample.
+                from .client import worker_busy_for_upgrade
+
+                return [
+                    {"id": session.id, "idle": (
+                        session.controller is not None and session.failure is None
+                        and session.id not in self._opening and session.reader is not None
+                        and not session.reader.done()
+                        and not any(not task.done() for task in session.mutations.values())
+                        and not worker_busy_for_upgrade(session.description())
+                    )}
+                    for session in self.sessions.values() if not session.closed
+                ]
             return [session.description() for session in self.sessions.values() if not session.closed]
         if method == "open":
             return await self._open(owner, params)

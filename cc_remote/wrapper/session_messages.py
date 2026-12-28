@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -27,12 +27,15 @@ class MessageStore:
     def __init__(self, root: Path):
         self.root = root
 
-    @contextmanager
-    def db(self):
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def _check_root(self):
         info = self.root.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("Message state must be a private directory owned by this user")
+
+    @contextmanager
+    def db(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._check_root()
         path = self.root / "receipts.sqlite3"
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -106,6 +109,21 @@ class MessageStore:
         with self.db() as db:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM messages WHERE status='queued' ORDER BY rowid LIMIT ?", (MAX_PENDING,))]
+
+    def unsettled_participants(self) -> set[str]:
+        """Inspect delivery metadata only, without creating or migrating the inbox."""
+        path = self.root / "receipts.sqlite3"
+        try:
+            self._check_root()
+            info = path.lstat()
+        except FileNotFoundError:
+            return set()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("Invalid message store")
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            return {ref for row in db.execute(
+                "SELECT source,target FROM messages WHERE status IN ('queued','dispatching','unknown')"
+            ) for ref in row}
 
     def begin_delivery(self, message_id):
         # Commit before any native write. After a crash this claim is uncertain,

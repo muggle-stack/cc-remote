@@ -30,6 +30,54 @@ The Wrapper writes a `wrapper resources` log entry on startup and then every 60 
 - `ring_wire_bytes` counts serialized replay entries. DSH page and agent page counts cover the shared cache once. The history index and its WAL report separate file sizes. The process tree sums sampled RSS, including shared pages once per process. Independently hosted services are outside that tree. Never base eviction on this sum alone. Service ownership, external service usage, system pressure and cgroup headroom require separate checks. Linux reports host available memory and cgroup v2 counters where readable. macOS reports the native pressure level. Missing probes and unlimited cgroup limits are null.
 - `sessions.capacity` describes the existing resident pool checks. A candidate can still be visible to another client. Observation does not close any session. Disconnect counters distinguish a returned SDK call from an unconfirmed outcome.
 
+## Claude idle observation
+
+The local `wrapper resources` sample includes `claude_idle` for regular Claude
+Code sessions. All profiles keep `observe_only` true. Changing the profile
+does not enable a timeout. The existing capacity limit and explicit close
+operations are unchanged.
+
+- `blocked` counts one protection reason per excluded resident. Examples include
+  `viewed`, `question`, `queued`, `background`, `goal`, `plan`, `unread`,
+  `message`, `ownership` and `service_unconfirmed`. Work, private side chats
+  and broker-owned terminal processes are outside the candidate pool.
+- `observing` counts residents currently passing the checks, grouped by
+  `direct` SDK and independent `service`. Sampled idle time starts at zero.
+- `candidates.low_memory` counts those observed idle for at least 15 minutes.
+  `candidates.balanced` counts those observed idle for at least 60 minutes.
+  Both estimates are collected in every profile. A 60-minute candidate also
+  appears in the 15-minute count. Missing counts mean zero. An `unavailable`
+  sample has no estimate. These counts do not predict RSS savings.
+
+Web and terminal clients report the current session in the existing Hello
+and Ping `sid` field. On these two client frames, `view:none` means the client
+has no session open (for example, New Chat). It neither renews nor cancels
+any lease. A missing or null hint from an older client conservatively protects
+all residents for 90 seconds. Cached replay cursors do not signal visibility.
+
+Selecting a resident at startup, on creation or when switching sessions gives
+it a 90-second lease. Each view hint renews only the reported resident's lease.
+After the last lease expires the next eligible sample starts the idle clock,
+even if the Wrapper still targets that session for commands without a session ID.
+These hints have no effect on replay, Pong routing or capacity eviction.
+
+The observer uses a monotonic clock tied to the resident context. Activity,
+client replacement, loss of connectivity, a sample gap over 135 seconds or
+an inconclusive check restarts observation. One worker pass checks pending
+plans, unread completions and unsettled message deliveries. The observer
+uses the latest ownership scan and never reads conversation transcripts.
+It requests one activity inventory per relevant service socket without taking
+a controller lease. Older services can return their normal inventory. No
+session IDs, paths or content are included in the aggregate log.
+
+Sampling is approximate. An inactive tab may suspend its heartbeats and a
+short operation may occur between observations. Never use logged counts to
+authorize a close. The only idle close and resume exercise is in
+`tests/test_claude_idle.py`, using temporary CLI processes and a private
+socket with the pinned Claude SDK. It keeps the resident context and replay
+ring, verifies process exit, resumes with the original ID and working
+directory, and checks delivery from the previous cursor without model calls.
+
 ## Resource profiles
 
 Choose a mode for the running device and a separate mode for the current browser

@@ -58,7 +58,7 @@ from cc_remote.log import logger, setup
 from cc_remote.protocol import (
     Hello, Query, Interrupt, SetModel, SetEffort, GetContext,
     GetHistory, ListSessions, SwitchSession, NewSession, AnswerQuestion, SetAntigravityOption,
-    Ping, is_reliable_command, serialize,
+    EMPTY_VIEW_SID, Ping, is_reliable_command, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME
 from cc_remote.tui_navigation import ENGINES
@@ -419,7 +419,7 @@ class Tui:
                 return
             try:
                 self._ping_n += 1
-                await ws.send(serialize(Ping(n=self._ping_n)))
+                await ws.send(serialize(Ping(n=self._ping_n, sid=self.attached_sid or EMPTY_VIEW_SID)))
             except Exception:
                 return
 
@@ -513,7 +513,7 @@ class Tui:
     async def _recovery_preamble(self) -> None:
         cursors, generations = self._replay_state()
         if not await self._send(Hello(
-            role="client", client_id=self.client_id,
+            role="client", client_id=self.client_id, sid=self.attached_sid or EMPTY_VIEW_SID,
             machine_id=self.machine_id,
             discover_engines=True,
             cursors=cursors or None, generations=generations or None)):

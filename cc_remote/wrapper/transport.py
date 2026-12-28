@@ -102,6 +102,10 @@ class WrapperTransport:
         self._stop = False
         self._task: Optional[asyncio.Task] = None
 
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 

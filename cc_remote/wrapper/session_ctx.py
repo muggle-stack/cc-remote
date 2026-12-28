@@ -20,6 +20,7 @@ from uuid import uuid4
 from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, QueuedQueryWaitReason, State
 from cc_remote.wrapper.ringbuffer import RingBuffer
 from cc_remote.wrapper.btw_history import BtwHistory
+from cc_remote.wrapper.claude_idle import IdleClock
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.stream import StreamTranslator
 from cc_remote.wrapper.turn_changes import TurnChangeTracker
@@ -418,6 +419,7 @@ class SessionContext:
     # iterator, so an Event wakes that iterator's wait when a question opens or
     # closes and restarts the neutral notice clock from the right boundary.
     claude_last_activity_at: float = 0.0
+    claude_idle: IdleClock = field(default_factory=IdleClock)
     claude_activity_event: asyncio.Event = field(default_factory=asyncio.Event)
     claude_progress_notice_active: bool = False
     # Claude assigns transcript UUIDs inside its child. A turn-local append
