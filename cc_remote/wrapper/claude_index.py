@@ -7,17 +7,16 @@ import os
 import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
 from typing import BinaryIO
 
 from cc_remote.wrapper.claude_compaction import compact_metadata, manual_compact_prompt
 from cc_remote.wrapper.claude_plans import PLAN_TOOLS
+from cc_remote.wrapper.history_scheduler import VERIFY_HELPER as _VERIFY_HELPER
 
 # Bound a scan by the size of the structure, independent of an inline image,
 # tool output or file body. The full byte range remains addressable on disk.
 _CHUNK = 128 * 1024
 VERIFY_MIN_BYTES = 256 * 1024 * 1024
-_VERIFY_HELPER = BoundedSemaphore(1)
 _MAX_STRUCTURE = 2 * 1024 * 1024
 _DATA_VALUE = re.compile(rb'"data"\s*:\s*$')
 _B64 = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="

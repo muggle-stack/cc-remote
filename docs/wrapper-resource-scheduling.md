@@ -52,8 +52,27 @@ Later reads, including after a restart, can skip consecutive ranges known
 not to contain the requested cursor. The usual reverse reader still resolves
 the matching range, steering order, automatic continuations and byte limits.
 The per-session index is capped at 1 MiB within the existing Codex readout
-budget. An append, rewrite, path change or damaged entry discards the hint.
-There is no extra background scan or index work on the latest page.
+budget, including checksums. There is no extra background scan or index
+work on the latest page.
+
+For plain rollouts of at least 256 MiB, an interactive older-page scan in
+high-performance mode can hash the raw chunks it is already reading. This
+uses the same single helper permit as Claude verification, requires four
+available CPUs and spare scheduler capacity, and queues at most two 1 MiB
+chunks. Without that permit the scan can still index an exact snapshot.
+
+After growth, the reader parses the newest range again, including partial
+records and new steers. It must find the same user task boundary within
+32 MiB. It rechecks every skipped chunk against its SHA-256 digest and
+checks the line cut before using earlier ranges. The helper can verify
+half of a large range. All profiles can use existing checksums serially.
+Only revalidated ranges and newly parsed ranges may be saved, after the
+usual stable snapshot and revision checks. This saves parsing time, but
+the verification still reads the skipped bytes. Missing coverage, a new
+file identity, an ambiguous boundary or a failed check falls back to the
+ordinary reverse scan. Compressed rollouts use exact snapshots only.
+The counter `totals.codex_verified_bytes` counts successfully verified
+chunk bytes, excluding normal parsing reads.
 
 When Codex's own navigation projection catches up, the reader retrieves
 item counts and last mutation ordinals for the thread in one SQL statement.

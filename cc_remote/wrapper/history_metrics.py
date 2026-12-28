@@ -19,6 +19,8 @@ class HistoryReadProfile:
     claude_verified_bytes: int = 0
     visible_refresh: bool = False
     parallel_claude_verify: bool = False
+    parallel_codex_verify: bool = False
+    codex_verified_bytes: int = 0
     cache_allowed: bool = True
     verified_older_page: bool = False
     stages: dict[str, float] = field(default_factory=dict)

@@ -602,6 +602,7 @@ def _reverse_jsonl_records(
     end_offset: int | None = None,
     max_record_bytes: int = _MAX_HISTORY_REVERSE_RECORD_BYTES,
     with_previous: bool = False,
+    capture: Callable[[int, bytes], None] | None = None,
 ):
     """Yield ``(byte_offset, line)`` from newest to oldest without buffering.
 
@@ -635,6 +636,8 @@ def _reverse_jsonl_records(
             position -= read_size
             source.seek(position)
             chunk = source.read(read_size)
+            if capture is not None:
+                capture(position, chunk)
             data = chunk if dropping_oversized else chunk + carry
             parts = data.split(b"\n")
             if len(parts) == 1:
@@ -1358,6 +1361,7 @@ def _history_boundary_records(
     max_scan_bytes: int | None = None,
     end_offset: int | None = None,
     include_process: bool = False,
+    capture: Callable[[int, bytes], None] | None = None,
 ):
     if not use_turns:
         for offset, line, previous in _reverse_jsonl_records(
@@ -1410,6 +1414,7 @@ def _history_boundary_records(
         max_scan_bytes=max_scan_bytes,
         end_offset=end_offset,
         with_previous=True,
+        capture=capture,
         # Inspect only the short event header below. The image payload is never
         # JSON-decoded here; existing total scan and per-record bounds remain.
         max_record_bytes=(12 * 1024 * 1024 if include_process
@@ -1931,12 +1936,23 @@ def codex_history_window_info(
     if size <= 0 or not isinstance(limit, int) or limit <= 0:
         return CodexHistoryWindow(0, size, False)
     byte_budget = max(1024 * 1024, int(max_bytes))
-    scan_end = None
-    if before is not None and seek_index is not None and size == seek_index.source.size:
-        scan_end = seek_index.lookup(path, before)
-    else:
-        seek_index = None
+    if before is None or seek_index is None or size != seek_index.source.size:
+        return _locate_history_window(path, before, limit, size, byte_budget)
+    with seek_index.collect() as capture:
+        scan_end = seek_index.lookup(
+            path, before, lambda budget: _history_boundary_records(
+                path, use_turns=True, max_scan_bytes=budget),
+        )
+        return _locate_history_window(
+            path, before, limit, size, byte_budget, scan_end, seek_index, capture,
+        )
 
+
+def _locate_history_window(
+    path: str, before: str | None, limit: int, size: int, byte_budget: int,
+    scan_end: int | None = None, seek_index: CodexRolloutIndex | None = None,
+    capture: Callable[[int, bytes], None] | None = None,
+) -> CodexHistoryWindow:
     # Current app-server rollouts have an authoritative task_started boundary
     # for user and assistant-only continuation turns.  Fall back to historical
     # user_message boundaries only for older rollout shapes.
@@ -1949,7 +1965,7 @@ def codex_history_window_info(
         # if the requested cursor doesn't occur in the remaining prefix.
         saw_boundary = scan_end is not None
         for boundary in _history_boundary_records(
-            path, use_turns=use_turns, end_offset=scan_end,
+            path, use_turns=use_turns, end_offset=scan_end, capture=capture,
         ):
             if use_turns and seek_index is not None:
                 seek_index.observe(boundary)

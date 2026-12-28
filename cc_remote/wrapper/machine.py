@@ -16019,11 +16019,16 @@ class WrapperMachine:
                 # The cursor was issued for a different history generation.
                 raise HistoryReadBusy
             if profile is not None:
-                profile.parallel_claude_verify = (
-                    engine == "claude" and (not background or profile.visible_refresh)
-                    and not profile.prefetch and not immediate
+                spare = (
+                    not profile.prefetch and not immediate
                     and self._resource_budget.mode == "performance"
                     and self._history_scheduler.has_spare_capacity_for_current_read()
+                )
+                profile.parallel_claude_verify = (
+                    spare and engine == "claude" and (not background or profile.visible_refresh)
+                )
+                profile.parallel_codex_verify = (
+                    spare and engine == "codex" and not background and before is not None
                 )
             return await read()
 
@@ -18491,6 +18496,7 @@ class WrapperMachine:
             history_profile.reset(token)
             self._resource_counts["claude_index_bytes"] += profile.claude_index_bytes
             self._resource_counts["claude_verified_bytes"] += profile.claude_verified_bytes
+            self._resource_counts["codex_verified_bytes"] += profile.codex_verified_bytes
             log.info("history page profile", session_id=sid, before=before is not None,
                      prefetch=_prefetch, cache_hit=cache_hit,
                      elapsed_ms=round((time.perf_counter() - started) * 1000),

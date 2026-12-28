@@ -8,11 +8,15 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from dataclasses import dataclass
+from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any, Callable, Coroutine, TypeVar
 
 
 T = TypeVar("T")
+
+# A single extra worker across engines. Never queue a history read for it.
+VERIFY_HELPER = BoundedSemaphore(1)
 
 
 class HistoryReadBusy(Exception):

@@ -8,6 +8,8 @@ import pytest
 from cc_remote.wrapper import codex_rollout_index as index
 from cc_remote.wrapper import codex_stream as stream
 from cc_remote.wrapper import rollout_io
+from cc_remote.wrapper.history_metrics import HistoryReadProfile, history_profile
+from cc_remote.wrapper.history_scheduler import VERIFY_HELPER
 from cc_remote.wrapper.history_store import HistoryIndexStore, HistorySourceFingerprint
 from tests.test_multisession import _mk_ctx, _mk_machine
 
@@ -72,7 +74,9 @@ def test_seek_after_restart_preserves_all_boundaries(tmp_path, monkeypatch, pack
 
 def test_seek_drops_incomplete_range_on_budget_and_rechecks_huge_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(index, "_STRIDE", 1)
-    monkeypatch.setattr(index, "_MAX_BYTES", 156)
+    # Fit the first complete task, but no part of the next multi-steer task.
+    budget = index._HEADER.size + index._BLOCK.size + 3 * index._DIGEST
+    monkeypatch.setattr(index, "_MAX_BYTES", budget)
     path = tmp_path / "r.jsonl"
     huge = (_event("task_started", turn_id="huge") + _user("huge-id")
             + _row("response_item", type="function_call_output", output="x" * 1_100_000)
@@ -128,6 +132,179 @@ def test_seek_distinguishes_realpath_from_legacy_steer_identity(tmp_path, monkey
     _read(path, store, "a")
     steer, _ = stream._history_boundary_records(str(alias), use_turns=True)
     assert _read(alias, store, steer.cursor).end_offset == steer.offset > 0
+
+
+@pytest.fixture
+def growing(tmp_path, monkeypatch):
+    monkeypatch.setattr(index, "_STRIDE", 4096)
+    monkeypatch.setattr(index, "_VERIFY_MIN_BYTES", 1024)
+    monkeypatch.setattr(stream, "_REVERSE_HISTORY_CHUNK_BYTES", 2048)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 4)
+    profile = HistoryReadProfile(parallel_codex_verify=True)
+    token = history_profile.set(profile)
+    try:
+        path = tmp_path / "large.jsonl"
+        path.write_bytes(b"".join(_turn(i, f"u{i:04}") for i in range(800)))
+        yield path, HistoryIndexStore(tmp_path / "state"), profile
+    finally:
+        history_profile.reset(token)
+
+
+def _compare(path, store, cursor):
+    page = _read(path, store, cursor)
+    assert page == stream.codex_history_window_info(str(path), before=cursor, limit=2)
+    return page
+
+
+def test_append_checks_only_skipped_bytes_then_persists_new_cut(growing, tmp_path):
+    path, store, profile = growing
+    _read(path, store, "missing")
+    initial = path.stat().st_size
+    for i, cursor in enumerate(("u0400", "u0390", "u0200")):
+        with path.open("ab") as out:
+            out.write(_turn(800 + i, f"first{i}", f"steer{i}"))
+        profile.codex_verified_bytes = 0
+        page = _compare(path, HistoryIndexStore(tmp_path / "state"), cursor)
+        assert 0 < profile.codex_verified_bytes < initial
+        if i == 0:
+            assert abs(initial - page.end_offset - profile.codex_verified_bytes) < 8192
+        assert store.get_codex_readout("wire", index._KIND)[0] == (
+            HistorySourceFingerprint.capture(path).token)
+        profile.codex_verified_bytes = 0
+        for key in (f"steer{i}", f"task-{800 + i}", cursor):
+            _compare(path, store, key)
+        assert not profile.codex_verified_bytes
+
+
+def test_append_rechecks_unterminated_tail_and_prefers_newest_duplicate(growing):
+    path, store, profile = growing
+    new = _user("u0008")
+    with path.open("ab") as out:
+        out.write(_event("task_started", turn_id="active") + _user("new") + new[:-8])
+    old = _read(path, store, "u0008")
+    with path.open("ab") as out:
+        out.write(new[-8:])
+        out.write(_turn(801))  # no terminal, continues the active task
+    latest = _compare(path, store, "u0008")
+    assert latest.end_offset > old.end_offset and not profile.codex_verified_bytes
+    _compare(path, store, "u0006")
+    assert profile.codex_verified_bytes > 0
+    assert _compare(path, store, "u0008") == latest
+    assert _compare(path, store, "task-801").end_offset == 0
+
+
+@pytest.mark.parametrize("row", [320, 520])
+def test_append_and_same_length_interior_rewrite_cannot_hide_duplicate(growing, row):
+    path, store, profile = growing
+    _read(path, store, "missing")
+    original = path.read_bytes()
+    pos = original.index(f'"u{row:04}"'.encode())
+    assert 65536 < pos < len(original) - 65536
+    with path.open("r+b") as out:
+        out.seek(pos)
+        out.write(b'"u0005"')
+        out.seek(0, os.SEEK_END)
+        out.write(_turn(800, "new"))
+    page = _compare(path, store, "u0005")
+    assert page.end_offset == original.index(_turn(row, f"u{row:04}"))
+    assert profile.codex_verified_bytes == 0
+
+
+@pytest.mark.parametrize("fallback", ["tail_cap", "alias", "replaced", "read_error", "no_coverage"])
+def test_append_falls_back_to_original_scan(growing, monkeypatch, fallback):
+    path, store, profile = growing
+    profile.parallel_codex_verify = fallback != "no_coverage"
+    _read(path, store, "missing")
+    profile.parallel_codex_verify = True
+    with path.open("ab") as out:
+        out.write(_turn(800, "new"))
+    if fallback == "tail_cap":
+        monkeypatch.setattr(index, "_MAX_TAIL", 1024)
+    elif fallback == "alias":
+        alias = path.with_name("alias.jsonl")
+        alias.symlink_to(path)
+        path = alias
+    elif fallback == "replaced":
+        other = path.with_name("other.jsonl")
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+    elif fallback == "read_error":
+        def missing(*args):
+            raise OSError("unavailable for verification")
+        monkeypatch.setattr(index, "rollout_open", missing)
+    _compare(path, store, "u0004")
+    assert not profile.codex_verified_bytes
+    assert store.get_codex_readout("wire", index._KIND)[0] == HistorySourceFingerprint.capture(path).token
+
+
+def test_missing_newline_before_unchanged_chunk_is_not_a_task_cut(tmp_path):
+    import hashlib
+
+    path = tmp_path / "r.jsonl"
+    data = _turn(2, "b")
+    chunks = index._CHUNK.pack(len(data), hashlib.sha256(data).digest())
+    path.write_bytes(b"{}\n" + data)
+    assert index._verified_chunks(str(path), chunks, path.stat().st_size, 3, None) == chunks
+    path.write_bytes(b"{} " + data)
+    assert index._verified_chunks(str(path), chunks, path.stat().st_size, 3, None) is None
+
+
+@pytest.mark.parametrize("reason", ["few_cpus", "reserved", "busy", "no_worker"])
+def test_no_helper_still_builds_exact_snapshot_and_rechecks_existing_hashes(
+        growing, monkeypatch, reason):
+    path, store, profile = growing
+    _read(path, store, "missing")
+    with path.open("ab") as out:
+        out.write(_turn(800, "new"))
+
+    def unavailable(*args, **kwargs):
+        assert reason == "no_worker"
+        raise RuntimeError("no worker")
+
+    monkeypatch.setattr(index.ThreadPoolExecutor, "submit", unavailable)
+    if reason == "few_cpus":
+        monkeypatch.setattr(os, "process_cpu_count", lambda: 2)
+    elif reason == "reserved":
+        assert VERIFY_HELPER.acquire(blocking=False)
+    elif reason == "busy":
+        profile.parallel_codex_verify = False
+    try:
+        _compare(path, store, "u0025")
+        assert profile.codex_verified_bytes
+        store.invalidate_session("wire")
+        _compare(path, store, "u0001")
+        assert store.has_codex_readout("wire", index._KIND)
+    finally:
+        if reason == "reserved":
+            VERIFY_HELPER.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "background", "prefetch", "before", "expected"), [
+    ("performance", False, False, "old", True),
+    ("performance", False, False, None, False),
+    ("performance", True, False, "old", False),
+    ("performance", False, True, "old", False),
+    ("balanced", False, False, "old", False),
+    ("low_memory", False, False, "old", False),
+])
+async def test_codex_helper_is_reserved_for_interactive_older_reads(
+        mode, background, prefetch, before, expected):
+    from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
+
+    machine, _ = _mk_machine()
+    machine._apply_resource_budget(RESOURCE_PROFILES[mode])
+    profile = HistoryReadProfile(background=background, prefetch=prefetch)
+    token = history_profile.set(profile)
+
+    async def inspect():
+        assert not profile.parallel_claude_verify
+        return profile.parallel_codex_verify
+
+    try:
+        assert await machine._run_history_page("codex", "wire", before, inspect) is expected
+    finally:
+        history_profile.reset(token)
 
 
 def test_seek_keeps_original_chunk_alignment(tmp_path, monkeypatch):
