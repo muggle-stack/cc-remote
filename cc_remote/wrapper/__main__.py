@@ -5,6 +5,9 @@ import asyncio
 
 from cc_remote.config import validate_wrapper_config, wrapper_config
 from cc_remote.log import logger
+from cc_remote.wrapper.footprint import (
+    compact_databases, configure_allocator, release_free_memory_periodically,
+)
 from cc_remote.wrapper.machine import WrapperMachine
 from cc_remote.wrapper.transport import WrapperTransport
 from cc_remote.wrapper.child_env import scrub_parent_control_secrets
@@ -25,6 +28,10 @@ async def main() -> None:
 async def run_wrapper() -> None:
     cfg = wrapper_config()
     validate_wrapper_config(cfg)
+    # Before worker threads exist and before anything opens a state database.
+    configure_allocator()
+    if reclaimed := compact_databases(cfg.state_dir):
+        log.info("compacted state databases", reclaimed_bytes=reclaimed)
     # cfg now owns the one token transport needs. Remove control credentials from
     # the parent environment before any model/plugin/tool subprocess can inherit.
     scrub_parent_control_secrets()
@@ -40,6 +47,7 @@ async def run_wrapper() -> None:
         send_bytes=cfg.transport_send_bytes,
     )
     machine = WrapperMachine(cfg, transport)
+    trimmer = asyncio.create_task(release_free_memory_periodically())
     viewers = asyncio.create_task(ViewerTransport(
         cfg.relay_url, cfg.wrapper_token, cfg.machine_id, registry_path(),
         session_pages=machine.viewer_pages, media_previews=machine.media_previews,
@@ -60,7 +68,8 @@ async def run_wrapper() -> None:
         log.info("shutting down (keyboard interrupt)")
     finally:
         viewers.cancel()
-        await asyncio.gather(viewers, return_exceptions=True)
+        trimmer.cancel()
+        await asyncio.gather(viewers, trimmer, return_exceptions=True)
 
 
 if __name__ == "__main__":
