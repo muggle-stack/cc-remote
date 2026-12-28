@@ -153,9 +153,12 @@ def test_unavailable_profiles_preserve_account_homes(monkeypatch, tmp_path, fail
     assert receipt["profiles"][0]["home"] == str(account)
 
 
-def test_wrapper_entrypoint_initializes_work_before_optional_codex_probe(monkeypatch) -> None:
+def test_wrapper_entrypoint_initializes_work_before_optional_codex_probe(
+        monkeypatch, tmp_path) -> None:
     events: list[str] = []
     cfg = WrapperConfig()
+    # Starting the Wrapper rewrites state databases; never the developer's own.
+    cfg.state_dir = tmp_path
 
     class FakeTransport:
         def __init__(self, *_args, **_kwargs) -> None:
