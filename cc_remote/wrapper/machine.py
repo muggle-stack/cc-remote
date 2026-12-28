@@ -17963,6 +17963,26 @@ class WrapperMachine:
             history.authoritative = False
         return history
 
+    async def _check_claude_history_prefix(self, sid: str) -> None:
+        """Move a deferred transcript check on for a cache that answers itself.
+
+        The check advances with index reads, so requests served only from a
+        cache of earlier results would never finish it.
+        """
+        ctx = self._ctx_by_sid(sid)
+        engine = (ctx.engine if ctx is not None
+                  else (self._watch.get(sid) or {}).get("engine"))
+        if self._history_index is None or engine == "codex":
+            return
+        try:
+            profile, native_sid = self._claude_target(sid)
+            path = await asyncio.to_thread(
+                self._claude_transcript_path, profile, native_sid)
+        except (OSError, ValueError):
+            return
+        if path is not None:
+            await asyncio.to_thread(self._history_index.check_pending_prefix, path)
+
     async def _history_page_source(self, sid, codex):
         try:
             if codex:
@@ -18138,6 +18158,7 @@ class WrapperMachine:
             source = None
             metadata = None
             if before is not None and detail == "summary":
+                await self._check_claude_history_prefix(sid)
                 source = await self._history_page_source(sid, codex)
                 pending = self._history_page_prefetch
                 if (not _prefetch and pending is not None and pending[0] == key
@@ -18449,6 +18470,11 @@ class WrapperMachine:
         source_stat = await asyncio.to_thread(os.stat, path)
         source = [path, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns,
                   source_stat.st_dev, source_stat.st_ctime_ns]
+        # A failed transcript check makes a saved projection of the unchanged
+        # file suspect. Files that never failed one keep their saved source.
+        rejected = prefix_rejections(os.path.realpath(path))
+        if rejected:
+            source.append(rejected)
         if not rollback and cached_source == source:
             return
 
@@ -18466,8 +18492,8 @@ class WrapperMachine:
             if result is None:
                 raise ValueError("Claude plan source unavailable or changed")
             current = os.stat(path)
-            if source[1:] != [current.st_ino, current.st_size, current.st_mtime_ns,
-                              current.st_dev, current.st_ctime_ns]:
+            if source[1:6] != [current.st_ino, current.st_size, current.st_mtime_ns,
+                               current.st_dev, current.st_ctime_ns]:
                 raise ValueError("Claude plan changed during recovery")
             return result
 
@@ -18723,6 +18749,8 @@ class WrapperMachine:
                 await self.transport.send(TurnNavigation(
                     **envelope, status="history", history=history))
                 return
+            if not (dsh or gemini):
+                await self._check_claude_history_prefix(sid)
             pages = await self._history_navigation.read(
                 sid, cmd.revision, cmd.before, read_page)
             if not (dsh or gemini) and self._history_revision(sid) != cmd.revision:

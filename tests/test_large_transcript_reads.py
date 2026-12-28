@@ -9,8 +9,9 @@ from contextlib import closing
 
 import pytest
 
-from cc_remote.protocol import History, Ping
+from cc_remote.protocol import GetTurnNavigation, History, Ping
 from cc_remote.wrapper import claude_goal, claude_index, history_store
+from cc_remote.wrapper import machine as wrapper_machine
 from cc_remote.wrapper.claude_goal import read_claude_goal
 from cc_remote.wrapper.history_navigation import HistoryNavigation
 from cc_remote.wrapper import history_scan_cache
@@ -19,6 +20,7 @@ from tests.test_history_store import _page
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 CHUNK = 4096
+SID = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.fixture
@@ -203,6 +205,8 @@ def test_a_digest_that_outgrew_the_threshold_is_saved_before_it_is_compared(
 def _linked_rows(first, stop):
     return "".join(json.dumps({
         "type": "user", "uuid": f"u{number:03}", "parentUuid": f"u{number - 1:03}",
+        "sessionId": SID, "isSidechain": False,
+        "timestamp": f"2026-09-19T13:{number // 60:02d}:{number % 60:02d}Z",
         "message": {"role": "user", "content": "x" * 900},
     }) + "\n" for number in range(first, stop))
 
@@ -375,7 +379,7 @@ async def test_a_failed_check_starts_a_new_history_revision(
     machine, _ = _mk_machine()
     machine._history_index = store
     monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
-    sid = "00000000-0000-4000-8000-000000000001"
+    sid = SID
 
     async def build():
         return await machine._build_history(
@@ -451,13 +455,89 @@ async def test_a_rejection_from_before_a_restart_starts_no_new_revision(
     machine, _ = _mk_machine()
     machine._history_index = HistoryIndexStore(tmp_path / "index")
     monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
-    sid = "00000000-0000-4000-8000-000000000001"
+    sid = SID
 
     history = await machine._build_history(sid, limit=4, detail="summary", allow_stale=True)
 
     # No browser holds a page of this run yet, so there is nothing to retire.
     assert history_store.prefix_rejections(str(path.resolve())) == 1
     assert history.authoritative and history.revision.endswith("-0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", ["finished page", "navigation"])
+async def test_a_request_served_from_a_cache_still_advances_the_check(
+        chunked_session, monkeypatch, cache):
+    store, path = chunked_session
+    machine, _ = _mk_machine()
+    machine._history_index = store
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
+    # Page through the index, as a transcript too large to read whole does.
+    monkeypatch.setattr(machine, "HISTORY_DIRECT_READ_BYTES", 1)
+    sid = SID
+
+    def check_state(turn, pending):
+        with closing(sqlite3.connect(store.path)) as other, other:
+            other.execute("UPDATE claude_compact_sources SET prefix_turn=?, "
+                          "prefix_pending=?", (turn, pending))
+
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    check_state(0, 0)
+    head = await machine._build_history(sid, limit=4, detail="summary")
+    assert head.has_more and head.oldest_id
+
+    async def request():
+        if cache == "finished page":
+            await machine._build_requested_history(
+                sid, before=head.oldest_id, limit=4, cwd=None, detail="summary")
+        else:
+            await machine._handle(GetTurnNavigation(
+                session_id=sid, client_id="browser", request_id="walk",
+                before=head.oldest_id, revision=machine._history_revision(sid)))
+
+    await request()
+    resolved = str(path.resolve())
+    assert not history_store.prefix_rejections(resolved)
+    # The next step of the check is the edited chunk.
+    check_state(path.read_bytes().index(b'"uuid": "u030"') // CHUNK, 1)
+
+    await request()
+
+    assert history_store.prefix_rejections(resolved) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_check_makes_the_saved_plan_projection_stale(
+        chunked_session, monkeypatch):
+    store, path = chunked_session
+    machine, _ = _mk_machine()
+    machine._history_index = store
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
+    sid = SID
+    projections = []
+    project = wrapper_machine.transcript_plan_projection
+
+    def counting(*args, **kwargs):
+        projections.append(1)
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(wrapper_machine, "transcript_plan_projection", counting)
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    with closing(sqlite3.connect(store.path)) as other, other:
+        other.execute("UPDATE claude_compact_sources SET prefix_pending=0")
+    for _ in range(2):
+        await machine._recover_claude_plan(sid, refresh=True)
+    assert len(projections) == 1
+
+    with closing(sqlite3.connect(store.path)) as other, other:
+        other.execute("UPDATE claude_compact_sources SET prefix_turn=?, prefix_pending=1",
+                      (path.read_bytes().index(b'"uuid": "u030"') // CHUNK,))
+    store._verify_pending_prefix(str(path))
+    await machine._recover_claude_plan(sid, refresh=True)
+
+    assert len(projections) == 2
 
 
 @pytest.mark.parametrize("edited", range(5, 56, 3))

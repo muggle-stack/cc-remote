@@ -2204,6 +2204,10 @@ class HistoryIndexStore:
         cursor = before or ""
         return f"summary-v1|{cursor}" if engine == "codex" else cursor
 
+    def check_pending_prefix(self, source_path: str) -> None:
+        """One step of a deferred check, for a caller that reads no index."""
+        self._verify_pending_prefix(source_path)
+
     def _verify_pending_prefix(self, source_path: str) -> None:
         """Check one more chunk of a prefix that a change left partly unverified.
 
