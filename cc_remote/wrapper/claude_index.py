@@ -14,6 +14,9 @@ from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 # tool output or file body. The full byte range remains addressable on disk.
 _CHUNK = 128 * 1024
 _MAX_STRUCTURE = 2 * 1024 * 1024
+# Kept from each further inline blob once a record's view has grown this large.
+_BLOB_PREFIX = 1024
+_BLOB_BUDGET = _MAX_STRUCTURE // 4
 _B64 = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
 _STRING = re.compile(rb'"|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|\\|[\x00-\x1f]')
 # Tool schemas are open-ended. Keep identifiers and routing fields exact;
@@ -105,8 +108,17 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
                 data = json.dumps(text[:remaining], ensure_ascii=False)[1:-1].encode("utf-8")
             remaining = max(0, remaining - len(text))
             out.extend(data)
-        elif payload_start is None or len(out) - payload_start < _CHUNK:
+        elif payload_start is None:
             out.extend(data)
+        else:
+            # Nothing reads images from this view, and a message carrying a
+            # dozen of them must not exceed the structure budget.
+            keep = _CHUNK
+            if len(out) > _BLOB_BUDGET and not data.translate(None, _B64):
+                keep = _BLOB_PREFIX
+                data = data[:keep]
+            if len(out) - payload_start < keep:
+                out.extend(data)
 
     while part:
         limit -= len(part)
