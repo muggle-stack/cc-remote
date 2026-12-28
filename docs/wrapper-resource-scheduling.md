@@ -72,11 +72,29 @@ session IDs, paths or content are included in the aggregate log.
 
 Sampling is approximate. An inactive tab may suspend its heartbeats and a
 short operation may occur between observations. Never use logged counts to
-authorize a close. The Claude close and resume exercise is in
-`tests/test_claude_idle.py`, using temporary CLI processes and a private
-socket with the pinned Claude SDK. It keeps the resident context and replay
-ring, verifies process exit, resumes with the original ID and working
-directory, and checks delivery from the previous cursor without model calls.
+authorize a close.
+
+### Isolated Claude sleep and resume exercise
+
+Only `tests/test_claude_idle.py` initiates `claude_sleep.try_sleep`. No timer,
+profile change or client command invokes it. Tests advance the observation
+clock while the pinned SDK runs temporary CLI processes directly or through
+a private service socket. The production observer stays passive.
+
+The exercise requires a completed idle window for the selected budget. It
+checks ownership and pending work again outside the query lock, then checks
+the original resident, transcript, account, client generation and activity
+under the query lock and SDK message routing barrier. The independent service
+can refuse the conditional close if the controller, journal position or
+worker activity has changed. Older services keep their worker.
+
+A confirmed close leaves the resident context, routing key, SDK settings,
+sequence and replay ring intact. A normal or queued prompt resumes the same
+native session in its original directory and rechecks ownership before send.
+Replay and view reports alone do not start a client. A failed startup permits
+a subsequent attempt only after cleanup. An unconfirmed exit blocks resume
+and eviction. Recovery of uncertain exits and other CLI-dependent commands
+remain prerequisites for any automatic rollout.
 
 ## Codex idle observation
 

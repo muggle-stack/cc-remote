@@ -301,6 +301,7 @@ class Session:
 
     def description(self) -> dict:
         return {
+            "conditional_idle_close": True,
             "id": self.id, "metadata": self.metadata, "turn": self.turn,
             "origin_id": self.origin_id, "terminal_seq": self.terminal_seq,
             "after": self.turn["start_seq"] if self.turn else (
@@ -326,7 +327,7 @@ class Session:
                 await asyncio.wait_for(self.changed.wait_for(
                     lambda: self.closed or self.failure or self.journal.seq > after
                 ), 20)
-        return {"events": self.journal.after(after), "failure": self.failure}
+        return {"events": [] if self.closed else self.journal.after(after), "failure": self.failure}
 
     async def pending(self, known: list[str]) -> dict:
         async with self.changed:
@@ -654,6 +655,31 @@ class Service:
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
+    def _idle(self, session: Session) -> bool:
+        from .client import worker_busy_for_upgrade
+
+        return (
+            session.controller is not None and not session.closed and session.failure is None
+            and session.id not in self._opening and session.reader is not None
+            and not session.reader.done() and not session.lock.locked()
+            and session.background_start is None
+            and not any(not task.done() for task in session.mutations.values())
+            and not worker_busy_for_upgrade(session.description())
+        )
+
+    async def _close_if_idle(self, session, owner, params) -> bool:
+        # Recheck the live controller and the exact acknowledged prefix here.
+        # close() sets closed before its first await, excluding further writers.
+        if (self.sessions.get(session.id) is not session or session.controller is not owner
+                or session.metadata.get("space") != "code" or session.metadata.get("btw")
+                or not self._idle(session) or session.journal.seq != params.get("after")
+                or not params.get("native_id")
+                or session.metadata.get("session_id") != params["native_id"]):
+            return False
+        await session.close()
+        self.sessions.pop(session.id, None)
+        return True
+
     async def dispatch(self, owner, request_id, method, params):
         if method == "hello":
             from importlib.metadata import version
@@ -664,16 +690,8 @@ class Service:
         if method == "list":
             if params.get("activity_only"):
                 # Never transport prompts, callback payloads or SDK initializers for a sample.
-                from .client import worker_busy_for_upgrade
-
                 return [
-                    {"id": session.id, "idle": (
-                        session.controller is not None and session.failure is None
-                        and session.id not in self._opening and session.reader is not None
-                        and not session.reader.done()
-                        and not any(not task.done() for task in session.mutations.values())
-                        and not worker_busy_for_upgrade(session.description())
-                    )}
+                    {"id": session.id, "idle": self._idle(session)}
                     for session in self.sessions.values() if not session.closed
                 ]
             return [session.description() for session in self.sessions.values() if not session.closed]
@@ -682,10 +700,14 @@ class Service:
         session = self.sessions[params["session"]]
         if session.controller is not owner:
             raise PermissionError("Claude service controller lease is required")
+        if method == "close_if_idle":
+            return await asyncio.shield(self._close_if_idle(session, owner, params))
         if method == "events":
             return await session.events(params["after"])
         if method == "callbacks":
             return await session.pending(params.get("known", []))
+        if session.closed:
+            raise RuntimeError("Claude service worker is closing")
         if method == "question_answer":
             key = params["ask_id"]
             return {"found": key in session.question_answers, "answer": session.question_answers.get(key)}

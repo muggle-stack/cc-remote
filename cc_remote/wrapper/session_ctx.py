@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
 from cc_remote.protocol import AskUser, BackgroundProcessItem, Notice, QueuedQueryWaitReason, State
@@ -24,6 +24,9 @@ from cc_remote.wrapper.idle_observation import IdleClock
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.stream import StreamTranslator
 from cc_remote.wrapper.turn_changes import TurnChangeTracker
+
+if TYPE_CHECKING:
+    from cc_remote.wrapper.claude_sleep import ClaudeSleep
 
 
 @dataclass
@@ -222,6 +225,7 @@ class SessionContext:
     # never owns native turn state or keeps the main model marked as running.
     codex_background_processes: dict[str, BackgroundProcessItem] | None = None
     idle_clock: IdleClock = field(default_factory=IdleClock)
+    claude_sleep: ClaudeSleep | None = None
     codex_tasks_checked: float | None = None
     codex_agents_checked: float | None = None
     codex_agent_scan_error: str | None = None

@@ -9121,11 +9121,22 @@ class WrapperMachine:
             return False
         if getattr(ctx.sdk, "is_claude_broker", False):
             return await self._refresh_claude_broker_handle(ctx)
-        if (ctx.state != "idle" or ctx.turn_task is not None
-                or ctx.claude_write_active):
-            return False
 
         original = ctx.sdk
+        sleep = ctx.claude_sleep
+
+        def stable_owner() -> bool:
+            # The watcher does not own query_lock. Recheck both the marker and
+            # its generation after discovery and after the broker handshake.
+            return (ctx.sdk is original and ctx.claude_sleep is sleep
+                    and ctx.state == "idle" and ctx.turn_task is None and not ctx.claude_write_active
+                    and (sleep is None or (
+                        sleep.closed_generation is not None and isinstance(original, SdkHandle)
+                        and sleep.closed_generation == original.client_generation
+                        and original.client is None)))
+
+        if not stable_owner():
+            return False
         if replacement is None:
             try:
                 replacement = await ClaudeBrokerHandle.discover(
@@ -9146,8 +9157,7 @@ class WrapperMachine:
         async with ctx.launch_lock:
             # A query, interrupt, another watcher pass, or a pool replacement may
             # have changed the context while broker discovery was in flight.
-            if (ctx.sdk is not original or ctx.state != "idle"
-                    or ctx.turn_task is not None or ctx.claude_write_active):
+            if not stable_owner():
                 return bool(getattr(ctx.sdk, "is_claude_broker", False))
             try:
                 # Revalidate the generation and cwd immediately before removing
@@ -9162,8 +9172,11 @@ class WrapperMachine:
                     error_code=exc.code,
                 )
                 return False
+            if not stable_owner():
+                return False
             try:
-                await original.disconnect()
+                if sleep is None:
+                    await original.disconnect()
             except Exception as exc:
                 # SdkHandle.disconnect() clears ``client`` in a finally block.
                 # If teardown already removed the writer, complete the validated
@@ -9188,6 +9201,8 @@ class WrapperMachine:
 
             self._copy_claude_runtime_options(ctx, original, replacement)
             ctx.sdk = replacement
+            ctx.claude_sleep = None
+            ctx.idle_clock.reset()
             ctx.claude_broker_generation = replacement.generation
             ctx.needs_reload = False
             ctx.external_ts = 0.0
@@ -15720,7 +15735,8 @@ class WrapperMachine:
                     w["claude_active"] = kind == "started"
                 owned_ids = w.setdefault("owned_message_ids", OrderedDict())
                 origin, new_owned_ids = classify_claude_growth(
-                    data, owned_ids.keys())
+                    data, owned_ids.keys(),
+                    idle_checkpoint_sid=ctx.session_id if ctx and ctx.claude_sleep else None)
                 growth_origin = origin
                 if origin == "sdk" and not holders:
                     for message_id in new_owned_ids:
@@ -21287,6 +21303,10 @@ class WrapperMachine:
             )
             return await self._reject_query(ctx, cmd, error)
         if ctx.engine == "claude" and ctx.space == "code":
+            if ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None:
+                return await self._reject_query(ctx, cmd, Error(
+                    code=ERR_NOT_RUNNING, message="Claude 进程退出状态未确认，本次消息未发送。",
+                    msg_id=cmd.msg_id))
             await self._adopt_claude_broker_handle(ctx)
             if ctx.state != "idle":
                 error = Error(
@@ -21410,6 +21430,13 @@ class WrapperMachine:
                 msg_id=getattr(cmd, "msg_id", None),
             )
             return await self._reject_query(ctx, cmd, error)
+        if ctx.engine == "claude" and ctx.claude_sleep is not None:
+            from cc_remote.wrapper.claude_sleep import wake_for_query
+
+            if not await wake_for_query(self, ctx):
+                return await self._reject_query(ctx, cmd, Error(
+                    code=ERR_NOT_RUNNING, message="Claude 会话未能安全唤醒，本次消息未发送。",
+                    msg_id=cmd.msg_id))
         if ctx.engine == "claude" and not is_claude_broker:
             if getattr(ctx.sdk, "needs_message_tools_refresh", False):
                 ready = False
@@ -40354,8 +40381,10 @@ class WrapperMachine:
         """One residency policy for every engine and ordinary/side-chat spawn."""
         return key != self.focused_sid and self._session_idle(key, ctx)
 
-    def _session_idle(self, key: str, ctx: SessionContext) -> bool:
+    def _session_idle(self, key: str, ctx: SessionContext, *, query_owned: bool = False) -> bool:
         """No turn, queued input, question or background work holds the subprocess."""
+        if ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None:
+            return False
         if ctx.btw:
             # Only an explicitly closed native tab can be restored after eviction.
             # An unannounced fork may still be opening or have no saved association.
@@ -40368,7 +40397,7 @@ class WrapperMachine:
                 or ctx.queued_queries or ctx.pending_asks
                 or self._query_queue_task_active(ctx)
                 or self._command_scheduler.owns_target(key)
-                or ctx.query_lock.locked()
+                or (not query_owned and ctx.query_lock.locked())
                 or ctx.claude_control_persist_lock.locked()
                 or any(task is not None and not task.done() for task in (
                     ctx.turn_task, ctx.auto_compact_apply_task,
