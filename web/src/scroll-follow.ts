@@ -20,6 +20,8 @@ export const NEAR_BOTTOM_PX = 80;
 export const AT_BOTTOM_PX = 2;
 export const AUTO_LOAD_HISTORY_TOP_PX = 72;
 export const HISTORY_EDGE_PX = 1;
+export const WHEEL_GESTURE_IDLE_MS = 180;
+export const USER_SCROLL_INTENT_IDLE_MS = 260;
 export const HISTORY_ANCHOR_EPSILON_PX = 0.5;
 
 const SCROLL_DIRECTION_EPSILON_PX = 0.5;

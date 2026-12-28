@@ -44,8 +44,8 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
 }) {
   const [processOpen, setProcessOpen] = useState<Record<string, boolean>>({});
   const expanded = processOpen[run.runId] ?? true;
-  const { scroll, content, handlers, showOlder, navigate, remember } =
-    useAgentDetailScroll(run, expanded, onReading, onCancelPage);
+  const { scroll, content, handlers, navigate, remember } =
+    useAgentDetailScroll(run, expanded, onReading, onCancelPage, onLoadEarlier);
   function openChild(id: string, title?: string) {
     if (id !== run.runId) remember();
     onOpenAgent(id, title);
@@ -60,6 +60,7 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
     ? compactGeminiNarrative(source, answers) : { blocks: source, answers };
   const process = presentableProcessBlocks(blocks, engine);
   const done = !["running", "pending"].includes(run.status);
+  const initialRead = run.loading && !run.pages?.length && !run.events.length;
   const quotaNotice = quota && !quota.done
     && (!done || run.status === "failed" || run.status === "unknown") ? quota.summary : null;
   const waitingForQuota = !!quotaNotice && !done;
@@ -85,28 +86,21 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
       </header>
       <div className="agent-detail-scroll" ref={scroll} key={run.runId} {...handlers}>
         <div ref={content} className="agent-detail-content">
-          {run.loading && run.events.length === 0 && (
-            <div className="agent-detail-empty" role="status">
-              <span className="spinner" aria-hidden="true" />
-              <span>正在读取协作代理过程…</span>
+          {run.loading && run.pendingDirection === "older" && (
+            <div className="agent-detail-older history-older-gap" role="status" aria-label="正在加载更早过程">
+              <span className="history-page-activity-spinner" aria-hidden="true" />
             </div>
           )}
-          {run.error && (
+          {run.error && <div className="agent-detail-error-slot">
             <div className="agent-detail-error" role="alert">
               <span>{run.error}</span>
               <button type="button" onClick={() => navigate(run.pendingDirection, onRetry)}>重试</button>
               {run.pendingCursor && <button type="button" onClick={() => navigate("latest", onLatest ?? onRetry)}>查看最新过程</button>}
             </div>
-          )}
-          {showOlder && (
-            <button type="button" className="agent-detail-more"
-              disabled={run.loading} onClick={() => navigate("older", onLoadEarlier)}>
-              {run.loading ? "正在加载…" : "加载更早过程"}
-            </button>
-          )}
+          </div>}
           {engine === "dsh" ? <Suspense fallback={null}><DshAgentConversation key={run.runId} events={run.events} done={done} onOpenAgent={openChild} onOpenFile={onOpenFile} /></Suspense> : <>
           {process.length > 0 && (
-            <ProcessTimeline key={run.runId} blocks={blocks} done={done}
+            <ProcessTimeline key={run.runId} blocks={blocks} done={done} preserveToolGroups
               hasAnswer={final.length > 0}
               active={!done && !waitingForQuota} engine={engine}
               openOverride={expanded}
@@ -131,11 +125,11 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
           {(run.hasNewer || run.missedLive || (run.viewingOlder && !done)) && !run.error
             ? <button type="button" className="agent-detail-more"
                 disabled={run.loading} onClick={() => navigate("latest", onLatest ?? onRetry)}>查看最新过程</button>
-            : !done && !waitingForQuota && <div className="turn-working agent-detail-working" role="status"
-            aria-live="polite">
+            : (initialRead || (!done && !waitingForQuota)) && <div className="turn-working agent-detail-working"
+            role="status" aria-label={initialRead ? "正在读取协作代理过程" : undefined} aria-live="polite">
             <EngineWorking engine={engine} size={24} />
-            <span className="turn-working-tx"><WorkingWord engine={engine}
-              scope={`${engine}:agent:${run.runId}`} label="子代理处理中" /></span>
+            {!initialRead && <span className="turn-working-tx"><WorkingWord engine={engine}
+              scope={`${engine}:agent:${run.runId}`} label="子代理处理中" /></span>}
           </div>}
           {!run.hasNewer && run.status === "succeeded" && blocks.length > 0 && (
             <div className="turn-done-mark">

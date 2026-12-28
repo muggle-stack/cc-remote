@@ -10426,8 +10426,9 @@ for (const [engine, summary, short] of [
   });
 }
 
-async function openRunningChild(page: Page, engine: "codex" | "dsh" | "antigravity") {
-  await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
+async function openRunningChild(page: Page, engine: "codex" | "claude" | "dsh" | "antigravity",
+  mode = "low_memory") {
+  await page.addInitScript(value => localStorage.setItem("cc-remote:browser-resource-mode", value), mode);
   const relay = await mockRightPanelRelay(page, { engine, parentState: "running" });
   await page.goto("/");
   await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
@@ -10441,26 +10442,172 @@ async function openRunningChild(page: Page, engine: "codex" | "dsh" | "antigravi
   const steps = panel.locator(".flow-index");
   const button = (name: string) => panel.getByRole("button", { name, exact: true });
   const requests = () => relay.commands.filter(c => c.type === "get_agent_detail");
-  let count = 0;
-  async function reply(start: number, length: number, error?: string) {
-    count++;
-    await expect.poll(() => requests().length).toBe(count);
-    const q = requests().at(-1)!;
+  function sendPage(index: number, start: number, length: number, error?: string) {
+    const q = requests()[index];
     relay.emit({ type: "agent_detail", sid, session_id: sid, run_id: runId,
       request_id: String(q.request_id), before: typeof q.before === "string" ? q.before : null,
       revision: "layout-history", detail_revision: "stable", title: "检查", status: "running",
-      authoritative: !error, error, through_seq: 0, has_more: start > 1, oldest_cursor: "24",
-      has_newer: start === 1, newer_cursor: "26",
+      authoritative: !error, error, through_seq: 0, has_more: start > 1, oldest_cursor: String(start - 1),
+      has_newer: q.before === String(start + length - 1), newer_cursor: String(start + length),
       events: Array.from({ length }, (_, i) => ({
         v: PROTOCOL_VERSION, ts: start + i, type: "tool_use" as const,
         tool: engine === "dsh" ? "read" : "Read", input: { file_path: "test.ts" },
         tool_use_id: "t" + (start + i), message_id: "m" + (start + i), agent_step: start + i,
       })) });
+  }
+  let count = 0;
+  async function reply(start: number, length: number, error?: string) {
+    await expect.poll(() => requests().length).toBe(++count);
+    sendPage(count - 1, start, length, error);
     if (error) await expect(panel.getByRole("alert")).toContainText(error);
     else await expect(steps).toHaveCount(length);
   }
-  return { body, panel, button, requests, reply };
+  return { body, panel, button, requests, reply, sendPage, relay, sid, runId };
 }
+
+function agentRowTop(row: Locator) {
+  return row.evaluate(el => el.getBoundingClientRect().top
+    - el.closest(".agent-detail-scroll")!.getBoundingClientRect().top);
+}
+
+for (const [engine, mode, capacity] of [["codex", "balanced", 2], ["claude", "performance", 3]] as const) {
+  test(engine + " agent pages retain classic groups and the first visible call across eviction", async ({ page }) => {
+    await useClassicProcess(page, engine);
+    const { panel, body, requests, relay, sid, runId } = await openRunningChild(page, engine, mode);
+    let count = 0;
+    async function reply(n: number) {
+      await expect.poll(() => requests().length).toBe(++count);
+      const request = requests().at(-1)!;
+      const tool = (i: number) => ({ type: "tool_use" as const, v: PROTOCOL_VERSION, ts: i,
+        message_id: "m" + i, tool_use_id: "t" + i, tool: "Read", input: { file_path: "file-" + i } });
+      // Adjacent pages end and start with tools. Their boundary becomes one group.
+      const events = Array.from({ length: 24 }, (_, j) => {
+        const i = n * 100 + j;
+        return [tool(i), { type: "delta" as const, channel: "commentary" as const,
+          v: PROTOCOL_VERSION, ts: i, message_id: "c" + i, text: "记录 " + i }];
+      }).flat();
+      events.push(tool(n * 100 + 24));
+      relay.emit({ type: "agent_detail", sid, session_id: sid, run_id: runId,
+        request_id: String(request.request_id), before: request.before ?? null,
+        revision: "layout-history", detail_revision: "stable", title: "检查", status: "succeeded",
+        authoritative: true, through_seq: 0, events, has_more: n > 0, oldest_cursor: String(n - 1),
+        has_newer: n < capacity, newer_cursor: String(n + 1) });
+      await expect(panel.getByText("记录 " + n * 100, { exact: true })).toBeVisible();
+    }
+    await reply(capacity);
+    await page.evaluate(() => document.fonts.ready);
+    for (let n = capacity; n > 0; n--) {
+      await body.evaluate(el => { el.scrollTop = 0; });
+      const marker = panel.getByText("记录 " + n * 100, { exact: true });
+      const first = panel.locator(".tool-group").first();
+      const call = panel.locator(".tool-group[open] details.tool").filter({ hasText: "file-" + n * 100 });
+      if (n === 1) {
+        await first.locator(".tool-group-h").click();
+        await call.locator(":scope > summary").click();
+        await expect(call).toHaveAttribute("open", "");
+      }
+      // Clicking a disclosure can scroll it into view. Measure from the pull
+      // at the top, before the relay supplies the older page.
+      await seekEarlierAgentPage(panel, true);
+      const y = await agentRowTop(marker);
+      const callY = n === 1 ? await agentRowTop(call) : null;
+      await reply(n - 1);
+      if (n === 1) {
+        // The window is now full. The old tail and its height are gone.
+        await expect(panel.getByText("记录 " + capacity * 100, { exact: true })).toHaveCount(0);
+        await expect(call).toHaveAttribute("open", "");
+        await expect(panel.locator(".tool-group[open] .tool")).toHaveCount(2);
+        expect(Math.abs(await agentRowTop(call) - callY!)).toBeLessThanOrEqual(2);
+      } else await expect(panel.locator(".tool-group[open]")).toHaveCount(0);
+      expect(Math.abs(await agentRowTop(marker) - y)).toBeLessThanOrEqual(2);
+    }
+  });
+}
+
+test("agent pages exclude a multiline retry banner from the restored reading position", async ({ page }) => {
+  const { panel, button, requests, sendPage, reply } = await openRunningChild(page, "codex", "balanced");
+  await reply(25, 24);
+  await seekEarlierAgentPage(panel, true);
+  const row = panel.locator(".flow-index").filter({ hasText: /^25$/ });
+  const y = () => agentRowTop(row);
+  const start = await y();
+  await reply(1, 0, "读取更早的历史记录时发生错误，请稍后再试。".repeat(3));
+  expect(await y()).toBeGreaterThan(start + 30);
+  await button("重试").click();
+  await expect.poll(() => requests().length).toBe(3);
+  expect(requests()[2].before).toBe("24");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  expect(Math.abs(await y() - start)).toBeLessThanOrEqual(2);
+  sendPage(2, 1, 24);
+  await expect(panel.locator(".flow-index")).toHaveCount(48);
+  expect(Math.abs(await y() - start)).toBeLessThanOrEqual(2);
+});
+
+test("agent detail pulls one earlier page per gesture without a button or a layout shift", async ({ page }) => {
+  const { panel, body, button, requests, reply } = await openRunningChild(page, "codex");
+  const spinner = panel.locator(".agent-detail-older");
+  const first = panel.locator(".flow-index").first();
+  const y = () => first.evaluate(el => el.getBoundingClientRect().top);
+  const touch = (type: string, clientY?: number) => body.dispatchEvent(type, {
+    touches: clientY ? [{ identifier: 1, clientX: 90, clientY }] : [],
+  });
+  await reply(1582, 162);
+  await expect.poll(() => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+  // Merely restoring a position at the top must not fetch a page.
+  await body.evaluate(async el => {
+    await document.fonts.ready;
+    el.scrollTop = 0;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expect(spinner).toHaveCount(0);
+  expect(requests()).toHaveLength(1);
+  const top = await y();
+  await touch("touchstart", 100);
+  await touch("touchmove", 140);
+  await expect.poll(() => requests().length).toBe(2);
+  await expect(button("加载更早过程")).toHaveCount(0);
+  await expect(spinner).toHaveCSS("opacity", "1");
+  await expect(spinner.locator(".history-page-activity-spinner")).toBeInViewport();
+  expect(await y()).toBeCloseTo(top, 0);
+  await touch("touchmove", 180);
+  await reply(1580, 2);
+  await expect(spinner).toHaveCount(0);
+  await touch("touchmove", 220);
+  await touch("touchend");
+  expect(requests()).toHaveLength(2);
+  await seekEarlierAgentPage(panel, true);
+  await reply(1556, 24);
+  expect(requests()[2].before).toBe("1579");
+  await expect(first).toHaveText("1556");
+  await expect(spinner).toHaveCount(0);
+});
+
+test("agent detail prioritizes a pull over polling and a fold over the pending pull", async ({ page }) => {
+  await page.clock.install();
+  const { panel, body, requests, reply, sendPage } = await openRunningChild(page, "codex");
+  await reply(25, 2);
+  await page.clock.fastForward(3500);
+  await expect.poll(() => requests().length).toBe(2);
+  expect(requests()[1].before).toBeUndefined();
+  await body.dispatchEvent("touchstart", { touches: [{ identifier: 1, clientX: 50, clientY: 90 }] });
+  await body.dispatchEvent("touchmove", { touches: [{ identifier: 1, clientX: 180, clientY: 105 }] });
+  await body.dispatchEvent("touchend", { touches: [] });
+  await expect(panel.locator(".agent-detail-older")).toHaveCount(0);
+  await seekEarlierAgentPage(panel, true);
+  await expect.poll(() => requests().length).toBe(3);
+  expect(requests()[2].before).toBe("24");
+  sendPage(1, 25, 3);
+  const head = panel.locator(".turn-process-head");
+  await expect(panel.locator(".agent-detail-older")).toHaveCount(1);
+  await head.click();
+  await expect(panel.locator(".agent-detail-older")).toHaveCount(0);
+  sendPage(2, 1, 24);
+  await head.click();
+  await expect(panel.locator(".flow-index")).toHaveText(["25", "26"]);
+  await page.clock.fastForward(3500);
+  await expect.poll(() => requests().length).toBe(4);
+  expect(requests()[3].before).toBeUndefined();
+});
 
 for (const engine of ["codex", "antigravity", "dsh"] as const) {
   test(engine + " agent detail resumes polling on an unscrollable latest page", async ({ page }) => {
@@ -10468,7 +10615,7 @@ for (const engine of ["codex", "antigravity", "dsh"] as const) {
     const { panel, body, button, requests, reply } = await openRunningChild(page, engine);
     await reply(25, 2);
     await seekEarlierAgentPage(panel);
-    await button("加载更早过程").click();
+    await expect(button("加载更早过程")).toHaveCount(0);
     await reply(1, 24);
     await page.clock.fastForward(3500);
     expect(requests()).toHaveLength(2);
@@ -10487,7 +10634,6 @@ for (const action of ["重试", "查看最新过程"]) {
     const { panel, body, button, requests, reply } = await openRunningChild(page, "codex");
     await reply(25, 16);
     await seekEarlierAgentPage(panel);
-    await button("加载更早过程").click();
     await reply(1, 0, "请重试读取");
     // Fit all rows except 18px of the alert. No scroll input follows the click.
     const viewport = page.viewportSize()!;
@@ -10544,8 +10690,7 @@ test("Codex agent pages retain the requested edge, retry and return across an ev
   await expect(steps).toHaveCount(1);
   for (const n of [3, 2, 1]) {
     await expect(earlier).toHaveCount(0);
-    await seekEarlierAgentPage(panel);
-    await earlier.click();
+    await seekEarlierAgentPage(panel, true);
     await reply(n);
     await expect(steps.first()).toHaveText("0" + n);
   }
@@ -10561,7 +10706,11 @@ test("Codex agent pages retain the requested edge, retry and return across an ev
   await expect(later).toHaveCount(0);
   await expect(earlier).toHaveCount(0);
   await panel.locator(".agent-detail-scroll").press("Home");
-  await expect(earlier).toBeVisible();
+  await reply(1);
+  await expect(steps).toHaveText(["01", "02", "03"]);
+  await seekEarlierAgentPage(panel);
+  await expect(earlier).toHaveCount(0);
+  expect(requests()).toHaveLength(count);
 });
 
 test("Codex agent detail keeps step numbers when paging a running child", async ({ page }) => {
@@ -10597,11 +10746,11 @@ test("Codex agent detail keeps step numbers when paging a running child", async 
   await expect(earlier).toHaveCount(0);
   await head.click();
   await expect(earlier).toHaveCount(0);
-  await seekEarlierAgentPage(panel, true);
-  await expect(earlier).toBeVisible();
   expect(requests()).toHaveLength(1);
-  await earlier.click();
+  await seekEarlierAgentPage(panel, true);
   await expect.poll(() => requests().length).toBe(2);
+  await expect(earlier).toHaveCount(0);
+  await expect(panel.locator(".agent-detail-older .history-page-activity-spinner")).toHaveCount(1);
   expect(requests()[1]).toMatchObject({ before: "1", detail_revision: "snapshot-1" });
   relay.emit({ ...detail, request_id: String(requests()[1].request_id),
     events: [tool(1)], before: "1", has_more: false });
@@ -10662,10 +10811,18 @@ for (const [mode, cap] of [["low_memory", 1], ["balanced", 2], ["performance", 3
     await expect.poll(() => body.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
     await expect(earlier).toHaveCount(0);
     for (let i = cap - 1; i >= 0; i--) {
-      await seekEarlierAgentPage(panel);
-      await earlier.click();
+      await seekEarlierAgentPage(panel, true);
+      const previous = steps.filter({ hasText: new RegExp("^" + first(i + 1) + "$") });
+      const offset = () => previous.evaluate(el => el.getBoundingClientRect().top);
+      const top = await offset();
       await reply(i);
       await expect(steps.first()).toHaveText(String(first(i)).padStart(2, "0"));
+      if (cap > 1) {
+        await expect.poll(async () => Math.abs(await offset() - top)).toBeLessThanOrEqual(2);
+      } else {
+        await expect.poll(() => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
+          .toBeLessThanOrEqual(2);
+      }
     }
     await expect(earlier).toHaveCount(0);
     await later.click();
@@ -10707,6 +10864,11 @@ for (const engine of ["codex", "claude", "dsh", "antigravity"] as const) {
     const body = panel.locator(".agent-detail-scroll");
     const distance = () => body.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
     const top = () => body.evaluate(el => el.scrollTop);
+    const initial = panel.getByRole("status", { name: "正在读取协作代理过程" });
+    await expect(initial).toBeVisible();
+    await expect(initial).toHaveText("");
+    await expect(initial.locator(":scope > *")).toHaveCount(1);
+    await expect(panel.locator(".agent-detail-empty, .agent-detail-older")).toHaveCount(0);
     const detail = { type: "agent_detail" as const, sid, session_id: sid, run_id, revision: "layout-history",
       detail_revision: "live-agent", authoritative: true, title: "检查", status: "running" as const };
     const tools = (start: number, length: number) => Array.from({ length }, (_, i) => ({
@@ -10750,6 +10912,19 @@ for (const engine of ["codex", "claude", "dsh", "antigravity"] as const) {
     await expect(rows).toHaveCount(90);
     await expect.poll(distance).toBeLessThan(2);
     expect(requests()).toHaveLength(2);
+    // The gesture begins in the middle of a long page, before reaching the top.
+    await body.dispatchEvent("wheel", { deltaY: -300 });
+    await body.evaluate(el => { el.scrollTop = 0; });
+    await expect.poll(() => requests().length).toBe(3);
+    expect(requests()[2].before).toBe("old");
+    await expect(panel.getByText("加载更早过程")).toHaveCount(0);
+    await body.dispatchEvent("wheel", { deltaY: 250 });
+    await body.evaluate(el => { el.scrollTop = 250; });
+    await expect(panel.locator(".agent-detail-older")).toHaveCount(0);
+    relay.emit({ ...detail, request_id: String(requests()[2].request_id), before: "old",
+      through_seq: 4, events: tools(101, 5) });
+    await expect(rows).toHaveCount(90);
+    await expect.poll(top).toBe(250);
   });
 }
 
@@ -11085,7 +11260,7 @@ test("Claude agent detail recovers stale revisions and follows its own live stat
   } as PanelRelayEvent<Extract<ServerEvent, { type: "agent_detail" }>>);
   reply({ authoritative: false, error: "会话历史已更新，请重新打开协作代理" });
   await expect(panel.getByRole("alert")).toContainText("会话记录已更新");
-  await expect(panel).not.toContainText("正在读取协作代理过程");
+  await expect(panel.getByRole("status", { name: "正在读取协作代理过程" })).toHaveCount(0);
   await panel.getByRole("button", { name: "重试", exact: true }).click();
   await expect.poll(() => requests().length).toBe(2);
   expect(requests().at(-1)!.revision).toBeUndefined();
@@ -11163,7 +11338,7 @@ for (const engine of ["claude", "codex"]) {
     const panel = page.getByRole("complementary", { name: "协作代理详情" });
     await expect(panel).toContainText("即时详情已返回");
     await expect(panel.locator(".agent-detail-status")).toHaveText("已完成");
-    await expect(panel).not.toContainText("正在读取协作代理过程");
+    await expect(panel.getByRole("status", { name: "正在读取协作代理过程" })).toHaveCount(0);
     await page.clock.fastForward(31_000);
     await expect(panel.getByRole("alert")).toHaveCount(0);
     await expect(page.getByTestId("agent-detail-requests")).toHaveText("1");
@@ -11180,10 +11355,13 @@ test("Claude agent detail stops waiting on a lost response and retries", async (
     phase: "start", status: "running", title: "检查慢请求", background: true });
   await page.locator(".process-agent-card").click();
   const panel = page.getByRole("complementary", { name: "协作代理详情" });
-  await expect(panel).toContainText("正在读取协作代理过程");
+  const loading = panel.getByRole("status", { name: "正在读取协作代理过程" });
+  await expect(loading).toBeVisible();
+  await expect(loading).toHaveText("");
+  await expect(panel.locator(".agent-detail-empty")).toHaveCount(0);
   await page.clock.fastForward(31_000);
   await expect(panel.getByRole("alert")).toContainText("读取协作代理超时");
-  await expect(panel).not.toContainText("正在读取协作代理过程");
+  await expect(loading).toHaveCount(0);
   await panel.getByRole("button", { name: "重试", exact: true }).click();
   await expect.poll(() => relay.commands.filter((c) => c.type === "get_agent_detail").length).toBe(2);
 });

@@ -93,6 +93,8 @@ import {
   isAtLatestEdge,
   measureBottom,
   OlderHistoryLoadGate,
+  USER_SCROLL_INTENT_IDLE_MS,
+  WHEEL_GESTURE_IDLE_MS,
   pendingArchiveScroll,
   reconcileScrollWrite,
   shouldPrefetchOlderHistory,
@@ -128,7 +130,6 @@ const SessionMessageLinks = lazy(() => import("./SessionMessageLinks"));
 const DshProducedFiles = lazy(() => import("./DshProducedFiles"));
 const PagePreviewLinks = lazy(() => import("./PagePreviewLinks").then((module) => ({ default: module.PagePreviewLinks })));
 
-const WHEEL_GESTURE_IDLE_MS = 180;
 const HISTORY_VIRTUAL_ESTIMATE_PX = 280;
 const HISTORY_VIRTUAL_OVERSCAN = 6;
 const HISTORY_TURN_GAP_PX = 22;
@@ -140,7 +141,6 @@ const THREAD_CONTENT_TOP_PX = 20;
 const THREAD_CONTENT_BOTTOM_PX = 8;
 const WORK_THREAD_CONTENT_TOP_PX = 26;
 const WORK_THREAD_CONTENT_BOTTOM_PX = 20;
-const USER_SCROLL_INTENT_IDLE_MS = 260;
 // Limit recovery to the keyboard animation and its final native scroll commit.
 const IME_SCROLL_SETTLE_MS = 650;
 const SIDEBAR_PRESENTATION_MAX_DELAY_MS = 450;

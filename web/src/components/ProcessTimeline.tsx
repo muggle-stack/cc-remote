@@ -856,6 +856,33 @@ function groupTimelineRows(items: Block[]): TimelineRow[] {
   return rows;
 }
 
+// A classic group may gain calls at either edge while losing its first call
+// at the other. Keep the React key of a surviving group so its disclosure
+// and any open tool cards stay mounted. Only index the committed window.
+function useToolGroupKey(enabled: boolean) {
+  const committed = useRef<{ keys: Map<string, number>; serial: number } | null>(null);
+  const previous = committed.current;
+  const next = enabled ? { keys: new Map<string, number>(), serial: previous?.serial ?? 0 } : null;
+  const used = enabled ? new Set<number>() : null;
+  useLayoutEffect(() => { committed.current = next; });
+  return (tools: ToolBlock[]) => {
+    if (!next || !used) return tools[0].tool_use_id;
+    let key: number | undefined;
+    for (const tool of tools) {
+      const old = previous?.keys.get(tool.tool_use_id);
+      if (old !== undefined && !used.has(old)) {
+        key = old;
+        break;
+      }
+    }
+    // A split can only inherit the original group's key once.
+    key ??= ++next.serial;
+    used.add(key);
+    for (const tool of tools) next.keys.set(tool.tool_use_id, key);
+    return key;
+  };
+}
+
 const TERMINAL_PROCESS_STATUSES = new Set([
   "succeeded", "failed", "declined", "cancelled", "interrupted",
 ]);
@@ -942,7 +969,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   externalPlanItemId,
   sessionMessages, sessionLink, onOpenSession,
   lastCommentary, questionSummaries, asyncCalls, questionTarget, onQuestionReveal,
-  openOverride, onOpenChange, itemOpen, onItemOpenChange,
+  openOverride, onOpenChange, itemOpen, onItemOpenChange, preserveToolGroups,
   autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onReadStep, onProcessRestore, onOpenAgent }: {
   onProcessRestore?: (section?: HTMLElement) => void;
@@ -1003,6 +1030,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   autoCollapseOnDone?: boolean;
   detailAnchorKey?: string;
   openOverride?: boolean;
+  preserveToolGroups?: boolean;
   onOpenChange?: (open: boolean) => void;
   itemOpen?: (key: string) => boolean | undefined;
   onItemOpenChange?: (key: string, open: boolean) => void;
@@ -1152,6 +1180,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const showOuterDisclosure = timelineItems.length > 0 || questions.length > 0
     || hasDeferredOnly || waitingForContent || !!visibleDetailError
     || canLoadEarlier || canLoadNewer;
+  const toolGroupKey = useToolGroupKey(!!preserveToolGroups && open && !grouped);
   if (!inlinePlanBlock && !showOuterDisclosure && !compactInterrupted) return null;
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
@@ -1274,7 +1303,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   };
   const renderRow = (row: TimelineRow) => (
     row.kind === "tools"
-      ? <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
+      ? <ToolGroup key={`tools-${toolGroupKey(row.tools)}`} tools={row.tools}
           active={processActive} sessionMessages={sessionMessages}
           sessionLink={sessionLink} onOpenSession={onOpenSession} />
       : <TimelineItem key={row.block.kind === "text"

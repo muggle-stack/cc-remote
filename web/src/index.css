@@ -987,7 +987,9 @@ button.message-image-error{ font:inherit; cursor:pointer; }
 .agent-detail-status{ width:max-content; color:var(--dim); font-size:10.5px; }
 .agent-status-running,.agent-status-pending{ color:var(--accent-ink); }
 .agent-status-failed{ color:var(--danger); }
-.agent-detail-content{ display:flow-root; }
+.agent-detail-content{ display:flow-root; position:relative; }
+.agent-detail-error-slot{ display:flow-root; }
+.agent-detail-older{ position:absolute; inset:-10px 0 auto; display:flex; justify-content:center; z-index:2; }
 .agent-detail-scroll{ flex:1; min-height:0; overflow-y:auto; overflow-anchor:none; overscroll-behavior:contain; padding:12px 14px max(14px,env(safe-area-inset-bottom)); -webkit-overflow-scrolling:touch; }
 .agent-detail-empty{ display:flex; align-items:center; justify-content:center; gap:8px; min-height:96px; color:var(--dim); font-size:12px; text-align:center; }
 .agent-detail-error{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin:4px 0 10px; border:1px solid color-mix(in srgb,var(--danger) 24%,transparent); border-radius:9px; padding:9px 10px; color:var(--danger); background:var(--danger-weak); font-size:12px; }

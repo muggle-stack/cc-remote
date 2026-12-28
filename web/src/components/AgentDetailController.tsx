@@ -192,7 +192,9 @@ export function AgentDetailController({ selection, ws, onListen, onClose,
       if (run.newerCursor && !run.loading) request(run.runId, run.title, run.newerCursor);
     }}
     onLoadEarlier={() => {
-      if (run.oldestCursor && !run.loading) {
+      // A manual pull may supersede an automatic refresh of the latest page.
+      // request() replaces its request ID, so the delayed poll cannot win.
+      if (run.oldestCursor && (!run.loading || run.pendingDirection === "latest")) {
         request(run.runId, run.title, run.oldestCursor);
       }
     }}

@@ -83,9 +83,13 @@ A cache miss may require reloading the content from the device.
 The browser evicts whole pages from the edge opposite the requested direction.
 One complete page can exceed the byte target. Both edges retain their own
 cursor and snapshot revision. Reading older pages pauses automatic refresh.
-The panel opens at the latest output. Scrolling toward the top reveals the
-older-page button, even if the current page fits on screen. Only a click
-fetches the page. Navigating toward newer steps preserves the page boundary
+The panel opens at the latest output with just the engine animation while
+the first page loads. Scrolling up to the top requests one older page per
+gesture, including on short pages. A delayed spinner occupies no layout space.
+The previous first step stays in place when retained, even if a retry removes
+an error banner. When adjacent classic tool groups merge, the open group and
+its expanded calls stay open. A single-page window opens at the end of the
+preceding page. Navigating toward newer steps preserves the page boundary
 even when the browser clamps the scroll offset. Moving away during a request
 discards the late page. A failed request leaves the existing events visible
 for retry.
