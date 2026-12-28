@@ -15966,6 +15966,10 @@ class WrapperMachine:
             try:
                 source_fingerprint = await asyncio.to_thread(
                     HistorySourceFingerprint.capture, source_path)
+                # Failures from before this run's first page of the session
+                # have nothing in a browser to retire.
+                self._claude_history_rejections.setdefault(
+                    sid, source_fingerprint.rejections)
             except OSError:
                 source_snapshot_stable = False
             except Exception as exc:

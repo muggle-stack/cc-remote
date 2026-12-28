@@ -232,8 +232,9 @@ def _historical_turn_failure(value: Any) -> str:
     return _GENERIC_HISTORY_TURN_FAILURE
 
 
-# Failed deferred prefix checks per transcript in this process. What was built
-# from the rejected index must not be published, though the file is unchanged.
+# Failed deferred prefix checks per transcript, saved so that what a scan kept
+# on disk before one stays rejected after a restart. What was built from the
+# rejected index must not be published, though the file is unchanged.
 _PREFIX_REJECTIONS: dict[str, int] = {}
 # Held by a check while it records its result and by a publisher while it
 # rechecks and writes, so the count can move after the rows are committed
@@ -1648,6 +1649,7 @@ class HistoryIndexStore:
         # One SHA-256 continuation per source, never transcript bytes.
         self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
         self._ensure_schema()
+        self._load_prefix_rejections()
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1695,6 +1697,12 @@ class HistoryIndexStore:
             return connection.execute(raw_sql, parameters).fetchone()
         self._summary_json_sql_available = True
         return row
+
+    def _load_prefix_rejections(self) -> None:
+        with _PUBLISH_LOCK, self._connect() as connection:
+            for path, rejected in connection.execute(
+                    "SELECT source_path, rejections FROM claude_prefix_rejections"):
+                _PREFIX_REJECTIONS[path] = max(rejected, prefix_rejections(path))
 
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
@@ -2109,6 +2117,9 @@ class HistoryIndexStore:
                 )
                 """
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS claude_prefix_rejections "
+                "(source_path TEXT PRIMARY KEY, rejections INTEGER NOT NULL)")
             # Count bytes and find LRU victims without fetching overflow pages
             # from large BLOBs. Build before dropping the old ordering index.
             for table in _PRUNED_TABLES:
@@ -2226,6 +2237,10 @@ class HistoryIndexStore:
                             (resolved, state["prefix_digest"], state["prefix_turn"]),
                         )
                     else:
+                        rejected = prefix_rejections(resolved) + 1
+                        connection.execute(
+                            "INSERT OR REPLACE INTO claude_prefix_rejections VALUES (?, ?)",
+                            (resolved, rejected))
                         connection.execute(
                             "UPDATE claude_compact_sources SET prefix_digest='', "
                             "prefix_pending=0 WHERE source_path=? AND prefix_digest=?",
@@ -2239,7 +2254,7 @@ class HistoryIndexStore:
                 if not intact:
                     # Only after the commit: whoever captures the new count
                     # must not be able to read the rejected rows.
-                    _PREFIX_REJECTIONS[resolved] = _PREFIX_REJECTIONS.get(resolved, 0) + 1
+                    _PREFIX_REJECTIONS[resolved] = rejected
         except (OSError, sqlite3.Error):
             return  # Still pending: the next read retries.
         if not intact:

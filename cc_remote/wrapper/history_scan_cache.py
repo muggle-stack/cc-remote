@@ -96,6 +96,10 @@ class IncrementalJsonlProjection:
                 self._entries.move_to_end(source.path)
         if previous is None:
             previous = self._load(source.path)
+        if previous is not None and previous.source.rejections != source.rejections:
+            # A transcript check failed since it was built: neither reuse it nor
+            # continue from it.
+            previous = None
         if previous is not None and previous.source == source:
             return deepcopy(previous.state)
         if (

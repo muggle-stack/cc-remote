@@ -13,6 +13,7 @@ from cc_remote.protocol import History, Ping
 from cc_remote.wrapper import claude_goal, claude_index, history_store
 from cc_remote.wrapper.claude_goal import read_claude_goal
 from cc_remote.wrapper.history_navigation import HistoryNavigation
+from cc_remote.wrapper import history_scan_cache
 from cc_remote.wrapper.history_store import HistoryIndexStore, HistorySourceFingerprint
 from tests.test_history_store import _page
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -397,6 +398,66 @@ async def test_a_failed_check_starts_a_new_history_revision(
     # Only a new revision makes a browser drop the turns it already holds.
     assert history.revision != held and history.authoritative
     assert (await build()).revision == history.revision
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_failed_check_retires_scan_projections_built_before_it(
+        chunked_session, tmp_path, monkeypatch, restart):
+    store, path = chunked_session
+    monkeypatch.setattr(history_scan_cache, "_CHECKPOINT_MIN_BYTES", 0)
+
+    def scans():
+        projection = history_scan_cache.IncrementalJsonlProjection()
+        projection.directory = tmp_path / "scans"
+        return projection
+
+    def update(state, row, _index):
+        if row["uuid"] == "u030":
+            state["parent"] = row["parentUuid"]
+
+    def scan(projection):
+        return projection.read(path, dict, update, lambda stream: stream)["parent"]
+
+    projection = scans()
+    assert scan(projection) == "u029"
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    # The samples still match, so the scan continues from what it had.
+    assert scan(projection) == "u029"
+    _read(store, path)
+    for _ in range(20):
+        store._verify_pending_prefix(str(path))
+
+    if restart:
+        monkeypatch.setattr(history_store, "_PREFIX_REJECTIONS", {})
+        HistoryIndexStore(tmp_path / "index")
+        projection = scans()
+    else:
+        with path.open("a") as out:
+            out.write(_linked_rows(62, 63))
+
+    assert scan(projection) == "u028"
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_from_before_a_restart_starts_no_new_revision(
+        chunked_session, tmp_path, monkeypatch):
+    store, path = chunked_session
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    for _ in range(20):
+        store._verify_pending_prefix(str(path))
+
+    monkeypatch.setattr(history_store, "_PREFIX_REJECTIONS", {})
+    machine, _ = _mk_machine()
+    machine._history_index = HistoryIndexStore(tmp_path / "index")
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_k: str(path))
+    sid = "00000000-0000-4000-8000-000000000001"
+
+    history = await machine._build_history(sid, limit=4, detail="summary", allow_stale=True)
+
+    # No browser holds a page of this run yet, so there is nothing to retire.
+    assert history_store.prefix_rejections(str(path.resolve())) == 1
+    assert history.authoritative and history.revision.endswith("-0")
 
 
 @pytest.mark.parametrize("edited", range(5, 56, 3))
