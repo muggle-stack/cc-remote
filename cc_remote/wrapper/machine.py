@@ -7069,7 +7069,11 @@ class WrapperMachine:
 
     @staticmethod
     def _claude_injected_user_boundary(message: object) -> bool:
-        if not isinstance(message, UserMessage) or message.parent_tool_use_id:
+        # A synthetic row, such as a subagent's message to the main session,
+        # owns no response. The SDK's ownership ledger skips it, so no Result
+        # would ever retire a follow-up opened for it here.
+        if (not isinstance(message, UserMessage) or message.parent_tool_use_id
+                or getattr(message, "_cc_synthetic_user", False)):
             return False
         origin = getattr(message, "origin", None)
         if not isinstance(origin, dict) or origin.get("kind") in (None, "human"):

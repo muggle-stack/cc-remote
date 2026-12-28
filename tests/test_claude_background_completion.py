@@ -343,3 +343,42 @@ async def test_failed_shared_boundary_retains_journal_for_recovery():
             assert worker.client.prompts == ["inspect"]
         finally:
             await sdk.detach_for_shutdown()
+
+
+HELPER_ORIGIN = {
+    "kind": "peer", "from": "a1b2c3", "senderTaskId": "a1b2c3",
+    "name": "general-purpose", "body": "interim report",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_task_response", [False, True])
+async def test_subagent_message_to_the_main_session_leaves_no_followup_behind(during_task_response):
+    """Claude Code streams a subagent's SendMessage as a synthetic peer row.
+
+    It can start a response while the session is idle or join one that a task
+    notification started. Either way that response's Result ends everything.
+    """
+    sdk = SdkHandle(WrapperConfig())
+    machine, _transport, ctx = _machine_with_sdk(sdk)
+    machine._configure_claude_sdk_callbacks(ctx, sdk)
+    sdk.refresh_goal = AsyncMock(return_value=None)
+    sdk.client = native = NativeClient()
+    sdk._start_message_pump()
+    try:
+        await native.queue.put(requesting())
+        await until(lambda: ctx.state == "running")
+        if during_task_response:
+            await native.queue.put(assistant("before", [{"type": "text", "text": "working"}]))
+        await native.queue.put({
+            **user("helper-message", "interim report"),
+            "origin": HELPER_ORIGIN, "isSynthetic": True,
+        })
+        await native.queue.put(assistant("answer", [{"type": "text", "text": "noted"}]))
+        origin = {"kind": "task-notification"} if during_task_response else HELPER_ORIGIN
+        await native.queue.put({**result(), "origin": origin})
+        await until(lambda: ctx.state == "idle" and sdk._background_callbacks_pending == 0)
+        assert not ctx.claude_background_followups
+        assert not sdk._steers.background_id
+    finally:
+        await sdk._stop_message_pump()
