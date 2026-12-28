@@ -28,6 +28,8 @@ from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
 from cc_remote.wrapper.claude_index import (
     NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, new_prefix_digest, row_facts,
+    unverified_chunks,
+    verify_chunk,
     verify_prefix,
 )
 
@@ -1617,7 +1619,6 @@ class HistoryIndexStore:
         self._compact_memory_lock = RLock()
         # One SHA-256 continuation per source, never transcript bytes.
         self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
-        self._prefix_turns: dict[str, int] = {}
         self._ensure_schema()
 
     @contextmanager
@@ -2030,7 +2031,9 @@ class HistoryIndexStore:
                     linear INTEGER NOT NULL DEFAULT 0,
                     snapshot_floor INTEGER NOT NULL DEFAULT 0,
                     record_count INTEGER NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    prefix_turn INTEGER NOT NULL DEFAULT 0,
+                    prefix_pending INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -2094,7 +2097,9 @@ class HistoryIndexStore:
                     ("claude_compact_sources", ("prefix_digest TEXT NOT NULL DEFAULT ''",
                                                 "checked_ctime_ns INTEGER NOT NULL DEFAULT 0",
                                                 "linear INTEGER NOT NULL DEFAULT 0",
-                                                "snapshot_floor INTEGER NOT NULL DEFAULT 0")),
+                                                "snapshot_floor INTEGER NOT NULL DEFAULT 0",
+                                                "prefix_turn INTEGER NOT NULL DEFAULT 0",
+                                                "prefix_pending INTEGER NOT NULL DEFAULT 0")),
                     ("claude_compact_queue", ("source_end INTEGER NOT NULL DEFAULT 0",)),
                     ("claude_compact_records", ("flags INTEGER NOT NULL DEFAULT 0",
                                                 "batch TEXT", "links TEXT")),
@@ -2160,6 +2165,45 @@ class HistoryIndexStore:
         cursor = before or ""
         return f"summary-v1|{cursor}" if engine == "codex" else cursor
 
+    def _verify_pending_prefix(self, source_path: str) -> None:
+        """Check one more chunk of a prefix that a change left partly unverified.
+
+        Runs ahead of every cache, so unchanged reads finish the job. A mismatch
+        drops the digest and the cached graphs, forcing a rebuild.
+        """
+        resolved = os.path.realpath(source_path)
+        try:
+            with self._connect() as connection:
+                state = connection.execute(
+                    "SELECT * FROM claude_compact_sources WHERE source_path=?",
+                    (resolved,),
+                ).fetchone()
+            if state is None or not state["prefix_pending"]:
+                return
+            with open(resolved, "rb") as source:
+                stat = os.fstat(source.fileno())
+                if ((stat.st_dev, stat.st_ino) != (state["source_device"], state["source_inode"])
+                        or stat.st_size < state["indexed_size"]):
+                    return  # A replaced or shortened file is rebuilt by the reader.
+                intact = verify_chunk(source, state["indexed_size"], state["prefix_digest"],
+                                      state["prefix_turn"])
+            with self._connect() as connection:
+                connection.execute(
+                    "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
+                    "prefix_pending=MAX(prefix_pending-1, 0) "
+                    "WHERE source_path=? AND prefix_digest=?" if intact else
+                    "UPDATE claude_compact_sources SET prefix_digest='' "
+                    "WHERE source_path=? AND prefix_digest=?",
+                    (resolved, state["prefix_digest"]),
+                )
+        except (OSError, sqlite3.Error):
+            return  # Still pending: the next read retries.
+        if not intact:
+            with self._compact_memory_lock:
+                self._compact_memory.clear()
+                self._compact_memory_bytes = 0
+                self._verified_prefixes.pop(resolved, None)
+
     def get_claude_compact_index(
         self,
         source_path: str,
@@ -2176,6 +2220,7 @@ class HistoryIndexStore:
         more than reading the selected turn bodies. No message payloads are
         cached, and callers receive their own mutable row dictionary.
         """
+        self._verify_pending_prefix(source_path)
         try:
             source = HistorySourceFingerprint.capture(source_path)
         except OSError:
@@ -2240,6 +2285,7 @@ class HistoryIndexStore:
         """Project a bounded result within the same WAL snapshot as the offsets."""
         lock = _CLAUDE_PATH_LOCKS[hash(os.path.realpath(source_path)) % len(_CLAUDE_PATH_LOCKS)]
         with lock, _CLAUDE_READERS:
+            self._verify_pending_prefix(source_path)
             for _ in range(3):
                 try:
                     return self._read_claude_compact_index(
@@ -2329,10 +2375,18 @@ class HistoryIndexStore:
                 if saved and saved[:3] == (version, indexed_size, state["prefix_digest"]):
                     digest = saved[3].copy()
                 else:
-                    turn = self._prefix_turns.get(resolved, 0)
-                    self._prefix_turns[resolved] = turn + 1
-                    digest = verify_prefix(source, indexed_size, state["prefix_digest"], turn)
+                    digest = verify_prefix(source, indexed_size, state["prefix_digest"],
+                                           state["prefix_turn"])
                     rebuild = digest is None
+                    pending = 0 if rebuild else unverified_chunks(state["prefix_digest"], indexed_size)
+                    if pending:
+                        # Later reads check the rest, even of an unchanged file.
+                        with self._connect() as connection:
+                            connection.execute(
+                                "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
+                                "prefix_pending=? WHERE source_path=? AND prefix_digest=?",
+                                (pending, resolved, state["prefix_digest"]),
+                            )
             if rebuild:
                 digest = new_prefix_digest(target_size)
                 indexed_size = 0
@@ -2529,7 +2583,8 @@ class HistoryIndexStore:
                 if ((current is None) != (state is None)
                         or (current is not None and state is not None and any(
                             current[key] != state[key]
-                            for key in state.keys() if key != "updated_at"
+                            for key in state.keys()
+                            if key not in ("updated_at", "prefix_turn", "prefix_pending")
                         ))):
                     raise _CompactIndexChanged
                 if rebuild:

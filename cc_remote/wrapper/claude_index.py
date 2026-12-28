@@ -267,6 +267,20 @@ def verify_prefix(source: BinaryIO, size: int, stored: str, turn: int):
     return ChunkedDigest(saved[:full], tail, rest)
 
 
+def unverified_chunks(stored: str, size: int) -> int:
+    """Whole chunks still unchecked after one ``verify_prefix`` of ``stored``."""
+    return max(size // PREFIX_CHUNK - 1, 0) if stored.startswith(_CHUNKED) else 0
+
+
+def verify_chunk(source: BinaryIO, size: int, stored: str, turn: int) -> bool:
+    """Check the one whole chunk of a chunked prefix that ``turn`` selects."""
+    index = turn % (size // PREFIX_CHUNK)
+    start = len(_CHUNKED) + 64 * index
+    digest = hashlib.sha256()
+    _feed(source, index * PREFIX_CHUNK, PREFIX_CHUNK, digest)
+    return digest.hexdigest() == stored[start:start + 64]
+
+
 def prefix_digest(source: BinaryIO, size: int):
     """Verify even a rewrite in the middle followed by a same-inode append."""
     digest = hashlib.sha256()

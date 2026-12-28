@@ -7,8 +7,9 @@ import json
 import pytest
 
 from cc_remote.protocol import Ping
-from cc_remote.wrapper import claude_goal, claude_index
+from cc_remote.wrapper import claude_goal, claude_index, history_store
 from cc_remote.wrapper.claude_goal import read_claude_goal
+from cc_remote.wrapper.history_store import HistoryIndexStore
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 CHUNK = 4096
@@ -114,3 +115,39 @@ async def test_ping_is_answered_while_a_session_is_publishing_slowly():
         await asyncio.wait_for(machine._command_scheduler.drain(), 1)
         assert [(m.type, m.n) for m in transport.sent if m.type == "pong"] == [("pong", 3)]
     await machine._command_scheduler.close()
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_an_edit_behind_an_append_is_found_by_later_unchanged_reads(
+        tmp_path, small_chunks, monkeypatch, reopen):
+    # Keep the head and tail samples from covering this small stand-in file.
+    monkeypatch.setattr(history_store, "_FINGERPRINT_SAMPLE_BYTES", 256)
+    path = tmp_path / "s.jsonl"
+
+    def row(number, parent):
+        return json.dumps({"type": "user", "uuid": f"u{number:03}", "parentUuid": parent,
+                           "message": {"role": "user", "content": "x" * 900}}) + "\n"
+
+    path.write_text("".join(row(i, f"u{i - 1:03}") for i in range(1, 61)))
+    store = HistoryIndexStore(tmp_path / "index")
+
+    def visible(_row):
+        return True
+
+    def parent_of_edited():
+        index = store.get_claude_compact_index(
+            str(path), snapshot_size=None, max_record_bytes=1 << 20,
+            max_entries=1000, visible_user=visible)
+        return index.rows["u020"][2]
+
+    assert parent_of_edited() == "u019"
+    path.write_text(path.read_text().replace('"parentUuid": "u019"', '"parentUuid": "u007"')
+                    + row(61, "u060"))
+    chunks = path.stat().st_size // CHUNK
+    seen = []
+    for _ in range(chunks + 1):
+        if reopen:
+            store = HistoryIndexStore(tmp_path / "index")
+        seen.append(parent_of_edited())
+
+    assert seen[-1] == "u007"
