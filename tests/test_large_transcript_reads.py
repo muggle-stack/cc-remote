@@ -3,13 +3,15 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 
 import pytest
 
 from cc_remote.protocol import Ping
 from cc_remote.wrapper import claude_goal, claude_index, history_store
 from cc_remote.wrapper.claude_goal import read_claude_goal
-from cc_remote.wrapper.history_store import HistoryIndexStore
+from cc_remote.wrapper.history_store import HistoryIndexStore, HistorySourceFingerprint
+from tests.test_history_store import _page
 from tests.test_multisession import _mk_ctx, _mk_machine
 
 CHUNK = 4096
@@ -192,4 +194,108 @@ def test_a_digest_that_outgrew_the_threshold_is_saved_before_it_is_compared(
 
     assert index is not None
     assert (index.indexed_size, index.leaf) == (grown, "u030")
+
+
+def _linked_rows(first, stop):
+    return "".join(json.dumps({
+        "type": "user", "uuid": f"u{number:03}", "parentUuid": f"u{number - 1:03}",
+        "message": {"role": "user", "content": "x" * 900},
+    }) + "\n" for number in range(first, stop))
+
+
+def _visible(_row):
+    return True
+
+
+def _read(store, path):
+    return store.get_claude_compact_index(
+        str(path), snapshot_size=None, max_record_bytes=1 << 20, max_entries=1000,
+        visible_user=_visible)
+
+
+def _reparent_behind_an_append(path, number, appended):
+    text = path.read_text()
+    changed = text.replace(
+        f'"uuid": "u{number:03}", "parentUuid": "u{number - 1:03}"',
+        f'"uuid": "u{number:03}", "parentUuid": "u{number - 2:03}"')
+    assert changed != text
+    path.write_text(changed + appended)
+
+
+def _verification(store):
+    with sqlite3.connect(store.path) as connection:
+        return connection.execute(
+            "SELECT prefix_turn, prefix_pending, indexed_size FROM claude_compact_sources"
+        ).fetchone()
+
+
+@pytest.fixture
+def chunked_session(tmp_path, small_chunks, monkeypatch):
+    """A transcript above the chunk threshold, indexed once."""
+    monkeypatch.setattr(history_store, "_FINGERPRINT_SAMPLE_BYTES", 256)
+    path = tmp_path / "s.jsonl"
+    path.write_text(_linked_rows(1, 61))
+    store = HistoryIndexStore(tmp_path / "index")
+    _read(store, path)
+    return store, path
+
+
+def test_a_failed_deferred_check_drops_the_pages_built_on_it(chunked_session):
+    store, path = chunked_session
+    # Turn 0 rechecks the first and last chunks, so row 30 is left for later.
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    assert _read(store, path).rows["u030"][2] == "u029"
+    source = HistorySourceFingerprint.capture(path)
+    assert store.put_page("sid", "claude", source, before=None, limit=4, page=_page("stale"))
+
+    # Cached page reads alone have to finish the check.
+    for _ in range(20):
+        if store.get_page("sid", "claude", source, before=None, limit=4) is None:
+            break
+
+    assert store.get_page("sid", "claude", source, before=None, limit=4) is None
+    assert store.get_turn_detail("sid", "claude", source, "stale") is None
+    assert store.projection_generation == 1
+    # A build that began before the check failed must not put the page back.
+    assert not store.put_page("sid", "claude", source, before=None, limit=4, page=_page("stale"))
+    assert store.get_page("sid", "claude", source, before=None, limit=4) is None
+    assert _read(store, path).rows["u030"][2] == "u028"
+
+
+@pytest.mark.parametrize("edited", range(5, 56, 3))
+def test_growth_cannot_leave_an_old_chunk_unchecked(chunked_session, edited):
+    store, path = chunked_session
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE claude_compact_sources SET prefix_turn=28")
+    before = path.stat().st_size // CHUNK
+    _reparent_behind_an_append(path, edited, _linked_rows(61, 66))
+    published = path.stat().st_size // CHUNK
+    assert published > before
+
+    index = _read(store, path)
+    for _ in range(published):
+        index = _read(store, path)
+
+    assert index.rows[f"u{edited:03}"][2] == f"u{edited - 2:03}"
+
+
+def test_overlapping_checks_of_one_chunk_count_once(chunked_session, monkeypatch):
+    store, path = chunked_session
+    with path.open("a") as out:
+        out.write(_linked_rows(61, 62))
+    _read(store, path)
+    turn, pending, _ = _verification(store)
+    assert pending > 1
+    original = history_store.verify_chunk
+
+    def overlapped(*args):
+        # A second reader checks the same chunk before this one records it.
+        monkeypatch.setattr(history_store, "verify_chunk", original)
+        store._verify_pending_prefix(str(path))
+        return original(*args)
+
+    monkeypatch.setattr(history_store, "verify_chunk", overlapped)
+    store._verify_pending_prefix(str(path))
+
+    assert _verification(store)[:2] == (turn + 1, pending - 1)
 

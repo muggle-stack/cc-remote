@@ -31,6 +31,7 @@ from cc_remote.wrapper.claude_index import (
     unverified_chunks,
     verify_chunk,
     verify_prefix,
+    whole_chunks,
 )
 
 from cc_remote.attachments import (
@@ -1617,6 +1618,11 @@ class HistoryIndexStore:
         self._compact_memory: OrderedDict[tuple, tuple] = OrderedDict()
         self._compact_memory_bytes = 0
         self._compact_memory_lock = RLock()
+        # Source versions whose bytes failed a deferred check. A build that
+        # started earlier still carries the token, so it must not be saved.
+        self._rejected_tokens: set[str] = set()
+        # Pages held outside this store compare this to notice a failed check.
+        self.projection_generation = 0
         # One SHA-256 continuation per source, never transcript bytes.
         self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
         self._ensure_schema()
@@ -2169,7 +2175,7 @@ class HistoryIndexStore:
         """Check one more chunk of a prefix that a change left partly unverified.
 
         Runs ahead of every cache, so unchanged reads finish the job. A mismatch
-        drops the digest and the cached graphs, forcing a rebuild.
+        drops the digest and everything derived from the file, forcing a rebuild.
         """
         resolved = os.path.realpath(source_path)
         try:
@@ -2187,18 +2193,32 @@ class HistoryIndexStore:
                     return  # A replaced or shortened file is rebuilt by the reader.
                 intact = verify_chunk(source, state["indexed_size"], state["prefix_digest"],
                                       state["prefix_turn"])
+            if not intact:
+                # Pages keep the unchanged file's token, so they have to go too.
+                self._rejected_tokens.add(
+                    HistorySourceFingerprint.capture(resolved).token)
             with self._connect() as connection:
-                connection.execute(
-                    "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
-                    "prefix_pending=MAX(prefix_pending-1, 0) "
-                    "WHERE source_path=? AND prefix_digest=?" if intact else
-                    "UPDATE claude_compact_sources SET prefix_digest='' "
-                    "WHERE source_path=? AND prefix_digest=?",
-                    (resolved, state["prefix_digest"]),
-                )
+                if intact:
+                    # Readers that checked the same chunk count it only once.
+                    connection.execute(
+                        "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
+                        "prefix_pending=MAX(prefix_pending-1, 0) "
+                        "WHERE source_path=? AND prefix_digest=? AND prefix_turn=?",
+                        (resolved, state["prefix_digest"], state["prefix_turn"]),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE claude_compact_sources SET prefix_digest='', "
+                        "prefix_pending=0 WHERE source_path=? AND prefix_digest=?",
+                        (resolved, state["prefix_digest"]),
+                    )
+                    for table in ("history_pages", "history_turn_details"):
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE source_path=?", (resolved,))
         except (OSError, sqlite3.Error):
             return  # Still pending: the next read retries.
         if not intact:
+            self.projection_generation += 1
             with self._compact_memory_lock:
                 self._compact_memory.clear()
                 self._compact_memory_bytes = 0
@@ -2730,6 +2750,14 @@ class HistoryIndexStore:
                     (resolved, device, inode, indexed_size, head, tail,
                      checksum, stat.st_ctime_ns, int(linear), snapshot_floor, record_count, now),
                 )
+                if not rebuild and current is not None and current["prefix_pending"]:
+                    # The rotation counts chunks of the published size, so an
+                    # unfinished one starts a full cycle over the new count.
+                    connection.execute(
+                        "UPDATE claude_compact_sources SET prefix_pending=? "
+                        "WHERE source_path=?",
+                        (whole_chunks(checksum, indexed_size), resolved),
+                    )
                 # A partial writer row or a record above the configured cap
                 # leaves a useful resumable prefix in SQLite, but that prefix
                 # is not an authoritative view of this snapshot. In
@@ -2770,6 +2798,7 @@ class HistoryIndexStore:
         limit: int,
         summary_only: bool = False,
     ) -> MaterializedHistoryPage | None:
+        self._verify_pending_prefix(source.path)
         parameters = (
             session_id, engine, source.token,
             self._page_cursor(engine, before), int(limit),
@@ -2912,6 +2941,8 @@ class HistoryIndexStore:
             tuple[dict[str, Any], ...] | list[dict[str, Any]] | None
         ) = None,
     ) -> bool:
+        if source.token in self._rejected_tokens:
+            return False
         payload = json.dumps(
             page.as_payload(), ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")
@@ -3035,6 +3066,8 @@ class HistoryIndexStore:
         per-turn expansion rows, however, are derived from the coherent source
         snapshot before any transport-only compaction.
         """
+        if source.token in self._rejected_tokens:
+            return
         details = self._prepare_turn_details(events)
         now = time.time()
         with self._connect() as connection:
@@ -3086,6 +3119,7 @@ class HistoryIndexStore:
         can append background replies to an already completed turn, so its
         first detail page can require an exact source match.
         """
+        self._verify_pending_prefix(source.path)
         now = time.time()
         source_token = source.token
         with self._connect() as connection:

@@ -267,9 +267,14 @@ def verify_prefix(source: BinaryIO, size: int, stored: str, turn: int):
     return ChunkedDigest(saved[:full], tail, rest)
 
 
+def whole_chunks(stored: str, size: int) -> int:
+    """Whole chunks a rotation must cover to see all of a chunked prefix."""
+    return size // PREFIX_CHUNK if stored.startswith(_CHUNKED) else 0
+
+
 def unverified_chunks(stored: str, size: int) -> int:
     """Whole chunks still unchecked after one ``verify_prefix`` of ``stored``."""
-    return max(size // PREFIX_CHUNK - 1, 0) if stored.startswith(_CHUNKED) else 0
+    return max(whole_chunks(stored, size) - 1, 0)
 
 
 def verify_chunk(source: BinaryIO, size: int, stored: str, turn: int) -> bool:
