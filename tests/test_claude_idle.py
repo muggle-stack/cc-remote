@@ -19,7 +19,7 @@ from cc_remote.protocol import (
     EMPTY_VIEW_SID, Delta, Hello, Ping, Pong, Query, SwitchSession, ToolUse, deserialize, serialize,
 )
 from cc_remote.session_messages import reference
-from cc_remote.wrapper import claude_idle, claude_service
+from cc_remote.wrapper import claude_idle, claude_service, idle_observation
 from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.session_messages import SessionMessages
@@ -50,7 +50,7 @@ def _idle(machine, sid="a"):
 @pytest.fixture
 def now(monkeypatch):
     clock = [1000]
-    monkeypatch.setattr(claude_idle, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(idle_observation, "monotonic", lambda: clock[0])
     return clock
 
 
@@ -85,7 +85,7 @@ async def test_views_are_additive_and_never_retarget_pong_or_protect_cached_curs
     observer.observe_command(machine, Hello(role="client", client_id="pc", sid="a", cursors={"c": 5}))
     observer.observe_command(machine, SwitchSession(session_id="b", client_id="phone"))
     assert (await observer.sample(machine))["blocked"] == {"viewed": 2}
-    assert c.claude_idle.since == 1000
+    assert c.idle_clock.since == 1000
     now[0] += 80
     async with b.emit_lock:
         await machine._dispatch_incoming_command(Ping(n=7, sid="tmp-a"))
@@ -95,14 +95,14 @@ async def test_views_are_additive_and_never_retarget_pong_or_protect_cached_curs
     assert a.seq == b.seq == 0
     now[0] += 20
     assert (await observer.sample(machine))["blocked"] == {"viewed": 1}
-    assert b.claude_idle.since == now[0]
+    assert b.idle_clock.since == now[0]
     assert machine._focused_ctx() is b and not machine._session_can_evict("b", b)
     now[0] += 71
     assert (await observer.sample(machine))["blocked"] == {}
-    assert a.claude_idle.since == now[0]
+    assert a.idle_clock.since == now[0]
     observer.observe_command(machine, Ping(n=8))
     assert (await observer.sample(machine))["blocked"] == {"unknown_view": 3}
-    assert a.claude_idle.since is b.claude_idle.since is c.claude_idle.since is None
+    assert a.idle_clock.since is b.idle_clock.since is c.idle_clock.since is None
 
 
 @pytest.mark.asyncio
@@ -113,7 +113,7 @@ async def test_empty_tab_does_not_extend_or_cancel_another_clients_lease(now):
     observer = machine._claude_idle
     empty = Hello(role="client", client_id="empty", sid=EMPTY_VIEW_SID, cursors={"a": 1})
     observer.observe_command(machine, deserialize(serialize(empty)))
-    assert ctx.claude_idle.viewed_until == 1090
+    assert ctx.idle_clock.viewed_until == 1090
     for elapsed in range(0, 3721, 20):
         now[0] = 1000 + elapsed
         observer.observe_command(machine, Ping(n=elapsed, sid=EMPTY_VIEW_SID))
@@ -139,7 +139,7 @@ async def test_empty_tab_does_not_extend_or_cancel_another_clients_lease(now):
     assert [(msg.type, msg.sid, msg.seq) for msg in transport.sent] == [("pong", "a", None)]
     now[0] += 1
     assert (await observer.sample(machine))["observing"] == {"direct": 1}
-    assert ctx.claude_idle.since == now[0]
+    assert ctx.idle_clock.since == now[0]
 
 
 @pytest.mark.asyncio
@@ -156,7 +156,7 @@ async def test_cold_switch_starts_view_lease_when_session_becomes_resident(now, 
     await machine._dispatch_incoming_command(SwitchSession(session_id=sid, client_id="phone"))
     await machine._command_scheduler.drain()
     assert machine.focused_sid == sid
-    assert machine.sessions[sid].claude_idle.viewed_until == now[0] + 90
+    assert machine.sessions[sid].idle_clock.viewed_until == now[0] + 90
     assert (await machine._claude_idle.sample(machine))["blocked"] == {"viewed": 1}
     now[0] += 90
     assert (await machine._claude_idle.sample(machine))["observing"] == {"direct": 1}
@@ -170,24 +170,24 @@ async def test_gaps_user_activity_and_client_replacement_reset_clock(now):
     await observer.sample(machine)
     now[0] += 3600
     assert not (await observer.sample(machine))["candidates"]["balanced"]
-    assert ctx.claude_idle.since == now[0]
+    assert ctx.idle_clock.since == now[0]
     await machine._set_state(ctx, "running")
     await machine._set_state(ctx, "idle")
-    assert ctx.claude_idle.since is None
+    assert ctx.idle_clock.since is None
     await observer.sample(machine)
     now[0] += 60
     ctx.sdk.client = object()
     await observer.sample(machine)
-    assert ctx.claude_idle.since == now[0]
+    assert ctx.idle_clock.since == now[0]
     now[0] += 60
     client = ctx.sdk.client
     ctx.sdk.client = None
     ctx.sdk.client = client
     await observer.sample(machine)
-    assert ctx.claude_idle.since == now[0]
+    assert ctx.idle_clock.since == now[0]
     transport.connected = False
     assert (await observer.sample(machine))["blocked"] == {"disconnected": 1}
-    assert ctx.claude_idle.since is None
+    assert ctx.idle_clock.since is None
 
 
 @pytest.mark.asyncio
@@ -217,7 +217,7 @@ async def test_reasons_exclude_busy_unresumable_and_non_owned_workers():
         "question": 1, "queued": 1, "background": 2, "goal": 1, "sdk_busy": 3,
         "other_owner": 3, "not_resumable": 1, "active": 1, "ownership": 2, "operation": 1,
     }
-    assert all(ctx.claude_idle.since is None for ctx in machine.sessions.values())
+    assert all(ctx.idle_clock.since is None for ctx in machine.sessions.values())
 
 
 @pytest.mark.asyncio
@@ -275,12 +275,12 @@ async def test_service_probed_once_without_lease_and_late_input_invalidates_samp
     sample = await observer.sample(machine)
     probe.assert_awaited_once_with("/fake", activity_only=True)
     assert sample["blocked"] == {"service_unconfirmed": 6, "changed": 2}
-    assert direct.claude_idle.since is None
-    assert machine.sessions["quiet"].claude_idle.since == now[0]
+    assert direct.idle_clock.since is None
+    assert machine.sessions["quiet"].idle_clock.since == now[0]
     probe.side_effect = ConnectionError()
     assert (await observer.sample(machine))["blocked"] == {"service_unconfirmed": 8}
-    assert machine.sessions["quiet"].claude_idle.since is None
-    assert machine.sessions["direct"].claude_idle.since == now[0]
+    assert machine.sessions["quiet"].idle_clock.since is None
+    assert machine.sessions["direct"].idle_clock.since == now[0]
 
 
 # Stand in for the model CLI only. Run the pinned SDK, pipes, pump, service RPCs

@@ -72,11 +72,50 @@ session IDs, paths or content are included in the aggregate log.
 
 Sampling is approximate. An inactive tab may suspend its heartbeats and a
 short operation may occur between observations. Never use logged counts to
-authorize a close. The only idle close and resume exercise is in
+authorize a close. The Claude close and resume exercise is in
 `tests/test_claude_idle.py`, using temporary CLI processes and a private
 socket with the pinned Claude SDK. It keeps the resident context and replay
 ring, verifies process exit, resumes with the original ID and working
 directory, and checks delivery from the previous cursor without model calls.
+
+## Codex idle observation
+
+The same local sample includes `codex_idle`. It measures shared app-server
+**subscriptions** held by the Wrapper for regular Code sessions. All profiles
+keep `observe_only` true. The two windows, 90-second view leases and
+interruption rules are shared with Claude. One idle hour contributes to both
+`candidates.low_memory.shared` and `candidates.balanced.shared`.
+
+A subscription enters `observing.shared` only when the bound account, thread,
+working directory, native idle status and rollout agree. Work, side chats,
+private stdio handles and uncertain proxy generations stay outside the pool.
+An interactive owner, competing private process, approval, turn, background
+job, pending delivery, unread completion, unresolved goal or queued input
+blocks observation. A local-only app-server holding the rollout is recognized
+only by the bound process ID **and** start time. This check never grants
+write access or changes ownership records.
+
+The observer uses existing ownership, async task and native subagent snapshots
+up to 30 seconds old. When the scheduler cannot admit an agent scan, retain
+the last check for the same account and thread without extending its lifetime.
+Retry at the next regular poll, even during the 15-second idle backoff. A gap
+over 30 seconds restarts the clock even if polling recovers before sampling.
+A read failure or an incomplete inventory invalidates the check immediately.
+
+The aggregate counts distinguish stale checks (`agent_scan_stale`), a partial
+read (`agent_scan_incomplete`), too many children (`agent_catalog_limit`) and
+a missing rollout (`agent_file_missing`). A missing file still blocks its
+parent even when the child has been archived. It does not create a new task.
+A worker checks persisted turn leases, message state and native SQLite metadata
+per account. Missing or incompatible `goals_1.sqlite` or `queue_1.sqlite`
+blocks that account as `metadata_unavailable`. Sampling adds no app-server
+RPC, transcript scan or tool call. Logs omit IDs, paths and content.
+
+A second subscriber can keep a thread loaded after the Wrapper disconnects.
+Even the last disconnect may take time to unload the thread. A candidate
+count therefore says nothing conclusive about native process exit, freed
+memory or wake latency. Keep existing capacity eviction separate. No timer
+disconnects a proxy, evicts a session or restarts the shared server.
 
 ## Resource profiles
 

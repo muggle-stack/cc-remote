@@ -1,4 +1,4 @@
-"""Per-device cache targets and observation-only Claude idle thresholds."""
+"""Per-device cache targets and observation-only idle thresholds."""
 from __future__ import annotations
 
 import os

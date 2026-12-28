@@ -582,6 +582,7 @@ async def test_unopened_agent_skips_tool_bodies_and_defers_idle_scans(tmp_path, 
     monkeypatch.setattr(activity, "_catalog", record)
     await machine._refresh_codex_background_processes()
     await machine._refresh_codex_background_processes(periodic=True)
+    assert ctx.codex_agents_checked is not None
     assert len(scans) == 1 and not ctx.codex_background_processes
     assert machine._history_scheduler.snapshot()["codex_reads"] == 1
     append(child, task("next"))
@@ -593,9 +594,11 @@ async def test_unopened_agent_skips_tool_bodies_and_defers_idle_scans(tmp_path, 
         assert kwargs == {"background": True, "wait": False}
         raise HistoryReadDeferred
 
+    checked = ctx.codex_agents_checked
     monkeypatch.setattr(machine._history_scheduler, "run", saturated)
     await machine._refresh_codex_background_processes()
     assert "codex-agent:child" in ctx.codex_background_processes
+    assert ctx.codex_agents_checked == checked
 
 
 def test_snapshot_reports_progress_before_unlocking(tmp_path, monkeypatch):
@@ -607,5 +610,22 @@ def test_snapshot_reports_progress_before_unlocking(tmp_path, monkeypatch):
     partial = reader.read_with_progress(tmp_path, {"parent"})
     monkeypatch.setattr(module, "_READ_BUDGET", 1024 * 1024)
     complete = reader.read_with_progress(tmp_path, {"parent"})
-    assert partial == ({"parent": []}, False)
-    assert complete == ({"parent": []}, True)
+    assert partial == ({"parent": []}, False, {"parent": "agent_scan_incomplete"})
+    assert complete == ({"parent": []}, True, {"parent": None})
+
+
+def test_incomplete_native_catalog_only_blocks_affected_parent(tmp_path, monkeypatch):
+    from cc_remote.wrapper import codex_agent_activity as module
+    catalog(tmp_path, "parent")
+    catalog(tmp_path, "sibling")
+    child = catalog(tmp_path, "child", "parent", rows=[boundary("child"), task("own"), terminal("own")])
+    reader = CodexAgentActivity()
+    parents = {"parent", "sibling"}
+    monkeypatch.setattr(module, "_MAX_CHILDREN", 0)
+    assert reader.read_with_progress(tmp_path, parents)[2] == {
+        "sibling": None, "parent": "agent_catalog_limit"}
+    monkeypatch.setattr(module, "_MAX_CHILDREN", 512)
+    assert reader.read_with_progress(tmp_path, parents)[2] == dict.fromkeys(parents)
+    child.unlink()
+    assert reader.read_with_progress(tmp_path, parents)[2] == {
+        "sibling": None, "parent": "agent_file_missing"}

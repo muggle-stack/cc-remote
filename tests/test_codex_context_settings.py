@@ -370,15 +370,16 @@ async def test_unconfirmed_context_is_not_reloaded_at_each_turn_boundary(
     catalog, capacity, reconnect_fails,
 ):
     from cc_remote.wrapper.machine import WrapperMachine
+    from cc_remote.wrapper.ringbuffer import RingBuffer
+    from cc_remote.wrapper.session_ctx import SessionContext
 
     settings, handle = NativeContextSettings(), handle_for(catalog)
     handle.context_settings = settings
     if reconnect_fails:
         handle.force_reconnect.side_effect = RuntimeError("connection lost")
-    ctx = SimpleNamespace(
-        sdk=handle, engine="codex", session_id="one", space="code", btw=False,
-        state="running", query_lock=asyncio.Lock(), queued_query_wakeup=asyncio.Event(),
-        auto_compact_apply_task=None,
+    ctx = SessionContext(
+        sdk=handle, engine="codex", session_id="one", state="running",
+        cwd="/tmp", buffer=RingBuffer(100, 1024 * 1024),
     )
     machine = SimpleNamespace(_emit=AsyncMock(), _is_resident_context=lambda _ctx: True)
     machine._publish_codex_context = lambda ctx: WrapperMachine._publish_codex_context(machine, ctx)
