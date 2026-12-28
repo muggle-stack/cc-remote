@@ -347,6 +347,11 @@ def test_startup_leaves_a_huge_session_for_its_viewer(size, resumed, tmp_path, m
         spawn = AsyncMock(return_value=None)
         monkeypatch.setattr(machine, "_spawn", spawn)
         await machine.run()
-        assert spawn.await_args.kwargs["resume_id"] == (native if resumed else None)
+        if resumed:
+            assert spawn.await_args.kwargs["resume_id"] == native
+        else:
+            # Nothing stands in for it: no slot taken, nothing left behind.
+            spawn.assert_not_awaited()
+            assert machine.focused_sid is None
 
     asyncio.run(go())

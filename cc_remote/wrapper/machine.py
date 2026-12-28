@@ -9904,25 +9904,30 @@ class WrapperMachine:
                             and candidate.space == "code"
                             and candidate.claude_profile_id == self._claude_profile().id
                             and candidate.cwd == os.path.realpath(self.cfg.cc_cwd)), None)
+            deferred = False
             if (
                 ctx is None
                 and len(self.sessions) < self.cfg.max_concurrent_sessions
                 and self._claude_profile_migration_ok
             ):
-                resume_id = bootstrap_native_sid
-                if (resume_id and configured_bootstrap_sid is None
+                if (bootstrap_native_sid and configured_bootstrap_sid is None
                         and await asyncio.to_thread(
-                            self._claude_transcript_is_huge, bootstrap_profile_id, resume_id)):
+                            self._claude_transcript_is_huge, bootstrap_profile_id,
+                            bootstrap_native_sid)):
                     # Loading it takes a minute and nothing is served meanwhile;
-                    # whoever opens it resumes it.
-                    log.info("large session left for its viewer to resume", session_id=resume_id)
-                    resume_id = None
-                ctx = await self._spawn(
-                    resume_id=resume_id,
-                    cwd=self.cfg.cc_cwd,
-                    bootstrap=True,
-                    claude_profile_id=bootstrap_profile_id,
-                )
+                    # whoever opens it resumes it. A blank session in its place
+                    # would hold a resident slot and, with the Claude service,
+                    # survive restarts and pile up.
+                    log.info("large session left for its viewer to resume",
+                             session_id=bootstrap_native_sid)
+                    deferred = True
+                else:
+                    ctx = await self._spawn(
+                        resume_id=bootstrap_native_sid,
+                        cwd=self.cfg.cc_cwd,
+                        bootstrap=True,
+                        claude_profile_id=bootstrap_profile_id,
+                    )
             elif ctx is None and self.sessions:
                 ctx = next(iter(self.sessions.values()))
                 log.info(
@@ -9939,7 +9944,8 @@ class WrapperMachine:
                 # when still disconnected this remains a harmless best-effort send.
                 await self._on_transport_connected()
             else:
-                log.warning("Claude bootstrap unavailable; continuing with empty pool")
+                if not deferred:
+                    log.warning("Claude bootstrap unavailable; continuing with empty pool")
                 await self._on_transport_connected()
 
             self._watch_task = asyncio.create_task(self._watch_loop())
