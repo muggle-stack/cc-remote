@@ -115,10 +115,22 @@ def _pending_metadata(presentation, messages, leases, bindings):
     return blocked
 
 
+def uncontested(machine, ctx, watch, server):
+    # A local-only listener may look private to the process scanner. Only
+    # exclude the bound server's exact PID and start time from this check.
+    # Never modify the writer checks used by actual commands.
+    if (isinstance(server, ProcessIdentity)
+            and watch.get("private_holders") == {server}):
+        watch = dict(watch, private_holders=set())
+    return machine._shared_chat_uncontested(ctx, watch)
+
+
 class CodexIdleObserver(IdleObserver):
     engine = "codex"
 
-    def binding(self, machine, sid, ctx, now):
+    def binding(self, machine, sid, ctx, now, *, guarded=False):
+        if ctx.codex_sleep is not None:
+            return "resubscribe_required"
         if ctx.work_id or not machine._codex_shared_live(ctx):
             return "other_owner"
         sdk = ctx.sdk
@@ -131,9 +143,10 @@ class CodexIdleObserver(IdleObserver):
                 or (ctx.codex_spontaneous_task and not ctx.codex_spontaneous_task.done())
                 or ctx.codex_turn_start_reconciling or ctx.codex_deferred_turn_start_id):
             return "active"
-        if (not machine._session_idle(sid, ctx) or ctx.codex_account_handoff
+        if (not machine._session_idle(sid, ctx, query_owned=guarded) or ctx.codex_account_handoff
                 or ctx.steer_lock.locked() or ctx.launch_lock.locked() or ctx.emit_lock.locked()
-                or ctx.codex_status_lock.locked() or ctx.codex_daemon_generation_lock.locked()
+                or ctx.codex_status_lock.locked()
+                or (not guarded and ctx.codex_daemon_generation_lock.locked())
                 or ctx.permission_profile_lock.locked() or ctx.codex_uncertain_steer
                 or ctx.codex_steer_attachment_dirs or not ctx.codex_steer_gate.is_set()):
             return "operation"
@@ -145,13 +158,7 @@ class CodexIdleObserver(IdleObserver):
         except (RuntimeError, ValueError):
             return "unverified"
         watch = machine._watch.get(sid)
-        # A local-only listener may look private to the process scanner.
-        # Only exclude our own PID + start time, never a socket path or PID alone.
-        # This copy must not affect the writer checks used by actual commands.
         server = sdk.bound_daemon_identity
-        if (watch and isinstance(server, ProcessIdentity)
-                and watch.get("private_holders") == {server}):
-            watch = dict(watch, private_holders=set())
         if (not watch or not watch.get("file_available") or not watch.get("path")
                 or watch.get("partial") or not watch.get("scan_complete")
                 or not _fresh(watch.get("idle_checked_at"), now)
@@ -159,7 +166,7 @@ class CodexIdleObserver(IdleObserver):
                 or watch.get("codex_profile_id") != profile.id
                 or ctx.needs_reload or ctx.write_state != "writable" or ctx.terminal_attached
                 or watch.get("holders") or watch.get("external") or watch.get("pending_wrapper_turns")
-                or not machine._shared_chat_uncontested(ctx, watch)):
+                or not uncontested(machine, ctx, watch, server)):
             return "ownership"
         if (ctx.codex_background_scope != (str(profile.home), ctx.session_id)
                 or ctx.codex_background_processes is None):

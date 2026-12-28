@@ -5673,6 +5673,8 @@ class WrapperMachine:
             return False
         if await self._refresh_btw_availability(ctx):
             return False
+        if ctx.codex_sleep is not None:
+            return await ctx.codex_sleep.resume(self, ctx)
         if self._codex_shared_live(ctx) and not force:
             return True
         route_sid = self._ctx_wire_sid(ctx) or ""
@@ -5914,7 +5916,7 @@ class WrapperMachine:
         self, ctx: SessionContext, session_id: str,
     ) -> bool:
         """Reattach only a three-way confirmed Remote-owned daemon turn."""
-        if not self._codex_shared_affinity(ctx):
+        if ctx.codex_sleep is not None or not self._codex_shared_affinity(ctx):
             return False
         try:
             lease = self._codex_turn_leases.get(session_id)
@@ -6518,6 +6520,7 @@ class WrapperMachine:
         *,
         reason: str,
         force: bool = False,
+        passive: bool = False,
     ) -> bool:
         """Cross an intentional restart only between native Codex turns."""
         if not self._codex_shared_affinity(ctx):
@@ -6551,6 +6554,14 @@ class WrapperMachine:
             native_generation_changed = bool(
                 shared_live and not native_generation_current
             )
+            if ctx.codex_sleep is not None:
+                # Status polling can use the unsubscribed proxy, but must not
+                # load a thread. A writer always needs a fresh subscription.
+                if passive:
+                    return bool(shared_live and native_generation_current and (
+                        state is None or (state.phase == "ready" and ctx.codex_daemon_epoch == state.epoch)
+                    ))
+                force = True
             if native_generation_changed:
                 # The official updater can replace only its app-server child
                 # while leaving both the updater and this per-client proxy
@@ -7363,7 +7374,11 @@ class WrapperMachine:
                             lambda: asyncio.to_thread(reader.read_with_progress, home, parents),
                             background=True, wait=False)
                         if caught_up and not any(agents.values()):
-                            self._codex_agent_idle[home] = (parents, time.monotonic() + 15)
+                            # Only residents receiving this snapshot get a new
+                            # timestamp. A targeted check must not postpone a
+                            # sibling's next regular scan.
+                            if len(residents) == len(account_residents):
+                                self._codex_agent_idle[home] = (parents, time.monotonic() + 15)
                         else:
                             self._codex_agent_idle.pop(home, None)
                 except HistoryReadBusy:
@@ -13730,7 +13745,7 @@ class WrapperMachine:
 
     def _shared_chat_ready(self, ctx: SessionContext, watch: dict) -> bool:
         """A display hint only. Mutations always need a complete owner scan."""
-        return (self._shared_chat_uncontested(ctx, watch)
+        return (ctx.codex_sleep is None and self._shared_chat_uncontested(ctx, watch)
                 and getattr(ctx.sdk, "shared_input_ready", False) is True)
 
     def _is_external(self, sid: str) -> bool:
@@ -21329,7 +21344,7 @@ class WrapperMachine:
                 msg_id=cmd.msg_id))
         is_codex_shared = self._codex_shared_affinity(ctx)
         if (
-            is_codex_shared
+            (is_codex_shared or ctx.codex_sleep is not None)
             and not await self._ensure_codex_daemon_generation(
                 ctx, reason="query preflight")
         ):
@@ -25210,7 +25225,7 @@ class WrapperMachine:
                 ctx.state == "idle"
                 and self._codex_shared_affinity(ctx)
                 and not await self._ensure_codex_daemon_generation(
-                    ctx, reason="status preflight")
+                    ctx, reason="status preflight", passive=True)
             ):
                 error = Error(
                     code=ERR_NOT_RUNNING,
@@ -27963,6 +27978,9 @@ class WrapperMachine:
             # cannot become a second writer. launch_lock also makes an immediate
             # interrupt wait until the authoritative automatic turn id is known.
             async with ctx.launch_lock:
+                if (ctx.codex_sleep is not None and not await self._ensure_codex_daemon_generation(
+                        ctx, reason="set goal after idle")):
+                    return await self._emit_goal_error(ctx, cmd, "Codex 会话未能安全唤醒，未设置 Goal")
                 if (ctx.state == "running" and ctx.codex_spontaneous_turn_id is not None
                         and getattr(cmd, "objective", None) is None
                         and getattr(cmd, "token_budget", None) is None
@@ -28101,6 +28119,11 @@ class WrapperMachine:
             return error
         try:
             async with ctx.launch_lock:
+                sleep = ctx.codex_sleep
+                if (sleep is not None and not await self._ensure_codex_daemon_generation(
+                        ctx, reason="clear goal after idle")):
+                    message = await sleep.clear_goal_error(self, ctx)
+                    return await self._emit_goal_error(ctx, cmd, message)
                 await ctx.sdk.clear_goal()
             ctx.codex_goal_mutation = None
             # Clearing the condition does not necessarily stop the already-live
@@ -40383,6 +40406,8 @@ class WrapperMachine:
 
     def _session_idle(self, key: str, ctx: SessionContext, *, query_owned: bool = False) -> bool:
         """No turn, queued input, question or background work holds the subprocess."""
+        if ctx.codex_sleep is not None and ctx.codex_daemon_generation_lock.locked():
+            return False
         if ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None:
             return False
         if ctx.btw:

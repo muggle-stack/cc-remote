@@ -119,6 +119,9 @@ the last check for the same account and thread without extending its lifetime.
 Retry at the next regular poll, even during the 15-second idle backoff. A gap
 over 30 seconds restarts the clock even if polling recovers before sampling.
 A read failure or an incomplete inventory invalidates the check immediately.
+A check for selected sessions may read the whole account but updates only
+those sessions. Only a scan covering all residents can extend the account's
+15-second backoff.
 
 The aggregate counts distinguish stale checks (`agent_scan_stale`), a partial
 read (`agent_scan_incomplete`), too many children (`agent_catalog_limit`) and
@@ -134,6 +137,38 @@ Even the last disconnect may take time to unload the thread. A candidate
 count therefore says nothing conclusive about native process exit, freed
 memory or wake latency. Keep existing capacity eviction separate. No timer
 disconnects a proxy, evicts a session or restarts the shared server.
+
+### Isolated Codex unsubscribe and resume exercise
+
+Only tests initiate `codex_sleep.try_sleep`. High performance has no idle
+window. Tests advance the observation clock by 15 minutes for low memory or
+60 minutes for balanced mode. No profile enables automatic unsubscribe.
+
+After a verified window, the exercise refreshes tasks, subagents, ownership,
+native turn status and pending work. It rechecks the resident, account, rollout
+and activity under the query and daemon generation locks. It then calls
+`thread/unsubscribe` for this proxy only. The Wrapper keeps the status socket,
+session, sequence and replay ring. A successful receipt confirms removal of
+one subscription. Check `thread/loaded/list` separately to verify unloading.
+
+Before the RPC leaves the Wrapper, the session is marked as requiring a new
+subscription. A timeout or cancellation keeps this requirement in place.
+Browsing history or checking status does not resume the thread. The next
+prompt replaces the proxy and must receive an idle bind for the original
+thread. The Wrapper verifies ownership, account and working directory before
+allowing the ordinary send path to proceed. A failed bind rejects the prompt
+without submitting it. The resume operation never retries user input.
+If opening the replacement proxy failed after closing the old one, a later
+explicit retry can still recognize the original server holding the rollout.
+This exception requires a fresh match of both PID and process start time
+from the account's daemon manager and no additional private holder.
+
+If the resident or account changes during the bind, or verification is
+cancelled, the failed attempt closes only the proxy it opened. It checks
+both the process object and the connection generation before cleanup.
+An unfinished Goal still blocks a remote clear. On failure, the Wrapper
+rechecks the same session's metadata before suggesting the original Codex
+client. A queue entry or missing metadata alone cannot produce this hint.
 
 ## Resource profiles
 

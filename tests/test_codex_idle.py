@@ -1,4 +1,5 @@
-"""Codex idle observation must be a passive subscriber, including across accounts."""
+"""Passive Codex observation and explicitly initiated subscription transitions."""
+import asyncio
 from contextlib import closing
 import json
 from pathlib import Path
@@ -9,12 +10,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cc_remote.protocol import (
-    Delta, EMPTY_VIEW_SID, ForkSession, ForkSessionWorktree, GetHistory, Ping,
-    ReorderQueuedQueries, SetCodexContext, StartReview, StopBackgroundAgent,
+    ClearGoal, Delta, EMPTY_VIEW_SID, ForkSession, ForkSessionWorktree, GetHistory, GetStatus,
+    Ping, Query, ReorderQueuedQueries, SetCodexContext, SetGoal, StartReview, StopBackgroundAgent,
 )
 from cc_remote.session_messages import reference
 from cc_remote.wrapper import idle_observation
 from cc_remote.wrapper.codex_handle import CodexHandle
+from cc_remote.wrapper.codex_sleep import try_sleep
 from cc_remote.wrapper.command_router import COMMAND_HANDLER_NAMES
 from cc_remote.wrapper.process_scan import ProcessIdentity
 from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
@@ -48,6 +50,7 @@ def _resident(machine, native, account="primary"):
     sdk.bound_codex_home = str(home)
     sdk._daemon_process_identity = ProcessIdentity(42, 99)
     sdk._using_daemon_proxy = True
+    sdk._daemon_proxy_established = True
     sdk.proc = SimpleNamespace(returncode=None)
     sdk._reader = SimpleNamespace(done=lambda: False)
     sdk._initial_idle = True
@@ -372,3 +375,483 @@ async def test_interactive_command_resets_only_the_target_clock(observed, model,
 
 async def test_observed_commands_are_real_router_names():
     assert idle_observation._ACTIVITY_COMMANDS <= COMMAND_HANDLER_NAMES.keys()
+
+
+@pytest.fixture
+def subscription(scanning):
+    machine, sample = scanning
+    ctx = _resident(machine, "native", "stack")
+    machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+    machine._prime_codex_ownership = AsyncMock(return_value=False)
+    sdk = ctx.sdk
+    server = sdk.bound_daemon_identity
+    sdk.daemon_manager = SimpleNamespace(current_process_identity=lambda: server)
+
+    async def rpc(method, params=None):
+        if method == "thread/read":
+            return {"thread": {"id": "native", "status": {"type": "idle"}}}
+        if method == "thread/turns/list":
+            return {"data": [{"id": "last", "status": "completed"}]}
+        if method == "thread/unsubscribe":
+            assert params == {"threadId": "native"}
+            return {"status": "unsubscribed"}
+        if method == "account/read":
+            return {"account": {"type": "apiKey"}}
+        assert method == "config/read", method
+        return {"config": {}}
+
+    async def rebound(resume_id, cwd, reason):
+        assert resume_id == "native" and cwd == ctx.cwd
+        sdk.idle_activity = object()
+        sdk._generation += 1
+        sdk.last_thread_status = {"type": "idle"}
+
+    sdk.force_reconnect = AsyncMock(side_effect=rebound)
+    sdk._request = AsyncMock(side_effect=rpc)
+    sdk.query = AsyncMock(side_effect=AssertionError("resume must never submit input"))
+    return machine, ctx, sample
+
+
+async def _observe_window(sample, minutes=15):
+    await sample()
+    for _ in range(minutes):
+        await sample(60)
+
+
+def _methods(ctx):
+    return [call.args[0] for call in ctx.sdk._request.call_args_list]
+
+
+@pytest.mark.parametrize("mode,minutes", [("performance", 61), ("balanced", 60), ("low_memory", 15)])
+async def test_unsubscribe_keeps_replay_and_requires_an_explicit_wake(subscription, mode, minutes):
+    machine, ctx, sample = subscription
+    machine._apply_resource_budget(RESOURCE_PROFILES[mode])
+    await machine._emit(ctx, Delta(message_id="m", text="retained"))
+    ring, sdk = ctx.buffer, ctx.sdk
+    await _observe_window(sample, minutes-1)
+    assert not await try_sleep(machine, ctx.key)
+    assert not _methods(ctx)
+    await sample(60)
+    if mode == "performance":
+        assert not await try_sleep(machine, ctx.key)
+        assert not _methods(ctx)
+        return
+    assert await try_sleep(machine, ctx.key)
+    assert not await try_sleep(machine, ctx.key)
+    assert _methods(ctx) == ["thread/read", "thread/turns/list", "thread/unsubscribe"]
+    assert machine.sessions[ctx.key] is ctx and ctx.sdk is sdk
+    assert ctx.seq == ring.tail_seq == 1 and ctx.buffer is ring
+    assert (await sample(60))["blocked"] == {"resubscribe_required": 1}
+    machine._focus_session(ctx)
+    status = await machine._handle_get_status(GetStatus(sid=ctx.key))
+    assert status.type == "status_report"
+    machine._recover_unleased_codex_goal = AsyncMock()
+    machine._recover_unleased_codex_callback = AsyncMock()
+    assert not await machine._recover_codex_owned_turn(ctx, ctx.key)
+    machine._recover_unleased_codex_goal.assert_not_awaited()
+    machine._recover_unleased_codex_callback.assert_not_awaited()
+    sdk.force_reconnect.assert_not_awaited()
+    sdk.disconnect.assert_not_awaited()
+    assert ctx.codex_sleep is not None
+    assert await machine._ensure_codex_daemon_generation(ctx, reason="query preflight")
+    assert ctx.codex_sleep is None and ctx.idle_clock.since is None
+    assert await machine._ensure_codex_daemon_generation(ctx, reason="final query preflight")
+    sdk.force_reconnect.assert_awaited_once()
+    sdk.query.assert_not_called()
+    frames = ring.replay_from(0, cc_session_id=ctx.session_id, state=ctx.state)
+    assert [f.text for f in frames if f.type == "delta"] == ["retained"]
+    assert not frames[0].rebuild
+
+
+@pytest.mark.parametrize("change", [
+    "view", "busy", "replacement", "profile", "daemon", "goal", "turn", "approval",
+    "unavailable", "queue", "incomplete", "new_sample", "policy", "maintenance", "unbound",
+])
+async def test_sleep_rechecks_authority_after_preflight(subscription, change):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    sdk = ctx.sdk
+
+    async def activity(thread):
+        assert not ctx.query_lock.locked() and not ctx.codex_daemon_generation_lock.locked()
+        if change == "view":
+            ctx.idle_clock.renew_view()
+        elif change == "busy":
+            ctx.state = "running"
+        elif change == "replacement":
+            machine.sessions.pop(ctx.key)
+        elif change == "profile":
+            machine._codex_profile_revision += 1
+        elif change == "daemon":
+            sdk.daemon_manager.current_process_identity = lambda: ProcessIdentity(42, 100)
+        elif change == "goal":
+            sdk.last_goal = {"status": "active"}
+        elif change == "turn":
+            return "idle", {"status": "inProgress"}
+        elif change == "approval":
+            sdk._pending_server_request_ids.add(1)
+        elif change == "unavailable":
+            raise OSError()
+        elif change == "queue":
+            ctx.queued_query_starting_msg_id = "arrived"
+        elif change == "incomplete":
+            machine._watch[ctx.key]["scan_complete"] = False
+        elif change == "new_sample":
+            await sample(1)
+        elif change == "policy":
+            machine._apply_resource_budget(RESOURCE_PROFILES["performance"])
+        elif change == "maintenance":
+            machine._ui_updates.guarded = lambda: True
+        elif change == "unbound":
+            sdk._daemon_proxy_established = False
+        return "idle", None
+
+    sdk.read_shared_thread_activity = AsyncMock(side_effect=activity)
+    assert not await try_sleep(machine, ctx.key)
+    sdk.read_shared_thread_activity.assert_awaited_once()
+    assert ctx.codex_sleep is None and "thread/unsubscribe" not in _methods(ctx)
+    sdk.disconnect.assert_not_called()
+
+
+@pytest.mark.parametrize("pending", ["lease", "unread", "goal", "queue", "external", "agent"])
+async def test_sleep_rechecks_durable_and_background_work(subscription, pending):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    home = Path(ctx.sdk.codex_home)
+    if pending == "lease":
+        machine._codex_turn_leases.claim(ctx.key, "turn", "message")
+    elif pending == "unread":
+        machine._session_presentation.mark_completion("codex", ctx.key, "msg")
+    elif pending == "goal":
+        _sql(home / "goals_1.sqlite", "INSERT INTO thread_goals VALUES('native','active')")
+    elif pending == "queue":
+        _sql(home / "queue_1.sqlite", "INSERT INTO queued_items VALUES('native')")
+    elif pending == "external":
+        machine._prime_codex_ownership.return_value = True
+    elif pending == "agent":
+        ctx.codex_background_processes = {"child": object()}
+    assert not await try_sleep(machine, ctx.key)
+    assert "thread/unsubscribe" not in _methods(ctx)
+    assert ctx.codex_sleep is None
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "cancel", "bad_reply", "notSubscribed", "notLoaded"])
+async def test_unconfirmed_unsubscribe_requires_a_new_subscription(subscription, outcome):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    sdk = ctx.sdk
+    rpc = sdk._request.side_effect
+
+    async def lost(method, params):
+        if method != "thread/unsubscribe":
+            return await rpc(method, params)
+        assert ctx.codex_sleep is not None and ctx.query_lock.locked()
+        if outcome == "cancel":
+            raise asyncio.CancelledError()
+        if outcome == "timeout":
+            raise TimeoutError()
+        return None if outcome == "bad_reply" else {"status": outcome}
+
+    sdk._request.side_effect = lost
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await try_sleep(machine, ctx.key)
+    else:
+        assert not await try_sleep(machine, ctx.key)
+    assert not ctx.query_lock.locked() and not ctx.codex_daemon_generation_lock.locked()
+    assert ctx.codex_sleep is not None and not await try_sleep(machine, ctx.key)
+    assert _methods(ctx).count("thread/unsubscribe") == 1
+    assert await machine._ensure_codex_daemon_generation(ctx, reason="query preflight")
+    sdk.force_reconnect.assert_awaited_once()
+    sdk.query.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    "owner", "generation", "thread", "cwd", "account", "path", "archived", "replacement",
+    "maintenance", "no_receipt", "late_owner", "approval", "rebind_failed", "not_shared",
+])
+async def test_unsafe_resume_rejects_query_before_acceptance(subscription, change):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    assert await try_sleep(machine, ctx.key)
+    sdk, sleep, seq = ctx.sdk, ctx.codex_sleep, ctx.seq
+    if change == "owner":
+        machine._prime_codex_ownership.return_value = True
+    elif change == "generation":
+        machine._codex_profile_revision += 1
+    elif change == "thread":
+        sdk.thread_id = "other"
+    elif change == "cwd":
+        sdk._cwd = "other"
+    elif change == "account":
+        sdk.codex_home = "/other"
+    elif change == "path":
+        machine._watch[ctx.key]["file_id"] = (3, 4)
+    elif change == "archived":
+        _sql(Path(sdk.codex_home) / "state_5.sqlite", "UPDATE threads SET archived=1")
+    elif change == "replacement":
+        ctx.sdk = CodexHandle(machine.cfg)
+    elif change == "maintenance":
+        machine._ui_updates.guarded = lambda: True
+    elif change == "no_receipt":
+        sdk._initial_idle = False
+    elif change == "late_owner":
+        machine._prime_codex_ownership.side_effect = [False, True]
+    elif change == "approval":
+        sdk._pending_server_request_ids.add(1)
+    elif change == "rebind_failed":
+        sdk.force_reconnect.side_effect = RuntimeError("no daemon")
+    elif change == "not_shared":
+        sdk._using_daemon_proxy = sdk._daemon_proxy_established = False
+    error = await machine._handle_query(Query(
+        sid=ctx.key, prompt="do not send", msg_id="blocked", client_id="client"))
+    assert error.type == "error" and error.msg_id == "blocked" and error.to == "client"
+    assert ctx.codex_sleep is sleep and ctx.state == "idle" and ctx.seq == seq
+    assert ctx.turn_task is None and ctx.active_msg_id is None
+    sdk.query.assert_not_called()
+    if change not in {"late_owner", "rebind_failed", "no_receipt"}:
+        sdk.force_reconnect.assert_not_called()
+
+
+@pytest.mark.parametrize("identity", ["same", "missing", "reused_pid", "another_writer"])
+async def test_retry_after_failed_proxy_open_verifies_original_server(subscription, identity):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    sdk = ctx.sdk
+    assert await try_sleep(machine, ctx.key)
+    server = sdk.bound_daemon_identity
+    holders = machine._watch[ctx.key]["private_holders"]
+    assert holders == {server}
+    rebound = sdk.force_reconnect.side_effect
+
+    async def fail_after_disconnect(*args, **kwargs):
+        # The real reconnect closes the old proxy before starting the next.
+        sdk.proc = sdk._reader = None
+        await CodexHandle.disconnect(sdk)
+        raise ConnectionError("new proxy unavailable")
+
+    sdk.force_reconnect.side_effect = fail_after_disconnect
+    error = await machine._handle_query(Query(sid=ctx.key, prompt="first", msg_id="not-sent"))
+    assert error.type == "error" and error.msg_id == "not-sent"
+    assert ctx.codex_sleep is not None and sdk.bound_daemon_identity is None
+    if identity == "missing":
+        sdk.daemon_manager.current_process_identity = lambda: None
+    elif identity == "reused_pid":
+        sdk.daemon_manager.current_process_identity = lambda: ProcessIdentity(42, 100)
+    elif identity == "another_writer":
+        holders.add(ProcessIdentity(43, 99))
+    before = holders.copy()
+
+    async def open_proxy(*args, **kwargs):
+        sdk._dead = False
+        sdk._daemon_process_identity = server
+        sdk._using_daemon_proxy = True
+        sdk.proc = SimpleNamespace(returncode=None)
+        sdk._reader = SimpleNamespace(done=lambda: False)
+        await rebound(*args, **kwargs)
+
+    sdk.force_reconnect.side_effect = open_proxy
+    ok = await machine._ensure_codex_daemon_generation(ctx, reason="explicit retry")
+    assert ok == (identity == "same")
+    assert (ctx.codex_sleep is None) == ok
+    assert sdk.force_reconnect.await_count == (2 if ok else 1)
+    assert machine._watch[ctx.key]["private_holders"] == before
+    assert not ctx.queued_queries
+    sdk.query.assert_not_called()
+
+
+async def test_concurrent_wakes_after_lost_response_share_one_new_generation(subscription):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    sdk = ctx.sdk
+    assert await try_sleep(machine, ctx.key)
+    rebound = sdk.force_reconnect.side_effect
+    sdk.force_reconnect.side_effect = TimeoutError()
+    result = await machine._handle_query(Query(sid=ctx.key, prompt="first", msg_id="unsent"))
+    assert result.type == "error" and ctx.codex_sleep is not None
+    ready, proceed = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        ready.set()
+        await proceed.wait()
+        await rebound(*args, **kwargs)
+
+    sdk.force_reconnect.side_effect = pause
+    first = asyncio.create_task(machine._ensure_codex_daemon_generation(ctx, reason="first"))
+    await asyncio.wait_for(ready.wait(), 1)
+    assert not machine._session_can_evict(ctx.key, ctx)
+    second = asyncio.create_task(machine._ensure_codex_daemon_generation(ctx, reason="second"))
+    proceed.set()
+    assert await asyncio.gather(first, second) == [True, True]
+    assert sdk.force_reconnect.await_count == 2  # One failure and one successful rebind.
+    assert ctx.codex_sleep is None and not ctx.queued_queries
+    sdk.query.assert_not_called()
+
+
+async def test_late_user_intent_during_unsubscribe_waits_for_resume(subscription):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    sdk = ctx.sdk
+    sent, release = asyncio.Event(), asyncio.Event()
+    rpc = sdk._request.side_effect
+
+    async def pause(method, params):
+        if method == "thread/unsubscribe":
+            sent.set()
+            await release.wait()
+        return await rpc(method, params)
+
+    sdk._request.side_effect = pause
+    closing = asyncio.create_task(try_sleep(machine, ctx.key))
+    await asyncio.wait_for(sent.wait(), 1)
+    machine._codex_idle.observe_command(machine, Ping(n=1, sid=ctx.key))
+    wake = asyncio.create_task(machine._ensure_codex_daemon_generation(ctx, reason="query preflight"))
+    await asyncio.sleep(0)
+    assert not wake.done() and not sdk.force_reconnect.called
+    release.set()
+    assert not await closing  # Do not report a quiet release after a new view.
+    assert await wake and ctx.codex_sleep is None
+    sdk.force_reconnect.assert_awaited_once()
+
+
+async def test_status_after_daemon_replacement_does_not_resume(subscription):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    assert await try_sleep(machine, ctx.key)
+    sdk = ctx.sdk
+    sdk.daemon_manager.current_process_identity = lambda: ProcessIdentity(42, 100)
+    result = await machine._handle_get_status(GetStatus(sid=ctx.key, cmd_id="poll"))
+    assert result.type == "error" and result.request_id == "poll"
+    sdk.force_reconnect.assert_not_called()
+    assert ctx.codex_sleep is not None
+
+
+@pytest.mark.parametrize("clear", [False, True])
+async def test_goal_mutation_cannot_use_a_detached_subscription(subscription, clear):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    assert await try_sleep(machine, ctx.key)
+    sdk = ctx.sdk
+    sdk.force_reconnect.side_effect = TimeoutError()
+    sdk.set_goal, sdk.clear_goal = AsyncMock(), AsyncMock()
+    target = dict(sid=ctx.key, cmd_id="new-goal", client_id="client")
+    if clear:
+        result = await machine._handle_clear_goal(ClearGoal(**target))
+    else:
+        result = await machine._handle_set_goal(SetGoal(objective="test", **target))
+    assert result.type == "error" and result.request_id == "new-goal" and result.to == "client"
+    sdk.force_reconnect.assert_awaited_once()
+    sdk.set_goal.assert_not_called()
+    sdk.clear_goal.assert_not_called()
+    assert ctx.codex_sleep is not None and not ctx.codex_goal_mutation
+
+
+@pytest.mark.parametrize("change", [
+    "removed", "context", "handle", "account", "unconfirmed", "error", "cancel", "cancel_bind",
+    "newer_proxy",
+])
+async def test_failed_wake_closes_only_its_own_new_proxy(subscription, change):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    assert await try_sleep(machine, ctx.key)
+    sdk, marker = ctx.sdk, ctx.codex_sleep
+    rebound = sdk.force_reconnect.side_effect
+    opened = SimpleNamespace(returncode=None)
+    other = SimpleNamespace(returncode=None)
+    closed = []
+
+    async def close():
+        closed.append(sdk.proc)
+        sdk.proc = None
+
+    async def connect(*args, **kwargs):
+        await rebound(*args, **kwargs)
+        sdk.proc = opened
+        if change == "removed":
+            machine.sessions.pop(ctx.key)
+        elif change == "context":
+            machine.sessions[ctx.key] = _context(ctx.key, ctx.session_id, "stack")
+        elif change == "handle":
+            ctx.sdk = SimpleNamespace(disconnect=AsyncMock())
+        elif change == "account":
+            sdk.bound_codex_home = "/different-account"
+        elif change == "unconfirmed":
+            sdk._initial_idle = False
+        elif change == "cancel_bind":
+            raise asyncio.CancelledError()
+
+    async def check(sid):
+        if sdk.proc is opened:
+            if change == "error":
+                raise OSError()
+            if change == "cancel":
+                raise asyncio.CancelledError()
+            if change == "newer_proxy":
+                sdk.proc = other
+                sdk._generation += 1
+        return False
+
+    sdk.disconnect = AsyncMock(side_effect=close)
+    sdk.force_reconnect.side_effect = connect
+    machine._prime_codex_ownership.side_effect = check
+    attempt = machine._ensure_codex_daemon_generation(ctx, reason="query preflight")
+    if change in {"cancel", "cancel_bind"}:
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+    else:
+        assert not await attempt
+    if change == "newer_proxy":
+        assert sdk.proc is other and not closed
+    else:
+        assert len(closed) == 1 and closed[0] is opened
+    if change == "handle":
+        ctx.sdk.disconnect.assert_not_called()
+    assert ctx.codex_sleep is marker and not ctx.codex_daemon_generation_lock.locked()
+    sdk.query.assert_not_called()
+
+
+async def test_selected_scan_keeps_sibling_periodic_deadline(scanning):
+    machine, sample = scanning
+    a, b, c = [_resident(machine, sid) for sid in "abc"]
+    await sample()
+    await machine._refresh_codex_background_processes()
+    started = b.idle_clock.since
+    # Both selected checks fall three seconds before the regular account scan.
+    for target in (a, c):
+        await sample(12, refresh=False)
+        await machine._refresh_codex_background_processes([target])
+        assert target.codex_agents_checked == idle_observation.monotonic()
+        assert b.codex_agents_checked == idle_observation.monotonic() - 12
+        await sample(3, refresh=False)
+        await machine._refresh_codex_background_processes(periodic=True)
+        assert b.codex_agents_checked == idle_observation.monotonic()
+    machine._watch[b.key]["idle_checked_at"] = idle_observation.monotonic()
+    await sample(1.5, refresh=False)
+    await machine._refresh_codex_background_processes(periodic=True)
+    assert b.idle_clock.since == started and started is not None
+
+
+@pytest.mark.parametrize("status", ["active", "paused", "complete", "queued", "missing"])
+async def test_clear_goal_after_idle_explains_only_a_verified_pending_goal(subscription, status):
+    machine, ctx, sample = subscription
+    await _observe_window(sample)
+    assert await try_sleep(machine, ctx.key)
+    sdk = ctx.sdk
+    sdk.clear_goal = AsyncMock()
+    if status == "queued":
+        _sql(Path(sdk.codex_home) / "queue_1.sqlite", "INSERT INTO queued_items VALUES (?)", ctx.session_id)
+    elif status == "missing":
+        (Path(sdk.codex_home) / "goals_1.sqlite").unlink()
+    else:
+        _sql(Path(sdk.codex_home) / "goals_1.sqlite",
+             "INSERT INTO thread_goals VALUES (?,?)", ctx.session_id, status)
+    result = await machine._handle_clear_goal(ClearGoal(sid=ctx.key, cmd_id="clear", client_id="web"))
+    assert result.request_id == "clear"
+    if status == "complete":
+        assert result.type == "goal_state" and ctx.codex_sleep is None
+        sdk.clear_goal.assert_awaited_once()
+        return
+    assert result.type == "error" and result.to == "web" and ctx.codex_sleep is not None
+    assert ("原 Codex 客户端" in result.message) == (status in {"active", "paused"})
+    sdk.force_reconnect.assert_not_called()
+    sdk.clear_goal.assert_not_called()

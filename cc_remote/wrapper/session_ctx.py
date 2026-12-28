@@ -27,6 +27,7 @@ from cc_remote.wrapper.turn_changes import TurnChangeTracker
 
 if TYPE_CHECKING:
     from cc_remote.wrapper.claude_sleep import ClaudeSleep
+    from cc_remote.wrapper.codex_sleep import CodexSleep
 
 
 @dataclass
@@ -226,6 +227,7 @@ class SessionContext:
     codex_background_processes: dict[str, BackgroundProcessItem] | None = None
     idle_clock: IdleClock = field(default_factory=IdleClock)
     claude_sleep: ClaudeSleep | None = None
+    codex_sleep: CodexSleep | None = None
     codex_tasks_checked: float | None = None
     codex_agents_checked: float | None = None
     codex_agent_scan_error: str | None = None
