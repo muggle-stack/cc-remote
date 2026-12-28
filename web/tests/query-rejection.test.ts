@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { Turn } from "../src/reducer.ts";
+import type { PendingQuery, Turn } from "../src/reducer.ts";
 
 const harness = await createServer({
   root: process.cwd(), appType: "custom", logLevel: "silent",
@@ -195,6 +195,44 @@ try {
       result: { subtype: "success", duration_ms: 15, is_error: false },
     }) });
     assert.equal(collision.runtimes[sid].turns[1].done, true);
+  }
+
+  // A rejected steer was never written to the engine. The composer is already
+  // empty, so the words and attachments must stay retrievable.
+  for (const concurrent of [false, true]) {
+    const images = [{ media_type: "image/png", data: "aW1hZ2U=" }];
+    const files = [{ filename: "notes.txt", data: "bm90ZXM=" }];
+    const reject = (state: typeof initialState, msg_id: string, code = "not_steerable") =>
+      reduce(state, { type: "event", event: { v: 72, type: "error", sid, ts: 50_001,
+        code, message: "Claude 当前无法接收引导，本次未发送；请稍后重试或排队。", msg_id } });
+    let running = {
+      ...initialState, focusedSid: sid,
+      runtimes: { [sid]: { ...createRuntime(), state: "running", syncReady: true } },
+    };
+    if (concurrent) running = reduce(running, { type: "steer_sent", concurrent, sid,
+      msg_id: "earlier", prompt: "earlier input", ts: 50_000 });
+    const sent = reduce(running, { type: "steer_sent", concurrent, sid, msg_id: "guide",
+      prompt: "look at this too", images, files, ts: 50_000 });
+
+    const rejected = reject(sent, "guide").runtimes[sid];
+    assert.deepEqual(rejected.failedDeferred.map((query: PendingQuery) => [
+      query.msg_id, query.prompt, query.images, query.files, query.queueState, query.queueKind,
+    ]), [["guide", "look at this too", images, files, "failed", "queue"]]);
+    assert.ok(rejected.failedDeferred[0].queueError);
+    assert.ok(!rejected.turns.some((turn: Turn) => turn.id === "guide"));
+    assert.equal(rejected.acceptancePending, concurrent ? "earlier" : null);
+    assert.deepEqual(Object.keys(rejected.steerInputs ?? {}), concurrent ? ["earlier"] : []);
+
+    // Not a rejection: the engine may already have the input.
+    const unknown = reject(sent, "guide", "steer_outcome_unknown").runtimes[sid];
+    assert.equal(unknown.failedDeferred.length, 0);
+
+    // Accepted input is released, and another browser has nothing to restore.
+    const accepted = reduce(sent, { type: "event", event: { v: 72, type: "turn_steered",
+      sid, ts: 50_002, msg_id: "guide", turn_id: "native", prompt: "look at this too" } });
+    assert.ok(!accepted.runtimes[sid].steerInputs?.guide);
+    assert.equal(reject(accepted, "guide").runtimes[sid].failedDeferred.length, 0);
+    assert.equal(reject(running, "guide").runtimes[sid].failedDeferred.length, 0);
   }
 
   console.log("query rejection tests passed");

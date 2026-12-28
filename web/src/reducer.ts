@@ -430,6 +430,9 @@ export interface SessionRuntime {
   // Private retry payload, released on exact acceptance. Turn history keeps
   // only attachment metadata and cannot reconstruct an unsent attachment.
   acceptanceQuery: PendingQuery | null;
+  // The same payload for each steer awaiting its verdict. A rejected steer was
+  // never delivered, so it moves to failedDeferred instead of disappearing.
+  steerInputs?: Record<string, PendingQuery>;
 }
 
 export interface AppState {
@@ -1976,6 +1979,10 @@ function clearAcceptance(runtime: SessionRuntime, id = runtime.acceptancePending
   const additional = { ...runtime.additionalSteerAcceptances };
   delete additional[id];
   runtime.additionalSteerAcceptances = additional;
+  if (runtime.steerInputs?.[id]) {
+    const { [id]: _released, ...inputs } = runtime.steerInputs;
+    runtime.steerInputs = inputs;
+  }
   if (runtime.acceptancePending !== id) return;
   const next = Object.keys(additional)[0];
   runtime.acceptancePending = next ?? null;
@@ -2779,6 +2786,18 @@ function reduceCurrent(state: AppState, action: Action): AppState {
             } : null,
           },
         };
+      }
+      if (action.type === "steer_sent" && runtimes[action.sid]) {
+        runtimes = { ...runtimes, [action.sid]: {
+          ...runtimes[action.sid],
+          steerInputs: {
+            ...runtimes[action.sid].steerInputs,
+            [action.msg_id]: {
+              msg_id: action.msg_id, prompt: action.prompt,
+              images: action.images, files: action.files,
+            },
+          },
+        } };
       }
       const sessions = bumpSessionActivity(state.sessions, action.sid, action.ts);
       // Sending changes the live runtime, not the user's reading viewport.
@@ -4134,6 +4153,7 @@ function reduceEvent(
               : mergeTarget.acceptanceHistoryBaseline,
             acceptanceQuery: source.acceptancePending
               ? source.acceptanceQuery : mergeTarget.acceptanceQuery,
+            steerInputs: { ...mergeTarget.steerInputs, ...source.steerInputs },
             notices: mergeNotices(mergeTarget.notices, source.notices),
           };
           if (mergedRuntime.acceptancePending && mergedRuntime.additionalSteerAcceptances) {
@@ -5338,6 +5358,7 @@ function reduceEvent(
             additionalSteerAcceptances: acceptanceRuntime.additionalSteerAcceptances,
             acceptanceKind: acceptanceRuntime.acceptanceKind,
             acceptanceQuery: acceptanceRuntime.acceptanceQuery,
+            steerInputs: acceptanceRuntime.steerInputs,
             acceptanceHistoryBaseline:
               acceptanceRuntime.acceptanceHistoryBaseline,
           },
@@ -6581,9 +6602,21 @@ function reduceEvent(
             && turn.clientMsgId === e.msg_id
             && !turn.liveTaskId
           ));
+          const input = rt.steerInputs?.[e.msg_id!];
+          if (input && !rt.turns.some((turn) => turn.id === e.msg_id)) {
+            rt.failedDeferred = [...rt.failedDeferred, {
+              ...input, queueKind: "queue", queueState: "failed",
+              queueError: presentCommandProblem(e),
+              retainedBytes: queuedQueryWireBytes(input), failedAt: Date.now(),
+            }];
+          }
           clearAcceptance(rt, e.msg_id);
         });
-        return { ...next, ...commandBanner(state, presentCommandProblem(e)) };
+        return {
+          ...next,
+          runtimes: boundFailedDeferred(next.runtimes),
+          ...commandBanner(state, presentCommandProblem(e)),
+        };
       }
       const sendRejection = isUpdateMaintenance(e) || e.code === "busy" || e.code === "not_running" || e.code === "bad_prompt";
       if (e.msg_id) {
