@@ -232,6 +232,11 @@ def _historical_turn_failure(value: Any) -> str:
     return _GENERIC_HISTORY_TURN_FAILURE
 
 
+# Failed deferred prefix checks per transcript in this process. What was built
+# from the rejected index must not be published, though the file is unchanged.
+_PREFIX_REJECTIONS: dict[str, int] = {}
+
+
 @dataclass(frozen=True)
 class HistorySourceFingerprint:
     """Identity of the exact transcript snapshot used to build a page."""
@@ -245,10 +250,17 @@ class HistorySourceFingerprint:
     tail_sha256: str
     sample_sha256: str
     changed_ns: int = 0
+    # Not part of the token: the file is the same, earlier builds of it are not.
+    rejections: int = 0
+
+    def superseded(self) -> bool:
+        """Whether a check has failed since this fingerprint was captured."""
+        return self.rejections != _PREFIX_REJECTIONS.get(self.path, 0)
 
     @classmethod
     def capture(cls, path: str | os.PathLike[str]) -> "HistorySourceFingerprint":
         resolved = os.path.realpath(os.fspath(path))
+        rejections = _PREFIX_REJECTIONS.get(resolved, 0)
         with rollout_open(resolved, "rb") as source:
             stat = rollout_fstat(source)
             head = source.read(_FINGERPRINT_SAMPLE_BYTES)
@@ -269,6 +281,7 @@ class HistorySourceFingerprint:
             tail_sha256=hashlib.sha256(tail).hexdigest(),
             sample_sha256=digest.hexdigest(),
             changed_ns=int(getattr(stat, "st_ctime_ns", 0)),
+            rejections=rejections,
         )
 
     @property
@@ -1618,11 +1631,6 @@ class HistoryIndexStore:
         self._compact_memory: OrderedDict[tuple, tuple] = OrderedDict()
         self._compact_memory_bytes = 0
         self._compact_memory_lock = RLock()
-        # Source versions whose bytes failed a deferred check. A build that
-        # started earlier still carries the token, so it must not be saved.
-        self._rejected_tokens: set[str] = set()
-        # Pages held outside this store compare this to notice a failed check.
-        self.projection_generation = 0
         # One SHA-256 continuation per source, never transcript bytes.
         self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
         self._ensure_schema()
@@ -2193,11 +2201,9 @@ class HistoryIndexStore:
                     return  # A replaced or shortened file is rebuilt by the reader.
                 intact = verify_chunk(source, state["indexed_size"], state["prefix_digest"],
                                       state["prefix_turn"])
-            if not intact:
-                # Pages keep the unchanged file's token, so they have to go too.
-                self._rejected_tokens.add(
-                    HistorySourceFingerprint.capture(resolved).token)
-            with self._connect() as connection:
+            # Publishers recheck under this same write lock, so none can
+            # commit a page from the rejected index after it is cleared.
+            with self._connect(write=True) as connection:
                 if intact:
                     # Readers that checked the same chunk count it only once.
                     connection.execute(
@@ -2207,18 +2213,20 @@ class HistoryIndexStore:
                         (resolved, state["prefix_digest"], state["prefix_turn"]),
                     )
                 else:
+                    _PREFIX_REJECTIONS[resolved] = _PREFIX_REJECTIONS.get(resolved, 0) + 1
                     connection.execute(
                         "UPDATE claude_compact_sources SET prefix_digest='', "
                         "prefix_pending=0 WHERE source_path=? AND prefix_digest=?",
                         (resolved, state["prefix_digest"]),
                     )
-                    for table in ("history_pages", "history_turn_details"):
+                    # Pages keep the unchanged file's token, so they go too.
+                    for table in ("history_pages", "history_turn_details",
+                                  "history_image_assets"):
                         connection.execute(
                             f"DELETE FROM {table} WHERE source_path=?", (resolved,))
         except (OSError, sqlite3.Error):
             return  # Still pending: the next read retries.
         if not intact:
-            self.projection_generation += 1
             with self._compact_memory_lock:
                 self._compact_memory.clear()
                 self._compact_memory_bytes = 0
@@ -2401,12 +2409,22 @@ class HistoryIndexStore:
                     pending = 0 if rebuild else unverified_chunks(state["prefix_digest"], indexed_size)
                     if pending:
                         # Later reads check the rest, even of an unchanged file.
-                        with self._connect() as connection:
-                            connection.execute(
+                        with self._connect(write=True) as connection:
+                            row = (resolved, state["prefix_digest"])
+                            moved = connection.execute(
                                 "UPDATE claude_compact_sources SET prefix_turn=prefix_turn+1, "
-                                "prefix_pending=? WHERE source_path=? AND prefix_digest=?",
-                                (pending, resolved, state["prefix_digest"]),
-                            )
+                                "prefix_pending=? WHERE source_path=? AND prefix_digest=? "
+                                "AND prefix_turn=?",
+                                (pending, *row, state["prefix_turn"]),
+                            ).rowcount
+                            if not moved:
+                                # Another reader advanced the cursor, so the chunk
+                                # checked here is not behind it: go all the way round.
+                                connection.execute(
+                                    "UPDATE claude_compact_sources SET prefix_pending=? "
+                                    "WHERE source_path=? AND prefix_digest=?",
+                                    (whole_chunks(state["prefix_digest"], indexed_size), *row),
+                                )
                     converted = state["prefix_digest"] if rebuild else digest.hexdigest()
                     if converted != state["prefix_digest"]:
                         # A digest saved whole was just checked and rechunked.
@@ -2941,8 +2959,6 @@ class HistoryIndexStore:
             tuple[dict[str, Any], ...] | list[dict[str, Any]] | None
         ) = None,
     ) -> bool:
-        if source.token in self._rejected_tokens:
-            return False
         payload = json.dumps(
             page.as_payload(), ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")
@@ -2951,7 +2967,9 @@ class HistoryIndexStore:
             claude_parts=page.claude_parts,
         )
         now = time.time()
-        with self._connect() as connection:
+        with self._connect(write=True) as connection:
+            if source.superseded():
+                return False
             self._put_turn_details(
                 connection,
                 session_id,
@@ -3066,11 +3084,11 @@ class HistoryIndexStore:
         per-turn expansion rows, however, are derived from the coherent source
         snapshot before any transport-only compaction.
         """
-        if source.token in self._rejected_tokens:
-            return
         details = self._prepare_turn_details(events)
         now = time.time()
-        with self._connect() as connection:
+        with self._connect(write=True) as connection:
+            if source.superseded():
+                return
             self._put_turn_details(
                 connection,
                 session_id,
@@ -3462,7 +3480,9 @@ class HistoryIndexStore:
         if not images:
             return
         now = time.time()
-        with self._connect() as connection:
+        with self._connect(write=True) as connection:
+            if source.superseded():
+                return
             connection.executemany(
                 """
                 INSERT INTO history_image_assets (

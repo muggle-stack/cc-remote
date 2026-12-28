@@ -17972,8 +17972,6 @@ class WrapperMachine:
                                   info.st_mtime_ns, info.st_mode, info.st_uid))
                 except OSError:
                     stamp.append((candidate, None))
-        # A deferred transcript check can reject pages of an unchanged file.
-        stamp.append(getattr(self._history_index, "projection_generation", 0))
         return tuple(stamp)
 
     def _codex_head_inputs(self, sid, path):

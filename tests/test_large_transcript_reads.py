@@ -255,11 +255,72 @@ def test_a_failed_deferred_check_drops_the_pages_built_on_it(chunked_session):
 
     assert store.get_page("sid", "claude", source, before=None, limit=4) is None
     assert store.get_turn_detail("sid", "claude", source, "stale") is None
-    assert store.projection_generation == 1
     # A build that began before the check failed must not put the page back.
     assert not store.put_page("sid", "claude", source, before=None, limit=4, page=_page("stale"))
     assert store.get_page("sid", "claude", source, before=None, limit=4) is None
     assert _read(store, path).rows["u030"][2] == "u028"
+
+    # The file is unchanged, but what is built from now on can be cached again.
+    fresh = HistorySourceFingerprint.capture(path)
+    assert fresh.token == source.token and fresh != source
+    assert store.put_page("sid", "claude", fresh, before=None, limit=4, page=_page("fresh"))
+    assert store.get_page("sid", "claude", fresh, before=None, limit=4) is not None
+    assert store.get_turn_detail("sid", "claude", fresh, "fresh") is not None
+
+
+@pytest.mark.parametrize("publisher", ["put_page", "put_turn_details", "put_image_assets"])
+def test_a_publish_begun_before_a_failed_check_leaves_nothing(
+        chunked_session, monkeypatch, publisher):
+    store, path = chunked_session
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    source = HistorySourceFingerprint.capture(path)
+
+    def finish_the_check():
+        for _ in range(20):
+            store._verify_pending_prefix(str(path))
+
+    prepare = store._prepare_turn_details
+
+    def fail_while_serializing(*args, **kwargs):
+        monkeypatch.setattr(store, "_prepare_turn_details", prepare)
+        finish_the_check()
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_prepare_turn_details", fail_while_serializing)
+    if publisher == "put_page":
+        store.put_page("sid", "claude", source, before=None, limit=4, page=_page("stale"))
+    elif publisher == "put_turn_details":
+        store.put_turn_details("sid", "claude", source, _page("stale").events)
+    else:
+        finish_the_check()
+        store.put_image_assets(
+            "sid", "claude", source, [("stale", "image", "full", "image/png", 1, 1, b"x")])
+
+    with sqlite3.connect(store.path) as connection:
+        for table in ("history_pages", "history_turn_details", "history_image_assets"):
+            assert not connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], table
+
+
+@pytest.mark.parametrize("edited", range(5, 56, 3))
+def test_two_first_checks_of_one_change_skip_no_chunk(chunked_session, monkeypatch, edited):
+    store, path = chunked_session
+    original = history_store.verify_prefix
+
+    def overlapped(*args):
+        # A second reader checks the same change before this one records it.
+        monkeypatch.setattr(history_store, "verify_prefix", original)
+        digest = original(*args)
+        _read(store, path)
+        return digest
+
+    _reparent_behind_an_append(path, edited, "")
+    monkeypatch.setattr(history_store, "verify_prefix", overlapped)
+    index = _read(store, path)
+    for _ in range(path.stat().st_size // CHUNK + 2):
+        index = _read(store, path)
+
+    assert index.rows[f"u{edited:03}"][2] == f"u{edited - 2:03}"
 
 
 @pytest.mark.parametrize("edited", range(5, 56, 3))
