@@ -460,6 +460,30 @@ def test_accepted_codex_steer_attachments_live_until_native_turn_terminal(
     asyncio.run(run())
 
 
+def test_missing_codex_steer_upload_rejects_only_the_senders_input():
+    async def run():
+        machine, transport = _mk_machine()
+        ctx = _mk_ctx("sid-1", "sid-1")
+        ctx.engine = "codex"
+        ctx.space = "code"
+        ctx.state = "running"
+        machine.sessions[ctx.key] = ctx
+        result = await machine._handle_steer(Steer(
+            sid=ctx.key, client_id="sender", owner_id="owner",
+            cmd_id="cmd-1", msg_id="guide", prompt="inspect video",
+            files=[{"filename": "missing.mp4", "upload_id": "a" * 32,
+                    "media_type": "video/mp4", "size": 48}],
+        ))
+        assert result.code == "not_steerable"
+        assert "重新选择文件" in result.message
+        assert (result.sid, result.to, result.request_id, result.msg_id) == (
+            ctx.key, "sender", "cmd-1", "guide")
+        assert transport.sent == [result]
+        assert ctx.state == "running" and ctx.seq == 0
+
+    asyncio.run(run())
+
+
 def test_rejected_codex_steer_removes_staged_attachments_immediately(
         monkeypatch, tmp_path):
     class Sdk:

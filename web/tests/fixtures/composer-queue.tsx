@@ -38,6 +38,10 @@ export function Fixture() {
   const [profile, setProfile] = useState<string | null>(work ? "cc_remote_work" : null);
   const [search, setSearch] = useState<"cached" | "live">("cached");
   const [queue, setQueue] = useState<PendingQuery[]>([]);
+  const [failed, setFailed] = useState<PendingQuery[]>(params.has("failed-media") ? [{
+    msg_id: "failed", prompt: "review these", queueState: "failed", reselectMedia: true,
+    files: [{ filename: "notes.txt", data: "aGk=" }, { filename: "old.mp4", upload_id: "a".repeat(32) }],
+  }] : []);
   const [events, setEvents] = useState<{ kind: string; prompt: string }[]>([]);
   const [drafts] = useState(() => {
     const store = new ComposerDraftStore();
@@ -68,7 +72,8 @@ export function Fixture() {
       return true;
     },
     onSetPending: (query: PendingQuery) => record("replace", query.prompt),
-    onRemoveQueued: (query: PendingQuery) => setQueue(current => current.filter(item => item !== query)),
+    onRemoveQueued: (query: PendingQuery) => (query.queueState === "failed" ? setFailed : setQueue)(
+      current => current.filter(item => item !== query)),
     onInspectQueued: (query: PendingQuery) => record("inspect", query.prompt),
     onSetModel: () => record("model"), onSetEffort: () => {},
     onSetServiceTier: () => record("speed"), onSetAutoCompact: () => true,
@@ -113,7 +118,7 @@ export function Fixture() {
       onSend={prompt => record("send", prompt)} onSteer={prompt => record("steer", prompt)}
       onAnswerQuestion={() => {}} onCollapse={() => {}} onDismissNotice={() => {}} />
       : <Composer {...common} voiceEnabled={voice} state={state} connState="connected" wrapperOnline
-        queue={queue} pendingSend={null} failedDeferred={[]}
+        queue={queue} pendingSend={null} failedDeferred={failed}
         surface={work ? "work" : undefined}
         model="opus" effort="high" perm={perm}
         permissionProfile={profile} permissionProfiles={profiles} webSearch={search}

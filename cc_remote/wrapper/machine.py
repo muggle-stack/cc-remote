@@ -21103,7 +21103,7 @@ class WrapperMachine:
         try:
             media_attachments = await self._claim_chat_media(ctx, cmd)
         except (ValueError, OSError):
-            return await reject(ERR_BAD_PROMPT, "附件上传未完成或不属于该会话，请重新选择文件。")
+            return await reject(ERR_NOT_STEERABLE, "附件上传未完成或不属于该会话，请重新选择文件。")
         file_meta = ([{"filename": item.get("filename", "attachment")}
                       for item in (files or [])] + [meta for _, meta in media_attachments]) or None
         temp_dir: str | None = None

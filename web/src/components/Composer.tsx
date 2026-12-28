@@ -548,6 +548,24 @@ export function Composer(p: Props) {
     }
   }, [dshResult, p.draftKey, updateDraft]);
 
+  const inspectQueued = (query: PendingQuery) => {
+    if (!query.reselectMedia) return p.onInspectQueued(query);
+    if (input || draft.quote || pastes.length || hasAttachments || voiceActive || savingQuery.current
+        || mediaUpload.isImporting() || draftKeyRef.current !== p.draftKey) {
+      flash("请先处理输入框中的草稿，再恢复未发送的消息。");
+      return;
+    }
+    // A failed claim cannot identify which upload expired. Keep all inline
+    // attachments, and let the sender reselect media before sending again.
+    updateDraft(() => ({
+      input: query.prompt, images: query.images ?? [], pastes: [],
+      files: query.files?.filter(file => !file.upload_id) ?? [],
+    }));
+    p.onRemoveQueued(query);
+    flash("请重新选择音视频文件，确认后再发送。", 4500);
+    taRef.current?.focus();
+  };
+
   // Send prompt text to cc, honoring busy/queue/interrupt rules.
   const submitPrompt = async (prompt: string, mode: SendMode = "steer"): Promise<boolean> => {
     if (savingQuery.current) return false;
@@ -1105,7 +1123,7 @@ export function Composer(p: Props) {
               ...p.failedDeferred,
             ].map((m, i) => (
               <QueuedQueryChip query={m} key={m.msg_id ?? i}
-                onOpen={p.onInspectQueued}
+                onOpen={inspectQueued}
                 onRemove={() => p.onRemoveQueued(m)} />
             ))}
           </div>
