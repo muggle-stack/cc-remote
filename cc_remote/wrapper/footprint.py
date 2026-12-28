@@ -89,17 +89,20 @@ def compact_databases(state_dir: Path) -> int:
     too-large-for-the-disk database is left untouched for its owner to handle.
     """
     reclaimed = 0
+    root = Path(state_dir).resolve()
     for pattern in _STATE_DATABASES:
-        for path in sorted(Path(state_dir).glob(pattern)):
+        for path in sorted(root.glob(pattern)):
             try:
-                reclaimed += _compact(path)
+                # VACUUM must not follow a link out of the state directory.
+                if path.resolve() == path:
+                    reclaimed += _compact(path)
             except (OSError, sqlite3.Error):
                 continue
     return reclaimed
 
 
 def _compact(path: Path) -> int:
-    if path.is_symlink() or path.stat().st_size < _COMPACT_MIN_FREE_BYTES:
+    if path.stat().st_size < _COMPACT_MIN_FREE_BYTES:
         return 0
     before = path.stat().st_size
     connection = sqlite3.connect(

@@ -62,3 +62,16 @@ def test_allocator_keeps_an_operators_explicit_limits(monkeypatch):
     monkeypatch.setattr(footprint, "_glibc", lambda: None)
     assert footprint.configure_allocator() is False
     footprint.release_free_memory()
+
+
+def test_compaction_does_not_follow_a_linked_directory_out_of_the_state_dir(tmp_path):
+    outside, state = tmp_path / "outside", tmp_path / "state"
+    outside.mkdir()
+    state.mkdir()
+    database = outside / "index.sqlite3"
+    _database(database, 200, 0)
+    (state / "session-artifacts").symlink_to(outside, target_is_directory=True)
+    before = database.stat().st_size
+
+    assert footprint.compact_databases(state) == 0
+    assert database.stat().st_size == before
