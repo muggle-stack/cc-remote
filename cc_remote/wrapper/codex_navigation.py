@@ -166,12 +166,19 @@ def read_codex_navigation(
             ):
                 # Counts detect removed items. The native mutation ordinal
                 # detects late writes to an earlier turn even at equal counts.
-                for tid, turn in turns.items():
-                    count, latest = conn.execute(
-                        "SELECT (SELECT count(*) FROM thread_items WHERE thread_id=? AND turn_id=?), "
-                        "(SELECT max(updated_at_ordinal) FROM thread_items WHERE thread_id=? AND turn_id=?)",
-                        (native_id, tid, native_id, tid),
-                    ).fetchone()
+                # One statement for the thread. Keep the two index probes
+                # separate so max() can use the last entry of each turn.
+                for tid, count, latest in conn.execute(
+                    """
+                    SELECT t.turn_id,
+                        (SELECT count(*) FROM thread_items i
+                         WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id),
+                        (SELECT max(i.updated_at_ordinal) FROM thread_items i
+                         WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id)
+                    FROM thread_turns t WHERE t.thread_id=? ORDER BY t.rollout_ordinal
+                    """, (native_id,),
+                ):
+                    turn = turns[tid]
                     versions[tid] = json.dumps([
                         turn["status"], turn["startedAt"], turn["completedAt"], turn["durationMs"],
                         turn["source_start"], turn["has_process"], sorted(turn["anchors"]),

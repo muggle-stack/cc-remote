@@ -43,7 +43,21 @@ user message from the immediately preceding complete line in the same chunk.
 It falls back to the existing byte-offset lookup when that line crosses the
 chunk boundary. Blank lines still break adjacency. Both plain and compressed
 rollouts use decoded byte offsets. This saves repeated reads during a scan.
-Locating a distant cursor can still require walking back from the tail.
+The first distant lookup can still require walking back from the tail.
+
+On older-page misses in task-based rollouts of at least 32 MiB, that scan
+also records the cursor and alias hashes it actually observed. It seals an
+index range after at least 8 MiB at the start of a complete native task.
+Later reads, including after a restart, can skip consecutive ranges known
+not to contain the requested cursor. The usual reverse reader still resolves
+the matching range, steering order, automatic continuations and byte limits.
+The per-session index is capped at 1 MiB within the existing Codex readout
+budget. An append, rewrite, path change or damaged entry discards the hint.
+There is no extra background scan or index work on the latest page.
+
+When Codex's own navigation projection catches up, the reader retrieves
+item counts and last mutation ordinals for the thread in one SQL statement.
+Late updates to earlier turns still invalidate their individual projections.
 
 ## Adding a reader
 

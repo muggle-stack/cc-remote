@@ -21,6 +21,7 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open, rollout_size
+from cc_remote.wrapper.codex_rollout_index import CodexRolloutIndex
 from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
@@ -622,11 +623,15 @@ def _reverse_jsonl_records(
         position = size
         carry = b""
         dropping_oversized = False
+        # Keep earlier chunks on the same grid as a scan from EOF. Starting
+        # at a task boundary can otherwise put a user pair across *every*
+        # chunk boundary in regularly sized rollouts.
+        chunk_size = _REVERSE_HISTORY_CHUNK_BYTES
+        if with_previous and end_offset is not None:
+            chunk_size -= (source_size - size) % chunk_size
         while position > floor:
-            read_size = min(
-                _REVERSE_HISTORY_CHUNK_BYTES,
-                position - floor,
-            )
+            read_size = min(chunk_size, position - floor)
+            chunk_size = _REVERSE_HISTORY_CHUNK_BYTES
             position -= read_size
             source.seek(position)
             chunk = source.read(read_size)
@@ -1911,6 +1916,7 @@ def codex_history_file_changes(
 def codex_history_window_info(
     path: str, *, before: str | None, limit: int | None,
     max_bytes: int = _DEFAULT_HISTORY_WINDOW_MAX_BYTES,
+    seek_index: CodexRolloutIndex | None = None,
 ) -> CodexHistoryWindow:
     """Select a bounded Codex history page and retain exact boundary identity.
 
@@ -1925,6 +1931,11 @@ def codex_history_window_info(
     if size <= 0 or not isinstance(limit, int) or limit <= 0:
         return CodexHistoryWindow(0, size, False)
     byte_budget = max(1024 * 1024, int(max_bytes))
+    scan_end = None
+    if before is not None and seek_index is not None and size == seek_index.source.size:
+        scan_end = seek_index.lookup(path, before)
+    else:
+        seek_index = None
 
     # Current app-server rollouts have an authoritative task_started boundary
     # for user and assistant-only continuation turns.  Fall back to historical
@@ -1934,8 +1945,14 @@ def codex_history_window_info(
         target_found = before is None
         boundaries: list[_CodexHistoryBoundary] = []
         newest_boundary: _CodexHistoryBoundary | None = None
-        saw_boundary = False
-        for boundary in _history_boundary_records(path, use_turns=use_turns):
+        # A skipped suffix already proved this is a task-based rollout, even
+        # if the requested cursor doesn't occur in the remaining prefix.
+        saw_boundary = scan_end is not None
+        for boundary in _history_boundary_records(
+            path, use_turns=use_turns, end_offset=scan_end,
+        ):
+            if use_turns and seek_index is not None:
+                seek_index.observe(boundary)
             offset = boundary.offset
             cursor = boundary.cursor
             saw_boundary = True

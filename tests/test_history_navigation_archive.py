@@ -821,7 +821,21 @@ async def test_archive_append_reprojects_late_item_and_terminal_updates(tmp_path
         translated.append(turn["id"])
         return translate(sid, turn, *args, **kwargs)
     monkeypatch.setattr(codex_history, "_translate_segment", record)
-    incremental = await read(state)
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", trace)
+        incremental = await read(state)
+    # Version probes share one read transaction and one statement, even
+    # when an older item changed without changing the number of items.
+    assert sum("max(" in sql.lower() and "updated_at_ordinal" in sql
+               for sql in statements) == 1
     assert translated == ["turn-5", "turn-9"]
     assert incremental == fresh
     assert next(turn for turn in incremental if turn.id == "user-5").blocks[0]["text"] == "Late answer"
