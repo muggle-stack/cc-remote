@@ -8,7 +8,8 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 import json
-from threading import RLock
+import os
+from threading import Lock, RLock
 
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint,
@@ -30,8 +31,17 @@ class IncrementalJsonlProjection:
         self._entries: OrderedDict[str, _Projection] = OrderedDict()
         self._bytes = 0
         self._lock = RLock()
+        self._path_locks: dict[str, Lock] = {}
 
     def read(self, path, factory, update, bounded_lines):
+        resolved = os.path.realpath(os.fspath(path))
+        with self._lock:
+            path_lock = self._path_locks.setdefault(resolved, Lock())
+        # Viewers opening the same session share one pass over it.
+        with path_lock:
+            return self._read(path, factory, update, bounded_lines)
+
+    def _read(self, path, factory, update, bounded_lines):
         source = HistorySourceFingerprint.capture(path)
         with self._lock:
             previous = self._entries.get(source.path)
