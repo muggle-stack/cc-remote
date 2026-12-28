@@ -340,6 +340,7 @@ fi
   PYTHONPATH="$NEW_RELEASE_DIR" "$NEW_RELEASE_DIR/.venv/bin/python" -c \
     'import os; from dotenv import load_dotenv; load_dotenv(os.environ["CC_REMOTE_ENV_FILE"]); import fastapi, httpx, pydantic, uvicorn, websockets; from cc_remote.config import relay_config, validate_relay_config; validate_relay_config(relay_config())'
 )
+"$NEW_RELEASE_DIR/.venv/bin/python" -I -B "$NEW_RELEASE_DIR/deploy/slim_release.py" trim "$NEW_RELEASE_DIR"
 chown -R root:ccremote "$NEW_RELEASE_DIR"
 harden_release_permissions "$NEW_RELEASE_DIR"
 chown -R root:ccremote "$RUNTIMES_DIR"

@@ -610,6 +610,7 @@ from cc_remote.wrapper.machine import WrapperMachine
 assert WrapperMachine
 PY
   )
+  "$stage/.venv/bin/python" -I -B "$stage/deploy/slim_release.py" trim "$stage"
   if [ "$system" = linux ]; then
     chown -R root:root "$runtimes"
     chmod -R a+rX,go-w "$runtimes"

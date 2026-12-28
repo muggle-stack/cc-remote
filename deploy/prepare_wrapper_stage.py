@@ -509,6 +509,11 @@ def prepare_stage(
             venv=validation_stage_venv,
         )
         if created_venv:
+            _run_checked(
+                [str(validation_python), "-I", "-B",
+                 str(Path(__file__).with_name("slim_release.py")), "trim", str(stage)],
+                environment=environment,
+            )
             _normalize_venv_permissions(venv)
         payload: dict[str, object] = {
             "schema": MANIFEST_SCHEMA,
