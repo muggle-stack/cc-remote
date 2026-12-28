@@ -80,15 +80,15 @@ class IncrementalJsonlProjection:
             if temporary is not None:
                 Path(temporary).unlink(missing_ok=True)
 
-    def read(self, path, factory, update, bounded_lines):
+    def read(self, path, factory, update, bounded_lines, *, max_records=None):
         resolved = os.path.realpath(os.fspath(path))
         with self._lock:
             path_lock = self._path_locks.setdefault(resolved, Lock())
         # Viewers opening the same session share one pass over it.
         with path_lock:
-            return self._read(path, factory, update, bounded_lines)
+            return self._read(path, factory, update, bounded_lines, max_records)
 
-    def _read(self, path, factory, update, bounded_lines):
+    def _read(self, path, factory, update, bounded_lines, max_records):
         source = HistorySourceFingerprint.capture(path)
         with self._lock:
             previous = self._entries.get(source.path)
@@ -112,6 +112,8 @@ class IncrementalJsonlProjection:
         with open(source.path, encoding="utf-8") as stream:
             stream.seek(offset)
             for line in bounded_lines(stream):
+                if max_records is not None and row_count >= max_records:
+                    break
                 index = row_count
                 row_count += 1
                 try:

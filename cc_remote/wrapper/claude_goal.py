@@ -181,14 +181,13 @@ def read_claude_goal(
     if not source_path:
         return False, None
 
-    def update(state, record, index):
-        if index < _MAX_GOAL_RECORDS:
-            _apply_goal_record(state, record, session_id, now)
+    def update(state, record, _index):
+        _apply_goal_record(state, record, session_id, now)
 
     try:
         state = _goal_projection.read(
             source_path, lambda: {"goal": None, "tokens": {}}, update,
-            _bounded_jsonl_lines)
+            _bounded_jsonl_lines, max_records=_MAX_GOAL_RECORDS)
     except (OSError, UnicodeError):
         # Preserve an in-memory state when a concurrent transcript replace or
         # transient I/O failure prevents an authoritative refresh.

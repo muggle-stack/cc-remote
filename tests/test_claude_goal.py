@@ -265,3 +265,27 @@ def test_clear_goal_preserves_state_during_autonomous_claude_followup():
         assert transport.sent[-1] is result
 
     asyncio.run(run())
+
+
+def test_a_goal_scan_stops_reading_at_the_record_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(goal_module, "_MAX_GOAL_RECORDS", 3)
+    original = goal_module._bounded_jsonl_lines
+    seen = []
+
+    def counting(transcript):
+        for line in original(transcript):
+            seen.append(line)
+            yield line
+
+    monkeypatch.setattr(goal_module, "_bounded_jsonl_lines", counting)
+    path = tmp_path / "s.jsonl"
+    path.write_text("{}\n" * 50)
+    assert goal_module.read_claude_goal("sid", path=str(path)) == (True, None)
+    # One line past the cap is what shows that the cap was reached.
+    assert len(seen) == 4
+
+    with path.open("a") as out:
+        out.write("{}\n" * 50)
+    seen.clear()
+    assert goal_module.read_claude_goal("sid", path=str(path)) == (True, None)
+    assert len(seen) <= 1

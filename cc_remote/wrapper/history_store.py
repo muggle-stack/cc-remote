@@ -237,6 +237,11 @@ def _historical_turn_failure(value: Any) -> str:
 _PREFIX_REJECTIONS: dict[str, int] = {}
 
 
+def history_rejections() -> int:
+    """All failed checks so far, for caches that hold no source fingerprint."""
+    return sum(tuple(_PREFIX_REJECTIONS.values()))
+
+
 @dataclass(frozen=True)
 class HistorySourceFingerprint:
     """Identity of the exact transcript snapshot used to build a page."""

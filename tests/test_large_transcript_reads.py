@@ -7,9 +7,10 @@ import sqlite3
 
 import pytest
 
-from cc_remote.protocol import Ping
+from cc_remote.protocol import History, Ping
 from cc_remote.wrapper import claude_goal, claude_index, history_store
 from cc_remote.wrapper.claude_goal import read_claude_goal
+from cc_remote.wrapper.history_navigation import HistoryNavigation
 from cc_remote.wrapper.history_store import HistoryIndexStore, HistorySourceFingerprint
 from tests.test_history_store import _page
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -300,6 +301,36 @@ def test_a_publish_begun_before_a_failed_check_leaves_nothing(
     with sqlite3.connect(store.path) as connection:
         for table in ("history_pages", "history_turn_details", "history_image_assets"):
             assert not connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], table
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_walk", [False, True])
+async def test_a_failed_check_also_retires_navigation_indexes(chunked_session, during_walk):
+    store, path = chunked_session
+    navigation = HistoryNavigation()
+    walks = []
+
+    def finish_the_check():
+        for _ in range(20):
+            store._verify_pending_prefix(str(path))
+
+    async def read_page(before, limit):
+        walks.append(before)
+        if during_walk and len(walks) == 1:
+            finish_the_check()
+        return History(session_id="sid", revision="rev", detail="summary",
+                       before=before, turns=[], has_more=False)
+
+    _reparent_behind_an_append(path, 30, _linked_rows(61, 62))
+    _read(store, path)
+    await navigation.read("sid", "rev", "head", read_page)
+    finish_the_check()
+    await navigation.read("sid", "rev", "head", read_page)
+    await navigation.read("sid", "rev", "head", read_page)
+
+    # One walk from the rejected graph, one from the rebuilt one, then cached.
+    assert len(walks) == 2
+    await navigation.close()
 
 
 @pytest.mark.parametrize("edited", range(5, 56, 3))

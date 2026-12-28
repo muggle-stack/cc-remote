@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from cc_remote.media_upload import chat_media_title
 from cc_remote.protocol import History, NavigationTurn, TurnNavigationEntry, TurnNavigationPage
 from cc_remote.wrapper.codex_rpc import codex_history_rpc_scope
-from cc_remote.wrapper.history_store import materialize_history_turns
+from cc_remote.wrapper.history_store import history_rejections, materialize_history_turns
 
 
 NAVIGATION_PAGE_TURNS = 48
@@ -136,8 +136,8 @@ class HistoryNavigation:
     """
 
     def __init__(self):
-        self._indexes: OrderedDict[tuple[str, str, str], tuple[TurnNavigationPage, ...]] = OrderedDict()
-        self._pending: dict[tuple[str, str, str], asyncio.Task] = {}
+        self._indexes: OrderedDict[tuple[str, str, str, int], tuple[TurnNavigationPage, ...]] = OrderedDict()
+        self._pending: dict[tuple[str, str, str, int], asyncio.Task] = {}
         self._archives: dict[tuple[str, str, str | None], asyncio.Task] = {}
         self._archive_acks: dict[tuple, tuple[int, asyncio.Future]] = {}
         self._archive_deliveries: dict[tuple, asyncio.Task] = {}
@@ -260,7 +260,9 @@ class HistoryNavigation:
         self, sid: str, revision: str, before: str,
         read_page: Callable[[str, int], Awaitable[History]],
     ) -> tuple[TurnNavigationPage, ...]:
-        key = (sid, revision, before)
+        # A failed transcript check leaves the revision alone, yet an index
+        # walked before it, or still walking, may show the rejected branch.
+        key = (sid, revision, before, history_rejections())
         cached = self._indexes.get(key)
         if cached is not None:
             self._indexes.move_to_end(key)
@@ -279,7 +281,7 @@ class HistoryNavigation:
             raise
 
     async def _build(self, key, read_page) -> tuple[TurnNavigationPage, ...]:
-        sid, revision, before = key
+        sid, revision, before, _ = key
         pages = []
         seen = set()
         try:
