@@ -1927,6 +1927,12 @@ def _codex_visible_process_offsets(
     return offsets
 
 
+@dataclass
+class _CatalogRead:
+    task: asyncio.Task
+    waiters: int = 0
+
+
 class _CodexHistoryProfiles:
     """Dispatch official history reads to the matching CODEX_HOME.
 
@@ -2811,6 +2817,8 @@ class WrapperMachine:
             tuple[str, str], asyncio.Task
         ] = {}
         self._capabilities_command_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._codex_catalog_reads: dict[tuple, _CatalogRead] = {}
+        self._codex_catalog_writers = 0
         # A broker-owned Claude model change can pause for a Remote answer.
         # Keep it off the serial receive lane so AnswerQuestion can be handled.
         self._interactive_control_tasks: dict[
@@ -22439,6 +22447,42 @@ class WrapperMachine:
                  client_id=client_id)
         return msg
 
+    async def _read_codex_catalog(self, key, discover):
+        read = self._codex_catalog_reads.get(key)
+        if read is None or read.task.done():
+            read = _CatalogRead(asyncio.create_task(discover()))
+            self._codex_catalog_reads[key] = read
+            self._resource_counts["codex_catalog_reads"] += 1
+        else:
+            self._resource_counts["codex_catalog_joins"] += 1
+        read.waiters += 1
+        try:
+            return await asyncio.shield(read.task)
+        finally:
+            read.waiters -= 1
+            if not read.waiters:
+                if self._codex_catalog_reads.get(key) is read:
+                    del self._codex_catalog_reads[key]
+                # A disconnected waiter must not cancel another client's read.
+                # Reap the subprocess even if every waiter left during discovery.
+                if not read.task.done():
+                    read.task.cancel()
+                await asyncio.gather(read.task, return_exceptions=True)
+
+    @contextmanager
+    def _changing_engine_capabilities(self, engine):
+        if engine != "codex":
+            yield
+            return
+        # Changes can affect every cwd. Existing clients may finish their read,
+        # but a refresh after a write must never join a pre-write discovery.
+        self._codex_catalog_reads.clear()
+        self._codex_catalog_writers += 1
+        try:
+            yield
+        finally:
+            self._codex_catalog_writers -= 1
+
     async def _handle_get_engine_capabilities(self, cmd):
         engine = cmd.engine
         space = getattr(cmd, "space", "code")
@@ -22454,29 +22498,10 @@ class WrapperMachine:
             )
             await self.transport.send(error)
             return error
-        target_cwd = getattr(cmd, "cwd", None)
-        if not target_cwd:
-            focused = self._focused_ctx()
-            if (
-                focused is not None
-                and focused.engine == engine
-                and focused.space == space
-                and (
-                    (
-                        claude_profile is None
-                        or self._claude_profile_for_ctx(focused).id
-                        == claude_profile.id
-                    )
-                    and (
-                        codex_profile is None
-                        or self._codex_profile_for_ctx(focused).id
-                        == codex_profile.id
-                    )
-                )
-            ):
-                target_cwd = focused.cwd
-        if not target_cwd:
-            target_cwd = self.cfg.cc_cwd
+        target_cwd = (
+            self._engine_capability_cwd(cmd, codex_profile, claude_profile)
+            or self.cfg.cc_cwd
+        )
         client_id = getattr(cmd, "client_id", None)
         try:
             codex_home = (
@@ -22495,10 +22520,21 @@ class WrapperMachine:
                     discover_kwargs["isolate_claude_account_env"] = (
                         self._claude_profiles_explicit
                     )
-            items, errors, notes = await engine_capabilities(
-                engine, target_cwd, space, self.cfg.claude_bin,
-                **discover_kwargs,
-            )
+
+            async def discover():
+                return await engine_capabilities(
+                    engine, target_cwd, space, self.cfg.claude_bin, **discover_kwargs,
+                )
+
+            owner = getattr(cmd, "owner_id", None)
+            if codex_profile is not None and owner and not self._codex_catalog_writers:
+                # A full inventory starts an app-server and may launch every MCP.
+                # Share the read only. Each client keeps its own validated reply.
+                key = (owner, codex_profile.id, codex_home, self._codex_profile_revision,
+                       target_cwd, space, discover_kwargs["skills_only"])
+                items, errors, notes = await self._read_codex_catalog(key, discover)
+            else:
+                items, errors, notes = await discover()
         except Exception:
             log.exception(
                 "engine capability discovery failed", engine=engine, space=space
@@ -22609,13 +22645,14 @@ class WrapperMachine:
                     mutation_kwargs["isolate_claude_account_env"] = (
                         self._claude_profiles_explicit
                     )
-            await manage_engine_plugin(
-                cmd.engine,
-                cmd.plugin_id,
-                cmd.action,
-                target_cwd,
-                **mutation_kwargs,
-            )
+            with self._changing_engine_capabilities(cmd.engine):
+                await manage_engine_plugin(
+                    cmd.engine,
+                    cmd.plugin_id,
+                    cmd.action,
+                    target_cwd,
+                    **mutation_kwargs,
+                )
         except Exception as exc:
             logger_call = log.warning if isinstance(exc, ValueError) else log.exception
             logger_call("engine plugin mutation failed", engine=cmd.engine,
@@ -22648,13 +22685,14 @@ class WrapperMachine:
                 claude_root = self._claude_config_root(claude_profile)
                 if claude_root is not None:
                     mutation_kwargs["claude_config_root"] = claude_root
-            await manage_engine_skill(
-                cmd.engine,
-                cmd.action,
-                self._engine_capability_cwd(
-                    cmd, codex_profile, claude_profile),
-                **mutation_kwargs,
-            )
+            with self._changing_engine_capabilities(cmd.engine):
+                await manage_engine_skill(
+                    cmd.engine,
+                    cmd.action,
+                    self._engine_capability_cwd(
+                        cmd, codex_profile, claude_profile),
+                    **mutation_kwargs,
+                )
         except Exception as exc:
             logger_call = log.warning if isinstance(exc, ValueError) else log.exception
             logger_call("engine skill mutation failed", engine=cmd.engine,
@@ -22676,20 +22714,21 @@ class WrapperMachine:
                     hook_kwargs["isolate_claude_account_env"] = (
                         self._claude_profiles_explicit
                     )
-            await manage_engine_hook(
-                cmd.engine,
-                cmd.action,
-                self._engine_capability_cwd(
-                    cmd, codex_profile, claude_profile),
-                space=getattr(cmd, "space", "code"),
-                hook_id=getattr(cmd, "hook_id", None),
-                event=getattr(cmd, "event", None),
-                matcher=getattr(cmd, "matcher", None) or "",
-                command=getattr(cmd, "command", None) or "",
-                timeout=getattr(cmd, "timeout", None) or 60,
-                scope=getattr(cmd, "scope", "user"),
-                **hook_kwargs,
-            )
+            with self._changing_engine_capabilities(cmd.engine):
+                await manage_engine_hook(
+                    cmd.engine,
+                    cmd.action,
+                    self._engine_capability_cwd(
+                        cmd, codex_profile, claude_profile),
+                    space=getattr(cmd, "space", "code"),
+                    hook_id=getattr(cmd, "hook_id", None),
+                    event=getattr(cmd, "event", None),
+                    matcher=getattr(cmd, "matcher", None) or "",
+                    command=getattr(cmd, "command", None) or "",
+                    timeout=getattr(cmd, "timeout", None) or 60,
+                    scope=getattr(cmd, "scope", "user"),
+                    **hook_kwargs,
+                )
         except Exception as exc:
             # Never log the Hook command: it may legitimately contain tokens or
             # other local secrets. Engine/action are sufficient diagnostics.

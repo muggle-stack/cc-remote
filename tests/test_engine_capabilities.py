@@ -744,3 +744,144 @@ def test_machine_forwards_work_space_to_plugin_backend(monkeypatch, tmp_path):
         assert transport.sent[-1].type == "engine_capabilities"
 
     asyncio.run(run())
+
+
+def _catalog_command(client, **options):
+    return GetEngineCapabilities(**{
+        "engine": "codex", "client_id": client, "cmd_id": f"get-{client}",
+        "owner_id": "user", "cwd": "/repo", **options,
+    })
+
+
+@pytest.mark.asyncio
+async def test_codex_catalog_shares_only_concurrent_matching_reads(monkeypatch, tmp_path):
+    from tests.test_codex_profiles import _machine
+
+    machine, transport = _machine(tmp_path)
+    calls = []
+
+    async def discover(engine, cwd, space, _bin, **kwargs):
+        calls.append((engine, cwd, space, kwargs))
+        await asyncio.sleep(0)
+        return [{"kind": "mcp", "name": "test", "id": "test"}], [], []
+
+    monkeypatch.setattr(machine_module, "engine_capabilities", discover)
+    read = machine._handle_get_engine_capabilities
+    commands = [
+        _catalog_command("mac", codex_profile_id="primary"),
+        _catalog_command("phone"),  # same resolved profile
+        _catalog_command("stack", codex_profile_id="stack"),
+        _catalog_command("user2", owner_id="user2"),
+        _catalog_command("directory", cwd="/second"),
+        _catalog_command("work", space="work"),
+        _catalog_command("skills", skills_only=True),
+        _catalog_command("legacy1", owner_id=None),
+        _catalog_command("legacy2", owner_id=None),
+    ]
+    replies = await asyncio.gather(*(read(cmd) for cmd in commands))
+    assert len(calls) == len(commands) - 1
+    assert machine._resource_counts["codex_catalog_joins"] == 1
+    assert {(r.to, r.request_id) for r in transport.sent} == {
+        (cmd.client_id, cmd.cmd_id) for cmd in commands}
+    assert replies[0].items == replies[1].items
+    assert replies[0].items[0] is not replies[1].items[0]
+    assert replies[2].codex_profile_id == "stack"
+    await read(_catalog_command("again"))
+    assert len(calls) == len(commands)
+    assert not machine._codex_catalog_reads
+
+
+@pytest.mark.asyncio
+async def test_codex_catalog_disconnect_only_stops_the_last_waiter(monkeypatch):
+    machine, transport = _mk_machine()
+    started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def discover(*args, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return [], [], ["ok"]
+
+    monkeypatch.setattr(machine_module, "engine_capabilities", discover)
+    read = machine._handle_get_engine_capabilities
+    one = asyncio.create_task(read(_catalog_command("mac")))
+    two = asyncio.create_task(read(_catalog_command("phone")))
+    await asyncio.wait_for(started.wait(), 2)
+    one.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await one
+    assert not cancelled.is_set()
+    release.set()
+    assert (await two).notes == ["ok"]
+    assert [msg.to for msg in transport.sent] == ["phone"]
+    started.clear()
+    release.clear()
+    last = asyncio.create_task(read(_catalog_command("last")))
+    await asyncio.wait_for(started.wait(), 2)
+    last.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await last
+    assert cancelled.is_set()
+    assert not machine._codex_catalog_reads
+
+
+@pytest.mark.asyncio
+async def test_codex_catalog_failure_does_not_poison_retries(monkeypatch):
+    machine, _ = _mk_machine()
+    calls = 0
+
+    async def discover(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("test failure")
+        return [], [], ["fresh"]
+
+    monkeypatch.setattr(machine_module, "engine_capabilities", discover)
+    read = machine._handle_get_engine_capabilities
+    replies = await asyncio.gather(read(_catalog_command("mac")), read(_catalog_command("phone")))
+    assert all(r.errors == ["capability discovery failed"] for r in replies)
+    assert (await read(_catalog_command("retry"))).notes == ["fresh"]
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_codex_catalog_mutation_refresh_does_not_join_stale_reads(monkeypatch, fail):
+    machine, transport = _mk_machine()
+    started, release = asyncio.Event(), asyncio.Event()
+    changed = False
+
+    async def discover(*args, **kwargs):
+        if not changed:
+            started.set()
+            await release.wait()
+            return [], [], ["old"]
+        return [], [], ["new"]
+
+    async def mutate(*args, **kwargs):
+        nonlocal changed
+        changed = True
+        if fail:
+            raise ValueError("unconfirmed after write")
+
+    monkeypatch.setattr(machine_module, "engine_capabilities", discover)
+    monkeypatch.setattr(machine_module, "manage_engine_plugin", mutate)
+    read = machine._handle_get_engine_capabilities
+    old = asyncio.create_task(read(_catalog_command("old")))
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        cmd = ManageEnginePlugin(
+            engine="codex", action="install", plugin_id="example", cwd="/repo",
+            client_id="mac", owner_id="user", cmd_id="change",
+        )
+        await asyncio.wait_for(machine._handle_manage_engine_plugin(cmd), 2)
+        assert transport.sent[-1].request_id == "change"
+        assert transport.sent[-1].notes == ["new"]
+    finally:
+        release.set()
+        assert (await old).notes == ["old"]
+    assert not machine._codex_catalog_reads and not machine._codex_catalog_writers
