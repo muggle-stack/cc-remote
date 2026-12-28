@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
+from cc_remote.wrapper import without_httpx_cli  # noqa: F401  (before httpx)
 from cc_remote.config import validate_wrapper_config, wrapper_config
 from cc_remote.log import logger
 from cc_remote.wrapper.machine import WrapperMachine
