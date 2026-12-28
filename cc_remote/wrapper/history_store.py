@@ -15,6 +15,7 @@ import re
 import sqlite3
 import sys
 import time
+import zlib
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -113,7 +114,10 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # Rebuild Claude pages/details missing split batches or containing teammate messages.
 # v71 uses the complete queued task text for matching, including elided fragments.
 # v72 keeps the original position of byte-identical UUID replays.
-_SCHEMA_VERSION = 72
+# v73 stores cached payloads zlib-compressed; read them through ccr_json() in SQL
+# and _plain() in Python. Older builds see a newer version and rebuild the cache.
+_SCHEMA_VERSION = 73
+_COMPRESS_OVER_BYTES = 1024
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -130,15 +134,31 @@ _SUMMARY_LIVE_MESSAGE_MAX_CHARS = 16 * 1024
 _SUMMARY_LIVE_FIELD_MAX_CHARS = 4 * 1024
 _SUMMARY_LIVE_BLOCK_MAX = 24
 _SUMMARY_BLOCK_MAX = 32
+def _pack(payload: Any) -> Any:
+    if not isinstance(payload, bytes) or len(payload) <= _COMPRESS_OVER_BYTES:
+        return payload
+    return zlib.compress(payload, 1)
+
+
+def _plain(stored: Any) -> Any:
+    """The JSON a payload column holds, whether or not it was stored compressed."""
+    if not isinstance(stored, bytes) or stored[:1] != b"x":  # zlib streams start with 0x78
+        return stored
+    try:
+        return zlib.decompress(stored)
+    except zlib.error:
+        return stored  # handled like any other corrupt row
+
+
 _VOLATILE_EVENT_FIELDS = frozenset({"ts", "seq", "to", "route_id"})
 _SUMMARY_PAGE_PAYLOAD_SQL = """
 json_set(
-    payload_json,
+    ccr_json(payload_json),
     '$.events',
     COALESCE(
         (
             SELECT json_group_array(json(event.value))
-            FROM json_each(payload_json, '$.events') AS event
+            FROM json_each(ccr_json(payload_json), '$.events') AS event
             WHERE json_extract(event.value, '$.type') IN ('model', 'effort')
         ),
         json('[]')
@@ -1628,6 +1648,8 @@ class HistoryIndexStore:
         connection = sqlite3.connect(self.path, timeout=5)
         try:
             connection.row_factory = sqlite3.Row
+            connection.create_function("ccr_json", 1, _plain, deterministic=True)
+            connection.create_function("ccr_pack", 1, _pack, deterministic=True)
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute("PRAGMA journal_mode=WAL")
             with connection:
@@ -1674,7 +1696,7 @@ class HistoryIndexStore:
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(
                         f"DELETE FROM {table} WHERE engine='codex' AND "
-                        "(instr(payload_json, ?) OR instr(payload_json, ?) OR instr(payload_json, ?))",
+                        "(instr(ccr_json(payload_json), ?) OR instr(ccr_json(payload_json), ?) OR instr(ccr_json(payload_json), ?))",
                         (b'"type":"turn_end"', b'"tool":"webSearch"', b'tools.web__run('),
                     )
             if current in range(61, 68):
@@ -1682,8 +1704,8 @@ class HistoryIndexStore:
                 # them and all source-bound details across the migration.
                 connection.execute(
                     "DELETE FROM history_pages WHERE engine='codex' AND "
-                    "(instr(payload_json, ?) OR instr(payload_json, ?) OR instr(payload_json, ?) "
-                    "OR instr(payload_json, ?))",
+                    "(instr(ccr_json(payload_json), ?) OR instr(ccr_json(payload_json), ?) OR instr(ccr_json(payload_json), ?) "
+                    "OR instr(ccr_json(payload_json), ?))",
                     (b'"processDetailState":"present"', b'"tool":"ask_user"',
                      b'"tool":"request_user_input"', b'"channel":"commentary"'),
                 )
@@ -1697,7 +1719,7 @@ class HistoryIndexStore:
                 for table in ("history_pages", "history_turn_details"):
                     connection.execute(
                         f"DELETE FROM {table} WHERE engine='codex' AND "
-                        "(instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)",
+                        "(instr(ccr_json(payload_json), ?) > 0 OR instr(ccr_json(payload_json), ?) > 0)",
                         (f'"error":"{_GENERIC_HISTORY_TURN_FAILURE}"'.encode(),
                          '"message":"Codex 本次回复未完成，请重试。"'.encode()),
                     )
@@ -2144,6 +2166,10 @@ class HistoryIndexStore:
             if current != _SCHEMA_VERSION:
                 if current < 69:
                     connection.execute("DELETE FROM codex_history_readouts")
+                for table in ("history_pages", "history_turn_details", "history_agent_details"):
+                    connection.execute(
+                        f"UPDATE {table} SET payload_json=ccr_pack(payload_json) "
+                        "WHERE substr(payload_json, 1, 1) != x'78'")
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
         try:
             os.chmod(self.path, 0o600)
@@ -2733,7 +2759,7 @@ class HistoryIndexStore:
                 (now, *parameters),
             )
         try:
-            raw_payload = row["payload_json"]
+            raw_payload = _plain(row["payload_json"])
             payload = json.loads(
                 raw_payload
                 if isinstance(raw_payload, str)
@@ -2815,7 +2841,7 @@ class HistoryIndexStore:
                 != row["source_tail_sha256"]):
             return None
         try:
-            raw_payload = row["payload_json"]
+            raw_payload = _plain(row["payload_json"])
             payload = json.loads(
                 raw_payload
                 if isinstance(raw_payload, str)
@@ -2887,7 +2913,7 @@ class HistoryIndexStore:
                 (session_id, engine, source.token, source.path,
                  source.device, source.inode, source.size,
                  source.head_sha256, source.tail_sha256,
-                 self._page_cursor(engine, before), int(limit), payload, len(payload), now, now),
+                 self._page_cursor(engine, before), int(limit), _pack(payload), len(payload), now, now),
             )
             # A changed source makes every older snapshot for this session
             # unreachable.  Delete it eagerly rather than waiting for global LRU.
@@ -2948,7 +2974,7 @@ class HistoryIndexStore:
                     accessed_at=excluded.accessed_at
                 """,
                 (session_id, engine, source.token, source.path, turn_id,
-                 detail_payload, len(detail_payload), now, now),
+                 _pack(detail_payload), len(detail_payload), now, now),
             )
 
     def put_turn_details(
@@ -2983,7 +3009,7 @@ class HistoryIndexStore:
         turn_id: str,
     ) -> tuple[tuple[dict[str, Any], ...], int] | None:
         try:
-            payload = json.loads(bytes(payload_json).decode("utf-8"))
+            payload = json.loads(bytes(_plain(payload_json)).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
             return None
         parts = 1
@@ -3078,7 +3104,7 @@ class HistoryIndexStore:
             for page_row in pages:
                 try:
                     page_payload = json.loads(
-                        bytes(page_row["payload_json"]).decode("utf-8"))
+                        bytes(_plain(page_row["payload_json"])).decode("utf-8"))
                     page = MaterializedHistoryPage.from_payload(page_payload)
                 except (UnicodeDecodeError, json.JSONDecodeError,
                         ValueError, TypeError):
@@ -3232,7 +3258,7 @@ class HistoryIndexStore:
                     accessed_at=excluded.accessed_at
                 """,
                 (session_id, source.token, source.path, run_id,
-                 payload, len(payload), now, now),
+                 _pack(payload), len(payload), now, now),
             )
             connection.execute(
                 """
@@ -3262,7 +3288,7 @@ class HistoryIndexStore:
             if row is None:
                 return None
             try:
-                payload = json.loads(bytes(row["payload_json"]).decode("utf-8"))
+                payload = json.loads(bytes(_plain(row["payload_json"])).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
                 payload = None
             if not (isinstance(payload, list)

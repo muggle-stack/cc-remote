@@ -42,6 +42,7 @@ from cc_remote.protocol import (
     Model, Effort,
     is_downstream,
 )
+from cc_remote.wrapper import history_store
 from cc_remote.wrapper import machine as mm
 from cc_remote.wrapper import codex_stream as codex_stream_module
 from cc_remote.wrapper import stream as stream_module
@@ -5034,7 +5035,7 @@ def test_cached_claude_assistant_only_detail_keeps_identity_across_pages(tmp_pat
                 "SELECT payload_json FROM history_turn_details WHERE session_id=?",
                 (sid,),
             ).fetchone()[0]
-        assert json.loads(cached) == list(events)
+        assert json.loads(history_store._plain(cached)) == list(events)
 
     asyncio.run(go())
 
