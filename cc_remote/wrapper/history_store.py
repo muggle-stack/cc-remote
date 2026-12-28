@@ -2387,6 +2387,18 @@ class HistoryIndexStore:
                                 "prefix_pending=? WHERE source_path=? AND prefix_digest=?",
                                 (pending, resolved, state["prefix_digest"]),
                             )
+                    converted = state["prefix_digest"] if rebuild else digest.hexdigest()
+                    if converted != state["prefix_digest"]:
+                        # A digest saved whole was just checked and rechunked.
+                        # A read with nothing new to publish compares against
+                        # the row, so the row has to carry the new form now.
+                        with self._connect() as connection:
+                            connection.execute(
+                                "UPDATE claude_compact_sources SET prefix_digest=? "
+                                "WHERE source_path=? AND prefix_digest=?",
+                                (converted, resolved, state["prefix_digest"]),
+                            )
+                        state = {**dict(state), "prefix_digest": converted}
             if rebuild:
                 digest = new_prefix_digest(target_size)
                 indexed_size = 0

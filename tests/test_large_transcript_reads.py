@@ -151,3 +151,45 @@ def test_an_edit_behind_an_append_is_found_by_later_unchanged_reads(
         seen.append(parent_of_edited())
 
     assert seen[-1] == "u007"
+
+
+@pytest.mark.parametrize("change", ["append", "metadata"])
+def test_a_digest_that_outgrew_the_threshold_is_saved_before_it_is_compared(
+        tmp_path, small_chunks, change):
+    path = tmp_path / "s.jsonl"
+
+    def rows(first, stop):
+        return "".join(json.dumps({
+            "type": "user", "uuid": f"u{number:03}", "parentUuid": f"u{number - 1:03}",
+            "message": {"role": "user", "content": "x" * 900},
+        }) + "\n" for number in range(first, stop))
+
+    store = HistoryIndexStore(tmp_path / "index")
+
+    def visible(_row):
+        return True
+
+    def read(snapshot_size):
+        return store.get_claude_compact_index(
+            str(path), snapshot_size=snapshot_size, max_record_bytes=1 << 20,
+            max_entries=1000, visible_user=visible)
+
+    # Indexed below the threshold, then extended past it: still a whole digest.
+    path.write_text(rows(1, 11))
+    read(None)
+    with path.open("a") as out:
+        out.write(rows(11, 31))
+    grown = read(None).indexed_size
+
+    # Neither read below has new records to publish.
+    if change == "append":
+        with path.open("a") as out:
+            out.write(rows(31, 32))
+        index = read(grown)
+    else:
+        path.chmod(0o600)
+        index = read(None)
+
+    assert index is not None
+    assert (index.indexed_size, index.leaf) == (grown, "u030")
+
