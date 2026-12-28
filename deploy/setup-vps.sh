@@ -321,15 +321,23 @@ if [ -x "$NEW_RELEASE_DIR/bin/uv" ]; then
     "$NEW_RELEASE_DIR/bin/uv" venv \
     --no-project --managed-python --python "$PYTHON_RUNTIME" \
     "$NEW_RELEASE_DIR/.venv"
-  "$NEW_RELEASE_DIR/bin/uv" pip sync \
-    --python "$NEW_RELEASE_DIR/.venv/bin/python" \
-    --require-hashes --only-binary=:all: --no-binary=http-ece \
-    "$NEW_RELEASE_DIR/requirements-relay.lock"
+  # A persistent uv cache would keep every wheel, including what is pruned
+  # below. Keep it in the stage unless the operator has their own or is offline.
+  (
+    # UV_LINK_MODE=symlink would leave the packages dangling once it is gone.
+    [ -n "${UV_CACHE_DIR:-}${UV_OFFLINE:-}" ] || \
+      export UV_CACHE_DIR="$NEW_RELEASE_DIR/.uv-cache" UV_LINK_MODE=hardlink
+    "$NEW_RELEASE_DIR/bin/uv" pip sync \
+      --python "$NEW_RELEASE_DIR/.venv/bin/python" \
+      --require-hashes --only-binary=:all: --no-binary=http-ece \
+      "$NEW_RELEASE_DIR/requirements-relay.lock"
+  )
+  rm -rf "$NEW_RELEASE_DIR/.uv-cache"
 else
   # Manual source deployments retain the Python 3.10+ path documented before
   # v3 release bundles. Published assets always take the managed-Python branch.
   python3 -m venv "$NEW_RELEASE_DIR/.venv"
-  "$NEW_RELEASE_DIR/.venv/bin/python" -m pip install \
+  "$NEW_RELEASE_DIR/.venv/bin/python" -m pip install --no-cache-dir \
     --require-hashes --only-binary=:all: --no-binary=http-ece \
     -r "$NEW_RELEASE_DIR/requirements-relay.lock"
 fi
