@@ -31,6 +31,60 @@ def _page(label):
     )
 
 
+@pytest.mark.parametrize("first", ["window", "graph"])
+def test_window_and_graph_share_append_verification(tmp_path, monkeypatch, first):
+    from cc_remote.wrapper import history_store
+
+    path = tmp_path / "chat.jsonl"
+    path.write_text(_row("old"))
+    store = HistoryIndexStore(tmp_path / "index")
+    assert _index(store, path).leaf == "old"
+    old_end = path.stat().st_size
+    with path.open("a") as out:
+        out.write(_row("new"))
+
+    calls = []
+    started, second, release = Event(), Event(), Event()
+    original = history_store.prefix_digest
+    scan_lock = store._compact_scan_lock
+
+    def enter(source):
+        if started.is_set():
+            second.set()
+        return scan_lock(source)
+
+    def check(source, size):
+        calls.append(size)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        return original(source, size)
+
+    monkeypatch.setattr(store, "_compact_scan_lock", enter)
+    monkeypatch.setattr(history_store, "prefix_digest", check)
+
+    def window():
+        return store.read_claude_window(
+            str(path), snapshot_size=None, max_record_bytes=1024, max_entries=20,
+            visible_user=lambda row: True, select=lambda db, file, key, end, linear: end,
+        )
+
+    readers = {"window": window, "graph": lambda: _index(store, path)}
+    last = "window" if first == "graph" else "graph"
+    with ThreadPoolExecutor(2) as pool:
+        jobs = {first: pool.submit(readers[first])}
+        try:
+            assert started.wait(5)
+            jobs[last] = pool.submit(readers[last])
+            assert second.wait(5)
+        finally:
+            release.set()
+        assert jobs["window"].result(timeout=5) == path.stat().st_size
+        assert jobs["graph"].result(timeout=5).leaf == "new"
+    assert calls == [old_end]
+    assert not store._compact_scans
+
+
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_compact_scan_does_not_block_other_history_reads_or_writes(tmp_path, rebuild):
     path = tmp_path / "transcript.jsonl"

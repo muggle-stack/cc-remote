@@ -16017,6 +16017,13 @@ class WrapperMachine:
             if before is not None and revision != self._history_revision(sid):
                 # The cursor was issued for a different history generation.
                 raise HistoryReadBusy
+            if profile is not None:
+                profile.parallel_claude_verify = (
+                    engine == "claude" and (not background or profile.visible_refresh)
+                    and not profile.prefetch and not immediate
+                    and self._resource_budget.mode == "performance"
+                    and self._history_scheduler.has_spare_capacity_for_current_read()
+                )
             return await read()
 
         return await self._history_scheduler.run(
@@ -17446,6 +17453,12 @@ class WrapperMachine:
 
         async def refresh() -> None:
             provisional_attempts = 0
+            # A provisional first paint leaves the requesting viewer waiting
+            # for the authoritative head. Keep its background queue priority,
+            # and never pass the hint on to a rescan or a watch mirror.
+            parent = history_profile.get()
+            visible = bool(parent and parent.parallel_claude_verify and not mirror
+                           and before is None and detail == "summary")
             try:
                 while True:
                     if mirror and watch and self._watch.get(sid) is not watch:
@@ -17455,7 +17468,9 @@ class WrapperMachine:
                     self._history_refresh_dirty.discard(key)
                     scan_started = time.monotonic()
                     revision = self._history_revision(sid)
-                    profile = HistoryReadProfile(background=True, wait_for_space=True)
+                    profile = HistoryReadProfile(
+                        background=True, wait_for_space=True, visible_refresh=visible)
+                    visible = False
                     token = history_profile.set(profile)
                     try:
                         if mirror or (is_codex and detail == "summary"):

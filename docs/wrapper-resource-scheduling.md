@@ -14,6 +14,28 @@ Live Claude plan events continue to update the store when a reader is busy. One 
 
 Claude and Codex ownership probes finish their state updates under the watch lock and publish mirrors after releasing it. A successful manual takeover folds any change observed during its ownership scan into one history update after the final control state. Pending or failed takeovers still publish changes observed by the scan. A busy mirror leaves a coalesced background refresh. The watch retries on its next pass if the refresh backlog is full. Queued takeover notices follow the corresponding authoritative history. Mirror saturation preserves the outcome of an accepted takeover and the native terminal result of a Broker turn.
 
+## Large Claude transcripts
+
+The bounded page reader and the ancestry graph share one scan at a time per
+resolved path within a history store. Each reader still selects its own
+snapshot and builds its own result. A changed file requires reading the
+entire indexed prefix again. Only new complete records need parsing on a
+verified append. An interior rewrite forces a rebuild.
+
+For prefixes of at least 256 MiB, a high-performance Claude page request can
+use one extra thread when it is the sole admitted read, the queue is empty,
+the scheduler has spare capacity, and Python reports at least four CPUs and
+supports positioned reads. The first refresh of a provisional summary for
+that viewer can use the same optimization at background priority. Prefetch,
+watch mirrors, ordinary background reads and the other two profiles keep
+serial verification. The process permits at most one helper at a time.
+
+An in-memory copy of the SHA-256 state near the midpoint lets the helper read
+the second range while the caller verifies the first. Both the midpoint and
+the original full checksum in SQLite must match, and the source must remain
+stable. The first verification after a restart or a large size change seeds
+the midpoint serially. The index format and total bytes checked are unchanged.
+
 ## Adding a reader
 
 - Perform permission checks before sharing work. Use the scoped wire session ID. Keep owner, revision and page parameters in the sharing key. Head and full event pages also require the same live sequence. Across live deltas only share authoritative older summaries with completed turns and verified source and projection receipts. Refresh control fields on a separate reply. Copy the page before adding recipient-specific fields. DSH and Gemini keep their native snapshot and ownership checks.

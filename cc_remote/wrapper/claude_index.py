@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from typing import BinaryIO
 
 from cc_remote.wrapper.claude_compaction import compact_metadata, manual_compact_prompt
@@ -13,6 +16,8 @@ from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 # Bound a scan by the size of the structure, independent of an inline image,
 # tool output or file body. The full byte range remains addressable on disk.
 _CHUNK = 128 * 1024
+VERIFY_MIN_BYTES = 256 * 1024 * 1024
+_VERIFY_HELPER = BoundedSemaphore(1)
 _MAX_STRUCTURE = 2 * 1024 * 1024
 _DATA_VALUE = re.compile(rb'"data"\s*:\s*$')
 _B64 = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
@@ -200,6 +205,50 @@ def prefix_digest(source: BinaryIO, size: int):
         digest.update(chunk)
         size -= len(chunk)
     return digest
+
+
+def _finish_prefix(fd, offset, end, checkpoint):
+    # pread leaves the buffered reader's cursor alone, even on short reads.
+    digest = checkpoint.copy()
+    while offset < end:
+        chunk = os.pread(fd, min(end - offset, 512 * 1024), offset)
+        if not chunk:
+            raise OSError("Claude transcript shortened during index verification")
+        digest.update(chunk)
+        offset += len(chunk)
+    return digest
+
+
+def verify_large_prefix(source, size, checkpoint):
+    """Recheck both halves against a trusted, process-local SHA-256 checkpoint.
+
+    The second half continues the original digest. Its result is usable only
+    if the newly read first half matches that checkpoint and the caller also
+    checks the final digest against SQLite. No hash state goes to disk.
+    """
+    if checkpoint is None or not size <= 3 * checkpoint[0] <= 2 * size:
+        # First access after restart, or a large jump in file size. Seed the
+        # next check while reading each byte exactly once in order.
+        offset = size // 2
+        middle = prefix_digest(source, offset)
+        return _finish_prefix(source.fileno(), offset, size, middle), (offset, middle)
+    if not _VERIFY_HELPER.acquire(blocking=False):
+        return prefix_digest(source, size), checkpoint
+    try:
+        offset, middle = checkpoint
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="claude-verify") as pool:
+            try:
+                tail = pool.submit(_finish_prefix, source.fileno(), offset, size, middle)
+            except RuntimeError:
+                # A worker may be unavailable during interpreter shutdown.
+                return prefix_digest(source, size), checkpoint
+            head = prefix_digest(source, offset)
+            digest = tail.result()
+            if head.digest() != middle.digest():
+                return None, None
+            return digest, checkpoint
+    finally:
+        _VERIFY_HELPER.release()
 
 
 class PendingRows:
