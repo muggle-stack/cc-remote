@@ -506,7 +506,7 @@ async def launch_helper(helper, restricted_apps):
             await listener.wait_closed()
 
 
-async def serve(helper, restricted_apps, cursor_socket=None):
+async def _serve(helper, restricted_apps, cursor_socket, stdin=None):
     async with launch_helper(helper, restricted_apps) as bridge:
         # A wrapper update can coexist with an older helper from a separate install.
         try:
@@ -521,11 +521,51 @@ async def serve(helper, restricted_apps, cursor_socket=None):
         if cursor_socket is not None and capabilities.get("cursor_lifecycle") is True:
             bridge.cursor = CursorLifecycle(bridge, cursor_socket)
         try:
-            async with stdio_server() as (reader, writer):
+            async with stdio_server(stdin=stdin) as (reader, writer):
                 await server.run(reader, writer, server.create_initialization_options())
         finally:
             if bridge.cursor is not None:
                 await bridge.cursor.close()
+
+
+async def serve(helper, restricted_apps, cursor_socket=None, lifetime_socket=None):
+    if lifetime_socket is None:
+        return await _serve(helper, restricted_apps, cursor_socket)
+
+    # A late agy spawn must not start an App for an already closed mount.
+    try:
+        async with asyncio.timeout(5):
+            owner, link = await asyncio.open_unix_connection(lifetime_socket)
+    except (OSError, TimeoutError):
+        return
+    try:
+        try:
+            async with asyncio.timeout(5):
+                if await owner.read(1) != b"1":
+                    return
+        except (OSError, TimeoutError):
+            return
+
+        # The SDK normally reads stdin on a worker thread. Cancelling that
+        # task cannot interrupt a blocking read while agy holds the pipe open.
+        stdin = asyncio.StreamReader(limit=4 * 1024 * 1024)
+        pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(stdin), sys.stdin.buffer)
+        service = asyncio.create_task(_serve(helper, restricted_apps, cursor_socket, stdin))
+        closed = asyncio.create_task(owner.read(1))
+        try:
+            await asyncio.wait((service, closed), return_when=asyncio.FIRST_COMPLETED)
+            if service.done():
+                await service
+        finally:
+            closed.cancel()
+            service.cancel()
+            pipe.close()
+            await asyncio.gather(closed, service, return_exceptions=True)
+    finally:
+        link.close()
+        with suppress(OSError):
+            await link.wait_closed()
 
 
 def main():
@@ -536,6 +576,7 @@ def main():
                         help="Ask on the Mac when a task needs access to a new app.")
     parser.add_argument("--helper", type=Path, default=HELPER)
     parser.add_argument("--cursor-socket", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--lifetime-socket", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("The computer helper requires macOS.")
@@ -548,7 +589,7 @@ def main():
         parser.error("Provide explicit macOS app bundle identifiers.")
     if not args.allow_app and not args.allow_app_requests:
         parser.error("Configure --allow-app or opt in to --allow-app-requests.")
-    asyncio.run(serve(args.helper.resolve(), args.allow_app, args.cursor_socket))
+    asyncio.run(serve(args.helper.resolve(), args.allow_app, args.cursor_socket, args.lifetime_socket))
 
 
 if __name__ == "__main__":

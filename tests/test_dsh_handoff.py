@@ -8,7 +8,8 @@ import pytest
 
 from cc_remote.wrapper.dsh_client import DshDesktop, DshError, TESTED_DSH_VERSION
 from cc_remote.wrapper.dsh_handoff import DshHandoff
-from tests.test_multisession import _mk_machine
+from cc_remote.wrapper.dsh_runtime import DshHandle
+from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 SID = "dsh@sample"
@@ -46,6 +47,35 @@ def prepare_return(rt):
 
     desktop.stream = Mock(side_effect=frames)
     return web, desktop
+
+
+@pytest.mark.asyncio
+async def test_observe_only_confirmed_web_owner_on_same_generation(router):
+    machine = router.machine
+    ctx = machine.sessions[SID] = _mk_ctx(SID, SID)
+    ctx.engine = "dsh"
+    ctx.sdk = DshHandle("sample", connected=True, watch=asyncio.current_task())
+    ctx.sdk.ready.set()
+    router.initialized = True
+    router.web.client._peer = SimpleNamespace(generation="current")
+    router.web_generation = "current"
+    sample = machine._dsh_idle.sample
+    assert (await sample(machine))["blocked"] == {"desktop": 1}
+    router.bind(SID, router.web)
+    assert (await sample(machine))["blocked"] == {"other_owner": 1}
+    router.claimed.add(SID)
+    ctx.sdk.desktop_generation = "previous"
+    assert (await sample(machine))["blocked"] == {"other_owner": 1}
+    ctx.sdk.desktop_generation = "current"
+    assert (await sample(machine))["observing"] == {"subscription": 1}
+    router.web.client._peer.generation = "next"
+    assert (await sample(machine))["blocked"] == {"other_owner": 1}
+    router.moving.add(SID)
+    assert (await sample(machine))["blocked"] == {"handoff": 1}
+    router.web.client.ownership.assert_not_awaited()
+    router.web.connection.assert_not_awaited()
+    router.web.client._peer = None
+    machine.sessions.clear()
 
 
 @pytest.mark.asyncio
@@ -190,6 +220,35 @@ async def test_foreign_and_private_web_handles_are_not_released(router):
     assert await web.claim("sample") == "sample"
     assert SID in router.foreign and SID not in router.claimed
     web.control.assert_awaited_once_with("resume", sid="sample", generation=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidechat", [False, True])
+async def test_foreign_web_subscription_can_leave_full_pool_without_releasing_agent(router, sidechat):
+    machine = router.machine
+    machine.cfg.max_concurrent_sessions = 1
+    router.primary = router.web
+    web = router.web.client
+    web.control = AsyncMock(return_value={"status": "foreign"})
+    if sidechat:
+        router.sidechats.rows[SID] = {"native": True, "closed": True}
+    await web.claim("sample")
+    assert SID in router.foreign
+    web.control.reset_mock()
+    ctx = machine.sessions[SID] = _mk_ctx(SID, SID)
+    ctx.engine = "dsh"
+    ctx.sdk = DshHandle("sample", connected=True)
+    ctx.btw = sidechat
+    if sidechat:
+        ctx.btw_announced = True
+        assert not await machine._ensure_session_capacity()
+        ctx.btw_announced = False
+    with router._using(SID):
+        assert not await machine._ensure_session_capacity()
+    assert (await machine._dsh_idle.sample(machine))["blocked"] == {"other_owner": 1}
+    assert await machine._ensure_session_capacity()
+    assert SID not in machine.sessions and not ctx.sdk.connected
+    web.control.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -119,6 +119,9 @@ from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDefe
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
 from cc_remote.wrapper.claude_idle import ClaudeIdleObserver
 from cc_remote.wrapper.codex_idle import CodexIdleObserver, record_codex_activity
+from cc_remote.wrapper.harness_idle import (
+    AntigravityIdleObserver, DshIdleObserver, antigravity_activity, dsh_activity,
+)
 from cc_remote.wrapper.resource_profiles import (
     RESOURCE_PROFILE_COMMANDS, RESOURCE_PROFILES, ResourceBudget, read_budget, save_budget,
 )
@@ -2612,6 +2615,9 @@ class WrapperMachine:
         self._resource_counts = Counter()
         self._claude_idle = ClaudeIdleObserver()
         self._codex_idle = CodexIdleObserver()
+        self._dsh_idle = DshIdleObserver()
+        self._antigravity_idle = AntigravityIdleObserver()
+        self._idle_observers = (self._claude_idle, self._codex_idle, self._dsh_idle, self._antigravity_idle)
         self._history_scheduler = HistoryScheduler()
         self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
@@ -5556,8 +5562,7 @@ class WrapperMachine:
         # Routing focus can outlive every viewer. Grant a finite initial
         # lease even when a cold switch arrived before its context existed.
         self.focused_sid = ctx.key
-        if ctx.engine in {"claude", "codex"}:
-            ctx.idle_clock.renew_view()
+        ctx.idle_clock.renew_view()
 
     def _bind_control_revision(self, ctx: SessionContext) -> None:
         """Bind one resident context to the machine-local monotonic sid epoch."""
@@ -10584,7 +10589,10 @@ class WrapperMachine:
             )
 
     async def _on_transport_connected(self) -> None:
-        self._claude_idle.last_sample = self._codex_idle.last_sample = None
+        for observer in self._idle_observers:
+            observer.last_sample = None
+        if self._gemini_controller:
+            self._gemini_controller.reset_views()
         ctx = self._focused_ctx()
         await self.transport.send(Hello(
             role="wrapper",
@@ -12544,8 +12552,7 @@ class WrapperMachine:
         continuation: bool = False,
     ) -> None:
         ctx.state = state
-        if ctx.engine in {"claude", "codex"}:
-            ctx.idle_clock.reset()
+        ctx.idle_clock.reset()
         ctx.queued_query_wakeup.set()
         await self._emit(ctx, StateEvent(state=state, msg_id=msg_id, continuation=continuation))
         log.info("state transition", sid=ctx.session_id, state=state)
@@ -12719,8 +12726,10 @@ class WrapperMachine:
 
     async def _dispatch_incoming_command(self, cmd) -> None:
         """Admit commands without waiting for SDK I/O on the receive loop."""
-        self._claude_idle.observe_command(self, cmd)
-        self._codex_idle.observe_command(self, cmd)
+        for observer in self._idle_observers:
+            observer.observe_command(self, cmd)
+        if self._gemini_controller:
+            self._gemini_controller.observe_view(cmd)
         if cmd.type in {"hello", "ping"} and getattr(cmd, "sid", None):
             # The view hint is not a routing override for heartbeat or replay.
             cmd = cmd.model_copy(update={"sid": None})
@@ -15983,6 +15992,7 @@ class WrapperMachine:
     def _resource_snapshot(self) -> dict:
         readers = getattr(self._codex_history, "_readers", {})
         dsh = getattr(self._dsh, "primary", self._dsh)
+        dsh_hosts = (self._dsh.desktop, self._dsh.web) if hasattr(self._dsh, "web") else (dsh,)
         return {
             "resource_mode": self._resource_budget.mode,
             "commands": self._command_scheduler.snapshot(),
@@ -15998,6 +16008,7 @@ class WrapperMachine:
                 "gemini_native_entries": len(self._antigravity.cached_history),
                 "dsh_pages": len(dsh.history_pages),
                 "dsh_agent_pages": len(dsh.agent_pages),
+                "dsh_export_disk_bytes": sum(row[3] for host in dsh_hosts for row in host.features.exports.values()),
             },
             "totals": dict(self._resource_counts),
         }
@@ -16009,11 +16020,13 @@ class WrapperMachine:
                 host = await asyncio.to_thread(
                     host_snapshot, self.cfg.state_dir, getattr(self._history_index, "path", None))
                 idle = {}
-                for observer in (self._claude_idle, self._codex_idle):
+                for observer in self._idle_observers:
+                    controller = self._gemini_controller if observer is self._antigravity_idle else None
                     try:
-                        sample = await observer.sample(self)
+                        sample = await controller.sample_idle() if controller else await observer.sample(self)
                     except Exception as exc:
-                        observer.last_sample = None
+                        if controller is None:
+                            observer.last_sample = None
                         sample = {"observe_only": True, "unavailable": type(exc).__name__}
                     idle[observer.engine + "_idle"] = sample
                 log.info("wrapper resources", host=host, **idle, **self._resource_snapshot())
@@ -40472,7 +40485,13 @@ class WrapperMachine:
 
     def _session_can_evict(self, key: str, ctx: SessionContext) -> bool:
         """One residency policy for every engine and ordinary/side-chat spawn."""
-        return key != self.focused_sid and self._session_idle(key, ctx)
+        if key == self.focused_sid or not self._session_idle(key, ctx):
+            return False
+        if ctx.engine == "dsh":
+            return dsh_activity(self._dsh, key, ctx.sdk) is None
+        if ctx.engine == "antigravity" and ctx.sdk.connected:
+            return antigravity_activity(self._antigravity, ctx.sdk) is None
+        return True
 
     def _session_idle(self, key: str, ctx: SessionContext, *, query_owned: bool = False) -> bool:
         """No turn, queued input, question or background work holds the subprocess."""

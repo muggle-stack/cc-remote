@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import stat
+from time import monotonic
 from contextlib import ExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -23,6 +24,7 @@ from cc_remote.wrapper.antigravity_client import (
     AcpError, AntigravityLaunch, WRAPPER_ENV_KEYS, antigravity_opted_out, parse_trusted_workspaces,
 )
 from cc_remote.wrapper.media_preview import MediaRegistration
+from cc_remote.wrapper.idle_observation import _VIEW_SECONDS
 from cc_remote.wrapper.session_presentation import SessionPresentationStore, SessionPresentationStoreError
 
 log = logger("antigravity_service")
@@ -33,6 +35,8 @@ GEMINI_SERVICE_VERSION = 3
 _GEMINI_TRUST_ALL_VERSION = 4
 GEMINI_CONTROL_VERSION = 1
 GEMINI_SWITCH_FENCE = "service-switching"
+_MAX_VIEWS = 512
+_IDLE_SAMPLE = "view-ttl-v1"
 
 
 def _attach_protocol(trusted_workspaces: str) -> int:
@@ -139,6 +143,7 @@ class GeminiService:
         self.commands = set()
         self.processing = {}
         self.drain_owner = None
+        self.view_epoch = None
 
     def status(self):
         messages = self.machine._session_messages
@@ -216,7 +221,9 @@ class GeminiService:
             self.machine.cfg.antigravity_trusted_workspaces = trusted_workspaces
             # No events can precede the attach reply.
             self.transport.writer = writer
-            await self.transport.write(writer, {"attached": True})
+            self.view_epoch = None
+            self.machine._antigravity_idle.last_sample = None
+            await self.transport.write(writer, {"attached": True, "idle_sample": _IDLE_SAMPLE})
         return True
 
     async def connection(self, reader, writer):
@@ -269,6 +276,7 @@ class GeminiService:
                 self.machine._antigravity.draining = False
             if self.transport.writer is writer:
                 self.transport.writer = None
+                self.machine._antigravity_idle.last_sample = None
             writer.close()
             with suppress(OSError):
                 await writer.wait_closed()
@@ -276,7 +284,9 @@ class GeminiService:
     async def command(self, writer, request):
         identity = request.get("id")
         try:
-            if request.get("op") == "list_sessions":
+            if request.get("op") == "idle_sample":
+                result = await self.sample_idle(writer, request)
+            elif request.get("op") == "list_sessions":
                 result = [session.model_dump(mode="json") for session in await self.machine._antigravity.list_sessions()]
             elif request.get("op") == "check_media":
                 await asyncio.to_thread(self._check_media, request.get("media_id"), request.get("owner_id"))
@@ -295,6 +305,34 @@ class GeminiService:
             frame = {"id": identity, "error": "command"}
         await self.transport.write(writer, frame)
 
+    async def sample_idle(self, writer, request):
+        """Only the currently attached controller knows which views are live."""
+        if self.transport.writer is not writer:
+            raise ValueError("stale controller")
+        observer = self.machine._antigravity_idle
+        epoch, views = request["epoch"], request["views"]
+        if epoch != self.view_epoch:
+            self.view_epoch = epoch
+            observer.last_sample = None
+        observer.unknown_view_until = float("inf")
+        if views is not None:
+            if not isinstance(views, dict) or len(views) > _MAX_VIEWS:
+                raise ValueError("invalid view snapshot")
+            now = monotonic()
+            for sid, remaining in views.items():
+                if (not sid.startswith("agy@") or type(remaining) not in (int, float)
+                        or not 0 <= remaining <= _VIEW_SECONDS):
+                    raise ValueError("invalid view lease")
+                ctx = self.machine.sessions.get(sid)
+                if ctx and ctx.engine == "antigravity":
+                    clock = ctx.idle_clock
+                    # An expired lease still records a visit since the last
+                    # acknowledged sample. Never count idle time across it.
+                    clock.reset()
+                    clock.viewed_until = max(clock.viewed_until, now + remaining)
+            observer.unknown_view_until = 0
+        return await observer.sample(self.machine)
+
     def _check_media(self, media_id, owner_id):
         store = self.machine.media_previews
         if store.get(media_id, owner_id).engine != "antigravity":
@@ -312,6 +350,7 @@ class GeminiService:
             return []
         if not self.machine._antigravity.targets(cmd):
             raise ValueError("not a Gemini command")
+        self.machine._antigravity_idle.observe_command(self.machine, cmd)
         if reliable:
             key = (cmd.client_id, cmd.cmd_id)
             if active := self.processing.get(key):
@@ -353,6 +392,64 @@ class GeminiController:
         self.lock = asyncio.Lock()
         self.pending = {}
         self._login_guards: dict[tuple[str | None, str | None], ExitStack] = {}
+        self.idle_supported = False
+        self.views = {}
+        self.view_revision = 0
+        self.reset_views()
+
+    def reset_views(self):
+        self.view_epoch = uuid4().hex
+        self.view_known = False
+
+    def observe_view(self, cmd):
+        if cmd.type not in {"hello", "ping", "switch_session"}:
+            return
+        sid = getattr(cmd, "session_id", None) or getattr(cmd, "sid", None)
+        if not sid:
+            # The local unknown lease may expire before the next successful
+            # sample. Break continuity for every session in the worker too.
+            self.view_epoch = uuid4().hex
+            return
+        self.view_known = True
+        if sid.startswith("agy@"):
+            self.view_revision += 1
+            now = monotonic()
+            if sid not in self.views and len(self.views) >= _MAX_VIEWS:
+                # Pruning may discard an unacknowledged visit.
+                self.view_epoch = uuid4().hex
+                self.views = {key: expiry for key, expiry in self.views.items() if expiry > now}
+                if len(self.views) >= _MAX_VIEWS:
+                    self.machine._antigravity_idle.unknown_view_until = now + _VIEW_SECONDS
+                    return
+            self.views[sid] = now + _VIEW_SECONDS
+
+    async def sample_idle(self):
+        # Never start a service, negotiate an upgrade or disrupt a foreground
+        # request for telemetry. Legacy workers don't advertise this operation.
+        if (not self.writer or self.writer.is_closing() or not self.idle_supported
+                or self.lock.locked()):
+            return {"observe_only": True, "unavailable": "no_sampler"}
+        now = monotonic()
+        known = (self.view_known and self.machine._antigravity_idle.unknown_view_until <= now
+                 and getattr(self.machine.transport, "connected", True))
+        epoch, revision, writer = self.view_epoch, self.view_revision, self.writer
+        # Keep expired entries until their visit has reached this controller's
+        # worker. A busy writer can skip an entire 90 s lease between samples.
+        views = {sid: max(0, end - now) for sid, end in self.views.items()} if known else None
+        try:
+            result = await self.request({"op": "idle_sample", "epoch": epoch,
+                                         "views": views}, timeout=3, passive=True)
+        except BaseException:
+            # The worker may already have advanced its last_sample.
+            self.view_epoch = uuid4().hex
+            raise
+        if writer is not self.writer:
+            return {"observe_only": True, "unavailable": "reconnected"}
+        if epoch != self.view_epoch or revision != self.view_revision:
+            return {"observe_only": True, "unavailable": "view_changed"}
+        if views is not None:
+            self.views = {sid: end for sid, end in self.views.items() if end > now}
+        return result
 
     async def _connect(self):
         if self.reader_task is not None and not self.reader_task.done() and self.writer is not None:
@@ -387,6 +484,7 @@ class GeminiController:
                     writer.close()
                     await writer.wait_closed()
                     await asyncio.sleep(0.1)
+            self.idle_supported = reply.get("idle_sample") == _IDLE_SAMPLE
             self.writer = writer
             self.reader_task = asyncio.create_task(self._read(reader, writer))
         except _DISCONNECT:
@@ -451,20 +549,23 @@ class GeminiController:
             pass
         raise FileNotFoundError("video unavailable")
 
-    async def request(self, fields, *, timeout=90):
+    async def request(self, fields, *, timeout=90, passive=False):
         key = uuid4().hex
         future = asyncio.get_running_loop().create_future()
         writer = None
         try:
             async with self.lock:
-                await self._connect()
+                if not passive:
+                    await self._connect()
+                elif not self.writer or self.writer.is_closing() or not self.idle_supported:
+                    raise AcpError("service", "Gemini 空闲观察暂不可用。")
                 writer = self.writer
                 self.pending[key] = future
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(0.1 if passive else 5):
                     await write_frame(writer, {"id": key, **fields})
             return await asyncio.wait_for(future, timeout)
         except _DISCONNECT:
-            if writer is not None and self.writer is writer:
+            if not passive and writer is not None and self.writer is writer:
                 writer.transport.abort()
             raise AcpError("service", "本机 Gemini 服务响应中断。", unknown=True) from None
         finally:

@@ -234,6 +234,48 @@ An unfinished Goal still blocks a remote clear. On failure, the Wrapper
 rechecks the same session's metadata before suggesting the original Codex
 client. A queue entry or missing metadata alone cannot produce this hint.
 
+## DSH and Gemini idle observation
+
+The same sample reports `dsh_idle` and `antigravity_idle` with the same view
+leases and 15/60 minute observation windows. Both remain observation-only.
+Counts measure subscriptions or sessions. They cannot predict how much memory
+would be released by closing a shared process.
+
+DSH checks connected subscriptions without calling the Host. Desktop ownership,
+handoff, an active or blocked Goal, an armed activation, plans, terminal
+attachments, diagnostic watches and unfinished exports prevent an idle claim.
+At capacity, the Wrapper can detach an idle foreign Web subscription or a
+closed, restorable native side chat without releasing its owner's Agent.
+Completed export files remain available for retries until cache expiry.
+`dsh_export_disk_bytes` counts these temporary files and partial downloads.
+
+Gemini checks the resident ACP handle, login, pending subagent dispatches,
+control restoration, prompt handoff, background work, unread receipts and
+unsettled session messages. An unavailable saved setting blocks observation
+but does not reserve a slot. On reopen the same selection must still be
+confirmed before sending if the model or permission mode is unavailable.
+Sessions with a mounted Computer Use server are excluded from candidates.
+The observer distinguishes a resumed session awaiting its first prompt
+(`browse`) from an interactive one.
+
+An independent Gemini worker advertises optional sampling at attach time.
+The controller sends remaining lease times over the existing local connection.
+It retains visits until acknowledged, including visits whose leases expired
+during a skipped sample. A view change during sampling invalidates that reply.
+Missing view information blocks observation. An unknown viewer, a reconnect
+or an uncertain RPC outcome resets the worker's observation window.
+The sampler never attaches a worker or starts ACP.
+Older workers report no sample. Their existing control protocol is unchanged.
+
+With ACP resume support, switching to a saved session restores its controls
+without creating MCP directories, sockets or processes. The first prompt
+mounts tools and loads history. Failed loads revoke the entire mount before a
+retry, even if no tools have connected yet. Load-only clients retain their
+earlier behavior. A cold model picker uses the requested model when provided
+and otherwise the saved selection. Each Gemini
+desktop MCP watches a dedicated mount socket so it can exit when its session
+closes even if the shared ACP process keeps stdin open.
+
 ## Resource profiles
 
 Choose a mode for the running device and a separate mode for the current browser
