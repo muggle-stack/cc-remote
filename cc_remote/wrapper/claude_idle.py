@@ -9,7 +9,7 @@ from cc_remote.wrapper.claude_service import _list_sessions
 from cc_remote.wrapper.idle_observation import IdleBinding, IdleObserver
 
 
-def _local_blocker(machine, sid, ctx):
+def _local_blocker(machine, sid, ctx, *, guarded=False):
     sdk = ctx.sdk
     if getattr(sdk, "is_claude_broker", False):
         return "other_owner"
@@ -19,21 +19,25 @@ def _local_blocker(machine, sid, ctx):
         return "background"
     if getattr(sdk, "goal", None):
         return "goal"
-    if (not machine._session_idle(sid, ctx) or ctx.steer_lock.locked()
+    if (not machine._session_idle(sid, ctx, query_owned=guarded) or ctx.steer_lock.locked()
             or ctx.launch_lock.locked() or ctx.emit_lock.locked()
             or (ctx.claude_autonomous_interrupt_task and not ctx.claude_autonomous_interrupt_task.done())
             or sid in machine._claude_plan_refreshes):
         return "operation"
-    if getattr(sdk, "idle_observation_blocked", True):
+    if getattr(sdk, "idle_stream_pending" if guarded else "idle_observation_blocked", True):
         return "sdk_busy"
-    watch = machine._watch.get(sid)
-    if (not watch or watch.get("engine") != "claude" or not watch.get("file_available")
-            or not watch.get("scan_complete") or watch.get("external") or watch.get("holders")
-            or watch.get("takeover_pending") or watch.get("broker_active")
-            or ctx.write_state != "writable" or ctx.needs_reload
-            or watch.get("native_session_id") != ctx.session_id or watch.get("cwd") != ctx.cwd):
+    if not owns_transcript(machine, sid, ctx):
         return "ownership"
     return None
+
+
+def owns_transcript(machine, sid, ctx):
+    watch = machine._watch.get(sid)
+    return bool(watch and watch.get("engine") == "claude" and watch.get("file_available")
+                and watch.get("scan_complete") and not watch.get("external") and not watch.get("holders")
+                and not watch.get("takeover_pending") and not watch.get("broker_active")
+                and ctx.write_state == "writable" and not ctx.needs_reload
+                and watch.get("native_session_id") == ctx.session_id and watch.get("cwd") == ctx.cwd)
 
 
 def _pending_metadata(plans, messages, presentation, keys):
@@ -74,21 +78,32 @@ async def _service_ready(socket):
         return set()
 
 
+def resume_target(ctx, watch):
+    """The native identity must survive both the observation and a cold start."""
+    sdk = ctx.sdk
+    service = sdk.service_metadata
+    return (ctx.key, ctx.session_id, ctx.cwd, ctx.claude_profile_id, sdk.claude_config_dir,
+            watch.get("path"), watch.get("file_id"),
+            sdk.isolate_account_env, sdk.service_socket_override or sdk.cfg.claude_service_socket,
+            None if service is None else (service.get("profile_id"), service.get("profile_root")))
+
+
 class ClaudeIdleObserver(IdleObserver):
     engine = "claude"
 
-    def binding(self, machine, sid, ctx, now):
-        reason = _local_blocker(machine, sid, ctx)
+    def binding(self, machine, sid, ctx, now, *, guarded=False):
+        reason = _local_blocker(machine, sid, ctx, guarded=guarded)
         if reason:
             return reason
+        identity = (ctx.sdk.client_generation, resume_target(ctx, machine._watch[sid]))
         metadata = ctx.sdk.service_metadata
         if metadata is None:
-            return IdleBinding("direct", ctx.sdk.client_generation, ())
+            return IdleBinding("direct", identity, ())
         socket = ctx.sdk.service_socket_override or machine.cfg.claude_service_socket
         worker = metadata.get("service_id")
         if not socket or not worker:
             return "unverified"
-        return IdleBinding("service", ctx.sdk.client_generation, (socket, worker))
+        return IdleBinding("service", identity, (socket, worker))
 
     async def pending(self, machine, bindings):
         pending = await asyncio.to_thread(

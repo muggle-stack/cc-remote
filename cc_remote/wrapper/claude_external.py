@@ -194,6 +194,8 @@ def _is_metadata_only_row(row: dict) -> bool:
 def classify_claude_growth(
     data: bytes,
     owned_message_ids: Collection[str] = (),
+    *,
+    idle_checkpoint_sid: str | None = None,
 ) -> tuple[Literal["sdk", "external", "metadata", "unknown"], tuple[str, ...]]:
     """Attribute complete Claude JSONL growth without a time heuristic.
 
@@ -290,6 +292,17 @@ def classify_claude_growth(
     # Claude may journal a task notification's enqueue/dequeue before writing
     # the attributed user row. Wait for that row to establish provenance.
     if all(_is_metadata_only_row(row) for row in unresolved_rows):
+        return "metadata", ()
+    # Some Claude Code exits also write the default mode and an empty latch
+    # alongside the last prompt. Accept only this resident's complete, ordinary
+    # checkpoint. A standalone mode change or a rewind remains inconclusive.
+    if (idle_checkpoint_sid
+            and any(row.get("type") == "last-prompt" for row in unresolved_rows)
+            and all(row.get("sessionId") == idle_checkpoint_sid and (
+                _is_metadata_only_row(row)
+                or row == {"type": "mode", "mode": "normal", "sessionId": idle_checkpoint_sid}
+                or row == {"type": "atis-latch", "atis": "", "sessionId": idle_checkpoint_sid}
+            ) for row in unresolved_rows)):
         return "metadata", ()
     return "unknown", ()
 

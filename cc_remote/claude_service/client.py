@@ -160,6 +160,7 @@ class RemoteClient:
         self.recovery: dict | None = None
         self.last_seq = 0
         self.ready = asyncio.Event()
+        self._idle_closed = False
         self.owner_identity = None
         self.previous_owner_identity = previous_owner_identity
         self.user_dialog_callback = user_dialog_callback
@@ -265,6 +266,7 @@ class RemoteClient:
             if seed["seq"] <= self.last_seq:
                 yield {**seed["data"], "__cc_service_origin": seed["origin_id"]}
         while True:
+            await self.ready.wait()
             result = await self.call("events", {"after": self.last_seq})
             for event in result["events"]:
                 self.last_seq = event["seq"]
@@ -293,8 +295,8 @@ class RemoteClient:
             raise ClaudeSteerRejected("Claude response has already ended")
 
     async def _callbacks(self) -> None:
-        await self.ready.wait()
         while True:
+            await self.ready.wait()
             result = await self.call("callbacks", {"known": list(self.callback_tasks)})
             for key in result["closed"]:
                 task = self.callback_tasks.pop(key, None)
@@ -395,8 +397,29 @@ class RemoteClient:
         for bridge in self.bridges.values():
             await bridge.aclose()
 
+    async def close_if_idle(self, native_id: str, *, abort_open: bool = False) -> bool:
+        # An old service can still report activity but cannot authorize close.
+        # A failed setup can precede start_service_events(). Don't start replay
+        # just to abort a worker created by this exact open request.
+        ready = self.ready.is_set()
+        if (self.description.get("conditional_idle_close") is not True
+                or self.callback_tasks or (not ready and not abort_open)
+                or (abort_open and (self.description.get("attached") is not False
+                                    or self.recovery is not None))):
+            return False
+        self.ready.clear()
+        try:
+            self._idle_closed = await self.call("close_if_idle", {
+                "after": self.last_seq, "native_id": native_id,
+            }, timeout=10) is True
+            return self._idle_closed
+        finally:
+            if ready and not self._idle_closed:
+                self.ready.set()
+
     async def disconnect(self) -> None:
         try:
-            await self.call("close")
+            if not self._idle_closed:
+                await self.call("close")
         finally:
             await self.detach()

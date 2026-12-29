@@ -2345,15 +2345,27 @@ class SdkHandle:
     @property
     def idle_observation_blocked(self) -> bool:
         """A callback can be routed before the machine sees the corresponding task."""
+        return self._message_route_lock.locked() or self.idle_activity_pending
+
+    @property
+    def idle_activity_pending(self) -> bool:
+        return self.idle_controls_busy or self.idle_stream_pending
+
+    @property
+    def idle_stream_pending(self) -> bool:
+        """Activity other than the control locks held during idle close."""
         return bool(
             self.client is None or self._message_pump_task is None
             or self.message_pump_failed or self.control_plane_failed
             or self._service_delivery_error or self._service_pending_commit or self._service_ack_lock.locked()
             or self._turn_active or self._turn_consumer_active or self.has_pending_steers
             or self.autonomous_steer_pending or self._background_callbacks_pending
-            or self._control_request_lock.locked() or self._permission_reconnect_lock.locked()
-            or self._message_route_lock.locked()
+            or self.background_task_start_pending or self.service_recovery is not None
         )
+
+    @property
+    def idle_controls_busy(self) -> bool:
+        return self._control_request_lock.locked() or self._permission_reconnect_lock.locked()
 
     @property
     def background_task_start_pending(self) -> bool:
@@ -2525,6 +2537,70 @@ class SdkHandle:
         await detach()
         await self._stop_message_pump()
         self.client = None
+
+    @asynccontextmanager
+    async def idle_disconnect_barrier(self):
+        """Use the same control-before-route order as query and steer."""
+        if self.idle_controls_busy:
+            yield False
+            return
+        async with self._permission_reconnect_lock, self._control_request_lock:
+            async with self.context_recovery_barrier() as quiet:
+                yield quiet
+
+    async def disconnect_if_idle(self, native_id: str, *, abort_open: bool = False) -> bool:
+        """Caller holds query_lock and idle_disconnect_barrier throughout."""
+        client = self.client
+        if (client is None or not self._permission_reconnect_lock.locked()
+                or not self._control_request_lock.locked() or not self._message_route_lock.locked()
+                or (not abort_open and self.idle_stream_pending)):
+            return False
+        if self.service_metadata is not None:
+            if abort_open:
+                # connect() may fail between open and recording service_id.
+                # An attached worker belongs to an earlier controller.
+                if (not client.id or self.service_recovery is not None
+                        or (client.ready.is_set() and self.idle_stream_pending)
+                        or self.service_metadata.get("service_id") not in (None, client.id)
+                        or not await client.close_if_idle(native_id, abort_open=True)):
+                    return False
+            elif (not client.id or client.id != self.service_metadata.get("service_id")
+                  or not await client.close_if_idle(native_id)):
+                return False
+            if self.client is not client:
+                raise RuntimeError("Claude client changed during conditional close")
+        await self.disconnect()
+        return True
+
+    async def abort_idle_resume(self, native_id: str) -> bool:
+        """Allow retry only after a confirmed close of our own new writer."""
+        client = self.client
+        if client is None:
+            return True
+        async with self.idle_disconnect_barrier() as quiet:
+            if not quiet or client is not self.client:
+                return False
+            try:
+                return await self.disconnect_if_idle(native_id, abort_open=True)
+            finally:
+                if self.service_metadata is not None and self.client is client:
+                    # Preserve prior workers and unconfirmed closes, even on
+                    # a lost close reply. Never fall through to a forced close.
+                    await self.detach_for_shutdown()
+
+    async def resume_from_idle(self, native_id: str, cwd: str, generation: int) -> bool:
+        """Cold resume never falls back to a fresh conversation or replays a prompt."""
+        async with self._permission_reconnect_lock:
+            if self.client is not None or self.client_generation != generation:
+                return False
+            await self.connect(
+                resume_id=native_id, cwd=cwd, model_override=self.model,
+                _suppress_context_probe=True,
+                _launch_auto_compact=(
+                    (self.applied_auto_compact_mode, self.applied_auto_compact_threshold_tokens)
+                    if self.applied_auto_compact_mode in {"inherit", "auto", "custom"} else None),
+            )
+            return True
 
     async def _stop_message_pump(self) -> None:
         release = self._turn_background_release

@@ -16,6 +16,8 @@ from cc_remote.protocol import (
 )
 from cc_remote.wrapper import machine as machine_module
 from cc_remote.wrapper.claude_broker_handle import ClaudeBrokerHandle
+from cc_remote.wrapper.claude_sleep import ClaudeSleep, wake_for_query
+from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_multisession import _mk_ctx, _mk_machine as _base_mk_machine
 
 
@@ -744,6 +746,39 @@ def test_live_broker_adoption_replaces_only_the_exact_resident_session(
         assert controls and controls[-1].sid == SESSION_ID
 
     asyncio.run(go())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["confirmed", "unknown", "changed", "waking"])
+async def test_broker_adoption_requires_stable_confirmed_sleep(tmp_path, transition):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx(SESSION_ID, SESSION_ID)
+    ctx.cwd = str(tmp_path)
+    ctx.engine = "claude"
+    ctx.sdk = original = SdkHandle(machine.cfg)
+    ctx.claude_sleep = sleep = ClaudeSleep((), original.client_generation)
+    machine.sessions[SESSION_ID] = ctx
+    replacement = _BrokerSdk(cwd=ctx.cwd)
+    if transition == "unknown":
+        sleep.closed_generation = None
+    elif transition == "changed":
+        original.client = object()
+        original.client = None
+    elif transition == "waking":
+        async def wake_during_connect(**kwargs):
+            sleep.closed_generation = None
+            original.client = object()
+        replacement.connect = wake_during_connect
+    original.disconnect = AsyncMock()
+    adopted = await machine._adopt_claude_broker_handle(ctx, replacement)
+    if transition == "confirmed":
+        assert adopted and ctx.sdk is replacement and ctx.claude_sleep is None
+        async with ctx.query_lock:
+            assert await wake_for_query(machine, ctx)
+    else:
+        assert not adopted and ctx.sdk is original and ctx.claude_sleep is sleep
+        assert not replacement.connected
+    original.disconnect.assert_not_awaited()
 
 
 def test_live_broker_adoption_waits_for_resident_turn_to_be_idle(
