@@ -50,7 +50,7 @@ WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
 # Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
 # rejects commands introduced after each connected Wrapper at dispatch.
-LEGACY_WRAPPER_PROTOCOLS = {107: frozenset({100, 102, 103, 104, 105, 106})}
+LEGACY_WRAPPER_PROTOCOLS = {108: frozenset({100, 102, 103, 104, 105, 106, 107})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -628,7 +628,9 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if wire_protocol < 107 and msg.type in {"get_resource_profile", "set_resource_profile"}:
+            if ((wire_protocol < 107 and msg.type in {"get_resource_profile", "set_resource_profile"})
+                    or (wire_protocol < 108 and msg.type == "set_resource_profile"
+                        and msg.claude_idle_reclaim is not None)):
                 try:
                     await conn.send(ResourceProfile(
                         request_id=msg.request_id, error="请先升级这台设备的 Wrapper，再调整性能模式。"))

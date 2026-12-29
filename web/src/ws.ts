@@ -321,7 +321,13 @@ export class RelayWs {
     ws?.close();
   }
 
-  private readonly onPageActivity = (): void => {
+  private deferredView: string | null = null;
+
+  private visibleSid(): string | null {
+    return typeof document !== "undefined" && document.hidden ? null : this.focusedSid;
+  }
+
+  private readonly onPageActivity = (event: Event): void => {
     if (this.stopped) return;
     if (document.hidden) {
       this.cancelSocketProbe();
@@ -330,6 +336,10 @@ export class RelayWs {
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) {
       if (Date.now() - this.lastRecvAt >= SOCKET_PROBE_TIMEOUT_MS) this.probeOpenSocket(ws);
+      else if (event.type === "visibilitychange" && this.socketProbeTimer === null) this.sendHeartbeat();
+      const restore = this.deferredView;
+      this.deferredView = null;
+      if (restore && restore === this.focusedSid && !restore.startsWith("btw-")) this.sendRecoverySwitch(restore);
     } else if (ws === null && this.pendingReconnect?.kind === "fast") {
       this.connectFast();
     }
@@ -362,7 +372,7 @@ export class RelayWs {
     // Each tab renews just the view it has open. Replay cursors include
     // inactive sessions and must never stand in for a viewer.
     this.sendUntracked({ v: PROTOCOL_VERSION, type: "ping", n: ++this.pingSeq,
-      sid: this.focusedSid || EMPTY_VIEW_SID, ts: nowTs() });
+      sid: this.visibleSid() || EMPTY_VIEW_SID, ts: nowTs() });
   }
 
   private probeOpenSocket(ws: WebSocket): void {
@@ -1232,13 +1242,13 @@ export class RelayWs {
     return this.send({ ...frame });
   }
 
-  requestResourceProfile(machineId: string, requestId: string, mode?: ResourceMode): boolean {
+  requestResourceProfile(machineId: string, requestId: string, mode?: ResourceMode, reclaim?: boolean): boolean {
     // A preference belongs to this device and socket. On reconnect re-read
     // the effective mode rather than replaying a stale selection.
     if (this.machineId !== machineId || this.maintenance || this.ws?.readyState !== WebSocket.OPEN) return false;
     const base = { v: PROTOCOL_VERSION, ts: nowTs(), request_id: requestId };
     const frame: GetResourceProfile | SetResourceProfile = mode
-      ? { ...base, type: "set_resource_profile", mode }
+      ? { ...base, type: "set_resource_profile", mode, claude_idle_reclaim: reclaim }
       : { ...base, type: "get_resource_profile" };
     this.sendUntracked({ ...frame, client_id: this.clientId });
     return true;
@@ -1926,7 +1936,7 @@ export class RelayWs {
     this.catchup.reset(replay.cursors);
     this.sendUntracked({
       v: PROTOCOL_VERSION, type: "hello", role: "client", client_id: this.clientId,
-      sid: this.focusedSid || EMPTY_VIEW_SID,
+      sid: this.visibleSid() || EMPTY_VIEW_SID,
       machine_id: this.machineId, cursors: replay.cursors, ts: nowTs(),
       generations: replay.generations, discover_engines: true,
     });
@@ -1939,8 +1949,12 @@ export class RelayWs {
     // Pre-warming all targets first can exceed the wrapper's resident-session
     // cap and evict early targets before their command arrives.
     this.sendHello(false);
+    // Pending commands still need their true targets. Only defer the final
+    // view-only switch, which itself renews a lease on the Wrapper.
+    const visible = this.visibleSid();
+    if (restoreFocus) this.deferredView = visible ? null : this.focusedSid;
     const plan = planRecoveryReplay(
-      this.outbox.pendingFramesWithSessionIds(this.focusedSid), restoreFocus ? this.focusedSid : null);
+      this.outbox.pendingFramesWithSessionIds(this.focusedSid), restoreFocus ? visible : null);
     for (const step of plan) {
       if (step.type === "switch") this.sendRecoverySwitch(step.sid);
       else this.sendRaw(step.raw);

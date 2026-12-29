@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.24** · Current source uses wire protocol v107
+**Product version: v6.0.24** · Current source uses wire protocol v108
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -54,6 +54,10 @@ paging and the dark-theme snow effect.
   (default), Balanced or Low memory independently for the device and this browser.
   Connected clients share the device setting. Changing profiles keeps sessions open.
   See the [cache targets](docs/wrapper-resource-scheduling.md#resource-profiles).
+- **Release idle Claude Code workers.** Enable the optional device switch on
+  the same page. Balanced waits 60 minutes, Low memory waits 15 minutes and
+  High performance pauses release. History stays available. The next prompt
+  or runtime change resumes the session and may take longer. Default off.
 - **Customize appearance.** Settings → Appearance lets you change colors, fonts,
   session layout and activity display. This browser remembers light and dark
   colors and fonts separately for each engine.

@@ -164,7 +164,7 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105, 106])
+@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105, 106, 107])
 def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
@@ -222,8 +222,15 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
 
                 for request in (GetResourceProfile(request_id="get"),
-                                SetResourceProfile(request_id="set", mode="balanced", cmd_id="change")):
+                                SetResourceProfile(request_id="set", mode="balanced", cmd_id="change"),
+                                SetResourceProfile(request_id="idle", mode="balanced",
+                                                   claude_idle_reclaim=True, cmd_id="enable")):
                     browser.send_text(serialize(request))
+                    if legacy_version == 107 and request.request_id != "idle":
+                        forwarded = wrapper.receive_json()
+                        assert forwarded["v"] == 107 and forwarded["type"] == request.type
+                        assert "claude_idle_reclaim" not in forwarded
+                        continue
                     unsupported = browser.receive_json()
                     assert unsupported["type"] == "resource_profile" and unsupported["error"]
                     assert unsupported["request_id"] == request.request_id

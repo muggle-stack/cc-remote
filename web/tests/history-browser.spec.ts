@@ -18298,6 +18298,7 @@ test("settings center keeps browser and device budgets independent until the dev
   await expect(browser.getByLabel("高性能")).toBeChecked();
   report("performance", initial);
   await expect(device.getByLabel("高性能")).toBeChecked();
+  await expect(dialog.getByText(/升级这台设备的 Wrapper/)).toBeVisible();
   await device.getByLabel("平衡").click();
   const write = await request("set_resource_profile");
   expect(commands("set_resource_profile").at(-1)?.mode).toBe("balanced");
@@ -18331,10 +18332,33 @@ test("settings center keeps browser and device budgets independent until the dev
   await expect(device.getByLabel("平衡")).toBeChecked();
   await expect(dialog.getByRole("alert")).toHaveCount(0);
 
+  const idle = dialog.getByRole("switch", { name: "Claude Code 空闲回收" });
+  await expect(idle).toHaveCount(0);
+  const settings = { type: "resource_profile", mode: "balanced", claude_idle_seconds: 3600,
+    replay_bytes: 12 * 1024 ** 2, detail_bytes: 32 * 1024 ** 2, prefetch: true };
+  relay.emit({ ...settings, claude_idle_reclaim: false });
+  await expect(idle).not.toBeChecked();
+  await idle.click();
+  const enable = await request("set_resource_profile", 2);
+  expect(commands("set_resource_profile").at(-1)).toMatchObject({ mode: "balanced", claude_idle_reclaim: true });
+  await expect(idle).toBeDisabled();
+  await expect(idle).not.toBeChecked();
+  relay.emit({ ...settings, claude_idle_reclaim: true, request_id: enable, claude_sleeping: 2 });
+  await expect(idle).toBeChecked();
+  await expect(dialog.locator(".resource-idle")).toContainText("60 分钟");
+  await expect(dialog.locator(".resource-idle")).toContainText("已休眠 2 个会话");
+  expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: info.outputPath("reclaim.png"), animations: "disabled", scale: "css" });
+  relay.emit({ ...settings, mode: "low_memory", claude_idle_reclaim: false, claude_idle_seconds: 900 });
+  await expect(idle).not.toBeChecked();
+  await expect(dialog.locator(".resource-idle")).toContainText("15 分钟");
+  relay.emit({ ...settings, mode: "performance", claude_idle_reclaim: true, claude_idle_seconds: null });
+  await expect(dialog.locator(".resource-idle")).toContainText("高性能模式下暂停回收");
+
   await page.reload();
   await openResources();
   await expect(browser.getByLabel("节省内存")).toBeChecked();
-  expect(commands("set_resource_profile")).toHaveLength(2);
+  expect(commands("set_resource_profile")).toHaveLength(3);
   relay.emit({ type: "wrapper_disconnected" });
   await expect(device.getByLabel("平衡")).toBeDisabled();
   await expect(dialog.getByText("离线", { exact: true })).toBeVisible();
@@ -18347,7 +18371,7 @@ test("settings center keeps browser and device budgets independent until the dev
     await sibling.goto("/resource-mode-tab");
     await sibling.evaluate(() => localStorage.setItem("cc-remote:browser-resource-mode", "performance"));
     await expect(browser.getByLabel("高性能")).toBeChecked();
-    expect(commands("set_resource_profile")).toHaveLength(2);
+    expect(commands("set_resource_profile")).toHaveLength(3);
   } finally {
     await sibling.close();
   }

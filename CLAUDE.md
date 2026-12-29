@@ -100,14 +100,15 @@ a separate choice; sharing alone does not authorize them.
   `useLayoutEffect` is deliberately dependency-free — late virtualizer/image
   measurements settle without a React render, and constraining it to its read
   set reintroduces a full-viewport jump on touch release.
-- **Protocol version gate**: current wire protocol v107 is declared by
+- **Protocol version gate**: current wire protocol v108 is declared by
   `PROTOCOL_VERSION` in `protocol.py` and `web/src/protocol.ts`. Keep the Relay
   and bundled Web in lockstep. During staged upgrades, the Relay bridges
-  compatible v100, v102, v103, v104, v105 and v106 Wrapper chat messages. Media uploads and
+  compatible v100, v102, v103, v104, v105, v106 and v107 Wrapper chat messages. Media uploads and
   Persistent reasoning require v103 or later. Stopping a single Claude child
   requires v104. Claude questions and the last progress note in unopened turn
   summaries require v105 or later. Per-response question IDs and Codex Code
   main-chat MOV uploads require v106. Device resource profiles require v107.
+  The optional Claude Code idle release switch requires v108.
 - **Device scope is an authorization boundary**: one relay can serve multiple
   wrappers. Every browser command, event, push subscription, and pairing token
   is scoped by `machine_id`; a credential for one enrolled device must never be

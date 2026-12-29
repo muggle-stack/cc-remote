@@ -26,9 +26,39 @@ def test_only_profile_commands_can_come_from_the_browser():
     assert not is_client_message(response)
     assert not is_downstream(response)
     cmd = SetResourceProfile(request_id="set", mode="balanced")
-    for change in ({"mode": "fast"}, {"replay_bytes": 1}, {"prefetch": True}):
+    assert "claude_idle_reclaim" not in json.loads(serialize(cmd))
+    for change in ({"mode": "fast"}, {"replay_bytes": 1}, {"prefetch": True},
+                   {"claude_idle_reclaim": "false"}, {"claude_idle_reclaim": 1}):
         with pytest.raises(ProtocolError):
             deserialize(json.dumps({**cmd.model_dump(), **change}))
+
+
+@pytest.mark.asyncio
+async def test_reclaim_requires_explicit_opt_in_and_survives_legacy_mode_changes():
+    machine, transport = _mk_machine()
+    path = machine._resource_path
+    save_budget(path, RESOURCE_PROFILES["low_memory"])
+    for extra in ({}, {"claude_idle_reclaim": "true"}, {"claude_idle_reclaim": 1}):
+        path.write_text(json.dumps({"schema": 1, "mode": "low_memory", **extra}))
+        assert not read_budget(path).claude_idle_reclaim
+    machine._apply_resource_budget(read_budget(path))
+    ctx = _mk_ctx("s")
+    machine._register_resident(ctx.key, ctx)
+    ctx.idle_clock.since = 10
+    enable = SetResourceProfile(client_id="web", request_id="on", mode="low_memory", claude_idle_reclaim=True)
+    enabled = await machine._handle(enable)
+    assert enabled.claude_idle_seconds == 900 and enabled.claude_idle_reclaim
+    assert enabled.claude_sleeping == enabled.claude_unconfirmed == 0
+    assert transport.sent[-1].request_id is None and transport.sent[-1].claude_idle_reclaim
+    assert ctx.idle_clock.since is None and read_budget(path).claude_idle_reclaim
+    ctx.idle_clock.since = 100
+    performance = await machine._handle(SetResourceProfile(client_id="web", request_id="mode", mode="performance"))
+    assert performance.claude_idle_reclaim and performance.claude_idle_seconds is None
+    assert ctx.idle_clock.since is None and read_budget(path).claude_idle_reclaim
+    disabled = await machine._handle(SetResourceProfile(
+        client_id="web", request_id="off", mode="balanced", claude_idle_reclaim=False))
+    assert disabled.claude_idle_seconds == 3600 and not disabled.claude_idle_reclaim
+    assert not read_budget(path).claude_idle_reclaim
 
 
 @pytest.mark.asyncio

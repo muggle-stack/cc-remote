@@ -31,12 +31,12 @@ def _local_blocker(machine, sid, ctx, *, guarded=False):
     return None
 
 
-def owns_transcript(machine, sid, ctx):
+def owns_transcript(machine, sid, ctx, *, reloading=False):
     watch = machine._watch.get(sid)
     return bool(watch and watch.get("engine") == "claude" and watch.get("file_available")
                 and watch.get("scan_complete") and not watch.get("external") and not watch.get("holders")
                 and not watch.get("takeover_pending") and not watch.get("broker_active")
-                and ctx.write_state == "writable" and not ctx.needs_reload
+                and ctx.write_state == "writable" and (reloading or not ctx.needs_reload)
                 and watch.get("native_session_id") == ctx.session_id and watch.get("cwd") == ctx.cwd)
 
 

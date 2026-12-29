@@ -161,6 +161,9 @@ class RemoteClient:
         self.last_seq = 0
         self.ready = asyncio.Event()
         self._idle_closed = False
+        self.idle_instance = None
+        self.idle_resume = False
+        self.idle_open_id = None
         self.owner_identity = None
         self.previous_owner_identity = previous_owner_identity
         self.user_dialog_callback = user_dialog_callback
@@ -171,6 +174,7 @@ class RemoteClient:
             from importlib.metadata import version
 
             hello = await self.connection.call("hello")
+            self.idle_instance = hello.get("idle_instance")
             if hello["sdk_version"] != version("claude-agent-sdk"):
                 raise RuntimeError("Claude service SDK differs from this Wrapper; drain before upgrading it")
             from cc_remote.wrapper.child_env import sanitized_child_env, claude_sdk_process_env
@@ -201,7 +205,12 @@ class RemoteClient:
                     # already owning this transcript needs ordinary replay
                     # recovery, not this idle control/new-input reconnect.
                     worker_id = None
+            # A socket failure before this point cannot have created a worker.
+            # Assign an identity even if the reply carrying its ID is lost.
+            if self.idle_resume:
+                self.idle_open_id = uuid4().hex
             self.description = await self._open({
+                **({"idle_open_id": self.idle_open_id} if self.idle_open_id and self.idle_instance else {}),
                 "options": payload,
                 "metadata": self.metadata,
                 "isolated": self.isolated,

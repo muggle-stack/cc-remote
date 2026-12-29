@@ -1,12 +1,10 @@
-"""Claude's guarded idle transition. Only the isolated exercise initiates it.
-
-The sampler is deliberately not a caller. A sleeping resident keeps its
-SessionContext, routing key, replay ring and the SDK's launch settings.
-"""
+"""Opt-in Claude Code idle transitions, retaining routing and replay state."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
+from cc_remote.claude_service.client import Connection
 from cc_remote.wrapper import idle_observation
 from cc_remote.wrapper.claude_idle import owns_transcript, resume_target
 from cc_remote.wrapper.idle_observation import IdleBinding
@@ -19,6 +17,124 @@ class ClaudeSleep:
     # None fences an in-flight or unconfirmed transition. Never start a
     # second writer after a lost reply or cancellation.
     closed_generation: int | None = None
+    # An exact subprocess handle survives SDK teardown. For an independent
+    # worker retain the service and worker/open IDs, never its payload.
+    process: object | None = None
+    worker: tuple[str, str, str | None, str | None] | None = None
+    generation: int | None = None
+
+    def closing(self, sdk):
+        client = sdk.client
+        self.generation = sdk.client_generation
+        self.process = getattr(getattr(client, "_transport", None), "_process", None)
+        self.worker = None
+        if sdk.service_metadata is not None and getattr(client, "idle_instance", None):
+            self.worker = (client.connection.socket_path, client.idle_instance,
+                           client.id, client.idle_open_id if not client.id else None)
+
+    def confirmed(self, sdk):
+        self.closed_generation = sdk.client_generation
+        self.process = self.worker = self.generation = None
+
+
+async def reconcile(machine, ctx) -> bool:
+    """Under query_lock, verify a lost close reply. Never clear a live writer."""
+    sleep, sdk, sid = ctx.claude_sleep, ctx.sdk, ctx.key
+    if sleep is None:
+        return True
+    if not isinstance(sdk, SdkHandle):
+        return False
+    client, generation = sdk.client, sdk.client_generation
+    if sleep.closed_generation is not None:
+        return (client is None and sleep.closed_generation == generation
+                and resume_target(ctx, machine._watch.get(sid, {})) == sleep.target)
+
+    def unchanged():
+        return (ctx.query_lock.locked() and machine.sessions.get(sid) is ctx
+                and ctx.sdk is sdk and ctx.claude_sleep is sleep and ctx.state == "idle"
+                and sdk.client_generation == generation and not sdk.idle_controls_busy
+                and sleep.generation == generation and not ctx.launch_lock.locked()
+                and resume_target(ctx, machine._watch.get(sid, {})) == sleep.target)
+
+    if not unchanged():
+        return False
+    if sleep.worker:
+        socket, instance, worker, opening = sleep.worker
+        if (not sdk.service_metadata or sdk.service_metadata.get("service_id") not in (None, worker)
+                or (client is not None and client.id != worker)):
+            return False
+        conn = Connection(socket)
+        try:
+            async with asyncio.timeout(2):
+                await conn.connect()
+                exited = await conn.call("verify_idle_exit", {
+                    "instance": instance, "worker": worker, "opening": opening, "native_id": ctx.session_id,
+                    "profile_root": sdk.service_metadata.get("profile_root"),
+                })
+            if exited is not True or not unchanged():
+                return False
+        except Exception:
+            return False
+        finally:
+            await conn.disconnect()
+        if not unchanged():
+            return False
+        if client is not None:
+            await sdk.detach_for_shutdown()
+        sdk.service_metadata.pop("service_id", None)
+    elif client is not None or getattr(sleep.process, "returncode", None) is None:
+        return False
+    if (ctx.sdk is not sdk or ctx.claude_sleep is not sleep or sdk.client is not None
+            or machine.sessions.get(sid) is not ctx):
+        return False
+    sleep.confirmed(sdk)
+    return True
+
+
+async def maintain(machine, sample):
+    """Recheck ambiguous exits even after opting out. Close at most one per tick."""
+    budget = machine._resource_budget
+    seconds = budget.observe_idle_seconds if budget.claude_idle_reclaim else None
+    sample["observe_only"] = not seconds
+    if sample.get("unavailable"):
+        return
+    candidates = []
+    recovered = 0
+    for sid, ctx in list(machine.sessions.items()):
+        if ctx.engine != "claude":
+            continue
+        if ctx.claude_sleep is not None:
+            if ctx.claude_sleep.closed_generation is None and not ctx.query_lock.locked():
+                async with ctx.query_lock:
+                    recovered += int(await reconcile(machine, ctx))
+        elif machine._claude_idle.observed_for(ctx.idle_clock, seconds):
+            candidates.append((ctx.idle_clock.since, sid))
+    closed = 0
+    for _, sid in sorted(candidates):
+        if machine._resource_budget is not budget:
+            break
+        ctx = machine.sessions.get(sid)
+        if ctx is None or not isinstance(ctx.sdk, SdkHandle):
+            continue
+        client = ctx.sdk.client
+        # Never attempt autonomous close without a way to prove exit later.
+        if ctx.sdk.service_metadata is not None:
+            if not getattr(client, "idle_instance", None):
+                sample["unsupported_service"] = sample.get("unsupported_service", 0) + 1
+                continue
+        elif getattr(getattr(client, "_transport", None), "_process", None) is None:
+            continue
+        closed = int(await try_sleep(machine, sid))
+        break
+    # Include a close that just lost its reply in this very sample.
+    sleeping, uncertain = sleep_counts(machine)
+    sample.update(sleeping=sleeping, unconfirmed=uncertain, recovered=recovered, closed=closed)
+
+
+def sleep_counts(machine) -> tuple[int, int]:
+    markers = [ctx.claude_sleep for ctx in machine.sessions.values() if ctx.claude_sleep is not None]
+    uncertain = sum(marker.closed_generation is None for marker in markers)
+    return len(markers) - uncertain, uncertain
 
 
 async def try_sleep(machine, sid: str) -> bool:
@@ -66,6 +182,7 @@ async def try_sleep(machine, sid: str) -> bool:
         clock.reset()
         sleep = ClaudeSleep(resume_target(ctx, watch))
         ctx.claude_sleep = sleep
+        sleep.closing(sdk)
         try:
             if not await sdk.disconnect_if_idle(ctx.session_id):
                 ctx.claude_sleep = None
@@ -73,44 +190,81 @@ async def try_sleep(machine, sid: str) -> bool:
         except Exception:
             # Disconnect may clear client even on failure. Keep the fence.
             return False
+        finally:
+            if sdk.client is None:
+                sleep.generation = sdk.client_generation
         if sdk.client is not None or machine.sessions.get(sid) is not ctx or ctx.sdk is not sdk:
             return False
-        sleep.closed_generation = sdk.client_generation
+        sleep.confirmed(sdk)
         return True
 
 
-async def wake_for_query(machine, ctx) -> bool:
-    """Caller owns query_lock and has run the ordinary query ownership check.
+async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
+    """Resume a verified sleeper under query_lock, without sending a prompt.
 
-    Never send anything here. Only the normal query path may accept a prompt.
+    A takeover holds launch_lock and the watch lock after the terminal exits.
+    Its old read-only watch stays published until the replacement is ready.
     """
     sleep, sdk, sid = ctx.claude_sleep, ctx.sdk, ctx.key
     if sleep is None:
         return True
+    takeover = takeover_watch is not None
 
-    def matches():
+    def matches(*, reloading=False):
+        watch = machine._watch.get(sid)
+        if takeover:
+            if (watch is not takeover_watch or watch.get("engine") != "claude"
+                    or watch.get("native_session_id") != ctx.session_id or watch.get("cwd") != ctx.cwd
+                    or not watch.get("scan_complete") or not watch.get("file_available")
+                    or watch.get("broker_active") or (not reloading and ctx.needs_reload)):
+                return False
+        elif not owns_transcript(machine, sid, ctx, reloading=reloading):
+            return False
         return (machine.sessions.get(sid) is ctx and ctx.sdk is sdk
                 and ctx.claude_sleep is sleep and isinstance(sdk, SdkHandle)
                 and ctx.state == "idle" and ctx.engine == "claude" and not ctx.btw
-                and ctx.space == "code" and owns_transcript(machine, sid, ctx)
-                and not machine._ui_updates.guarded()
-                and resume_target(ctx, machine._watch[sid]) == sleep.target)
+                and ctx.space == "code" and not machine._ui_updates.guarded()
+                and resume_target(ctx, watch) == sleep.target)
 
-    if (not ctx.query_lock.locked() or ctx.launch_lock.locked() or not matches()
+    async def competing_writer():
+        if not takeover:
+            return await machine._prime_claude_ownership(sid)
+        # _prime_claude_ownership would reacquire the watch lock. Probe the
+        # full catalog directly so an intervening CLI cannot inherit the grant.
+        scan = await machine._probe_claude_holders(*machine._claude_watch_inputs())
+        return not machine._owner_scan_complete_for_sid(scan, sid) or bool(scan.holders.get(sid))
+
+    if takeover:
+        if not ctx.launch_lock.locked() or not machine._codex_watch_lock.locked():
+            return False
+    elif ctx.launch_lock.locked():
+        return False
+    if (not ctx.query_lock.locked() or not matches(reloading=True)
             or sdk.client is not None or sdk.idle_controls_busy
             or sleep.closed_generation != sdk.client_generation):
         return False
     generation = sleep.closed_generation
     sleep.closed_generation = None
-    connected = None
+    connected = generation
+    reload_native = ctx.needs_reload
     try:
+        # A cold resume itself reloads the transcript. Even an abandoned CLI
+        # may append a partial exit checkpoint. Consume only the old flag;
+        # newer writes during launch must still invalidate the attempt.
+        if reload_native:
+            ctx.needs_reload = False
+            if not takeover:  # Takeover already staged the terminal's controls.
+                await machine._stage_claude_handoff_controls(ctx)
+            if not matches() or sdk.client is not None or sdk.client_generation != generation:
+                return False
+        connected = None
         if not await sdk.resume_from_idle(ctx.session_id, ctx.cwd, generation):
             connected = generation  # A different generation won the reconnect lock.
             return False
         connected = sdk.client_generation
         if (not matches() or sdk.client is None or sdk.service_recovery is not None
                 or getattr(sdk.client, "description", {}).get("attached")
-                or await machine._prime_claude_ownership(sid) or not matches()
+                or await competing_writer() or not matches()
                 or sdk.client_generation != connected or sdk.idle_activity_pending):
             return False
         ctx.claude_sleep = None
@@ -119,10 +273,16 @@ async def wake_for_query(machine, ctx) -> bool:
     except Exception:
         return False
     finally:
+        if reload_native and ctx.claude_sleep is sleep:
+            ctx.needs_reload = True
         if (ctx.claude_sleep is sleep and ctx.sdk is sdk
                 and (connected is None or sdk.client_generation == connected)):
             try:
+                sleep.closing(sdk)
                 if await sdk.abort_idle_resume(ctx.session_id) and sdk.client is None:
-                    sleep.closed_generation = sdk.client_generation
+                    sleep.confirmed(sdk)
             except Exception:
                 pass  # Keep the fence on an uncertain shutdown.
+            finally:
+                if sdk.client is None and sleep.closed_generation is None:
+                    sleep.generation = sdk.client_generation

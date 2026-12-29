@@ -641,6 +641,7 @@ class SdkHandle:
         *,
         _launch_auto_compact: tuple[str, int | None] | None = None,
         _launch_effort: object = _CURRENT_LAUNCH_VALUE,
+        _idle_resume: bool = False,
     ) -> None:
         # Capture every spawn-time option before the first await. A settings
         # command can run while disconnect/connect is in flight; that command is
@@ -682,6 +683,8 @@ class SdkHandle:
                 previous_owner_identity=self._service_owner_identity,
                 user_dialog_callback=self.user_dialog_callback,
             )
+            if _idle_resume:
+                self.client.idle_resume = True
         elif self.user_dialog_callback is not None:
             from cc_remote.wrapper.claude_transport import user_dialog_transport
 
@@ -2577,6 +2580,11 @@ class SdkHandle:
         client = self.client
         if client is None:
             return True
+        if (getattr(client, "idle_resume", False) and client.idle_open_id is None
+                and client.id is None):
+            # No open was sent, so there is nothing to chase on the service.
+            await self.detach_for_shutdown()
+            return True
         async with self.idle_disconnect_barrier() as quiet:
             if not quiet or client is not self.client:
                 return False
@@ -2595,7 +2603,7 @@ class SdkHandle:
                 return False
             await self.connect(
                 resume_id=native_id, cwd=cwd, model_override=self.model,
-                _suppress_context_probe=True,
+                _suppress_context_probe=True, _idle_resume=True,
                 _launch_auto_compact=(
                     (self.applied_auto_compact_mode, self.applied_auto_compact_threshold_tokens)
                     if self.applied_auto_compact_mode in {"inherit", "auto", "custom"} else None),

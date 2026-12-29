@@ -68,7 +68,7 @@ import unicodedata
 import weakref
 from collections import Counter, OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, field as dataclass_field, replace
 from pathlib import Path
 from uuid import uuid4
 from typing import Literal, Optional
@@ -8786,7 +8786,7 @@ class WrapperMachine:
         return model, effort
 
     async def _reload_claude_after_takeover(
-        self, ctx: SessionContext,
+        self, ctx: SessionContext, watch: dict,
     ) -> Error | None:
         """Atomically resume SDK ownership after the native writer has exited."""
         model, effort = await self._stage_claude_handoff_controls(
@@ -8794,12 +8794,21 @@ class WrapperMachine:
         self._invalidate_claude_context_usage(ctx)
         ctx.needs_reload = True
         try:
-            await ctx.sdk.force_reconnect(
-                resume_id=ctx.session_id,
-                cwd=ctx.cwd,
-                reason="native Claude takeover handoff",
-                preserve_model=True,
-            )
+            if ctx.claude_sleep is not None:
+                from cc_remote.wrapper.claude_sleep import wake_for_query
+
+                # A cold open can lose its reply. Keep the original exit
+                # proof until the guarded resume takes over its cleanup.
+                if not await wake_for_query(self, ctx, takeover_watch=watch):
+                    raise RuntimeError("Claude idle takeover resume was not verified")
+            else:
+                await ctx.sdk.force_reconnect(
+                    resume_id=ctx.session_id,
+                    cwd=ctx.cwd,
+                    reason="native Claude takeover handoff",
+                    preserve_model=True,
+                )
+                ctx.idle_clock.reset()
         except Exception as exc:
             log.warning(
                 "Claude takeover SDK reload failed",
@@ -8811,8 +8820,9 @@ class WrapperMachine:
                 control_mode="remote",
                 write_state="read_only",
                 terminal_attached=False,
-                reason="Claude Remote 恢复失败，请重新进入会话后重试",
-                can_takeover=False,
+                reason=("Claude 唤醒未完成，请稍后重试接管" if ctx.claude_sleep is not None
+                        else "Claude Remote 恢复失败，请重新进入会话后重试"),
+                can_takeover=ctx.claude_sleep is not None,
             )
             error = Error(
                 code=ERR_CC_CRASH,
@@ -9171,7 +9181,7 @@ class WrapperMachine:
         def stable_owner() -> bool:
             # The watcher does not own query_lock. Recheck both the marker and
             # its generation after discovery and after the broker handshake.
-            return (ctx.sdk is original and ctx.claude_sleep is sleep
+            return (self._is_resident_context(ctx) and ctx.sdk is original and ctx.claude_sleep is sleep
                     and ctx.state == "idle" and ctx.turn_task is None and not ctx.claude_write_active
                     and (sleep is None or (
                         sleep.closed_generation is not None and isinstance(original, SdkHandle)
@@ -10615,7 +10625,7 @@ class WrapperMachine:
 
     async def _on_transport_connected(self) -> None:
         for observer in self._idle_observers:
-            observer.last_sample = None
+            observer.reconnect(self)
         if self._gemini_controller:
             self._gemini_controller.reset_views()
         ctx = self._focused_ctx()
@@ -16017,6 +16027,12 @@ class WrapperMachine:
         return bool(previous)
 
     def _apply_resource_budget(self, budget: ResourceBudget) -> None:
+        if (budget.mode, budget.claude_idle_reclaim) != (
+                self._resource_budget.mode, self._resource_budget.claude_idle_reclaim):
+            # Never act on observations collected before the operator opted in.
+            for ctx in self.sessions.values():
+                if ctx.engine == "claude":
+                    ctx.idle_clock.reset()
         self._resource_budget = budget
         for ctx in self.sessions.values():
             ctx.buffer.set_target_bytes(budget.replay_bytes(self.cfg.ring_max_bytes))
@@ -16029,6 +16045,7 @@ class WrapperMachine:
 
     async def _handle_resource_profile(self, cmd):
         from cc_remote.protocol import ResourceProfile
+        from cc_remote.wrapper.claude_sleep import sleep_counts
 
         if not cmd.client_id:
             return
@@ -16036,7 +16053,10 @@ class WrapperMachine:
             error = None
             changed = False
             if cmd.type == "set_resource_profile":
-                requested = RESOURCE_PROFILES[cmd.mode]
+                reclaim = cmd.claude_idle_reclaim
+                if reclaim is None:
+                    reclaim = self._resource_budget.claude_idle_reclaim
+                requested = replace(RESOURCE_PROFILES[cmd.mode], claude_idle_reclaim=reclaim)
                 try:
                     await asyncio.to_thread(save_budget, self._resource_path, requested)
                 except OSError as exc:
@@ -16046,9 +16066,13 @@ class WrapperMachine:
                     changed = requested != self._resource_budget
                     self._apply_resource_budget(requested)
             active = self._resource_budget
+            sleeping, uncertain = sleep_counts(self)
             status = ResourceProfile(
                 mode=active.mode, replay_bytes=active.replay_bytes(self.cfg.ring_max_bytes),
-                detail_bytes=active.codex_detail_bytes, prefetch=active.prefetch)
+                detail_bytes=active.codex_detail_bytes, prefetch=active.prefetch,
+                claude_idle_reclaim=active.claude_idle_reclaim,
+                claude_idle_seconds=active.observe_idle_seconds,
+                claude_sleeping=sleeping, claude_unconfirmed=uncertain)
             reply = status.model_copy(update=dict(
                 request_id=cmd.request_id, to=cmd.client_id, route_id=cmd.route_id,
                 owner_id=cmd.owner_id, error=error))
@@ -16098,6 +16122,8 @@ class WrapperMachine:
 
     async def _resource_loop(self) -> None:
         """Sample independently of transcript watches, commands and delivery."""
+        from cc_remote.wrapper import claude_sleep
+
         while True:
             try:
                 host = await asyncio.to_thread(
@@ -16107,6 +16133,8 @@ class WrapperMachine:
                     controller = self._gemini_controller if observer is self._antigravity_idle else None
                     try:
                         sample = await controller.sample_idle() if controller else await observer.sample(self)
+                        if observer is self._claude_idle:
+                            await claude_sleep.maintain(self, sample)
                     except Exception as exc:
                         if controller is None:
                             observer.last_sample = None
@@ -21144,13 +21172,30 @@ class WrapperMachine:
             await self._emit(ctx, error)
             return error
 
-        # ``claude-remote`` is already a shared owner, not a foreign CLI to
-        # terminate. This also closes the short interval before the periodic
-        # watcher has upgraded a previously-resident SDK context.
-        if (ctx.engine == "claude" and ctx.space == "code"
-                and not getattr(ctx.sdk, "is_claude_broker", False)):
-            await self._adopt_claude_broker_handle(ctx)
+        if ctx.engine != "claude":
+            return await self._takeover_resident(ctx, sid)
 
+        from cc_remote.wrapper.claude_sleep import reconcile
+
+        # Match the query path's lock order. Verify an ambiguous close before
+        # discovering a broker, signalling any terminal or starting a writer.
+        async with ctx.query_lock:
+            if (self._ctx_for(sid) is not ctx or ctx.state != "idle"
+                    or not await reconcile(self, ctx)):
+                error = Error(code=ERR_BUSY, message="Claude 会话或进程退出状态尚未确认，未执行接管，请稍后重试。")
+                await self._emit_to_sid(sid, error)
+                return error
+            # A shared broker TUI must never be treated as a foreign terminal.
+            if ctx.space == "code" and not getattr(ctx.sdk, "is_claude_broker", False):
+                await self._adopt_claude_broker_handle(ctx)
+            async with ctx.launch_lock:
+                if self._ctx_for(sid) is not ctx or ctx.state != "idle":
+                    error = Error(code=ERR_BUSY, message="Claude 会话状态已变化，未执行接管，请稍后重试。")
+                    await self._emit_to_sid(sid, error)
+                    return error
+                return await self._takeover_resident(ctx, sid)
+
+    async def _takeover_resident(self, ctx: SessionContext, sid: str):
         resolved_sid = self._ctx_wire_sid(ctx) or sid
         if not resolved_sid:
             error = Error(code=ERR_NOT_RUNNING, message="该会话尚无可接管的会话 ID")
@@ -21248,7 +21293,8 @@ class WrapperMachine:
                     time.time(),
                     ownership_scan_complete=scan_complete, mirrors=mirrors,
                 )
-                if not scan_complete or not w.get("file_available", False):
+                if (not scan_complete or not w.get("file_available", False)
+                        or self._ctx_for(sid) is not ctx or self._watch.get(resolved_sid) is not w):
                     error = Error(
                         code=ERR_BUSY,
                         message="终端状态或会话文件暂不可确认，未执行接管，请重试",
@@ -21292,19 +21338,23 @@ class WrapperMachine:
                         w["size"] = final_stat.st_size
                         w["file_id"] = (final_stat.st_dev, final_stat.st_ino)
                         w["file_available"] = True
-                    reload_error = await self._reload_claude_after_takeover(ctx)
-                    w["holders"] = set()
-                    w["takeover_pending"] = False
-                    w["external"] = False
-                    w["scan_complete"] = True
-                    ctx.external_ts = 0.0
-                    if reload_error is not None:
-                        await self._emit(ctx, TakeoverState(
-                            pending=False,
-                            message=("本机 Claude 已退出，但 Remote 恢复失败；"
-                                     "会话仍禁止写入"),
-                        ))
-                        return reload_error
+                    else:
+                        w["file_available"] = False
+                reload_error = await self._reload_claude_after_takeover(ctx, w)
+                w["holders"] = set()
+                w["takeover_pending"] = False
+                w["external"] = False
+                # An idle resume can fail its final ownership probe. Do not
+                # publish a writable watch until a new scan succeeds.
+                w["scan_complete"] = reload_error is None or ctx.claude_sleep is None
+                ctx.external_ts = 0.0
+                if reload_error is not None:
+                    await self._emit(ctx, TakeoverState(
+                        pending=False,
+                        message="Remote 恢复失败，会话仍禁止写入",
+                    ))
+                    return reload_error
+                if holders:
                     log.info(
                         "Claude external CLI migrated to Remote",
                         session_id=resolved_sid,
@@ -21314,18 +21364,6 @@ class WrapperMachine:
                         pending=False,
                         message="本机 Claude 已退出，会话已迁移到 Remote",
                     ))
-                else:
-                    reload_error = await self._reload_claude_after_takeover(ctx)
-                    w["takeover_pending"] = False
-                    w["external"] = False
-                    w["scan_complete"] = True
-                    ctx.external_ts = 0.0
-                    if reload_error is not None:
-                        await self._emit(ctx, TakeoverState(
-                            pending=False,
-                            message="Remote 恢复失败，会话仍禁止写入",
-                        ))
-                        return reload_error
 
             # The final control update below owns the successful takeover's
             # mirror. Early returns still publish any observed owner changes.
@@ -21453,9 +21491,11 @@ class WrapperMachine:
             )
             return await self._reject_query(ctx, cmd, error)
         if ctx.engine == "claude" and ctx.space == "code":
-            if ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None:
+            from cc_remote.wrapper.claude_sleep import reconcile
+
+            if ctx.claude_sleep is not None and not await reconcile(self, ctx):
                 return await self._reject_query(ctx, cmd, Error(
-                    code=ERR_NOT_RUNNING, message="Claude 进程退出状态未确认，本次消息未发送。",
+                    code=ERR_NOT_RUNNING, message="Claude 进程退出状态未确认，本次消息未发送。请稍后重试。",
                     msg_id=cmd.msg_id))
             await self._adopt_claude_broker_handle(ctx)
             if ctx.state != "idle":
@@ -22978,10 +23018,25 @@ class WrapperMachine:
             message=f"Claude TUI {action}失败，真实状态暂未确认",
         )
 
+    async def _wake_claude_control(self, ctx, *, query_owned=False) -> bool:
+        if ctx.claude_sleep is None:
+            return True
+        from cc_remote.wrapper.claude_sleep import reconcile, wake_for_query
+
+        async with nullcontext() if query_owned else ctx.query_lock:
+            if not self._is_resident_context(ctx) or not await reconcile(self, ctx):
+                return False
+            if ctx.claude_sleep is None:
+                return True
+            if await self._prime_claude_ownership(ctx.key):
+                return False
+            return await wake_for_query(self, ctx)
+
     async def _runtime_control_preflight(
         self, ctx: SessionContext, *, action: str,
         request_id: Optional[str] = None,
         client_id: Optional[str] = None,
+        query_owned: bool = False,
     ) -> Optional[Error]:
         """Bind a control to the session's real writer before changing state.
 
@@ -23035,6 +23090,11 @@ class WrapperMachine:
             else await self._prime_claude_ownership(route_sid)
         )
         if not external:
+            if ctx.engine == "claude" and not await self._wake_claude_control(ctx, query_owned=query_owned):
+                error = Error(code=ERR_NOT_RUNNING, request_id=request_id, to=client_id,
+                              message=f"Claude 会话未能安全唤醒，{action}未生效，请稍后重试。")
+                await self._emit(ctx, error)
+                return error
             return None
 
         await self._sync_external_control(
@@ -23535,17 +23595,17 @@ class WrapperMachine:
         if ctx is None:
             return await self._missing_session_error(cmd, "设置上下文上限")
         async with ctx.query_lock:
-            control_error = await self._runtime_control_preflight(
-                ctx, action="设置上下文上限", request_id=getattr(cmd, "cmd_id", None),
-                client_id=getattr(cmd, "client_id", None))
-            if control_error is not None:
-                return control_error
             settings = getattr(ctx.sdk, "context_settings", None)
             if ctx.engine != "codex" or ctx.space != "code" or ctx.btw or settings is None:
                 error = Error(code=ERR_PROTOCOL, message="此设置仅适用于 Codex Code 主会话",
                               request_id=getattr(cmd, "cmd_id", None), to=getattr(cmd, "client_id", None))
                 await self._emit(ctx, error)
                 return error
+            control_error = await self._runtime_control_preflight(
+                ctx, action="设置上下文上限", request_id=getattr(cmd, "cmd_id", None),
+                client_id=getattr(cmd, "client_id", None))
+            if control_error is not None:
+                return control_error
             previous = (settings.max_tokens, settings.threshold, settings.window,
                         settings.pending, settings.apply_attempted, settings.error,
                         settings.attempted_at, settings.attempted_model)
@@ -23588,6 +23648,7 @@ class WrapperMachine:
             control_error = await self._runtime_control_preflight(
                 ctx,
                 action="切换自动压缩阈值",
+                query_owned=True,
                 request_id=getattr(cmd, "cmd_id", None),
                 client_id=getattr(cmd, "client_id", None),
             )
@@ -24361,10 +24422,6 @@ class WrapperMachine:
             return await self._set_permission_profile(ctx, cmd)
 
     async def _set_permission_profile(self, ctx, cmd):
-        control_error = await self._runtime_control_preflight(
-            ctx, action="切换执行环境")
-        if control_error is not None:
-            return control_error
         if ctx.engine != "codex":
             error = Error(
                 code=ERR_INTERNAL,
@@ -24372,6 +24429,10 @@ class WrapperMachine:
             )
             await self._emit(ctx, error)
             return error
+        control_error = await self._runtime_control_preflight(
+            ctx, action="切换执行环境")
+        if control_error is not None:
+            return control_error
         try:
             await ctx.sdk.set_permission_profile(cmd.profile)
             applied = _session_permission_profile(ctx)
@@ -24579,6 +24640,13 @@ class WrapperMachine:
         if ctx is None:
             return await self._missing_session_error(
                 cmd, "切换网页搜索")
+        if ctx.engine != "codex":
+            error = Error(
+                code=ERR_AUTH,
+                message="只有 Codex 会话支持切换网页搜索。",
+            )
+            await self._emit(ctx, error)
+            return error
         if ctx.state != "idle":
             error = Error(
                 code=ERR_BUSY,
@@ -24590,13 +24658,6 @@ class WrapperMachine:
             ctx, action="切换网页搜索")
         if control_error is not None:
             return control_error
-        if ctx.engine != "codex":
-            error = Error(
-                code=ERR_AUTH,
-                message="只有 Codex 会话支持切换网页搜索。",
-            )
-            await self._emit(ctx, error)
-            return error
         try:
             await ctx.sdk.set_web_search(cmd.mode)
             await self._stamp_codex_daemon_epoch(ctx)
@@ -24751,7 +24812,7 @@ class WrapperMachine:
             # summary as live reads. Ordinary polls continue to use the cache.
             refresh = getattr(cmd, "refresh", False)
             live_summary = bool(
-                ctx.engine == "claude"
+                ctx.engine == "claude" and ctx.claude_sleep is None
                 and (self._claude_context_work_active(ctx) if refresh else
                      getattr(sdk, "post_reply_context_due", False))
                 and callable(getattr(sdk, "get_context_summary", None))
@@ -25082,6 +25143,7 @@ class WrapperMachine:
 
                 refresh = bool(
                     getattr(cmd, "refresh", False)
+                    and ctx.claude_sleep is None
                     and not prefer_cached_claude
                     and not getattr(ctx.sdk, "context_probe_suppressed", False)
                 )
@@ -28103,6 +28165,12 @@ class WrapperMachine:
                     await self._emit(ctx, error)
                     return error
 
+                if not await self._wake_claude_control(ctx, query_owned=True):
+                    error = Error(code=ERR_NOT_RUNNING, request_id=getattr(cmd, "cmd_id", None),
+                                  to=getattr(cmd, "client_id", None),
+                                  message="Claude 会话未能安全唤醒，目标未设置，请稍后重试。")
+                    await self._emit(ctx, error)
+                    return error
                 previous = (
                     dict(ctx.sdk.goal) if ctx.sdk.goal is not None else None
                 )
@@ -34005,6 +34073,7 @@ class WrapperMachine:
         )
         return bool(
             ctx.state != "idle"
+            or (ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None)
             or active
             or self._session_has_deferred_query_ownership(ctx)
             or getattr(ctx.sdk, "turn_active", False)
@@ -36289,6 +36358,30 @@ class WrapperMachine:
                     "账号目录外；未执行删除",
                 )
         ctx = self._ctx_for(sid)
+        if engine == "claude" and ctx is not None:
+            from cc_remote.wrapper.claude_sleep import reconcile
+
+            # Preserve the resident carrying the exit proof, including while
+            # recording the fork tombstone. The watcher can adopt a broker
+            # under launch_lock independently of the command scheduler.
+            async with ctx.query_lock:
+                if self._ctx_for(sid) is not ctx or not await reconcile(self, ctx):
+                    return await self._send_code_delete_error(
+                        cmd, sid, ERR_BUSY, "Claude 会话或进程退出状态尚未确认，未执行删除，请稍后重试。",
+                    )
+                async with ctx.launch_lock:
+                    if self._ctx_for(sid) is not ctx:
+                        return await self._send_code_delete_error(
+                            cmd, sid, ERR_BUSY, "Claude 会话已变化，未执行删除，请刷新后重试。",
+                        )
+                    return await self._delete_code_session(cmd, sid, native_sid, ctx, claude_profile)
+        return await self._delete_code_session(cmd, sid, native_sid, ctx, claude_profile)
+
+    async def _delete_code_session(
+        self, cmd, sid: str, native_sid: str, ctx: SessionContext | None,
+        claude_profile: ClaudeProfile | None,
+    ):
+        engine = getattr(cmd, "engine", "claude")
         transient_codex_ctx = False
         transient_codex_ctx_closed = False
         if engine == "codex" and ctx is None:
@@ -36420,7 +36513,17 @@ class WrapperMachine:
             if ctx is not None:
                 try:
                     await self._cancel_pending_claude_auto_compact(ctx)
-                    await ctx.sdk.disconnect()
+                    # Deferred sends bypass query_lock. Recheck after journal
+                    # I/O, then make disconnect and retirement one queue boundary.
+                    async with ctx.queued_query_lock:
+                        if self._ctx_for(sid) is not ctx or self._session_delete_busy(ctx):
+                            await abort_fork_delete()
+                            return await self._send_code_delete_error(
+                                cmd, sid, ERR_BUSY, "Claude 会话状态已变化，未执行删除，请刷新后重试。",
+                            )
+                        await ctx.sdk.disconnect()
+                        if self._ctx_for(sid) is ctx:
+                            self.sessions.pop(ctx.key or sid, None)
                 except Exception:
                     log.exception(
                         "session disconnect before delete failed",
@@ -36434,9 +36537,13 @@ class WrapperMachine:
                         ERR_INTERNAL,
                         "无法安全停止会话，未执行删除",
                     )
-                self.sessions.pop(ctx.key or sid, None)
                 self._purge_preview_image_snapshots(
                     ctx.preview_snapshot_token,
+                )
+            if self._ctx_for(sid) is not None:
+                await abort_fork_delete()
+                return await self._send_code_delete_error(
+                    cmd, sid, ERR_BUSY, "Claude 会话已变化，未执行删除，请刷新后重试。",
                 )
             try:
                 assert claude_profile is not None
@@ -36716,6 +36823,13 @@ class WrapperMachine:
                 sid=sid,
                 to=getattr(cmd, "client_id", None),
             )
+            await self.transport.send(error)
+            return error
+        # Explicit rewind previews also talk to the native checkpoint API.
+        if not await self._wake_claude_control(ctx):
+            error = Error(code=ERR_NOT_RUNNING, sid=sid, to=getattr(cmd, "client_id", None),
+                          request_id=getattr(cmd, "cmd_id", None),
+                          message=f"Claude 会话未能安全唤醒，无法{action}，请稍后重试。")
             await self.transport.send(error)
             return error
         defer_compact_reload = (
@@ -40275,6 +40389,7 @@ class WrapperMachine:
             control_error = await self._runtime_control_preflight(
                 ctx,
                 action="迁移工作目录",
+                query_owned=True,
                 request_id=cmd.request_id,
                 client_id=getattr(cmd, "client_id", None),
             )

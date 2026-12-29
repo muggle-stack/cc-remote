@@ -57,13 +57,13 @@ function DeviceSettings({ machineId, ws, listener, online, maintenance, name }: 
   const [error, setError] = useState("");
   const pending = useRef<string | null>(null);
   const timeout = useRef<number | undefined>(undefined);
-  const request = useCallback((mode?: ResourceMode) => {
+  const request = useCallback((mode?: ResourceMode, reclaim?: boolean) => {
     if (pending.current) return;
     const id = uuid();
     pending.current = id;
     setError("");
     setBusy(true);
-    if (!ws.current?.requestResourceProfile(machineId, id, mode)) {
+    if (!ws.current?.requestResourceProfile(machineId, id, mode, reclaim)) {
       pending.current = null;
       setError("暂时无法连接这台设备。");
       setBusy(false);
@@ -114,6 +114,20 @@ function DeviceSettings({ machineId, ws, listener, online, maintenance, name }: 
       <span>Codex 详情 <b>{mib(profile.detail_bytes)}</b></span>
       <span>历史预取 <b>{profile.prefetch ? "开" : "关"}</b></span>
     </div>}
+    {profile?.mode && (profile.claude_idle_reclaim == null
+      ? <p>升级这台设备的 Wrapper 后，可开启 Claude 空闲回收。</p>
+      : <div className="resource-idle">
+        <label>Claude Code 空闲回收
+          <input type="checkbox" role="switch" checked={profile.claude_idle_reclaim}
+            disabled={disabled} onChange={event => request(profile.mode ?? undefined, event.target.checked)} />
+        </label>
+        <p>{profile.claude_idle_seconds
+          ? `开启后，连续空闲 ${profile.claude_idle_seconds / 60} 分钟的会话会释放进程。下次发消息或调整设置时自动恢复，首次响应可能稍慢。`
+          : "高性能模式下暂停回收。开启后，平衡模式等待 60 分钟，节省内存模式等待 15 分钟。"}
+        </p>
+        {!!profile.claude_sleeping && <p>已休眠 {profile.claude_sleeping} 个会话，浏览历史不会唤醒。</p>}
+        {!!profile.claude_unconfirmed && <p role="status">{profile.claude_unconfirmed} 个会话正在确认进程状态，确认前暂停发送。</p>}
+      </div>)}
   </section>;
 }
 

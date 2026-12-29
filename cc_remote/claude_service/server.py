@@ -88,6 +88,7 @@ def _human_result(data: dict) -> bool:
 class Session:
     def __init__(self, directory: Path, metadata: dict, factory=None):
         self.id = uuid4().hex
+        self.idle_open_id = None
         self.metadata = dict(metadata)
         self.journal_path = directory / f"{self.id}.sqlite3"
         self.journal = Journal(self.journal_path)
@@ -544,6 +545,7 @@ class Service:
         self.directory = directory
         self.factory = factory
         self.sessions: dict[str, Session] = {}
+        self.instance = uuid4().hex
         self.open_lock = asyncio.Lock()
         self._opening: dict[str, asyncio.Event] = {}
 
@@ -577,6 +579,7 @@ class Service:
                 if len(self.sessions) >= MAX_SESSIONS:
                     raise RuntimeError("Claude service session capacity reached")
                 session = Session(self.directory, identity, self.factory)
+                session.idle_open_id = params.get("idle_open_id")
                 self.sessions[session.id] = session
                 opening = self._opening[session.id] = asyncio.Event()
 
@@ -606,6 +609,7 @@ class Service:
             if self.sessions.get(session.id) is not session or session.closed:
                 raise RuntimeError("Claude service session is no longer available")
             self._check_open_identity(session, identity, owner)
+            session.idle_open_id = None  # An attachment supersedes the original opener.
             session.controller = owner
             return {**session.description(), "attached": True}
 
@@ -655,27 +659,41 @@ class Service:
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
-    def _idle(self, session: Session) -> bool:
+    def _idle(self, session: Session, *, abandoned=False) -> bool:
         from .client import worker_busy_for_upgrade
 
+        state = session.description()
+        if abandoned:
+            # Before the open reply, the lost controller cannot service MCP
+            # initialization. A tool call, permission or dialog still blocks.
+            state["callbacks_pending"] = any(
+                not reply.done() and not (
+                    call.get("kind") == "mcp" and call.get("message", {}).get("method") == "initialize"
+                    and session.initializers.get(call.get("name")) == call["message"])
+                for call, reply in session.callbacks.values()
+            )
         return (
-            session.controller is not None and not session.closed and session.failure is None
+            (session.controller is not None or abandoned) and not session.closed and session.failure is None
             and session.id not in self._opening and session.reader is not None
             and not session.reader.done() and not session.lock.locked()
             and session.background_start is None
             and not any(not task.done() for task in session.mutations.values())
-            and not worker_busy_for_upgrade(session.description())
+            and not worker_busy_for_upgrade(state)
         )
 
     async def _close_if_idle(self, session, owner, params) -> bool:
         # Recheck the live controller and the exact acknowledged prefix here.
         # close() sets closed before its first await, excluding further writers.
+        abandoned = owner is None and bool(session.idle_open_id) and session.idle_open_id == params.get("opening")
         if (self.sessions.get(session.id) is not session or session.controller is not owner
                 or session.metadata.get("space") != "code" or session.metadata.get("btw")
-                or not self._idle(session) or session.journal.seq != params.get("after")
+                or not self._idle(session, abandoned=abandoned) or session.journal.seq != params.get("after")
                 or not params.get("native_id")
                 or session.metadata.get("session_id") != params["native_id"]):
             return False
+        if abandoned:
+            for _, reply in session.callbacks.values():
+                reply.cancel()  # Only the unclaimed initializers verified above.
         await session.close()
         self.sessions.pop(session.id, None)
         return True
@@ -685,8 +703,29 @@ class Service:
             from importlib.metadata import version
 
             return {"sdk_version": version("claude-agent-sdk"), "pid": os.getpid(),
+                    "idle_instance": self.instance,
                     "strict_controller_leases": True,
                     "source": str(Path(__file__).resolve().parents[2])}
+        if method == "verify_idle_exit":
+            # list() hides workers as soon as close starts. Only removal
+            # from this exact service's registry proves teardown finished.
+            if params.get("instance") != self.instance or not params.get("native_id"):
+                return False
+            worker, opening = params.get("worker"), params.get("opening")
+            if worker in self.sessions or not (worker or opening):
+                return False
+            for candidate in list(self.sessions.values()):
+                if (candidate.metadata.get("session_id") != params["native_id"]
+                        or candidate.metadata.get("profile_root") != params.get("profile_root")):
+                    continue
+                # A lost open reply may leave our own brand-new, untouched
+                # worker. Never close an attachment or a journal with events.
+                if worker or not opening or candidate.idle_open_id != opening:
+                    return False
+                return await asyncio.shield(self._close_if_idle(candidate, None, {
+                    "native_id": params["native_id"], "after": 0, "opening": opening,
+                }))
+            return True
         if method == "list":
             if params.get("activity_only"):
                 # Never transport prompts, callback payloads or SDK initializers for a sample.

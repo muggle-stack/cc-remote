@@ -1,8 +1,8 @@
-"""Per-device cache targets and observation-only idle thresholds."""
+"""Per-device cache targets and opt-in Claude idle thresholds."""
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cc_remote.log import logger
@@ -24,6 +24,7 @@ class ResourceBudget:
     observe_idle_seconds: int | None = None
     dsh_page_bytes: int = 32 * _MIB  # Per pool: main turns and agent pages.
     gemini_history_bytes: int = 48 * _MIB
+    claude_idle_reclaim: bool = False
 
     def replay_bytes(self, ceiling: int) -> int:
         return min(self.replay_target or ceiling, ceiling)
@@ -44,7 +45,10 @@ def read_budget(path: Path) -> ResourceBudget:
         record = read_json(path, os.geteuid(), limit=1024)
         if record.get("schema") != 1:
             raise ValueError("unknown resource profile format")
-        return RESOURCE_PROFILES[record["mode"]]
+        budget = RESOURCE_PROFILES[record["mode"]]
+        if record.get("claude_idle_reclaim") is True:
+            return replace(budget, claude_idle_reclaim=True)
+        return budget
     except FileNotFoundError:
         pass
     except (KeyError, TypeError, OSError, ValueError, UpdateError) as exc:
@@ -54,4 +58,4 @@ def read_budget(path: Path) -> ResourceBudget:
 
 def save_budget(path: Path, budget: ResourceBudget) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_json(path, {"schema": 1, "mode": budget.mode}, mode=0o600)
+    write_json(path, {"schema": 1, "mode": budget.mode, "claude_idle_reclaim": budget.claude_idle_reclaim}, mode=0o600)
