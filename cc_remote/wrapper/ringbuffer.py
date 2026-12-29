@@ -92,6 +92,11 @@ class RingBuffer:
     def tail_seq(self) -> int:
         return self._logical_tail_seq
 
+    def resume_after(self, seq: int) -> None:
+        """Continue a retired ring: everything up to ``seq`` lives elsewhere."""
+        self._logical_tail_seq = max(self._logical_tail_seq, seq)
+        self._dropped_through_seq = max(self._dropped_through_seq, seq)
+
     def _has_gap_after(self, last_seq: int) -> bool:
         return last_seq < self._dropped_through_seq <= self._logical_tail_seq
 
