@@ -565,13 +565,20 @@ shows the complete platform matrix. Example for macOS arm64 (replace all paths
 and the Git SHA):
 
 ```bash
-python3.13 deploy/build_release.py \
-  --root /absolute/path/to/tested-snapshot \
+cd /absolute/path/to/tested-snapshot
+python3.13 -m deploy.build_release \
   --output-dir /absolute/path/to/artifacts \
-  --role wrapper --os darwin --arch arm64 \
+  --role wrapper --os darwin --arch arm64 --native-bridge \
   --uv-bin /absolute/path/to/verified/uv \
   --git-sha FULL_40_CHARACTER_COMMIT_SHA
 ```
+
+Official Wrapper packages build the Gemini MCP bridge with `cc` on the builder.
+The target needs no compiler. The bridge targets macOS 12.0. Linux builders
+also need `readelf` to verify that the bridge requires no glibc symbols
+newer than 2.35. Omit `--native-bridge` for a Python-only build.
+A missing or unusable binary selects Python before any tools are mounted.
+Upgrade a separate Gemini service when it is idle to use the new package.
 
 After verifying and unpacking the matching archive on the Wrapper host, use its
 installer; it owns the private configuration, service, immutable release and

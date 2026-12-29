@@ -479,13 +479,19 @@ curl https://your-domain.com/healthz
 以 macOS arm64 为例，替换所有路径与 Git SHA：
 
 ```bash
-python3.13 deploy/build_release.py \
-  --root /absolute/path/to/tested-snapshot \
+cd /absolute/path/to/tested-snapshot
+python3.13 -m deploy.build_release \
   --output-dir /absolute/path/to/artifacts \
-  --role wrapper --os darwin --arch arm64 \
+  --role wrapper --os darwin --arch arm64 --native-bridge \
   --uv-bin /absolute/path/to/verified/uv \
   --git-sha FULL_40_CHARACTER_COMMIT_SHA
 ```
+
+官方 Wrapper 包在构建机上用 `cc` 编译 Gemini 的 MCP 转发器，目标设备无需编译器。
+macOS 转发器的编译目标为 12.0。Linux 构建机还需要 `readelf`，用于检查转发器
+所需的 glibc 符号版本不超过 2.35。自建包可省略 `--native-bridge` 使用 Python。
+挂载前如果原生程序缺失或无法运行，同一组工具会自动使用 Python。
+独立 Gemini 服务需要在空闲时单独升级才会使用新包。
 
 在 Wrapper 主机校验并解开对应包后，用包内安装器完成私有配置、服务、不可变 release
 和回滚事务。它需要上文说明的日常 Claude CLI：

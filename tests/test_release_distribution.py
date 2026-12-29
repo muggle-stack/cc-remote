@@ -15,7 +15,7 @@ import pytest
 
 from cc_remote import __version__
 from cc_remote.protocol import PROTOCOL_VERSION
-from deploy.build_release import BuildError, _copy_tree, build_bundle
+from deploy.build_release import BuildError, _copy_tree, build_bundle, build_mcp_bridge
 from deploy.release_manifest import (
     ReleaseManifestError,
     validate_release_directory,
@@ -637,3 +637,69 @@ def test_release_locks_keep_intel_macos_cryptography_wheel():
         "requirements-wrapper.lock",
     ):
         assert compatible_pin in (ROOT / name).read_text()
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_bridge_build_target_and_probe(tmp_path, monkeypatch, system):
+    from types import SimpleNamespace
+
+    binary = tmp_path / "bridge"
+    commands = []
+
+    def run(argv, **options):
+        commands.append(argv[0])
+        assert options["check"]
+        if argv[0] == "cc":
+            if system == "Darwin":
+                assert "-mmacosx-version-min=12.0" in argv
+            binary.touch()
+        elif argv[0] == "readelf":
+            assert argv[-1] == binary
+            return subprocess.CompletedProcess(argv, 0, b"Name: GLIBC_2.3.4  Flags: none\nName: GLIBC_2.35\n")
+        else:
+            assert argv == [binary, "--probe"]
+            assert options["env"] == {}
+            return subprocess.CompletedProcess(argv, 0, b"cc-remote-mcp-bridge/1\n")
+
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(sysname=system))
+    monkeypatch.setattr(subprocess, "run", run)
+    build_mcp_bridge(ROOT, binary)
+    assert commands == (["cc", "readelf", binary] if system == "Linux" else ["cc", binary])
+
+
+@pytest.mark.parametrize("symbols", [
+    b"Name: GLIBC_2.36\nName: GLIBC_2.9\n",
+    b"Name: GLIBC_2.34\nName: GLIBC_ABI_DT_RELR\n",
+    b"No version information found in this file.",
+])
+def test_bridge_rejects_new_or_unverified_glibc_requirements(tmp_path, monkeypatch, symbols):
+    from deploy.build_release import _check_bridge_glibc
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, symbols))
+    with pytest.raises(BuildError, match="glibc"):
+        _check_bridge_glibc(tmp_path / "bridge")
+
+
+def test_native_bridge_only_targets_matching_wrapper_bundles(tmp_path):
+    from shutil import which
+
+    host = os.uname()
+    arch = "arm64" if host.machine == "aarch64" else host.machine
+    common = dict(root=ROOT, git_sha=FULL_SHA, source_date_epoch=1_700_000_000,
+                  uv_bin=_fake_uv(tmp_path), native_bridge=True)
+    with pytest.raises(BuildError, match="native Wrapper"):
+        build_bundle(**common, role="relay", system="linux", machine="arm64", output_dir=tmp_path)
+    system = host.sysname.lower()
+    with pytest.raises(BuildError, match="native Wrapper"):
+        build_bundle(**common, role="wrapper", system=system, output_dir=tmp_path,
+                     machine="arm64" if arch == "x86_64" else "x86_64")
+    if system not in ("darwin", "linux") or arch not in ("arm64", "x86_64") or not which("cc"):
+        pytest.skip("native Wrapper builder unavailable")
+    bundles = [build_bundle(**common, role="wrapper", system=system, machine=arch, output_dir=tmp_path / tag)
+               for tag in ("a", "b")]
+    assert _digest(bundles[0]) == _digest(bundles[1])
+    path = f"cc-remote-wrapper-v{__version__}/bin/cc-remote-mcp-bridge"
+    with tarfile.open(bundles[0]) as archive:
+        assert archive.getmember(path).mode == 0o755
+        archive.extract(path, tmp_path, filter="data")
+    assert subprocess.check_output([tmp_path / path, "--probe"]) == b"cc-remote-mcp-bridge/1\n"
