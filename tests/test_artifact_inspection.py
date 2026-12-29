@@ -6,6 +6,8 @@ from io import BytesIO
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from zipfile import ZipFile
 
 import pytest
@@ -16,6 +18,18 @@ from PIL import Image
 
 from cc_remote.wrapper import artifact_inspection as preview
 from cc_remote.wrapper.codex_stream import _legacy_mcp_result, _mcp_result_content
+
+
+def test_standalone_preview_starts_without_wire_protocol():
+    subprocess.run(
+        [sys.executable, "-B", "-s", "-c", """
+import sys
+from cc_remote.wrapper.artifact_inspection import make_artifact_server
+make_artifact_server(".")
+assert "cc_remote.protocol" not in sys.modules
+"""],
+        cwd=Path(__file__).resolve().parents[1], check=True, timeout=15,
+    )
 
 
 def png_bytes() -> bytes:

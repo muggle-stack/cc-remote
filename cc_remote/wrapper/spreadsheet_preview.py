@@ -17,7 +17,7 @@ import re
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
+from cc_remote.attachments import ARTIFACT_PREVIEW_MAX_BYTES
 
 # The CSV field limit is shared across readers. Configure it once to match
 # the input byte cap so concurrent previews can parse and trim long fields.

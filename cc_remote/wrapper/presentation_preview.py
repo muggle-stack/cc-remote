@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
+from cc_remote.attachments import ARTIFACT_PREVIEW_MAX_BYTES
 
 MAX_PART_BYTES = 16 * 1024 * 1024
 MAX_INFLATED_BYTES = 64 * 1024 * 1024
