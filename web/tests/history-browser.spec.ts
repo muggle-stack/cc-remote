@@ -5843,7 +5843,64 @@ for (const browsing of [false, true]) {
   });
 }
 
-test("session workspace harness menu clears pointer focus and preserves keyboard navigation", async ({ page }) => {
+test("session workspace harness menu follows the mouse without changing the draft or engine", async ({ page, hasTouch }) => {
+  await mockRightPanelRelay(page, { retained: false, seedTurns: [
+    { id: "ready", prompt: "当前会话", done: true, blocks: [
+      { kind: "text", message_id: "answer", text: "历史已就绪", done: true },
+    ] },
+  ] });
+  await page.goto("/");
+  await expect(page.getByText("历史已就绪", { exact: true })).toBeVisible();
+  const trigger = page.getByRole("button", { name: "切换新会话引擎" });
+  const menu = page.getByRole("menu", { name: "会话引擎" });
+  const claude = page.getByRole("menuitemradio", { name: "Claude", exact: true });
+  await expect(trigger).toContainText("Codex");
+  if (hasTouch) {
+    await trigger.tap();
+    await expect(menu).toBeVisible();
+    await page.waitForTimeout(300);
+    await claude.tap();
+  } else {
+    const input = page.locator(".composer textarea");
+    await input.fill("还没写完");
+    await expect(input).toHaveValue("还没写完");
+    // A pass over the trigger on the way to settings must not open it later.
+    await trigger.dispatchEvent("pointerover", { pointerType: "mouse" });
+    await trigger.dispatchEvent("pointerout", { pointerType: "mouse" });
+    await page.waitForTimeout(250);
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await trigger.hover();
+    await expect(menu).toBeVisible();
+    await expect(input).toBeFocused();
+    const rect = (await trigger.boundingBox())!;
+    // Pause in the 8px gap between the toolbar and its portaled menu.
+    await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height + 4);
+    await page.waitForTimeout(300);
+    await expect(menu).toBeVisible();
+    await claude.hover();
+    await page.waitForTimeout(300);
+    await expect(menu).toBeVisible();
+    await input.hover();
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toContainText("Codex");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("还没写完");
+    await trigger.hover();
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(input).toBeFocused();
+    await input.hover();
+    await trigger.hover();
+    await expect(menu).toBeVisible();
+    await trigger.click();
+    await claude.click();
+  }
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toContainText("Claude");
+});
+
+test("session workspace harness menu clears pointer focus and preserves keyboard navigation", async ({ page, hasTouch }) => {
   await mockRightPanelRelay(page, { retained: false });
   await page.goto("/");
   const select = page.locator(".engine-toggle");
@@ -5861,6 +5918,12 @@ test("session workspace harness menu clears pointer focus and preserves keyboard
   await select.press("ArrowDown");
   const selected = page.getByRole("menuitemradio", { name: "Claude", exact: true });
   await expect(selected).toBeFocused();
+  if (!hasTouch) {
+    await selected.hover();
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(300);
+    await expect(selected).toBeFocused();
+  }
   await selected.dispatchEvent("keydown", { key: "Escape", isComposing: true });
   await expect(selected).toBeFocused();
   await selected.dispatchEvent("keydown", { key: "Escape", keyCode: 229 });
