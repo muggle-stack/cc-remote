@@ -23979,6 +23979,138 @@ test("live append follows a manual iOS return without repeatedly correcting the 
   expect(await gap()).toBeCloseTo(120, 0);
 });
 
+// The finger has left the screen. Momentum carries us to the live edge.
+async function simulateLiveTailFling(
+  el: HTMLElement | SVGElement,
+  { delay, distance, grow }: { delay: number; distance: number; grow: boolean },
+) {
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  const row = el.querySelector('[data-turn-id="streaming"]')!;
+  await frame();
+  el.scrollTop = el.scrollHeight;
+  await frame();
+  const end = el.scrollHeight - el.clientHeight;
+  const bottom = row.getBoundingClientRect().bottom;
+  await new Promise(resolve => setTimeout(resolve, delay));
+  await frame();
+  let returns = 0;
+  let drift = 0;
+  let buttonFrames = 0;
+  const sample = () => {
+    drift = Math.max(drift, Math.abs(row.getBoundingClientRect().bottom - bottom));
+    if (document.querySelector(".scroll-bottom-btn")) buttonFrames++;
+  };
+  // Only feed another stale sample if the app actually pulled us back.
+  for (let i = 0; i < 32; i++) {
+    if (end - el.scrollTop <= 2) {
+      el.scrollTop = end - distance;
+      returns++;
+    }
+    await frame();
+    sample();
+  }
+  if (grow) {
+    // A new row can paint before the native layer applies scrollTo.
+    const scrollTo = el.scrollTo;
+    el.scrollTo = function (...args: Parameters<HTMLElement["scrollTo"]>) {
+      requestAnimationFrame(() => scrollTo.apply(el, args));
+    };
+    try {
+      document.querySelector<HTMLButtonElement>('[data-testid="grow-stream"]')!.click();
+      for (let i = 0; i < 6; i++) {
+        await frame();
+        sample();
+      }
+    } finally {
+      el.scrollTo = scrollTo;
+    }
+  }
+  return { returns, drift, buttonFrames, grew: el.scrollHeight - el.clientHeight > end };
+}
+
+for (const [engine, delay, distance, next] of [
+  ["codex", 90, 18, "output"],
+  ["claude", 350, 300, "touch"],
+  ["codex", 900, 640, "output"],
+  ["claude", 350, 300, "resize"],
+  ["codex", 350, 300, "wheel"],
+  ["codex", 350, 300, "home"],
+] as const) {
+  test(`live append follows an iOS fling across virtual rows (${engine}, ${delay}ms, ${next})`, async ({ page }, info) => {
+    test.skip(!isMobileWebKitProject(info.project.name), "iOS momentum");
+    await page.goto(`/tests/history-browser.html?interactive-timeline=1&large=32&engine=${engine}`);
+    const thread = page.locator(".thread");
+    await expect(thread.locator('[data-turn-id="streaming"]')).toBeInViewport();
+    await waitForScrollIdle(page);
+    const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    const grow = () => page.getByTestId("grow-stream").evaluate(node => node.click());
+    const pan = async (dy: number) => {
+      await dispatchTouchPhase(page, "touchstart", 300);
+      await dispatchTouchPhase(page, "touchmove", 300 + dy);
+      await thread.evaluate((el, delta) => {
+        el.scrollTop -= delta;
+        el.dispatchEvent(new Event("scroll"));
+      }, dy);
+      await dispatchTouchPhase(page, "touchend", 300 + dy);
+    };
+    // Measure the actual starting gap as the virtualizer replaces estimates.
+    for (let i = 0; i < 6 && await gap() < 800; i++) {
+      await pan(250);
+      await waitForScrollIdle(page);
+    }
+    expect(await gap()).toBeGreaterThanOrEqual(800);
+    await pan(-120);
+    const rebound = await thread.evaluate(simulateLiveTailFling, { delay, distance, grow: next === "output" });
+    expect(rebound.returns).toBeGreaterThan(0);
+    expect(rebound.returns).toBeLessThanOrEqual(4);
+    expect(rebound.drift).toBeLessThan(3);
+    expect.soft(rebound.buttonFrames).toBe(0);
+    await expect(page.locator(".scroll-bottom-btn")).toHaveCount(0);
+    if (next === "resize" || next === "wheel" || next === "home") {
+      // The tail is visible, but native scrolling is still one rebound behind.
+      expect(await gap()).toBe(distance);
+      if (next === "resize") {
+        // Exact equality produces no clamp and hence no scroll event.
+        const size = page.viewportSize()!;
+        const inset = () => thread.evaluate(el => el.getBoundingClientRect().bottom
+          - el.querySelector('[data-turn-id="streaming"]')!.getBoundingClientRect().bottom);
+        const before = await inset();
+        await page.setViewportSize({ ...size, height: size.height + distance });
+        await expect.poll(gap).toBeLessThan(1);
+        await expect.poll(async () => Math.abs(await inset() - before)).toBeLessThan(3);
+        return;
+      }
+      const remaining = await thread.evaluate((el, input) => {
+        el.focus({ preventScroll: true });
+        el.dispatchEvent(input === "home"
+          ? new KeyboardEvent("keydown", { key: "Home", bubbles: true })
+          : new WheelEvent("wheel", { deltaY: -el.scrollHeight, bubbles: true }));
+        const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+        el.scrollTop = 0; // Simulate the default action of the synthetic input.
+        return gap;
+      }, next);
+      expect(remaining).toBeLessThan(1);
+      await waitForScrollIdle(page);
+      expect(await thread.evaluate(el => el.scrollTop)).toBe(0);
+      return;
+    }
+    if (next === "output") {
+      expect(rebound.grew).toBe(true);
+      await expect.poll(gap).toBeLessThan(3);
+    }
+    // A new finger takes over even if the native layer is still displaced.
+    await pan(120);
+    await waitForScrollIdle(page);
+    expect(await gap()).toBeCloseTo(120, 0);
+    // Finishing a return *near* the bottom must not resume following.
+    await pan(-102);
+    await page.waitForTimeout(350);
+    expect(await gap()).toBeCloseTo(18, 0);
+    await grow();
+    await expect.poll(gap).toBeGreaterThan(18);
+  });
+}
+
 // WebKit desktop cannot summon the iOS keyboard or drive native momentum.
 // Exercise the same viewport events and touch ownership, and record every DOM
 // scroll write: a later anchor repair can hide the fault from endpoint checks.
@@ -24266,6 +24398,7 @@ test("returning to a background-grown live turn settles at its current tail", as
 });
 
 test("returning to a loaded live turn keeps the tail and process visible", async ({ page }) => {
+  await useClassicProcess(page, "claude"); // The grouped view collapses thinking text.
   const sid = "layout-parent";
   const activeTurn = "engine-switch-active";
   const activeText = "实时检查还在继续。";
