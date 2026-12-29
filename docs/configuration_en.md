@@ -82,8 +82,11 @@ Claude example:
 
 Each Claude account may opt into **active quota queries** with
 `"usage_query_enabled": true`; the default is off. Disabled accounts still
-receive native `RateLimitEvent` updates; reading the cache never sends a model
-request or SDK query. Bind a read-only helper to that exact account before
+receive native `RateLimitEvent` updates and read the selected profile's saved
+plan and unexpired quota windows. On versions that save a usage snapshot,
+opening `/usage` in Claude Code with the same account can supply a missing
+Fable weekly limit on the next refresh. Reading the cache never sends a model
+request or starts Claude Code. Bind a read-only helper to that exact account before
 enabling. A missing source is shown in the quota panel, with no inferred
 endpoint fallback. Helpers can return any combination of 5-hour, weekly and
 monthly windows. See [the quota contract](claude-usage.md). The setting takes

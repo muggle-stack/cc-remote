@@ -11,7 +11,9 @@ import pytest
 from cc_remote.claude_profiles import ClaudeProfile, ClaudeProfileRegistry
 from cc_remote.protocol import GetStatus, StatusReport, deserialize, serialize
 from cc_remote.wrapper import claude_usage
-from cc_remote.wrapper.claude_rate_limits import ClaudeRateLimitStore
+from cc_remote.wrapper.claude_rate_limits import (
+    ClaudeRateLimitStore, read_cached_claude_plan, read_cached_claude_usage,
+)
 from cc_remote.wrapper.claude_usage import ClaudeUsageError, ClaudeUsageReader
 from tests.test_claude_rate_limits import _event
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -22,6 +24,30 @@ def usage(value=37):
         time.time() + 3600, timezone.utc).isoformat()},
         "seven_day": {"utilization": 0, "resets_at": None},
         "seven_day_sonnet": None, "ignored_secret": "never-copy"}
+
+
+def native_usage(now, *, used=2):
+    reset = datetime.fromtimestamp(now + 3600, timezone.utc).isoformat()
+    weekly = datetime.fromtimestamp(now + 86400, timezone.utc).isoformat()
+    return {
+        "oauthAccount": {
+            "accountUuid": "private-id", "organizationType": "claude_max",
+            "organizationRateLimitTier": "default_claude_max_5x",
+        },
+        "cachedUsageUtilization": {
+            "accountUuid": "private-id", "fetchedAtMs": now * 1000,
+            "utilization": {
+                "five_hour": {"utilization": used, "resets_at": reset},
+                "seven_day": {"utilization": 0, "resets_at": weekly},
+                "limits": [{
+                    "kind": "weekly_scoped", "percent": 0, "is_active": False,
+                    "scope": {"model": {"display_name": "Fable"}},
+                    "resets_at": weekly,
+                }],
+                "extra_usage": {"private": "never-copy"},
+            },
+        },
+    }
 
 
 def configure(reader, profile, command):
@@ -57,7 +83,9 @@ def test_usage_percentages_and_null_windows_are_not_sdk_fractions(tmp_path):
     assert row.primary.used_percent == 1
     assert row.secondary.used_percent == 0
     assert "never-copy" not in store.path.read_text()
-    assert "seven_day_sonnet" not in store.path.read_text()
+    saved = json.loads(store.path.read_bytes())
+    assert "seven_day_sonnet" not in saved["limits"]
+    assert type(saved["cleared_at"]["seven_day_sonnet"]) is int
     restored, = ClaudeRateLimitStore(tmp_path).snapshot()
     assert restored.primary == row.primary and restored.secondary == row.secondary
 
@@ -277,6 +305,163 @@ async def test_disabled_queries_read_native_plan_without_helper(
     report = await machine._handle_get_status(GetStatus(sid=ctx.key))
     assert report.rate_limits[0].primary.used_percent == 42
     assert report.rate_limits[0].plan_type is None
+
+
+@pytest.mark.asyncio
+async def test_native_quota_at_first_focus_and_refresh_without_active_queries(
+    monkeypatch, tmp_path, isolate_native_account,
+):
+    root = tmp_path / "selected"
+    root.mkdir()
+    monkeypatch.setenv("CC_REMOTE_CLAUDE_PROFILES_JSON", json.dumps({
+        "native": {"label": "Native", "config_dir": str(isolate_native_account / ".claude")},
+        "selected": {"label": "Selected", "config_dir": str(root), "default": True},
+    }))
+    now = int(time.time()) - 10
+    path = root / ".claude.json"
+    data = native_usage(now)
+    path.write_text(json.dumps(data))
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("new", "new")
+    ctx.claude_profile_id = "selected"
+    ctx.sdk = None
+    machine.sessions[ctx.key] = ctx
+    request = GetStatus(sid=ctx.key, cmd_id="read", client_id="browser")
+    store = machine._claude_rate_limit_stores["selected"]
+    monkeypatch.setattr(machine._claude_usage_reader, "refresh",
+                        lambda *args: pytest.fail("passive read started a helper"))
+
+    report = deserialize(serialize(await machine._handle_get_status(request)))
+    assert report.quota_query_state == "disabled" and not report.component_errors
+    main, fable = report.rate_limits
+    assert main.plan_type == "Max 5x"
+    assert main.primary.used_percent == 2 and main.secondary.used_percent == 0
+    assert fable.limit_id == "claude-seven-day-fable"
+    assert fable.primary.used_percent == 0 and fable.primary.resets_at == now + 86400
+    assert all(s not in report.model_dump_json() for s in ("private-id", "never-copy"))
+    assert not store.path.exists() and store.snapshot() == ()
+
+    data["cachedUsageUtilization"]["utilization"]["limits"][0]["percent"] = 42
+    data["cachedUsageUtilization"]["fetchedAtMs"] += 1000
+    path.write_text(json.dumps(data))
+    assert (await machine._handle_get_status(request)).rate_limits[1].primary.used_percent == 42
+    data["oauthAccount"]["accountUuid"] = "different-account"
+    path.write_text(json.dumps(data))
+    main, = (await machine._handle_get_status(request)).rate_limits
+    assert main.plan_type == "Max 5x" and main.primary is None
+    assert not store.path.exists() and ctx.buffer.tail_seq == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_plan_and_persisted_sdk_windows_on_first_status(isolate_native_account):
+    machine, _ = _mk_machine()
+    store = machine._claude_rate_limits
+    store.observe(_event("seven_day_fable", .23).rate_limit_info)
+    store.observe(_event("five_hour", .42).rate_limit_info)
+    machine._claude_rate_limit_stores[machine._claude_profiles.default.id] = (
+        ClaudeRateLimitStore(store.path.parent))
+    path = isolate_native_account / ".claude.json"
+    path.write_text('{"oauthAccount":{"planDisplayName":"Ultra","subscriptionType":"pro"}}')
+    ctx = _mk_ctx("old", "old")
+    ctx.sdk = None
+    machine.sessions[ctx.key] = ctx
+    main, fable = (await machine._handle_get_status(GetStatus(sid=ctx.key))).rate_limits
+    assert main.plan_type == "Ultra" and main.primary.used_percent == 42
+    assert fable.limit_name == "Fable" and fable.primary.used_percent == 23
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [
+    ({"planDisplayName": "Ultra"}, "Ultra"),
+    ({"organizationRateLimitTier": "default_claude_max_20x"}, "Max 20x"),
+    ({"organizationRateLimitTier": "default_claude_max_50x"}, None),
+    ({"organizationRateLimitTier": []}, None),
+    ({"organizationType": "team"}, None),
+])
+def test_native_plan_without_usage_snapshot(isolate_native_account, metadata, expected):
+    account = native_usage(0)["oauthAccount"]
+    account.update(metadata)
+    (isolate_native_account / ".claude.json").write_text(json.dumps({"oauthAccount": account}))
+    assert read_cached_claude_plan(None, isolate_account_env=False) == expected
+
+
+@pytest.mark.parametrize("invalid", [
+    {"accountUuid": ""}, {"accountUuid": None}, {"accountUuid": "another-account"},
+    {"fetchedAtMs": None}, {"fetchedAtMs": True}, {"fetchedAtMs": 1000},
+    {"fetchedAtMs": 9_000_000_000_000}, {"utilization": []},
+])
+def test_invalid_native_snapshot_keeps_valid_plan(isolate_native_account, invalid):
+    data = native_usage(int(time.time()))
+    data["cachedUsageUtilization"].update(invalid)
+    path = isolate_native_account / ".claude.json"
+    path.write_text(json.dumps(data))
+    native = read_cached_claude_usage(None, isolate_account_env=False)
+    assert native.plan_type == "Max 5x" and not native.windows
+
+
+def test_native_usage_is_bound_to_selected_file_and_valid_windows(
+    monkeypatch, tmp_path, isolate_native_account,
+):
+    now = int(time.time())
+    other = tmp_path / "other"
+    other.mkdir()
+    data = native_usage(now - 60)
+    payload = data["cachedUsageUtilization"]["utilization"]
+    payload["five_hour"]["utilization"] = True
+    payload["seven_day"]["resets_at"] = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+    payload["limits"].insert(0, {
+        **payload["limits"][0], "scope": {"model": {"display_name": "Other"}}, "percent": 96,
+    })
+    path = other / ".claude.json"
+    path.write_text(json.dumps(data))
+    (isolate_native_account / ".claude.json").symlink_to(path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
+    native = read_cached_claude_usage(None, isolate_account_env=False)
+    assert list(native.windows) == ["seven_day_fable"]
+    assert native.windows["seven_day_fable"]["used_percent"] == 0
+    assert native.windows["seven_day_fable"]["observed_at"] == now - 60
+    isolated = read_cached_claude_usage(
+        str(isolate_native_account / ".claude"), isolate_account_env=True)
+    assert not isolated.windows and isolated.plan_type is None
+
+
+def test_cli_snapshot_merges_per_window_without_overwriting_live_or_cleared_values(
+    tmp_path, isolate_native_account,
+):
+    now = int(time.time())
+    data = native_usage(now - 10, used=1)
+    data["oauthAccount"]["planDisplayName"] = "Ultra"
+    path = isolate_native_account / ".claude.json"
+    path.write_text(json.dumps(data))
+    native = read_cached_claude_usage(None, isolate_account_env=False)
+    store = ClaudeRateLimitStore(tmp_path)
+    store.observe(_event("five_hour", .09).rate_limit_info, now=now - 20)
+    store.observe(_event("seven_day", .6).rate_limit_info, now=now - 10)
+    original = store.path.read_bytes()
+    store = ClaudeRateLimitStore(tmp_path)
+    main, fable = store.snapshot(native=native, now=now)
+    assert main.plan_type == "Ultra"
+    assert main.primary.used_percent == 1 and main.secondary.used_percent == 60
+    assert fable.primary.used_percent == 0
+    assert store.path.read_bytes() == original
+    store.observe(_event("five_hour", .22).rate_limit_info, now=now)
+    store.observe_usage({"seven_day_fable": None, "plan_display_name": "Team"},
+                        dict(store.revisions), now=now)
+    main, = store.snapshot(native=native, include_plan=True, now=now)
+    assert main.plan_type == "Team" and main.primary.used_percent == 22
+    assert main.secondary.used_percent == 60
+    store = ClaudeRateLimitStore(tmp_path)
+    main, = store.snapshot(native=native, now=now)
+    assert main.primary.used_percent == 22 and main.secondary.used_percent == 60
+    assert store.snapshot(native=native, now=now + 86400)[0].primary is None
+
+
+@pytest.mark.parametrize("reset", [None, "bad", "2022-01-01T00:00:00Z"])
+def test_native_fable_requires_a_valid_reset(isolate_native_account, reset):
+    data = native_usage(int(time.time()))
+    data["cachedUsageUtilization"]["utilization"]["limits"][0]["resets_at"] = reset
+    (isolate_native_account / ".claude.json").write_text(json.dumps(data))
+    native = read_cached_claude_usage(None, isolate_account_env=False)
+    assert set(native.windows) == {"five_hour", "seven_day"}
 
 
 @pytest.mark.asyncio
