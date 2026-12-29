@@ -25,6 +25,24 @@ Live Claude plan events continue to update the store when a reader is busy. One 
 
 Claude and Codex ownership probes finish their state updates under the watch lock and publish mirrors after releasing it. A successful manual takeover folds any change observed during its ownership scan into one history update after the final control state. Pending or failed takeovers still publish changes observed by the scan. A busy mirror leaves a coalesced background refresh. The watch retries on its next pass if the refresh backlog is full. Queued takeover notices follow the corresponding authoritative history. Mirror saturation preserves the outcome of an accepted takeover and the native terminal result of a Broker turn.
 
+## Session eviction and startup
+
+Within one Wrapper generation, all four engines resume event numbering
+after the last sequence for up to 4,096 recently retired session IDs.
+This covers capacity eviction, local Claude release, Codex archive and
+retirement of a stale Codex recovery proxy. The old context stops emitting
+before disconnection. A failed connection also preserves any sequence
+already issued. A fresh conversation gets its own replay buffer and sequence.
+A viewer behind the cursor receives a truncated replay and can fetch the
+missing history. The cursor map stores no transcript content.
+
+Startup defers an automatic Claude resume when the saved transcript exceeds
+`HISTORY_SOURCE_MAX_BYTES` (64 MiB by default). The saved route remains
+available for an explicit switch. When automatic resume is deferred, focus
+stays unset even if another directory has a recovered session.
+An explicit `CC_RESUME_SESSION_ID` and
+recovery of sessions already running in the Claude service take precedence.
+
 ## Large Claude transcripts
 
 The bounded page reader and the ancestry graph share one scan at a time per

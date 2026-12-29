@@ -42,7 +42,8 @@ def test_startup_reuses_recovered_default_claude_resident(native_id, tmp_path, m
     asyncio.run(go())
 
 
-def test_live_prewarm_recovery_does_not_require_a_materialized_transcript(monkeypatch):
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_live_prewarm_recovery_does_not_require_a_materialized_transcript(monkeypatch, cancel_first):
     from cc_remote.wrapper.sdk import SdkHandle
 
     async def go():
@@ -70,6 +71,16 @@ def test_live_prewarm_recovery_does_not_require_a_materialized_transcript(monkey
             catalog.assert_called_once()
             catalog.reset_mock()
             try:
+                if cancel_first:
+                    # Cancelling a new controller must leave the existing worker attachable.
+                    with monkeypatch.context() as probe:
+                        probe.setattr(machine, "_persist_claude_session_controls",
+                                      AsyncMock(side_effect=asyncio.CancelledError()))
+                        with pytest.raises(asyncio.CancelledError):
+                            await claude_service.restore(machine)
+                    await released(worker)
+                    assert not machine.sessions and not worker.client.closed
+                    assert list(service.sessions) == [worker.id]
                 await claude_service.restore(machine)
                 assert len(machine.sessions) == 1
                 ctx = next(iter(machine.sessions.values()))
@@ -322,36 +333,101 @@ def test_session_recovery_cancellation_stops_the_restore_loop(tmp_path, monkeypa
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("size,resumed", [(64, True), (4096, False)])
-def test_startup_leaves_a_huge_session_for_its_viewer(size, resumed, tmp_path, monkeypatch):
-    from cc_remote.wrapper import machine as machine_module
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size,explicit,resumed", [
+    (None, False, True), (64, False, True), (2**20, False, True),
+    (2**20 + 1, False, False), (2**20 + 1, True, True),
+])
+async def test_startup_leaves_a_huge_session_for_its_viewer(
+    size, explicit, resumed, tmp_path, monkeypatch,
+):
+    from cc_remote.protocol import Ping
+    from cc_remote.wrapper.session import load_session_state, save_session_id
     from tests.test_codex_controls import _FiniteTransport
+
     native = "11111111-1111-4111-8111-111111111111"
-    transcript = tmp_path / f"{native}.jsonl"
-    transcript.write_bytes(b"x" * size)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    if size is not None:
+        transcript = tmp_path / "projects" / "-test" / f"{native}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        with transcript.open("wb") as stream:
+            stream.truncate(size)
+    machine, _ = _mk_machine()
+    machine.cfg.cc_cwd = str(tmp_path)
+    machine.cfg.resume_session_id = native if explicit else ""
+    machine.cfg.history_source_max_bytes = 2**20
+    save_session_id(machine.cfg.state_dir, machine.cfg.cc_cwd, native)
+    machine.transport = _FiniteTransport([Ping(n=1)])
+    monkeypatch.setattr(claude_service, "restore", AsyncMock())
+    spawn = AsyncMock(return_value=None)
+    monkeypatch.setattr(machine, "_spawn", spawn)
+    await machine.run()
+    assert any(m.type == "pong" for m in machine.transport.sent)
+    assert load_session_state(machine.cfg.state_dir, machine.cfg.cc_cwd).session_id == native
+    if resumed:
+        assert spawn.await_args.kwargs["resume_id"] == native
+    else:
+        spawn.assert_not_awaited()
+        assert machine.focused_sid is None and not machine.sessions
 
-    async def go():
-        machine, _ = _mk_machine()
-        machine.cfg.cc_cwd = str(tmp_path.resolve())
-        machine.cfg.resume_session_id = ""
-        machine.cfg.history_source_max_bytes = 1024
-        machine.transport = _FiniteTransport()
-        profile = machine._claude_profile()
-        monkeypatch.setattr(machine_module, "load_session_state", lambda *_: SimpleNamespace(
-            session_id=native, claude_profile_id=None, claude_profile_revision=None))
-        monkeypatch.setattr(machine, "_claude_bootstrap_target",
-                            lambda *_args, **_kwargs: (profile, native, native))
-        monkeypatch.setattr(machine, "_claude_transcript_path",
-                            lambda *_args, **_kwargs: str(transcript))
-        monkeypatch.setattr(claude_service, "restore", AsyncMock())
-        spawn = AsyncMock(return_value=None)
-        monkeypatch.setattr(machine, "_spawn", spawn)
-        await machine.run()
-        if resumed:
-            assert spawn.await_args.kwargs["resume_id"] == native
-        else:
-            # Nothing stands in for it: no slot taken, nothing left behind.
-            spawn.assert_not_awaited()
-            assert machine.focused_sid is None
 
-    asyncio.run(go())
+@pytest.mark.asyncio
+async def test_deferred_resume_keeps_focus_off_unrelated_recovered_session(tmp_path, monkeypatch):
+    from cc_remote.wrapper.session import save_session_id
+    from tests.test_codex_controls import _FiniteTransport
+
+    machine, _ = _mk_machine()
+    machine.cfg.cc_cwd = str(tmp_path)
+    machine.cfg.resume_session_id = ""
+    machine.cfg.max_concurrent_sessions = 2
+    machine.transport = _FiniteTransport()
+    save_session_id(machine.cfg.state_dir, machine.cfg.cc_cwd, "11111111-1111-4111-8111-111111111111")
+    other = _mk_ctx("other", "other")
+    other.cwd = str(tmp_path / "other")
+    other.claude_profile_id = machine._claude_profile().id
+    other.sdk = SimpleNamespace(detach_for_shutdown=AsyncMock())
+
+    async def restore(target):
+        target._register_resident(other.key, other)
+
+    monkeypatch.setattr(claude_service, "restore", restore)
+    monkeypatch.setattr(machine, "_claude_transcript_is_huge", lambda *a, **kw: True)
+    monkeypatch.setattr(machine, "_spawn", AsyncMock())
+    await machine.run()
+    machine._spawn.assert_not_awaited()
+    assert machine.focused_sid is None
+    assert list(machine.sessions) == [other.key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["personal", "company"])
+async def test_bootstrap_limit_uses_only_the_saved_account(profile, tmp_path, monkeypatch):
+    from cc_remote.wrapper.session import save_session_id
+    from tests.test_claude_profiles import NATIVE_ID, _profiles, _write_transcript
+    from tests.test_codex_controls import _FiniteTransport
+
+    personal, company = tmp_path / "personal", tmp_path / "company"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(personal))
+    monkeypatch.setenv("CC_REMOTE_CLAUDE_PROFILES_JSON", _profiles(personal, company))
+    _write_transcript(personal, "small")
+    _write_transcript(company, "large")
+    with (company / "projects" / "-repo" / f"{NATIVE_ID}.jsonl").open("ab") as stream:
+        stream.truncate(2**20 + 1)
+    machine, _ = _mk_machine()
+    machine.cfg.cc_cwd = "/repo"
+    machine.cfg.resume_session_id = ""
+    machine.cfg.history_source_max_bytes = 2**20
+    save_session_id(
+        machine.cfg.state_dir, machine.cfg.cc_cwd, machine._claude_wire_sid(profile, NATIVE_ID),
+        claude_profile_id=profile, claude_profile_revision=machine._claude_profile_revision,
+    )
+    machine.transport = _FiniteTransport()
+    monkeypatch.setattr(claude_service, "restore", AsyncMock())
+    spawn = AsyncMock(return_value=None)
+    monkeypatch.setattr(machine, "_spawn", spawn)
+    await machine.run()
+    if profile == "personal":
+        assert spawn.await_args.kwargs["resume_id"] == NATIVE_ID
+        assert spawn.await_args.kwargs["claude_profile_id"] == profile
+    else:
+        spawn.assert_not_awaited()

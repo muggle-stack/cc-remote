@@ -200,3 +200,22 @@ async def test_invalid_dsh_metadata_does_not_evict_a_healthy_resident(monkeypatc
     ctx.sdk.disconnect.assert_not_awaited()
     assert any(frame.type == "error" and frame.code == "dsh_invalid_cwd" for frame in output.sent)
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_to_evicted_dsh_continues_first_live_sequence():
+    machine, output, runtime, _ = prepared()
+    sid = "dsh@existing"
+    try:
+        await machine._handle(SwitchSession(session_id=sid))
+        ctx = machine.sessions[sid]
+        assert ctx.seq > 0
+        await machine._detach_idle_session(sid)
+        output.sent.clear()
+        await machine._handle(SwitchSession(session_id=sid))
+        frames = [m.seq for m in output.sent if m.sid == sid and m.seq is not None]
+        assert machine.sessions[sid] is not ctx
+        assert frames and frames[0] == ctx.seq + 1
+        assert machine.sessions[sid].buffer.tail_seq == frames[-1]
+    finally:
+        await runtime.close()
