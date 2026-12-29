@@ -23,6 +23,44 @@ ReadNavigationItem = Callable[[str, dict, int], tuple[dict | None, int]]
 _DELTA_MIN_TURNS = 128
 
 
+def _item_start_column(conn: sqlite3.Connection) -> str:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(thread_items)")}
+    if "started_at_ms" in columns and "created_at_ms" in columns:
+        return "coalesce(started_at_ms, created_at_ms)"
+    if "started_at_ms" in columns:
+        return "started_at_ms"
+    return "created_at_ms" if "created_at_ms" in columns else "NULL"
+
+
+def read_codex_item_starts(
+    home: Path, native_id: str, turn_id: str, item_ids: list[str],
+) -> dict[tuple[str, str], int]:
+    """Refine a split official turn by exact native identities, never by ordinal."""
+    db = home / "thread_history_1.sqlite"
+    try:
+        if not db.is_file():
+            return {}
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            conn.execute("BEGIN")
+            column = _item_start_column(conn)
+            if column == "NULL":
+                return {}
+            starts = {}
+            for offset in range(0, len(item_ids), 500):
+                ids = item_ids[offset:offset + 500]
+                for iid, kind, stamp in conn.execute(
+                    f"SELECT item_id, item_type, {column} FROM thread_items "
+                    f"WHERE thread_id=? AND turn_id=? AND item_id IN ({','.join('?' for _ in ids)})",
+                    (native_id, turn_id, *ids),
+                ):
+                    if type(stamp) is int:
+                        starts[iid, kind] = stamp
+            return starts
+    except (OSError, sqlite3.Error):
+        # A busy or older native index cannot make the official page fail.
+        return {}
+
+
 @dataclass(frozen=True)
 class CodexArchiveLocation:
     native_turn_id: str
@@ -180,12 +218,12 @@ def read_codex_navigation(
             changed = [tid for tid in turns if not previous_versions or not versions
                        or previous_versions.get(tid) != versions[tid]]
             incremental = bool(previous_versions and versions and len(changed) <= len(turns) // 4)
-            query = """
-                SELECT turn_id, item_id, item_type,
+            query = f"""
+                SELECT turn_id, item_id, item_type, {_item_start_column(conn)},
                     CASE WHEN item_type='reasoning' THEN json_extract(item_json, '$.summary')
                          WHEN item_type NOT IN ('fileChange', 'imageGeneration') THEN item_json END
                 FROM thread_items
-                WHERE thread_id=? {scope} AND
+                WHERE thread_id=? {{scope}} AND
                     (item_type IN ('userMessage', 'agentMessage', 'fileChange', 'imageGeneration')
                     OR CASE WHEN item_type='reasoning' THEN json_array_length(item_json, '$.summary') > 0
                     WHEN item_type='functionCallOutput' THEN
@@ -208,7 +246,7 @@ def read_codex_navigation(
                 )
             else:
                 items = conn.execute(query.format(scope=""), (native_id,))
-            for tid, iid, item_type, data in items:
+            for tid, iid, item_type, started, data in items:
                 # Retain item order for steering and read large bodies only
                 # while projecting their own segment.
                 if item_type == "reasoning" and not reasoning_summary({"summary": json.loads(data)}):
@@ -250,6 +288,8 @@ def read_codex_navigation(
                     item["output"] = json.dumps({
                         "task_id": receipt["task_id"], "state": receipt["state"], "title": title,
                     })
+                if type(started) is int:
+                    item["startedAtMs"] = started
                 native["items"].append(item)
             if (any(turn["anchors"] for turn in turns.values())
                     or not history_source_extends(source, HistorySourceFingerprint.capture(rollout))):

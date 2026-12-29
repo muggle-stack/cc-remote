@@ -1983,11 +1983,16 @@ class _CodexHistoryProfiles:
                 rpc=profile_rpc,
                 recover_user=recover_user,
                 recover_users=recover_users,
+                timing_source=self._timing_source,
             )
         # Preserve the narrow test/embedder compatibility surface of the former
         # single reader. Secondary accounts remain isolated in their own reader.
         self._automatic_users = self._readers[
             registry.default.id]._automatic_users
+
+    def _timing_source(self, thread_id: str) -> tuple[Path, str]:
+        profile, native = self._registry.resolve_wire_session_id(thread_id)
+        return profile.home, native
 
     def _reader(self, thread_id: str) -> CodexOfficialHistory:
         profile, _native = self._registry.resolve_wire_session_id(thread_id)
@@ -18265,7 +18270,7 @@ class WrapperMachine:
         controls = self._codex_controls.get(sid) if self._codex_controls else None
         archives = self._turn_change_archive
         data = [
-            disk, str(profile.home), native_id, aliases.native_messages,
+            "steer-times-v1", disk, str(profile.home), native_id, aliases.native_messages,
             sorted((*key, value) for key, value in aliases.segments.items()),
             {key: (clock.started_ms, clock.native_turn_ids)
              for key, clock in clocks.by_client_message_id.items()},

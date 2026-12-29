@@ -1287,6 +1287,64 @@ try {
     };
     assert.deepEqual(activeRows(update(withoutPendingBinding, history(2, 22))),
       [steered.id], "the two source rows can prove the steer without a pending binding");
+    // An async question was answered in the same task. The switch-session
+    // running echo can overtake the page that first reveals the new user row.
+    const original = { ...first, done: false, doneTs: undefined, liveTaskId: task };
+    const beforeSwitch = { ...base, runtimes: { [sid]: {
+      ...base.runtimes[sid], turns: [original], historyNewestId: first.id,
+    } } };
+    const switching = update(beforeSwitch, { type: "state", state: "running", seq: 24 });
+    const switched = update(switching, history(2, 22));
+    assert.deepEqual(activeRows(switched), [steered.id],
+      "a newer running echo cannot keep the spark on the closed question");
+    assert.equal(switched.runtimes[sid].pendingLiveBinding, null);
+    assert.equal(switched.runtimes[sid].lastLifecycleSeq, 24);
+    const racingTool = update(beforeSwitch, { type: "tool_use", seq: 24,
+      message_id: "cmd-msg", tool_use_id: "cmd", tool: "Bash", input: {} });
+    const withTool = update(racingTool, history(2, 22, {
+      turns: [first, { ...steered, blocks: [{ kind: "tool", message_id: "cmd-msg",
+        tool_use_id: "cmd", tool: "Bash", input: {}, done: true }] }],
+    }));
+    assert.deepEqual(activeRows(withTool), [steered.id]);
+    assert.equal(withTool.runtimes[sid].liveOwner?.seq, 24);
+    assert.equal(withTool.runtimes[sid].pendingLiveBinding, null);
+    assert.deepEqual(withTool.runtimes[sid].turns.map((turn: Turn) =>
+      turn.blocks.filter(b => b.kind === "tool" && b.tool_use_id === "cmd").length), [0, 1]);
+    for (const turn_id of [undefined, task]) {
+      // A command in the predecessor can still stream after the question.
+      // Its exact item is older than the steer, even if the task id is shared.
+      const lateTool = { kind: "tool", message_id: "cmd-msg", tool_use_id: "cmd",
+        tool: "Bash", input: {}, done: false };
+      const shared = update(racingTool, history(2, 22, {
+        turns: [{ ...first, forkPointId: task, blocks: [lateTool] }, steered],
+      }));
+      const delta = update(shared, { type: "tool_delta", turn_id, seq: 25,
+        tool_use_id: "cmd", stream: "output", delta: "later" });
+      assert.deepEqual(activeRows(delta), [steered.id]);
+      const result = update(delta, { type: "tool_result", turn_id, seq: 26,
+        tool_use_id: "cmd", is_error: false, content: "done" });
+      assert.deepEqual(activeRows(result), [steered.id]);
+      const tools = result.runtimes[sid].turns.flatMap((t: Turn) =>
+        t.blocks.flatMap(b => b.kind === "tool" && b.tool_use_id === "cmd"
+          ? [[t.id, b.output, b.result?.content]] : []));
+      assert.deepEqual(tools, [[first.id, "later", "done"]]);
+    }
+    const continuing = update(switched, {
+      type: "process", seq: 25, item_id: "after-answer", turn_id: task,
+      kind: "command", phase: "start", status: "running", title: "Continue",
+    });
+    assert.deepEqual(continuing.runtimes[sid].turns.map((turn: Turn) =>
+      [turn.done, turn.blocks.some(b => b.kind === "process" && b.item_id === "after-answer")]),
+    [[true, false], [false, true]], "the next tool must not reopen the old row");
+    assert.deepEqual(activeRows(update(switching, history(2, 19))), [first.id]);
+    assert.deepEqual(activeRows(update(switching, history(2, 22, { turns: [
+      first, { ...steered, forkPointId: "another-task" },
+    ] }))), [first.id]);
+    const stopped = update(switching, { type: "state", state: "idle", seq: 25 });
+    assert.deepEqual(activeRows(update(stopped, history(2, 22))), []);
+    const advanced = update(switching, { type: "turn_steered", seq: 25,
+      turn_id: task, msg_id: "third", prompt: "More checks" });
+    assert.deepEqual(activeRows(update(advanced, history(2, 22))), ["third"]);
     let state = update(base, history(2, 22));
     assert.deepEqual(activeRows(state), [steered.id],
       "running History can confirm a newer steer when the live receipt was missed");

@@ -12520,6 +12520,47 @@ test("turn regressions never paint a Codex video envelope during cross-device ec
   expect(await page.locator("body").getAttribute("data-leaked")).toBeNull();
 });
 
+test("turn regressions move the Codex spark to a supplemental answer after a running echo", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
+  const sid = "layout-parent", task = "async-task", generation = "layout-generation";
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
+  relay.emit({ type: "user_msg", sid, seq: 1, msg_id: "first", client_msg_id: "a", prompt: "检查依赖" });
+  relay.emit({ type: "state", sid, seq: 2, state: "running", msg_id: "first" });
+  relay.emit({ type: "turn_binding", sid, seq: 3, turn_id: task, msg_id: "a" });
+  const original = page.locator('[data-turn-id="first"]');
+  await expect(original.locator(".turn-working")).toBeVisible();
+  // A switch_session state update arrives ahead of history. Only history
+  // carries the other client's answer and its seven completed commands.
+  relay.emit({ type: "state", sid, seq: 5, state: "running" });
+  const start = Date.now() - 180000;
+  const answer = start + 135000;
+  relay.emit({ type: "history", sid, session_id: sid, revision: "layout-history", generation,
+    build_seq: 1, live_seq: 4, authoritative: true, in_progress: true,
+    detail: "summary", events: [], has_more: false, newest_id: "second", turns: [
+      { id: "first", clientMsgId: "a", prompt: "检查依赖", ts: start, done: true,
+        detailLoaded: true, detailEventCount: 2, blocks: [
+          { kind: "text", message_id: "question", channel: "final", text: "在哪个设备发生？",
+            delivery: "async", questions: [ASYNC_QUESTIONS[0]], done: true },
+        ] },
+      { id: "second", clientMsgId: "b", prompt: "Mac", ts: answer, forkPointId: task, done: false,
+        detailLoaded: true, detailEventCount: 14, blocks: Array.from({ length: 7 }, (_, i) => ({
+          kind: "tool", message_id: "cmd-" + i, tool_use_id: "tool-" + i, tool: "Bash",
+          category: "command", input: { command: "echo " + i }, activityTs: answer + i * 1000, done: true,
+        })) },
+    ] });
+  const current = page.locator('[data-turn-id="second"]');
+  await expect(current.locator(".turn-working")).toBeVisible();
+  await expect(page.locator(".turn-working")).toHaveCount(1);
+  await expect(original.locator(".turn-process-label.running")).toHaveCount(0);
+  await expect(current.locator(".turn-process-label")).toContainText("正在处理");
+  await expect(current.locator(".flow-step")).toHaveCount(7);
+  const localTime = await page.evaluate(ms => new Date(ms).toTimeString().slice(0, 8), answer);
+  await expect(current.locator(".flow-heading time").first()).toHaveText(localTime);
+  relay.emit({ type: "state", sid, seq: 6, state: "idle" });
+  await expect(page.locator(".turn-working")).toHaveCount(0);
+});
+
 test("turn regressions keep the Codex working spark on a steer through a history gap", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { retained: false, historyReply: () => null });
   const sid = "layout-parent";
