@@ -349,6 +349,8 @@ async def test_independent_worker_only_samples_with_current_view_leases(managed_
     await wrapper._dispatch_incoming_command(protocol.Ping(n=2, sid=protocol.EMPTY_VIEW_SID))
     sample = await controller.sample_idle()
     assert sample["blocked"] == {"viewed": 1} and ctx.key not in str(sample)
+    assert sample["history"]["native_bytes"] == 0
+    assert sample["history"]["native_projections"] == 0
     assert 0 < ctx.idle_clock.viewed_until - time.monotonic() <= idle_observation._VIEW_SECONDS
     ctx.idle_clock.viewed_until = controller.views[ctx.key] = 0
     assert (await controller.sample_idle())["observing"] == {"interactive": 1}
@@ -3287,3 +3289,22 @@ async def test_messages_to_gemini_confirm_native_delivery_without_retrying_ambig
         await asyncio.gather(sending, return_exceptions=True)
         await bus.close()
         await machine._command_scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_gemini_history_budget_is_independent_of_native_turns_and_live_handles(wire):
+    machine, _, runtime, client = wire
+    sid = f"agy@{_KEEP_NATIVE_ID}"
+    write_native_history(client, _KEEP_NATIVE_ID)
+    req = GetHistory(session_id=sid, detail="summary")
+    first = await runtime.handle_get_history(req, publish=False)
+    cache = runtime.cached_history
+    assert cache.bytes == cache[sid].transcript.total_bytes > 0
+    await runtime.handle_get_history(req, publish=False)
+    assert runtime.history_cache_hits == runtime.history_projections == 1
+    cache.set_limit(1)
+    assert not cache and cache.bytes == 0
+    again = await runtime.handle_get_history(req, publish=False)
+    assert again.turns == first.turns and again.revision == first.revision
+    assert not cache and not machine.sessions and not client.prompts
+    assert cache.oversized == 1 and runtime.history_projections == 2

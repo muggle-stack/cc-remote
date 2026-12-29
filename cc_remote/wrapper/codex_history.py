@@ -52,6 +52,7 @@ from cc_remote.wrapper.history_store import (
     HistoryIndexStore, HistorySourceFingerprint, history_source_extends, materialize_history_turns,
 )
 from cc_remote.wrapper.history_metrics import history_timed
+from cc_remote.wrapper.history_scheduler import history_rpc
 from cc_remote.wrapper.rollout_io import RolloutDiskStamp, is_compressed_rollout, rollout_disk_stamp
 
 
@@ -1029,7 +1030,7 @@ class CodexOfficialHistory:
         return tuple(identities)
 
     async def _call(self, method: str, params: dict[str, Any]) -> Any:
-        return await self._rpc(method, params, None)
+        return await history_rpc(self._rpc, method, params, None)
 
     @staticmethod
     def _remember(

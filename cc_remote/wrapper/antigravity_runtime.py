@@ -48,6 +48,7 @@ from cc_remote.wrapper.antigravity_tools import AntigravityTools
 from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE
 from cc_remote.wrapper.claude_questions import AskDeclined, AskUnavailable
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
+from cc_remote.wrapper.history_payload_cache import HistoryPayloadCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy
 from cc_remote.wrapper.dsh_mutations import DshMutationJournal, digest
 from cc_remote.wrapper.engine_capabilities import antigravity_capabilities
@@ -313,7 +314,10 @@ class AntigravityRuntime:
         self.catalog_path = owner_state / "antigravity-control-catalog.json"
         self.catalog: OrderedDict[str | None, tuple[float, AntigravityHandle, str | None]] = OrderedDict()
         self.catalog_refresh_client: AcpClient | None = None
-        self.cached_history: OrderedDict[str, NativeHistory] = OrderedDict()
+        self.cached_history = HistoryPayloadCache[str, NativeHistory](
+            2, machine._resource_budget.gemini_history_bytes, lambda entry: entry.transcript.total_bytes)
+        self.history_cache_hits = 0
+        self.history_projections = 0
         self.history_build_seq = 0
         # The running ACP process can continue listing records deleted by the CLI.
         self.deleted_sessions: set[str] = set()
@@ -2011,9 +2015,10 @@ class AntigravityRuntime:
             if ctx and ctx.sdk.history_params is None and not local_revision:
                 return ctx.sdk, ctx
             history = None
+            previous = self.cached_history.get(sid)
             if sid not in self.deleted_sessions:
                 history = await asyncio.to_thread(
-                    read_native_history, self.history_home(ctx), native_id, self.cached_history.get(sid))
+                    read_native_history, self.history_home(ctx), native_id, previous)
             # A prompt or deletion can finish independently of the disk read.
             ctx = self.machine.sessions.get(sid)
             if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
@@ -2021,10 +2026,12 @@ class AntigravityRuntime:
             if history is None or sid in self.deleted_sessions:
                 self.cached_history.pop(sid, None)
                 raise AcpError("history_unavailable", "本机没有此 Gemini 会话可读取的历史转录。")
+            # Only the native reader can validate the source and the catalog.
+            if previous is history:
+                self.history_cache_hits += 1
+            else:
+                self.history_projections += 1
             self.cached_history[sid] = history
-            self.cached_history.move_to_end(sid)
-            if len(self.cached_history) > 2:
-                self.cached_history.popitem(last=False)
             return history, ctx
 
         try:

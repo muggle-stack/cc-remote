@@ -331,7 +331,15 @@ class GeminiService:
                     clock.reset()
                     clock.viewed_until = max(clock.viewed_until, now + remaining)
             observer.unknown_view_until = 0
-        return await observer.sample(self.machine)
+        sample = await observer.sample(self.machine)
+        cache = self.machine._antigravity.cached_history
+        sample["history"] = {
+            **self.machine._history_scheduler.snapshot(),
+            "native_entries": len(cache), "native_bytes": cache.bytes,
+            "native_hits": self.machine._antigravity.history_cache_hits,
+            "native_projections": self.machine._antigravity.history_projections,
+        }
+        return sample
 
     def _check_media(self, media_id, owner_id):
         store = self.machine.media_previews
@@ -378,6 +386,7 @@ class GeminiService:
             await self.machine._session_messages.close()
         await self.machine._command_scheduler.close()
         await self.machine._history_navigation.close()
+        await self.machine._history_scheduler.close()
         await self.machine._antigravity.close()
 
 

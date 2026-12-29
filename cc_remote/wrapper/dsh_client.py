@@ -543,8 +543,10 @@ class DshClient:
         if baseline is None:
             baseline = await self.history_baseline(sid)
         cursor = baseline["asOfSeq"] if through_seq is None else through_seq
-        if type(cursor) is not int or not -1 <= cursor <= baseline["asOfSeq"]:
+        if type(cursor) is not int or cursor < -1:
             raise DshError("invalid_history", "DSH 历史读取位置无效。")
+        if cursor > baseline["asOfSeq"]:
+            raise DshError("history_expired", "DSH 历史已更新，请刷新会话。")
         if type(max_messages) is not int or not 1 <= max_messages <= 500:
             raise DshError("invalid_history", "DSH 历史页大小无效。")
         metadata = None

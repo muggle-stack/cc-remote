@@ -3,7 +3,7 @@ import asyncio
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -199,6 +199,7 @@ async def test_retained_gemini_reads_owner_setting_on_start_and_change():
     ctx.buffer = RingBuffer(100, 24 * MIB)
     worker._register_resident("gemini", ctx)
     assert ctx.buffer.target_bytes == 12 * MIB
+    assert worker._antigravity.cached_history.limit == 32 * MIB
     await owner._handle(SetResourceProfile(request_id="2", mode="low_memory", client_id="browser"))
     stop = asyncio.Event()
     follow = asyncio.create_task(GeminiService.follow_resource_profile(SimpleNamespace(machine=worker), stop, .005))
@@ -207,6 +208,7 @@ async def test_retained_gemini_reads_owner_setting_on_start_and_change():
             while ctx.buffer.target_bytes != 8 * MIB:
                 await asyncio.sleep(.005)
         assert worker.sessions["gemini"] is ctx
+        assert worker._antigravity.cached_history.limit == 24 * MIB
     finally:
         stop.set()
         await follow
@@ -252,3 +254,45 @@ def test_unrecognized_preference_never_opens_up_new_limits(tmp_path):
         path.write_text(data)
         assert read_budget(path).mode == "performance"
     assert RESOURCE_PROFILES["balanced"].replay_bytes(1000) == 1000
+
+
+def test_payload_cache_measures_only_new_snapshots_and_never_drops_unrelated_pages():
+    from cc_remote.wrapper.history_payload_cache import HistoryPayloadCache
+
+    measure = Mock(side_effect=lambda row: len(row.encode()))
+    cache = HistoryPayloadCache(3, 10, measure)
+    cache["a"] = "缓存"
+    cache["b"] = "xy"
+    assert cache.bytes == 8
+    cache["a"] = cache["a"]
+    assert measure.call_count == 2 and cache.bytes == 8
+    cache["b"] = "xyz"
+    assert cache.bytes == 9 and cache.lookup("a") == "缓存"
+    cache.set_limit(6)
+    assert list(cache) == ["a"] and cache.bytes == 6 and measure.call_count == 3
+    cache["b"] = "1234567"
+    assert list(cache) == ["a"] and cache.oversized == 1
+    cache["a"] = "1234567"
+    assert not cache and not cache.bytes
+    for i in range(5):
+        cache[i] = str(i)
+    assert list(cache) == [2, 3, 4] and cache.bytes == 3
+    assert cache.pop(4) == "4" and cache.bytes == 2
+    cache.clear()
+    assert cache.bytes == 0
+
+
+@pytest.mark.parametrize("mode,dsh,gemini", [
+    ("performance", 32, 48), ("balanced", 16, 32), ("low_memory", 8, 24),
+])
+def test_device_profile_trims_history_pools_independently(mode, dsh, gemini):
+    machine, _ = _mk_machine()
+    host = getattr(machine._dsh, "primary", machine._dsh)
+    cache = machine._antigravity.cached_history
+    for idx in range(2):
+        cache[idx] = SimpleNamespace(transcript=SimpleNamespace(total_bytes=13 * MIB))
+    machine._apply_resource_budget(RESOURCE_PROFILES[mode])
+    assert host.history_pages.limit == host.agent_pages.limit == dsh * MIB
+    assert cache.limit == gemini * MIB
+    assert list(cache) == ([1] if mode == "low_memory" else [0, 1])
+    assert machine._resource_snapshot()["cache"]["gemini_native_bytes"] == len(cache) * 13 * MIB
