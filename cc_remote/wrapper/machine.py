@@ -394,6 +394,7 @@ from cc_remote.wrapper.codex_detail_pages import (
     CodexDetailPages, CodexDetailCursorExpired, PREFIX as CODEX_DETAIL_CURSOR_PREFIX,
 )
 from cc_remote.wrapper.codex_navigation import CodexArchiveLocation, find_codex_archive_location
+from cc_remote.wrapper.codex_rollout_index import CodexRolloutIndex
 from cc_remote.wrapper.btw_history import BtwHistory
 from cc_remote.wrapper.codex_sessions import (
     catalog_index_only, codex_catalog_read_mode,
@@ -16096,6 +16097,18 @@ class WrapperMachine:
             if before is not None and revision != self._history_revision(sid):
                 # The cursor was issued for a different history generation.
                 raise HistoryReadBusy
+            if profile is not None:
+                spare = (
+                    not profile.prefetch and not immediate
+                    and self._resource_budget.mode == "performance"
+                    and self._history_scheduler.has_spare_capacity_for_current_read()
+                )
+                profile.parallel_claude_verify = (
+                    spare and engine == "claude" and (not background or profile.visible_refresh)
+                )
+                profile.parallel_codex_verify = (
+                    spare and engine == "codex" and not background and before is not None
+                )
             return await read()
 
         return await self._history_scheduler.run(
@@ -16258,6 +16271,7 @@ class WrapperMachine:
         source_window_native_turn_id = None
         source_window_segment_index = None
         source_window_process_started_ms = None
+        codex_seek_index = None
         claude_source_page = None
         codex_client_aliases = CodexClientMessageAliases({}, {})
         codex_process_clocks = CodexProcessClocks({})
@@ -16617,12 +16631,18 @@ class WrapperMachine:
                 path = source_path or await asyncio.to_thread(
                     self._codex_rollout_for_wire, sid)
                 if path:
+                    if (before is not None and self._history_index is not None
+                            and source_fingerprint is not None
+                            and source_fingerprint.size >= 32 * 1024 * 1024):
+                        codex_seek_index = CodexRolloutIndex(
+                            self._history_index, sid, source_fingerprint)
                     source_window = await asyncio.to_thread(
                         codex_history_window_info,
                         path,
                         before=before,
                         limit=limit,
                         max_bytes=self.cfg.codex_history_window_max_bytes,
+                        seek_index=codex_seek_index,
                     )
                     start_offset = source_window.start_offset
                     end_offset = source_window.end_offset
@@ -17427,6 +17447,8 @@ class WrapperMachine:
                         page=materialized,
                         detail_events=detail_source_events,
                     )
+                    if codex_seek_index is not None and codex_seek_index.dirty:
+                        await asyncio.to_thread(codex_seek_index.save)
                     images = [
                         (image.turn_id, image.image_id, "full", image.media_type,
                          image.width, image.height, image.data)
@@ -17525,6 +17547,12 @@ class WrapperMachine:
 
         async def refresh() -> None:
             provisional_attempts = 0
+            # A provisional first paint leaves the requesting viewer waiting
+            # for the authoritative head. Keep its background queue priority,
+            # and never pass the hint on to a rescan or a watch mirror.
+            parent = history_profile.get()
+            visible = bool(parent and parent.parallel_claude_verify and not mirror
+                           and before is None and detail == "summary")
             try:
                 while True:
                     if mirror and watch and self._watch.get(sid) is not watch:
@@ -17534,7 +17562,9 @@ class WrapperMachine:
                     self._history_refresh_dirty.discard(key)
                     scan_started = time.monotonic()
                     revision = self._history_revision(sid)
-                    profile = HistoryReadProfile(background=True, wait_for_space=True)
+                    profile = HistoryReadProfile(
+                        background=True, wait_for_space=True, visible_refresh=visible)
+                    visible = False
                     token = history_profile.set(profile)
                     try:
                         if mirror or (is_codex and detail == "summary"):
@@ -18545,6 +18575,7 @@ class WrapperMachine:
             history_profile.reset(token)
             self._resource_counts["claude_index_bytes"] += profile.claude_index_bytes
             self._resource_counts["claude_verified_bytes"] += profile.claude_verified_bytes
+            self._resource_counts["codex_verified_bytes"] += profile.codex_verified_bytes
             log.info("history page profile", session_id=sid, before=before is not None,
                      prefetch=_prefetch, cache_hit=cache_hit,
                      elapsed_ms=round((time.perf_counter() - started) * 1000),

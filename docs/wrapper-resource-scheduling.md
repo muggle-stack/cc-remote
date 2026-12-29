@@ -14,6 +14,70 @@ Live Claude plan events continue to update the store when a reader is busy. One 
 
 Claude and Codex ownership probes finish their state updates under the watch lock and publish mirrors after releasing it. A successful manual takeover folds any change observed during its ownership scan into one history update after the final control state. Pending or failed takeovers still publish changes observed by the scan. A busy mirror leaves a coalesced background refresh. The watch retries on its next pass if the refresh backlog is full. Queued takeover notices follow the corresponding authoritative history. Mirror saturation preserves the outcome of an accepted takeover and the native terminal result of a Broker turn.
 
+## Large Claude transcripts
+
+The bounded page reader and the ancestry graph share one scan at a time per
+resolved path within a history store. Each reader still selects its own
+snapshot and builds its own result. A changed file requires reading the
+entire indexed prefix again. Only new complete records need parsing on a
+verified append. An interior rewrite forces a rebuild.
+
+For prefixes of at least 256 MiB, a high-performance Claude page request can
+use one extra thread when it is the sole admitted read, the queue is empty,
+the scheduler has spare capacity, and Python reports at least four CPUs and
+supports positioned reads. The first refresh of a provisional summary for
+that viewer can use the same optimization at background priority. Prefetch,
+watch mirrors, ordinary background reads and the other two profiles keep
+serial verification. The process permits at most one helper at a time.
+
+An in-memory copy of the SHA-256 state near the midpoint lets the helper read
+the second range while the caller verifies the first. Both the midpoint and
+the original full checksum in SQLite must match, and the source must remain
+stable. The first verification after a restart or a large size change seeds
+the midpoint serially. The index format and total bytes checked are unchanged.
+
+## Codex rollout fallback
+
+When looking for a page boundary in reverse, the reader can identify a legacy
+user message from the immediately preceding complete line in the same chunk.
+It falls back to the existing byte-offset lookup when that line crosses the
+chunk boundary. Blank lines still break adjacency. Both plain and compressed
+rollouts use decoded byte offsets. This saves repeated reads during a scan.
+The first distant lookup can still require walking back from the tail.
+
+On older-page misses in task-based rollouts of at least 32 MiB, that scan
+also records the cursor and alias hashes it actually observed. It seals an
+index range after at least 8 MiB at the start of a complete native task.
+Later reads, including after a restart, can skip consecutive ranges known
+not to contain the requested cursor. The usual reverse reader still resolves
+the matching range, steering order, automatic continuations and byte limits.
+The per-session index is capped at 1 MiB within the existing Codex readout
+budget, including checksums. There is no extra background scan or index
+work on the latest page.
+
+For plain rollouts of at least 256 MiB, an interactive older-page scan in
+high-performance mode can hash the raw chunks it is already reading. This
+uses the same single helper permit as Claude verification, requires four
+available CPUs and spare scheduler capacity, and queues at most two 1 MiB
+chunks. Without that permit the scan can still index an exact snapshot.
+
+After growth, the reader parses the newest range again, including partial
+records and new steers. It must find the same user task boundary within
+32 MiB. It rechecks every skipped chunk against its SHA-256 digest and
+checks the line cut before using earlier ranges. The helper can verify
+half of a large range. All profiles can use existing checksums serially.
+Only revalidated ranges and newly parsed ranges may be saved, after the
+usual stable snapshot and revision checks. This saves parsing time, but
+the verification still reads the skipped bytes. Missing coverage, a new
+file identity, an ambiguous boundary or a failed check falls back to the
+ordinary reverse scan. Compressed rollouts use exact snapshots only.
+The counter `totals.codex_verified_bytes` counts successfully verified
+chunk bytes, excluding normal parsing reads.
+
+When Codex's own navigation projection catches up, the reader retrieves
+item counts and last mutation ordinals for the thread in one SQL statement.
+Late updates to earlier turns still invalidate their individual projections.
+
 ## Adding a reader
 
 - Perform permission checks before sharing work. Use the scoped wire session ID. Keep owner, revision and page parameters in the sharing key. Head and full event pages also require the same live sequence. Across live deltas only share authoritative older summaries with completed turns and verified source and projection receipts. Refresh control fields on a separate reply. Copy the page before adding recipient-specific fields. DSH and Gemini keep their native snapshot and ownership checks.

@@ -21,6 +21,7 @@ from typing import Any, Callable
 from pydantic import ValidationError
 
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open, rollout_size
+from cc_remote.wrapper.codex_rollout_index import CodexRolloutIndex
 from cc_remote.wrapper.codex_delegation import (
     normalize_codex_delegation_item, parse_codex_delegation,
 )
@@ -600,12 +601,15 @@ def _reverse_jsonl_records(
     max_scan_bytes: int | None = None,
     end_offset: int | None = None,
     max_record_bytes: int = _MAX_HISTORY_REVERSE_RECORD_BYTES,
+    with_previous: bool = False,
+    capture: Callable[[int, bytes], None] | None = None,
 ):
     """Yield ``(byte_offset, line)`` from newest to oldest without buffering.
 
     Fixed-size reverse reads avoid mmap implementations faulting a large part
     of a multi-gigabyte rollout into RSS. Individual pathological records and
-    the cross-chunk carry remain bounded.
+    the cross-chunk carry remain bounded. Boundary readers can request a third
+    field, the immediately preceding raw line when fully inside this chunk.
     """
     with rollout_open(path, "rb") as source:
         source_size = rollout_fstat(source).st_size
@@ -620,14 +624,20 @@ def _reverse_jsonl_records(
         position = size
         carry = b""
         dropping_oversized = False
+        # Keep earlier chunks on the same grid as a scan from EOF. Starting
+        # at a task boundary can otherwise put a user pair across *every*
+        # chunk boundary in regularly sized rollouts.
+        chunk_size = _REVERSE_HISTORY_CHUNK_BYTES
+        if with_previous and end_offset is not None:
+            chunk_size -= (source_size - size) % chunk_size
         while position > floor:
-            read_size = min(
-                _REVERSE_HISTORY_CHUNK_BYTES,
-                position - floor,
-            )
+            read_size = min(chunk_size, position - floor)
+            chunk_size = _REVERSE_HISTORY_CHUNK_BYTES
             position -= read_size
             source.seek(position)
             chunk = source.read(read_size)
+            if capture is not None:
+                capture(position, chunk)
             data = chunk if dropping_oversized else chunk + carry
             parts = data.split(b"\n")
             if len(parts) == 1:
@@ -649,7 +659,13 @@ def _reverse_jsonl_records(
                     continue
                 line = parts[index]
                 if line and len(line) <= max_record_bytes:
-                    yield starts[index], line
+                    if with_previous:
+                        # parts[0] can be a suffix. Never pair across a gap,
+                        # an empty record or an unproven chunk boundary.
+                        previous = parts[index - 1] if index > 1 or position == 0 else None
+                        yield starts[index], line, previous
+                    else:
+                        yield starts[index], line
             carry = parts[0]
             dropping_oversized = len(carry) > max_record_bytes
             if dropping_oversized:
@@ -657,7 +673,7 @@ def _reverse_jsonl_records(
 
         if (floor == 0 and not dropping_oversized and carry
                 and len(carry) <= max_record_bytes):
-            yield 0, carry
+            yield (0, carry, None) if with_previous else (0, carry)
 
 
 def codex_cold_turn_start(
@@ -751,22 +767,28 @@ def _legacy_response_user_item_id(payload: object) -> str | None:
 def _legacy_user_item_before(
     path: str,
     offset: int,
+    previous_line: bytes | None = None,
 ) -> tuple[int, str | None]:
     """Include a preceding legacy user envelope, never a preceding tool row."""
     if offset <= 0:
         return 0, None
-    try:
-        previous = _previous_jsonl_record_offset(path, offset)
-        record_bytes = offset - previous
-        if record_bytes > _MAX_HISTORY_REVERSE_RECORD_BYTES + 2:
-            return previous, None
-        with rollout_open(path, "rb") as source:
-            source.seek(previous)
-            raw = source.read(record_bytes).rstrip(b"\r\n")
-    except OSError:
-        # A disappearing/replaced source must not turn a mid-file boundary into
-        # offset zero and accidentally request the entire rollout.
-        return offset, None
+    if previous_line is not None and len(previous_line) <= _MAX_HISTORY_REVERSE_RECORD_BYTES:
+        # split(b"\n") already consumed one byte. Count CR before stripping it.
+        previous = offset - len(previous_line) - 1
+        raw = previous_line.rstrip(b"\r")
+    else:
+        try:
+            previous = _previous_jsonl_record_offset(path, offset)
+            record_bytes = offset - previous
+            if record_bytes > _MAX_HISTORY_REVERSE_RECORD_BYTES + 2:
+                return previous, None
+            with rollout_open(path, "rb") as source:
+                source.seek(previous)
+                raw = source.read(record_bytes).rstrip(b"\r\n")
+        except OSError:
+            # A disappearing/replaced source must not turn a mid-file boundary into
+            # offset zero and accidentally request the entire rollout.
+            return offset, None
     if not raw or len(raw) > _MAX_HISTORY_REVERSE_RECORD_BYTES:
         return previous, None
     try:
@@ -797,6 +819,7 @@ def _history_user_cursors(
     path: str,
     offset: int,
     line: bytes,
+    previous_line: bytes | None = None,
 ) -> tuple[str, str, str | None, int] | None:
     """Return paging identities and source boundary for one visible user row."""
     if (len(line) > _MAX_HISTORY_BOUNDARY_RECORD_BYTES
@@ -823,7 +846,7 @@ def _history_user_cursors(
     if isinstance(user.message_id, str) and _SAFE_WIRE_ID.fullmatch(
             user.message_id):
         native_cursor = user.message_id
-    previous_offset, paired_cursor = _legacy_user_item_before(path, offset)
+    previous_offset, paired_cursor = _legacy_user_item_before(path, offset, previous_line)
     if native_cursor is None:
         native_cursor = paired_cursor
     turn_id = user.turn_id
@@ -855,8 +878,9 @@ def _history_user_cursor(
     line: bytes,
     *,
     prefer_turn_id: bool = True,
+    previous_line: bytes | None = None,
 ) -> str | None:
-    cursors = _history_user_cursors(path, offset, line)
+    cursors = _history_user_cursors(path, offset, line, previous_line)
     if cursors is None:
         return None
     return cursors[0] if prefer_turn_id else cursors[1]
@@ -1337,14 +1361,16 @@ def _history_boundary_records(
     max_scan_bytes: int | None = None,
     end_offset: int | None = None,
     include_process: bool = False,
+    capture: Callable[[int, bytes], None] | None = None,
 ):
     if not use_turns:
-        for offset, line in _reverse_jsonl_records(
+        for offset, line, previous in _reverse_jsonl_records(
             path,
             max_scan_bytes=max_scan_bytes,
             end_offset=end_offset,
+            with_previous=True,
         ):
-            cursor = _history_user_cursor(path, offset, line)
+            cursor = _history_user_cursor(path, offset, line, previous_line=previous)
             if cursor is not None:
                 yield _CodexHistoryBoundary(offset, cursor, None)
         return
@@ -1383,10 +1409,12 @@ def _history_boundary_records(
     pending_account_switch = _HistoryProcessAccumulator()
     process = _HistoryProcessAccumulator()
     saw_native_start = False
-    for offset, line in _reverse_jsonl_records(
+    for offset, line, previous in _reverse_jsonl_records(
         path,
         max_scan_bytes=max_scan_bytes,
         end_offset=end_offset,
+        with_previous=True,
+        capture=capture,
         # Inspect only the short event header below. The image payload is never
         # JSON-decoded here; existing total scan and per-record bounds remain.
         max_record_bytes=(12 * 1024 * 1024 if include_process
@@ -1404,7 +1432,7 @@ def _history_boundary_records(
         if _history_account_switch_marker(line):
             segment_account_switch = True
             continue
-        user_cursors = _history_user_cursors(path, offset, line)
+        user_cursors = _history_user_cursors(path, offset, line, previous)
         if user_cursors is not None:
             (
                 user_cursor,
@@ -1893,6 +1921,7 @@ def codex_history_file_changes(
 def codex_history_window_info(
     path: str, *, before: str | None, limit: int | None,
     max_bytes: int = _DEFAULT_HISTORY_WINDOW_MAX_BYTES,
+    seek_index: CodexRolloutIndex | None = None,
 ) -> CodexHistoryWindow:
     """Select a bounded Codex history page and retain exact boundary identity.
 
@@ -1907,7 +1936,23 @@ def codex_history_window_info(
     if size <= 0 or not isinstance(limit, int) or limit <= 0:
         return CodexHistoryWindow(0, size, False)
     byte_budget = max(1024 * 1024, int(max_bytes))
+    if before is None or seek_index is None or size != seek_index.source.size:
+        return _locate_history_window(path, before, limit, size, byte_budget)
+    with seek_index.collect() as capture:
+        scan_end = seek_index.lookup(
+            path, before, lambda budget: _history_boundary_records(
+                path, use_turns=True, max_scan_bytes=budget),
+        )
+        return _locate_history_window(
+            path, before, limit, size, byte_budget, scan_end, seek_index, capture,
+        )
 
+
+def _locate_history_window(
+    path: str, before: str | None, limit: int, size: int, byte_budget: int,
+    scan_end: int | None = None, seek_index: CodexRolloutIndex | None = None,
+    capture: Callable[[int, bytes], None] | None = None,
+) -> CodexHistoryWindow:
     # Current app-server rollouts have an authoritative task_started boundary
     # for user and assistant-only continuation turns.  Fall back to historical
     # user_message boundaries only for older rollout shapes.
@@ -1916,8 +1961,14 @@ def codex_history_window_info(
         target_found = before is None
         boundaries: list[_CodexHistoryBoundary] = []
         newest_boundary: _CodexHistoryBoundary | None = None
-        saw_boundary = False
-        for boundary in _history_boundary_records(path, use_turns=use_turns):
+        # A skipped suffix already proved this is a task-based rollout, even
+        # if the requested cursor doesn't occur in the remaining prefix.
+        saw_boundary = scan_end is not None
+        for boundary in _history_boundary_records(
+            path, use_turns=use_turns, end_offset=scan_end, capture=capture,
+        ):
+            if use_turns and seek_index is not None:
+                seek_index.observe(boundary)
             offset = boundary.offset
             cursor = boundary.cursor
             saw_boundary = True
