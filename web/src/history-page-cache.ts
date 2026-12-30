@@ -31,7 +31,8 @@ const RECENT_ARCHIVE_BYTES = 8 * 1024 * 1024;
 // v11 preserves native Codex cross-thread provenance and sender receipts.
 // v12 retains child-return links which older cache sanitization discarded.
 // v13 retains generated-image references in complete navigation archives.
-const RECORD_VERSION = 13;
+// v14 keeps the Codex native task opener across detail eviction.
+const RECORD_VERSION = 14;
 
 export interface HistoryPageCacheSessionScope {
   machineId: string;

@@ -582,8 +582,11 @@ def test_native_receipt_overflow_is_process_detail(live_detail):
     assert [row["item_id"] for row in older if row.get("tool") == "task_result"] == receipt_ids[:4]
 
 
-def test_actual_rollout_tool_output_keeps_native_receipt_identity(tmp_path):
-    from cc_remote.wrapper.codex_stream import codex_translate_history
+@pytest.mark.parametrize("origin", ["in_turn", "callback"])
+def test_actual_rollout_tool_output_keeps_native_receipt_identity(tmp_path, origin):
+    from cc_remote.wrapper.codex_stream import (
+        CodexStreamTranslator, codex_history_native_witness, codex_translate_history,
+    )
     sid = str(uuid4())
     store, key = task(tmp_path, sid)
     store.update(key, state="completed", output=b"done", delivery="delivered")
@@ -595,15 +598,84 @@ def test_actual_rollout_tool_output_keeps_native_receipt_identity(tmp_path):
         {"type": "event_msg", "payload": {"type": "agent_message", "message": "Received", "phase": "final"}},
         {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "native-turn"}},
     ]
+    translator = CodexStreamTranslator(8000)
+    output = {**rows[1]["payload"], "type": "functionCallOutput"}
+    if origin == "in_turn":
+        rows.insert(1, {"type": "response_item", "payload": {
+            "type": "function_call", "name": "exec_command", "call_id": "t", "arguments": "{}"}})
+        translator.feed({"method": "item/started", "params": {
+            "turnId": "native-turn", "item": {"type": "commandExecution", "id": "t"}}})
+    live = translator.feed({"method": "item/completed", "params": {"turnId": "native-turn", "item": output}})
+    assert next(row for row in live if getattr(row, "tool", None) == "task_result").input["task_origin"] == origin
+    # An earlier terminal separates this no-prompt task from its parent.
+    rows.insert(0, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "prior"}})
     path = tmp_path / "rollout.jsonl"
     path.write_text("\n".join(json.dumps({"timestamp": "2026-10-10T04:39:45Z", **row}) for row in rows))
+    witness = codex_history_native_witness(str(path), max_turns=4)
+    proof = witness.process_by_native_segment[("native-turn", 0)]
+    assert proof.task_receipts[0][2]["input"] == {"task_origin": origin}
     events, _ = codex_translate_history(str(path), 8000)
     events = [event.model_dump(mode="json") for event in events]
     receipts = [event for event in events if event.get("tool") == "task_result"]
     assert len(receipts) == 1 and receipts[0]["item_id"] == "callback"
     assert receipts[0]["turn_id"] == "native-turn"
+    assert receipts[0]["input"]["task_origin"] == origin
     blocks = [block for turn in materialize_history_turns(events) for block in turn["blocks"]]
-    assert any(block.get("tool") == "task_result" for block in blocks)
+    assert next(b for b in blocks if b.get("tool") == "task_result")["input"] == {"task_origin": origin}
+
+
+@pytest.mark.parametrize(("early_receipt", "continued", "separate"), [
+    (False, "A", False), (False, "B", False), (True, "B", False), (True, "B", True),
+])
+def test_goal_receipts_follow_visible_reply_across_task_starts(
+    tmp_path, early_receipt, continued, separate,
+):
+    from cc_remote.wrapper.codex_stream import codex_history_native_witness, codex_translate_history
+
+    def receipt(name):
+        return {"type": "response_item", "payload": {
+            "type": "function_call_output", "id": name, "namespace": "cc_remote_tasks",
+            "name": "task_result", "output": json.dumps({"task_id": str(uuid4()), "state": "completed"})}}
+
+    def event(kind, owner, **values):
+        return {"type": "event_msg", "payload": {"type": kind, "turn_id": owner, **values}}
+
+    rows = [
+        event("task_complete", "previous"), event("task_started", "A"),
+        {"type": "response_item", "payload": {
+            "type": "function_call", "name": "exec_command", "call_id": "work", "arguments": "{}"}},
+    ]
+    if early_receipt:
+        rows.append(receipt("early"))
+    rows.append(event("item_completed", "A", item={"type": "ContextCompaction", "id": "compact"}))
+    if separate:
+        rows.append(event("task_complete", "A"))
+    rows.extend([
+        event("task_started", continued), receipt("late"),
+        event("agent_message", continued, message="Done", phase="final_answer"),
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "id": "answer", "phase": "final_answer",
+            "content": [{"type": "output_text", "text": "Done"}]}},
+        event("task_complete", continued),
+    ])
+    path = tmp_path / "goal.jsonl"
+    path.write_text("".join(json.dumps({"timestamp": "2026-10-10T04:39:45Z", **r}) + "\n" for r in rows))
+    proof = codex_history_native_witness(str(path), max_turns=4).process_by_native_segment
+    events, _ = codex_translate_history(str(path), 8000)
+    frames = [e.model_dump(mode="json") for e in events]
+    turns = materialize_history_turns(frames)
+    assert [t["id"] for t in turns] == (["A", "B"] if separate else ["A"])
+    assert turns[-1]["forkPointId"] == continued
+    expected = {"early": "in_turn"} if early_receipt else {}
+    expected["late"] = "callback" if separate else "in_turn"
+    assert {r["item_id"]: r["input"]["task_origin"] for r in frames
+            if r.get("tool") == "task_result"} == expected
+    assert {r["item_id"]: r["input"]["task_origin"] for t in turns for r in t["blocks"]
+            if r.get("tool") == "task_result"} == expected
+    assert {b["item_id"]: b["input"]["task_origin"] for w in proof.values()
+            for _, _, b in w.task_receipts} == expected
+    assert [(b["item_id"], anchor) for _, anchor, b in proof["A", 0].task_receipts] == (
+        [("early", None)] if separate else [(key, "answer") for key in expected])
 
 
 def test_official_summary_recovers_receipts_between_exact_native_answers(tmp_path):

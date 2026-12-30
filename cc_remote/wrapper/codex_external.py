@@ -1030,6 +1030,18 @@ def completed_owned_append(data: bytes, owned: frozenset[str]) -> bool:
     return completed
 
 
+def rollout_terminal_status(payload: dict) -> str | None:
+    kind = payload.get("type")
+    if not isinstance(kind, str) or kind not in _TERMINAL_EVENTS:
+        return None
+    if kind in {"task_complete", "task_completed"} and payload.get("error") is None:
+        return "completed"
+    reason = str(payload.get("reason") or "").lower()
+    if kind == "task_cancelled" or (kind == "turn_aborted" and reason not in {"error", "failed", "crash"}):
+        return "interrupted"
+    return "failed"
+
+
 def parse_turn_markers(data: bytes, partial: bytes = b"") -> TurnMarkers:
     """Parse lifecycle/user records and preserve one incomplete trailing record.
 
@@ -1076,20 +1088,9 @@ def parse_turn_markers(data: bytes, partial: bytes = b"") -> TurnMarkers:
             if (isinstance(root_id, str) and _SAFE_WIRE_ID.fullmatch(root_id)
                     and root_id != turn_id):
                 automatic_started.add(turn_id)
-        elif kind in _TERMINAL_EVENTS:
+        elif (status := rollout_terminal_status(payload)) is not None:
             finished.add(turn_id)
             ordered.append((kind, turn_id))
-            reason = str(payload.get("reason") or "").lower()
-            status = (
-                "completed"
-                if kind in {"task_complete", "task_completed"} and payload.get("error") is None
-                else "interrupted"
-                if kind == "task_cancelled" or (
-                    kind == "turn_aborted"
-                    and reason not in {"error", "failed", "crash"}
-                )
-                else "failed"
-            )
             duration = payload.get("duration_ms")
             duration_ms = (
                 int(duration)

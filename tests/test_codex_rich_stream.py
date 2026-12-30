@@ -1473,6 +1473,105 @@ def test_codex_history_preserves_steered_user_message_image_and_page_boundary(
     assert older_more is False
 
 
+@pytest.mark.parametrize(("change", "owner", "expected"), [
+    ({}, "turn", "压缩后约 97,261 tokens"),
+    ({"inputTokens": 42000, "outputTokens": 55261}, "turn", None),
+    ({"cachedInputTokens": 1}, "turn", None),
+    ({"outputTokens": False}, "turn", None),
+    ({"totalTokens": 5000000}, "turn", None),
+    ({}, "other", None),
+])
+def test_codex_compaction_matches_only_immediate_context_reset(change, owner, expected):
+    tr = CodexStreamTranslator(8000)
+    item = {"type": "contextCompaction", "id": "compact"}
+    start = {"method": "item/started", "params": {"turnId": "turn", "item": item}}
+    usage = {"method": "thread/tokenUsage/updated", "params": {"turnId": owner, "tokenUsage": {
+        "last": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 97261, **change},
+        "total": {"totalTokens": 999999}, "modelContextWindow": 258400,
+    }}}
+    finish = {**start, "method": "item/completed"}
+    begin, end = _feed(tr, [start, usage, finish])
+    assert begin.item_id == end.item_id and not begin.summary
+    assert end.phase == "end" and end.summary == expected
+    assert tr.feed(finish)[0].summary is None
+    assert _feed(tr, [usage, {"method": "turn/started"}, finish])[-1].summary is None
+
+
+@pytest.mark.parametrize(("turn", "iid", "thread", "clock", "expected"), [
+    ("t", "c", "s", 71865, 70865), ("t", "c", "other", 71865, None),
+    ("next", "c", "s", 71865, None), ("t", "other", "s", 71865, None),
+    ("t", "c", "s", 999, None), ("t", "c", "s", True, None),
+])
+def test_codex_compaction_uses_only_native_item_clocks(turn, iid, thread, clock, expected):
+    tr = CodexStreamTranslator(8000)
+    tr.manual_compact = True
+    start = {"turnId": "t", "threadId": "s", "startedAtMs": 1000,
+             "item": {"type": "contextCompaction", "id": "c"}}
+    finish = {"turnId": turn, "threadId": thread, "completedAtMs": clock,
+              "item": {"type": "contextCompaction", "id": iid}}
+    begin, end = _feed(tr, [{"method": "item/started", "params": start},
+                            {"method": "item/completed", "params": finish}])
+    assert begin.summary is None and begin.duration_ms is None
+    assert end.duration_ms == expected and end.summary == "手动压缩"
+    finish["item"]["status"] = "failed"
+    failed, = tr.feed({"method": "item/completed", "params": finish})
+    assert failed.status == "failed" and failed.summary is None and failed.duration_ms is None
+
+
+@pytest.mark.parametrize(("response", "after", "expected"), [
+    ("response", 97261, "输入 243,583 → 压缩后约 97,261 tokens"),
+    ("other", 97261, "压缩后约 97,261 tokens"),
+    ("response", None, None),
+])
+def test_codex_history_compaction_binds_request_and_reset_without_private_content(
+    tmp_path, response, after, expected,
+):
+    rows = [
+        ("event_msg", {"type": "task_started", "turn_id": "turn"}),
+        ("event_msg", {"type": "user_message", "message": "go", "turn_id": "turn"}),
+        ("compacted", {"compaction_response_id": "response", "message": "private",
+                       "replacement_history": [{"text": "private"}],
+                       "latest_token_usage_record": {"turn_id": "turn", "response_id": response,
+                                                     "usage": {"input_tokens": 243583, "output_tokens": 4919}}}),
+        ("world_state", {}),
+        ("turn_context", {"turn_id": "turn"}),
+        ("event_msg", {"type": "thread_settings_applied"}),
+        ("event_msg", {"type": "token_count", "info": {"last_token_usage": {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": after,
+        }}}),
+        ("event_msg", {"type": "item_completed", "turn_id": "turn",
+                       "started_at_ms": 1000, "completed_at_ms": 71865,
+                       "item": {"type": "ContextCompaction", "id": "compact"}}),
+        ("event_msg", {"type": "item_completed", "turn_id": "turn",
+                       "item": {"type": "ContextCompaction", "id": "another"}}),
+        ("event_msg", {"type": "task_complete", "turn_id": "turn"}),
+    ]
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("".join(json.dumps({"type": t, "payload": p}) + "\n" for t, p in rows))
+    events, _ = codex_translate_history(str(rollout), 8000)
+    assert [(e.item_id, e.summary) for e in events if isinstance(e, ProcessEvent)] == [
+        ("compact", expected), ("another", None)]
+    assert [e.duration_ms for e in events if isinstance(e, ProcessEvent)] == [70865, None]
+    assert "private" not in repr(events)
+
+
+def test_codex_rollout_compaction_only_marks_proven_work_as_automatic(tmp_path):
+    rows = [
+        {"type": "task_started", "turn_id": "t"},
+        {"type": "user_message", "message": "go", "turn_id": "t"},
+        {"type": "item_completed", "turn_id": "t", "item": {"type": "CommandExecution", "id": "tool"}},
+        {"type": "item_completed", "turn_id": "t", "item": {"type": "ContextCompaction", "id": "c"}},
+        {"type": "item_completed", "turn_id": "t", "item": {
+            "type": "ContextCompaction", "id": "failed", "status": "Failed"}},
+        {"type": "task_complete", "turn_id": "t"},
+    ]
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("".join(json.dumps({"type": "event_msg", "payload": p}) + "\n" for p in rows))
+    events, _ = codex_translate_history(str(path), 8000)
+    assert [(e.status, e.summary) for e in events if isinstance(e, ProcessEvent) and e.kind == "compaction"] == [
+        ("succeeded", "自动压缩"), ("failed", None)]
+
+
 def test_codex_history_plan_only_turn_has_final_answer(tmp_path):
     rollout = tmp_path / "rollout-plan-only.jsonl"
     rows = [

@@ -49,7 +49,7 @@ import {
 } from "./runtime-drain";
 import {
   historyContainsTurn, installAuthoritativeTurnDetailPage,
-  mergeAuthoritativeTurnDetail, mergeDetailWithLiveTail, mergeInitialHistory,
+  mergeAuthoritativeTurnDetail, mergeCompactionSummary, mergeDetailWithLiveTail, mergeInitialHistory,
   reconcileCodexModerationReplay, reconcileCodexToolReplay, restoreCodexReplayCache,
   reconcileSteeredToolReplay, revalidateClosedDetail,
   restoreCachedTurnDetails, restoreClaudeHeadOwner, restoreObservedLiveTurnDetails,
@@ -93,7 +93,7 @@ import { bumpSessionActivity, setSessionPinned } from "./session-order";
 import { normalizeSessionList } from "./session-list";
 import { BTW_SPEED_NOTICE_ID } from "./notice-presentation";
 import {
-  CODEX_SPEED_PROBLEMS, codexTransportInterruption, engineSetupProblem,
+  CODEX_READ_NOTICE_ID, CODEX_READ_PROBLEM, CODEX_SPEED_PROBLEMS, codexTransportInterruption, engineSetupProblem,
   presentCommandProblem, presentTurnProblem,
 } from "./problem-presentation";
 import { isUpdateMaintenance, UPDATE_MAINTENANCE_MESSAGE } from "./update-maintenance.ts";
@@ -2444,6 +2444,9 @@ function applyCompletionProjection(
   if (!runtime.completion
       || incoming.revision > runtime.completion.revision) {
     runtime.completion = incoming;
+    if (!incoming.unread) {
+      runtime.notices = runtime.notices.filter(notice => notice.notice_id !== CODEX_READ_NOTICE_ID);
+    }
     return;
   }
   if (incoming.revision === runtime.completion.revision
@@ -6661,6 +6664,17 @@ function reduceEvent(
       }
       if (!e.msg_id) {
         const problem = presentCommandProblem(e);
+        // Read receipts are automatic, scoped to one session, and recoverable
+        // via the next authoritative read projection (including older wrappers).
+        if (e.sid && problem === CODEX_READ_PROBLEM) {
+          return patch(state, e.sid, rt => {
+            if (rt.completion?.unread === false) return;
+            rt.notices = mergeNotices(rt.notices, [{
+              v: e.v, ts: e.ts, type: "notice", sid: e.sid, notice_id: CODEX_READ_NOTICE_ID,
+              severity: "warning", category: "runtime", title: "已读未同步", message: problem,
+            }]);
+          });
+        }
         // Centered side chats cover the main header. Keep a rejection in
         // its own fork, until dismissed or superseded by a native tier.
         const title = CODEX_SPEED_PROBLEMS.get(problem);
@@ -7253,13 +7267,17 @@ function reduceEvent(
             parent_id: e.parent_id, title: e.title, done: false };
           appendLiveBlock(owner, block);
         }
+        const enrichCompaction = e.kind === "compaction" && e.status === "succeeded"
+          && block.processKind === "compaction" && block.status === "succeeded"
+          && block.turn_id === e.turn_id;
         block.processKind = e.kind;
         block.phase = e.phase;
         block.status = e.status;
         block.turn_id = e.turn_id ?? block.turn_id;
         block.parent_id = e.parent_id ?? block.parent_id;
         block.title = e.title || block.title;
-        if (e.summary != null) block.summary = e.summary;
+        if (e.summary != null) block.summary = enrichCompaction
+          ? mergeCompactionSummary(block.summary, e.summary) : e.summary;
         if (e.detail != null) block.detail = e.detail;
         if (e.input != null && !compactStart) block.input = e.input;
         if (e.output != null) block.output = e.output;

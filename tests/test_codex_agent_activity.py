@@ -36,6 +36,75 @@ def append(path, *rows):
             stream.write(json.dumps({"type": typ, "payload": payload}) + "\n")
 
 
+@pytest.mark.parametrize("evidence", ["item_completed", "token_usage_record"])
+def test_child_first_turn_straddles_settings_boundary(tmp_path, evidence):
+    from cc_remote.wrapper.codex_agents import load_detail
+    from tests.test_codex_agents import answer
+
+    catalog(tmp_path, "parent")
+    key = "codex-agent:child"
+    child = catalog(tmp_path, "child", "parent", rows=[
+        task("copied"), answer("parent-only"), terminal("copied"),
+        task("own"), ("turn_context", {"turn_id": "own", "model": "actual", "effort": "xhigh"}),
+        boundary("child"),
+    ])
+    reader = CodexAgentActivity()
+    # If the inherited turn is still open at the boundary, wait for proof.
+    assert not reader.settings(tmp_path, "parent", [key])
+    assert load_detail(tmp_path, "parent", key, 8000)[:2] == ([], "pending")
+    append(child, ("event_msg", {"type": "item_started", "thread_id": "child", "turn_id": "other"}))
+    assert not reader.settings(tmp_path, "parent", [key])
+    append(child, ("event_msg" if evidence == "item_completed" else evidence,
+                   {"type": evidence, "thread_id": "child", "turn_id": "own"}),
+           answer("own-answer"), terminal("copied"))
+    for scan in (reader, CodexAgentActivity()):
+        assert scan.settings(tmp_path, "parent", [key])[key].model_dump() == {
+            "model": "actual", "effort": "xhigh"}
+        assert scan.read(tmp_path, {"parent"})["parent"][0].status == "running"
+    rows, status, *_ = load_detail(tmp_path, "parent", key, 8000)
+    assert status == "running" and "own-answer" in json.dumps(rows)
+    assert "parent-only" not in json.dumps(rows)
+    append(child, terminal("own"))
+    assert reader.read(tmp_path, {"parent"}) == {"parent": []}
+    assert load_detail(tmp_path, "parent", key, 8000)[1] == "succeeded"
+
+
+def test_boundary_does_not_adopt_an_unproven_or_conflicting_parent_task(tmp_path):
+    from cc_remote.wrapper.codex_agents import load_detail
+    from tests.test_codex_agents import answer
+
+    catalog(tmp_path, "parent")  # The copied task was rolled back in its parent.
+    child = catalog(tmp_path, "child", "parent", rows=[
+        task("copied"), ("turn_context", {"turn_id": "copied", "model": "private"}),
+        answer("parent-only"), boundary("child"),
+        ("event_msg", {"type": "item_completed", "thread_id": "parent", "turn_id": "copied"}),
+        ("event_msg", {"type": "item_completed", "thread_id": "child", "turn_id": "copied"}),
+    ])
+    key = "codex-agent:child"
+    reader = CodexAgentActivity()
+    assert not reader.settings(tmp_path, "parent", [key])
+    assert load_detail(tmp_path, "parent", key, 8000)[:2] == ([], "pending")
+    append(child, task("new"), answer("own-answer"), ("event_msg", {"type": "token_count"}))
+    rows, status, *_ = load_detail(tmp_path, "parent", key, 8000)
+    assert status == "running" and "own-answer" in json.dumps(rows)
+    assert "parent-only" not in json.dumps(rows)
+
+
+def test_child_applied_settings_before_first_event_do_not_expose_parent_context(tmp_path):
+    catalog(tmp_path, "parent")
+    key = "codex-agent:child"
+    path = catalog(tmp_path, "child", "parent", rows=[
+        task("candidate"), ("turn_context", {"turn_id": "candidate", "model": "parent-only"}),
+        ("event_msg", {"type": "thread_settings_applied", "thread_id": "child",
+                       "thread_settings": {"model": "child-model", "reasoning_effort": "high"}}),
+    ])
+    reader = CodexAgentActivity()
+    assert reader.settings(tmp_path, "parent", [key])[key].model_dump() == {
+        "model": "child-model", "effort": "high"}
+    append(path, task("next"))
+    assert not reader.settings(tmp_path, "parent", [key])
+
+
 def compress_catalog(home, sid, path):
     from cc_remote.wrapper.rollout_io import zstd
     target = home / "archived_sessions" / f"{sid}.jsonl.zst"
@@ -476,3 +545,67 @@ async def test_partial_refresh_retains_other_resident_agent_until_its_terminal(t
     reader = machine._codex_agent_activity[tmp_path]
     assert second not in reader._previous
     assert "second-child" not in reader._cursors
+
+
+@pytest.mark.asyncio
+async def test_unopened_agent_skips_tool_bodies_and_defers_idle_scans(tmp_path, monkeypatch):
+    from cc_remote.wrapper import codex_agent_activity as activity
+    from cc_remote.wrapper.history_scheduler import HistoryReadDeferred
+    parent = str(uuid4())
+    child = catalog(tmp_path, "child", parent, rows=[boundary("child"), task("turn"),
+        ("response_item", {"type": "function_call_output", "output": "IGNORE" * 10000})])
+    # Recent rollouts put an ordinal between the timestamp and the outer type.
+    with child.open("a") as stream:
+        stream.write(json.dumps({"timestamp": "2026-01-01T00:00:00.000Z", "ordinal": 10,
+                                 "type": "response_item", "payload": {"output": "IGNORE"},
+                                 "metadata": {}}) + "\n")
+    append(child, terminal("turn"))
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx(parent, parent)
+    ctx.engine = "codex"
+    ctx.state = "idle"
+    machine.sessions[ctx.key] = ctx
+    monkeypatch.setattr(machine, "_codex_profile_for_ctx", lambda _: SimpleNamespace(home=tmp_path))
+    loads, catalog_read = json.loads, activity._catalog
+    scans = []
+
+    def guarded(line, *args, **kwargs):
+        if isinstance(line, bytes):
+            assert b"IGNORE" not in line
+        return loads(line, *args, **kwargs)
+
+    def record(home, parents):
+        scans.append(parents)
+        return catalog_read(home, parents)
+
+    monkeypatch.setattr(activity.json, "loads", guarded)
+    monkeypatch.setattr(activity, "_catalog", record)
+    await machine._refresh_codex_background_processes()
+    await machine._refresh_codex_background_processes(periodic=True)
+    assert len(scans) == 1 and not ctx.codex_background_processes
+    assert machine._history_scheduler.snapshot()["codex_reads"] == 1
+    append(child, task("next"))
+    ctx.state = "running"
+    await machine._refresh_codex_background_processes(periodic=True)
+    assert len(scans) == 2 and "codex-agent:child" in ctx.codex_background_processes
+
+    async def saturated(*args, **kwargs):
+        assert kwargs == {"background": True, "wait": False}
+        raise HistoryReadDeferred
+
+    monkeypatch.setattr(machine._history_scheduler, "run", saturated)
+    await machine._refresh_codex_background_processes()
+    assert "codex-agent:child" in ctx.codex_background_processes
+
+
+def test_snapshot_reports_progress_before_unlocking(tmp_path, monkeypatch):
+    from cc_remote.wrapper import codex_agent_activity as module
+    catalog(tmp_path, "parent")
+    catalog(tmp_path, "child", "parent", rows=[boundary("child"), task("own"), terminal("own")])
+    reader = CodexAgentActivity()
+    monkeypatch.setattr(module, "_READ_BUDGET", 1)
+    partial = reader.read_with_progress(tmp_path, {"parent"})
+    monkeypatch.setattr(module, "_READ_BUDGET", 1024 * 1024)
+    complete = reader.read_with_progress(tmp_path, {"parent"})
+    assert partial == ({"parent": []}, False)
+    assert complete == ({"parent": []}, True)

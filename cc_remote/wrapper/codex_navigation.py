@@ -236,6 +236,14 @@ def read_codex_navigation(
                     receipt = parse_task_receipt(item)
                     if receipt is None:
                         continue
+                    if "_task_origin" not in native:
+                        # The lightweight SELECT deliberately drops most tools.
+                        # Check the actual opener, without reading tool bodies.
+                        first = conn.execute(
+                            "SELECT item_id FROM thread_items WHERE thread_id=? AND turn_id=? "
+                            "ORDER BY rollout_ordinal LIMIT 1", (native_id, tid),
+                        ).fetchone()
+                        native["_task_origin"] = "callback" if first[0] == iid else "in_turn"
                     title, _ = bounded_text(receipt.get("title"), 120)
                     # Keep the native boundary and its label without retaining
                     # a session's worth of command output in the archive reader.

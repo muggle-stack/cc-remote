@@ -116,7 +116,10 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v71 uses the complete queued task text for matching, including elided fragments.
 # v72 keeps the original position of byte-identical UUID replays.
 # v73 restores session message receipts in summaries and Codex rollout details.
-_SCHEMA_VERSION = 73
+# v73 binds Codex task receipts to the native turn opener.
+# v74 retains native compaction clocks and the verified Codex request input.
+# v75 keeps task receipts on a Goal reply across native continuations.
+_SCHEMA_VERSION = 75
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -893,13 +896,16 @@ def materialize_history_turns(
                     and isinstance(event.get("item_id"), str)):
                 # This compact boundary is narrative, not a heavy tool body.
                 # Retain it alongside the answer, even before detail is opened.
+                inputs = event.get("input") or {}
+                origin = inputs.get("task_origin")
                 task_receipts[event["item_id"]] = {
                     "kind": "process", "item_id": event["item_id"],
                     "processKind": event.get("kind"), "phase": "end", "done": True,
                     "turn_id": event.get("turn_id"),
                     "status": event.get("status") or "unknown",
                     "server": event.get("server"), "tool": event.get("tool"),
-                    "input": {"agent_run_id": (event.get("input") or {}).get("agent_run_id")},
+                    "input": ({"task_origin": origin} if origin in ("in_turn", "callback")
+                              else {"agent_run_id": inputs.get("agent_run_id")}),
                     "title": short(event.get("title")) or "后台任务",
                     "summary": short(event.get("summary")),
                     "startedTs": _event_ms(event.get("ts")),
@@ -2131,6 +2137,20 @@ class HistoryIndexStore:
                 connection.execute(
                     "DELETE FROM codex_history_readouts WHERE kind='history-head-v2' AND instr(payload, ?)",
                     (receipt,),
+                )
+            if 0 < current < 75:
+                for table in ("history_pages", "history_turn_details"):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE engine IN ('codex', 'dsh') AND "
+                        "((? AND (instr(payload_json, ?) OR instr(payload_json, ?))) OR "
+                        "(engine='codex' AND instr(payload_json, ?)))",
+                        (current < 74, b'"kind":"compaction"', b'"processKind":"compaction"', b'"tool":"task_result"'),
+                    )
+                # Navigation is compressed, but unrelated JSON heads can stay.
+                connection.execute(
+                    "DELETE FROM codex_history_readouts WHERE kind='navigation-v5' OR "
+                    "(kind='history-head-v2' AND instr(payload, ?))",
+                    (b'"tool":"task_result"',),
                 )
             if current != _SCHEMA_VERSION:
                 if current < 69:

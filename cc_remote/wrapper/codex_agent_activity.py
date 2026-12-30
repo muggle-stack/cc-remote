@@ -16,9 +16,7 @@ import stat
 import threading
 
 from cc_remote.protocol import AgentRuntimeSettings, BackgroundProcessItem, MAX_BACKGROUND_PROCESS_ITEMS
-from cc_remote.wrapper.agent_settings import observed
-from cc_remote.wrapper.codex_agents import _ID, _parent, _source
-from cc_remote.wrapper.codex_external import parse_turn_markers
+from cc_remote.wrapper.codex_agents import AgentTurn, _ID, _MAX_TURNS, _RESPONSE_ITEM, _parent, _source
 from cc_remote.wrapper.codex_sessions import _state_db_path, MAX_META_RECORD_BYTES
 from cc_remote.wrapper.rollout_io import is_compressed_rollout, rollout_open, rollout_fstat
 
@@ -26,7 +24,6 @@ _MAX_CHILDREN = 512  # Per resident parent, including completed native catalog r
 _MAX_COLD_CURSORS = 128  # Two batches of 32 children and their immediate parents.
 _MAX_RECORD = 16 * 1024 * 1024
 _READ_BUDGET = 32 * 1024 * 1024
-_MAX_TURNS = 4096
 
 
 def _catalog(home: Path, parents: set[str]) -> dict[str, tuple[str, str]]:
@@ -81,11 +78,7 @@ class _Cursor:
     offset: int = 0
     size: int = 0
     revision: tuple[int, int] = (0, 0)
-    boundary: bool = False
-    turn_id: str | None = None
-    status: str = "pending"
-    settings: AgentRuntimeSettings | None = None
-    turn_owner: str | None = None
+    task: AgentTurn = field(default_factory=AgentTurn)
     turns: set[str] = field(default_factory=set)
     title: str = "协作代理"
     complete: bool = False
@@ -163,40 +156,17 @@ class CodexAgentActivity:
                 if not line.endswith(b"\n"):
                     break  # Retry the same offset after the native writer flushes.
                 budget[0] -= len(line)
+                cursor.offset = stream.tell()
+                if _RESPONSE_ITEM.match(line):
+                    continue
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("invalid native agent record")
                 payload = row.get("payload")
-                if row.get("type") == "event_msg" and isinstance(payload, dict):
-                    if payload.get("type") == "thread_settings_applied" and payload.get("thread_id") == sid:
-                        # Drop all copied parent lifecycle, including an open turn.
-                        if not cursor.boundary:
-                            cursor.turn_id, cursor.status = None, "pending"
-                            cursor.boundary = True
-                            cursor.settings = None
-                            cursor.turn_owner = None
-                    markers = parse_turn_markers(line)
-                    for kind, turn in markers.ordered:
-                        if kind == "task_started":
-                            cursor.turns.add(turn)
-                            if len(cursor.turns) > _MAX_TURNS:
-                                raise ValueError("native agent turn limit exceeded")
-                            cursor.turn_id, cursor.status = turn, "running"
-                            cursor.settings = None
-                            cursor.turn_owner = None
-                        elif turn == cursor.turn_id:
-                            # An unrelated/stale terminal cannot finish this turn.
-                            cursor.status = "terminal"
-                    # Some rollouts have no thread_settings_applied. Native
-                    # item events still bind the exact turn to its own thread.
-                    if (payload.get("type") in {"item_started", "item_completed"}
-                            and cursor.turn_id and payload.get("turn_id") == cursor.turn_id
-                            and isinstance(owner := payload.get("thread_id"), str)):
-                        cursor.turn_owner = sid if owner == sid and cursor.turn_owner in (None, sid) else ""
-                elif (row.get("type") == "turn_context" and isinstance(payload, dict)
-                      and cursor.turn_id and payload.get("turn_id") == cursor.turn_id):
-                    cursor.settings = observed(payload.get("model"), payload.get("effort"))
-                cursor.offset = stream.tell()
+                if isinstance(payload, dict) and cursor.task.observe(sid, row.get("type"), payload):
+                    cursor.turns.add(cursor.task.turn_id)
+                    if len(cursor.turns) > _MAX_TURNS:
+                        raise ValueError("native agent turn limit exceeded")
             stream.seek(max(0, cursor.offset - 256))
             cursor.anchor = stream.read(min(256, cursor.offset))
             cursor.size = info.st_size
@@ -250,18 +220,21 @@ class CodexAgentActivity:
                     if ancestor != root:
                         continue
                     cursor = read_page(run_id, sid, path, parent, budget)
-                    if cursor is None or cursor.settings is None:
+                    if cursor is None:
                         continue
-                    if cursor.turn_owner is not None and cursor.turn_owner != sid:
+                    task = cursor.task
+                    if not task.eligible or task.settings is None:
+                        if task.applied is not None:
+                            result[run_id] = task.applied
                         continue
-                    if not cursor.boundary and not cursor.turn_owner:
+                    if not task.boundary and not task.owned:
                         # Legacy recordings have no reliable cut unless the
                         # immediate parent's own turn ids can be excluded.
                         parent_path, _ = _source(home, parent)
                         actual_parent = read_page(run_id, parent, parent_path, None, budget)
-                        if actual_parent is None or cursor.turn_id in actual_parent.turns:
+                        if actual_parent is None or task.turn_id in actual_parent.turns:
                             continue
-                    result[run_id] = cursor.settings
+                    result[run_id] = task.settings
                 except (OSError, ValueError, TypeError, RecursionError):
                     continue
                 finally:
@@ -269,9 +242,16 @@ class CodexAgentActivity:
         return result
 
     def read(self, home: Path, parents: set[str]) -> dict[str, list[BackgroundProcessItem]]:
-        # asyncio cancellation does not stop an in-flight to_thread reader.
+        return self.read_with_progress(home, parents)[0]
+
+    def read_with_progress(
+        self, home: Path, parents: set[str],
+    ) -> tuple[dict[str, list[BackgroundProcessItem]], bool]:
+        # A settings reader can start as soon as this worker releases its slot.
+        # Publish both values from the same scan, without locking the event loop.
         with self._lock:
-            return self._snapshot(home, parents)
+            agents = self._snapshot(home, parents)
+            return agents, all(cursor.complete for cursor in self._cursors.values())
 
     def _snapshot(self, home, parents):
         parents = {sid for sid in parents if _ID.fullmatch(sid)}
@@ -300,8 +280,10 @@ class CodexAgentActivity:
                 title = cursor.title
                 scan_pending = not cursor.complete
                 if cursor.complete:
-                    if cursor.boundary:
-                        status = cursor.status
+                    if not cursor.task.eligible:
+                        status = "pending"
+                    elif cursor.task.boundary or cursor.task.owned:
+                        status = cursor.task.status
                     else:
                         # Older native agents may omit the explicit fork boundary.
                         # Exclude copied parent turns using the same account's source.
@@ -311,8 +293,8 @@ class CodexAgentActivity:
                             keep.add(parent)
                             ancestor = self._read(home, parent, parent_path, None, budget)
                             scan_pending = not ancestor.complete
-                            if ancestor.complete and cursor.turn_id not in ancestor.turns:
-                                status = cursor.status
+                            if ancestor.complete and cursor.task.turn_id not in ancestor.turns:
+                                status = cursor.task.status
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 # Keep other agents/tasks live when one rollout is being rewritten.
                 self._cursors.pop(sid, None)
@@ -321,7 +303,7 @@ class CodexAgentActivity:
                     # months. A stale row alone cannot introduce a live task.
                     # Previously observed activity still remains unknown below.
                     continue
-            if status == "terminal":
+            if status in {"succeeded", "failed", "interrupted"}:
                 continue
             if scan_pending and old is None:
                 # A budget-limited cold scan is not evidence of a new task.

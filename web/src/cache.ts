@@ -1,4 +1,5 @@
 import { WEB_BUILD } from "./web-build.ts";
+import { taskOrigin } from "./agent-returns.ts";
 // IndexedDB cache: per-session turns + lastSeq.
 //
 // Opening the app restores history instantly from local storage and asks the
@@ -334,10 +335,12 @@ function projectTurnSkeletonForCache(turn: Turn): Turn {
         done: block.done,
       };
     }
+    const origin = taskOrigin(block);
     return {
       kind: "process",
       item_id: clipCacheString(block.item_id, 1024) ?? "",
       processKind: block.processKind,
+      input: origin ? { task_origin: origin } : undefined,
       phase: block.phase,
       status: block.status,
       turn_id: clipCacheString(block.turn_id, 1024),

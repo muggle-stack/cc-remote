@@ -30,6 +30,35 @@ def _page(label: str, *, more: bool = False) -> MaterializedHistoryPage:
     )
 
 
+@pytest.mark.parametrize("version", [72, 73, 74])
+def test_compaction_and_task_migration_only_rebuilds_affected_records(tmp_path, version):
+    path = tmp_path / "native.jsonl"
+    path.write_text("{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    cases = [("codex", "task_result", True), ("codex", "compaction", version < 74),
+             ("dsh", "compaction", version < 74), ("claude", "compaction", False), ("codex", "tool", version < 73)]
+    for engine, label, _ in cases:
+        events = ({"type": "user_msg", "msg_id": label, "prompt": "compaction"},
+                  {"type": "process", "item_id": "c", "kind": "task" if label == "task_result" else label,
+                   "server": "cc_remote_tasks", "tool": label, "phase": "end", "status": "succeeded",
+                   "title": "压缩上下文"})
+        page = MaterializedHistoryPage(events, False, label, label, materialize_history_turns(events))
+        assert store.put_page(label, engine, source, before=None, limit=4, page=page)
+    store.put_codex_readout("goal", "history-head-v2", "stamp", b'{"tool":"task_result"}')
+    store.put_codex_readout("other", "history-head-v2", "stamp", b'{"tool":"task_status"}')
+    store.put_codex_readout("goal", "navigation-v5", "stamp", b"compressed")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(f"PRAGMA user_version={version}")
+    migrated = HistoryIndexStore(tmp_path / "state")
+    assert not migrated.has_codex_readout("goal", "history-head-v2")
+    assert not migrated.has_codex_readout("goal", "navigation-v5")
+    assert migrated.has_codex_readout("other", "history-head-v2")
+    for engine, label, rebuild in cases:
+        assert (migrated.get_page(label, engine, source, before=None, limit=4) is None) == rebuild
+        assert (migrated.get_turn_detail(label, engine, source, label) is None) == rebuild
+
+
 def test_codex_question_receipts_match_ids_and_exclude_private_calls():
     call = {"type": "tool_use", "category": "tool", "tool": "request_user_input",
             "tool_use_id": "ask", "message_id": "a", "input": {"questions": [

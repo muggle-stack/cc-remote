@@ -230,6 +230,7 @@ from cc_remote.wrapper.claude_rate_limits import (
     read_cached_claude_plan,
 )
 from cc_remote.wrapper.claude_usage import ClaudeUsageError, ClaudeUsageReader
+from cc_remote.wrapper.codex_agent_index import AgentIndexCache
 from cc_remote.wrapper.codex_controls import (
     CODEX_WEB_SEARCH_MODES,
     CodexControls,
@@ -353,7 +354,7 @@ from cc_remote.wrapper.codex_permissions import codex_permission_profiles
 from cc_remote.wrapper.codex_delegation import is_codex_delegation_output
 from cc_remote.wrapper.codex_tasks import TASK_ITEM_PREFIX
 from cc_remote.wrapper.codex_stream import (
-    CodexHistoryImageView, CodexHistoryNativeWitness,
+    CodexCompactionReading, CodexHistoryImageView, CodexHistoryNativeWitness,
     CodexHistoryProcessPageWitness, CodexLiveUserMessage,
     CodexStreamTranslator,
     MIN_PROCESS_DURATION_MS,
@@ -361,7 +362,7 @@ from cc_remote.wrapper.codex_stream import (
     codex_cold_turn_start,
     codex_live_user_message,
     codex_rollout_task_bindings,
-    codex_history_image_views, codex_session_id, is_turn_terminal,
+    codex_history_image_views, codex_session_id, is_turn_terminal, recent_codex_compaction,
     codex_generated_image_ref,
     codex_history_boundary_process_start, codex_history_boundary_user,
     codex_history_turn_user,
@@ -885,12 +886,20 @@ def _turn_detail_page(
     bind_source_turn: bool = False,
     include_source_order: bool = False,
     earliest: bool = False,
+    agent: bool = False,
 ) -> tuple[list[dict], bool, str | None, bool, str | None]:
     """Select a source-ordered, block-complete detail window."""
+    def identity(row):
+        # DSH shows the conversation inside the agent panel. A prompt belongs
+        # to one page only, unlike the repeated envelope of a main turn.
+        if agent and row.get("type") in {"user_msg", "turn_steered"}:
+            return "prompt:" + row["msg_id"]
+        return _turn_detail_event_group(row)
+
     grouped_rows: dict[str, list[dict]] = {}
     source_order: dict[str, int] = {}
     for row in rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         if group is not None:
             grouped_rows.setdefault(group, []).append(row)
             if include_source_order:
@@ -929,14 +938,16 @@ def _turn_detail_page(
                 "autonomous": True,
             })
     for row in rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         if group is None:
-            source_rows.append(row)
+            if not agent:
+                source_rows.append(row)
         elif group not in emitted_groups:
             emitted_groups.add(group)
             source_rows.extend(coalesced_groups[group])
+    tool_steps: dict[str, int] = {}
     for row in source_rows:
-        group = _turn_detail_event_group(row)
+        group = identity(row)
         event_groups.append(group)
         wire_row = {
             **row,
@@ -946,6 +957,11 @@ def _turn_detail_page(
             **({"images": None} if row.get("type") == "user_msg"
                and row.get("images") else {}),
         }
+        if agent and group:
+            if group.startswith("prompt:"):
+                tool_steps.clear()
+            elif row["type"] == "tool_use":
+                wire_row["agent_step"] = tool_steps.setdefault(group, len(tool_steps) + 1)
         if group in source_order:
             wire_row["source_order"] = source_order[group]
         wire_rows.append(wire_row)
@@ -960,22 +976,27 @@ def _turn_detail_page(
             seen.add(group)
             ordered_groups.append(group)
 
-    total = len(ordered_groups)
-    requested_end: int | None = None
-    if before is not None:
-        if not before.isascii() or not before.isdigit():
-            raise ValueError("invalid turn detail cursor")
-        requested_end = int(before)
-        if requested_end < 0 or requested_end > total:
-            raise ValueError("turn detail cursor is out of range")
+    boundaries = _detail_boundaries(
+        [group_bytes[group] for group in ordered_groups], limit, max_bytes, envelope_bytes)
+    start, end, newer_cursor = _detail_bounds(boundaries, before, earliest=earliest)
+    selected = set(ordered_groups[start:end])
+    page = [
+        dict(row) for row, group in zip(wire_rows, event_groups)
+        if group is None or group in selected
+    ]
+    return page, start > 0, str(start) if start else None, newer_cursor is not None, newer_cursor
+
+
+def _detail_boundaries(sizes, limit, max_bytes, envelope_bytes=0):
+    """One canonical chain for both in-memory and indexed display groups."""
+    total = len(sizes)
     page_limit = max(1, limit)
 
     def page_start(end: int) -> int:
         start = end
         page_bytes = envelope_bytes
         while start > 0 and end - start < page_limit:
-            candidate = ordered_groups[start - 1]
-            candidate_bytes = group_bytes.get(candidate, 0)
+            candidate_bytes = sizes[start - 1]
             if (max_bytes is not None and start < end
                     and page_bytes + candidate_bytes > max_bytes):
                 break
@@ -990,6 +1011,18 @@ def _turn_detail_page(
     boundaries = [total]
     while boundaries[-1] > 0:
         boundaries.append(page_start(boundaries[-1]))
+    return boundaries
+
+
+def _detail_bounds(boundaries, before, *, earliest=False):
+    total = boundaries[0]
+    requested_end: int | None = None
+    if before is not None:
+        if not before.isascii() or not before.isdigit():
+            raise ValueError("invalid turn detail cursor")
+        requested_end = int(before)
+        if requested_end < 0 or requested_end > total:
+            raise ValueError("turn detail cursor is out of range")
     end = total if requested_end is None else requested_end
     if earliest and len(boundaries) > 1:
         end = boundaries[-2]
@@ -1002,18 +1035,7 @@ def _turn_detail_page(
         if boundary_index + 1 < len(boundaries)
         else end
     )
-    selected = set(ordered_groups[start:end])
-    page = [
-        dict(row) for row, group in zip(wire_rows, event_groups)
-        if group is None or group in selected
-    ]
-    has_more = start > 0
-    oldest_cursor = str(start) if has_more else None
-    has_newer = boundary_index > 0
-    newer_cursor = (
-        str(boundaries[boundary_index - 1]) if has_newer else None
-    )
-    return page, has_more, oldest_cursor, has_newer, newer_cursor
+    return start, end, str(boundaries[boundary_index - 1]) if boundary_index else None
 
 
 _TURN_DETAIL_SNAPSHOT_CURSOR_PREFIX = "td1"
@@ -1788,7 +1810,12 @@ def _apply_codex_process_witness(
         # compact receipt before its own answer without fetching heavy detail.
         blocks = turn.get("blocks", [])
         for _offset, anchor, receipt in process.task_receipts:
-            if len(blocks) >= 32 or any(block.get("item_id") == receipt["item_id"] for block in blocks):
+            existing = next((block for block in blocks if block.get("item_id") == receipt["item_id"]), None)
+            if existing is not None:
+                if receipt.get("input") and existing.get("tool") == "task_result":
+                    existing["input"] = {**(existing.get("input") or {}), **receipt["input"]}
+                continue
+            if len(blocks) >= 32:
                 continue
             position = next((index for index, block in enumerate(blocks)
                              if block.get("message_id") == anchor), None) if anchor else len(blocks)
@@ -2454,6 +2481,7 @@ class WrapperMachine:
             tuple[
                 HistorySourceFingerprint,
                 tuple[CodexHistoryImageView, ...],
+                dict[str, CodexCompactionReading],
             ],
         ] = OrderedDict()
         # Goal metadata may be appended just after an official summary page is
@@ -2504,6 +2532,7 @@ class WrapperMachine:
         self._codex_task_read_errors: set[Path] = set()
         self._codex_agent_read_errors: set[Path] = set()
         self._codex_agent_activity: dict[Path, object] = {}
+        self._codex_agent_idle: dict[Path, tuple[set[str], float]] = {}
         self._codex_probe_warned = False
         self._codex_tui_log_trackers = {
             profile.id: CodexTuiLogTracker(
@@ -2573,6 +2602,7 @@ class WrapperMachine:
         ] = {}
         self._resource_counts = Counter()
         self._history_scheduler = HistoryScheduler()
+        self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
         self._history_refresh_tasks: dict[
             tuple[str, str, int, str], asyncio.Task
@@ -7274,7 +7304,7 @@ class WrapperMachine:
         return True
 
     async def _refresh_codex_background_processes(
-        self, contexts: list[SessionContext] | None = None,
+        self, contexts: list[SessionContext] | None = None, *, periodic: bool = False,
     ) -> None:
         """Project detached task state without querying or waking an engine."""
         from cc_remote.wrapper.codex_tasks import read_task_activity
@@ -7310,8 +7340,20 @@ class WrapperMachine:
                     reader = self._codex_agent_activity.setdefault(home, CodexAgentActivity())
                     # The reader replaces an account-wide cache. Focus/BTW
                     # limits publication, not the resident set retained there.
-                    agents = await asyncio.to_thread(
-                        reader.read, home, {sid for _, sid in account_residents})
+                    parents = {sid for _, sid in account_residents}
+                    idle, until = self._codex_agent_idle.get(home, (set(), 0.0))
+                    if not periodic or parents != idle or time.monotonic() >= until or any(
+                            ctx.state == "running" for ctx, _ in account_residents):
+                        agents, caught_up = await self._history_scheduler.run(
+                            "codex", f"agent-activity:{home}",
+                            lambda: asyncio.to_thread(reader.read_with_progress, home, parents),
+                            background=True, wait=False)
+                        if caught_up and not any(agents.values()):
+                            self._codex_agent_idle[home] = (parents, time.monotonic() + 15)
+                        else:
+                            self._codex_agent_idle.pop(home, None)
+                except HistoryReadBusy:
+                    pass  # Keep the last published membership until the next poll.
                 except Exception as exc:
                     if home not in self._codex_agent_read_errors:
                         log.warning("Codex native agent snapshot unavailable",
@@ -7359,9 +7401,10 @@ class WrapperMachine:
                 await asyncio.wait_for(self._codex_task_refresh_requested.wait(), timeout=1.5)
             except TimeoutError:
                 pass
+            periodic = not self._codex_task_refresh_requested.is_set()
             self._codex_task_refresh_requested.clear()
             try:
-                await self._refresh_codex_background_processes()
+                await self._refresh_codex_background_processes(periodic=periodic)
             except Exception:
                 log.exception("Codex background process refresh failed")
 
@@ -10042,6 +10085,7 @@ class WrapperMachine:
             self._history_refresh_tasks.clear()
             self._history_refresh_dirty.clear()
             await self._history_scheduler.close()
+            self._codex_agent_indexes.close()
             close_history = getattr(self._codex_history, "close", None)
             if callable(close_history):
                 await close_history()
@@ -11465,7 +11509,34 @@ class WrapperMachine:
                     return TurnFileChanges(turn_id=turn_id, changes=summary)
         return None
 
+    async def _complete_codex_compaction(self, ctx: SessionContext, msg: ProcessEvent) -> None:
+        sid = self._ctx_wire_sid(ctx)
+        if not sid or not msg.turn_id:
+            return
+
+        def read():
+            path = self._codex_rollout_for_wire(sid)
+            if path:
+                return recent_codex_compaction(path, self._codex_target(sid)[1], msg.turn_id, msg.item_id)
+
+        # A missing or not-yet-flushed rollout must not stall the live turn.
+        try:
+            async with asyncio.timeout(0.25):
+                reading = await self._history_scheduler.run(
+                    "codex", sid, lambda: asyncio.to_thread(read), background=True, wait=False)
+            if reading and reading.status == "succeeded":
+                msg.summary = reading.summary(msg.summary)
+                if reading.duration_ms is not None:
+                    msg.duration_ms = reading.duration_ms
+        except (HistoryReadBusy, TimeoutError, OSError, ValueError):
+            pass
+        except Exception as exc:
+            log.warning("Codex compaction metadata unavailable", error_type=type(exc).__name__)
+
     async def _emit(self, ctx: SessionContext, msg) -> None:
+        if (isinstance(msg, ProcessEvent) and msg.kind == "compaction" and ctx.engine == "codex"
+                and msg.phase == "end" and msg.status == "succeeded"):
+            await self._complete_codex_compaction(ctx, msg)
         try:
             await self._observe_codex_process_clock(ctx, msg)
         except Exception as exc:
@@ -19184,7 +19255,7 @@ class WrapperMachine:
         *,
         required_image_id: str | None = None,
     ) -> list[dict]:
-        """Add rollout-only image views while preserving official detail."""
+        """Fill image views and same-item compaction usage omitted by official detail."""
         try:
             try:
                 locator = self._codex_history.rollout_fallback(sid, visible_turn_id)
@@ -19221,8 +19292,9 @@ class WrapperMachine:
             cached = self._codex_history_image_views.get(cache_key)
             views: tuple[CodexHistoryImageView, ...] | None = None
             parsed = False
+            compactions: dict[str, CodexCompactionReading] = {}
             if cached is not None:
-                cached_source, cached_views = cached
+                cached_source, cached_views, cached_compactions = cached
                 # Appends can contain a new image in this same active segment.
                 # Source extension is sufficient for existing binary assets,
                 # but not for reusing an exhaustive list of image activities.
@@ -19232,6 +19304,7 @@ class WrapperMachine:
                         history_source_extends, cached_source, source)
                 ):
                     views = cached_views
+                    compactions = cached_compactions
                     self._codex_history_image_views.move_to_end(cache_key)
                 else:
                     self._codex_history_image_views.pop(cache_key, None)
@@ -19241,6 +19314,7 @@ class WrapperMachine:
                     path,
                     native_turn_id,
                     segment_index=segment_index,
+                    compactions=compactions,
                     **image_range,
                 )
                 parsed = True
@@ -19272,15 +19346,25 @@ class WrapperMachine:
                     "full",
                 )
                 if cached_asset is None:
+                    compactions = {}
                     views = await asyncio.to_thread(
                         codex_history_image_views,
                         path,
                         native_turn_id,
                         segment_index=segment_index,
+                        compactions=compactions,
                         **image_range,
                     )
                     parsed = True
             merged = _merge_codex_history_image_views(rows, views)
+            if compactions:
+                for row in merged:
+                    if (row.get("type") == "process" and row.get("kind") == "compaction"
+                            and row.get("turn_id") == native_turn_id and row.get("status") == "succeeded"
+                            and (usage := compactions.get(row.get("item_id"))) and usage.status == "succeeded"):
+                        row["summary"] = usage.summary(row.get("summary"))
+                        if usage.duration_ms is not None:
+                            row["duration_ms"] = usage.duration_ms
             if self._history_index is None:
                 return merged
             views_to_store = list(views)
@@ -19337,6 +19421,7 @@ class WrapperMachine:
                         )
                         for view in views
                     ),
+                    compactions,
                 )
                 self._codex_history_image_views.move_to_end(cache_key)
                 while (
@@ -20136,8 +20221,14 @@ class WrapperMachine:
                     **{f"{engine}_profile_id": profile.id}) is not None
                 if not work and engine == "codex":
                     reader = self._codex_agent_activity.setdefault(profile.home, CodexAgentActivity())
-                    response.items = await asyncio.to_thread(
-                        reader.settings, profile.home, native, cmd.run_ids, scanning=response.scanning)
+                    try:
+                        response.items = await self._history_scheduler.run(
+                            "codex", f"agent-activity:{profile.home}",
+                            lambda: asyncio.to_thread(reader.settings, profile.home, native,
+                                                      cmd.run_ids, scanning=response.scanning),
+                            background=True)
+                    except HistoryReadBusy:
+                        response.scanning = list(cmd.run_ids)
                 elif not work:
                     registry = ctx.claude_agents if ctx else None
                     path = await asyncio.to_thread(
@@ -20255,18 +20346,18 @@ class WrapperMachine:
                         self._work.for_engine("codex").get_by_session,
                         native_sid, codex_profile_id=profile.id) is not None:
                     return await send(error="Work 不提供协作代理详情")
-                rows, status, title, source_revision = await self._history_scheduler.to_thread(
+                window, status, title, source_revision = await self._history_scheduler.to_thread(
                     "codex", sid, load_detail, profile.home, native_sid, cmd.run_id,
-                    self.cfg.tool_result_max)
+                    self.cfg.tool_result_max, getattr(cmd, "detail_revision", None),
+                    cache=self._codex_agent_indexes, before=getattr(cmd, "before", None),
+                    limit=getattr(cmd, "limit", 192),
+                    max_bytes=min(8 * 1024 * 1024,
+                                  max(512 * 1024, self.cfg.ws_max_size_bytes // 2)))
                 if (getattr(cmd, "detail_revision", None)
                         and cmd.detail_revision != source_revision):
                     return await send(error="协作代理详情已更新，请重新打开",
                                       detail_revision=source_revision)
-                page, more, oldest, newer, newest = _turn_detail_page(
-                    rows, before=getattr(cmd, "before", None),
-                    limit=getattr(cmd, "limit", 192),
-                    max_bytes=min(8 * 1024 * 1024,
-                                  max(512 * 1024, self.cfg.ws_max_size_bytes // 2)))
+                page, more, oldest, newer, newest = window
                 return await send(page, title=title, status=status,
                                   detail_revision=source_revision, has_more=more,
                                   oldest_cursor=oldest, has_newer=newer, newer_cursor=newest)
@@ -20310,9 +20401,18 @@ class WrapperMachine:
             if client_id:
                 run.subscribe(client_id)
             try:
+                # Freeze the exact resident prefix. An append would otherwise
+                # shift every byte-bounded boundary computed from the tail.
+                before = getattr(cmd, "before", None)
+                length = len(run.events)
+                if before and before.startswith("ca-live:"):
+                    _, epoch, count, before = before.split(":")
+                    length = int(count)
+                    if int(epoch) != run.revision_epoch or not 0 < length <= len(run.events):
+                        raise ValueError("expired live prefix")
                 page, has_more, oldest, has_newer, newer = _turn_detail_page(
-                    run.events,
-                    before=getattr(cmd, "before", None),
+                    run.events[:length], agent=True,
+                    before=before,
                     limit=getattr(cmd, "limit", 192),
                     max_bytes=min(
                         8 * 1024 * 1024,
@@ -20328,6 +20428,9 @@ class WrapperMachine:
                     through_seq=run.through_seq,
                     error="协作代理分页位置已失效，请重新打开",
                 )
+            prefix = f"ca-live:{run.revision_epoch}:{length}:"
+            oldest = prefix + oldest if oldest else None
+            newer = prefix + newer if newer else None
             if getattr(cmd, "before", None) is None and run.quota_notice is not None:
                 page.append(agent_quota_event(run.quota_notice).model_dump(mode="json"))
             return await send(
@@ -20439,7 +20542,7 @@ class WrapperMachine:
                     sid, source, cache_run_id, rows)
         try:
             page, has_more, oldest, has_newer, newer = _turn_detail_page(
-                rows,
+                rows, agent=True,
                 before=getattr(cmd, "before", None),
                 limit=getattr(cmd, "limit", 192),
                 max_bytes=min(
@@ -26594,6 +26697,7 @@ class WrapperMachine:
                 if is_compaction and not manual_compact and manual is not None:
                     manual_compact = await manual(current_turn_id)
                     if manual_compact:
+                        translator.manual_compact = True
                         user = UserMsg(msg_id=logical_msg_id, prompt="/compact")
                         sid = self._ctx_wire_sid(ctx) or ctx.key
                         store = getattr(self, "_codex_controls", None)
@@ -27636,6 +27740,7 @@ class WrapperMachine:
             state = native_read_state(response.get("readState"))
             if state is None:
                 raise ValueError("native read state unavailable")
+            superseded = False
             if native_receipt:
                 if read_receipt_id(state) != cmd.completion_id:
                     raise ValueError("seen native read revision changed")
@@ -27652,11 +27757,20 @@ class WrapperMachine:
                 })
                 turns = page.get("data") if isinstance(page, dict) else None
                 latest = turns[0] if isinstance(turns, list) and len(turns) == 1 else None
-                if (not isinstance(latest, dict) or latest.get("id") != cmd.completion_id
-                        or latest.get("status") != "completed"):
-                    raise ValueError("seen live terminal is no longer the latest result")
+                if (not isinstance(latest, dict) or not isinstance(latest.get("id"), str)
+                        or not latest["id"] or latest.get("status") not in
+                        ("completed", "inProgress", "failed", "interrupted")):
+                    raise ValueError("invalid latest Codex turn")
+                # A goal may already have advanced by the time the browser
+                # acknowledges the previous terminal. Never read the new turn
+                # on its behalf or turn a stale receipt into a command error.
+                superseded = latest["id"] != cmd.completion_id or latest["status"] == "inProgress"
+                if not superseded and latest["status"] != "completed":
+                    raise ValueError("inconsistent live completion")
+                if superseded:
+                    self._invalidate_codex_session_catalog()
             current = self._session_presentation.get("codex", sid)
-            if (current.completion_revision != observed.completion_revision
+            if (superseded or current.completion_revision != observed.completion_revision
                     or current.completion_id != observed.completion_id):
                 event = self._completion_state(current)
                 if ctx is not None:

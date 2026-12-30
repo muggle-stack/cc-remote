@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from urllib.parse import quote, unquote
 
 from cc_remote.protocol import (
-    AssistantMsgEnd, AssistantMsgStart, ContextReport, Delta, Effort, Model,
+    MAX_SAFE_WIRE_INTEGER, AssistantMsgEnd, AssistantMsgStart, ContextReport, Delta, Effort, Model,
     ProcessEvent, ToolResult, ToolUse, TurnBinding, TurnEnd, TurnPlan, TurnResult,
     UserMsg,
 )
@@ -119,6 +119,8 @@ class DshProjection:
         self.tokens: int | None = None
         self.context_estimated = False
         self.context_projection_seq = -1
+        self.compaction_span: tuple[str, int] | None = None
+        self.compaction_start: tuple[str, int] | None = None
         self.image_refs: dict[str, list[dict]] = {}
         self.fork_seqs: dict[str, int] = {}
         self.change_refs: dict[str, tuple[int, int]] = {}
@@ -260,6 +262,8 @@ class DshProjection:
                     del self.turn_owners[next(iter(self.turn_owners))]
             self.turn = data["turn"]
             self.started = stamp
+            self.compaction_span = None
+            self.compaction_start = None
             # Goal continuation can start a physical turn without a new human
             # prompt. Never attach its output to a completed previous turn.
             self.owner = None
@@ -539,12 +543,41 @@ class DshProjection:
                 subtype=subtype, dsh_turn=data["turn"], duration_ms=max(0, int((stamp-self.started)*1000)),
                 is_error=error, **({"error": str(details.get("message", ""))[:4096]} if error else {}))))
             return out
+        if kind == "compaction/summary":
+            # Only the replaced span is priced. Neither the generated summary
+            # nor its billing usage measures the remaining context.
+            key, count = data.get("compactionId"), data.get("shadowedTokenCount")
+            self.compaction_span = (
+                (key, count) if isinstance(key, str) and key
+                and type(count) is int and 0 <= count <= MAX_SAFE_WIRE_INTEGER else None
+            )
+            return []
         if kind in {"compaction/start", "compaction/end"}:
-            ended = kind.endswith("end")
-            return [ProcessEvent(item_id=identity(data.get("compactionId", seq), "dsh-compact"),
-                                 turn_id=self.owner, kind="compaction", phase="end" if ended else "start",
-                                 status=("failed" if data.get("error") else "succeeded") if ended else "running",
-                                 title="压缩上下文", summary=str(data.get("error", ""))[:4096] or None)]
+            ended = kind == "compaction/end"
+            span, self.compaction_span = self.compaction_span, None
+            started, self.compaction_start = self.compaction_start, None
+            key, now = data.get("compactionId"), event.get("time")
+            duration = None
+            if isinstance(key, str) and key and type(now) is int and 0 < now <= MAX_SAFE_WIRE_INTEGER:
+                if not ended:
+                    self.compaction_start = (key, now)
+                elif started and started[0] == key and now >= started[1]:
+                    duration = now - started[1]
+            turn = data.get("turn")
+            opening = self.autonomous(turn) if self.running and type(turn) is int and turn == self.turn else []
+            summary = str(data.get("error") or "")[:4096] if ended else ""
+            if ended and not summary:
+                if data.get("sourceCommandId") or ("turn" in data and turn is None):
+                    summary = "手动压缩"
+                elif type(turn) is int:
+                    summary = "自动压缩"
+                if span and span[0] == data.get("compactionId"):
+                    summary = " · ".join(filter(None, (summary, f"覆盖约 {span[1]:,} tokens")))
+            return opening + [ProcessEvent(
+                item_id=identity(data.get("compactionId", seq), "dsh-compact"),
+                turn_id=self.owner, kind="compaction", phase="end" if ended else "start",
+                status=("failed" if data.get("error") else "succeeded") if ended else "running",
+                title="压缩上下文", summary=summary or None, duration_ms=duration)]
         if kind == "todo/write":
             todos = data.get("todos", [])
             return [TurnPlan(item_id="dsh-todo", turn_id=self.owner, plan=[{

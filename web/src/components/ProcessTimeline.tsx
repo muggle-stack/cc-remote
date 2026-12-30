@@ -27,7 +27,7 @@ import { useProcessAppearance } from "../process-appearance";
 import { ActivityViewport, DshActivityLabel, DshOutcome, DshProcessLabel } from "./DshActivityLabel";
 import { processSteps, stepSummary, type ProcessStep } from "../process-steps";
 import "./DshActivity.css";
-import { AgentSettingsLabel } from "./AgentSettings";
+import { AgentSettingsLabel, AgentTargets } from "./AgentSettings";
 import { presentTurnOutcome } from "../problem-presentation";
 import { useProcessFold, type BeginProcessRead, type ProcessPages, type ViewportPages } from "../claude-process-pages";
 import { MessageBlock } from "./MessageBlock";
@@ -77,6 +77,35 @@ function durationLabel(ms: number): string {
   if (minutes < 60) return `${minutes}m ${rest}s`;
   const hours = Math.floor(minutes / 60);
   return `${hours}h ${minutes % 60}m`;
+}
+
+// Only shorten known token readings. A single count is never a before/after pair.
+function shortCompactionUsage(summary: string) {
+  const usage = summary.replace(/^(?:自动|手动)压缩 · /, "");
+  const pair = /^(?:请求输入 |输入 )?(\d[\d,]*) → (?:压缩后约 )?(\d[\d,]*) tokens$/.exec(usage);
+  if (pair) return `${pair[1]} → ${pair[2]}`;
+  return /^((?:覆盖约|压缩后约|压缩输入|压缩后请求输入) \d[\d,]*) tokens$/.exec(usage)?.[1];
+}
+
+function CompactionUsage({ full, short }: { full: string; short: string }) {
+  const box = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const area = box.current!;
+    const text = area.firstElementChild!;
+    // Keep the full reading measurable even while abbreviated. Changing the
+    // visible text cannot change the width used for the next fit decision.
+    const fit = () => area.toggleAttribute("data-short", text.scrollWidth > area.clientWidth);
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(area);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [full]);
+  return <span className="dsh-row-summary compaction-usage" title={full}>
+    <span className="compaction-reading" ref={box}>
+      <span>{full}</span><span aria-label={full}>{short}</span>
+    </span>
+  </span>;
 }
 
 function statusIcon({ status, done, background, processKind }: ProcessBlock) {
@@ -457,6 +486,27 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   onOpenAgent?: (runId: string, title?: string) => void;
 }) {
   const compact = supportsProcessStyle(groupedEngine);
+  if (groupedEngine && block.processKind === "compaction" && block.phase !== "snapshot") {
+    // Keep the running row stable. Internal correlation IDs never form a body.
+    const busy = block.status === "running" || block.status === "pending";
+    const summary = busy ? undefined : block.summary?.trim() || block.detail?.trim();
+    const short = block.status === "succeeded" && summary && shortCompactionUsage(summary);
+    const label = <>
+      <DshActivityLabel icon="simplify" title={block.title} status={block.status}
+        summary={short ? undefined : summary} showChevron={false} />
+      {short && summary && <CompactionUsage full={summary} short={short} />}
+    </>;
+    const className = "dsh-process-row dsh-compaction";
+    if (busy || block.duration_ms == null) return <div className={className}>{label}</div>;
+    return <ProcessDisclosure className={className} summary={label} unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
+      <div className="dsh-row-body">
+        {short && <span className="compaction-description">{summary}</span>}
+        <div className="tool-meta">{durationLabel(block.duration_ms)}</div>
+      </div>
+    </ProcessDisclosure>;
+  }
   if (groupedEngine === "codex" && isCodexTaskReceipt(block)) {
     // Task callbacks contain a status label and plain output, not command parameters.
     const timeout = block.status === "failed" && block.summary === "任务超时";
@@ -489,18 +539,38 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
       </div>
     );
   }
-  const inlineAgent = block.processKind === "agent" && block.input?.agent_run_id === null;
+  // Older cached Codex cards include receivers but no explicit drill-down ID.
+  const receivers = block.processKind === "agent" && Array.isArray(block.input?.receivers)
+    ? block.input.receivers : undefined;
+  const targets = receivers && receivers.length <= 32
+    ? [...new Set(receivers.filter((id): id is string =>
+      typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id)))] : [];
+  // Old history projections could collapse an empty receiver list to null.
+  const emptyWait = ["wait", "wait_agent", "waitAgent"].includes(block.tool ?? "")
+    && typeof block.input?.agent_run_id !== "string"
+    && (block.input?.receivers === null || (receivers !== undefined && !targets.length));
+  const inlineAgent = block.processKind === "agent" && (block.input?.agent_run_id === null || emptyWait);
+  if (!inlineAgent && targets.length > 1 && onOpenAgent) {
+    return <ProcessDisclosure className="process-activity" unmountOnClose
+      openOverride={openOverride} onOpenChange={onOpenChange}
+      onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}
+      summary={<><Icon name="spark" size={15} />{block.title} · {targets.length} 个代理
+        <span className="process-item-status">{statusIcon(block)}</span><Icon name="chev" size={14} /></>}>
+      <AgentTargets targets={targets} onOpen={onOpenAgent} />
+    </ProcessDisclosure>;
+  }
+  const runId = typeof block.input?.agent_run_id === "string" ? block.input.agent_run_id
+    : targets.length === 1 ? "codex-agent:" + targets[0] : block.item_id;
   if ((block.processKind === "agent" && !inlineAgent || block.processKind === "task" && block.item_id.startsWith("dsh-job-")) && onOpenAgent) {
     return (
       <button type="button"
         className={`process-activity process-agent-card process-${block.status}`}
-        onClick={() => onOpenAgent(typeof block.input?.agent_run_id === "string"
-          ? block.input.agent_run_id : block.item_id, block.title)}>
+        onClick={() => onOpenAgent(runId, block.title)}>
         <span className="process-item-ic"><Icon name="spark" size={15} /></span>
         <span className="process-agent-copy">
           <span className="process-item-title">{block.title}</span>
           {block.processKind === "agent" && <AgentSettingsLabel
-            runId={typeof block.input?.agent_run_id === "string" ? block.input.agent_run_id : block.item_id}
+            runId={runId}
             running={!block.done} />}
           {(block.progress || block.summary) && (
             <span className="process-agent-summary">
@@ -518,6 +588,8 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   }
   const displayInput = { ...block.input };
   if (block.processKind === "agent") delete displayInput.agent_run_id;
+  if (block.processKind === "task") delete displayInput.task_origin;
+  if (block.processKind === "compaction") delete displayInput.compaction_started_id;
   const imageView = block.tool?.toLowerCase().replaceAll("_", "") === "viewimage";
   const imagePath = imageView
     ? filePathsFromInput(block.input)[0] ?? ""
@@ -543,7 +615,9 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
   const icon = compactCommand ? "term" : semanticIcon ?? PROCESS_IC[block.processKind];
   const inlineSummary = groupedEngine && block.processKind === "command" && !block.summary?.includes("\n");
   const omitInput = [...(block.command ? ["command", "cmd"] : []), ...(block.cwd ? ["cwd", "workdir"] : [])];
-  const summaryInLabel = groupedEngine === "codex" && (inlineAgent || block.processKind === "compaction");
+  const compactSummary = !!groupedEngine && block.processKind === "compaction"
+    && block.status === "succeeded" && !block.summary?.includes("\n");
+  const summaryInLabel = (groupedEngine === "codex" && inlineAgent) || compactSummary;
   const hasBody = !!((!inlineSummary && !summaryInLabel && block.summary) || block.detail || block.output || block.diff
     || block.progress || block.explanation || block.command || block.cwd
     || block.plan?.length || block.exit_code != null || block.duration_ms != null
@@ -609,8 +683,9 @@ export function ProcessActivity({ block, groupedEngine, onOpenFile, imageAssets,
     const label = compact && block.processKind === "task"
       ? <DshActivityLabel icon={icon} title={block.title} showChevron={false} status={block.status} />
       : <DshProcessLabel block={block} icon={icon} expandable={!compact && hasBody} />;
-    if (!hasBody) return <div className="dsh-process-row">{label}</div>;
-    return <ProcessDisclosure className="dsh-process-row" summary={label} unmountOnClose
+    const rowClass = compactSummary ? "dsh-process-row dsh-compaction" : "dsh-process-row";
+    if (!hasBody) return <div className={rowClass}>{label}</div>;
+    return <ProcessDisclosure className={rowClass} summary={label} unmountOnClose
       openOverride={openOverride} onOpenChange={onOpenChange}
       onInteractionStart={onInteractionStart} onInteractionEnd={onInteractionEnd}>
       <div className="dsh-row-body">
@@ -781,6 +856,33 @@ function groupTimelineRows(items: Block[]): TimelineRow[] {
   return rows;
 }
 
+// A classic group may gain calls at either edge while losing its first call
+// at the other. Keep the React key of a surviving group so its disclosure
+// and any open tool cards stay mounted. Only index the committed window.
+function useToolGroupKey(enabled: boolean) {
+  const committed = useRef<{ keys: Map<string, number>; serial: number } | null>(null);
+  const previous = committed.current;
+  const next = enabled ? { keys: new Map<string, number>(), serial: previous?.serial ?? 0 } : null;
+  const used = enabled ? new Set<number>() : null;
+  useLayoutEffect(() => { committed.current = next; });
+  return (tools: ToolBlock[]) => {
+    if (!next || !used) return tools[0].tool_use_id;
+    let key: number | undefined;
+    for (const tool of tools) {
+      const old = previous?.keys.get(tool.tool_use_id);
+      if (old !== undefined && !used.has(old)) {
+        key = old;
+        break;
+      }
+    }
+    // A split can only inherit the original group's key once.
+    key ??= ++next.serial;
+    used.add(key);
+    for (const tool of tools) next.keys.set(tool.tool_use_id, key);
+    return key;
+  };
+}
+
 const TERMINAL_PROCESS_STATUSES = new Set([
   "succeeded", "failed", "declined", "cancelled", "interrupted",
 ]);
@@ -867,7 +969,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   externalPlanItemId,
   sessionMessages, sessionLink, onOpenSession,
   lastCommentary, questionSummaries, asyncCalls, questionTarget, onQuestionReveal,
-  openOverride, onOpenChange, itemOpen, onItemOpenChange,
+  openOverride, onOpenChange, itemOpen, onItemOpenChange, preserveToolGroups,
   autoCollapseOnDone = true, detailAnchorKey,
   onInteractionStart, onInteractionEnd, onReadStep, onProcessRestore, onOpenAgent }: {
   onProcessRestore?: (section?: HTMLElement) => void;
@@ -928,6 +1030,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   autoCollapseOnDone?: boolean;
   detailAnchorKey?: string;
   openOverride?: boolean;
+  preserveToolGroups?: boolean;
   onOpenChange?: (open: boolean) => void;
   itemOpen?: (key: string) => boolean | undefined;
   onItemOpenChange?: (key: string, open: boolean) => void;
@@ -1077,6 +1180,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   const showOuterDisclosure = timelineItems.length > 0 || questions.length > 0
     || hasDeferredOnly || waitingForContent || !!visibleDetailError
     || canLoadEarlier || canLoadNewer;
+  const toolGroupKey = useToolGroupKey(!!preserveToolGroups && open && !grouped);
   if (!inlinePlanBlock && !showOuterDisclosure && !compactInterrupted) return null;
   // A completed timeline is collapsed. Do not allocate/group hundreds of
   // historical rows until the user actually opens it.
@@ -1086,12 +1190,18 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   // Step numbers continue across commentary, questions and compression.
   let stepCount = 0;
   let callCount = 0;
+  let firstStep = 0;
+  let lastStep = 0;
   type FlowRow = TimelineRow | ProcessStep | { kind: "question"; entry: QuestionRecord };
   const flow = displayRows.flatMap<FlowRow>(row => {
     if (row.kind !== "activity") return [row];
     const steps = processSteps(row.rows, engine, stepCount);
     stepCount = steps.count;
-    for (const step of steps.rows) if (step.kind === "step") callCount += step.tools.length;
+    for (const step of steps.rows) if (step.kind === "step") {
+      callCount += step.tools.length;
+      firstStep ||= step.number;
+      lastStep = step.number;
+    }
     return steps.rows;
   });
   // Previous to-do calls are snapshots, even while this turn is running.
@@ -1193,7 +1303,7 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
   };
   const renderRow = (row: TimelineRow) => (
     row.kind === "tools"
-      ? <ToolGroup key={`tools-${row.tools[0].tool_use_id}`} tools={row.tools}
+      ? <ToolGroup key={`tools-${toolGroupKey(row.tools)}`} tools={row.tools}
           active={processActive} sessionMessages={sessionMessages}
           sessionLink={sessionLink} onOpenSession={onOpenSession} />
       : <TimelineItem key={row.block.kind === "text"
@@ -1238,7 +1348,10 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
           {(!grouped || (visibleDetailError && !compact)) &&
             <span className={separateCount ? "proc-count-a11y" : "turn-process-count"}>{countLabel}</span>}
           {!classic && <Icon name="chev" size={15} />}
-          {grouped && !canLoadEarlier && !canLoadNewer && stepCount > 0 && <span className="flow-count">{stepCount} 步{callCount !== stepCount && ` · ${callCount} 次调用`}</span>}
+          {grouped && !canLoadEarlier && !canLoadNewer && stepCount > 0 && <span className="flow-count">
+            {firstStep > 1 ? `第 ${firstStep === lastStep ? lastStep : `${firstStep}–${lastStep}`} 步` : `${stepCount} 步`}
+            {callCount !== stepCount && ` · ${callCount} 次调用`}
+          </span>}
         </button>}
         {questions.length > 0 && <button type="button" className="qa-badge"
           aria-label="查看本轮提问" onClick={() => setLocalTarget({ key: questions[0].key })}>
@@ -1331,7 +1444,8 @@ export function ProcessTimeline({ blocks, done, hasAnswer, active, foregroundPau
             const busy = processActive && tools.some(tool => !tool.done);
             const multi = tools.length > 1 && engine !== "dsh";
             return <div key={"step:" + row.key} className="dsh-activity flow-step"
-              data-step={row.number} data-running={busy || undefined}>
+              data-step={row.number} data-running={busy || undefined}
+              data-connected={next?.kind === "step" && !next.heading || undefined}>
               {heading && <div className="flow-heading"><Icon name={heading.icon} size={16} />
                 <span>{heading.label}</span>
                 {!!time && <time>{new Date(time).toTimeString().slice(0, 8)}</time>}

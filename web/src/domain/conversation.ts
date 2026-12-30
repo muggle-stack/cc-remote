@@ -61,6 +61,8 @@ export interface TextBlock {
 
 export interface ToolBlock {
   kind: "tool";
+  /** One-based position in a paged Codex child, independent of the loaded page. */
+  agentStep?: number;
   /** Tool header clock only. Not used for continuation or lifecycle ownership. */
   activityTs?: number;
   message_id: string;

@@ -1,4 +1,5 @@
 import type { Notice } from "./protocol";
+import { CODEX_READ_NOTICE_ID } from "./problem-presentation.ts";
 import type { ConnState } from "./ws";
 import { cleanProductText, conversationNotices } from "./notice-presentation";
 
@@ -54,6 +55,7 @@ export function headerNoticeItem(notice: Notice, scope: string): HeaderFeedbackI
     && notice.severity === "warning" && !/^(schedule-|compact-)/.test(notice.notice_id);
   const success = info && (rollback || schedule);
   const label = notice.notice_id.startsWith("model-fallback:") ? "模型已回退"
+    : notice.notice_id === CODEX_READ_NOTICE_ID ? "已读未同步"
     : notice.notice_id.startsWith("checkpoint-") ? "回滚受限"
     : rollback ? info ? "已撤销" : "操作未完成"
     : schedule ? info ? "任务已完成" : "任务未完成"

@@ -175,3 +175,38 @@ async def test_invalid_market_request_does_not_call_native_sources(query):
     page = await machine._handle(ReadDsh(sid="dsh@root", kind="bundles", query=query, client_id="browser", cmd_id="read"))
     assert page.error and not calls
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_child_detail_walks_both_directions_beyond_payload_cache():
+    from types import SimpleNamespace
+    machine, _, runtime, client = setup_runtime()
+    client.summaries = {"root": {"sessionId": "root"}, "child": {
+        "sessionId": "child", "parentSessionId": "root", "origin": "subagent", "running": True}}
+
+    async def snapshot(sid, **params):
+        assert sid == "dsh@child"
+        assert params.get("through_seq", 30) == 30
+        first = (params.get("before_seq") or 31) - 2
+        return {"cursor": 30, "records": [{"event": {"seq": first}}], "hasMore": first > 1}
+
+    def project(snap):
+        first = snap["records"][0]["event"]["seq"]
+        return None, [SimpleNamespace(model_dump=lambda i=i, **k: {
+            "type": "tool_use", "tool_use_id": str(i), "turn_id": str(first), "tool": "mock",
+            "input": {}}) for i in (first, first + 1)]
+
+    client.history_snapshot = snapshot
+    runtime._project = project
+    cmd = GetAgentDetail(session_id="dsh@root", run_id="dsh@child", request_id="walk",
+                         client_id="web", limit=1)
+    for direction, expected in [("oldest_cursor", range(30, 0, -1)), ("newer_cursor", range(2, 31))]:
+        for i in expected:
+            page = await machine._handle(cmd)
+            assert page.authoritative and page.events[0]["tool_use_id"] == str(i)
+            assert page.has_more == (i > 1) and page.has_newer == (i < 30)
+            cmd.detail_revision, cmd.revision = page.detail_revision, page.revision
+            cmd.before = getattr(page, direction)
+        cmd.before = page.newer_cursor
+    assert len(runtime.agent_pages) <= 12 and not machine.sessions
+    await runtime.close()

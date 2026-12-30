@@ -327,6 +327,52 @@ def test_retry_retains_steered_step_owner_and_idle_commands_never_move_to_next_p
         assert not record(p, "command/done", {"commandId": command_id, "kind": "success"})
 
 
+@pytest.mark.parametrize(("turn", "command", "mode"), [
+    (1, {}, "自动压缩"), (None, {}, "手动压缩"), (1, {"sourceCommandId": "cmd"}, "手动压缩"),
+])
+def test_compaction_reports_only_the_replaced_span(turn, command, mode):
+    p = DshProjection()
+    user(p, "prompt")
+    data = {"compactionId": "compact", "turn": turn, **command}
+    start, = record(p, "compaction/start", data)
+    assert not record(p, "compaction/summary", {
+        "compactionId": "compact", "shadowedTokenCount": 123456,
+        "summary": ["private"], "rawOutput": ["private"], "usage": {"outputTokens": 1234},
+    })
+    assert not record(p, "user/message", {"content": [{"type": "text", "text": "private"}]},
+                      surfaceOp={"op": "replace", "startSeq": 0, "endSeq": 1})
+    end, = record(p, "compaction/end", data)
+    assert start.item_id == end.item_id and start.turn_id == end.turn_id == p.owner
+    assert start.phase == "start" and end.phase == "end"
+    assert start.summary is None and start.duration_ms is None
+    assert end.duration_ms == 3000
+    assert end.summary == f"{mode} · 覆盖约 123,456 tokens"
+    assert "private" not in end.model_dump_json()
+    again, = record(p, "compaction/end", data)
+    assert again.summary == mode and again.duration_ms is None
+
+
+@pytest.mark.parametrize(("key", "clock"), [("other", 2100), ("c", 1200), ("c", True), ("c", None)])
+def test_compaction_rejects_other_spans_and_invalid_clocks(key, clock):
+    p = DshProjection()
+    user(p, "prompt")
+    record(p, "compaction/start", {"compactionId": "c", "turn": 1}, time=2000)
+    end, = record(p, "compaction/end", {"compactionId": key, "turn": 1}, time=clock)
+    assert end.duration_ms is None
+
+
+def test_compaction_does_not_borrow_a_count_or_hide_an_error():
+    p = DshProjection()
+    user(p, "prompt")
+    data = {"compactionId": "c", "turn": 1}
+    for key, count in [("stale", 456), ("c", True), ("c", -1), ("c", 10**20)]:
+        record(p, "compaction/summary", {"compactionId": key, "shadowedTokenCount": count})
+        assert record(p, "compaction/end", data)[0].summary == "自动压缩"
+    record(p, "compaction/summary", {**data, "shadowedTokenCount": 1024})
+    error, = record(p, "compaction/end", {**data, "error": "interrupted"})
+    assert error.status == "failed" and error.summary == "interrupted"
+
+
 def test_compaction_replacement_cannot_reintroduce_old_human_or_question():
     p = DshProjection()
     user(p, "original")

@@ -136,7 +136,7 @@ class DshHandoff:
         self.web.context_lock = self.desktop.context_lock
         # Historical details/attachments already advertised to a browser
         # must still resolve after the same native session changes Host.
-        for name in ("history_pages", "agent_pages", "history_cursors", "fork_boundaries", "image_refs"):
+        for name in ("history_pages", "agent_pages", "agent_links", "history_cursors", "fork_boundaries", "image_refs"):
             setattr(self.web, name, getattr(self.desktop, name))
         self.primary = self.desktop
         self.routes = {}

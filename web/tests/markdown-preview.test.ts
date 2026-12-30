@@ -1779,6 +1779,22 @@ $$`,
     const renderLinks = (text: string) => renderToStaticMarkup(createElement(MessageBlock, {
       text, done, formatReplySections: true, onOpenFile: () => {},
     }));
+    const recovered = renderLinks("前 [源码](</Users/dev/project/demo.py#L12-L18)，[日志](</tmp/a%20b.log) 后"
+      + "\n\n[Windows](<C:\\project\\test.py:9) 和 [目录](<D:/code/)。");
+    for (const path of ["/Users/dev/project/demo.py:12", "/tmp/a b.log", "C:\\project\\test.py:9", "D:/code/"]) {
+      assert.ok(recovered.includes(`aria-label="在 Remote 中打开 ${path}"`), recovered);
+    }
+    assert.match(recovered, /前 .*，.* 后/);
+    const examples = renderLinks([
+      "`[代码](</tmp/a)`", "```md\n[示例](</tmp/a)\n```", "![示例](</tmp/a)",
+      "[空格](</tmp/file name.pdf)", "[示例](</tmp/a(b).md)", "[相对](<tmp/a)",
+      "[无效](</tmp/a%00)", "[不完整](</tmp/unfinished", "[网络](<//server/foo)",
+      "[编码](</%2Fserver/foo)", "\\[转义](</tmp/a)", "&#91;实体](</tmp/a)",
+      "[普通](https://example.com)", "[[链接](</tmp/a)](https://example.com)",
+      "<pre>\n[示例](</tmp/a)\n</pre>",
+    ].join("\n\n"));
+    assert.doesNotMatch(examples, /message-file-link/);
+    assert.match(renderLinks("[正常](</tmp/My File.pdf>) [补齐](</tmp/a)"), /在 Remote 中打开 \/tmp\/My File.pdf/);
     const design = renderLinks(designLinks);
     assert.equal(design.split(`aria-label="在 Remote 中打开 ${designPath}"`).length - 1, 2);
     assert.doesNotMatch(design, /message-link-disabled|href=/);

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,8 @@ from cc_remote.wrapper import claude_service
 from cc_remote.wrapper.claude_compaction import manual_compact_prompt
 from cc_remote.wrapper.codex_controls import CodexControlStore
 from cc_remote.wrapper.codex_handle import CodexHandle
+from cc_remote.wrapper.codex_stream import recent_codex_compaction
+from cc_remote.wrapper.history_store import HistoryIndexStore
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.stream import replayed_user_message_id, translate_history
 from tests.test_claude_autocompact import SESSION_ID, _machine_with_sdk
@@ -18,6 +21,69 @@ from tests.test_claude_compaction_flow import boundary, result, status
 from tests.test_claude_service import environment, released
 from tests.test_codex_spontaneous_stream import _notification
 from tests.test_multisession import _mk_ctx, _mk_machine
+
+
+@pytest.mark.asyncio
+async def test_codex_live_compaction_uses_only_matching_persisted_request(tmp_path, monkeypatch):
+    path = tmp_path / "rollout.jsonl"
+    rows = [
+        ("compacted", {"compaction_response_id": "r", "replacement_history": ["PRIVATE"],
+                       "latest_token_usage_record": {"response_id": "r", "turn_id": "native",
+                                                     "usage": {"input_tokens": 245120}}}),
+        ("world_state", {}), ("turn_context", {"turn_id": "native"}),
+        ("event_msg", {"type": "thread_settings_applied"}),
+        ("event_msg", {"type": "token_count", "info": {"last_token_usage": {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 98003}}}),
+        ("event_msg", {"type": "item_completed", "turn_id": "native", "thread_id": "session",
+                       "started_at_ms": 1000, "completed_at_ms": 71865,
+                       "item": {"type": "ContextCompaction", "id": "c"}}),
+    ]
+    path.write_text("".join(json.dumps({"type": kind, "payload": p}) + "\n" for kind, p in rows))
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("session", "session")
+    ctx.engine = "codex"
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(path))
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (None, sid))
+    marker = ProcessEvent(item_id="c", kind="compaction", phase="end", status="succeeded",
+                          turn_id="native", title="压缩上下文", summary="自动压缩 · 压缩后约 98,003 tokens")
+    await machine._emit(ctx, marker)
+    assert marker.summary == "自动压缩 · 输入 245,120 → 压缩后约 98,003 tokens"
+    assert marker.duration_ms == 70865 and "PRIVATE" not in marker.model_dump_json()
+    for owner in [("other", "native", "c"), ("session", "other", "c"), ("session", "native", "old")]:
+        assert recent_codex_compaction(str(path), *owner) is None
+    path.unlink()
+    marker.summary = "手动压缩"
+    await machine._complete_codex_compaction(ctx, marker)
+    assert marker.summary == "手动压缩"
+
+
+@pytest.mark.asyncio
+async def test_codex_official_detail_uses_same_item_reset_on_cached_pages(tmp_path, monkeypatch):
+    path = tmp_path / "rollout.jsonl"
+    rows = [
+        {"type": "task_started", "turn_id": "native"},
+        {"type": "token_count", "info": {"last_token_usage": {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 8202,
+        }}},
+        {"type": "item_completed", "turn_id": "native", "item": {"type": "ContextCompaction", "id": "c"},
+         "started_at_ms": 2500, "completed_at_ms": 4000},
+        {"type": "task_complete", "turn_id": "native"},
+    ]
+    path.write_text("".join(json.dumps({"type": "event_msg", "payload": p}) + "\n" for p in rows))
+    machine, _ = _mk_machine()
+    machine._history_index = HistoryIndexStore(tmp_path / "state")
+    machine._codex_history = SimpleNamespace(
+        rollout_fallback=lambda *_: SimpleNamespace(native_turn_id="native", segment_index=0))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda _: str(path))
+    marker = ProcessEvent(item_id="c", kind="compaction", phase="end", status="succeeded",
+                          turn_id="native", title="压缩上下文").model_dump()
+    original = [marker, {**marker, "item_id": "other"}, {**marker, "turn_id": "other"}]
+    for _ in range(2):
+        events = await machine._supplement_codex_history_image_views("session", "visible", original)
+        assert [e["summary"] for e in events] == ["压缩后约 8,202 tokens", None, None]
+        assert [e["duration_ms"] for e in events] == [1500, None, None]
+    assert marker["summary"] is None
+    assert len(machine._codex_history_image_views) == 1
 
 
 def test_only_compact_command_is_visible_and_stdout_cannot_claim_its_identity():
@@ -270,6 +336,8 @@ def test_codex_manual_compact_keeps_native_lifecycle_and_command_after_reload(ea
         # A later automatic compaction must never inherit the manual command.
         assert not await handle.manual_compact_for_turn("later-turn")
         assert any(isinstance(e, ProcessEvent) and e.phase == "start" for e in transport.sent)
+        assert any(isinstance(e, ProcessEvent) and e.phase == "end" and e.summary == "手动压缩"
+                   for e in transport.sent)
 
     asyncio.run(run())
 

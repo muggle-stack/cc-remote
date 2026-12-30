@@ -89,8 +89,8 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
-# Older readouts omitted the process marker on public-summary-only turns.
-CODEX_NAVIGATION_CACHE_KIND = "navigation-v5"
+# Rebuild navigation that predates receipt ownership across native restarts.
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v6"
 CODEX_HEAD_CACHE_KIND = "history-head-v2"
 _MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
@@ -416,6 +416,8 @@ def _translate_segment(
     started_ts = float(started) if isinstance(started, int) else None
     completed_ts = float(completed) if isinstance(completed, int) else None
     translator = CodexStreamTranslator(tool_result_max)
+    if turn.get("_task_origin") in ("callback", "in_turn"):
+        translator.task_origin = turn["_task_origin"]
     events: list[dict[str, Any]] = []
 
     def serialized(event, timestamp: float | None) -> dict[str, Any]:
@@ -455,6 +457,8 @@ def _translate_segment(
             item = image
         if item.get("type") == "userMessage":
             event = _user_message(item, ts=started_ts)
+            translator.task_origin = "in_turn"
+            translator.manual_compact = event.prompt == "/compact"
             events.append(serialized(event, started_ts))
             continue
         if (
@@ -474,6 +478,8 @@ def _translate_segment(
                 "threadId": thread_id,
                 "turnId": native_turn_id,
                 "item": item,
+                "startedAtMs": item.get("_compact_start"),
+                "completedAtMs": item.get("_compact_end"),
             },
         })
         events.extend(serialized(event, started_ts) for event in translated)
@@ -481,10 +487,8 @@ def _translate_segment(
     final_segment = segment_index == segment_count - 1
     status = turn["status"]
     if final_segment and status != "inProgress":
-        if (status == "completed"
-                and any(item.get("type") == "contextCompaction" for item in segment)
-                and any(item.get("type") == "userMessage"
-                        and _user_message(item, ts=started_ts).prompt == "/compact" for item in segment)):
+        if (status == "completed" and translator.manual_compact
+                and any(item.get("type") == "contextCompaction" for item in segment)):
             events.extend(serialized(event, completed_ts)
                           for event in compact_completion_events(native_turn_id, native_turn_id))
         translated = translator.feed({
@@ -1723,6 +1727,9 @@ class CodexOfficialHistory:
                     "items": [item],
                 }, expected_view="full")
                 normalized_item = checked["items"][0]
+                if normalized_item["type"] == "contextCompaction":
+                    normalized_item = {**normalized_item, "_compact_start": row.get("startedAtMs"),
+                                       "_compact_end": row.get("completedAtMs")}
                 item_id = _wire_id(normalized_item["id"], "item")
                 if item_id in seen_items:
                     raise CodexHistoryInvalidResponse(

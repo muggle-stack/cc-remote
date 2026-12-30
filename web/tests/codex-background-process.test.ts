@@ -144,8 +144,8 @@ try {
   assert.equal(received.runtimes["receipt-only"].turns[0].processDetailState, "none",
     "a live return receipt must not create an empty process disclosure");
   assert.equal(received.runtimes["receipt-only"].turns[0].detailEventCount, 0);
-  const renderChat = (items: Block[]) => renderToStaticMarkup(createElement(ChatView, {
-    sid: "codex-session", engine: "codex", turns: [{ id: "turn", prompt: "Run check",
+  const renderChat = (items: Block[], prompt = "Run check") => renderToStaticMarkup(createElement(ChatView, {
+    sid: "codex-session", engine: "codex", turns: [{ id: "turn", prompt,
       done: true, blocks: items, processDetailState: "present", detailEventCount: 3 }],
   }));
   const markup = renderChat(blocks);
@@ -176,6 +176,35 @@ try {
     }
   }
   const separately = { ...receipt("separate"), turn_id: "two" };
+  const mid = { ...receipt("mid"), input: { task_origin: "in_turn" }, turn_id: "one" };
+  const goal = { id: "one", prompt: "", done: true, forkPointId: "one", blocks: [mid, after] };
+  const goalCache = sanitizeHistoryPageForCache({ pageKey: "latest", turns: [goal],
+    isLatest: true, hasOlder: false, olderCursor: null }).turns[0]!;
+  const comment: TextBlock = { ...before, channel: "commentary" };
+  const detail = mergeDetailWithLiveTail([comment, thinking, receipt("mid"), after], goalCache.blocks, true);
+  for (const items of [goal.blocks, goalCache.blocks, detail]) {
+    const flow = assistantContinuations(items, [after], "codex", goal);
+    assert.deepEqual(flow.answers, [after], "Goal answer stays available to pins");
+    assert.deepEqual(flow.original, items);
+    assert.equal(flow.continuations.length, 0);
+    const html = renderChat(items, "");
+    assert.equal(html.split("turn-process-head").length - 1, 1);
+    assert.doesNotMatch(html, /Codex 收到后台消息|Before callback/);
+  }
+  assert.match(renderChat([{ ...mid, input: { task_origin: "callback" } }, after], ""), /Codex 收到后台消息/);
+  assert.equal(assistantContinuations([before, mid, after], [before, after], "codex", goal).continuations.length, 1);
+  assert.equal(assistantContinuations([{ ...mid, turn_id: "two" }], [], "codex", goal).continuations.length, 1);
+  for (const resumed of [
+    { ...goal, forkPointId: "continuation" },
+    { ...goal, id: "browser-id", historyTurnId: "one", forkPointId: "continuation" },
+  ]) {
+    const flow = assistantContinuations([comment, mid, after], [after], "codex", resumed);
+    assert.equal(flow.continuations.length, 0, "the terminal fork must not disown the original task");
+    assert.deepEqual(flow.answers, [after]);
+    for (const foreign of [{ ...mid, turn_id: "unrelated" }, { ...mid, input: { task_origin: "callback" } }]) {
+      assert.equal(assistantContinuations([foreign, after], [after], "codex", resumed).continuations.length, 1);
+    }
+  }
   const different = assistantContinuations([...batch, separately], [], "codex", working);
   assert.deepEqual(different.continuations.map(segment => segment.blocks), [[separately]]);
   assert.equal(assistantContinuations([separately], [], "codex",

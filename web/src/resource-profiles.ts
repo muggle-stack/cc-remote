@@ -3,9 +3,9 @@ import type { ResourceMode } from "./protocol.ts";
 // These targets only affect recoverable, inactive content. Keep frame, viewer
 // and attachment limits independent of browser preferences.
 export const WEB_RESOURCE_PROFILES = {
-  performance: { historyImages: 48, inlineImages: 24, runtimes: 64, previews: 8, prefetch: true },
-  balanced:    { historyImages: 24, inlineImages: 12, runtimes: 24, previews: 3, prefetch: true },
-  low_memory:  { historyImages: 12, inlineImages:  6, runtimes: 10, previews: 1, prefetch: false },
+  performance: { historyImages: 48, inlineImages: 24, runtimes: 64, previews: 8, agentPages: 3, agentBytes: 16 << 20, prefetch: true },
+  balanced:    { historyImages: 24, inlineImages: 12, runtimes: 24, previews: 3, agentPages: 2, agentBytes: 8 << 20, prefetch: true },
+  low_memory:  { historyImages: 12, inlineImages:  6, runtimes: 10, previews: 1, agentPages: 1, agentBytes: 4 << 20, prefetch: false },
 } satisfies Record<ResourceMode, object>;
 
 const KEY = "cc-remote:browser-resource-mode";

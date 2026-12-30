@@ -674,3 +674,30 @@ def test_agent_resumed_after_restart_keeps_its_original_card(tmp_path, monkeypat
         assert ctx.claude_agents.snapshot(original).status == "succeeded"
 
     asyncio.run(run())
+
+
+def test_live_agent_cursors_freeze_an_append_only_prefix(monkeypatch):
+    async def check():
+        machine, _ = _mk_machine()
+        ctx = _mk_ctx("session", "session")
+        machine.sessions[ctx.key] = ctx
+        registry = ctx.claude_agents = ClaudeAgentRegistry(64000)
+        monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_a, **_kw: None)
+        run = registry._ensure_run("launch")
+        def tool(i):
+            return {"type": "tool_use", "tool_use_id": str(i), "tool": "mock", "input": {}}
+        run.append([tool(i) for i in range(193)])
+        cmd = SimpleNamespace(session_id=ctx.key, run_id=run.run_id, request_id="r", client_id="web", limit=192)
+        page = await machine._handle_get_agent_detail(cmd)
+        assert page.events[0]["agent_step"] == 2
+        cmd.before, cmd.detail_revision = page.oldest_cursor, page.detail_revision
+        run.append([tool(193)])
+        first = await machine._handle_get_agent_detail(cmd)
+        assert first.authoritative and not first.has_more and first.has_newer
+        assert [e["agent_step"] for e in first.events] == [1]
+        cmd.before = first.newer_cursor
+        tail = await machine._handle_get_agent_detail(cmd)
+        assert tail.events == page.events
+        run.revision_epoch += 1
+        assert not (await machine._handle_get_agent_detail(cmd)).authoritative
+    asyncio.run(check())
