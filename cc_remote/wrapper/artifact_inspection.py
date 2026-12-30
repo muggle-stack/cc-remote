@@ -20,8 +20,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from PIL import Image, ImageOps
 
+from cc_remote.attachments import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.media_upload import MEDIA_VIDEO_SUFFIXES
-from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.wrapper.artifact_rendering import (
     VIEWPORT,
     WorkspaceAssets,
