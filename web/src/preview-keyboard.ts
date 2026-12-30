@@ -18,3 +18,18 @@ export function installPreviewEscape() {
     }
   });
 }
+
+/** Only the outer HTML and Bridge runners relay shortcuts. Like the key
+ * listener above, this must also work when serialized into the sandbox. */
+export function installPreviewShortcutRelay() {
+  window.addEventListener("message", (event) => {
+    const type = event.data?.type;
+    if (type !== "cc-remote-preview-escape" && type !== "cc-remote-preview-chat") return;
+    const frame = document.activeElement;
+    if (!(frame instanceof HTMLIFrameElement) || !frame.hasAttribute("srcdoc")
+        || frame.getAttribute("sandbox") !== "allow-scripts" || event.origin !== "null"
+        || !event.source || event.source !== frame.contentWindow) return;
+    // Never forward a child payload or transferred ports to the host.
+    parent.postMessage({ type }, "*");
+  });
+}

@@ -194,7 +194,54 @@ document.getElementById('embedded-rotate').onclick=()=>{
  document.getElementById('embedded-status').textContent='已旋转';
 };</script></body>''')
             (root / "viewer/too-large.html").write_text(" " * (16 * 1024 * 1024 + 1))
-            for name, label in [("embedded", "内嵌模型测试"), ("too-large", "HTML 超限测试")]:
+            shutil.copyfile(Path(__file__).parent / "fixtures/preview-srcdoc.html", root / "viewer/srcdoc.html")
+            (root / "viewer/microtasks.html").write_text("""<!doctype html><body>
+<output>waiting</output>
+<script>
+  const steps = ["first"];
+  queueMicrotask(() => Promise.resolve().then(() => steps.push("nested")));
+</script>
+<script>
+  steps.push("second");
+  Promise.resolve().then(() => queueMicrotask(() => {
+    document.addEventListener("DOMContentLoaded", () => steps.push("dom"));
+    addEventListener("load", () => {
+      document.querySelector("output").textContent = steps.join(" ") + " load";
+    });
+  }));
+</script>""")
+            (root / "viewer/library.js").write_text("window.library = 'ready';")
+            (root / "viewer/mixed.html").write_text("""<!doctype html><head>
+<script src="./library.js"></script><script type="module">window.plugin = window.library;</script>
+</head><body>
+<iframe title="child" srcdoc='<script>
+  parent.postMessage("ready", "*");
+  addEventListener("message", e => {
+    if (e.source === parent && e.data === "init") parent.postMessage("initialized", "*");
+  });
+</script>'></iframe>
+<iframe title="edited" srcdoc="<p>original</p>"></iframe>
+<iframe title="removed" srcdoc="<p>removed</p>"></iframe>
+<output>waiting</output>
+<script>
+  const frame = document.querySelector('iframe');
+  document.querySelector('[title=edited]').srcdoc = '<p>replacement</p>';
+  document.addEventListener('DOMContentLoaded', () => document.querySelector('[title=removed]').remove());
+  addEventListener('load', () => frame.contentWindow.postMessage('init', '*'));
+  addEventListener('message', event => {
+    if (event.source !== frame.contentWindow) return;
+    const output = document.querySelector('output');
+    if (event.data === window.plugin) output.textContent = event.data;
+    if (event.data === 'initialized') output.dataset.initialized = 'yes';
+  });
+</script>""")
+            sites.append(site.model_copy(update={"id": "mixed", "label": "混合脚本测试", "entry": "/viewer/mixed.html",
+                                                 "paths": ["/viewer/mixed.html", "/viewer/library.js"]}))
+            (root / "viewer/external-frame.html").write_text(
+                '<iframe src="https://cc-remote-preview-test.invalid/frame" srcdoc="ambiguous"></iframe>')
+            for name, label in [("embedded", "内嵌模型测试"), ("too-large", "HTML 超限测试"),
+                                ("microtasks", "脚本微任务测试"),
+                                ("srcdoc", "内嵌页面测试"), ("external-frame", "外部页面测试")]:
                 sites.append(site.model_copy(update={"id": name, "label": label,
                                                      "entry": f"/viewer/{name}.html",
                                                      "paths": [f"/viewer/{name}.html"]}))

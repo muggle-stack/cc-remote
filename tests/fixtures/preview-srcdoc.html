@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<style>
+body { color: #202325; background: #fff }
+button { background: white }
+#accent { color: #176342 }
+iframe { display: block; width: 95%; height: 90px }
+</style></head><body>
+<noscript><!--</noscript><span id="outer-fallback">仅无脚本可见</span>--></noscript>
+<button id="switch">切换状态</button><button id="accent">原有配色</button>
+<iframe title="内嵌页面" srcdoc='<!-- license > -->
+<!-- generated for <!doctype html> --> <!doctype html><html lang="zh">
+<head>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2Zy8+">
+<link rel="preconnect" href="http://127.0.0.1:4178">
+<link rel="dns-prefetch" href="//127.0.0.1">
+<link rel="preload" href="data:text/plain,unused" as="fetch">
+</head>
+<body data-demo="yes"><output>初始状态</output><input aria-label="嵌入草稿">
+<noscript><!--</noscript><span id="child-fallback">仅无脚本可见</span>--></noscript>
+<script>
+  parent.postMessage("ready", "*");
+  try { parent.document.body.dataset.escaped = "yes"; }
+  catch { document.body.dataset.isolated = "yes"; }
+  fetch("https://cc-remote-preview-test.invalid/private")
+    .catch(() => { document.body.dataset.offline = "yes"; });
+  addEventListener("message", event => {
+    if (event.source !== parent) return;
+    if (event.data === "init") document.body.dataset.initialized = "yes";
+    if (event.data !== "next") return;
+    document.querySelector("output").textContent = "已切换";
+    parent.postMessage("done", "*");
+  });
+</script></body></html>'></iframe>
+<iframe title="受限页面" sandbox="allow-forms" srcdoc='<body><noscript><p>静态内容</p></noscript><script>document.body.textContent = "不应运行"</script>'></iframe>
+<iframe title="权限限制" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+  allow="camera; microphone" allowfullscreen srcdoc="<p>只允许脚本</p>"></iframe>
+<script>
+  const child = document.querySelector("iframe");
+  const button = document.getElementById("switch");
+  child.addEventListener("load", () => button.dataset.childLoaded = "yes");
+  addEventListener("load", () => {
+    button.dataset.loadOrder = button.dataset.childLoaded || "early";
+    child.contentWindow.postMessage("init", "*");
+  });
+  button.onclick = () => child.contentWindow.postMessage("next", "*");
+  addEventListener("message", event => {
+    if (event.source === child.contentWindow && event.data === "ready") button.dataset.ready = "yes";
+    if (event.source === child.contentWindow && event.data === "done") button.textContent = "收到回执";
+  });
+</script></body></html>

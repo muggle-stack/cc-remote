@@ -1,6 +1,7 @@
 import { parse as parseJS } from "acorn";
 import { generate, parse as parseCSS, walk as walkCSS, type CssNode } from "css-tree";
 import parseSrcset from "parse-srcset";
+import { prepareInlineFrames } from "../html-preview";
 import { Resources, VIRTUAL_ORIGIN } from "./resources";
 import type { MediaAsset } from "./media";
 
@@ -153,9 +154,12 @@ export class Compiler {
   async document() {
     const html = await this.resources.text(this.entry, "document");
     const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("noscript").forEach(node => node.remove());
     const base = this.entry;
-    if (doc.querySelector("base, iframe, frame, object, embed"))
-      throw new Error("此页面使用自定义 base 或嵌入页面，Bridge 暂不支持；请使用 Isolated 模式。");
+    if (doc.querySelector("base, frame, object, embed"))
+      throw new Error("此页面使用自定义 base 或嵌入对象，Bridge 暂不支持；请使用 Isolated 模式。");
+    const frameIssue = prepareInlineFrames(doc, source => this.resources.checkCode(source, base));
+    if (frameIssue) throw new Error(frameIssue);
     // HTTP response policy remains authoritative; project metadata cannot relax it.
     doc.querySelectorAll("meta[http-equiv]").forEach((node) => node.remove());
     for (const element of doc.querySelectorAll('script[type="importmap"]')) {

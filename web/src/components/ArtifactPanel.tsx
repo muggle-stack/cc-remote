@@ -21,6 +21,7 @@ import { parseLocalFileTarget } from "../file-link";
 import {
   buildInteractiveSandboxDocument,
   PREVIEW_ROOT_ATTRIBUTE,
+  prepareInlineFrames,
   type HtmlPreviewRootAttributes,
   type HtmlPreviewTheme,
 } from "../html-preview";
@@ -164,6 +165,9 @@ function prepareHtml(content: string, file: string) {
   const template = document.createElement("template");
   template.innerHTML = content;
   const root = template.content;
+  // The runner reparses this markup with scripting enabled. Drop the inert
+  // fallback tree before discovering resources or serializing the template.
+  root.querySelectorAll("noscript").forEach(element => element.remove());
   const images = new Set<string>();
   let blocked = !!root.querySelector('link[rel~="stylesheet"],script[src]');
   // Templates intentionally discard the document wrappers. Parse those
@@ -199,8 +203,9 @@ function prepareHtml(content: string, file: string) {
       attributes.body = collect(wrapper.querySelector(":scope > body")?.attributes);
     }
   }
-  root.querySelectorAll("iframe,object,embed,form,base,link,meta[http-equiv],script[src]")
+  root.querySelectorAll("object,embed,form,base,link,meta[http-equiv],script[src]")
     .forEach(element => element.remove());
+  const frameIssue = prepareInlineFrames(root);
   for (const element of root.querySelectorAll("*")) {
     element.removeAttribute("data-cc-preview-image");
     for (const attribute of Array.from(element.attributes)) {
@@ -238,7 +243,7 @@ function prepareHtml(content: string, file: string) {
       style.textContent = css;
     }
   }
-  return { template, images: [...images], blocked, attributes };
+  return { template, images: [...images], blocked, frameIssue, attributes };
 }
 
 function HtmlArtifactPreview({ content, artifact, machineId, theme, requestAsset, onAuthorizePreview }: {
@@ -308,9 +313,10 @@ function HtmlArtifactPreview({ content, artifact, machineId, theme, requestAsset
   const { missing } = documentPreview;
   return <div className="artifact-html-stage">
     <PagePreviewZoom zoom={zoom} label="HTML 缩放" />
-    {(prepared.blocked || missing.length > 0) && <div className="preview-truncated" role="status">
-      部分资源未加载。{related ? <button type="button" onClick={() => viewer?.open(related)}>打开远程预览</button>
-        : "依赖外部脚本或样式的页面可用远程预览打开。"}
+    {(prepared.frameIssue || prepared.blocked || missing.length > 0) && <div className="preview-truncated" role="status">
+      部分资源未加载。{prepared.frameIssue}
+      {related ? <button type="button" onClick={() => viewer?.open(related)}>打开远程预览</button>
+        : !prepared.frameIssue && "依赖外部脚本或样式的页面可用远程预览打开。"}
     </div>}
     {missing.map(path => {
       const auth = artifact.assets?.[path]?.authorization;

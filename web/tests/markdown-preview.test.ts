@@ -1963,7 +1963,8 @@ $$`,
   assert.match(artifactPanelSource, /document\.createElement\("template"\)[\s\S]*template\.innerHTML/);
   assert.match(artifactPanelSource, /sandbox="allow-scripts"/);
   assert.doesNotMatch(artifactPanelSource, /allow-same-origin/);
-  assert.match(artifactPanelSource, /iframe,object,embed,form,base,link,meta\[http-equiv\],script\[src\]/);
+  assert.match(artifactPanelSource, /object,embed,form,base,link,meta\[http-equiv\],script\[src\]/);
+  assert.match(artifactPanelSource, /prepareInlineFrames\(root\)/);
   const htmlLoadingMarkup = renderToStaticMarkup(createElement(ArtifactPanel, {
     artifact: { file: "preview.html", kind: "file", loading: true },
     active: "diff", hasBtw: false, onTab: () => {}, onClose: () => {},

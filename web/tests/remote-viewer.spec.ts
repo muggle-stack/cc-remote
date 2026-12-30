@@ -37,6 +37,81 @@ test("Bridge preserves authored root theme and inline mask probes without copyin
   await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
 });
 
+test("Bridge isolates inline srcdoc pages and still rejects URL frames", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  const outbound: string[] = [];
+  await page.route("https://cc-remote-preview-test.invalid/**", route => {
+    outbound.push(route.request().url());
+    return route.abort();
+  });
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^内嵌页面测试/ }).click();
+  const outer = page.frameLocator(".viewer-stage iframe");
+  const inner = outer.locator('iframe[title="内嵌页面"]');
+  await expect(inner).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(outer.locator("#switch")).toHaveAttribute("data-ready", "yes");
+  await expect(outer.locator("#switch")).toHaveAttribute("data-load-order", "yes");
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-initialized", "yes");
+  await expect(inner.contentFrame().locator("head meta[http-equiv]")).toHaveAttribute("http-equiv", "Content-Security-Policy");
+  await expect(outer.locator("#outer-fallback")).toHaveCount(0);
+  await expect(inner.contentFrame().locator("#child-fallback")).toHaveCount(0);
+  await expect(inner.contentFrame().locator("link")).toHaveCount(1);
+  await expect(inner.contentFrame().locator("link")).toHaveAttribute("rel", "icon");
+  expect(await inner.contentFrame().locator("html").evaluate(el => el.ownerDocument.doctype?.name)).toBe("html");
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-isolated", "yes");
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-offline", "yes");
+  await outer.locator("#switch").click();
+  await expect(inner.contentFrame().locator("output")).toHaveText("已切换");
+  await expect(outer.locator("#switch")).toHaveText("收到回执");
+  await expect(outer.frameLocator('iframe[title="受限页面"]').locator("p")).toHaveText("静态内容");
+  const permissions = outer.locator('iframe[title="权限限制"]');
+  await expect(permissions).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(permissions).not.toHaveAttribute("allow");
+  await expect(permissions).not.toHaveAttribute("allowfullscreen");
+  await expect(permissions).toHaveAttribute("referrerpolicy", "no-referrer");
+  await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
+  await page.getByRole("button", { name: "切换预览", exact: true }).click();
+  await page.getByRole("button", { name: /^外部页面测试/ }).click();
+  await expect(page.locator(".viewer-error-banner")).toContainText("不能指定 src 地址");
+  expect(outbound).toEqual([]);
+});
+
+test("Bridge forwards Escape from a focused srcdoc without reloading it", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^内嵌页面测试/ }).click();
+  const panel = page.locator(".remote-viewer-panel");
+  await panel.getByRole("button", { name: "居中展开远程预览" }).click();
+  const input = panel.frameLocator("iframe").frameLocator('iframe[title="内嵌页面"]').getByRole("textbox");
+  await input.click();
+  await page.keyboard.type("keep this");
+  await page.keyboard.press("Escape");
+  await expect(panel).not.toHaveClass(/panel-expanded/);
+  await expect(input).toHaveValue("keep this");
+});
+
+test("Bridge drains nested microtasks before the next inline script and lifecycle events", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^脚本微任务测试/ }).click();
+  const outer = page.frameLocator(".viewer-stage iframe");
+  await expect(outer.locator("output")).toHaveText("first nested second dom load");
+  await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
+});
+
+test("Bridge starts srcdoc after external and module scripts without replacing an edited child", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^混合脚本测试/ }).click();
+  const outer = page.frameLocator(".viewer-stage iframe");
+  await expect(outer.locator("output")).toHaveText("ready");
+  await expect(outer.locator("output")).toHaveAttribute("data-initialized", "yes");
+  await expect(outer.locator('iframe[title="removed"]')).toHaveCount(0);
+  await expect(outer.frameLocator('iframe[title="edited"]').locator("p")).toHaveText("replacement");
+  await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
+});
+
 test("HTML page zoom fits wide content and preserves controls and retained state", async ({ page }, info) => {
   await page.getByRole("button", { name: "打开远程预览" }).click();
   await page.getByRole("button", { name: /^宽页面缩放测试/ }).click();
