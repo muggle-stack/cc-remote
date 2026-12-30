@@ -115,13 +115,12 @@ if (id && parent !== window && opaque) {
       // Keep the base in place: removing/reinserting it momentarily restores
       // the real document URL and triggers base-uri violations in Chromium.
       for (const child of Array.from(document.head.childNodes)) if (child !== logicalBase) child.remove();
-      // A preceding module or external script can yield before the parent
-      // installs its message listener. Keep the frame available to scripts,
-      // but delay its first srcdoc navigation until they have all run.
+      // Keep the frame elements available to parent scripts, but delay the
+      // first srcdoc navigation until they can receive the child's ready message.
       const frames = Array.from(doc.querySelectorAll<HTMLIFrameElement>("iframe[srcdoc]"));
       const waitForFrames = frames.length ? trackInlineFrames(frames) : undefined;
       const deferredFrames = new Map<HTMLIFrameElement, string>();
-      if (scripts.some(item => item.type !== "inline")) {
+      if (scripts.length) {
         for (const frame of frames) {
           deferredFrames.set(frame, frame.srcdoc);
           frame.removeAttribute("srcdoc");
@@ -146,16 +145,11 @@ if (id && parent !== window && opaque) {
       }, true);
       // Handle fragments on bubble so page controls can cancel their own links.
       window.addEventListener("click", followFragment);
+      // Even inline scripts run from Blob URLs so the browser drains nested
+      // microtasks before the next script or the synthetic DOMContentLoaded.
       for (const item of scripts) {
-        const script = document.createElement("script");
-        // A srcdoc child can post its initial state on the next task. Preserve
-        // synchronous inline scripts so the page can register its listeners first.
-        if (item.type === "inline") {
-          script.textContent = item.source;
-          document.body.append(script);
-          continue;
-        }
         await new Promise<void>((resolve, reject) => {
+          const script = document.createElement("script");
           if (item.type === "module") {
             script.type = "module";
             script.src = resources.blob(`import ${JSON.stringify(item.source)};`, "text/javascript");

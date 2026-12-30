@@ -7,7 +7,7 @@ import type { MediaAsset } from "./media";
 
 interface Node { type: string; start: number; end: number; [key: string]: unknown }
 interface Module { id: string; url: string; source?: string; compiled?: string }
-interface Script { type: "module" | "classic" | "inline"; source: string }
+interface Script { type: "module" | "classic"; source: string }
 interface Edit { start: number; end: number; value: string }
 
 function walk(node: unknown, visit: (node: Node) => void) {
@@ -189,13 +189,11 @@ export class Compiler {
           this.modules.get(url.href)!.source = node.textContent ?? "";
           scripts.push({ type: "module", source: id });
         }
-      } else if (!src) {
-        scripts.push({ type: "inline", source: this.compileJS(node.textContent ?? "", base, false) });
-      } else if (new URL(src, base).origin !== VIRTUAL_ORIGIN) {
+      } else if (src && new URL(src, base).origin !== VIRTUAL_ORIGIN) {
         scripts.push({ type: "classic", source: this.specifier(src, base) });
       } else {
-        const url = this.resources.url(src, base).href;
-        const source = await this.resources.text(url);
+        const url = src ? this.resources.url(src, base).href : base;
+        const source = src ? await this.resources.text(url) : node.textContent ?? "";
         scripts.push({ type: "classic", source: this.resources.blob(this.compileJS(source, url, false), "text/javascript") });
       }
       node.remove();

@@ -195,6 +195,21 @@ document.getElementById('embedded-rotate').onclick=()=>{
 };</script></body>''')
             (root / "viewer/too-large.html").write_text(" " * (16 * 1024 * 1024 + 1))
             shutil.copyfile(Path(__file__).parent / "fixtures/preview-srcdoc.html", root / "viewer/srcdoc.html")
+            (root / "viewer/microtasks.html").write_text("""<!doctype html><body>
+<output>waiting</output>
+<script>
+  const steps = ["first"];
+  queueMicrotask(() => Promise.resolve().then(() => steps.push("nested")));
+</script>
+<script>
+  steps.push("second");
+  Promise.resolve().then(() => queueMicrotask(() => {
+    document.addEventListener("DOMContentLoaded", () => steps.push("dom"));
+    addEventListener("load", () => {
+      document.querySelector("output").textContent = steps.join(" ") + " load";
+    });
+  }));
+</script>""")
             (root / "viewer/library.js").write_text("window.library = 'ready';")
             (root / "viewer/mixed.html").write_text("""<!doctype html><head>
 <script src="./library.js"></script><script type="module">window.plugin = window.library;</script>
@@ -225,6 +240,7 @@ document.getElementById('embedded-rotate').onclick=()=>{
             (root / "viewer/external-frame.html").write_text(
                 '<iframe src="https://cc-remote-preview-test.invalid/frame" srcdoc="ambiguous"></iframe>')
             for name, label in [("embedded", "内嵌模型测试"), ("too-large", "HTML 超限测试"),
+                                ("microtasks", "脚本微任务测试"),
                                 ("srcdoc", "内嵌页面测试"), ("external-frame", "外部页面测试")]:
                 sites.append(site.model_copy(update={"id": name, "label": label,
                                                      "entry": f"/viewer/{name}.html",

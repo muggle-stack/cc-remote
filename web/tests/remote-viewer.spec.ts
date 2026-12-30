@@ -91,6 +91,15 @@ test("Bridge forwards Escape from a focused srcdoc without reloading it", async 
   await expect(input).toHaveValue("keep this");
 });
 
+test("Bridge drains nested microtasks before the next inline script and lifecycle events", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^脚本微任务测试/ }).click();
+  const outer = page.frameLocator(".viewer-stage iframe");
+  await expect(outer.locator("output")).toHaveText("first nested second dom load");
+  await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
+});
+
 test("Bridge starts srcdoc after external and module scripts without replacing an edited child", async ({ page }) => {
   test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
   await page.getByRole("button", { name: "打开远程预览" }).click();
