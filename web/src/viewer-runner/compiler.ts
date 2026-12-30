@@ -1,12 +1,13 @@
 import { parse as parseJS } from "acorn";
 import { generate, parse as parseCSS, walk as walkCSS, type CssNode } from "css-tree";
 import parseSrcset from "parse-srcset";
+import { prepareInlineFrames } from "../html-preview";
 import { Resources, VIRTUAL_ORIGIN } from "./resources";
 import type { MediaAsset } from "./media";
 
 interface Node { type: string; start: number; end: number; [key: string]: unknown }
 interface Module { id: string; url: string; source?: string; compiled?: string }
-interface Script { type: "module" | "classic"; source: string }
+interface Script { type: "module" | "classic" | "inline"; source: string }
 interface Edit { start: number; end: number; value: string }
 
 function walk(node: unknown, visit: (node: Node) => void) {
@@ -153,9 +154,12 @@ export class Compiler {
   async document() {
     const html = await this.resources.text(this.entry, "document");
     const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("noscript").forEach(node => node.remove());
     const base = this.entry;
-    if (doc.querySelector("base, iframe, frame, object, embed"))
-      throw new Error("此页面使用自定义 base 或嵌入页面，Bridge 暂不支持；请使用 Isolated 模式。");
+    if (doc.querySelector("base, frame, object, embed"))
+      throw new Error("此页面使用自定义 base 或嵌入对象，Bridge 暂不支持；请使用 Isolated 模式。");
+    const frameIssue = prepareInlineFrames(doc, source => this.resources.checkCode(source, base));
+    if (frameIssue) throw new Error(frameIssue);
     // HTTP response policy remains authoritative; project metadata cannot relax it.
     doc.querySelectorAll("meta[http-equiv]").forEach((node) => node.remove());
     for (const element of doc.querySelectorAll('script[type="importmap"]')) {
@@ -185,11 +189,13 @@ export class Compiler {
           this.modules.get(url.href)!.source = node.textContent ?? "";
           scripts.push({ type: "module", source: id });
         }
-      } else if (src && new URL(src, base).origin !== VIRTUAL_ORIGIN) {
+      } else if (!src) {
+        scripts.push({ type: "inline", source: this.compileJS(node.textContent ?? "", base, false) });
+      } else if (new URL(src, base).origin !== VIRTUAL_ORIGIN) {
         scripts.push({ type: "classic", source: this.specifier(src, base) });
       } else {
-        const url = src ? this.resources.url(src, base).href : base;
-        const source = src ? await this.resources.text(url) : node.textContent ?? "";
+        const url = this.resources.url(src, base).href;
+        const source = await this.resources.text(url);
         scripts.push({ type: "classic", source: this.resources.blob(this.compileJS(source, url, false), "text/javascript") });
       }
       node.remove();

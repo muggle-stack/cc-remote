@@ -79,6 +79,16 @@ if (id && parent !== window && opaque) {
       // Keep the base in place: removing/reinserting it momentarily restores
       // the real document URL and triggers base-uri violations in Chromium.
       for (const child of Array.from(document.head.childNodes)) if (child !== logicalBase) child.remove();
+      // A preceding module or external script can yield before the parent
+      // installs its message listener. Keep the frame available to scripts,
+      // but delay its first srcdoc navigation until they have all run.
+      const pendingFrames = new Map<HTMLIFrameElement, string>();
+      if (scripts.some(item => item.type !== "inline")) {
+        for (const frame of doc.querySelectorAll<HTMLIFrameElement>("iframe[srcdoc]")) {
+          pendingFrames.set(frame, frame.srcdoc);
+          frame.removeAttribute("srcdoc");
+        }
+      }
       document.head.append(...Array.from(doc.head.childNodes));
       document.body.replaceWith(doc.body);
       // WebKit may keep the empty resource selection made in DOMParser's inert
@@ -99,8 +109,15 @@ if (id && parent !== window && opaque) {
       // Handle fragments on bubble so page controls can cancel their own links.
       window.addEventListener("click", followFragment);
       for (const item of scripts) {
+        const script = document.createElement("script");
+        // A srcdoc child can post its initial state on the next task. Preserve
+        // synchronous inline scripts so the page can register its listeners first.
+        if (item.type === "inline") {
+          script.textContent = item.source;
+          document.body.append(script);
+          continue;
+        }
         await new Promise<void>((resolve, reject) => {
-          const script = document.createElement("script");
           if (item.type === "module") {
             script.type = "module";
             script.src = resources.blob(`import ${JSON.stringify(item.source)};`, "text/javascript");
@@ -109,6 +126,9 @@ if (id && parent !== window && opaque) {
           script.onerror = () => reject(new Error("预览脚本加载失败，请检查已登记的 CDN 来源。"));
           document.body.append(script);
         });
+      }
+      for (const [frame, source] of pendingFrames) {
+        if (frame.isConnected && !frame.hasAttribute("srcdoc") && !frame.hasAttribute("src")) frame.srcdoc = source;
       }
       document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
       window.dispatchEvent(new Event("load"));

@@ -194,7 +194,28 @@ document.getElementById('embedded-rotate').onclick=()=>{
  document.getElementById('embedded-status').textContent='已旋转';
 };</script></body>''')
             (root / "viewer/too-large.html").write_text(" " * (16 * 1024 * 1024 + 1))
-            for name, label in [("embedded", "内嵌模型测试"), ("too-large", "HTML 超限测试")]:
+            shutil.copyfile(Path(__file__).parent / "fixtures/preview-srcdoc.html", root / "viewer/srcdoc.html")
+            (root / "viewer/library.js").write_text("window.library = 'ready';")
+            (root / "viewer/mixed.html").write_text("""<!doctype html><head>
+<script src="./library.js"></script><script type="module">window.plugin = window.library;</script>
+</head><body>
+<iframe title="child" srcdoc='<script>parent.postMessage("ready", "*")</script>'></iframe>
+<iframe title="edited" srcdoc="<p>original</p>"></iframe>
+<output>waiting</output>
+<script>
+  const frame = document.querySelector('iframe');
+  document.querySelector('[title=edited]').srcdoc = '<p>replacement</p>';
+  addEventListener('message', event => {
+    if (event.source === frame.contentWindow && event.data === window.plugin)
+      document.querySelector('output').textContent = event.data;
+  });
+</script>""")
+            sites.append(site.model_copy(update={"id": "mixed", "label": "混合脚本测试", "entry": "/viewer/mixed.html",
+                                                 "paths": ["/viewer/mixed.html", "/viewer/library.js"]}))
+            (root / "viewer/external-frame.html").write_text(
+                '<iframe src="https://cc-remote-preview-test.invalid/frame" srcdoc="ambiguous"></iframe>')
+            for name, label in [("embedded", "内嵌模型测试"), ("too-large", "HTML 超限测试"),
+                                ("srcdoc", "内嵌页面测试"), ("external-frame", "外部页面测试")]:
                 sites.append(site.model_copy(update={"id": name, "label": label,
                                                      "entry": f"/viewer/{name}.html",
                                                      "paths": [f"/viewer/{name}.html"]}))

@@ -17022,16 +17022,20 @@ async function applyProductionCsp(
   }, productionCsp);
 }
 
-async function gotoWithProductionCsp(
-  page: import("@playwright/test").Page,
-  path: string,
-): Promise<void> {
+async function applyHtmlRunnerCsp(page: import("@playwright/test").Page) {
   await page.route("**/html-preview-runner.html", async route => {
     const response = await route.fetch();
     await route.fulfill({ response, headers: { ...response.headers(),
       "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
     } });
   });
+}
+
+async function gotoWithProductionCsp(
+  page: import("@playwright/test").Page,
+  path: string,
+): Promise<void> {
+  await applyHtmlRunnerCsp(page);
   await page.route("**/tests/history-browser.html*", async (route) => {
     const response = await route.fetch();
     const body = await response.text();
@@ -17250,13 +17254,20 @@ test("HTML preview fits local resources in the frame and downloads the original 
 });
 
 async function openTruncatedHtml(page: import("@playwright/test").Page, size: number,
-  handle: (route: import("@playwright/test").Route) => Promise<void>, mediaId?: string) {
+  handle: (route: import("@playwright/test").Route) => Promise<void>, mediaId?: string, related = false) {
   const path = "/tmp/layout/screens.html";
   const relay = await mockRightPanelRelay(page, { retained: false, seedTurns: [{
     id: "screens", prompt: "查看截图", done: true,
     blocks: [{ kind: "text", message_id: "screens-answer", channel: "final", done: true,
       text: `[截图](<${path}>)` }],
   }] });
+  if (related) {
+    await page.route("**/api/viewers", route => route.fulfill({ json: { enabled: true, sites: [VIEWER_LINK_SITE] } }));
+    await page.route("**/api/viewers/pages", route => route.fulfill({ json: { pages: [{
+      id: "screens-page", machine_id: VIEWER_LINK_SITE.machine_id, site_id: VIEWER_LINK_SITE.id,
+      entry: VIEWER_LINK_SITE.entry, label: VIEWER_LINK_SITE.label, references: [path], turn_ids: [], available: true,
+    }] } }));
+  }
   await page.route("**/api/media/**", handle);
   await page.goto("/");
   await page.getByRole("button", { name: `在 Remote 中打开 ${path}`, exact: true }).click();
@@ -17266,6 +17277,80 @@ async function openTruncatedHtml(page: import("@playwright/test").Page, size: nu
     path, format: "html", content: "<p>仅有开头</p>", truncated: true, size, media_id: mediaId });
   return { panel: page.locator(".artifact-panel:visible"), relay };
 }
+
+test("HTML preview keeps srcdoc interaction and visible buttons under a dark theme", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await applyHtmlRunnerCsp(page);
+  const bytes = readFileSync(new URL("../../tests/fixtures/preview-srcdoc.html", import.meta.url));
+  const { panel, relay } = await openTruncatedHtml(page, bytes.length, route => route.fulfill({ body: bytes }), "a".repeat(32));
+  const outer = panel.frameLocator('iframe[title="HTML 交互预览"]');
+  const inner = outer.locator('iframe[title="内嵌页面"]');
+  await expect(outer.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(outer.locator("#switch")).toHaveCSS("color", "rgb(32, 35, 37)");
+  await expect(outer.locator("#accent")).toHaveCSS("color", "rgb(23, 99, 66)");
+  await expect(outer.locator("#switch")).toHaveAttribute("data-ready", "yes");
+  await expect(inner).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(outer.locator("#outer-fallback")).toHaveCount(0);
+  const child = inner.contentFrame();
+  await expect(child.locator("#child-fallback")).toHaveCount(0);
+  await expect(child.locator("link")).toHaveCount(1);
+  await expect(child.locator("link")).toHaveAttribute("rel", "icon");
+  await expect(child.locator("body")).toHaveAttribute("data-demo", "yes");
+  expect(await child.locator("html").evaluate(el => [
+    el.ownerDocument.doctype?.name, el.ownerDocument.compatMode, el.getAttribute("lang"),
+  ])).toEqual(["html", "CSS1Compat", "zh"]);
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-isolated", "yes");
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-offline", "yes");
+  await outer.locator("#switch").click();
+  await expect(inner.contentFrame().locator("output")).toHaveText("已切换");
+  await expect(outer.locator("#switch")).toHaveText("收到回执");
+  const restricted = outer.frameLocator('iframe[title="受限页面"]');
+  await expect(restricted.locator("p")).toHaveText("静态内容");
+  await expect(restricted.locator("meta[http-equiv]")).not.toHaveAttribute("content", /script-src/);
+  await expect(panel.getByText("部分资源未加载。")).toHaveCount(0);
+  expect(relay.commands.filter(command => command.type === "get_preview_asset")).toEqual([]);
+});
+
+test("HTML preview keeps the associated remote preview action beside a frame warning", async ({ page }) => {
+  const bytes = Buffer.from('<h1>示例</h1><iframe src="child.html"></iframe>');
+  const { panel } = await openTruncatedHtml(page, bytes.length, route => route.fulfill({ body: bytes }),
+    "a".repeat(32), true);
+  await expect(panel.getByRole("status")).toContainText("不能指定 src 地址");
+  await page.route("**/api/viewers/open", route => route.fulfill({ status: 503, json: { error: "device_offline" } }));
+  const [opened] = await Promise.all([page.waitForRequest("**/api/viewers/open"),
+    panel.getByRole("button", { name: "打开远程预览" }).click()]);
+  expect(opened.postDataJSON()).toMatchObject({ machine_id: VIEWER_LINK_SITE.machine_id, site_id: VIEWER_LINK_SITE.id });
+});
+
+test("HTML preview skips external, nested and oversized srcdoc frames without loading assets", async ({ page }) => {
+  const outbound: string[] = [];
+  await page.route("https://cc-remote-preview-test.invalid/**", route => {
+    outbound.push(route.request().url());
+    return route.abort();
+  });
+  const bytes = Buffer.from('<h1>保留正文</h1><iframe src="https://cc-remote-preview-test.invalid/page"></iframe>'
+    + '<iframe src="other.html" srcdoc="ambiguous"></iframe>'
+    + '<iframe srcdoc="&lt;iframe srcdoc=&quot;deep&quot;&gt;&lt;/iframe&gt;"></iframe>'
+    + '<iframe srcdoc="&lt;script src=&quot;local.js&quot;&gt;&lt;/script&gt;"></iframe>'
+    + '<iframe srcdoc="&lt;meta http-equiv=refresh content=0&gt;"></iframe>'
+    + '<iframe srcdoc="' + '字'.repeat(710000) + '"></iframe>');
+  const { panel, relay } = await openTruncatedHtml(page, bytes.length, route => route.fulfill({ body: bytes }), "a".repeat(32));
+  const outer = panel.frameLocator('iframe[title="HTML 交互预览"]');
+  await expect(outer.locator("h1")).toHaveText("保留正文");
+  await expect(outer.locator("iframe")).toHaveCount(0);
+  await expect(panel.getByText("部分资源未加载。")).toContainText("不能指定 src 地址");
+  expect(relay.commands.filter(command => command.type === "get_preview_asset")).toEqual([]);
+  expect(outbound).toEqual([]);
+});
+
+test("HTML preview bounds the number of inline frames and keeps the first eight", async ({ page }) => {
+  const bytes = Buffer.from(Array.from({ length: 9 }, (_, i) => `<iframe srcdoc="<p>${i}</p>"></iframe>`).join(""));
+  const { panel } = await openTruncatedHtml(page, bytes.length, route => route.fulfill({ body: bytes }), "a".repeat(32));
+  const frames = panel.frameLocator('iframe[title="HTML 交互预览"]').locator("iframe");
+  await expect(frames).toHaveCount(8);
+  await expect(frames.last().contentFrame().locator("p")).toHaveText("7");
+  await expect(panel.getByText("部分资源未加载。")).toContainText("最多支持 8 个");
+});
 
 test("HTML preview streams a large original into the isolated frame and keeps the download", async ({ page }) => {
   const mediaId = "b".repeat(32);
