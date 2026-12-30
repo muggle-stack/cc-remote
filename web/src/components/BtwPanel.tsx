@@ -1,4 +1,6 @@
-import type { Engine } from "../protocol";
+import { ENGINE_LABELS, type Engine } from "../protocol";
+import { btwActivity } from "../use-btw-activity";
+import { safeDisplayName } from "../turn-notification";
 import AsyncQuestionHost from "./AsyncQuestionDialog";
 import { AsyncQuestionStore } from "../async-question-state";
 import type { AsyncQuestionSource } from "../use-async-question-dismissals";
@@ -25,6 +27,7 @@ import { SpeedPicker } from "./SpeedPicker";
 import { PanelTabs, type RightPanelView } from "./PanelTabs";
 import { NoticeStack } from "./NoticeStack";
 import type {
+  AppState,
   Artifact,
   PendingQuery,
   PreviewAuthorizationState,
@@ -89,6 +92,8 @@ import "./DshSidechat.css";
 
 interface Props {
   onOpenArtifacts?: () => void;
+  parentSid?: string | null;
+  directory?: Pick<AppState, "btwByParentSid" | "btwCatalogReady" | "runtimes" | "sessions">;
   sid?: string;
   rt: SessionRuntime | undefined;
   engine: Engine;
@@ -167,6 +172,11 @@ export function BtwPanel(props: Props) {
   const live = useContext(RetainedPanelData);
   const p = live && props.sid ? { ...props, rt: live.runtimes[props.sid] } : props;
   const isDsh = p.engine === "dsh";
+  const [managing, setManaging] = useState(false);
+  const directory = p.parentSid ? p.directory : undefined;
+  const otherGroups = Object.entries(directory?.btwByParentSid ?? {})
+    .filter(([parent, group]) => parent !== p.parentSid && group.chats.length);
+  const otherCount = otherGroups.reduce((n, [, group]) => n + group.chats.length, 0);
   const [showSaved, setShowSaved] = useState(false);
   const hasSaved = isDsh && !!p.saved?.length;
   const showHistory = hasSaved && (showSaved || (!p.sid && !p.opening));
@@ -565,6 +575,11 @@ export function BtwPanel(props: Props) {
             </div>}
         {p.onOpenArtifacts && <button className="iconbtn" onClick={p.onOpenArtifacts}
           aria-label="打开侧聊 Artifacts" title="侧聊 Artifacts"><Icon name="archive" /></button>}
+        {otherCount > 0 && <button className="iconbtn btw-manage"
+          aria-label="管理侧聊" title="管理其他主会话的侧聊" aria-expanded={managing}
+          onClick={() => setManaging(value => !value)}>
+          <Icon name="layers" /><span>{otherCount}</span>
+        </button>}
         {hasSaved && p.sid && <button className="iconbtn" aria-label="最近的侧聊" title="最近的侧聊"
           aria-expanded={showHistory} onClick={() => setShowSaved(value => !value)}>
           <Icon name="history" />
@@ -581,6 +596,37 @@ export function BtwPanel(props: Props) {
           <Icon name="chevrons-right" />
         </button>
       </div>
+      {managing && directory && otherCount > 0 && <section className="btw-directory" aria-label="管理侧聊">
+        <strong>其他主会话的侧聊 · {otherCount}</strong>
+        {otherGroups.map(([parent, { chats: siblings }]) => {
+          const session = directory.sessions.find(item => item.session_id === parent);
+          const name = safeDisplayName(session?.summary) ?? parent;
+          return <div key={parent}>
+            <div className="btw-directory-parent" title={parent}>
+              {ENGINE_LABELS[siblings[0].engine]} · {name}
+            </div>
+            {siblings.map((chat, index) => {
+              const rt = directory.runtimes[chat.sid];
+              const prompt = (rt?.btwReplayView?.turns ?? rt?.turns)?.find(turn => turn.prompt.trim())?.prompt;
+              const title = safeDisplayName(prompt) ?? `侧聊 ${index + 1}`;
+              const active = btwActivity(chat, rt) !== "idle" || !!rt?.pendingSend || !!rt?.queue.length;
+              const close = () => {
+                const note = chat.engine === "dsh" ? "关闭后可从原会话重新打开，未发送的草稿将丢弃。"
+                  : "此侧聊的内容和草稿将丢弃。";
+                if (window.confirm(`确定关闭「${name}」中的「${title}」吗？\n${active ? "侧聊仍在工作。" : ""}${note}`)) {
+                  p.onCloseChat(chat.sid);
+                }
+              };
+              return <div className="btw-directory-row" key={chat.sid}>
+                <span title={title}>{title}</span>
+                {active && <small>运行中</small>}
+                <button className="iconbtn" disabled={!directory.btwCatalogReady}
+                  aria-label={`关闭 ${name} 的 ${title}`} onClick={close}><Icon name="close" size={14} /></button>
+              </div>;
+            })}
+          </div>;
+        })}
+      </section>}
       {p.openingError && <div role="alert" className="btw-open-error">
         <span>{p.openingError}</span>
         <button className="iconbtn" aria-label="关闭侧聊提示" onClick={p.onDismissOpeningError}>

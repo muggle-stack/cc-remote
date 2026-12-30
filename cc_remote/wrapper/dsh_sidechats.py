@@ -215,11 +215,9 @@ class DshSidechats:
             await runtime.client.check_session(parent)
             await runtime.ensure_unarchived(parent)
             if not saved or saved.get("closed"):
-                owner_limit = max(0, min(8, machine.cfg.max_concurrent_sessions - 1))
-                if not owner_limit:
-                    raise DshError("sidechat_limit", "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。")
-                if sum(r["owner"] == owner and not r.get("closed") for r in rows.values()) >= owner_limit:
-                    raise DshError("sidechat_limit", "打开的侧聊已达上限，请先关闭其他侧聊。")
+                limit = machine._btw_limit(owner, parent)
+                if limit:
+                    raise DshError("sidechat_limit", limit[1])
             if saved:
                 # Reopening by private ID can never fall through to another fork.
                 sid = cmd.sid

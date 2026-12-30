@@ -140,6 +140,34 @@ async def _evict_codex_parent(tmp_path, monkeypatch, *, work=False):
 
 
 @pytest.mark.asyncio
+async def test_btw_quota_follows_parent_across_engines_and_cold_resume(tmp_path, monkeypatch):
+    machine, transport, command, parent = await _evict_codex_parent(tmp_path, monkeypatch)
+    machine.cfg.max_concurrent_sessions = 20
+    # Eight tabs across five other parents, including the same native ID in
+    # another profile. Do not close any of them to make room for the ninth.
+    for i, key in enumerate(("primary@parent", "primary@parent", "p2", "p2", "p3", "p4", "p4", "p5")):
+        chat = _context(f"btw-{i}", f"child-{i}", "primary")
+        chat.engine = "codex" if i < 5 else "claude"
+        chat.btw = chat.btw_announced = True
+        chat.owner_client_id, chat.parent_sid = command.owner_id, key
+        machine.sessions[chat.key] = chat
+    chat.state = "running"
+
+    async def connect(handle, *, resume_id, fork=False, **kwargs):
+        handle.thread_id = "new-child" if fork else resume_id
+
+    monkeypatch.setattr(machine_module.CodexHandle, "connect", connect)
+    await machine._process_command(command)
+    opened = next(m for m in transport.sent if m.type == "btw_opened")
+    catalog = next(m for m in transport.sent if m.type == "btw_sync")
+    assert opened.parent_sid == parent.key and len(catalog.sessions) == 9
+    assert machine._owned_btw_sessions(command.owner_id) == catalog.sessions
+    assert machine.sessions[chat.key] is chat and chat.state == "running"
+    assert not machine._owned_btw_sessions("other")
+    assert machine._btw_limit(command.owner_id, parent.key) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("work", [True, False])
 @pytest.mark.parametrize("from_child", [True, False])
 async def test_open_btw_restores_evicted_codex_parent_once(tmp_path, monkeypatch, work, from_child):
@@ -214,10 +242,12 @@ async def test_open_btw_refuses_unsafe_codex_resume(tmp_path, monkeypatch, case)
     elif case == "no_room":
         machine.cfg.max_concurrent_sessions = 2
     elif case == "owner_limit":
-        machine.cfg.max_concurrent_sessions = 2
-        other = _context("btw-other", "other", "stack")
-        other.btw, other.owner_client_id = True, command.owner_id
-        machine.sessions[other.key] = other
+        machine.cfg.max_concurrent_sessions = 20
+        for i in range(8):
+            other = _context(f"btw-other-{i}", f"other-{i}", "stack")
+            other.btw = other.btw_announced = True
+            other.parent_sid, other.owner_client_id = parent.key, command.owner_id
+            machine.sessions[other.key] = other
     elif case == "unknown_parent":
         machine._evicted_codex_parents.clear()
     elif case == "stale_permission":
@@ -231,7 +261,10 @@ async def test_open_btw_refuses_unsafe_codex_resume(tmp_path, monkeypatch, case)
     errors = [m for m in transport.sent if isinstance(m, Error)]
     assert len(errors) == 1 and errors[0].to == command.client_id
     if case == "owner_limit":
-        assert "上限" in errors[0].message
+        assert "当前主会话" in errors[0].message
+        assert machine._btw_limit("other", parent.key) is None
+    if case == "no_room":
+        assert "会话池已满" in errors[0].message
 
 
 @pytest.mark.asyncio

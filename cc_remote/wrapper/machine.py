@@ -157,7 +157,7 @@ from cc_remote.protocol import (
     Interrupt, CommandAck, Model, Models, EngineCapabilities, Effort,
     AutoCompact, Fast,
     CollaborationMode, Perm, PermissionProfile, PermissionProfiles, WebSearch,
-    BtwOpened, BtwSessionInfo, BtwSync, BtwClosed, SyncBtw,
+    BTW_CATALOG_LIMIT, BtwOpened, BtwSessionInfo, BtwSync, BtwClosed, SyncBtw,
     ContextReport, StatusReport, RateLimitResetResult, Notice,
     RateLimitUpdate, DiffReport, FilePreview,
     FileSaveResult, PreviewAsset,
@@ -23947,7 +23947,7 @@ class WrapperMachine:
         if (profile_id, native_sid) in self._private_codex_btw_threads:
             raise _BtwSpawnFailure(
                 ERR_AUTH, "临时侧聊不能作为主会话恢复。", reason="private_parent")
-        self._check_btw_owner_limit(owner_id)
+        self._check_btw_owner_limit(owner_id, sid)
         # Leave room for both handles without displacing a focused or busy session.
         slots_for_others = self.cfg.max_concurrent_sessions - 2
         if (len(self.sessions) > slots_for_others
@@ -42195,22 +42195,25 @@ class WrapperMachine:
             await claude_service.activate(self, ctx)
         return ctx
 
-    def _check_btw_owner_limit(self, owner_client_id: str | None) -> None:
+    def _btw_limit(self, owner: str, parent_sid: str | None) -> tuple[str, str] | None:
+        if self.cfg.max_concurrent_sessions < 2:
+            return "no_side_slots", "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。"
+        # Open/close commands are serialized. Count the same open tabs as a
+        # reconnect, including nonresident DSH tabs but not their saved history.
+        catalog = self._owned_btw_sessions(owner)
+        if sum(chat.parent_sid == parent_sid for chat in catalog) >= 8:
+            return "parent_limit", "当前主会话已达到 8 个侧聊的上限，请先关闭其中一个标签。"
+        if len(catalog) >= BTW_CATALOG_LIMIT:
+            return "catalog_limit", "此设备的侧聊列表已满，请在管理侧聊中关闭不用的标签。"
+        return None
+
+    def _check_btw_owner_limit(self, owner_client_id: str | None, parent_sid: str | None) -> None:
         if not owner_client_id:
             raise _BtwSpawnFailure(ERR_AUTH, "btw requires a bound client", reason="missing_owner")
-        max_owner_forks = max(
-            0, min(8, self.cfg.max_concurrent_sessions - 1))
-        owner_forks = sum(
-            1 for resident in self.sessions.values()
-            if resident.btw
-            and resident.owner_client_id == owner_client_id
-        )
-        if owner_forks >= max_owner_forks:
-            raise _BtwSpawnFailure(
-                ERR_BUSY,
-                f"你的侧聊已达到设备设置的上限（{max_owner_forks} 个），请关闭一个后再新建。",
-                reason="owner_limit" if max_owner_forks else "no_side_slots",
-            )
+        limit = self._btw_limit(owner_client_id, parent_sid)
+        if limit:
+            reason, message = limit
+            raise _BtwSpawnFailure(ERR_BUSY, message, reason=reason)
 
     async def _spawn_btw(
         self, parent: SessionContext, owner_client_id: Optional[str] = None,
@@ -42219,7 +42222,7 @@ class WrapperMachine:
         inherits the parent's context (codex thread/fork · cc fork_session) and
         streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
         discarded on close. Its turns reuse the normal _run_turn path."""
-        self._check_btw_owner_limit(owner_client_id)
+        self._check_btw_owner_limit(owner_client_id, parent.key or parent.session_id)
         pending_private_forks = sum(
             1 for resident in self.sessions.values()
             if resident.btw and resident.engine != "codex"

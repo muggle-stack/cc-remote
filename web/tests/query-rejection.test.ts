@@ -20,6 +20,13 @@ try {
     /先在主会话发送一条消息/);
   assert.match(presentSidechatOpenProblem({ code: "busy", message: "你的侧聊已达到设备设置的上限（3 个），请关闭一个后再新建。" }),
     /已打开 3 个侧聊.*收起面板仍占名额.*关闭一个侧聊标签/);
+  for (const code of ["busy", "dsh_sidechat_limit"]) {
+    for (const message of ["当前主会话已达到 8 个侧聊的上限，请先关闭其中一个标签。",
+      "此设备的侧聊列表已满，请在管理侧聊中关闭不用的标签。"]) {
+      assert.equal(presentSidechatOpenProblem({ code, message }), message);
+      assert.ok(!presentSidechatOpenProblem({ code, message: message + "SECRET" }).includes("SECRET"));
+    }
+  }
   assert.match(presentSidechatOpenProblem({ code: "dsh_sidechat_limit", message: "设备只允许一个会话，请调高 MAX_CONCURRENT_SESSIONS。" }),
     /至少 2/);
   for (const [code, message] of [

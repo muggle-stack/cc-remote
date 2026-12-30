@@ -7198,24 +7198,30 @@ export default function App() {
       sid, selection.mode, selection.thresholdTokens) ?? false;
   };
   const closeBtw = (btwSid = activeBtwSid) => {
-    const parentSid = visibleParentSid;
-    if (!parentSid || !btwSid) return;
+    if (!btwSid) return;
+    const groups = stateRef.current.btwByParentSid;
+    const parentSid = Object.keys(groups).find(key => groups[key].chats.some(c => c.sid === btwSid));
+    if (!parentSid) return;
+    const hidden = parentSid !== visibleParentSid;
+    if (hidden && !stateRef.current.btwCatalogReady) return;
+    const chat = groups[parentSid].chats.find(c => c.sid === btwSid)!;
     const target = stateRef.current.runtimes[btwSid];
     const hasActiveWork = !!target && (
       target.state !== "idle" || target.mirroredRunning
       || !!target.acceptancePending || !!target.pendingSend
       || target.queue.length > 0
     );
-    if (activeBtwGroup?.chats.find(chat => chat.sid === btwSid)?.engine !== "dsh" && hasActiveWork && !window.confirm(
+    if (!hidden && chat.engine !== "dsh" && hasActiveWork && !window.confirm(
       "这个侧边对话仍在工作或有排队消息，确定关闭并丢弃吗？")) return;
     if (!wsRef.current?.sendCloseBtw(btwSid)) return;
-    // Native DSH may reject archiveUnused. Keep the tab and draft until its acknowledgement.
-    if (engine === "dsh") return;
+    // The visible space cannot identify a hidden draft, and native DSH may
+    // reject archiveUnused. Wait for the close receipt or catalog sync.
+    if (hidden || chat.engine === "dsh") return;
     const tracked = activeBtwByParentRef.current.get(parentSid);
     if (tracked?.sid === btwSid) activeBtwByParentRef.current.delete(parentSid);
     btwDraftsRef.current.delete(composerDraftKey(
       machineId, space,
-      (activeBtwGroup?.chats.find((chat) => chat.sid === btwSid)?.engine ?? focusedEngine),
+      chat.engine,
       `btw:${btwSid}`,
     ));
     setCompletionReceipts((receipts) => acknowledgeCompletion(
@@ -8395,6 +8401,7 @@ export default function App() {
         {btwRendered ? (<Suspense fallback={null}>
             <WithoutAgentSettings>
             <BtwPanel sid={activeBtwSid ?? undefined} rt={activeBtwSid ? state.runtimes[activeBtwSid] : undefined}
+            parentSid={visibleParentSid} directory={state}
             engine={activeBtw?.engine ?? focusedEngine} opening={btwOpening}
             openingError={typeof btwOpenState === "string" ? btwOpenState : undefined}
             onDismissOpeningError={() => visibleParentSid && setBtwOpeningFor(visibleParentSid, false)}

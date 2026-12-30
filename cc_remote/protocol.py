@@ -887,6 +887,9 @@ class BtwSessionInfo(BaseModel):
     state: State = "idle"
 
 
+BTW_CATALOG_LIMIT = 64
+
+
 class BtwSync(_Base):
     """Wrapper -> client: complete resident BTW catalog for this client.
 
@@ -897,7 +900,7 @@ class BtwSync(_Base):
     type: Literal["btw_sync"] = "btw_sync"
     generation: WireId
     revision: int = Field(ge=0, le=9_007_199_254_740_991)
-    sessions: list[BtwSessionInfo] = Field(max_length=64)
+    sessions: list[BtwSessionInfo] = Field(max_length=BTW_CATALOG_LIMIT)
 
 
 class BtwClosed(_Base):

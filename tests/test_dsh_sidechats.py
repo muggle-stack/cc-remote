@@ -128,6 +128,29 @@ async def test_only_one_session_allowed_suggests_configuration_not_closing_a_sid
 
 
 @pytest.mark.asyncio
+async def test_dsh_quota_counts_only_open_tabs_for_this_owner_and_parent(tmp_path):
+    machine, _, runtime, _ = with_plugin(tmp_path)
+    rows = runtime.sidechats.check()
+    for i in range(16):
+        rows[f"dsh@side{i}"] = dict(parent="dsh@root" if i < 8 else "dsh@else",
+                                    owner="web", created=i, cut=0, native=True)
+    cmd = OpenBtw(sid="dsh@root", client_id="web", request_id="limit")
+    result = await machine._handle(cmd)
+    assert result.code == "dsh_sidechat_limit" and "当前主会话" in result.message
+    rows["dsh@side0"]["closed"] = True
+    assert machine._btw_limit("web", "dsh@root") is None
+    assert machine._btw_limit("web", "dsh@else")[0] == "parent_limit"
+    opened = await machine._handle(cmd.model_copy(update={"request_id": "open"}))
+    assert opened[0].btw_sid == "dsh@branch"
+    assert len(machine._owned_btw_sessions("web")) == 16
+    for i in range(48):
+        rows[f"dsh@cold{i}"] = dict(parent=f"dsh@p{i}", owner="web", created=i, cut=0, native=True)
+    assert machine._btw_limit("web", "another")[0] == "catalog_limit"
+    assert machine._btw_limit("other", "another") is None
+    await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_native_sidechat_exact_cut_private_catalog_and_release_without_stop(tmp_path):
     machine, transport, runtime, client = with_plugin(tmp_path)
     parent = await runtime.ctx("dsh@root")

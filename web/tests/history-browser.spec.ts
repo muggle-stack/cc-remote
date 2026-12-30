@@ -15665,6 +15665,43 @@ test("side chat scope accepts a draft before Codex responds without sending to a
   await expect(input).toHaveValue("草稿1");
 });
 
+test("side chat scope manages hidden tabs from an empty parent without opening them", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { visible: true, retained: false, secondParent: true });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel).toContainText("暂无侧边对话");
+  const tabs = Array.from({ length: 8 }, (_, index) => ({
+    btw_sid: `btw-other-${index}`, parent_sid: index < 5 ? "layout-other" : "claude-other",
+    engine: index < 5 ? "codex" as const : "claude" as const, created_at: index + 1,
+    state: index === 0 ? "running" as const : "idle" as const,
+  }));
+  relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2, sessions: tabs });
+  const manage = panel.getByRole("button", { name: "管理侧聊" });
+  await expect(manage).toHaveText("8");
+  await manage.click();
+  const directory = panel.getByRole("region", { name: "管理侧聊" });
+  await expect(directory).toContainText("Codex · Second parent");
+  await expect(directory).toContainText("Claude · claude-other");
+  await expect(directory).toContainText("运行中");
+  const release = directory.getByRole("button", { name: "关闭 Second parent 的 侧聊 1" });
+  const closed = () => relay.commands.filter(cmd => cmd.type === "close_btw");
+  page.once("dialog", dialog => dialog.dismiss());
+  await release.click();
+  expect(closed()).toHaveLength(0);
+  page.once("dialog", dialog => dialog.accept());
+  await release.click();
+  await expect.poll(closed).toMatchObject([{ sid: "btw-other-0" }]);
+  await expect(manage).toHaveText("8");
+  relay.emit({ type: "btw_closed", btw_sid: "btw-other-0", parent_sid: "layout-other", revision: 3 });
+  await expect(manage).toHaveText("7");
+  await expect(directory).not.toContainText("运行中");
+  relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2, sessions: tabs });
+  await manage.click();
+  await expect(manage).toHaveText("7");
+  await expect(panel.getByRole("tab")).toHaveCount(0);
+  expect(relay.commands.filter(cmd => ["open_btw", "sync_btw", "interrupt"].includes(String(cmd.type)))).toEqual([]);
+});
+
 test("side chat scope retains a safe opening error until dismissed or retried", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 881 });
   const relay = await mockRightPanelRelay(page, { visible: true, retained: false, engine: "codex" });

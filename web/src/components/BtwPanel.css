@@ -7,6 +7,16 @@
 .btw-engine-badge{ flex:none; padding:2px 6px; border-radius:5px; font-size:10px; line-height:1.5; font-weight:var(--font-weight-650); color:var(--accent-text,var(--accent)); background:color-mix(in srgb,var(--accent) 10%,transparent); }
 .btw-new{ color:var(--accent-text,var(--accent)); }
 .btw-head>.iconbtn{ flex:none; }
+.btw-head:has(.btw-manage){ gap:5px; }
+.btw-head:has(.btw-manage) .btw-titles{ overflow:hidden; }
+.btw-manage{ position:relative; }
+.btw-manage span{ position:absolute; top:-2px; right:-3px; padding:0 3px; border-radius:8px; background:var(--surface); font-size:10px; }
+.btw-manage[aria-expanded=true],.btw-directory-row small{ color:var(--accent-text,var(--accent)); }
+.btw-directory{ flex:none; max-height:35%; overflow:auto; overscroll-behavior:contain; padding:12px 14px; border-bottom:1px solid var(--border); font-size:13px; background:var(--bg); }
+.btw-directory-parent{ margin-top:10px; color:var(--dim); font-size:12px; }
+.btw-directory-row{ display:flex; gap:8px; align-items:center; }
+.btw-directory-parent,.btw-directory-row span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.btw-directory-row span{ flex:1; }
 .btw-chat-tabs{ flex:none; display:flex; gap:6px; padding:8px 10px; overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; border-bottom:1px solid var(--border); background:color-mix(in srgb,var(--surface) 88%,var(--bg)); }
 .btw-chat-tab-wrap{ flex:0 0 auto; max-width:190px; display:flex; align-items:center; border:1px solid var(--border); border-radius:9px; background:var(--bg); color:var(--dim); transition:border-color .16s var(--ease),background .16s var(--ease),color .16s var(--ease); }
 .btw-chat-tab-wrap.active{ border-color:color-mix(in srgb,var(--accent) 58%,var(--border)); background:color-mix(in srgb,var(--accent) 10%,var(--surface)); color:var(--text); }
