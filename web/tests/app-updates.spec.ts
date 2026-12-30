@@ -1,3 +1,4 @@
+import { openAppearanceFromMenu } from "./fixtures/settings";
 import { expect, test, type Page } from "@playwright/test";
 const url = "/tests/app-updates.html";
 const base = { managed: true, enabled: true, allow_relay_update: true, current: "5.3.14", relay_version: "5.3.14",
@@ -707,7 +708,7 @@ test("appearance contains global bold preference and updates menu dismisses outs
   await page.goto(url);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
   await expect(page.getByRole("switch", { name: "加粗字体", exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: /^外观/ }).click();
+  await openAppearanceFromMenu(page, "阅读与输入");
   const toggle = page.getByRole("switch", { name: "加粗字体", exact: true });
   await toggle.click();
   await expect(page.locator("html")).toHaveAttribute("data-bold-text", "true");

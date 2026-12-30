@@ -1,0 +1,88 @@
+/* Share the appearance editor's fixed, readable tokens even while colors are being edited. */
+.settings-center.centered-sheet.sheet.show {
+  --settings-inset:28px;
+  display:grid; grid-template-columns:202px minmax(0,1fr); grid-template-rows:minmax(0,1fr);
+  height:608px; border-radius:20px; font-size:14px; line-height:1.5;
+  box-shadow:0 24px 85px #0004;
+}
+.settings-body, .settings-rail { display:flex; flex-direction:column; min-width:0; min-height:0; }
+.settings-rail { padding:0 12px; border-right:1px solid var(--border);
+  background:color-mix(in srgb,var(--surface) 45%,var(--raised)); }
+:root[data-theme="dark"] .settings-rail { background:color-mix(in srgb,var(--surface) 76%,black); }
+.settings-body > header, .settings-rail > header { display:flex; flex:none; align-items:center;
+  justify-content:space-between; height:66px; padding:0 18px 0 var(--settings-inset); }
+.settings-rail > header { padding-inline:12px; }
+.settings-center h2 { font-size:20px; font-weight:var(--font-weight-600); margin:0; outline:none; }
+.settings-center header > button { width:36px; height:36px; display:grid; place-items:center;
+  color:var(--dim); border-radius:10px; }
+.settings-center header > button:hover { color:var(--text); background:var(--raised); }
+.settings-search { display:flex; align-items:center; gap:7px; padding:0 9px; height:36px;
+  flex:none; border-radius:10px; background:var(--surface); border:1px solid var(--border); color:var(--dim); }
+.settings-search input { flex:1; min-width:0; background:none; border:0; outline:0;
+  color:var(--text); font:inherit; font-size:13px; padding:0; }
+.settings-search input::placeholder { color:var(--dim); }
+.settings-search:focus-within { border-color:var(--accent); }
+.settings-center kbd { display:inline-flex; align-items:center; justify-content:center; padding:1px 6px;
+  min-width:24px; min-height:23px; border-radius:6px; border:1px solid var(--border-strong);
+  background:var(--raised); font:500 12px var(--mono); color:var(--dim); }
+.settings-search kbd { min-width:17px; min-height:19px; padding:0 3px; font-size:11px; }
+.settings-rail nav, .settings-page { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+.settings-rail nav { padding:10px 0 16px; }
+.settings-rail nav p { text-align:center; color:var(--dim); font-size:13px; }
+.settings-rail nav small { display:block; color:var(--dim); font-size:11px; }
+.settings-rail nav div > small { padding:15px 12px 7px; }
+.settings-rail nav button { width:100%; min-height:41px; padding:7px 12px; border-radius:10px;
+  font-weight:var(--font-weight-500); display:flex; align-items:center; gap:11px; text-align:left; }
+.settings-rail nav svg { color:var(--dim); flex:none; }
+.settings-rail nav button:hover { background:var(--raised); }
+.settings-rail nav button[aria-current] { background:var(--accent-weak); color:var(--accent-ink); }
+.settings-rail nav button[aria-current] svg { color:inherit; }
+.settings-page { padding:0 var(--settings-inset) 20px; }
+.settings-page h3 { font-size:15px; font-weight:var(--font-weight-600); line-height:1.5; margin:22px 0 8px; }
+.settings-page > h3:first-child, .settings-page > :first-child > h3:first-child { margin-top:6px; }
+.settings-page p { margin:6px 0; font-size:13px; color:var(--dim); line-height:1.6; }
+.settings-command { display:flex; gap:12px; justify-content:space-between; align-items:center; min-height:44px;
+  border-bottom:1px solid var(--border); font-size:13px; }
+.settings-command > span:last-child { display:flex; flex:none; gap:4px; color:var(--dim); }
+.settings-check { display:flex; align-items:center; gap:8px; color:var(--accent-ink); min-height:44px; }
+.settings-notifications h3 { display:flex; justify-content:space-between; align-items:center; }
+.settings-notifications h3 small { font-size:12px; font-weight:500; color:var(--dim); }
+.settings-notifications p[role="alert"] { color:var(--warn); }
+.settings-modes { display:grid; gap:8px; margin:16px 0; }
+.settings-modes label, .settings-notice-preview { padding:13px 16px; display:flex; align-items:center; gap:14px;
+  border:1px solid var(--border); border-radius:13px; }
+.settings-modes label { cursor:pointer; }
+.settings-modes label:hover { border-color:var(--border-strong); }
+.settings-modes label:has(:checked) { background:color-mix(in srgb,var(--accent-weak) 62%,transparent); border-color:var(--accent); }
+.settings-modes label:has(:disabled) { cursor:default; opacity:.65; }
+.settings-modes input { flex:none; width:17px; height:17px; margin:0; accent-color:var(--accent); cursor:inherit; }
+.settings-notifications b { font-weight:var(--font-weight-600); }
+.settings-notifications span small { display:block; color:var(--dim); margin-top:2px; font-size:12px; }
+.settings-notice-preview { background:var(--raised); }
+.settings-notice-preview svg { color:var(--accent-ink); }
+@media (max-width:699px) {
+  .settings-center.centered-sheet.sheet.show {
+    --settings-inset:16px;
+    grid-template-columns:minmax(0,1fr); height:100dvh; border-radius:0; border:0;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .settings-center h2 { font-size:18px; }
+  .settings-body > header, .settings-rail > header { height:56px; padding-inline:8px; }
+  .settings-center header > button { width:44px; height:44px; }
+  .settings-rail { border-right:0; padding:0; }
+  .settings-rail > header { padding-left:20px; }
+  .settings-rail nav { padding-inline:var(--settings-inset); }
+  .settings-rail nav button { min-height:55px; background:var(--surface); padding:8px 14px; font-size:15px; border-radius:0; }
+  .settings-rail nav div > small { padding:15px 6px 7px; font-size:12px; }
+  .settings-rail nav :is(div:first-child,div:has(> small)) button { border-radius:14px 14px 0 0; }
+  .settings-rail nav :is(div:last-child,div:has(+ div > small)) button { border-bottom-left-radius:14px; border-bottom-right-radius:14px; }
+  .settings-rail nav div + div button:first-child { border-top:1px solid var(--border); }
+  .settings-rail nav button span { flex:none; }
+  .settings-rail nav em { margin-left:auto; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;
+    color:var(--dim); font-size:13px; font-style:normal; }
+  .settings-search { height:44px; margin:4px var(--settings-inset) 0; }
+  .settings-search input { font-size:16px; }
+  .settings-search kbd { display:none; }
+  .settings-modes label { padding:14px 12px; }
+  .settings-command { min-height:50px; gap:6px; }
+}

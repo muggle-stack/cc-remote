@@ -1,3 +1,4 @@
+import { openAppearanceFromMenu } from "./fixtures/settings";
 import { expect, test, type Page } from "@playwright/test";
 import { PROTOCOL_VERSION, type DshState, type DshItem } from "../src/protocol";
 import { staticPng } from "./fixtures/png";
@@ -912,11 +913,12 @@ test("DSH activity summaries follow reply order, reset nested details and respec
   await expect(page.locator(".tool[open]")).toHaveCount(0);
   await header.click();
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: /^外观/ }).click();
+  await openAppearanceFromMenu(page, "会话与过程");
   await expect(page.getByRole("button", { name: "不限高" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("switch", { name: "标题吸顶" })).toHaveAttribute("aria-checked", "true");
+  await page.getByRole("button", { name: "阅读与输入" }).click();
   await page.getByRole("switch", { name: "完成后保留全部回复" }).click();
-  await page.locator(".appearance-done").click();
+  await page.getByRole("button", { name: "关闭设置" }).click();
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("cc_remote_appearance_v2")!).dsh.keepReplies)).toBe(true);
   await expect(page.locator(".process-commentary")).toHaveCount(1);
   await expect(groups).toHaveCount(0);
@@ -1985,20 +1987,20 @@ test("DSH new chat retains and submits full access from its native permission ca
 test("DSH appearance editor uses its blue defaults in both modes and shortcuts reach all engines", async ({ page }, info) => {
   const relay = await openDsh(page);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: /^外观/ }).click();
-  const dialog = page.getByRole("dialog", { name: "外观", exact: true });
-  await expect(dialog.locator(".engine-brand-icon.dsh")).toBeVisible();
+  await openAppearanceFromMenu(page);
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  await expect(dialog.locator(".appearance-preview .engine-brand-icon.dsh")).toBeVisible();
   for (const [mode, label, accent, ink] of [
     ["light", "浅色", "rgb(46, 111, 240)", "rgb(27, 84, 209)"],
     ["dark", "深色", "rgb(107, 165, 255)", "rgb(148, 189, 255)"],
   ]) {
     await dialog.getByRole("button", { name: label, exact: true }).click();
-    await expect(dialog.locator(".appearance-done")).toHaveCSS("background-color", accent);
+    await expect(dialog.locator(".theme-picker-intro button[aria-pressed=true]")).toHaveCSS("border-bottom-color", accent);
     await expect(dialog.locator(".appearance-reset")).toHaveCSS("color", ink);
-    await expect(dialog.locator(".theme-picker-intro > span")).toHaveCSS("color", ink);
+    await expect(dialog.locator(".theme-picker-intro button[aria-pressed=true]")).toHaveCSS("color", ink);
     await expect(dialog.locator(`.appearance-miniature.${mode}`)).toHaveCSS("outline-color", accent);
     expect(await dialog.locator(".theme-picker-scroll").evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
-    await expect(dialog.locator(".appearance-done")).toBeInViewport();
+    await expect(dialog.locator(".settings-close")).toBeInViewport();
     await page.screenshot({ path: info.outputPath(`dsh-appearance-${mode}.png`), animations: "disabled" });
   }
   // Capture shortcuts work even inside an open sheet, without submitting work.

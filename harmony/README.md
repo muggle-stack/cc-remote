@@ -232,7 +232,7 @@ push. The settings page offers the existing three modes:
    Huawei's test quotas; turn it off for production. The provider's successful
    API response means accepted, not guaranteed delivery to a device.
 4. Update/restart the Relay through the normal deployment workflow, update the
-   Web assets and native package, then choose a notification mode in **⋮ → 通知**.
+   Web assets and native package, then open the gear menu and choose **设置 → 通知**.
    Allow the system notification permission. Missing Relay configuration or an
    unsigned Push capability produces an actionable error instead of saving a
    falsely enabled setting.

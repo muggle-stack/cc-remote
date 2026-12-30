@@ -7,7 +7,7 @@ import "./CenteredSheet.css";
 
 /** Shared selection surface, centered in the visible chat on every device. */
 export function CenteredSheet({ open, label, onClose, children, className = "",
-  maxWidth = 520, maxHeight = 720, minimumHeight = 360, header = true, returnFocusRef, viewport = false }: {
+  maxWidth = 520, maxHeight = 720, minimumHeight = 360, header = true, returnFocusRef, viewport = false, gutter }: {
   open: boolean;
   label: string;
   onClose: () => void;
@@ -20,6 +20,7 @@ export function CenteredSheet({ open, label, onClose, children, className = "",
   header?: boolean;
   /** Sidebar actions must remain visible while the chat is shifted offscreen. */
   viewport?: boolean;
+  gutter?: number;
   /** Touch browsers may leave the trigger unfocused when opening a dialog. */
   returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
@@ -29,7 +30,7 @@ export function CenteredSheet({ open, label, onClose, children, className = "",
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const geometry = useChatDialogGeometry({
-    open, maxWidth, maxHeight, minimumHeight, viewport,
+    open, maxWidth, maxHeight, minimumHeight, viewport, gutter,
   });
   const visible = open && !!geometry;
   useEffect(() => {
@@ -52,6 +53,7 @@ export function CenteredSheet({ open, label, onClose, children, className = "",
         const next = current < 0 ? (event.shiftKey ? nodes.length - 1 : 0)
           : (current + (event.shiftKey ? -1 : 1) + nodes.length) % nodes.length;
         (nodes[next] ?? ref.current)?.focus({ preventScroll: true });
+        nodes[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     };
     document.addEventListener("keydown", onKey);

@@ -18,7 +18,7 @@ or a claim that HarmonyOS supports APKs without a compatibility environment.
    `https://remote.example.com`. Do not include login credentials or URL paths.
 3. Log in using the normal cc-remote login page. The cookie stays in the app's
    private WebView profile; reopening the app does not deliberately log you out.
-4. Open **⋮ → Client settings** in the existing chat header to reload, change
+4. Open **Gear → Client settings** in the existing chat header to reload, change
    server, or check the WebView version. Before login, a small **Client settings**
    link provides the same entry. The chat has no extra native address bar.
 

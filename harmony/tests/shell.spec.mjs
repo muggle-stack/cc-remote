@@ -31,8 +31,10 @@ test('chat menu stays unchanged after native adapter installation and menu switc
   for (let cycle = 0; cycle < 2; cycle++) {
     await page.getByRole('button', { name: '更多设置' }).click();
     await expect(page.locator('.header-menu-items')).toHaveText(originalItems, { useInnerText: true });
-    await page.getByRole('button', { name: /^通知/ }).click();
-    await page.getByRole('button', { name: '返回设置' }).click();
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '通知', exact: true }).click();
+    await page.getByRole('button', { name: '关闭设置' }).click();
+    await page.getByRole('button', { name: '更多设置' }).click();
     await expect(page.locator('.header-menu-items')).toHaveText(originalItems, { useInnerText: true });
     await page.keyboard.press('Escape');
   }
@@ -161,11 +163,12 @@ test('native notification permission, binding and off use only Harmony endpoints
     const native = await import('/src/harmony-push.ts');
     const push = await import('/src/push.ts');
     if (!await native.requestHarmonyPermission()) return false;
-    if (!await push.enableRemotePush('device-a', 'session')) return false;
+    if (!await push.enableRemotePush(['device-a'], 'session')) return false;
     return push.disableRemotePush();
   })).toBe(true);
   const subscribed = calls.find(([path]) => path.endsWith('/subscribe'))[1];
   expect(subscribed.machine_id).toBe('device-a');
+  expect(subscribed.machine_ids).toEqual(['device-a']);
   expect(subscribed.notification_mode).toBe('session');
   expect(calls.some(([path]) => path.endsWith('/unsubscribe'))).toBe(true);
   expect(await page.evaluate(() => window.pushCalls)).toContain('delete');
@@ -185,7 +188,7 @@ test('disabled Relay and missing signed capability do not report push enabled', 
   expect(await page.evaluate(async () => (await import('/src/harmony-push.ts')).requestHarmonyPermission())).toBe(false);
   expect(await page.evaluate(() => window.pushCalls)).not.toContain('enable');
   enabled = true;
-  expect(await page.evaluate(async () => (await import('/src/push.ts')).enableRemotePush('device-a', 'generic'))).toBe(false);
+  expect(await page.evaluate(async () => (await import('/src/push.ts')).enableRemotePush(['device-a'], 'generic'))).toBe(false);
   expect(await page.evaluate(async () => (await import('/src/harmony-push.ts')).harmonyPushSnapshot().error)).toContain('开通 Push Kit');
   expect(subscriptions).toBe(0);
 });
@@ -205,9 +208,9 @@ test('ordinary Web keeps VAPID registration and does not call Harmony endpoints'
       pushManager: { getSubscription: async () => subscription },
     }) } });
     window.PushManager ??= class {};
-    return (await import('/src/push.ts')).enableRemotePush('device-a', 'generic');
+    return (await import('/src/push.ts')).enableRemotePush(['device-a'], 'generic');
   })).toBe(true);
-  expect(calls).toEqual([{ machine_id: 'device-a', notification_mode: 'generic',
+  expect(calls).toEqual([{ machine_id: 'device-a', machine_ids: ['device-a'], notification_mode: 'generic',
     endpoint: 'https://push.example/sub', keys: { p256dh: 'public', auth: 'private' } }]);
 });
 
@@ -231,17 +234,17 @@ test('foreground reconciliation and changed target serialize without stale final
       if (calls.length === 1) await new Promise(resolve => { release = resolve; });
       return true;
     });
-    const first = coordinator.setTarget({ machineId: 'device-a', mode: 'session' });
-    const second = coordinator.setTarget({ machineId: 'device-b', mode: 'generic' }, true);
+    const first = coordinator.setTarget({ machineIds: ['device-a'], mode: 'session' });
+    const second = coordinator.setTarget({ machineIds: ['device-b'], mode: 'generic' }, true);
     release();
     await Promise.all([first, second]);
-    await coordinator.setTarget({ machineId: 'device-b', mode: 'generic' }, true);
+    await coordinator.setTarget({ machineIds: ['device-b'], mode: 'generic' }, true);
     await coordinator.setTarget(null, true);
     return { calls, snapshot: coordinator.snapshot() };
   })).toEqual({ calls: [
-    { machineId: 'device-a', mode: 'session' },
-    { machineId: 'device-b', mode: 'generic' },
-    { machineId: 'device-b', mode: 'generic' }, null,
+    { machineIds: ['device-a'], mode: 'session' },
+    { machineIds: ['device-b'], mode: 'generic' },
+    { machineIds: ['device-b'], mode: 'generic' }, null,
   ], snapshot: { state: 'off', target: null, bound: null } });
 });
 
@@ -253,7 +256,7 @@ test('native Off invalidates provider token even when Relay is unreachable', asy
   await attachPush(page, { enabled: true });
   expect(await page.evaluate(async () => {
     const push = await import('/src/push.ts');
-    if (!await push.enableRemotePush('device-a', 'generic')) return false;
+    if (!await push.enableRemotePush(['device-a'], 'generic')) return false;
     return push.disableRemotePush();
   })).toBe(true);
   expect(await page.evaluate(() => window.pushCalls)).toContain('delete');
@@ -282,7 +285,7 @@ for (const failure of ['lost response', 'timeout', 'HTTP failure']) {
       AbortSignal.timeout = ms => timeout(ms === 12000 ? 100 : ms);
     });
     expect(await page.evaluate(async () =>
-      !!await (await import('/src/push.ts')).enableRemotePush('device-a', 'generic'))).toBe(false);
+      !!await (await import('/src/push.ts')).enableRemotePush(['device-a'], 'generic'))).toBe(false);
     const revoked = await page.evaluate(() => window.invalidatedPushTokens);
     expect(bindings.size).toBe(1); // Relay really committed before the response failed.
     expect([...bindings.keys()].every(token => revoked.includes(token))).toBe(true);
@@ -290,7 +293,7 @@ for (const failure of ['lost response', 'timeout', 'HTTP failure']) {
       (await import('/src/harmony-push.ts')).harmonyPushSnapshot().error)).not.toBe('');
     failSubscribe = false;
     expect(await page.evaluate(async () =>
-      (await import('/src/push.ts')).enableRemotePush('device-a', 'generic'))).toBe(true);
+      (await import('/src/push.ts')).enableRemotePush(['device-a'], 'generic'))).toBe(true);
     expect([...bindings.keys()].filter(token => !revoked.includes(token))).toHaveLength(1);
   });
 }
@@ -307,9 +310,9 @@ test('failed native mode update clears the revoked binding and can recover', asy
   await page.evaluate(async () => {
     const push = await import('/src/push.ts');
     window.coordinator = new push.PushBindingCoordinator(target => target
-      ? push.enableRemotePush(target.machineId, target.mode) : push.disableRemotePush());
+      ? push.enableRemotePush(target.machineIds, target.mode) : push.disableRemotePush());
   });
-  const generic = { machineId: 'device-a', mode: 'generic' };
+  const generic = { machineIds: ['device-a'], mode: 'generic' };
   const session = { ...generic, mode: 'session' };
   expect(await page.evaluate(target => window.coordinator.setTarget(target), generic))
     .toEqual({ state: 'remote', target: generic, bound: generic });
@@ -335,7 +338,7 @@ test('failed native rollback reports uncertainty and retries cleanup before subs
   await page.evaluate(() => { window.failPushDelete = true; });
   for (let i = 0; i < 2; i++) {
     expect(await page.evaluate(async () =>
-      !!await (await import('/src/push.ts')).enableRemotePush('device-a', 'generic'))).toBe(false);
+      !!await (await import('/src/push.ts')).enableRemotePush(['device-a'], 'generic'))).toBe(false);
     expect(await page.evaluate(async () =>
       (await import('/src/harmony-push.ts')).harmonyPushSnapshot().error)).toContain('清理尚未确认');
   }
@@ -368,12 +371,12 @@ for (const native of [false, true]) {
         const push = await import('/src/push.ts');
         const harmony = await import('/src/harmony-push.ts');
         const coordinator = new push.PushBindingCoordinator(target => target
-          ? push.enableRemotePush(target.machineId, target.mode)
+          ? push.enableRemotePush(target.machineIds, target.mode)
           : push.disableRemotePush());
-        const target = { machineId: 'device-a', mode: 'generic' };
+        const target = { machineIds: ['device-a'], mode: 'generic' };
         const states = [];
         coordinator.subscribe(snapshot => states.push(snapshot.state));
-        const enabled = await push.enableRemotePush(target.machineId, target.mode);
+        const enabled = await push.enableRemotePush(target.machineIds, target.mode);
         const first = await coordinator.setTarget(target);
         const retry = await coordinator.setTarget(target, true);
         const disabled = await push.disableRemotePush();
@@ -386,7 +389,7 @@ for (const native of [false, true]) {
       expect(result.enabled).toBe(false);
       expect(result.disabled).toBe(false);
       expect(result.permission).toBe(false);
-      expect(result.first).toEqual({ state: 'local', target: { machineId: 'device-a', mode: 'generic' }, bound: null });
+      expect(result.first).toEqual({ state: 'local', target: { machineIds: ['device-a'], mode: 'generic' }, bound: null });
       expect(result.retry).toEqual(result.first);
       expect(result.off).toEqual({ state: 'off', target: null, bound: null });
       expect(result.states).toEqual(['off', 'binding', 'local', 'binding', 'local', 'binding', 'off']);

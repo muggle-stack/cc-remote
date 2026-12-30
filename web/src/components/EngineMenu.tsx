@@ -1,9 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { ENGINE_LABELS, type Engine } from "../protocol";
+import { ENGINE_SHORTCUTS } from "../engine-shortcuts";
 import { EngineIcon, Icon } from "../icons";
-
-const engines: Engine[] = ["claude", "codex", "dsh", "antigravity"];
 
 export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onClose, onSelect }: {
   engine: Engine;
@@ -56,7 +55,7 @@ export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onC
       event.preventDefault();
       items[next]?.focus();
     }}>
-    {engines.map((value, index) => <button key={value} type="button" role="menuitemradio"
+    {ENGINE_SHORTCUTS.map((value, index) => <button key={value} type="button" role="menuitemradio"
       aria-checked={value === engine} tabIndex={-1} className="engine-menu-item"
       aria-keyshortcuts={altShortcuts ? `Alt+${index + 1}`
         : `Meta+${index + 1} Control+${index + 1}`}

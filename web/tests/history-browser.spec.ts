@@ -1,3 +1,4 @@
+import { openAppearanceFromMenu } from "./fixtures/settings";
 import { expect, test, type Locator } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -2810,7 +2811,7 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   expect(relay.indexRequests()).toHaveLength(0);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
   await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await openAppearanceFromMenu(page, "阅读与输入");
   await expect(page.locator(".appearance-navigation-status")).toHaveText("请更新此设备的 Wrapper");
 });
 
@@ -2822,7 +2823,7 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
   const menu = page.getByRole("button", { name: "更多设置", exact: true });
   await menu.click();
   await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await openAppearanceFromMenu(page, "阅读与输入");
   const toggle = page.getByRole("switch", { name: "会话导航", exact: true });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await toggle.click();
@@ -2836,7 +2837,7 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
   await expect(status).toHaveText("正在读取完整历史索引");
   relay.completeArchive();
   await expect(status).toHaveCount(0);
-  await page.getByRole("dialog", { name: "外观" }).getByRole("button", { name: "完成" }).click();
+  await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "关闭设置" }).click();
   const nav = page.locator(".turn-navigation");
   if (isMobile) await expect(nav).toHaveAttribute("data-touch-phase", "hidden");
   else await expect(nav).toBeVisible();
@@ -3029,13 +3030,13 @@ test("turn navigation mobile defaults off and reveals only during reader scrolli
   const nav = page.locator(".turn-navigation");
   const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
   const settings = page.getByRole("button", { name: "更多设置", exact: true });
-  const appearance = page.getByRole("dialog", { name: "外观", exact: true });
+  const appearance = page.getByRole("dialog", { name: "设置", exact: true });
   const toggle = appearance.getByRole("switch", { name: "会话导航", exact: true });
   const openAppearance = async () => {
     await settings.tap();
-    await page.getByRole("button", { name: "外观", exact: true }).tap();
+    await openAppearanceFromMenu(page, "阅读与输入");
   };
-  const done = () => appearance.getByRole("button", { name: "完成", exact: true }).tap();
+  const done = () => appearance.getByRole("button", { name: "关闭设置", exact: true }).tap();
   await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
   await expect(nav).toHaveCount(0);
   await openAppearance();
@@ -7748,8 +7749,8 @@ test("Codex compact process follows the live turn and keeps the answer separate"
   const turn = page.locator('[data-turn-id="export-codex"]');
   await expect(turn.locator(".turn-process-head")).toContainText("正在处理");
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: "外观", exact: true }).click();
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  await openAppearanceFromMenu(page, "会话与过程");
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
   const choices = picker.getByRole("region", { name: "处理过程样式" });
   await expect(choices.getByRole("button", { name: "简洁" })).toHaveAttribute("aria-pressed", "true");
   await expect(choices.getByRole("button", { name: "不限高" })).toHaveAttribute("aria-pressed", "true");
@@ -7761,7 +7762,7 @@ test("Codex compact process follows the live turn and keeps the answer separate"
   await choices.getByRole("button", { name: "简洁" }).click();
   await expect(choices.locator(".codex-process .qa-badge")).toHaveText("1 次提问");
   await page.screenshot({ path: info.outputPath("codex-appearance.png"), scale: "css", animations: "disabled" });
-  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!), APPEARANCE_STORAGE_KEY);
   expect(saved.codex.processStyle).toBe("grouped");
   expect(saved.claude?.processStyle).not.toBe("grouped");
@@ -7819,9 +7820,9 @@ test("Codex compact process follows the live turn and keeps the answer separate"
   await expect(rail).toContainText("8 passed");
   await page.screenshot({ path: info.outputPath("codex-details.png"), scale: "css", animations: "disabled" });
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await openAppearanceFromMenu(page, "会话与过程");
   await choices.getByRole("switch", { name: "在顶栏显示提问记录" }).click();
-  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   await expect(page.locator(".qa-open")).toHaveCount(0);
   await expect(process.locator(".qa-badge")).toHaveText("1 次提问");
   expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)!).codex.questionHeader, APPEARANCE_STORAGE_KEY))
@@ -8188,7 +8189,7 @@ test("Claude question browser searches real tool replies, keeps the per-turn sho
   await turn.locator('[data-question-key="first/0"]').getByText("查看当时的选项").click();
   await expect(turn.locator('[data-question-key="first/0"] small')).toHaveText("保留源文件");
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await openAppearanceFromMenu(page, "会话与过程");
   const preview = page.getByRole("region", { name: "处理过程样式" });
   await preview.getByRole("button", { name: "简洁" }).click();
   await preview.getByRole("button", { name: "查看示例提问" }).click();
@@ -8197,7 +8198,7 @@ test("Claude question browser searches real tool replies, keeps the per-turn sho
   await expect(preview.locator(".qa-badge")).toHaveCSS("border-bottom-width", "1px");
   await preview.getByRole("switch", { name: "在顶栏显示提问记录" }).click();
   await expect(preview.locator(".proc-ask")).toHaveCount(0);
-  await page.getByRole("dialog", { name: "外观" }).getByRole("button", { name: "完成", exact: true }).click();
+  await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "关闭设置", exact: true }).click();
   await expect(button).toHaveCount(0);
   await expect(turn.locator(".qa-badge")).toBeVisible();
   await expect(turn.locator(".turn-process-count")).toHaveCount(0);
@@ -8618,10 +8619,10 @@ test("Claude compact process keeps just the last progress note without a final r
   await head.click();
   await expect(turn.locator(".process-commentary")).toHaveText(["已整理第 3 段。"]);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: "外观", exact: true }).click();
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  await openAppearanceFromMenu(page, "会话与过程");
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
   await picker.getByRole("region", { name: "处理过程样式" }).getByRole("button", { name: "经典" }).click();
-  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   await expect(head.locator(".turn-process-state.interrupted")).toBeVisible();
   await expect(turn.locator(".note.interrupted")).toBeVisible();
 });
@@ -9379,12 +9380,12 @@ test("Claude compact process defaults to a full thread with a sticky title and d
   const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false, historyReply: () => null });
   await page.goto("/");
   await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
   const openAppearance = async () => {
     await page.getByRole("button", { name: "更多设置", exact: true }).click();
-    await page.getByRole("button", { name: "外观", exact: true }).click();
+    await openAppearanceFromMenu(page, "会话与过程");
   };
-  const closeAppearance = () => picker.getByRole("button", { name: "完成", exact: true }).click();
+  const closeAppearance = () => picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   const toggle = picker.getByRole("switch", { name: "标题吸顶" });
   const sid = "layout-parent", turn_id = "steps";
   let seq = 0;
@@ -9463,11 +9464,11 @@ test("Claude grouped process keeps replies on the first level and scrolls long s
   const relay = await mockRightPanelRelay(page, { engine: "claude", historyReply: () => null });
   await page.goto("/");
   await expect.poll(() => relay.commands.some(c => c.type === "get_history")).toBe(true);
-  const picker = page.getByRole("dialog", { name: "外观", exact: true });
+  const picker = page.getByRole("dialog", { name: "设置", exact: true });
   const choices = picker.getByRole("region", { name: "处理过程样式" });
   const openAppearance = async () => {
     await page.getByRole("button", { name: "更多设置", exact: true }).click();
-    await page.getByRole("button", { name: "外观", exact: true }).click();
+    await openAppearanceFromMenu(page, "会话与过程");
   };
   const sid = "layout-parent", turn_id = "claude-export";
   let seq = 0;
@@ -9491,7 +9492,7 @@ test("Claude grouped process keeps replies on the first level and scrolls long s
   await expect(turn.locator(".dsh-activity")).toHaveCount(1);
   await openAppearance();
   await expect(choices.getByRole("button", { name: "简洁" })).toHaveAttribute("aria-pressed", "true");
-  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   const groups = turn.locator(".dsh-activity");
   const replies = turn.locator(".process-timeline > .process-commentary");
   await expect(header).toContainText("正在处理");
@@ -9587,7 +9588,7 @@ test("Claude grouped process keeps replies on the first level and scrolls long s
   await expect(groups.last().getByText("原始参数", { exact: true })).toHaveCount(0);
   await openAppearance();
   await choices.getByRole("button", { name: "经典" }).click();
-  await picker.getByRole("button", { name: "完成", exact: true }).click();
+  await picker.getByRole("button", { name: "关闭设置", exact: true }).click();
   await expect(groups).toHaveCount(0);
   await expect(process).toHaveCSS("border-bottom-width", "0px");
   const classicThoughts = turn.locator(".process-reasoning-body");
@@ -9963,7 +9964,7 @@ test("Claude grouped process loads cold replies once without opening other conti
   const heads = turn.locator(".turn-process-head");
   await expect(heads).toHaveCount(5);
   await page.getByRole("button", { name: "更多设置", exact: true }).click();
-  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await openAppearanceFromMenu(page, "会话与过程");
   await page.getByRole("region", { name: "处理过程样式" }).getByRole("button", { name: "简洁" }).click();
   await expect(turn.locator(".turn-process-count")).toHaveCount(0);
   await page.reload();
@@ -17463,13 +17464,13 @@ test("composer snow is opt-in across Code composers, themes and reduced motion",
 
   const row = page.locator(".composer .inrow");
   const snow = row.locator(".composer-snow");
-  const appearance = page.getByRole("dialog", { name: "外观", exact: true });
+  const appearance = page.getByRole("dialog", { name: "设置", exact: true });
   const toggle = appearance.getByRole("switch", { name: "雪景" });
   const openAppearance = async () => {
     await page.getByRole("button", { name: "更多设置", exact: true }).click();
-    await page.getByRole("button", { name: /^外观/ }).click();
+    await openAppearanceFromMenu(page, "阅读与输入");
   };
-  const closeAppearance = () => appearance.getByRole("button", { name: "完成", exact: true }).click();
+  const closeAppearance = () => appearance.getByRole("button", { name: "关闭设置", exact: true }).click();
   const surface = () => row.evaluate(element => {
     const style = getComputedStyle(element);
     return { background: style.background, borderRadius: style.borderRadius };
@@ -17493,6 +17494,7 @@ test("composer snow is opt-in across Code composers, themes and reduced motion",
   expect(Math.abs(frameBox.x + frameBox.width - capBox.x - capBox.width)).toBeLessThanOrEqual(2);
 
   await openAppearance();
+  await appearance.getByRole("button", { name: "配色与字体" }).click();
   await appearance.getByRole("button", { name: "浅色", exact: true }).click();
   await closeAppearance();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -17562,11 +17564,102 @@ test("Codex settings opens the responsive daily usage activity view", async ({
 });
 
 
+test("settings center opens from the gear and keyboard, filters preferences and keeps device and update actions", async ({ page, isMobile }, info) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.goto("/");
+  await expect(page.locator('[data-turn-id="nav-84"]')).toBeVisible();
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const nav = dialog.getByRole("navigation", { name: "设置分类" });
+  await button("更多设置").click();
+  const menu = page.getByRole("dialog", { name: "应用设置" });
+  await expect(menu.getByRole("button", { name: /^(外观|通知)$/ })).toHaveCount(0);
+  await expect(menu.getByRole("button", { name: /^检查更新/ })).toHaveCount(1);
+  await page.screenshot({ path: info.outputPath("gear.png"), animations: "disabled", scale: "css" });
+  await menu.getByRole("button", { name: "设置", exact: true }).click();
+  await expect(nav).toBeVisible();
+  await expect(menu).toHaveCount(0);
+  if (isMobile) {
+    await expect(dialog.getByRole("heading", { name: "设置", exact: true })).toBeVisible();
+    await page.screenshot({ path: info.outputPath("categories.png"), animations: "disabled", scale: "css" });
+    await button("外观").click();
+  }
+  await expect(button("配色与字体")).toHaveAttribute("aria-pressed", "true");
+  await page.screenshot({ path: info.outputPath("appearance.png"), animations: "disabled", scale: "css" });
+  await page.keyboard.press("/");
+  const search = dialog.getByRole("searchbox");
+  await expect(search).toBeFocused();
+  await search.fill("missing-xyz");
+  await expect(nav.getByRole("status")).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+  await search.fill("雪景");
+  await search.press("Enter");
+  await expect(dialog.getByRole("switch", { name: "雪景" })).toBeVisible();
+  if (isMobile) await button("返回设置").click();
+  await button("快捷键").click();
+  await expect(dialog.getByText("展开或收起会话栏")).toBeVisible();
+  await page.screenshot({ path: info.outputPath("shortcuts.png"), animations: "disabled", scale: "css" });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(button("更多设置")).toBeFocused();
+  await page.keyboard.press("Control+,");
+  await button("设备管理").click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "设备中心" })).toBeVisible();
+  await button("关闭设备中心").click();
+  await page.keyboard.press("Meta+,");
+  await button("关于与更新").click();
+  await dialog.getByRole("button", { name: /^检查更新/ }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "检查更新", exact: true })).toBeVisible();
+});
+
+test("settings center keeps notification privacy, handles denied permission and saves only confirmed changes", async ({ page }, info) => {
+  await mockTurnNavigationRelay(page);
+  await mockPinnedTurnsApi(page);
+  await page.addInitScript(() => {
+    const stored = "cc_remote_notification_mode";
+    if (localStorage.getItem(stored) == null) localStorage.setItem("cc_remote_notifications", "1");
+    Object.defineProperty(window, "Notification", { configurable: true, value: class {
+      static get permission() { return sessionStorage.getItem("grant") ? "granted" : "default"; }
+      static async requestPermission() { return "denied"; }
+    } });
+  });
+  const open = async () => {
+    await page.getByRole("button", { name: "更多设置" }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("button", { name: "通知", exact: true }).click();
+  };
+  const dialog = page.getByRole("dialog", { name: "设置", exact: true });
+  const generic = dialog.getByRole("radio", { name: /^通用提醒/ });
+  const named = dialog.getByRole("radio", { name: /^显示会话名称/ });
+  await page.goto("/");
+  await open();
+  await expect(generic).toBeChecked();
+  await named.click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(generic).toBeChecked();
+  await page.evaluate(() => sessionStorage.setItem("grant", "1"));
+  await named.click();
+  await expect(named).toBeChecked();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog.locator(".settings-notice-preview")).toContainText("示例会话");
+  await page.screenshot({ path: info.outputPath("notifications.png"), animations: "disabled", scale: "css" });
+  await page.reload();
+  await open();
+  await expect(named).toBeChecked();
+  await dialog.getByRole("radio", { name: /^关闭/ }).click();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("cc_remote_notification_mode"))).toBe("off");
+});
+
 test("Claude settings does not expose Codex usage activity", async ({ page }) => {
   await page.goto("/tests/history-browser.html?header-menu=1&engine=claude");
   await page.getByRole("button", { name: "更多设置" }).click();
   await expect(page.getByRole("button", { name: /使用活动/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /通知/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "设置", exact: true })).toBeVisible();
 });
 
 test("compact settings and pinned question survive re-login and jump to older history", async ({ page, isMobile }, testInfo) => {

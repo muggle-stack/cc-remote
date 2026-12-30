@@ -58,9 +58,11 @@ test("APK settings joins the real React menu and survives page switches and reop
     await page.getByRole("button", { name: "更多设置" }).click();
     await expect(page.getByRole("link", { name: /客户端设置/ })).toHaveCount(1);
     await expect(page.getByRole("link", { name: /客户端设置/ })).toHaveAttribute("href", "cc-remote-app://settings");
-    await page.getByRole("button", { name: /^通知/ }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("button", { name: "通知", exact: true }).click();
     await expect(page.getByRole("link", { name: /客户端设置/ })).toHaveCount(0);
-    await page.getByRole("button", { name: "返回设置" }).click();
+    await page.getByRole("button", { name: "关闭设置" }).click();
+    await page.getByRole("button", { name: "更多设置" }).click();
     await expect(page.getByRole("link", { name: /客户端设置/ })).toHaveCount(1);
     await page.keyboard.press("Escape");
   }
