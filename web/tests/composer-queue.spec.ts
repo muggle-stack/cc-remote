@@ -16,6 +16,26 @@ function recording() {
   return waveform;
 }
 
+test("Codex rejected media steer restores inline files without replacing drafts or resending", async ({ page }) => {
+  await page.goto(`${url}?engine=codex&media&failed-media`);
+  const input = page.locator("textarea");
+  const chip = page.locator(".qsummary");
+  await input.fill("new draft");
+  await chip.click();
+  await expect(input).toHaveValue("new draft");
+  await expect(chip).toBeVisible();
+  await input.fill("");
+  await chip.click();
+  await expect(chip).toHaveCount(0);
+  await expect(input).toHaveValue("review these");
+  await expect(page.locator(".attach")).toContainText("notes.txt");
+  await expect(page.locator(".attach")).not.toContainText("old.mp4");
+  await expect(page.getByTestId("events")).toHaveText("[]");
+  await input.press("Enter");
+  await expect(page.getByTestId("events")).toContainText("notes.txt");
+  await expect(page.getByTestId("events")).not.toContainText("upload_id");
+});
+
 test("Codex chat media tells users to update a legacy Wrapper for large files", async ({ page }) => {
   await page.route("**/api/chat-uploads/test-device**", route => route.fulfill({
     status: 501, json: { error: "media_uploads_unavailable" },

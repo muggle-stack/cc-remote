@@ -172,6 +172,7 @@ export interface PendingQuery {
   retainedBytes?: number;
   replacesRetainedBytes?: number;
   queueError?: string;
+  reselectMedia?: boolean;
   queueWaitReason?: QueuedQueryWaitReason;
   deliveryUnknown?: boolean;
   failedAt?: number;
@@ -6573,8 +6574,19 @@ function reduceEvent(
           });
         }
       }
-      if ((e.code === "not_steerable"
+      // Older wrappers rejected a failed media claim as bad_prompt. Match
+      // only this sender's pending steer, never an ordinary query or queue.
+      const targetSid = e.sid ?? state.focusedSid;
+      const steerInput = targetSid && e.msg_id
+        ? state.runtimes[targetSid]?.steerInputs?.[e.msg_id] : undefined;
+      const mediaRejected = steerInput?.files?.some(file => file.upload_id)
+        && (e.code === "bad_prompt" || (e.code === "not_steerable"
+          && e.message === "附件上传未完成或不属于该会话，请重新选择文件。"));
+      if ((mediaRejected || e.code === "not_steerable"
           || e.code === "steer_outcome_unknown") && e.msg_id) {
+        const problem = mediaRejected
+          ? "本次引导未发送。点开未发送的消息，重新选择音视频文件。"
+          : presentCommandProblem(e);
         const next = patch(state, e.sid, (rt) => {
           const kind = acceptanceKindFor(rt, e.msg_id!);
           if (kind !== "steer" && kind !== "steer_unknown"
@@ -6614,7 +6626,7 @@ function reduceEvent(
           if (input && !rt.turns.some((turn) => turn.id === e.msg_id)) {
             rt.failedDeferred = [...rt.failedDeferred, {
               ...input, queueKind: "queue", queueState: "failed",
-              queueError: presentCommandProblem(e),
+              queueError: problem, reselectMedia: mediaRejected || undefined,
               retainedBytes: queuedQueryWireBytes(input), failedAt: Date.now(),
             }];
           }
@@ -6623,7 +6635,7 @@ function reduceEvent(
         return {
           ...next,
           runtimes: boundFailedDeferred(next.runtimes),
-          ...commandBanner(state, presentCommandProblem(e)),
+          ...commandBanner(state, problem),
         };
       }
       const sendRejection = isUpdateMaintenance(e) || e.code === "busy" || e.code === "not_running" || e.code === "bad_prompt";

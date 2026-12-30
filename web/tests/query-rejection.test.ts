@@ -233,6 +233,30 @@ try {
     assert.ok(!accepted.runtimes[sid].steerInputs?.guide);
     assert.equal(reject(accepted, "guide").runtimes[sid].failedDeferred.length, 0);
     assert.equal(reject(running, "guide").runtimes[sid].failedDeferred.length, 0);
+
+    const video = { filename: "missing.mp4", upload_id: "a".repeat(32), size: 48, media_type: "video/mp4" };
+    const withMedia = reduce(running, { type: "steer_sent", concurrent, sid, msg_id: "media",
+      prompt: "inspect video", images, files: [...files, video], ts: 50_010 });
+    for (const code of ["bad_prompt", "not_steerable"]) {
+      const error = { type: "error", sid, msg_id: "media", request_id: "cmd-1", ts: 50_011,
+        code, message: "附件上传未完成或不属于该会话，请重新选择文件。" };
+      const once = reduce(withMedia, { type: "event", event: error });
+      const rt = reduce(once, { type: "event", event: error }).runtimes[sid];
+      assert.equal(rt.acceptancePending, concurrent ? "earlier" : null);
+      assert.equal(rt.state, "running");
+      assert.ok(!rt.steerInputs?.media && !rt.turns.some((turn: Turn) => turn.id === "media"));
+      assert.equal(rt.failedDeferred.length, 1);
+      const saved = rt.failedDeferred[0];
+      assert.equal(saved.prompt, "inspect video");
+      assert.deepEqual(saved.images, images);
+      assert.deepEqual(saved.files, [...files, video]);
+      assert.equal(saved.reselectMedia, true);
+      assert.match(saved.queueError, /重新选择/);
+    }
+    const uncertain = reject(withMedia, "media", "steer_outcome_unknown").runtimes[sid];
+    assert.ok(uncertain.steerInputs?.media);
+    assert.deepEqual(uncertain.failedDeferred, []);
+    assert.equal(reject(withMedia, "media").runtimes[sid].failedDeferred[0].reselectMedia, undefined);
   }
 
   console.log("query rejection tests passed");
