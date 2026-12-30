@@ -1021,10 +1021,12 @@ async function mockTurnNavigationRelay(
     },
     seeks: () => relay.commands.flatMap(command =>
       command.type === "get_turn_navigation" && command.limit ? [command.before] : []),
-    appendLive: () => {
+    appendLive: (running = false) => {
       relay.emit({ type: "user_msg", sid, msg_id: "nav-live", prompt: "正在生成的新一轮" });
+      if (running) relay.emit({ type: "state", sid, state: "running", msg_id: "nav-live" });
       relay.emit({ type: "delta", sid, message_id: "nav-live-answer", text: "定位到旧消息后收到的新输出。" });
     },
+    growLive: (text: string) => relay.emit({ type: "delta", sid, message_id: "nav-live-answer", text }),
     olderRequests: () => relay.commands.flatMap(command =>
       command.type === "get_history" && typeof command.before === "string" ? [command.before] : []),
     deliverOlder: () => {
@@ -1453,6 +1455,234 @@ test("turn navigation reversing an iOS pan never scrolls beyond the last message
   await expect.poll(bottom).toBeCloseTo(initial, 0);
   await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
 });
+
+const archiveDeliveries = ["dropped", "delayed", "stalled", "live-stalled", "live-retry"] as const;
+
+async function simulateArchiveHandoff(
+  el: HTMLElement | SVGElement,
+  { start, delivery, blockRetries, tailSelector }: {
+    start: number; delivery: typeof archiveDeliveries[number]; blockRetries: boolean; tailSelector: string;
+  },
+) {
+  const native = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+  const content = el.querySelector<HTMLElement>(".thread-in")!;
+  const bottom = () => el.querySelector(tailSelector)!.getBoundingClientRect().bottom;
+  let missed = 0;
+  Object.defineProperty(el, "scrollTop", {
+    configurable: true, get: native.get,
+    set(value: number) {
+      if (value < start + 1000) return native.set!.call(el, value);
+      missed = value;
+      if (!blockRetries) Reflect.deleteProperty(el, "scrollTop");
+      el.dataset.missedTransfer = "true";
+      if (delivery === "live-retry") {
+        // Deliver a rebound in the same frame as the successful retry,
+        // before a layout observer can refresh a stale target.
+        const raf = window.requestAnimationFrame;
+        window.requestAnimationFrame = callback => {
+          window.requestAnimationFrame = raf;
+          return raf(time => {
+            callback(time);
+            const end = el.scrollTop;
+            const before = bottom();
+            native.set!.call(el, end - 45);
+            // Sample after React capture, before the normal onScroll
+            // handler can align the native layer a second time.
+            el.addEventListener("scroll", () => {
+              el.dataset.rebound = String(bottom() - before);
+              el.dataset.reboundTop = String(end - el.scrollTop);
+            }, { capture: true, once: true });
+            el.dispatchEvent(new Event("scroll"));
+            native.set!.call(el, end);
+            el.dispatchEvent(new Event("scroll"));
+          });
+        };
+      }
+    },
+  });
+  if (blockRetries) {
+    el.scrollTo = () => {
+      if (content.style.marginBottom) return;
+      el.dataset.retries = String(Number(el.dataset.retries ?? 0) + 1);
+      if (delivery === "delayed" && el.dataset.retries === "2") {
+        // Neither retry can beat the original, delayed native write.
+        setTimeout(() => {
+          el.dataset.delayedLimited = String(!!content.style.marginBottom);
+          native.set!.call(el, missed);
+        }, 50);
+      }
+    };
+  } else {
+    Reflect.deleteProperty(el, "scrollTo");
+  }
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  native.set!.call(el, start);
+  await frame();
+  const end = bottom();
+  let drift = 0;
+  for (let i = 1; i <= 6; ++i) {
+    native.set!.call(el, start + i * 45);
+    // Sample BEFORE the scroll handler. A per-frame CSS correction can
+    // hide the displacement in JS after a visible compositor frame.
+    drift = Math.max(drift, Math.abs(bottom() - end));
+    await frame();
+  }
+  return { drift, gap: el.scrollHeight - el.clientHeight - el.scrollTop };
+}
+
+for (const delivery of archiveDeliveries) {
+  test(`turn navigation gives iOS a real bottom when the archive handoff is ${delivery}`, async ({ page }, info) => {
+    test.skip(!isMobileWebKitProject(info.project.name), "iOS momentum");
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    const live = delivery.startsWith("live-");
+    const blockRetries = delivery === "stalled" || delivery === "live-stalled" || delivery === "delayed";
+    const tailSelector = live ? '[data-turn-id="nav-live"]' : '[data-turn-id="nav-84"]';
+    const tail = thread.locator(tailSelector);
+    if (live) {
+      relay.appendLive(true);
+      await expect(thread.locator(".turn-working")).toBeVisible();
+      await expect(tail).toBeInViewport();
+    }
+    await waitForScrollIdle(page);
+    const start = await thread.evaluate(el => {
+      const top = el.scrollTop;
+      // The compositor is still using the smaller, pre-archive range.
+      const native = el.scrollTo.bind(el);
+      el.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
+        if (typeof options === "number") return native(options, y!);
+        if (!options?.top || options.top < top + 1000) native(options);
+      };
+      return top;
+    });
+    relay.completeArchive();
+    await page.waitForFunction(() => document.querySelector<HTMLElement>(".thread-in")?.style.translate);
+    await dispatchTouchPhase(page, "touchstart", 240);
+    await dispatchTouchPhase(page, "touchmove", 460);
+    await thread.evaluate(el => { el.scrollTop -= 220; el.dispatchEvent(new Event("scroll")); });
+    await dispatchTouchPhase(page, "touchend", 460);
+    await dispatchTouchPhase(page, "touchstart", 460);
+    await dispatchTouchPhase(page, "touchmove", 340);
+    await thread.evaluate(el => { el.scrollTop += 120; el.dispatchEvent(new Event("scroll")); });
+    await dispatchTouchPhase(page, "touchend", 340);
+    const edge = await thread.evaluate(simulateArchiveHandoff, { start, delivery, blockRetries, tailSelector });
+    expect(edge.drift).toBeLessThan(3);
+    expect(Math.abs(edge.gap)).toBeLessThan(3);
+    await expect(thread).toHaveAttribute("data-missed-transfer", "true");
+    if (delivery === "live-retry") {
+      await expect(thread).toHaveAttribute("data-rebound-top", "45");
+      expect(await thread.getAttribute("data-rebound")).toBe("0");
+    }
+    if (blockRetries) {
+      // Even when all writes fail, the real end must stay put with no
+      // unbounded correction loop. A fresh gesture can reclaim the range.
+      await expect(thread).toHaveAttribute("data-retries", "2");
+      if (delivery === "delayed") await expect(thread).toHaveAttribute("data-delayed-limited", "true");
+      await waitForScrollIdle(page);
+      expect(await thread.getAttribute("data-retries")).toBe("2");
+      expect(Math.abs(await gap())).toBeLessThan(2);
+      if (live) {
+        // Grow the current reply while the native write is still stuck,
+        // then again with normal writes inside the constrained range.
+        const inset = () => tail.evaluate(row => row.closest(".thread")!.getBoundingClientRect().bottom
+          - row.getBoundingClientRect().bottom);
+        const originalInset = await inset();
+        for (const phase of ["blocked", "resumed"]) {
+          if (phase === "resumed") await thread.evaluate(el => Reflect.deleteProperty(el, "scrollTo"));
+          relay.growLive("\n\n" + "交接期间继续输出。".repeat(18) + phase);
+          await expect(tail).toContainText(phase);
+          await waitForScrollIdle(page);
+          expect(Math.abs(await gap())).toBeLessThan(2);
+          expect(Math.abs(await inset() - originalInset)).toBeLessThan(3);
+          await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
+        }
+      }
+      await thread.evaluate(el => {
+        Reflect.deleteProperty(el, "scrollTop");
+        Reflect.deleteProperty(el, "scrollTo");
+      });
+      await dispatchTouchPhase(page, "touchstart", 300);
+      await dispatchTouchPhase(page, "touchmove", 480);
+      await thread.evaluate(el => { el.scrollTop -= 180; el.dispatchEvent(new Event("scroll")); });
+      await dispatchTouchPhase(page, "touchend", 480);
+      await waitForScrollIdle(page);
+      expect(await gap()).toBeCloseTo(180, 0);
+      await page.locator(".pane .scroll-bottom-btn").click();
+    }
+    await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(start + 1000);
+    await waitForScrollIdle(page);
+    expect(await thread.locator(".thread-in").evaluate(el =>
+      [el.style.top, el.style.marginBottom, el.style.translate])).toEqual(["", "", ""]);
+    if (live) {
+      relay.growLive("\n\n恢复后继续输出。");
+      await expect(tail).toContainText("恢复后继续输出。");
+    } else {
+      relay.appendLive();
+    }
+    await expect(thread.locator('[data-turn-id="nav-live"]')).toBeInViewport();
+    await expect.poll(gap).toBeLessThan(2);
+    await expect(page.locator(".pane .scroll-bottom-btn")).toHaveCount(0);
+  });
+}
+
+for (const entry of ["open", "jump"] as const) {
+  test(`turn navigation follows a stalled iOS archive without a touch (${entry})`, async ({ page }, info) => {
+    test.skip(!isMobileWebKitProject(info.project.name), "iOS archive handoff");
+    await page.addInitScript(key => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    }, APPEARANCE_STORAGE_KEY);
+    const relay = await mockTurnNavigationRelay(page, { head: "tall", holdOlder: true });
+    await page.goto("/");
+    const thread = page.locator(".pane .thread").first();
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    relay.appendLive(true);
+    const tail = thread.locator('[data-turn-id="nav-live"]');
+    await expect(tail).toBeInViewport();
+    await waitForScrollIdle(page);
+    if (entry === "jump") await thread.dispatchEvent("keydown", { key: "End" });
+    // Block both native APIs through the initial alignment timeout and retries.
+    await thread.evaluate(el => {
+      const native = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      Object.defineProperty(el, "scrollTop", { configurable: true, get: native.get, set() {} });
+      el.scrollTo = () => {};
+    });
+    relay.completeArchive();
+    const position = () => thread.evaluate(el => ({
+      offset: -parseFloat(el.querySelector<HTMLElement>(".thread-in")!.style.marginBottom || "0"),
+      gap: el.scrollHeight - el.clientHeight - el.scrollTop,
+    }));
+    await expect.poll(async () => (await position()).offset).toBeGreaterThan(1000);
+    await waitForScrollIdle(page);
+    const before = await position();
+    relay.growLive("\n\n" + "等待原生滚动恢复期间仍应跟随。".repeat(15));
+    await expect(tail).toContainText("等待原生滚动恢复");
+    await waitForScrollIdle(page);
+    const after = await position();
+    expect.soft(after.gap).toBeLessThan(2);
+    expect.soft(after.offset).toBeGreaterThan(before.offset + 80);
+    expect.soft(await page.locator(".pane .scroll-bottom-btn").count()).toBe(0);
+
+    // Restore native writes. The first wheel/key default action must start
+    // in the full range, without waiting for the gesture's idle timer.
+    const restored = await thread.evaluate((el, entry) => {
+      Reflect.deleteProperty(el, "scrollTop");
+      Reflect.deleteProperty(el, "scrollTo");
+      const top = el.scrollTop;
+      el.dispatchEvent(entry === "open"
+        ? new WheelEvent("wheel", { bubbles: true, deltaY: -120 })
+        : new KeyboardEvent("keydown", { bubbles: true, key: "PageUp" }));
+      return el.scrollTop - top;
+    }, entry);
+    expect(restored).toBeCloseTo(after.offset, 0);
+    expect((await position()).offset).toBeCloseTo(0, 0);
+  });
+}
 
 test("turn navigation keeps the reading row when touch or wheel interrupts a deferred archive scroll", async ({ page, isMobile }) => {
   await page.addInitScript(key => {
@@ -8730,9 +8960,7 @@ test("Claude compact process distinguishes early stops from failed replies", asy
   await expect(failed).not.toContainText("已打断");
 });
 
-test("live append follows mixed tool activity at both scroll limits", async ({ page, browserName, isMobile }) => {
-  test.skip(!isMobile || browserName !== "chromium", "Native touch and pointer sequences require mobile Chromium CDP");
-  await useLimitedProcess(page, "codex");
+async function startMixedToolActivity(page: Page) {
   const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false,
     seedTurns: [{ id: "before", prompt: "earlier", done: true, blocks: [
       { kind: "text", channel: "final", message_id: "old", done: true, text: "Previous output.\n\n".repeat(38) },
@@ -8746,6 +8974,55 @@ test("live append follows mixed tool activity at both scroll limits", async ({ p
   emit({ type: "turn_binding", msg_id: turn_id, turn_id });
   emit({ type: "state", state: "running" });
   const rail = page.locator('[data-turn-id="scroll-test"] .claude-process-viewport');
+  const append = (i: number) => {
+    const message_id = "msg" + i, tool_use_id = "cmd" + i;
+    emit({ type: "assistant_msg_start", turn_id, channel: "commentary", message_id });
+    emit({ type: "delta", turn_id, channel: "commentary", message_id, text: "正在核对输出。" });
+    emit({ type: "assistant_msg_end", turn_id, channel: "commentary", message_id });
+    emit({ type: "tool_use", message_id: tool_use_id, turn_id, tool_use_id, category: "command",
+      tool: "shell", input: { command: "ls" } });
+    emit({ type: "tool_result", turn_id, tool_use_id, content: "ok", is_error: false });
+  };
+  return { rail, append };
+}
+
+test("live append follows mixed tool activity without switching iOS bounce at the edge", async ({ page }, info) => {
+  test.skip(!isMobileWebKitProject(info.project.name), "iOS scroll chaining");
+  await useLimitedProcess(page, "codex");
+  const { rail, append } = await startMixedToolActivity(page);
+  for (let i = 0; i < 9; ++i) append(i);
+  await expect(rail.locator(".tool-h")).toHaveCount(9);
+  const thread = page.locator(".thread").filter({ has: rail });
+  await expect(rail.locator("..")).toHaveAttribute("data-live", "true");
+  await waitForScrollIdle(page, thread);
+  for (const dy of [150, -150]) {
+    await dispatchTouchPhase(page, "touchstart", 300);
+    await dispatchTouchPhase(page, "touchmove", 300 + dy);
+    await dispatchTouchPhase(page, "touchend", 300 + dy);
+    await thread.evaluate((el, amount) => {
+      el.scrollTop -= amount;
+      el.dispatchEvent(new Event("scroll"));
+    }, dy);
+    await expect.poll(() => thread.evaluate(el => el.hasAttribute("data-following-tail"))).toBe(dy < 0);
+    await expect(thread).toHaveCSS("overscroll-behavior-y", "auto");
+  }
+  // Pushing past the inner edge must still leave live measurements unlocked.
+  await rail.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await dispatchTouchPhase(page, "touchstart", 300, rail);
+  await dispatchTouchPhase(page, "touchmove", 200, rail);
+  const before = thread.locator('[data-turn-id="before"]');
+  const height = await thread.evaluate(el => el.scrollHeight);
+  await before.evaluate(el => { el.style.paddingTop = "120px"; });
+  await expect.poll(() => thread.evaluate(el => el.scrollHeight)).toBeGreaterThan(height + 100);
+  await expect.poll(() => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop))
+    .toBeLessThan(2);
+  await dispatchTouchPhase(page, "touchend", 200, rail);
+});
+
+test("live append follows mixed tool activity at both scroll limits", async ({ page, browserName, isMobile }) => {
+  test.skip(!isMobile || browserName !== "chromium", "Native touch and pointer sequences require mobile Chromium CDP");
+  await useLimitedProcess(page, "codex");
+  const { rail, append } = await startMixedToolActivity(page);
   const cdp = await page.context().newCDPSession(page);
   const swipe = async (distance: number, whileHeld?: () => Promise<void>) => {
     const box = (await rail.boundingBox())!;
@@ -8762,13 +9039,7 @@ test("live append follows mixed tool activity at both scroll limits", async ({ p
     return outer.scrollHeight - outer.clientHeight - outer.scrollTop;
   });
   for (let i = 0; i < 9; i++) {
-    const message_id = "msg" + i, tool_use_id = "cmd" + i;
-    emit({ type: "assistant_msg_start", turn_id, channel: "commentary", message_id });
-    emit({ type: "delta", turn_id, channel: "commentary", message_id, text: "正在核对输出。" });
-    emit({ type: "assistant_msg_end", turn_id, channel: "commentary", message_id });
-    emit({ type: "tool_use", message_id: tool_use_id, turn_id, tool_use_id, category: "command",
-      tool: "shell", input: { command: "ls" } });
-    emit({ type: "tool_result", turn_id, tool_use_id, content: "ok", is_error: false });
+    append(i);
     if (i !== 0 && i !== 8) continue;
     await expect(rail.locator(".tool-h")).toHaveCount(i + 1);
     await waitForScrollIdle(page);
@@ -19334,8 +19605,9 @@ async function dispatchTouchPhase(
   page: import("@playwright/test").Page,
   type: "touchstart" | "touchmove" | "touchend",
   clientY: number,
+  surface = page.locator(".thread"),
 ): Promise<void> {
-  await page.locator(".thread").evaluate((node, input) => {
+  await surface.evaluate((node, input) => {
     const target = node as HTMLElement;
     const touch = {
       identifier: 1,
@@ -24003,6 +24275,138 @@ test("live append follows a manual iOS return without repeatedly correcting the 
   expect(await gap()).toBeCloseTo(120, 0);
 });
 
+// The finger has left the screen. Momentum carries us to the live edge.
+async function simulateLiveTailFling(
+  el: HTMLElement | SVGElement,
+  { delay, distance, grow }: { delay: number; distance: number; grow: boolean },
+) {
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  const row = el.querySelector('[data-turn-id="streaming"]')!;
+  await frame();
+  el.scrollTop = el.scrollHeight;
+  await frame();
+  const end = el.scrollHeight - el.clientHeight;
+  const bottom = row.getBoundingClientRect().bottom;
+  await new Promise(resolve => setTimeout(resolve, delay));
+  await frame();
+  let returns = 0;
+  let drift = 0;
+  let buttonFrames = 0;
+  const sample = () => {
+    drift = Math.max(drift, Math.abs(row.getBoundingClientRect().bottom - bottom));
+    if (document.querySelector(".scroll-bottom-btn")) buttonFrames++;
+  };
+  // Only feed another stale sample if the app actually pulled us back.
+  for (let i = 0; i < 32; i++) {
+    if (end - el.scrollTop <= 2) {
+      el.scrollTop = end - distance;
+      returns++;
+    }
+    await frame();
+    sample();
+  }
+  if (grow) {
+    // A new row can paint before the native layer applies scrollTo.
+    const scrollTo = el.scrollTo;
+    el.scrollTo = function (...args: Parameters<HTMLElement["scrollTo"]>) {
+      requestAnimationFrame(() => scrollTo.apply(el, args));
+    };
+    try {
+      document.querySelector<HTMLButtonElement>('[data-testid="grow-stream"]')!.click();
+      for (let i = 0; i < 6; i++) {
+        await frame();
+        sample();
+      }
+    } finally {
+      el.scrollTo = scrollTo;
+    }
+  }
+  return { returns, drift, buttonFrames, grew: el.scrollHeight - el.clientHeight > end };
+}
+
+for (const [engine, delay, distance, next] of [
+  ["codex", 90, 18, "output"],
+  ["claude", 350, 300, "touch"],
+  ["codex", 900, 640, "output"],
+  ["claude", 350, 300, "resize"],
+  ["codex", 350, 300, "wheel"],
+  ["codex", 350, 300, "home"],
+] as const) {
+  test(`live append follows an iOS fling across virtual rows (${engine}, ${delay}ms, ${next})`, async ({ page }, info) => {
+    test.skip(!isMobileWebKitProject(info.project.name), "iOS momentum");
+    await page.goto(`/tests/history-browser.html?interactive-timeline=1&large=32&engine=${engine}`);
+    const thread = page.locator(".thread");
+    await expect(thread.locator('[data-turn-id="streaming"]')).toBeInViewport();
+    await waitForScrollIdle(page);
+    const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    const grow = () => page.getByTestId("grow-stream").evaluate(node => node.click());
+    const pan = async (dy: number) => {
+      await dispatchTouchPhase(page, "touchstart", 300);
+      await dispatchTouchPhase(page, "touchmove", 300 + dy);
+      await thread.evaluate((el, delta) => {
+        el.scrollTop -= delta;
+        el.dispatchEvent(new Event("scroll"));
+      }, dy);
+      await dispatchTouchPhase(page, "touchend", 300 + dy);
+    };
+    // Measure the actual starting gap as the virtualizer replaces estimates.
+    for (let i = 0; i < 6 && await gap() < 800; i++) {
+      await pan(250);
+      await waitForScrollIdle(page);
+    }
+    expect(await gap()).toBeGreaterThanOrEqual(800);
+    await pan(-120);
+    const rebound = await thread.evaluate(simulateLiveTailFling, { delay, distance, grow: next === "output" });
+    expect(rebound.returns).toBeGreaterThan(0);
+    expect(rebound.returns).toBeLessThanOrEqual(4);
+    expect(rebound.drift).toBeLessThan(3);
+    expect.soft(rebound.buttonFrames).toBe(0);
+    await expect(page.locator(".scroll-bottom-btn")).toHaveCount(0);
+    if (next === "resize" || next === "wheel" || next === "home") {
+      // The tail is visible, but native scrolling is still one rebound behind.
+      expect(await gap()).toBe(distance);
+      if (next === "resize") {
+        // Exact equality produces no clamp and hence no scroll event.
+        const size = page.viewportSize()!;
+        const inset = () => thread.evaluate(el => el.getBoundingClientRect().bottom
+          - el.querySelector('[data-turn-id="streaming"]')!.getBoundingClientRect().bottom);
+        const before = await inset();
+        await page.setViewportSize({ ...size, height: size.height + distance });
+        await expect.poll(gap).toBeLessThan(1);
+        await expect.poll(async () => Math.abs(await inset() - before)).toBeLessThan(3);
+        return;
+      }
+      const remaining = await thread.evaluate((el, input) => {
+        el.focus({ preventScroll: true });
+        el.dispatchEvent(input === "home"
+          ? new KeyboardEvent("keydown", { key: "Home", bubbles: true })
+          : new WheelEvent("wheel", { deltaY: -el.scrollHeight, bubbles: true }));
+        const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+        el.scrollTop = 0; // Simulate the default action of the synthetic input.
+        return gap;
+      }, next);
+      expect(remaining).toBeLessThan(1);
+      await waitForScrollIdle(page);
+      expect(await thread.evaluate(el => el.scrollTop)).toBe(0);
+      return;
+    }
+    if (next === "output") {
+      expect(rebound.grew).toBe(true);
+      await expect.poll(gap).toBeLessThan(3);
+    }
+    // A new finger takes over even if the native layer is still displaced.
+    await pan(120);
+    await waitForScrollIdle(page);
+    expect(await gap()).toBeCloseTo(120, 0);
+    // Finishing a return *near* the bottom must not resume following.
+    await pan(-102);
+    await page.waitForTimeout(350);
+    expect(await gap()).toBeCloseTo(18, 0);
+    await grow();
+    await expect.poll(gap).toBeGreaterThan(18);
+  });
+}
+
 // WebKit desktop cannot summon the iOS keyboard or drive native momentum.
 // Exercise the same viewport events and touch ownership, and record every DOM
 // scroll write: a later anchor repair can hide the fault from endpoint checks.
@@ -24290,6 +24694,7 @@ test("returning to a background-grown live turn settles at its current tail", as
 });
 
 test("returning to a loaded live turn keeps the tail and process visible", async ({ page }) => {
+  await useClassicProcess(page, "claude"); // The grouped view collapses thinking text.
   const sid = "layout-parent";
   const activeTurn = "engine-switch-active";
   const activeText = "实时检查还在继续。";
