@@ -4,8 +4,9 @@
 
 ## Unreleased
 
-- Choose independent device and browser cache profiles in Settings. Both default to high performance and keep existing session lifetimes.
-- Wire protocol v107 adds device profile reads and updates. Upgrade Relay and Web together before updating Wrappers.
+- Choose device and browser cache profiles independently. Both default to high performance.
+- Optionally release idle Claude Code workers on the device after 60 minutes in Balanced or 15 minutes in Low memory. Browsing history keeps them asleep. Sending a message or changing runtime settings resumes the same session.
+- Wire protocol v108 adds the idle release switch. Upgrade Relay and Web together before updating Wrappers. Devices on v107 retain their cache controls.
 
 ## v6.0.24
 

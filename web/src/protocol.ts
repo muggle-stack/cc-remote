@@ -616,10 +616,13 @@ export interface GetResourceProfile extends Base {
 }
 export interface SetResourceProfile extends Base {
   type: "set_resource_profile"; request_id: string; mode: ResourceMode;
+  claude_idle_reclaim?: boolean;
 }
 export interface ResourceProfile extends Base {
   type: "resource_profile"; request_id?: string | null; mode?: ResourceMode | null;
   replay_bytes?: number | null; detail_bytes?: number | null; prefetch?: boolean | null;
+  claude_idle_reclaim?: boolean | null; claude_idle_seconds?: number | null;
+  claude_sleeping?: number | null; claude_unconfirmed?: number | null;
   error?: string | null;
 }
 export interface GetAgentSettings extends Base { type: "get_agent_settings"; session_id: string; request_id: string; run_ids: string[] }
@@ -951,7 +954,7 @@ export type ServerEvent = ResourceProfile | AgentSettings | SessionArtifacts | F
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 107;
+export const PROTOCOL_VERSION = 108;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

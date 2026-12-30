@@ -18245,6 +18245,27 @@ function assertForegroundKeepsLiveSocket(): void {
     mock.timers.tick(60_000);
     assert.equal(socket.readyState, FakeWebSocket.OPEN,
       "going into the background must cancel the foreground probe deadline");
+    assert.equal(heartbeatFrames(socket).at(-1)?.sid, "view:none");
+    socket.receive({ type: "pong", n: heartbeatFrames(socket).at(-1)!.n });
+    const hidden = socket.sent.length;
+    socket.onopen?.();
+    const recovery = socket.sent.slice(hidden).map(raw => JSON.parse(raw));
+    assert.equal(recovery[0].type, "hello");
+    assert.equal(recovery[0].sid, "view:none");
+    assert.equal(recovery.some(frame => frame.type === "switch_session"), false);
+    setPageHidden(false);
+    assert.equal(heartbeatFrames(socket).at(-1)?.sid, "desktop-b");
+    assert.equal(JSON.parse(socket.sent.at(-1)!).session_id, "desktop-b");
+    setPageHidden(true);
+    client.sendSetModelTo("desktop-a", "sonnet");
+    const pending = socket.sent.length;
+    socket.onopen?.();
+    const retry = socket.sent.slice(pending).map(raw => JSON.parse(raw));
+    assert.deepEqual(retry.map(f => f.type), ["hello", "switch_session", "set_model"]);
+    assert.equal(retry[0].sid, "view:none");
+    assert.equal(retry[1].session_id, "desktop-a");
+    assert.equal(retry[2].sid, "desktop-a");
+    mock.timers.tick(60_000);
     const beforeWake = heartbeatFrames(socket).length;
     client.setFocusedSid(null);
     setPageHidden(false);

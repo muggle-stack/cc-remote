@@ -29,7 +29,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 107
+PROTOCOL_VERSION = 108
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -3284,6 +3284,7 @@ class SetResourceProfile(_Command):
     type: Literal["set_resource_profile"] = "set_resource_profile"
     request_id: WireId
     mode: ResourceMode
+    claude_idle_reclaim: Optional[bool] = Field(default=None, strict=True)
 
 
 class ResourceProfile(_Base):
@@ -3294,6 +3295,10 @@ class ResourceProfile(_Base):
     replay_bytes: Optional[int] = None
     detail_bytes: Optional[int] = None
     prefetch: Optional[bool] = None
+    claude_idle_reclaim: Optional[bool] = None
+    claude_idle_seconds: Optional[int] = None
+    claude_sleeping: Optional[int] = None
+    claude_unconfirmed: Optional[int] = None
     error: Optional[str] = None
 
 
@@ -3880,6 +3885,8 @@ def serialize(msg: BaseModel) -> str:
     # to every ordinary event.
     common_exclude = ({"owner_id"}
                       if getattr(msg, "owner_id", None) is None else set())
+    if isinstance(msg, SetResourceProfile) and msg.claude_idle_reclaim is None:
+        common_exclude.add("claude_idle_reclaim")  # v107 rejects extra fields, including null.
     if isinstance(msg, ContextReport):
         exclude: set[str] = set(common_exclude)
         if all(value is None for value in (

@@ -43,6 +43,13 @@ stays unset even if another directory has a recovered session.
 An explicit `CC_RESUME_SESSION_ID` and
 recovery of sessions already running in the Claude service take precedence.
 
+If the saved route no longer resolves or the native resume fails, automatic
+startup first looks for an unused Claude Code prewarm already recovered for
+that account and working directory. This preserves its temporary routing key
+without changing the saved route. An older Wrapper may have left an unmarked
+blank worker. With no journal events, submitted turn or pending work it can
+supply startup focus, but it cannot authorize automatic shutdown.
+
 ## Large Claude transcripts
 
 The bounded page reader and the ancestry graph share one scan at a time per
@@ -125,19 +132,27 @@ The Wrapper writes a `wrapper resources` log entry on startup and then every 60 
 - DSH cache weights count serialized event groups once on insertion. Detail and image requests can recover evicted groups using the original snapshot and page boundaries. An expired DSH snapshot resets the detail cursor. Temporary transport errors preserve the retry position. The Gemini native history cache charges projected transcript bytes. Only reuse validated by the native reader counts as a hit. These gauges exclude Python object overhead and live handles.
 - `sessions.capacity` describes the existing resident pool checks. A candidate can still be visible to another client. Observation does not close any session. Disconnect counters distinguish a returned SDK call from an unconfirmed outcome.
 
-## Claude idle observation
+## Claude Code idle release
 
 The local `wrapper resources` sample includes `claude_idle` for regular Claude
-Code sessions. All profiles keep `observe_only` true. Changing the profile
-does not enable a timeout. The existing capacity limit and explicit close
-operations are unchanged.
+Code sessions. New and upgraded devices start with observation only. Under
+Settings → Performance and resources, turn on Claude Code idle release for
+the device. Balanced waits 60 minutes and Low memory waits 15 minutes. High
+performance suspends release and remembers the switch. Changing either the
+device mode or the switch starts a fresh observation window. Disabling it
+prevents further releases and leaves sleeping sessions available on demand.
 
 - `blocked` counts one protection reason per excluded resident. Examples include
-  `viewed`, `question`, `queued`, `background`, `goal`, `plan`, `unread`,
+  `viewed`, `question`, `queued`, `background`, `native_work`, `goal`, `plan`, `unread`,
   `message`, `ownership` and `service_unconfirmed`. Work, private side chats
   and broker-owned terminal processes are outside the candidate pool.
 - `observing` counts residents currently passing the checks, grouped by
   `direct` SDK and independent `service`. Sampled idle time starts at zero.
+- `closed` and `recovered` count transitions in this pass. `sleeping` counts
+  residents retaining their replay buffer without a running CLI. A nonzero
+  `unconfirmed` count indicates an unresolved shutdown. The service must
+  support both conditional close and exit verification. Eligible workers
+  hosted by an older service stay active and count as `unsupported_service`.
 - `candidates.low_memory` counts those observed idle for at least 15 minutes.
   `candidates.balanced` counts those observed idle for at least 60 minutes.
   Both estimates are collected in every profile. A 60-minute candidate also
@@ -146,7 +161,9 @@ operations are unchanged.
 
 Web and terminal clients report the current session in the existing Hello
 and Ping `sid` field. On these two client frames, `view:none` means the client
-has no session open (for example, New Chat). It neither renews nor cancels
+has no visible session (for example, New Chat or a hidden tab). A tab keeps
+sending heartbeats while hidden and announces its view immediately on return.
+An empty view neither renews nor cancels
 any lease. A missing or null hint from an older client conservatively protects
 all residents for 90 seconds. Cached replay cursors do not signal visibility.
 
@@ -157,8 +174,12 @@ even if the Wrapper still targets that session for commands without a session ID
 These hints have no effect on replay, Pong routing or capacity eviction.
 
 The observer uses a monotonic clock tied to the resident context. Activity,
-client replacement, loss of connectivity, a sample gap over 135 seconds or
-an inconclusive check restarts observation. One worker pass checks pending
+client replacement, a sample gap over 135 seconds or an inconclusive check
+restarts observation. While disconnected no release is allowed. A short
+interruption preserves the interval through the last successful check if
+the next sample validates the same binding within 135 seconds. Offline
+time earns no credit. Reconnection gives clients 90 seconds to reassert
+their views before a close is allowed. One worker pass checks pending
 plans, unread completions and unsettled message deliveries. The observer
 uses the latest ownership scan and never reads conversation transcripts.
 It requests one activity inventory per relevant service socket without taking
@@ -169,14 +190,64 @@ Sampling is approximate. An inactive tab may suspend its heartbeats and a
 short operation may occur between observations. Never use logged counts to
 authorize a close.
 
-### Isolated Claude sleep and resume exercise
+### Native timers and detached tools
 
-Only `tests/test_claude_idle.py` initiates `claude_sleep.try_sleep`. No timer,
-profile change or client command invokes it. Tests advance the observation
-clock while the pinned SDK runs temporary CLI processes directly or through
-a private service socket. The production observer stays passive.
+`native_work` protects Claude's scheduled wakeups, cron jobs, monitors and
+background Bash commands even when the ordinary background list is empty.
+This also prevents capacity eviction and local release. The CLI owner tracks
+native tool IDs, deadlines and command lifecycle receipts in memory. It keeps
+no prompt or command text in this accounting. A started wakeup stays
+protected until its own command finishes or is cancelled. Scheduling the
+next wakeup keeps the process alive. A recurring job needs confirmed
+cancellation or an empty native inventory.
 
-The exercise requires a completed idle window for the selected budget. It
+The CLI may remove a one-shot before it starts without sending a delivery
+receipt. For a single outstanding one-shot with a known deadline, the owner
+allows one hour of lateness on both the wall and monotonic clocks. It then
+requires two quiet checks at least 60 seconds apart, with no observed
+intervening work, before lifting the timer guard. A queued command, an
+unresolved call, running work, missing deadlines and overlapping schedules
+block this timeout. The usual idle window and final close checks still apply.
+For a single one-shot cron, a native start up to one second early counts
+as delivery. Loop wakeups require an exact match on the scheduled timestamp.
+
+The independent service retains this state when a controller disconnects or
+the journal is pruned. It reports only a busy flag for this check. If an
+older service already discarded events before reattachment, the Wrapper
+cannot rule out a pending timer and keeps that worker resident. Starting a
+new CLI gives it fresh tracking. These guards do not persist timers across
+an explicit process stop or a machine restart.
+
+Capacity eviction of a managed Code or Work session rechecks the worker's
+identity, workspace and journal at the service. A retained session needs a
+verified transcript path and file identity to resume after a concurrent
+request or a lost close reply. An incomplete watch defers eviction. Work
+sessions remain outside automatic idle release.
+
+### Closing and waking a worker
+
+An unused automatic startup worker has no transcript yet. The Wrapper marks
+its origin at creation and applies the same opt-in idle windows and view
+leases as for native sessions. This also lets redundant prewarms sleep one
+at a time. A manual New Chat does not receive the marker. A service must
+support conditional prewarm close and verify the exact temporary key, empty
+journal and absence of submissions and pending callbacks. MCP initialization
+can finish after reattachment and still blocks shutdown.
+
+The first prompt or runtime control wakes the worker on its temporary route.
+Model, permission, effort and auto-compaction changes all verify the previous
+exit first. A new compaction threshold is validated and passed to the first
+launch, avoiding a second restart. The first prompt binds the native ID as
+usual. No placeholder transcript is created.
+
+Startup events wait for the wake to commit. If a late update guard rejects
+the command and the service explicitly vetoes closing the newly opened worker,
+the Wrapper keeps the verified controller to drain its events. A lost reply
+keeps the route blocked until the service confirms exit, using the temporary
+key captured at shutdown even if a later event changed idle eligibility.
+
+Once enabled, the Wrapper can release at most one eligible Claude worker
+per resource sample. It starts with the longest completed idle window and
 checks ownership and pending work again outside the query lock, then checks
 the original resident, transcript, account, client generation and activity
 under the query lock and SDK message routing barrier. The independent service
@@ -186,10 +257,22 @@ worker activity has changed. Older services keep their worker.
 A confirmed close leaves the resident context, routing key, SDK settings,
 sequence and replay ring intact. A normal or queued prompt resumes the same
 native session in its original directory and rechecks ownership before send.
-Replay and view reports alone do not start a client. A failed startup permits
-a subsequent attempt only after cleanup. An unconfirmed exit blocks resume
-and eviction. Recovery of uncertain exits and other CLI-dependent commands
-remain prerequisites for any automatic rollout.
+Reading history, status or usage does not start a client. Controls needing
+a live CLI (model, effort, permission, automatic compaction, Goal, manual
+compaction and rewind) use the same ownership checks before proceeding.
+Cold startup adds latency, particularly with large transcripts or MCP servers.
+
+After a lost reply the Wrapper checks the exact child process handle or
+asks the original service instance about the original worker. Only a proven
+exit and unchanged identity permit recovery. An unverifiable worker, changed
+service instance or competing writer blocks resume, eviction and takeover.
+Both the resource sampler and the next write can retry verification.
+If the open reply itself goes missing, the service can clean up only an
+unclaimed new worker with the matching single-use opening ID, an empty
+journal and no active work. Pending MCP initialization can be cancelled
+only when it matches the original initialization message. Any tool call,
+permission, dialog or another controller attaching blocks this cleanup.
+The resident still counts toward the capacity limit after the child exits.
 
 ## Codex idle observation
 
@@ -330,13 +413,15 @@ the same ACP process alone. Browsing a resumed session creates no lock file.
 
 Choose a mode for the running device and a separate mode for the current browser
 under Settings → Performance and resources. Both start in high performance.
-These are cache targets. The default 20-session resident pool, native process
-lifetimes, history retention, maximum file sizes and scheduler admission limits
-stay the same. RSS also depends on active work and external services.
+These cache targets leave the default 20-session resident pool, history
+retention, maximum file sizes and scheduler admission limits unchanged.
+The separate [Claude Code switch](#claude-code-idle-release) is off by default.
+RSS also depends on active work and external services.
 
 | Scope and target | High performance | Balanced | Low memory |
 | --- | ---: | ---: | ---: |
 | Device · replay per session, all engines | configured ceiling (default 24 MiB) | 12 MiB | 8 MiB |
+| Device · Claude Code idle release when enabled | paused | 60 min | 15 min |
 | Device · Codex details per account | 64 MiB | 32 MiB | 16 MiB |
 | Device · speculative Codex history reads | on | on | off |
 | Device · DSH main turns (up to 64) | 32 MiB | 16 MiB | 8 MiB |
@@ -355,11 +440,12 @@ require extra reads when alternating between two large transcripts. DSH
 handoff shares the same caches across both transports. Cache limits leave
 the source history, live transcript and wire page sizes unchanged.
 
-The Wrapper persists only the mode and schema in `resource-profile.json` in
+The Wrapper persists the mode, schema and `claude_idle_reclaim` boolean in `resource-profile.json` in
 its state directory. A successful write applies to resident and new sessions,
 then notifies clients connected to that device. A separately hosted Gemini
 worker checks its owner's setting every five seconds. An older Wrapper can
-still chat during an upgrade. Device settings require wire protocol v107.
+still chat during an upgrade. Device modes require wire protocol v107 or
+later. The opt-in switch requires v108 and defaults off for older records.
 The Relay does not store preferences. Device settings use an ordered lane in
 the bounded command scheduler, independent of the focused engine and session
 startup. Pending writes count as device activity during update admission.

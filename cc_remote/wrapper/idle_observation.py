@@ -33,11 +33,25 @@ class IdleClock:
     verified_at: float | None = None
     generation: int = 0
     binding: IdleBinding | None = None
+    paused_at: float | None = None
+    credit: float = 0
 
     def reset(self) -> None:
         self.since = None
         self.verified_at = None
+        self.paused_at = None
+        self.credit = 0
         self.generation += 1
+
+    def pause(self, now: float) -> None:
+        # Credit ends at the last completed sample, not at disconnect.
+        if self.verified_at is not None and self.since is not None:
+            self.paused_at = self.verified_at
+            self.credit = self.verified_at - self.since
+        self.since = self.verified_at = None
+        self.generation += 1
+        if self.paused_at is None or not 0 <= now - self.paused_at <= _MAX_SAMPLE_GAP:
+            self.reset()
 
     def renew_view(self) -> None:
         self.reset()
@@ -60,6 +74,15 @@ class IdleObserver:
     def __init__(self):
         self.unknown_view_until = 0
         self.last_sample = None
+        self.reconnecting_until = 0
+
+    def reconnect(self, machine):
+        now = monotonic()
+        self.last_sample = None
+        self.reconnecting_until = now + _VIEW_SECONDS
+        for ctx in machine.sessions.values():
+            if ctx.engine == self.engine:
+                ctx.idle_clock.pause(now)
 
     def observe_command(self, machine, cmd):
         view = cmd.type in {"hello", "ping", "switch_session"}
@@ -86,10 +109,13 @@ class IdleObserver:
     def _binding(self, machine, sid, ctx, now) -> IdleBinding | str:
         return self.common_blocker(machine, sid, ctx, now) or self.binding(machine, sid, ctx, now)
 
+    def resumable(self, sid, ctx) -> bool:
+        return bool(ctx.session_id and not sid.startswith("tmp-"))
+
     def common_blocker(self, machine, sid, ctx, now) -> str | None:
         if ctx.btw or ctx.space != "code":
             return "other_owner"
-        if not ctx.session_id or sid.startswith("tmp-") or ctx.key != sid or not ctx.cwd:
+        if not self.resumable(sid, ctx) or ctx.key != sid or not ctx.cwd:
             return "not_resumable"
         if ctx.idle_clock.viewed_until > now:
             return "viewed"
@@ -109,6 +135,7 @@ class IdleObserver:
         # Only a completed sampling interval counts. A delayed worker must
         # never turn yesterday's last successful sample into a fresh decision.
         return bool(seconds and self.last_sample is not None and clock.since is not None
+                    and self.last_sample >= self.reconnecting_until
                     and clock.verified_at == self.last_sample
                     and 0 <= monotonic() - self.last_sample <= _MAX_SAMPLE_GAP
                     and self.last_sample - clock.since >= seconds)
@@ -129,13 +156,22 @@ class IdleObserver:
             if ctx.engine != self.engine:
                 continue
             clock = ctx.idle_clock
-            clock.verified_at = None
             binding = self._binding(machine, sid, ctx, now)
             if isinstance(binding, str):
-                clock.reset()
+                if binding == "disconnected":
+                    clock.pause(now)
+                else:
+                    clock.reset()
                 blocked[binding] += 1
                 continue
-            if gap or binding != clock.binding:
+            clock.verified_at = None
+            if clock.paused_at is not None and binding == clock.binding and (
+                    0 <= now - clock.paused_at <= _MAX_SAMPLE_GAP):
+                # Reapply only if the native identity and metadata revalidate.
+                clock.since = now - clock.credit
+                clock.paused_at = None
+                clock.credit = 0
+            elif gap or binding != clock.binding or clock.paused_at is not None:
                 clock.reset()
                 clock.binding = binding
             probes[sid] = (ctx, clock.generation, binding)
@@ -168,7 +204,7 @@ class IdleObserver:
             clock.verified_at = now
             observing[binding.kind] += 1
             for name, counts in windows.items():
-                if now - clock.since >= RESOURCE_PROFILES[name].observe_idle_seconds:
+                if self.observed_for(clock, RESOURCE_PROFILES[name].observe_idle_seconds):
                     counts[binding.kind] += 1
         return {"observe_only": True, "blocked": dict(blocked), "observing": dict(observing),
                 "candidates": {name: dict(counts) for name, counts in windows.items()}}

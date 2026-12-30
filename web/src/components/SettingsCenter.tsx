@@ -155,7 +155,7 @@ export default function SettingsCenter(props: Props) {
     { page: "notifications", summary: MODES[props.notificationMode],
       keywords: "会话通知 推送 消息 隐私 " + Object.values(MODES).join(" ") },
     { page: "shortcuts", keywords: rows.map(row => row.join(" ")).join(" ") },
-    { page: "resources", keywords: "高性能 平衡 节省内存 运行设备 浏览器 图片缓存 回放 详情缓存 历史预取 后台预览" },
+    { page: "resources", keywords: "高性能 平衡 节省内存 运行设备 浏览器 图片缓存 回放 详情缓存 历史预取 后台预览 Claude Code 空闲回收 休眠" },
   ];
   if (onOpenDevices) entries.push({ page: "devices", keywords: "设备中心 主机 连接", summary: props.deviceLabel });
   if (onOpenUpdates || currentVersion) entries.push({ page: "about", keywords: "版本 检查更新 cc-remote", summary: currentVersion });

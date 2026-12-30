@@ -41,6 +41,7 @@ from cc_remote.wrapper.artifact_inspection import SERVER_NAME as ARTIFACT_PREVIE
 from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE, make_artifact_server
 from cc_remote.wrapper.claude_settings import save_user_defaults
 from cc_remote.claude_permissions import CLAUDE_PERMISSION_MODES, native_permission_mode
+from cc_remote.claude_process_work import ClaudeProcessWork
 from cc_remote.claude_steering import (
     ClaudeSteerRejected, PendingSteers, background_end_ids, is_human_result, is_managed_input,
     is_synthetic_user, steer_message,
@@ -262,7 +263,12 @@ class SdkHandle:
         self.isolate_account_env = isolate_account_env
         self._client: ClaudeSDKClient | RemoteClient | None = None
         self.client_generation = 0
+        self._process_work = ClaudeProcessWork()
         self.service_metadata: dict | None = None
+        # None is an unmarked blank restored from an older Wrapper. It may
+        # supply startup focus, but cannot authorize autonomous release.
+        self.bootstrap_prewarm: bool | None = False
+        self._prewarm_ready: asyncio.Event | None = None
         self.service_socket_override: str | None = None
         self._service_owner_identity = None
         self.service_recovery: dict | None = None
@@ -429,6 +435,7 @@ class SdkHandle:
         if value is not self._client:
             self._client = value
             self.client_generation = next(self._client_generations)
+            self._process_work = ClaudeProcessWork()
 
     async def _can_use_tool(self, tool_name: str, tool_input: dict[str, Any], context: Any):
         callback = self.permission_callback
@@ -641,6 +648,7 @@ class SdkHandle:
         *,
         _launch_auto_compact: tuple[str, int | None] | None = None,
         _launch_effort: object = _CURRENT_LAUNCH_VALUE,
+        _idle_resume: bool = False,
     ) -> None:
         # Capture every spawn-time option before the first await. A settings
         # command can run while disconnect/connect is in flight; that command is
@@ -675,6 +683,7 @@ class SdkHandle:
                 options=opts,
                 metadata={
                     **self.service_metadata, "session_id": resume_id,
+                    "bootstrap_prewarm": self.bootstrap_prewarm is True and resume_id is None,
                     "applied_auto_compact": list(launch_auto_compact),
                     "applied_effort": launch_effort,
                 },
@@ -682,6 +691,8 @@ class SdkHandle:
                 previous_owner_identity=self._service_owner_identity,
                 user_dialog_callback=self.user_dialog_callback,
             )
+            if _idle_resume:
+                self.client.idle_resume = True
         elif self.user_dialog_callback is not None:
             from cc_remote.wrapper.claude_transport import user_dialog_transport
 
@@ -705,6 +716,12 @@ class SdkHandle:
         self.service_recovery = getattr(self.client, "recovery", None)
         description = getattr(self.client, "description", {})
         attached = bool(description.get("attached"))
+        if attached:
+            self.bootstrap_prewarm = (
+                description["metadata"].get("bootstrap_prewarm")
+                if resume_id is None and description.get("head") == 0
+                and self.service_recovery is None and not description.get("origin_id")
+                else False)
         self._permission_service_seq = description.get("permission_state_seq", 0)
         self._model_service_seq = description.get("model_state_seq", 0)
         observed_permission = description.get("controls", {}).get("permission_mode")
@@ -822,6 +839,10 @@ class SdkHandle:
         self.applied_auto_compact_mode = launch_auto_compact[0]
         self.applied_auto_compact_threshold_tokens = (
             launch_auto_compact[1])
+        # Keep unsolicited startup frames queued until the owner commits
+        # this exact wake. Direct clients have no RemoteClient.ready barrier.
+        if _idle_resume and resume_id is None:
+            self._prewarm_ready = asyncio.Event()
         self._start_message_pump()
         if self.service_recovery is not None:
             self._turn_root_id = self.service_recovery["id"]
@@ -843,7 +864,7 @@ class SdkHandle:
             self._turn_origin_id = self.client.description.get("origin_id")
         if hasattr(self.client, "description"):
             self._steers.pending = dict(self.client.description.get("pending_steers") or {})
-        if not self.service_defer_events:
+        if not self.service_defer_events and self._prewarm_ready is None:
             self.start_service_events()
         log.info("sdk connected", resume=bool(resume_id), fork=fork, cwd=opts.cwd,
                  effort=self.applied_effort, permission_mode=self.permission_mode,
@@ -1245,6 +1266,9 @@ class SdkHandle:
             client = self.client
             if client is None:
                 raise RuntimeError("Claude SDK is not connected")
+            # Do not wait for the first native id. Even an ambiguous send
+            # consumes the empty-worker privilege for this handle.
+            self.bootstrap_prewarm = False
             if self._message_pump_task is not None:
                 if self._message_pump_task.done():
                     raise RuntimeError("Claude SDK message pump is not running") from self._message_pump_error
@@ -2022,10 +2046,13 @@ class SdkHandle:
 
     async def _message_pump(self, client: ClaudeSDKClient) -> None:
         """Read the private SDK queue once for the complete client lifetime."""
+        if self._prewarm_ready is not None:
+            await self._prewarm_ready.wait()
         assert self._turn_messages is not None
         assert self._background_messages is not None
         compaction: ClaudeCompaction | None = None
         compaction_owner: str | None = None
+        work = self._process_work
         try:
             query = getattr(client, "_query", None)
             if query is not None and hasattr(query, "receive_messages"):
@@ -2035,6 +2062,8 @@ class SdkHandle:
                 source = client.receive_messages()
                 parse_raw = False
             async for data in source:
+                if self.client is client:
+                    self.bootstrap_prewarm = False
                 service_seed = bool(parse_raw and isinstance(data, dict)
                                     and "__cc_service_origin" in data)
                 service_origin = data.pop("__cc_service_origin", None) if service_seed else None
@@ -2048,6 +2077,8 @@ class SdkHandle:
                 )
                 compact_claim = False
                 if parse_raw and isinstance(data, dict):
+                    if getattr(client, "process_work_pending", None) is None and not service_seed:
+                        work.observe(data)
                     pending_compact = self._turn_active and self._pending_compact
                     compact_claim = pending_compact and self._steers.claims_pending_compaction(
                         data, unclaimed=self._message_route_owner != "background")
@@ -2063,6 +2094,10 @@ class SdkHandle:
                 steer = data.get("__cc_steer") if parse_raw else None
                 intermediate = bool(parse_raw and data.get("__cc_steer_intermediate"))
                 message = self._parse_compat_message(data) if parse_raw else data
+                if message is None and service_seq is not None and data.get("type") == "command_lifecycle":
+                    # CLI completion follows Result. Acknowledge the otherwise
+                    # ignored journal row in order, after any earlier callbacks.
+                    message = SystemMessage(subtype="cc_remote_command_lifecycle", data={})
                 if message is None:
                     continue
                 if service_seed:
@@ -2343,6 +2378,12 @@ class SdkHandle:
             )
 
     @property
+    def process_work_pending(self) -> bool:
+        if self._process_work.pending:
+            self._process_work.recheck_overdue(idle=not self._stream_busy())
+        return self._process_work.pending or getattr(self.client, "process_work_pending", None) is True
+
+    @property
     def idle_observation_blocked(self) -> bool:
         """A callback can be routed before the machine sees the corresponding task."""
         return self._message_route_lock.locked() or self.idle_activity_pending
@@ -2354,6 +2395,9 @@ class SdkHandle:
     @property
     def idle_stream_pending(self) -> bool:
         """Activity other than the control locks held during idle close."""
+        return self._stream_busy() or self.process_work_pending
+
+    def _stream_busy(self) -> bool:
         return bool(
             self.client is None or self._message_pump_task is None
             or self.message_pump_failed or self.control_plane_failed
@@ -2486,6 +2530,9 @@ class SdkHandle:
         ready = getattr(self.client, "ready", None)
         if ready is not None:
             ready.set()
+        if self._prewarm_ready is not None:
+            self._prewarm_ready.set()
+            self._prewarm_ready = None
 
     def check_service_delivery(self) -> None:
         if self._service_delivery_error is not None:
@@ -2548,10 +2595,11 @@ class SdkHandle:
             async with self.context_recovery_barrier() as quiet:
                 yield quiet
 
-    async def disconnect_if_idle(self, native_id: str, *, abort_open: bool = False) -> bool:
+    async def disconnect_if_idle(self, native_id: str | None, *, abort_open: bool = False) -> bool:
         """Caller holds query_lock and idle_disconnect_barrier throughout."""
         client = self.client
-        if (client is None or not self._permission_reconnect_lock.locked()
+        if (client is None or (native_id is None and self.bootstrap_prewarm is not True)
+                or not self._permission_reconnect_lock.locked()
                 or not self._control_request_lock.locked() or not self._message_route_lock.locked()
                 or (not abort_open and self.idle_stream_pending)):
             return False
@@ -2572,31 +2620,47 @@ class SdkHandle:
         await self.disconnect()
         return True
 
-    async def abort_idle_resume(self, native_id: str) -> bool:
+    async def abort_idle_resume(
+        self, native_id: str | None, *, retain_on_veto: Callable[[], bool] | None = None,
+    ) -> bool:
         """Allow retry only after a confirmed close of our own new writer."""
         client = self.client
         if client is None:
             return True
+        if (getattr(client, "idle_resume", False) and client.idle_open_id is None
+                and client.id is None):
+            # No open was sent, so there is nothing to chase on the service.
+            await self.detach_for_shutdown()
+            return True
         async with self.idle_disconnect_barrier() as quiet:
             if not quiet or client is not self.client:
                 return False
+            retained = False
             try:
-                return await self.disconnect_if_idle(native_id, abort_open=True)
+                closed = await self.disconnect_if_idle(native_id, abort_open=True)
+                if (not closed and self.service_metadata is not None and self.client is client
+                        and self._prewarm_ready is not None and retain_on_veto is not None
+                        and client.idle_close_vetoed):
+                    retained = retain_on_veto()
+                return closed
             finally:
-                if self.service_metadata is not None and self.client is client:
+                if not retained and self.service_metadata is not None and self.client is client:
                     # Preserve prior workers and unconfirmed closes, even on
                     # a lost close reply. Never fall through to a forced close.
                     await self.detach_for_shutdown()
 
-    async def resume_from_idle(self, native_id: str, cwd: str, generation: int) -> bool:
+    async def resume_from_idle(
+        self, native_id: str | None, cwd: str, generation: int, *,
+        prewarm_auto_compact: tuple[str, int | None] | None = None,
+    ) -> bool:
         """Cold resume never falls back to a fresh conversation or replays a prompt."""
         async with self._permission_reconnect_lock:
             if self.client is not None or self.client_generation != generation:
                 return False
             await self.connect(
                 resume_id=native_id, cwd=cwd, model_override=self.model,
-                _suppress_context_probe=True,
-                _launch_auto_compact=(
+                _suppress_context_probe=True, _idle_resume=True,
+                _launch_auto_compact=prewarm_auto_compact or (
                     (self.applied_auto_compact_mode, self.applied_auto_compact_threshold_tokens)
                     if self.applied_auto_compact_mode in {"inherit", "auto", "custom"} else None),
             )
@@ -2617,6 +2681,7 @@ class SdkHandle:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._message_pump_task = None
         self._background_task = None
+        self._prewarm_ready = None
         self._turn_messages = None
         self._background_messages = None
         self._turn_active = False

@@ -113,6 +113,7 @@ async def upgrade_inventory(socket_path: str) -> tuple[dict, list]:
 def worker_busy_for_upgrade(worker: dict) -> bool:
     return (
         worker["turn"] is not None
+        or worker.get("process_work_pending") is True
         or worker["head"] != worker["after"]
         or bool(worker.get("pending_steers"))
         or bool(worker.get("callbacks_pending"))
@@ -159,8 +160,13 @@ class RemoteClient:
         self.next_turn: dict | None = None
         self.recovery: dict | None = None
         self.last_seq = 0
+        self.process_work_pending: bool | None = None
         self.ready = asyncio.Event()
         self._idle_closed = False
+        self.idle_close_vetoed = False
+        self.idle_instance = None
+        self.idle_resume = False
+        self.idle_open_id = None
         self.owner_identity = None
         self.previous_owner_identity = previous_owner_identity
         self.user_dialog_callback = user_dialog_callback
@@ -171,6 +177,7 @@ class RemoteClient:
             from importlib.metadata import version
 
             hello = await self.connection.call("hello")
+            self.idle_instance = hello.get("idle_instance")
             if hello["sdk_version"] != version("claude-agent-sdk"):
                 raise RuntimeError("Claude service SDK differs from this Wrapper; drain before upgrading it")
             from cc_remote.wrapper.child_env import sanitized_child_env, claude_sdk_process_env
@@ -201,7 +208,12 @@ class RemoteClient:
                     # already owning this transcript needs ordinary replay
                     # recovery, not this idle control/new-input reconnect.
                     worker_id = None
+            # A socket failure before this point cannot have created a worker.
+            # Assign an identity even if the reply carrying its ID is lost.
+            if self.idle_resume:
+                self.idle_open_id = uuid4().hex
             self.description = await self._open({
+                **({"idle_open_id": self.idle_open_id} if self.idle_open_id and self.idle_instance else {}),
                 "options": payload,
                 "metadata": self.metadata,
                 "isolated": self.isolated,
@@ -219,6 +231,11 @@ class RemoteClient:
         self.owner_identity = process_identity(self.description["pid"])
         self.recovery = self.description["turn"]
         self.last_seq = self.description["after"]
+        # A newly opened legacy worker can be tracked locally from seq 0.
+        # An old service may have pruned timer receipts before reattachment.
+        self.process_work_pending = self.description.get("process_work_pending")
+        if self.process_work_pending is None and self.description.get("attached") and self.last_seq:
+            self.process_work_pending = True
         self.callback_task = asyncio.create_task(self._callbacks())
 
     async def _open(self, params, *, legacy):
@@ -268,6 +285,8 @@ class RemoteClient:
         while True:
             await self.ready.wait()
             result = await self.call("events", {"after": self.last_seq})
+            if "process_work_pending" in result:
+                self.process_work_pending = result["process_work_pending"] is not False
             for event in result["events"]:
                 self.last_seq = event["seq"]
                 yield {**event["data"], "__cc_service_seq": event["seq"],
@@ -397,11 +416,15 @@ class RemoteClient:
         for bridge in self.bridges.values():
             await bridge.aclose()
 
-    async def close_if_idle(self, native_id: str, *, abort_open: bool = False) -> bool:
+    async def close_if_idle(self, native_id: str | None, *, abort_open: bool = False) -> bool:
         # An old service can still report activity but cannot authorize close.
         # A failed setup can precede start_service_events(). Don't start replay
         # just to abort a worker created by this exact open request.
+        self.idle_close_vetoed = False
         ready = self.ready.is_set()
+        if native_id is None and (self.description.get("prewarm_idle_close") is not True
+                                  or self.last_seq or not self.metadata.get("key")):
+            return False
         if (self.description.get("conditional_idle_close") is not True
                 or self.callback_tasks or (not ready and not abort_open)
                 or (abort_open and (self.description.get("attached") is not False
@@ -409,9 +432,15 @@ class RemoteClient:
             return False
         self.ready.clear()
         try:
-            self._idle_closed = await self.call("close_if_idle", {
+            reply = await self.call("close_if_idle", {
                 "after": self.last_seq, "native_id": native_id,
-            }, timeout=10) is True
+                "prewarm_key": self.metadata["key"] if native_id is None else None,
+                "space": self.metadata.get("space"), "work_id": self.metadata.get("work_id"),
+            }, timeout=10)
+            # Only the service's explicit veto proves the controller is
+            # still attached. A local refusal or lost reply cannot do so.
+            self.idle_close_vetoed = reply is False
+            self._idle_closed = reply is True
             return self._idle_closed
         finally:
             if ready and not self._idle_closed:

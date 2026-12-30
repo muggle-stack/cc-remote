@@ -20,6 +20,17 @@
 .resource-summary { display:flex; flex-wrap:wrap; align-items:center; gap:6px 18px;
   font-size:12px; line-height:1.7; color:var(--dim); font-variant-numeric:tabular-nums; }
 .resource-summary span { white-space:nowrap; }
+.resource-idle { margin-top:14px; border-top:1px solid var(--border); padding-top:10px; }
+.resource-idle label { display:flex; justify-content:space-between; align-items:center; gap:12px;
+  min-height:38px; font-size:14px; cursor:pointer; }
+.resource-idle input { margin:0; width:36px; height:21px; appearance:none; border-radius:12px;
+  background:var(--dim); cursor:pointer; padding:3px; flex:none; }
+.resource-idle input::before { content:""; display:block; background:var(--surface); border-radius:50%;
+  width:15px; height:15px; }
+.resource-idle input:checked { background:var(--accent); }
+.resource-idle input:checked::before { transform:translateX(15px); }
+.resource-idle input:disabled { opacity:.5; cursor:default; }
+.resource-idle input:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .resource-summary b { color:var(--text); font-weight:var(--font-weight-500); margin-inline-start:3px; }
 .resource-settings aside { display:flex; gap:8px; align-items:flex-start; padding:11px 14px;
   border-radius:12px; background:var(--raised); color:var(--dim); }

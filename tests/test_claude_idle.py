@@ -1,26 +1,31 @@
-"""Observation is passive. Only this fixture exercises close and resume."""
+"""Exercise passive observation and opt-in Claude idle release and resume."""
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage
 
+from cc_remote.claude_service.client import RemoteClient
 from cc_remote.claude_service.server import Service
 from cc_remote.protocol import (
     EMPTY_VIEW_SID, Delta, Hello, Ping, Pong, Query, SwitchSession, ToolUse, deserialize, serialize,
+    CompactSession, DeleteSession, SetModel, SetEffort, SetPerm, SetAutoCompact,
+    SetPermissionProfile, SetWebSearch, Takeover,
 )
 from cc_remote.session_messages import reference
 from cc_remote.wrapper import claude_idle, claude_service, claude_sleep, idle_observation
+from cc_remote.wrapper.codex_external import HolderScan, ProcessIdentity
 from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.session_messages import SessionMessages
@@ -35,6 +40,7 @@ def _resident(machine, sid):
     ctx.sdk.permission_mode = "default"
     machine._register_resident(sid, ctx)
     machine._watch[sid] = dict(engine="claude", native_session_id=sid, cwd=ctx.cwd,
+                               path=str(machine.cfg.state_dir / f"{sid}.jsonl"), file_id=(0, 1),
                                scan_complete=True, file_available=True, holders=set(), external=False)
     return ctx
 
@@ -295,6 +301,103 @@ async def _eligible(now, *, mode="low_memory", minutes=15):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["brief", "stall", "view", "changed", "command"])
+async def test_reconnect_preserves_only_verified_idle_time_and_waits_for_viewers(now, event):
+    machine, ctx = await _eligible(now, mode="balanced", minutes=59)
+    observer = machine._claude_idle
+    clock = ctx.idle_clock
+    machine.transport.connected = False
+    now[0] += 20
+    assert (await observer.sample(machine))["blocked"] == {"disconnected": 1}
+    assert not observer.observed_for(clock, 60)
+    now[0] += 120 if event == "stall" else 20
+    machine.transport.connected = True
+    await machine._on_transport_connected()
+    if event == "view":
+        observer.observe_command(machine, Ping(n=1, sid=ctx.key))
+    elif event == "changed":
+        ctx.sdk.client = object()
+    elif event == "command":
+        observer.observe_command(machine, Query(sid=ctx.key, prompt="hello", msg_id="m"))
+    await observer.sample(machine)
+    if event == "brief":
+        assert now[0] - clock.since == 59 * 60
+    else:
+        assert clock.since in (None, now[0])
+    now[0] += 60
+    assert not (await observer.sample(machine))["candidates"]["balanced"]
+    assert not await claude_sleep.try_sleep(machine, ctx.key)
+    now[0] += 60
+    assert bool((await observer.sample(machine))["candidates"]["balanced"]) == (event == "brief")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,enabled,expected", [
+    ("performance", True, 0), ("balanced", False, 0), ("low_memory", False, 0),
+    ("low_memory", True, 1), ("balanced", True, 1),
+])
+async def test_sampler_releases_one_verified_worker_only_after_opt_in(now, mode, enabled, expected):
+    machine, _ = _mk_machine()
+    machine._prime_claude_ownership = AsyncMock(return_value=False)
+    machine._apply_resource_budget(replace(RESOURCE_PROFILES[mode], claude_idle_reclaim=enabled))
+    for sid in ("a", "b"):
+        ctx = _idle(machine, sid)
+        ctx.sdk.client = SimpleNamespace(_transport=SimpleNamespace(_process=object()))
+        ctx.sdk.disconnect = AsyncMock(side_effect=lambda sdk=ctx.sdk: setattr(sdk, "client", None))
+    for now[0] in range(1000, 1001 + (machine._resource_budget.observe_idle_seconds or 3600), 60):
+        sample = await machine._claude_idle.sample(machine)
+        await claude_sleep.maintain(machine, sample)
+    assert sample["closed"] == sample["sleeping"] == expected
+    assert sample["observe_only"] == (not expected)
+    assert sum(c.sdk.disconnect.await_count for c in machine.sessions.values()) == expected
+    assert len(machine.sessions) == 2
+
+
+@pytest.mark.asyncio
+async def test_automatic_close_skips_legacy_service_without_exit_verification(now, monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _idle(machine)
+    ctx.sdk.service_metadata = {"service_id": "existing"}
+    ctx.sdk.service_socket_override = "/tmp/legacy-test"
+    machine._apply_resource_budget(replace(RESOURCE_PROFILES["low_memory"], claude_idle_reclaim=True))
+    monkeypatch.setattr(claude_idle, "_service_ready", AsyncMock(return_value={"existing"}))
+    for now[0] in range(1000, 1901, 60):
+        sample = await machine._claude_idle.sample(machine)
+    await claude_sleep.maintain(machine, sample)
+    assert sample["unsupported_service"] == 1 and not sample["closed"]
+    ctx.sdk.disconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_unconfirmed_direct_close_requires_exact_process_exit_and_same_generation(now, replaced):
+    machine, ctx = await _eligible(now, minutes=0)
+    proc = SimpleNamespace(returncode=None)
+    ctx.sdk.client = SimpleNamespace(_transport=SimpleNamespace(_process=proc))
+
+    async def lost():
+        ctx.sdk.client = None
+        raise ConnectionError()
+
+    ctx.sdk.disconnect = AsyncMock(side_effect=lost)
+    for now[0] in range(1000, 1901, 60):
+        await machine._claude_idle.sample(machine)
+    assert not await claude_sleep.try_sleep(machine, ctx.key)
+    sample = {}
+    await claude_sleep.maintain(machine, sample)
+    assert sample["unconfirmed"] == 1 and not sample["recovered"]
+    proc.returncode = 0
+    if replaced:
+        ctx.sdk.client = object()
+        ctx.sdk.client = None
+    await claude_sleep.maintain(machine, sample)
+    assert sample["unconfirmed"] == int(replaced)
+    assert sample["recovered"] == int(not replaced)
+    if not replaced:
+        assert ctx.claude_sleep.closed_generation == ctx.sdk.client_generation
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode,minutes", [
     ("performance", 61), ("balanced", 59), ("low_memory", 14),
 ])
@@ -414,6 +517,120 @@ async def test_unknown_close_is_not_authority_to_resume_or_evict(now, cancel):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["takeover", "delete"])
+async def test_destructive_command_waits_for_idle_close_and_rechecks_exit(now, action):
+    machine, _ = _mk_machine()
+    sid = str(uuid4())
+    ctx = _idle(machine, sid)
+    sdk = ctx.sdk
+    process = SimpleNamespace(returncode=None)
+    sdk.client = SimpleNamespace(_transport=SimpleNamespace(_process=process))
+    history = Path(ctx.cwd) / f"{sid}.jsonl"
+    history.write_bytes(b"")
+    stat = history.stat()
+    machine._watch[sid].update(path=str(history), size=0, file_id=(stat.st_dev, stat.st_ino))
+    machine._prime_claude_ownership = AsyncMock(return_value=False)
+    machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+    for now[0] in range(1000, 1901, 60):
+        await machine._claude_idle.sample(machine)
+
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    async def lost_close():
+        sdk.client = None
+        closing.set()
+        await finish.wait()
+        raise ConnectionError()
+
+    sdk.disconnect = AsyncMock(side_effect=lost_close)
+    sdk.connect = AsyncMock(side_effect=lambda **kwargs: setattr(sdk, "client", object()))
+    machine._adopt_claude_broker_handle = AsyncMock()
+    machine._mirror_or_defer = AsyncMock()
+    machine._handle_list_sessions = AsyncMock(return_value=None)
+    machine._claude_catalog_delete_session = Mock(side_effect=lambda *a, **kw: history.unlink())
+    machine._claude_forks.begin_delete = Mock(return_value=None)
+    holder = ProcessIdentity(9876, 1234)
+    machine._probe_claude_holders = AsyncMock(side_effect=[
+        HolderScan({sid: {holder}}, True), HolderScan({}, True), HolderScan({}, True)])
+    machine._terminate_external_claude_holders = AsyncMock(return_value=set())
+    cmd = (Takeover(sid=sid, cmd_id="take") if action == "takeover"
+           else DeleteSession(session_id=sid, engine="claude", cmd_id="delete"))
+    async with asyncio.timeout(5):
+        sleeping = asyncio.create_task(claude_sleep.try_sleep(machine, sid))
+        await closing.wait()
+        sdk.disconnect = AsyncMock()
+        pending = asyncio.create_task(machine._handle(cmd))
+        await asyncio.sleep(0)
+        finish.set()
+        assert not await sleeping
+        error = await pending
+        assert error is not None and error.code == "busy"
+        assert machine._session_delete_busy(ctx)
+        assert machine.sessions[sid] is ctx and history.exists()
+        machine._terminate_external_claude_holders.assert_not_awaited()
+        machine._claude_forks.begin_delete.assert_not_called()
+        sdk.connect.assert_not_awaited()
+        sdk.disconnect.assert_not_awaited()
+
+        # No maintenance tick between the exact exit proof and this retry.
+        process.returncode = 0
+        assert await machine._handle(cmd.model_copy(update={"cmd_id": "retry"})) is None
+        if action == "delete":
+            assert sid not in machine.sessions and not history.exists()
+            sdk.connect.assert_not_awaited()
+        else:
+            machine._terminate_external_claude_holders.assert_awaited_once_with({holder})
+            assert ctx.claude_sleep is None and sdk.client is not None
+            assert not ctx.needs_reload and ctx.write_state == "writable"
+            sdk.connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_excludes_deferred_send_while_retiring_a_sleeper():
+    machine, _ = _mk_machine()
+    sid = str(uuid4())
+    ctx = _resident(machine, sid)
+    ctx.claude_sleep = claude_sleep.ClaudeSleep(
+        claude_idle.resume_target(ctx, machine._watch[sid]), ctx.sdk.client_generation)
+    machine._handle_list_sessions = AsyncMock(return_value=None)
+    machine._claude_catalog_delete_session = Mock()
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        closing.set()
+        await release.wait()
+
+    ctx.sdk.disconnect = pause
+    async with asyncio.timeout(5):
+        deleting = asyncio.create_task(machine._handle_delete_session(
+            DeleteSession(session_id=sid, engine="claude")))
+        await closing.wait()
+        queued = asyncio.create_task(machine._handle_query(
+            Query(sid=sid, prompt="later", msg_id="pending", delivery="queue",
+                  cmd_id="enqueue", client_id="browser")))
+        await asyncio.sleep(0)
+        release.set()
+        assert await deleting is None
+        assert (await queued).code == "not_running"
+    assert not ctx.queued_queries and not machine._queued_query_count
+    machine._claude_catalog_delete_session.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_codex_only_controls_do_not_start_sleeping_claude(now):
+    machine, ctx = await _eligible(now)
+    ctx.sdk.disconnect = AsyncMock(side_effect=lambda: setattr(ctx.sdk, "client", None))
+    assert await claude_sleep.try_sleep(machine, ctx.key)
+    ctx.sdk.resume_from_idle = AsyncMock(return_value=False)
+    for cmd in (SetPermissionProfile(sid=ctx.key, profile="default"),
+                SetWebSearch(sid=ctx.key, mode="live")):
+        error = await machine._handle(cmd)
+        assert error.type == "error" and "只有 Codex" in error.message
+    ctx.sdk.resume_from_idle.assert_not_awaited()
+    assert ctx.claude_sleep.closed_generation == ctx.sdk.client_generation
+
+
+@pytest.mark.asyncio
 async def test_idle_disconnect_acquires_control_before_route(now):
     machine, ctx = await _eligible(now)
     sdk = ctx.sdk
@@ -454,7 +671,7 @@ async def test_an_unfinished_sample_cannot_complete_an_idle_window(now):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["startup", "ownership", "cleanup", "cancel", "replaced"])
+@pytest.mark.parametrize("failure", ["startup", "ownership", "cleanup", "cancel", "replaced", "new-write"])
 async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(now, failure):
     machine, ctx = await _eligible(now)
     sdk = ctx.sdk
@@ -471,6 +688,9 @@ async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(
     async def startup(**kwargs):
         assert kwargs["resume_id"] == ctx.session_id and kwargs["cwd"] == ctx.cwd
         sdk.client = object()
+        if failure == "new-write":
+            ctx.needs_reload = True
+            return
         if failure == "ownership":
             machine._watch[ctx.key]["external"] = True
             return
@@ -492,6 +712,8 @@ async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(
     else:
         assert await machine._handle_query(request) is not None
     sdk.query.assert_not_awaited()
+    if failure == "new-write":
+        assert ctx.needs_reload
     sdk.connect = AsyncMock(side_effect=lambda **kw: setattr(sdk, "client", object()))
     machine._watch[ctx.key]["external"] = False
     async with ctx.query_lock:
@@ -503,6 +725,8 @@ async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(
             assert await claude_sleep.wake_for_query(machine, ctx)
             sdk.connect.assert_awaited_once()
     sdk.query.assert_not_awaited()
+    if failure == "new-write":
+        assert not ctx.needs_reload
 
 
 # Stand in for the model CLI only. Run the pinned SDK, pipes, pump, service RPCs
@@ -511,15 +735,21 @@ async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(
 _CLI = """
 import json, os, sys
 from pathlib import Path
+from uuid import uuid4
 
 if "--version" in sys.argv:
     print("2.1.263 (Claude Code)")
     sys.exit(0)
-sid = next(arg.removeprefix("--resume=") for arg in sys.argv if arg.startswith("--resume="))
+resume = next((arg.removeprefix("--resume=") for arg in sys.argv if arg.startswith("--resume=")), None)
+sid = resume or str(uuid4())
 state = Path(sid + ".json")
-history = json.loads(state.read_text())
+history = json.loads(state.read_text()) if resume else []
 with Path("children").open("a") as record:
     print(os.getpid(), file=record)
+if "--autocompact" in sys.argv:
+    Path("autocompact").write_text(sys.argv[sys.argv.index("--autocompact") + 1])
+if Path("early-status").exists():
+    print(json.dumps(dict(type="system", subtype="status", status=None)), flush=True)
 for line in sys.stdin:
     frame = json.loads(line)
     if frame["type"] == "control_request":
@@ -541,6 +771,330 @@ for line in sys.stdin:
               duration_ms=1, duration_api_ms=0, num_turns=1, is_error=False,
               total_cost_usd=0, result=text)), flush=True)
 """
+
+
+@asynccontextmanager
+async def _prewarm_session(managed, monkeypatch, now, *, sleep=True):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="cc-prewarm-") as root:
+        directory = Path(root).resolve()
+        monkeypatch.setenv("HOME", root)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory / "account"))
+        machine, _ = _mk_machine()
+        cli = directory / "claude"
+        cli.write_text(f"#!{sys.executable}\n" + _CLI)
+        cli.chmod(0o700)
+        machine.cfg.claude_bin = str(cli)
+        machine.cfg.cc_cwd = str(directory)
+        machine.cfg.resume_session_id = ""
+        service = Service(directory)
+        server = None
+        if managed:
+            machine.cfg.claude_service_socket = str(directory / "service.sock")
+            server = await asyncio.start_unix_server(service.connection, machine.cfg.claude_service_socket)
+        machine._apply_resource_budget(replace(RESOURCE_PROFILES["low_memory"], claude_idle_reclaim=True))
+        ctx = None
+        try:
+            async with asyncio.timeout(12):
+                ctx = await machine._spawn(None, cwd=str(directory), bootstrap=True)
+                machine._focus_session(ctx)
+                key = ctx.key
+                assert key.startswith("tmp-") and not ctx.session_id
+                for now[0] in range(1000, 2021, 60):
+                    sample = await machine._claude_idle.sample(machine)
+                if sleep:
+                    await claude_sleep.maintain(machine, sample)
+                    assert sample["closed"] == 1 and ctx.sdk.client is None and ctx.claude_sleep
+                yield machine, ctx, service, directory, sample
+        finally:
+            if ctx:
+                await ctx.sdk.disconnect()
+            if server:
+                server.close()
+                await server.wait_closed()
+                for worker in service.sessions.values():
+                    await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_first_prompt_during_prewarm_close_keeps_its_route_and_runs_once(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now, sleep=False) as (machine, ctx, _, directory, sample):
+        key = ctx.key
+        first = int((directory / "children").read_text())
+        close = ctx.sdk.disconnect_if_idle
+        send = None
+
+        async def racing_close(native_id):
+            nonlocal send
+            assert native_id is None and ctx.query_lock.locked()
+            send = asyncio.create_task(machine._handle_query(
+                Query(sid=key, msg_id="first", prompt="only once")))
+            await asyncio.sleep(0)
+            assert not send.done()
+            return await close(native_id)
+
+        ctx.sdk.disconnect_if_idle = racing_close
+        await claude_sleep.maintain(machine, sample)
+        assert sample["closed"] == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(first, 0)
+        assert await send is None
+        await ctx.turn_task
+        assert ctx.session_id and machine._ctx_for(key) is ctx
+        assert ctx.key == machine.focused_sid == ctx.session_id
+        assert json.loads((directory / (ctx.session_id + ".json")).read_text()) == ["only once"]
+        assert len((directory / "children").read_text().splitlines()) == 2
+        assert ctx.claude_sleep is None and not ctx.sdk.bootstrap_prewarm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("control", ["model", "permission", "effort", "auto", "custom", "invalid"])
+async def test_prewarm_first_control_wakes_once(managed, control, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        key, sdk = ctx.key, ctx.sdk
+        sdk.get_model_context_window = AsyncMock(return_value=300_000)
+        command = {
+            "model": SetModel(sid=key, model="sonnet"),
+            "permission": SetPerm(sid=key, mode="plan"),
+            "effort": SetEffort(sid=key, effort="high"),
+            "auto": SetAutoCompact(sid=key, mode="auto"),
+            "custom": SetAutoCompact(sid=key, mode="custom", threshold_tokens=250_000),
+            "invalid": SetAutoCompact(sid=key, mode="custom", threshold_tokens=400_000),
+        }[control]
+        result = await machine._handle(command)
+        event = result[0] if isinstance(result, tuple) else result
+        children = (root / "children").read_text().splitlines()
+        if control == "invalid":
+            assert event.code == "bad_prompt" and len(children) == 1
+            assert ctx.claude_sleep and sdk.client is None and sdk.auto_compact_mode == "inherit"
+            return
+        assert event.type != "error" and ctx.claude_sleep is None and sdk.client is not None
+        assert len(children) == 2 and ctx.key == key and ctx.session_id is None
+        if managed:
+            assert list(service.sessions) == [sdk.client.id]
+        if control == "model":
+            assert sdk.model == "sonnet"
+        elif control == "permission":
+            assert sdk.permission_mode == "plan"
+        elif control == "effort":
+            assert sdk.effort == "high"
+        else:
+            assert event.mode == event.applied_mode == control and not event.pending
+            assert event.applied_threshold_tokens == command.threshold_tokens
+            expected = str(command.threshold_tokens) if control == "custom" else "auto"
+            assert (root / "autocompact").read_text() == expected
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_controls_cannot_bypass_lost_open(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        original = service._open
+
+        async def lose_open(*args):
+            await original(*args)
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_open", lose_open)
+            async with ctx.query_lock:
+                assert not await claude_sleep.wake_for_query(machine, ctx)
+        worker, = service.sessions.values()
+        while worker.controller is not None:
+            await asyncio.sleep(0)
+        worker.submitted_turns.add("unsettled")
+        key = ctx.key
+        ctx.sdk.get_model_context_window = AsyncMock(return_value=300_000)
+        for cmd in (SetModel(sid=key, model="sonnet"), SetPerm(sid=key, mode="plan"),
+                    SetEffort(sid=key, effort="high"), SetAutoCompact(sid=key, mode="auto"),
+                    SetAutoCompact(sid=key, mode="custom", threshold_tokens=250_000)):
+            result = await machine._handle(cmd)
+            assert (result[0] if isinstance(result, tuple) else result).code == "not_running"
+            assert ctx.claude_sleep.closed_generation is None and ctx.sdk.client is None
+            assert list(service.sessions) == [worker.id] and not worker.closed
+        ctx.sdk.get_model_context_window.assert_not_awaited()
+        assert len((root / "children").read_text().splitlines()) == 2
+        assert ctx.sdk.auto_compact_mode == ctx.sdk.applied_auto_compact_mode == "inherit"
+        worker.submitted_turns.clear()
+        event = await machine._handle(SetAutoCompact(sid=key, mode="auto"))
+        assert worker.closed and ctx.claude_sleep is None and len(service.sessions) == 1
+        assert event.applied_mode == "auto" and not event.pending
+        assert len((root / "children").read_text().splitlines()) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_prewarm_startup_frame_waits_for_wake_commit(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        reads, statuses = [], []
+        start, resume = sdk._start_message_pump, sdk.resume_from_idle
+
+        def track_reader():
+            query = sdk.client._query
+            receive = query.receive_messages
+
+            async def read():
+                reads.append(ctx.claude_sleep is None)
+                async for data in receive():
+                    if data.get("subtype") == "status":
+                        statuses.append(ctx.claude_sleep is None)
+                    yield data
+
+            monkeypatch.setattr(query, "receive_messages", read)
+            start()
+
+        async def after_connect(*args, **kwargs):
+            result = await resume(*args, **kwargs)
+            if managed:
+                worker = service.sessions[sdk.client.id]
+                while not worker.journal.seq:
+                    await asyncio.sleep(0)
+            # Give the pump an opportunity to run before the final ownership check.
+            await asyncio.sleep(0)
+            return result
+
+        monkeypatch.setattr(sdk, "_start_message_pump", track_reader)
+        monkeypatch.setattr(sdk, "resume_from_idle", after_connect)
+        async with ctx.query_lock:
+            assert await claude_sleep.wake_for_query(machine, ctx)
+        while not statuses or sdk.idle_activity_pending:
+            await asyncio.sleep(0)
+        assert reads == statuses == [True] and not sdk.bootstrap_prewarm
+        if managed:
+            assert service.sessions[sdk.client.id].ack == 1
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+        assert len((root / "children").read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_prewarm_rejected_wake_does_not_apply_compaction(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk = ctx.sdk
+        if not managed:
+            (root / "early-status").touch()
+        with monkeypatch.context() as patch:
+            patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+            result = await machine._handle(SetAutoCompact(sid=ctx.key, mode="auto"))
+        assert isinstance(result, tuple) and result[0].code == "not_running"
+        assert sdk.client is None and not service.sessions
+        assert sdk.auto_compact_mode == sdk.applied_auto_compact_mode == "inherit"
+        assert ctx.claude_sleep.closed_generation == sdk.client_generation
+        assert (root / "autocompact").read_text() == "auto"
+        (root / "autocompact").unlink()
+        assert await machine._handle_query(Query(sid=ctx.key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert not (root / "autocompact").exists()
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_late_guard_keeps_ownership_of_a_refused_close(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        resume = sdk.resume_from_idle
+
+        async def after_status(*args, **kwargs):
+            result = await resume(*args, **kwargs)
+            while not service.sessions[sdk.client.id].journal.seq:
+                await asyncio.sleep(0)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sdk, "resume_from_idle", after_status)
+            patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+            result = await machine._handle_query(Query(sid=key, msg_id="denied", prompt="not sent"))
+        assert result is not None and not list(root.glob("*.json"))
+        worker, = service.sessions.values()
+        assert worker.controller is not None and ctx.claude_sleep is None
+        assert sdk.client.id == worker.id and not worker.submitted_turns
+        while not worker.ack or sdk.idle_activity_pending:
+            await asyncio.sleep(0)
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+        assert len((root / "children").read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cancel", "lost-reply"])
+async def test_prewarm_interrupted_launch_never_publishes_an_unknown_worker(failure, monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        resume, close = sdk.resume_from_idle, service._close_if_idle
+
+        async def cancel(*args, **kwargs):
+            await resume(*args, **kwargs)
+            raise asyncio.CancelledError
+
+        async def lost_reply(*args):
+            assert await close(*args)
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            cmd = SetAutoCompact(sid=key, mode="auto")
+            if failure == "cancel":
+                patch.setattr(sdk, "resume_from_idle", cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await machine._handle(cmd)
+            else:
+                patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+                patch.setattr(service, "_close_if_idle", lost_reply)
+                result = await machine._handle(cmd)
+                assert isinstance(result, tuple) and result[0].code == "not_running"
+        assert not service.sessions and sdk.client is None
+        assert ctx.claude_sleep and (ctx.claude_sleep.closed_generation is None) == (failure == "lost-reply")
+        assert sdk.auto_compact_mode == sdk.applied_auto_compact_mode == "inherit"
+        event = await machine._handle(SetPerm(sid=key, mode="plan"))
+        assert event.type != "error" and sdk.permission_mode == "plan"
+        assert ctx.claude_sleep is None and list(service.sessions) == [sdk.client.id]
+        assert len((root / "children").read_text().splitlines()) == 3
+
+
+@pytest.mark.asyncio
+async def test_prewarm_unconfirmed_exit_keeps_original_key_after_early_frame(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        resume = sdk.resume_from_idle
+
+        async def fail_after_frame(*args, **kwargs):
+            await resume(*args, **kwargs)
+            worker = service.sessions[sdk.client.id]
+            while not worker.journal.seq:
+                await asyncio.sleep(0)
+            raise OSError("lost wake")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sdk, "resume_from_idle", fail_after_frame)
+            async with ctx.query_lock:
+                assert not await claude_sleep.wake_for_query(machine, ctx)
+        worker, = service.sessions.values()
+        while worker.controller is not None:
+            await asyncio.sleep(0)
+        assert not worker.closed and worker.ack == 0 and worker.journal.seq == 1
+        assert sdk.client is None and ctx.claude_sleep.closed_generation is None
+        # A later change of eligibility must not erase the original exit proof.
+        sdk.bootstrap_prewarm = False
+        async with ctx.query_lock:
+            assert not await claude_sleep.reconcile(machine, ctx)
+            assert not await claude_sleep.wake_for_query(machine, ctx)
+            assert len((root / "children").read_text().splitlines()) == 2
+            await service.dispatch(worker.controller, "fixture-close", "close", {"session": worker.id})
+            assert await claude_sleep.reconcile(machine, ctx)
+            assert sdk.bootstrap_prewarm and ctx.claude_sleep.closed_generation == sdk.client_generation
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert ctx.claude_sleep is None and len(service.sessions) == 1
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
 
 
 async def _turn(machine, ctx, prompt):
@@ -625,8 +1179,12 @@ async def _failed_service_wake(machine, ctx, service, path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("managed,path", [
     *((managed, path) for managed in (False, True)
-      for path in ("history-first", "send-during-close", "queue")),
+      for path in ("history-first", "send-during-close", "queue", "takeover")),
+    (True, "takeover-lost-open"), (False, "takeover-new-holder"),
+    *((False, path) for path in ("model", "permission", "effort", "auto-compact", "compact")),
+    (True, "permission"), (True, "lost-close"), (True, "lost-open"), (True, "before-open"),
     (True, "ownership"), (True, "startup"), (True, "attached"), (True, "refused"), (True, "lost-reply"),
+    (True, "eviction-focus"), (True, "eviction-cancelled"), (True, "eviction-work"),
 ])
 async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, now):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cc-idle-") as root:
@@ -645,6 +1203,10 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
             server = await asyncio.start_unix_server(service.connection, machine.cfg.claude_service_socket)
         sid = str(uuid4())
         ctx = _resident(machine, sid)
+        if path == "eviction-work":
+            ctx.space, ctx.work_id = "work", "isolated-work"
+            ctx.sdk.work_mode = True
+            machine._work = Mock()
         claude_service.configure(machine, ctx)
         machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
         machine._prime_claude_ownership = AsyncMock(return_value=False)
@@ -653,6 +1215,11 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
         history = Path(ctx.cwd) / (sid + ".json")
         history.write_text("[]")
         machine._watch[sid]["path"] = history
+        if path.startswith("takeover"):
+            stat = history.stat()
+            machine._watch[sid].update(file_id=(stat.st_dev, stat.st_ino), size=stat.st_size)
+            machine._mirror_or_defer = AsyncMock()
+            machine._probe_claude_holders = AsyncMock(return_value=HolderScan({}, True))
         pids = Path(ctx.cwd) / "children"
         sdk = ctx.sdk
         try:
@@ -670,7 +1237,11 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                         machine.cfg.claude_service_socket))[0]["metadata"]["session_id"] == sid
                 for now[0] in range(1000, 1901, 60):
                     sample = await machine._claude_idle.sample(machine)
-                assert sample["candidates"]["low_memory"] == {"service" if managed else "direct": 1}, sample
+                if path == "eviction-work":
+                    assert sample["candidates"]["low_memory"] == {}
+                    assert not await claude_sleep.try_sleep(machine, sid)
+                else:
+                    assert sample["candidates"]["low_memory"] == {"service" if managed else "direct": 1}, sample
                 first = int(pids.read_text())
                 os.kill(first, 0)
                 if managed and path == "history-first":
@@ -732,7 +1303,50 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                     assert await sleeping
                     assert await send is None
                 else:
-                    assert await claude_sleep.try_sleep(machine, sid)
+                    if path.startswith("eviction-"):
+                        machine.cfg.max_concurrent_sessions = 1
+                        machine.focused_sid = None
+                        close = sdk.client.close_if_idle
+
+                        async def refocus_during_close(native):
+                            machine.focused_sid = native
+                            assert await close(native)
+                            if path == "eviction-cancelled":
+                                raise asyncio.CancelledError()
+                            return True
+
+                        sdk.client.close_if_idle = refocus_during_close
+                        watch = machine._watch.pop(sid)
+                        assert not await machine._ensure_session_capacity()
+                        assert ctx.claude_sleep is None and sdk.client is not None
+                        machine._watch[sid] = watch
+                        if path == "eviction-cancelled":
+                            with pytest.raises(asyncio.CancelledError):
+                                await machine._ensure_session_capacity()
+                            assert ctx.claude_sleep.closed_generation is None
+                            async with ctx.query_lock:
+                                assert await claude_sleep.reconcile(machine, ctx)
+                        else:
+                            assert not await machine._ensure_session_capacity()
+                    elif path == "lost-close":
+                        close = service._close_if_idle
+
+                        async def lose_close_response(*args):
+                            assert await close(*args)
+                            raise ConnectionError()
+
+                        service._close_if_idle = lose_close_response
+                        assert not await claude_sleep.try_sleep(machine, sid)
+                        service._close_if_idle = close
+                        assert ctx.claude_sleep.closed_generation is None and not service.sessions
+                        instance = service.instance
+                        service.instance = uuid4().hex
+                        async with ctx.query_lock:
+                            assert not await claude_sleep.reconcile(machine, ctx)
+                            service.instance = instance
+                            assert await claude_sleep.reconcile(machine, ctx)
+                    else:
+                        assert await claude_sleep.try_sleep(machine, sid)
                     assert sdk.client is None and not service.sessions
                     assert sdk.client_generation > connected_generation
                     assert machine.sessions[sid] is ctx and ctx.seq == last
@@ -743,10 +1357,107 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                     ctx.buffer.replay_from(last, cc_session_id=sid, state="idle")
                     machine._claude_idle.observe_command(machine, Ping(n=8, sid=sid))
                     assert sdk.client is None
+                    if path.startswith("takeover"):
+                        if path == "takeover-lost-open":
+                            open_worker = RemoteClient._open
+
+                            async def drop_open(client, *args, **kwargs):
+                                assert not (await open_worker(client, *args, **kwargs))["attached"]
+                                raise ConnectionError()
+
+                            with monkeypatch.context() as patch:
+                                patch.setattr(RemoteClient, "_open", drop_open)
+                                failed = await machine._handle_takeover(Takeover(sid=sid, cmd_id="lost"))
+                            assert failed.code == "cc_crash" and ctx.write_state == "read_only"
+                            assert ctx.claude_sleep.closed_generation is None
+                            worker, = service.sessions.values()
+                            while worker.controller is not None:
+                                await asyncio.sleep(0)
+                        if path == "takeover-new-holder":
+                            newer = ProcessIdentity(9877, 1235)
+                            machine._probe_claude_holders.side_effect = [
+                                HolderScan({}, True), HolderScan({sid: {newer}}, True)]
+                            machine._terminate_external_claude_holders = AsyncMock()
+                            failed = await machine._handle_takeover(Takeover(sid=sid, cmd_id="raced"))
+                            assert failed.code == "cc_crash" and ctx.write_state == "read_only"
+                            assert machine._is_external(sid) and sdk.client is None
+                            assert ctx.claude_sleep.closed_generation == sdk.client_generation
+                            machine._terminate_external_claude_holders.assert_not_awaited()
+                            machine._probe_claude_holders.side_effect = None
+                        assert await machine._handle_takeover(Takeover(sid=sid, cmd_id="take")) is None
+                        assert ctx.claude_sleep is None and ctx.write_state == "writable"
+                        assert sdk.client is not None and not ctx.needs_reload
+                        assert json.loads(history.read_text()) == ["one"]
+                        if managed:
+                            assert list(service.sessions) == [sdk.client.id]
+                        model = await machine._handle(SetModel(sid=sid, model="sonnet"))
+                        assert model[0].type == "model" and model[0].model == "sonnet"
+                    if path in ("lost-open", "before-open"):
+                        original = RemoteClient._open
+
+                        async def no_reply(client, *args, **kwargs):
+                            assert (await original(client, *args, **kwargs))["attached"] is False
+                            raise ConnectionError()
+
+                        async with ctx.query_lock:
+                            with monkeypatch.context() as patch:
+                                if path == "before-open":
+                                    patch.setattr(RemoteClient, "connect", AsyncMock(side_effect=OSError()))
+                                else:
+                                    patch.setattr(RemoteClient, "_open", no_reply)
+                                assert not await claude_sleep.wake_for_query(machine, ctx)
+                            assert sdk.client is None and json.loads(history.read_text()) == ["one"]
+                            if path == "lost-open":
+                                worker, = service.sessions.values()
+                                while worker.controller is not None:
+                                    await asyncio.sleep(0)
+                                key = worker.idle_open_id
+                                worker.idle_open_id = None
+                                assert not await claude_sleep.reconcile(machine, ctx)
+                                worker.idle_open_id = key
+                                worker.turn = {"id": "external", "start_seq": 0}
+                                assert not await claude_sleep.reconcile(machine, ctx)
+                                worker.turn = None
+                                # The real SDK waits for MCP initialization even
+                                # before any user message has been accepted.
+                                reply = asyncio.get_running_loop().create_future()
+                                call = {"kind": "mcp", "name": "preview", "message": {"method": "tools/call"}}
+                                worker.callbacks["busy"] = (call, reply)
+                                assert not await claude_sleep.reconcile(machine, ctx)
+                                assert not reply.done()
+                                call["message"] = {"method": "initialize", "id": 3}
+                                assert not await claude_sleep.reconcile(machine, ctx)
+                                worker.initializers["preview"] = call["message"]
+                            assert await claude_sleep.reconcile(machine, ctx)
+                            assert not service.sessions
+                            if path == "lost-open":
+                                assert reply.cancelled()
+                                # A CLI stopped before its first turn can write
+                                # mode and cost metadata without a last prompt.
+                                ctx.needs_reload = True
+                    commands = {
+                        "model": SetModel(sid=sid, model="sonnet"),
+                        "permission": SetPerm(sid=sid, mode="acceptEdits"),
+                        "effort": SetEffort(sid=sid, effort="high"),
+                        "auto-compact": SetAutoCompact(sid=sid, mode="auto"),
+                    }
+                    if path in commands or path == "compact":
+                        if path == "compact":
+                            cmd = CompactSession(session_id=sid, engine="claude")
+                            assert await machine._claude_code_context(cmd, "compact") is ctx
+                        else:
+                            result = await machine._handle(commands[path])
+                            events = result if isinstance(result, tuple) else (result,)
+                            assert all(getattr(e, "type", None) != "error" for e in events), result
+                        assert ctx.claude_sleep is None and sdk.client is not None
+                        assert json.loads(history.read_text()) == ["one"]
+                        return
                     if path in ("ownership", "startup", "attached", "refused", "lost-reply"):
                         await _failed_service_wake(machine, ctx, service, path, monkeypatch)
                         assert json.loads(history.read_text()) == ["one"]
-                        if path in ("attached", "refused", "lost-reply"):
+                        if path in ("attached", "refused"):
+                            async with ctx.query_lock:
+                                assert not await claude_sleep.reconcile(machine, ctx)
                             return
                     assert await machine._handle_query(request) is None
                     if path == "queue":
@@ -762,7 +1473,9 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                 replay = ctx.buffer.replay_from(last, cc_session_id=sid, state="idle")
                 assert [r.seq for r in replay if r.seq] == list(range(last + 1, ctx.seq + 1))
                 assert [r.text for r in replay if r.type == "delta"] == ["one/two"]
-                assert len(pids.read_text().splitlines()) == (3 if path in ("ownership", "startup") else 2)
+                retried = path in ("ownership", "startup", "lost-reply", "lost-open",
+                                   "takeover-lost-open", "takeover-new-holder")
+                assert len(pids.read_text().splitlines()) == (3 if retried else 2)
         finally:
             try:
                 await sdk.disconnect()
