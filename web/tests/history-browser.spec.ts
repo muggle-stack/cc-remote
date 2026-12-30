@@ -17310,8 +17310,39 @@ test("HTML preview keeps srcdoc interaction and visible buttons under a dark the
   const restricted = outer.frameLocator('iframe[title="受限页面"]');
   await expect(restricted.locator("p")).toHaveText("静态内容");
   await expect(restricted.locator("meta[http-equiv]")).not.toHaveAttribute("content", /script-src/);
+  await expect(restricted.locator("script")).toHaveCount(1); // Only the author's disabled script.
   await expect(panel.getByText("部分资源未加载。")).toHaveCount(0);
   expect(relay.commands.filter(command => command.type === "get_preview_asset")).toEqual([]);
+});
+
+test("HTML preview relays shortcuts only from the focused srcdoc and respects handled keys", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await applyHtmlRunnerCsp(page);
+  const bytes = Buffer.from('<input><iframe title="child" srcdoc="<input>"></iframe>'
+    + '<iframe title="sibling" srcdoc="<p>Other</p>"></iframe>');
+  const { panel } = await openTruncatedHtml(page, bytes.length, route => route.fulfill({ body: bytes }), "a".repeat(32));
+  await panel.getByRole("button", { name: "居中展开文件预览" }).click();
+  const outer = panel.frameLocator('iframe[title="HTML 交互预览"]');
+  const input = outer.frameLocator('iframe[title="child"]').locator("input");
+  await outer.locator("input").click();
+  await page.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+  await outer.frameLocator('iframe[title="sibling"]').locator("p").evaluate(() => {
+    parent.postMessage({ type: "cc-remote-preview-escape" }, "*");
+  });
+  await input.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true }));
+    window.addEventListener("keydown", event => event.preventDefault(), { once: true });
+  });
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+Shift+e");
+  await expect(page.locator(".btw-panel")).toHaveClass(/panel-expanded/);
+  await expect(panel).toHaveClass(/panel-expanded/);
+  await page.keyboard.press("Control+Shift+e");
+  await expect(page.locator(".btw-panel")).toHaveCount(0);
+  await input.click();
+  await page.keyboard.press("Escape");
+  await expect(panel).not.toHaveClass(/panel-expanded/);
 });
 
 test("HTML preview keeps the associated remote preview action beside a frame warning", async ({ page }) => {

@@ -1,5 +1,5 @@
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
-import { installPreviewEscape } from "./preview-keyboard";
+import { installPreviewEscape, installPreviewShortcutRelay } from "./preview-keyboard";
 import { installViewerZoom } from "./viewer-zoom";
 
 const STATIC_PREVIEW_CSP =
@@ -97,7 +97,8 @@ function isolateFrame(frame: Element, checkCode?: (source: string) => void): str
   frame.referrerPolicy = "no-referrer";
   const csp = scripts ? INTERACTIVE_PREVIEW_CSP : STATIC_PREVIEW_CSP;
   const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
-  frame.srcdoc = insertFramePolicy(source, meta);
+  const keyboard = scripts ? `<script>(${installPreviewEscape.toString()})();</script>` : "";
+  frame.srcdoc = insertFramePolicy(source, meta + keyboard);
 }
 
 /** Remove unsupported frames and report the first reason to the preview UI. */
@@ -193,6 +194,7 @@ export function buildInteractiveSandboxDocument(
   theme?: HtmlPreviewTheme,
   attributes?: HtmlPreviewRootAttributes,
 ): string {
-  return documentWithCsp(`<script>(${installPreviewEscape.toString()})();(${installViewerZoom.toString()})();</script>${head}`,
+  const keyboard = `(${installPreviewEscape.toString()})();(${installPreviewShortcutRelay.toString()})();`;
+  return documentWithCsp(`<script>${keyboard}(${installViewerZoom.toString()})();</script>${head}`,
     body, INTERACTIVE_PREVIEW_CSP, theme, attributes);
 }

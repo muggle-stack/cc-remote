@@ -76,6 +76,21 @@ test("Bridge isolates inline srcdoc pages and still rejects URL frames", async (
   expect(outbound).toEqual([]);
 });
 
+test("Bridge forwards Escape from a focused srcdoc without reloading it", async ({ page }) => {
+  test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole("button", { name: "打开远程预览" }).click();
+  await page.getByRole("button", { name: /^内嵌页面测试/ }).click();
+  const panel = page.locator(".remote-viewer-panel");
+  await panel.getByRole("button", { name: "居中展开远程预览" }).click();
+  const input = panel.frameLocator("iframe").frameLocator('iframe[title="内嵌页面"]').getByRole("textbox");
+  await input.click();
+  await page.keyboard.type("keep this");
+  await page.keyboard.press("Escape");
+  await expect(panel).not.toHaveClass(/panel-expanded/);
+  await expect(input).toHaveValue("keep this");
+});
+
 test("Bridge starts srcdoc after external and module scripts without replacing an edited child", async ({ page }) => {
   test.skip(process.env.VIEWER_TEST_MODE === "isolated", "Bridge document reconstruction.");
   await page.getByRole("button", { name: "打开远程预览" }).click();
