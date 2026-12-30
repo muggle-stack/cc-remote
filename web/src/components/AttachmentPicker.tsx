@@ -3,6 +3,16 @@ import { PanelVisible } from "../right-panel-presentation";
 import { Icon } from "../icons";
 const CenteredSheet = lazy(() => import("./CenteredSheet").then(module => ({ default: module.CenteredSheet })));
 
+export function AttachmentDropOverlay() {
+  return <div className="drop-overlay drop-overlay-main" aria-hidden="true">
+    <div className="drop-card">
+      <span className="dc-ic"><Icon name="plus" size={36} /></span>
+      <div className="dc-tx">松开以添加附件</div>
+      <div className="dc-sub">图片和文件将添加到当前草稿</div>
+    </div>
+  </div>;
+}
+
 export function AttachmentPicker({ onPick, disabled = false, className = "cmdbtn",
   label = "添加附件", children }: {
   onPick: (files: FileList) => void;

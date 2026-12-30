@@ -26630,6 +26630,30 @@ test("new-chat controls use custom account choices without losing the draft", as
   }
 });
 
+test("new-chat controls accept a dropped image and file in Code and Work", async ({ page }) => {
+  for (const space of ["code", "work"]) {
+    await page.goto("/tests/history-browser.html?newchat-controls=1&selection-controls=1");
+    if (space === "work") await page.getByTestId("switch-newchat-space").click();
+    const pane = page.locator(`.${space}-newchat`);
+    const dataTransfer = await page.evaluateHandle(encoded => {
+      const data = new DataTransfer();
+      data.items.add(new File(["hello"], "说明.txt", { type: "text/plain" }));
+      data.items.add(new File([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], "photo.png", { type: "image/png" }));
+      return data;
+    }, staticPng(8, 8).toString("base64"));
+    await pane.dispatchEvent("dragover", { dataTransfer });
+    await expect(pane.locator(".drop-overlay")).toBeVisible();
+    await pane.locator(".newchat-input").dispatchEvent("drop", { dataTransfer });
+    await dataTransfer.dispose();
+    await expect(pane.locator(".drop-overlay")).toHaveCount(0);
+    await expect(pane.locator(".attach-file")).toHaveText("说明.txt");
+    await expect(pane.locator(".attach-image-preview")).toHaveCount(1);
+    const submitted = await submitNewChatFixture(page);
+    expect(submitted.files).toEqual(["说明.txt"]);
+    expect(submitted.images).toHaveLength(1);
+  }
+});
+
 test("new-chat controls show attachment choices before opening the device picker", async ({ page }, info) => {
   await page.goto("/tests/history-browser.html?newchat-controls=1&selection-controls=1");
   await page.locator(".newchat-input").fill("带上这些附件");

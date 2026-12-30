@@ -229,7 +229,7 @@ Pressing it again, clicking outside, or pressing **Esc** restores the previous
 state: hidden if opened directly, docked if expanded from the right panel.
 Layout changes preserve conversations, drafts, file edits and preview pages,
 and leave running tasks active.
-Use the paperclip to add attachments; images, files and pasted-text
+Drag images and files into a new chat or use the paperclip. Images, files and pasted-text
 cards appear above the input of the corresponding chat.
 
 ### Context and automatic compaction

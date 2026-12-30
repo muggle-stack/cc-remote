@@ -29,12 +29,13 @@ import type { PasteReceipt } from "../clipboard-paste-guard";
 import { PendingImageAttachments } from "./PendingImageAttachments";
 import { ChatMediaUploadProgress, DraftFileAttachments } from "./ChatMediaAttachment";
 import { useChatMediaUpload } from "../use-chat-media-upload";
+import { useAttachmentDrop } from "../use-attachment-drop";
 import { CommandSheet } from "./CommandSheet";
 import { CenteredSheet } from "./CenteredSheet";
 import { ChoicePicker } from "./ChoicePicker";
 import { UsageMeter } from "./UsageMeter";
 import type { AntigravityQuotaView } from "../antigravity-quota";
-import { AttachmentPicker } from "./AttachmentPicker";
+import { AttachmentDropOverlay, AttachmentPicker } from "./AttachmentPicker";
 import { VoiceInputButton, VoiceInputStatus } from "./VoiceInputButton";
 import { useVoiceInput, voiceInputAvailable } from "../use-voice-input";
 import { permissionProfileLabel } from "../data";
@@ -504,6 +505,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       finishImport();
     }
   };
+  const dragOver = useAttachmentDrop("main", creating || importing, onPick);
 
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const clipboard = readClipboardImport(e.clipboardData, images.length + files.length);
@@ -895,6 +897,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
 
   return (
     <div className={"newchat " + (space === "work" ? "work-newchat" : "code-newchat")}>
+      {dragOver && <AttachmentDropOverlay />}
       <div className="newchat-card">
         <div className="newchat-greet">
           <EngineIcon engine={engine} size={30} />
