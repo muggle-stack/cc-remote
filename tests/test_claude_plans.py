@@ -2,7 +2,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from claude_agent_sdk.types import ToolUseBlock, ToolResultBlock, UserMessage
@@ -984,7 +984,9 @@ async def test_native_watch_publishes_plan_progress_and_retains_dismissal(tmp_pa
     assert cleared.steps == [] and cleared.document == "# Native plan"
     assert cleared.revision > dismissed.revision
     machine._build_requested_history.assert_awaited_with(
-        sid, before=None, limit=machine.MIRROR_LIMIT, cwd=None, detail="summary")
+        sid, before=None, limit=machine.MIRROR_LIMIT, cwd=None, detail="summary", _profile=ANY)
+    profile = machine._build_requested_history.await_args.kwargs["_profile"]
+    assert profile.immediate and profile.background
 
 
 @pytest.mark.asyncio
@@ -994,9 +996,9 @@ async def test_mirrored_history_survives_unavailable_plan_projection(tmp_path):
     plan = approve(store, ctx.key)
     history = History(session_id=ctx.key, revision="native", detail="summary")
     machine._build_requested_history = AsyncMock(return_value=history)
-    machine._recover_claude_plan = AsyncMock(side_effect=OSError("transcript unavailable"))
+    machine._prepare_claude_plan = Mock(side_effect=OSError("transcript unavailable"))
     assert await machine._push_mirrored_history(ctx.key) is history
-    machine._recover_claude_plan.assert_awaited_once_with(ctx.key, refresh=True)
+    machine._prepare_claude_plan.assert_called_once_with(ctx.key, True, False)
     assert transport.sent == [history]
     assert store.get(ctx.key) == plan and ctx.sdk.client is None
 
@@ -1010,9 +1012,9 @@ async def test_mirrored_history_does_not_publish_other_engine_or_private_plan(en
     machine._watch[ctx.key] = {"engine": engine}
     history = History(session_id=ctx.key, revision="native", detail="summary")
     machine._build_requested_history = AsyncMock(return_value=history)
-    machine._recover_claude_plan = AsyncMock()
+    machine._prepare_claude_plan = Mock()
     assert await machine._push_mirrored_history(ctx.key) is history
-    machine._recover_claude_plan.assert_not_awaited()
+    machine._prepare_claude_plan.assert_not_called()
     assert transport.sent == [history]
 
 
@@ -1112,3 +1114,202 @@ async def test_permission_callback_before_tool_block_and_denial_settle_ui(tmp_pa
     assert machine._claude_plans.get(ctx.key) == rejected
     await machine._emit(ctx, result("native-exit", error=True))
     assert machine._claude_plans.get(ctx.key) == rejected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate", [False, True])
+async def test_busy_live_plan_read_defers_only_recovery_and_respects_invalidation(
+        tmp_path, native_plan_source, invalidate):
+    machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    store = machine._claude_plans = ClaudePlanStore(tmp_path)
+    events = [use("EnterPlanMode", "enter"), result("enter"),
+              use("ExitPlanMode", "exit", plan="# Recovered"), result("exit")]
+    native_plan_source(machine, events)
+    release = asyncio.Event()
+    scheduler = machine._history_scheduler
+    reader = asyncio.create_task(scheduler.run("claude", ctx.key, release.wait))
+    await asyncio.sleep(0)
+    try:
+        await asyncio.wait_for(machine._emit(ctx, events[0]), 1)
+        await asyncio.wait_for(machine._emit(ctx, events[1]), 1)
+        assert any(isinstance(event, ToolResult) for event in transport.sent)
+        assert store.get(ctx.key).phase == "draft"
+        assert not ctx.emit_lock.locked() and not machine._claude_plan_lock.locked()
+        assert scheduler.snapshot()["deferred"] == 1
+        pending, = machine._claude_plan_refreshes.values()
+        if invalidate:
+            machine._bump_history_revision(ctx.key)
+    finally:
+        release.set()
+        await reader
+    await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 2)
+    assert not machine._claude_plan_refreshes
+    assert pending.cancelled() == invalidate
+    assert store.get(ctx.key).phase == ("draft" if invalidate else "approved")
+    assert scheduler.snapshot()["claude_reads"] == (1 if invalidate else 2)
+    if not invalidate:
+        assert transport.sent[-1].plan.document == "# Recovered"
+
+
+@pytest.mark.asyncio
+async def test_plan_query_waits_for_history_outside_emission_and_projection_locks(
+        tmp_path, native_plan_source):
+    machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    machine._claude_plans = ClaudePlanStore(tmp_path)
+    native_plan_source(machine, [use("EnterPlanMode", "enter"), result("enter")])
+    scheduler = machine._history_scheduler
+    release = asyncio.Event()
+    reader = asyncio.create_task(scheduler.run("claude", ctx.key, release.wait))
+    query = asyncio.create_task(machine._handle_get_claude_plan(
+        GetClaudePlan(sid=ctx.key, client_id="phone")))
+    try:
+        async with asyncio.timeout(1):
+            while not scheduler.snapshot()["waiting"]:
+                await asyncio.sleep(0)
+        assert not machine._claude_plan_lock.locked()
+        assert not ctx.emit_lock.locked()
+        assert not query.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reader, query), 2)
+    assert transport.sent[-1].to == "phone" and transport.sent[-1].plan.phase == "draft"
+    assert scheduler.snapshot()["claude_reads"] == 2
+
+
+@pytest.mark.asyncio
+async def test_plan_query_keeps_its_place_ahead_of_later_background_work(native_plan_source):
+    machine, _, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    native_plan_source(machine, [use("EnterPlanMode", "enter"), result("enter")])
+    scheduler = machine._history_scheduler
+    release, finish_background = asyncio.Event(), asyncio.Event()
+    reader = asyncio.create_task(scheduler.run("claude", ctx.key, release.wait))
+    query = asyncio.create_task(machine._handle_get_claude_plan(GetClaudePlan(sid=ctx.key)))
+    async with asyncio.timeout(1):
+        while not scheduler.snapshot()["waiting"] and not scheduler.snapshot().get("deferred"):
+            await asyncio.sleep(0)
+    background = asyncio.create_task(scheduler.run(
+        "claude", ctx.key, finish_background.wait, background=True))
+    try:
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(query, 1)
+    finally:
+        finish_background.set()
+        await asyncio.gather(reader, background)
+
+
+@pytest.mark.asyncio
+async def test_rekey_does_not_spin_on_a_different_plan_reader(native_plan_source):
+    machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    sid = ctx.session_id
+    native_plan_source(machine, [use("EnterPlanMode", "enter"), result("enter")])
+    # _capture_session_id has learned the native UUID but has not published SessionRekey.
+    machine.sessions.pop(sid)
+    ctx.key = "tmp-rekey"
+    machine.sessions[ctx.key] = ctx
+    scheduler = machine._history_scheduler
+    release = asyncio.Event()
+    reader = asyncio.create_task(scheduler.run("claude", sid, release.wait))
+    mirror = asyncio.create_task(machine._push_mirrored_claude_plan(sid))
+    try:
+        async with asyncio.timeout(1):
+            while not scheduler.snapshot()["waiting"] and scheduler.snapshot().get("deferred", 0) < 3:
+                await asyncio.sleep(0)
+        assert scheduler.snapshot().get("deferred", 0) <= 1
+    finally:
+        machine.sessions.pop(ctx.key)
+        ctx.key = sid
+        machine.sessions[sid] = ctx
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reader, mirror), 2)
+    assert transport.sent[-1].plan.phase == "draft" and transport.sent[-1].sid == sid
+
+
+@pytest.mark.asyncio
+async def test_rollback_plan_survives_alias_change_during_admission(native_plan_source, monkeypatch):
+    machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    sid = ctx.key
+    store = machine._claude_plans
+    retained = [use("EnterPlanMode", "enter"), result("enter"),
+                use("ExitPlanMode", "exit", plan="# Plan"), result("exit"),
+                use("TodoWrite", "a", todos=[{"content": "Verify", "status": "pending"}]), result("a")]
+    path = native_plan_source(machine, retained)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *a, **kw: str(path))
+    store.recover(sid, retained)
+    store.observe(sid, use("TodoWrite", "b", todos=[{"content": "Verify", "status": "completed"}]))
+    store.observe(sid, result("b"))
+    assert store.get(sid).steps[0]["status"] == "completed"
+    machine._build_history = AsyncMock(return_value=History(session_id=sid, revision="after"))
+    scheduler = machine._history_scheduler
+    release = asyncio.Event()
+    reader = asyncio.create_task(scheduler.run("claude", sid, release.wait))
+    task = asyncio.create_task(machine._publish_rollback_outcome(
+        ctx, RollbackResult(session_id=sid, engine="claude", restore="conversation",
+                            conversation="succeeded", files="skipped", restored_turns=1),
+        invalidate_conversation=True, invalidate_files=False))
+    try:
+        async with asyncio.timeout(1):
+            while not scheduler.snapshot()["waiting"] and not scheduler.snapshot().get("deferred"):
+                await asyncio.sleep(0)
+        old_revision = machine._history_revision(sid)
+        ctx.claude_client_message_ids["user"] = "alias"
+        await machine._flush_claude_client_message_ids(ctx)
+        assert machine._history_revision(sid) != old_revision
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, reader), 2)
+    assert store.get(sid).steps[0]["status"] == "pending"
+    assert [m.plan for m in transport.sent if m.type == "claude_plan_state"] == [store.get(sid)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["append", "dismiss", "invalidate"])
+async def test_plan_read_revalidates_after_unlocked_projection(native_plan_source, monkeypatch, change):
+    import threading
+
+    from cc_remote.wrapper.history_scheduler import HistoryReadBusy
+
+    machine, transport, ctx = _machine_with_sdk(SdkHandle(WrapperConfig()))
+    sid = ctx.key
+    events = [use("EnterPlanMode", "enter"), result("enter"),
+              use("ExitPlanMode", "exit", plan="# Current"), result("exit")]
+    native_plan_source(machine, events)
+    store = machine._claude_plans
+    plan = store.recover(sid, events)
+    prepared, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = machine._prepare_claude_plan
+
+    def pause(*args):
+        install = original(*args)
+        loop.call_soon_threadsafe(prepared.set)
+        assert release.wait(3)
+        return install
+
+    monkeypatch.setattr(machine, "_prepare_claude_plan", pause)
+    query = asyncio.create_task(machine._handle_get_claude_plan(GetClaudePlan(sid=sid, client_id="phone")))
+    try:
+        await asyncio.wait_for(prepared.wait(), 1)
+        assert not machine._claude_plan_lock.locked() and not ctx.emit_lock.locked()
+        if change == "append":
+            native_plan_source(machine, events + [
+                use("TodoWrite", "todo", todos=[{"content": "New", "status": "pending"}]), result("todo")])
+        elif change == "dismiss":
+            store.dismiss(sid, plan.id, plan.revision)
+        else:
+            machine._bump_history_revision(sid)
+            store.delete(sid)
+    finally:
+        release.set()
+    if change == "invalidate":
+        with pytest.raises(HistoryReadBusy):
+            await asyncio.wait_for(query, 1)
+        assert store.get(sid) is None and not transport.sent
+    else:
+        await asyncio.wait_for(query, 1)
+        current = store.get(sid)
+        assert transport.sent[-1].plan == current
+        if change == "append":
+            assert current.steps == [{"step": "New", "status": "pending"}]
+        else:
+            assert current.dismissed

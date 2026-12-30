@@ -7812,7 +7812,8 @@ def test_inflight_history_keeps_pre_rollback_revision(monkeypatch):
     asyncio.run(go())
 
 
-def test_newest_history_builds_are_monotonic_and_capture_live_seq(monkeypatch):
+@pytest.mark.parametrize("overlap_sources", [True, False])
+def test_newest_history_builds_are_monotonic_and_capture_live_seq(monkeypatch, overlap_sources):
     entered = threading.Event()
     release = threading.Event()
     calls = 0
@@ -7840,14 +7841,24 @@ def test_newest_history_builds_are_monotonic_and_capture_live_seq(monkeypatch):
         ctx.seq = 7
         machine.sessions["s1"] = ctx
 
-        older_task = asyncio.create_task(machine._build_history("s1", limit=20))
+        # Force the original out-of-order completion below admission as well
+        # as testing the normal serialized path. Never rely on a reader timing
+        # out (and returning an error page) to let the next request run.
+        read = machine._build_history_source if overlap_sources else machine._build_history
+        older_task = asyncio.create_task(read("s1", limit=20))
         assert await asyncio.to_thread(entered.wait, 2)
         ctx.seq = 8
-        newer = await machine._build_history("s1", limit=20)
-        page = await machine._build_history("s1", before="older", limit=20)
+        newer_task = asyncio.create_task(read("s1", limit=20))
+        await asyncio.sleep(0)
+        if not overlap_sources:
+            assert machine._history_scheduler.snapshot()["waiting"] == 1
+            release.set()
+        newer = await asyncio.wait_for(newer_task, 1)
+        page = await asyncio.wait_for(read("s1", before="older", limit=20), 1)
         release.set()
         older = await older_task
 
+        assert older.error is newer.error is page.error is None
         assert older.build_seq < newer.build_seq
         assert older.live_seq == 7
         assert newer.live_seq == 8

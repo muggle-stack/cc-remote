@@ -14,6 +14,7 @@ from cc_remote.wrapper.claude_plans import PLAN_TOOLS
 # tool output or file body. The full byte range remains addressable on disk.
 _CHUNK = 128 * 1024
 _MAX_STRUCTURE = 2 * 1024 * 1024
+_DATA_VALUE = re.compile(rb'"data"\s*:\s*$')
 _B64 = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
 _STRING = re.compile(rb'"|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|\\|[\x00-\x1f]')
 # Tool schemas are open-ended. Keep identifiers and routing fields exact;
@@ -80,6 +81,7 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
     out = bytearray()
     quoted = False
     payload_start = None
+    inline_data = False
     depth = 0
     content_key_end = None
     capture = False
@@ -105,6 +107,11 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
                 data = json.dumps(text[:remaining], ensure_ascii=False)[1:-1].encode("utf-8")
             remaining = max(0, remaining - len(text))
             out.extend(data)
+        elif inline_data and len(data) > 1024 and not data.translate(None, _B64):
+            # Metadata never renders the base64 body. Bound its contribution
+            # per image, including the first and last chunks. Escapes, UTF-8
+            # and text previews still use the ordinary string handling.
+            out.extend(data[:max(0, 1024 - (len(out) - payload_start))])
         elif payload_start is None or len(out) - payload_start < _CHUNK:
             out.extend(data)
 
@@ -144,6 +151,7 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
                         if key == b'"content"' or (b"\\" in key and json.loads(key) == "content"):
                             content_key_end = len(out)
                     payload_start = None
+                    inline_data = False
                     remaining = None
                 else:
                     # Key order is arbitrary. Only the root content can be
@@ -156,6 +164,8 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
                     if not _IDENTITY_VALUE.search(out, max(0, start - 96)):
                         payload_start = start
                         remaining = preview_chars
+                        inline_data = (preview_chars is None and
+                                       _DATA_VALUE.search(out, max(0, start - 96)) is not None)
                     out.append(34)
                 quoted = not quoted
                 pos = token.end()

@@ -66,6 +66,11 @@ class RingBuffer:
             self._bytes -= self._size(old)
 
     @property
+    def retained_bytes(self) -> int:
+        """Replay wire budget, not Python process memory."""
+        return self._bytes
+
+    @property
     def head_seq(self) -> int:
         return self._buf[0][0] if self._buf else 0
 
