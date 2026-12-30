@@ -121,9 +121,9 @@
   max-height:min(480px,52dvh); scrollbar-width:none;
 }
 @media (pointer:coarse) {
-  /* Stop the native bounce at the chat's live edge, keeping the process
-   * viewport free to hand off to a thread that still has room to scroll. */
-  .thread[data-following-tail]:has(.claude-process-rail[data-live=true]) {
+  /* Changing the outer scroll policy during an iOS rubber-band animation
+   * snaps it to the edge. The inner process still owns its boundary gesture. */
+  .thread[data-following-tail]:not([data-ios]):has(.claude-process-rail[data-live=true]) {
     overscroll-behavior-y:none;
   }
 }
