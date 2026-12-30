@@ -167,13 +167,17 @@ async def test_export_chunks_are_private_bound_and_removed_on_cancel():
     assert first.export_id == "export" and not first.done
     assert len(base64.b64decode(first.data)) == CHUNK_SIZE and not is_downstream(first)
     filename = runtime.features.exports[first.export_id][2]
+    assert first.export_id in runtime.features.downloading
+    assert machine._resource_snapshot()["cache"]["dsh_export_disk_bytes"] == len(payload)
     other = await machine._handle(DownloadDsh(sid="dsh@root", cmd_id="other", export_id=first.export_id, offset=CHUNK_SIZE, client_id="foreign"))
     assert other.error and not other.data
     last = await machine._handle(DownloadDsh(sid="dsh@root", cmd_id="last", export_id=first.export_id, offset=CHUNK_SIZE, client_id="browser"))
     assert last.done and first.total == last.total
+    assert not runtime.features.downloading and first.export_id in runtime.features.exports
     assert base64.b64decode(first.data + "") + base64.b64decode(last.data) == payload
     await machine._handle(DownloadDsh(sid="dsh@root", cmd_id="cancel", export_id=first.export_id, cancel=True, client_id="browser"))
     assert not Path(filename).exists()
+    assert machine._resource_snapshot()["cache"]["dsh_export_disk_bytes"] == 0
     await runtime.close()
 
 

@@ -39,8 +39,7 @@ class AntigravityTools:
         self.ask_server_name = f"cc-remote-ask-{uuid4().hex[:16]}"
         self.browser_server_name: str | None = None
         self.computer_server_name: str | None = None
-        # A short path fits the Unix socket address limit on macOS.
-        self.directory = TemporaryDirectory(dir="/tmp", prefix="ccr-agy-")
+        self.directory: TemporaryDirectory | None = None
         self.listeners: list[asyncio.Server] = []
         self.connections: set[asyncio.Task] = set()
         self.cursor_watches: dict[asyncio.StreamWriter, object] = {}
@@ -58,7 +57,22 @@ class AntigravityTools:
     def bind(self, ctx) -> None:
         self.ctx, self.handle = ctx, ctx.sdk
 
+    async def _listen(self, path, callback, **kwargs):
+        listener = await asyncio.start_unix_server(callback, path=str(path), **kwargs)
+        # A resident may disconnect while the first prompt is mounting tools.
+        if self.closed:
+            listener.close()
+            await listener.wait_closed()
+            raise OSError("Gemini tool mount closed during startup")
+        self.listeners.append(listener)
+        path.chmod(0o600)
+
     async def start(self) -> list[dict]:
+        if self.closed or self.directory is not None:
+            raise OSError("Gemini tool mount cannot be reused")
+        # Browsing needs only the workspace identity. Allocate the short
+        # socket path when ACP will actually receive the server list.
+        self.directory = TemporaryDirectory(dir="/tmp", prefix="ccr-agy-")
         servers = [
             make_ask_server(self.ask, self.set_mode, ask_batch=self.ask_batch, modes=_MODES),
             make_artifact_server(self.cwd, before_inspect=self.active_context),
@@ -79,10 +93,7 @@ class AntigravityTools:
             async def connect(reader, writer, server=server):
                 await self.serve(server, reader, writer)
 
-            listener = await asyncio.start_unix_server(
-                connect, path=str(path), limit=_MAX_FRAME)
-            self.listeners.append(listener)
-            path.chmod(0o600)
+            await self._listen(path, connect, limit=_MAX_FRAME)
             commands.append({
                 "name": mount_names.get(server.name, server.name),
                 "command": sys.executable,
@@ -92,18 +103,38 @@ class AntigravityTools:
         if helper is not None:
             self.computer_server_name = f"cc_remote_computer_{uuid4().hex[:16]}"
             cursor_socket = Path(self.directory.name) / "computer-cursor.sock"
-            listener = await asyncio.start_unix_server(self.watch_computer_cursor, path=str(cursor_socket))
-            self.listeners.append(listener)
-            cursor_socket.chmod(0o600)
+            await self._listen(cursor_socket, self.watch_computer_cursor)
+            # agy can retain the stdio pipes after session/close. The desktop
+            # helper needs a mount lifetime independent of per-turn cursors.
+            lifetime = cursor_socket.with_name("computer-lifetime.sock")
+            await self._listen(lifetime, self.watch_computer_lifetime)
             # Launch directly from agy so the helper can verify its native controller.
             commands.append({
                 "name": self.computer_server_name,
                 "command": sys.executable,
                 "args": ["-I", "-B", desktop_computer.__file__, "--helper", str(helper),
-                         "--allow-app-requests", "--cursor-socket", str(cursor_socket)],
+                         "--allow-app-requests", "--cursor-socket", str(cursor_socket),
+                         "--lifetime-socket", str(lifetime)],
                 "env": [],
             })
         return commands
+
+    async def watch_computer_lifetime(self, reader, writer) -> None:
+        task = asyncio.current_task()
+        try:
+            if self.closed or len(self.connections) >= 8:
+                return
+            self.connections.add(task)
+            writer.write(b"1")
+            await writer.drain()
+            await reader.read(1)
+        except OSError:
+            pass
+        finally:
+            self.connections.discard(task)
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
 
     async def watch_computer_cursor(self, reader, writer) -> None:
         task = asyncio.current_task()
@@ -151,7 +182,8 @@ class AntigravityTools:
             await asyncio.gather(*connections, return_exceptions=True)
             await asyncio.gather(*(listener.wait_closed() for listener in self.listeners))
         finally:
-            self.directory.cleanup()
+            if self.directory is not None:
+                self.directory.cleanup()
 
     async def serve(self, server, reader, writer) -> None:
         task = asyncio.current_task()

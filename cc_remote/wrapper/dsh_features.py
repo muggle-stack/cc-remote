@@ -31,6 +31,7 @@ class DshFeatures:
         self.workspace_lock = asyncio.Lock()
         self.installations = {}
         self.exports: dict[str, tuple[str, str, str, int, float]] = {}
+        self.downloading: set[str] = set()
         self.export_lock = asyncio.Lock()
         self.sources_lock = asyncio.Lock()
         self.inflight = {}
@@ -348,6 +349,12 @@ class DshFeatures:
                 response.export_id, response.total = key, row[3]
                 response.data = base64.b64encode(chunk).decode("ascii")
                 response.done = cmd.offset + len(chunk) >= row[3]
+                # Keep the session protected between pulls. A completed file
+                # stays available for retries until the normal cache expiry.
+                if response.done:
+                    self.downloading.discard(key)
+                else:
+                    self.downloading.add(key)
         except DshError as exc:
             response.error = str(exc)[:512]
         except OSError:
@@ -360,6 +367,7 @@ class DshFeatures:
         return response
 
     def remove(self, key):
+        self.downloading.discard(key)
         row = self.exports.pop(key, None)
         if row:
             Path(row[2]).unlink(missing_ok=True)

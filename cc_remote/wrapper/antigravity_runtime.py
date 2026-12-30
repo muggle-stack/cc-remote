@@ -188,6 +188,12 @@ class AntigravityHandle:
         return self.attached and self.client.running
 
     @property
+    def accepts_updates(self):
+        # A revoked mount may still need a native close receipt, but late
+        # replay frames must never change saved controls or start a turn.
+        return self.connected and (self.tools is None or not self.tools.closed)
+
+    @property
     def turn_active(self):
         return self.turn is not None
 
@@ -252,7 +258,15 @@ class AntigravityHandle:
             capabilities = self.client.capabilities.get("sessionCapabilities") or {}
             if "close" not in capabilities:
                 raise AcpError("version", "本机 agy 无法确认释放当前 Gemini 会话。")
-            await self.client.call("session/close", {"sessionId": self.native_id}, timeout=_CLOSE_TIMEOUT)
+            try:
+                await self.client.call("session/close", {"sessionId": self.native_id}, timeout=_CLOSE_TIMEOUT)
+            except (AcpError, asyncio.CancelledError) as exc:
+                # An explicit refusal leaves a usable session. With an unknown
+                # outcome revoke this mount, but keep requiring a close receipt
+                # before a later delete may clean the native conversation.
+                if self.tools and (isinstance(exc, asyncio.CancelledError) or exc.unknown):
+                    await self.tools.close()
+                raise
             self.attached = False
         capabilities = self.client.capabilities.get("sessionCapabilities") or {}
         try:
@@ -261,9 +275,11 @@ class AntigravityHandle:
                     await self.client.call("session/close", {"sessionId": self.native_id})
         finally:
             self.attached = False
-            await self.stop_subagent_refresh()
-            if self.tools:
-                await self.tools.close()
+            try:
+                await self.stop_subagent_refresh()
+            finally:
+                if self.tools:
+                    await self.tools.close()
 
     async def stop_subagent_refresh(self):
         if self.subagent_refresh is not None:
@@ -531,6 +547,27 @@ class AntigravityRuntime:
         # Retain the recorded path even after a worktree is removed.
         return cwd
 
+    @staticmethod
+    async def _tool_params(client, tools, *, browse=False):
+        if tools is None:
+            return {"mcpServers": []}
+        try:
+            params = {"mcpServers": [] if browse else await tools.start()}
+        except OSError as exc:
+            raise AcpError("tools", "无法启动 Gemini 会话工具，请重试。") from exc
+        metadata = client.capabilities.get("_meta")
+        extension = metadata.get("antigravity") if isinstance(metadata, dict) else None
+        prompt = extension.get("systemPrompt") if isinstance(extension, dict) else None
+        if isinstance(prompt, dict) and prompt.get("append") is True:
+            append = _CODE_PROMPT_APPEND
+            if tools.computer_server_name:
+                append += (
+                    f"\nFor desktop GUI tasks, use MCP server {tools.computer_server_name}. "
+                    "When available, start with computer_get_app_state and use the new state returned by each action."
+                )
+            params["_meta"] = {"antigravity": {"systemPrompt": {"append": append}}}
+        return params
+
     async def open_native(self, cwd: str | None, sid=None, *, interactive=False):
         """Call under setup_lock so early native replay has one exact owner."""
         if cwd is not None:
@@ -552,19 +589,7 @@ class AntigravityRuntime:
                     saved = await asyncio.to_thread(self.control_store.get, sid)
             if interactive:
                 tools = AntigravityTools(self, cwd)
-            params = {"cwd": cwd, "mcpServers": await tools.start() if tools else []}
-            if tools:
-                metadata = client.capabilities.get("_meta")
-                extension = metadata.get("antigravity") if isinstance(metadata, dict) else None
-                prompt = extension.get("systemPrompt") if isinstance(extension, dict) else None
-                if isinstance(prompt, dict) and prompt.get("append") is True:
-                    append = _CODE_PROMPT_APPEND
-                    if tools.computer_server_name:
-                        append += (
-                            f"\nFor desktop GUI tasks, use MCP server {tools.computer_server_name}. "
-                            "When available, start with computer_get_app_state and use the new state returned by each action."
-                        )
-                    params["_meta"] = {"antigravity": {"systemPrompt": {"append": append}}}
+            params = {"cwd": cwd}
             method = "session/new"
             if sid:
                 if not client.capabilities.get("loadSession"):
@@ -573,7 +598,10 @@ class AntigravityRuntime:
                 method = ("session/resume" if interactive and
                           "resume" in (client.capabilities.get("sessionCapabilities") or {})
                           else "session/load")
-            result = await client.call(method, params)
+            # Browsing only needs native controls. agy eagerly spawns every
+            # advertised MCP, so mount them once, on the first prompt's load.
+            tool_params = await self._tool_params(client, tools, browse=method == "session/resume")
+            result = await client.call(method, {**params, **tool_params})
             native_id = result.get("sessionId", handle.native_id)
             if wire_session_id(native_id) is None or (handle.native_id and handle.native_id != native_id):
                 raise AcpError("identity", "本机 agy 返回了不匹配的会话标识。")
@@ -620,9 +648,13 @@ class AntigravityRuntime:
         if params is None:
             return
         params = {**params, "cwd": self.trusted_workspace(params["cwd"])}
+        tools = handle.tools
+        if not tools or not tools.workspace_matches():
+            raise AcpError("directory", "Gemini 工作目录已更换，请重新打开会话后继续。")
         staged = self.opening = AntigravityHandle(handle.client, handle.native_id)
         staged.transcript.native_id = handle.native_id
         try:
+            params.update(await self._tool_params(handle.client, tools))
             result = await handle.client.call("session/load", params)
             if result.get("sessionId", handle.native_id) != handle.native_id:
                 raise AcpError("identity", "本机 agy 返回了不匹配的会话标识。")
@@ -630,6 +662,12 @@ class AntigravityRuntime:
             handle.transcript = staged.transcript
             handle.usage = staged.usage or handle.usage
             handle.history_params = None
+        except BaseException:
+            # A failed or cancelled load may still start children, even if
+            # none have connected yet. Revoke this mount. The next context()
+            # will resume cleanly before admitting a prompt.
+            await tools.close()
+            raise
         finally:
             self.opening = None
 
@@ -743,7 +781,7 @@ class AntigravityRuntime:
 
     async def handle_switch_session(self, cmd):
         ctx = await self.context(cmd.session_id)
-        self.machine.focused_sid = ctx.key
+        self.machine._focus_session(ctx)
         await self.publish_controls(ctx)
         await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
         if self.waiting_state(ctx) is not None:
@@ -904,7 +942,7 @@ class AntigravityRuntime:
             if not sid or previous["result"] is None:
                 raise self.uncertain()
             ctx = await self.context(sid)
-            self.machine.focused_sid = sid
+            self.machine._focus_session(ctx)
             return await self.send(SessionFocus(
                 session_id=sid, cwd=ctx.cwd, request_id=cmd.request_id, to=cmd.client_id))
         async with self.setup_lock:
@@ -932,7 +970,7 @@ class AntigravityRuntime:
                 self.machine.sessions.pop(sid, None)
                 await handle.disconnect()
                 raise
-        self.machine.focused_sid = sid
+        self.machine._focus_session(ctx)
         focus = await self.send(SessionFocus(session_id=sid, cwd=cwd, request_id=cmd.request_id, to=cmd.client_id))
         await self.publish_controls(ctx)
         await self.send(SessionListInvalidated(engine=_ENGINE))
@@ -1082,11 +1120,24 @@ class AntigravityRuntime:
             await asyncio.wait(pending)
         cwd = cmd.cwd
         native_default = None
-        if cmd.sid:
-            ctx = await self.context(cmd.sid)
-            handle = ctx.sdk
+        saved = {}
+        ctx = self.machine.sessions.get(cmd.sid) if cmd.sid else None
+        if ctx is not None and ctx.engine != _ENGINE:
+            raise AcpError("scope", "会话与 Gemini 引擎不匹配。")
+        if ctx is not None and ctx.sdk.attached and not ctx.sdk.disconnect_published:
+            self.trusted_workspace(ctx.cwd)
+            # A successful login replaces the catalog connection. Restore
+            # controls on that replacement only for still-attached sessions.
+            handle = ctx.sdk if ctx.sdk.connected else (await self.context(cmd.sid)).sdk
         else:
             scope = cmd.antigravity_model
+            if cmd.sid:
+                # A model picker must not admit a cold session or evict a
+                # different resident. Use the prompt-free catalog instead.
+                self.trusted_workspace(await self.session_cwd(cmd.sid))
+                async with self.controls_lock:
+                    saved = await asyncio.to_thread(self.control_store.get, cmd.sid)
+                scope = cmd.antigravity_model or saved.get("model")
             async with self.setup_lock:
                 cached = self.catalog.get(scope)
                 if cached and time.monotonic() - cached[0] < 60 and cached[1].client.running:
@@ -1100,7 +1151,7 @@ class AntigravityRuntime:
                             native_default = handle.model
                         if configured in choices:
                             native_default = configured
-                        selected = cmd.antigravity_model if cmd.antigravity_model in choices else native_default
+                        selected = scope if scope in choices else native_default
                         if selected:
                             await self.set_option(handle, "model", selected)
                     finally:
@@ -1110,18 +1161,29 @@ class AntigravityRuntime:
                     if len(self.catalog) > 8:
                         self.catalog.popitem(last=False)
         thinking = self.choices(handle, "thought_level")
+        # A catalog probe is shared across sessions. Project saved controls
+        # into a copy, and only reuse an effort for its own model.
+        if saved.get("model") != handle.model:
+            saved.pop("model", None)
+            saved.pop("thought_level", None)
+        options = handle.controls().options
+        for index, option in enumerate(options):
+            value = saved.get(option.category)
+            if value and value in self.choices(handle, option.category):
+                options[index] = option.model_copy(update={"current": value})
+        effort = saved.get("thought_level") if saved.get("thought_level") in thinking else handle.effort
         models = [dict(id=choice.value, display_name=choice.name, description=choice.description,
                        efforts=list(thinking) if choice.value == handle.model else [],
                        effort_names={key: item.name for key, item in thinking.items()}
                        if choice.value == handle.model else {},
                        effort_descriptions={key: item.description for key, item in thinking.items()}
                        if choice.value == handle.model else {},
-                       default_effort=handle.effort if choice.value == handle.model else None)
+                       default_effort=effort if choice.value == handle.model else None)
                   for choice in self.choices(handle, "model").values()]
         return await self.send(Models(
             engine=_ENGINE, sid=cmd.sid, cwd=cwd, to=cmd.client_id, models=models,
-            default_model=handle.model if cmd.sid else native_default, default_effort=handle.effort,
-            antigravity_model=cmd.antigravity_model, antigravity_options=handle.controls().options,
+            default_model=handle.model if cmd.sid else native_default, default_effort=effort,
+            antigravity_model=cmd.antigravity_model, antigravity_options=options,
             antigravity_commands=handle.commands,
         ))
 
@@ -1197,7 +1259,7 @@ class AntigravityRuntime:
             handle = ctx.sdk
             await handle.wait_for_input()
             async with handle.stream_lock:
-                if (ctx.sdk is not handle or not handle.connected
+                if (ctx.sdk is not handle or not handle.accepts_updates
                         or not self.machine._is_resident_context(ctx)):
                     return
                 await self.apply_update(ctx, handle, update)
@@ -1205,6 +1267,10 @@ class AntigravityRuntime:
             log.warning("Gemini ACP update unavailable", sid=sid, error_type=type(exc).__name__)
 
     async def apply_update(self, ctx, handle, update):
+        if update.get("sessionUpdate") in {
+            "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan",
+        }:
+            ctx.idle_clock.reset()
         if (handle.turn is None and ctx.state == "idle" and handle.connected
                 and handle.transcript.followup_input(update)):
             await self.start_followup(ctx, handle)
@@ -1427,7 +1493,7 @@ class AntigravityRuntime:
         handle = ctx.sdk
         await handle.wait_for_input()
         async with handle.stream_lock:
-            if (ctx.sdk is not handle or handle.client is not client or not handle.connected
+            if (ctx.sdk is not handle or handle.client is not client or not handle.accepts_updates
                     or (self.opening and self.opening.native_id == native)
                     or not self.machine._is_resident_context(ctx)):
                 return
@@ -1572,12 +1638,15 @@ class AntigravityRuntime:
             if self.auth_lock.locked():
                 raise AcpError(ERR_BUSY, "Gemini 正在登录，完成后可以发送。")
             handle = ctx.sdk
+            # Queue delivery bypasses dispatch(), which normally reopens
+            # a mount revoked by a previous failed history load.
+            if (not steer and ctx.state == "idle" and handle.history_params is not None
+                    and handle.tools and handle.tools.closed and self.machine._is_resident_context(ctx)):
+                await self.context(ctx.key)
+                handle = ctx.sdk
             if not handle.connected:
                 raise AcpError("offline", "本机 agy 已断开，请重新打开 Gemini 会话。")
             self.trusted_workspace(ctx.cwd)
-            if handle.history_params is not None:
-                async with self.setup_lock:
-                    await self.load_resumed_history(handle)
             if not os.path.isdir(ctx.cwd):
                 if ctx.state == "idle":
                     await self.sync_directory_control(ctx)
@@ -1592,6 +1661,9 @@ class AntigravityRuntime:
                 raise AcpError("controls_restore", f"Gemini 无法恢复原来的{labels}，请重新选择后再发送。")
             if (await asyncio.to_thread(self.metadata.get, ctx.key)).hidden:
                 raise AcpError("hidden", "请恢复显示此 Gemini 会话后继续。")
+            if handle.history_params is not None:
+                async with self.setup_lock:
+                    await self.load_resumed_history(handle)
             turn = handle.turn
             handoff = not steer and self.can_send_while_waiting(ctx)
             guard = check_steer if steer else check_prompt
@@ -2116,7 +2188,7 @@ class AntigravityRuntime:
         await handle.wait_for_input()
         async with handle.stream_lock:
             if (ctx.sdk is not handle or not self.machine._is_resident_context(ctx)
-                    or not handle.connected or ctx.write_state != "writable"
+                    or not handle.accepts_updates or ctx.write_state != "writable"
                     or (self.opening and self.opening.native_id == handle.native_id)):
                 return cancel
             if handle.turn is None and ctx.state == "idle":

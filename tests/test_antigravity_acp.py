@@ -5,6 +5,7 @@ import asyncio
 import json
 import shlex
 import sqlite3
+import sys
 import time
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ import pytest_asyncio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from cc_remote import protocol
+from cc_remote import antigravity_service, protocol
 from plugins.cc_remote_browser import server as chrome_browser
 from plugins.cc_remote_computer import server as desktop_computer
 from cc_remote.protocol import (
@@ -35,7 +36,7 @@ from cc_remote.antigravity_service import (
 from cc_remote.claude_service.wire import read_frame, write_frame
 from cc_remote.session_messages import parse_message, reference
 from cc_remote.wrapper import antigravity_history, antigravity_quota, antigravity_runtime, antigravity_stream
-from cc_remote.wrapper import session_presentation
+from cc_remote.wrapper import idle_observation, session_presentation
 from cc_remote.wrapper.antigravity_client import AcpClient, AcpError, AntigravityLaunch
 from cc_remote.wrapper.antigravity_hooks import AntigravityHooks
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
@@ -115,13 +116,14 @@ class ScriptedAcp:
     require_conversation_clean = AcpClient.require_conversation_clean
     clean_conversation = AcpClient.clean_conversation
     conversation_is_saved = AcpClient.conversation_is_saved
-    capabilities = {
-        "loadSession": True, "sessionCapabilities": {"list": {}, "close": {}},
-        "promptCapabilities": {"embeddedContext": True, "image": True},
-    }
     model_choices = [("flash", "Flash"), ("neon", "Gemini 4 Neon (High)")]
 
     def __init__(self, remote, cwd):
+        # Each simulated peer negotiates its own nested capability map.
+        self.capabilities = {
+            "loadSession": True, "sessionCapabilities": {"list": {}, "close": {}},
+            "promptCapabilities": {"embeddedContext": True, "image": True},
+        }
         self.remote = remote
         self.cwd = str(cwd)
         self.launch = SimpleNamespace(default_model="neon", environment={"HOME": str(Path(cwd) / "agy-home")})
@@ -277,6 +279,211 @@ async def managed_gemini(wire):
 async def new_session(machine, **fields):
     focus, _ = await machine._handle(NewSession(engine="antigravity", **fields))
     return machine.sessions[focus.session_id]
+
+
+@pytest.mark.asyncio
+async def test_idle_observation_protects_acp_activity_and_unsettled_messages(wire):
+    machine, _, runtime, client = wire
+    ctx = await new_session(machine)
+    observer = machine._antigravity_idle
+    assert (await observer.sample(machine))["blocked"] == {"viewed": 1}
+    ctx.idle_clock.viewed_until = 0
+    machine.focused_sid = None
+    client.calls.clear()
+    assert (await observer.sample(machine))["observing"] == {"interactive": 1}
+    observer.observe_command(machine, protocol.SetAntigravityOption(
+        sid=ctx.key, category="model", value="flash"))
+    assert ctx.idle_clock.since is None
+    async with runtime.auth_lock:
+        assert (await observer.sample(machine))["blocked"] == {"authentication": 1}
+        assert not machine._session_can_evict(ctx.key, ctx)
+    for attr, value, reason in (
+            ("handoff", object(), "handoff"), ("subagent_steps", {42: ("", None, 1)}, "subagent")):
+        old = getattr(ctx.sdk, attr)
+        setattr(ctx.sdk, attr, value)
+        assert (await observer.sample(machine))["blocked"] == {reason: 1}
+        assert not machine._session_can_evict(ctx.key, ctx)
+        setattr(ctx.sdk, attr, old)
+    ctx.sdk.tools.computer_server_name = "test"
+    assert (await observer.sample(machine))["blocked"] == {"computer": 1}
+    ctx.sdk.tools.computer_server_name = None
+    inbox = machine._session_messages = SessionMessages(machine)
+    source = reference("antigravity", ctx.key)
+    row, _ = inbox.store.claim(source, "send", reference("claude", "other"), "message", queue=True)
+    assert (await observer.sample(machine))["blocked"] == {"message": 1}
+    assert inbox.store.get(source, "send") == row
+    assert not client.calls and ctx.sdk.connected
+
+
+@pytest.mark.asyncio
+async def test_unrestored_controls_exclude_idle_observation_but_not_capacity_eviction(wire):
+    machine, _, runtime, client = wire
+    machine.cfg.max_concurrent_sessions = 1
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = client.controls["neon"].copy()
+    runtime.control_store.save(sid, {"model": "retired"})
+    ctx = await runtime.context(sid)
+    assert (await machine._antigravity_idle.sample(machine))["blocked"] == {"controls": 1}
+    assert await machine._ensure_session_capacity()
+    assert sid not in machine.sessions and not ctx.sdk.connected
+    assert runtime.control_store.get(sid)["model"] == "retired"
+    restored = await runtime.context(sid)
+    assert restored.sdk.unrestored_controls["model"] == "retired"
+    result = await machine._handle(Query(sid=sid, msg_id="test", prompt="Continue"))
+    assert result.code == "gemini_controls_restore" and not client.prompts
+
+
+@pytest.mark.asyncio
+async def test_independent_worker_only_samples_with_current_view_leases(managed_gemini):
+    wrapper, _, worker, service, client = managed_gemini
+    controller = wrapper._gemini_controller
+    assert (await controller.sample_idle())["unavailable"] == "no_sampler"
+    assert controller.writer is None and service.transport.writer is None
+    trust_workspaces(wrapper, Path(client.cwd))
+    await controller.list_sessions()
+    ctx = await new_session(worker)
+    ctx.idle_clock.viewed_until = 0
+    client.calls.clear()
+    assert (await controller.sample_idle())["blocked"] == {"unknown_view": 1}
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=1, sid=ctx.key))
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=2, sid=protocol.EMPTY_VIEW_SID))
+    sample = await controller.sample_idle()
+    assert sample["blocked"] == {"viewed": 1} and ctx.key not in str(sample)
+    assert 0 < ctx.idle_clock.viewed_until - time.monotonic() <= idle_observation._VIEW_SECONDS
+    ctx.idle_clock.viewed_until = controller.views[ctx.key] = 0
+    assert (await controller.sample_idle())["observing"] == {"interactive": 1}
+    worker._session_presentation.mark_completion("antigravity", ctx.key, "turn")
+    assert (await controller.sample_idle())["blocked"] == {"unread": 1}
+    assert worker._session_presentation.completion_unread("antigravity", ctx.key)
+    controller.reset_views()
+    assert (await controller.sample_idle())["blocked"] == {"unknown_view": 1}
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=3))
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=4, sid="other-session"))
+    assert (await controller.sample_idle())["blocked"] == {"unknown_view": 1}
+    assert not client.calls and ctx.sdk.connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("miss", ["locked", "timeout", "unknown"])
+async def test_worker_remembers_view_between_samples_even_after_lease_expiry(managed_gemini, monkeypatch, miss):
+    wrapper, _, worker, _, client = managed_gemini
+    controller = wrapper._gemini_controller
+    trust_workspaces(wrapper, Path(client.cwd))
+    await controller.list_sessions()
+    ctx, sibling = await new_session(worker), await new_session(worker)
+    now = time.monotonic() + 100
+    monkeypatch.setattr(idle_observation, "monotonic", lambda: now)
+    monkeypatch.setattr(antigravity_service, "monotonic", lambda: now)
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=1, sid=protocol.EMPTY_VIEW_SID))
+    assert (await controller.sample_idle())["observing"] == {"interactive": 2}
+    ctx.idle_clock.since = sibling.idle_clock.since = now - 3480
+    now += 25
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=2, sid=None if miss == "unknown" else ctx.key))
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=3, sid=protocol.EMPTY_VIEW_SID))
+    now += 35
+    if miss == "timeout":
+        async def timeout(*args, **kwargs):
+            raise AcpError("timeout", "no reply", unknown=True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "request", timeout)
+            with pytest.raises(AcpError):
+                await controller.sample_idle()
+    else:
+        async with controller.lock:
+            assert (await controller.sample_idle())["unavailable"] == "no_sampler"
+    now += 60
+    sample = await controller.sample_idle()
+    assert ctx.idle_clock.since == now
+    # A busy writer skipped sending the snapshot. Only the viewed session
+    # lost continuity. An unknown viewer or RPC outcome invalidates all clocks.
+    assert sample["candidates"]["balanced"] == ({"interactive": 1} if miss == "locked" else {})
+    assert ctx.key not in controller.views
+    now += 60
+    await controller.sample_idle()
+    assert ctx.idle_clock.since == now - 60
+
+
+@pytest.mark.asyncio
+async def test_worker_view_uses_remaining_time_across_clock_origins(managed_gemini, monkeypatch):
+    wrapper, _, worker, service, client = managed_gemini
+    trust_workspaces(wrapper, Path(client.cwd))
+    controller = wrapper._gemini_controller
+    await controller.list_sessions()
+    ctx = await new_session(worker)
+    ctx.idle_clock.viewed_until = 0
+    now = 1000
+    worker_time = 500
+    monkeypatch.setattr(antigravity_service, "monotonic", lambda: now)
+    monkeypatch.setattr(idle_observation, "monotonic", lambda: worker_time)
+    sample = service.sample_idle
+
+    async def sample_on_worker(writer, request):
+        with monkeypatch.context() as patch:
+            patch.setattr(antigravity_service, "monotonic", lambda: worker_time)
+            return await sample(writer, request)
+
+    monkeypatch.setattr(service, "sample_idle", sample_on_worker)
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=1, sid=ctx.key))
+    now += 70
+    assert (await controller.sample_idle())["blocked"] == {"viewed": 1}
+    assert ctx.idle_clock.viewed_until == worker_time + 20
+    now += 10
+    worker_time += 10
+    await controller.sample_idle()
+    assert ctx.idle_clock.viewed_until == worker_time + 10
+
+
+@pytest.mark.asyncio
+async def test_worker_sample_cannot_ack_a_new_view_while_reply_is_in_flight(managed_gemini, monkeypatch):
+    wrapper, _, worker, _, client = managed_gemini
+    trust_workspaces(wrapper, Path(client.cwd))
+    controller = wrapper._gemini_controller
+    await controller.list_sessions()
+    ctx = await new_session(worker)
+    ctx.idle_clock.viewed_until = 0
+    await wrapper._dispatch_incoming_command(protocol.Ping(n=1, sid=protocol.EMPTY_VIEW_SID))
+    await controller.sample_idle()
+    ctx.idle_clock.since -= 3601
+    request = controller.request
+
+    async def view_before_reply(*args, **kwargs):
+        reply = await request(*args, **kwargs)
+        assert reply["candidates"]["balanced"] == {"interactive": 1}
+        await wrapper._dispatch_incoming_command(protocol.Ping(n=2, sid=ctx.key))
+        return reply
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "request", view_before_reply)
+        assert (await controller.sample_idle())["unavailable"] == "view_changed"
+    assert (await controller.sample_idle())["blocked"] == {"viewed": 1}
+    assert ctx.idle_clock.since is None
+
+
+@pytest.mark.asyncio
+async def test_worker_sample_timeout_does_not_abort_other_requests(managed_gemini, monkeypatch):
+    wrapper, _, worker, service, _ = managed_gemini
+    controller = wrapper._gemini_controller
+    await controller.list_sessions()
+    writer = controller.writer
+    hold = asyncio.Event()
+    started = asyncio.Event()
+
+    async def stalled(machine):
+        started.set()
+        await hold.wait()
+        return {}
+
+    monkeypatch.setattr(worker._antigravity_idle, "sample", stalled)
+    try:
+        with pytest.raises(AcpError):
+            await controller.request({"op": "idle_sample", "epoch": "test", "views": {}},
+                                     timeout=0.1, passive=True)
+        assert started.is_set()
+        assert await controller.list_sessions() == []
+        assert controller.writer is writer and not writer.is_closing()
+    finally:
+        hold.set()
 
 
 _DELETE_NATIVE_ID = "a5aa1b8f-cb3a-49bb-9dc7-fcf7430ed8a0"
@@ -1487,6 +1694,7 @@ async def test_gemini_controller_waits_for_previous_wrapper_to_release_service(w
         try:
             assert await controller.list_sessions() == []
             assert len(attaches) == 2 and all(frame["op"] == "attach" for frame in attaches)
+            assert (await controller.sample_idle())["unavailable"] == "no_sampler"
             await controller.close()
             machine.cfg.antigravity_trusted_workspaces = '["*"]'
             with pytest.raises(AcpError, match="--upgrade") as exc:
@@ -1573,6 +1781,8 @@ async def test_cold_load_restores_confirmed_controls_before_publishing(wire, tmp
         ]
         reopened, = [params for method, params in cold.calls if method == "session/resume"]
         assert reopened["_meta"] == launch["_meta"]
+        assert reopened["mcpServers"] == []
+        assert loaded.tools.directory is None and not loaded.tools.listeners
         assert (await machine._handle(get_history)).revision == history.revision
         assert not any(method == "session/load" for method, _ in cold.calls)
         await machine._handle(Query(sid=ctx.key, msg_id="after-resume", prompt="Continue"))
@@ -1581,7 +1791,11 @@ async def test_cold_load_restores_confirmed_controls_before_publishing(wire, tmp
         replay = await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))
         assert [turn.prompt for turn in replay.turns] == ["saved question", "Continue"]
         assert replay.build_seq > history.build_seq
-        assert len([1 for method, _ in cold.calls if method == "session/load"]) == 1
+        hydrated, = [params for method, params in cold.calls if method == "session/load"]
+        assert hydrated["_meta"] == reopened["_meta"]
+        assert {s["name"] for s in hydrated["mcpServers"]} == {
+            loaded.tools.ask_server_name, "cc_remote_artifact_preview",
+        }
         local_turn_detail = await machine._handle(GetTurnDetail(
             session_id=ctx.key, turn_id=history.turns[0].id, revision=history.revision,
         ))
@@ -1589,6 +1803,161 @@ async def test_cold_load_restores_confirmed_controls_before_publishing(wire, tmp
             row.get("text") == "saved answer" for row in local_turn_detail.events)
     finally:
         await restarted.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "identity", "before_connect"])
+async def test_first_prompt_retries_with_fresh_mount_after_failed_load(wire, monkeypatch, tmp_path, failure):
+    machine, _, runtime, client = wire
+    client.capabilities = {
+        **client.capabilities, "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+        "sessionCapabilities": {**client.capabilities["sessionCapabilities"], "resume": {}},
+    }
+    machine._session_messages = SessionMessages(machine)
+    machine._session_messages.set_enabled(True)
+    monkeypatch.setattr(chrome_browser, "installed_state", lambda: tmp_path)
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: tmp_path)
+    sibling = await new_session(machine)
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = client.controls["neon"].copy()
+    client.directories[_DELETE_NATIVE_ID] = client.cwd
+    runtime.control_store.save(sid, {"model": "flash", "thought_level": "extra"})
+    ctx = await runtime.context(sid)
+    original = ctx.sdk.tools
+    sibling_path = Path(sibling.sdk.tools.directory.name) / "computer-lifetime.sock"
+    streams = []
+    attempts = []
+    call = client.call
+
+    async def load(method, params, **kwargs):
+        if method == "session/load" and params["sessionId"] == _DELETE_NATIVE_ID:
+            servers = params["mcpServers"]
+            assert len(servers) == 5
+            assert servers[-1]["name"] in params["_meta"]["antigravity"]["systemPrompt"]["append"]
+            attempts.append({Path(s["args"][-1]) for s in servers})
+            if failure != "before_connect" or len(attempts) > 1:
+                for server in servers:
+                    streams.append(await asyncio.open_unix_connection(server["args"][-1]))
+                assert await asyncio.wait_for(streams[-1][0].readexactly(1), 1) == b"1"
+                assert len(ctx.sdk.tools.connections) == 5
+            if len(attempts) == 1:
+                if failure == "cancel":
+                    raise asyncio.CancelledError
+                if failure == "identity":
+                    return {"sessionId": "wrong-session"}
+                raise AcpError("timeout", "no receipt", unknown=True)
+        return await call(method, params, **kwargs)
+
+    monkeypatch.setattr(client, "call", load)
+    try:
+        query = Query(sid=sid, msg_id="first", prompt="Continue")
+        if failure == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await machine._handle(query)
+        else:
+            result = await machine._handle(query)
+            assert result.code == ("gemini_identity" if failure == "identity" else "gemini_timeout")
+        assert not client.prompts and not runtime.opening
+        assert original.closed and not original.connections
+        assert all(not path.parent.exists() for path in attempts[0])
+        for reader, _ in streams:
+            assert await asyncio.wait_for(reader.read(), 1) == b""
+        # Late replay frames from the abandoned load are not live changes.
+        await client.update(_DELETE_NATIVE_ID, "config_option_update",
+                            configOptions=client.options("neon")["configOptions"])
+        assert runtime.control_store.get(sid)["model"] == "flash"
+        if failure == "before_connect":
+            # Queued prompts enter query directly, under the same query lock.
+            async with ctx.query_lock:
+                await runtime.query(ctx, query.model_copy(update={"msg_id": "queued"}))
+        else:
+            await machine._handle(query)
+        assert len(attempts) == 2 and attempts[0].isdisjoint(attempts[1])
+        assert ctx.sdk.tools is not original and ctx.sdk.history_params is None
+        assert (ctx.sdk.model, ctx.sdk.effort) == ("flash", "extra")
+        assert sibling.sdk.connected and sibling_path.exists()
+        (request, reply), = client.prompts
+        assert request["sessionId"] == _DELETE_NATIVE_ID
+        reply.set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+    finally:
+        for _, writer in streams:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_partial_mount_failure_cleans_listeners_before_retry(wire, monkeypatch):
+    machine, _, runtime, client = wire
+    client.capabilities = {**client.capabilities, "sessionCapabilities": {
+        **client.capabilities["sessionCapabilities"], "resume": {}}}
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = client.controls["neon"].copy()
+    client.directories[_DELETE_NATIVE_ID] = client.cwd
+    ctx = await runtime.context(sid)
+    original = ctx.sdk.tools
+    listen = asyncio.start_unix_server
+
+    async def fail_second(callback, **kwargs):
+        if original.listeners:
+            raise OSError("socket budget exhausted")
+        return await listen(callback, **kwargs)
+
+    query = Query(sid=sid, msg_id="first", prompt="Continue")
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "start_unix_server", fail_second)
+        assert (await machine._handle(query)).code == "gemini_tools"
+    assert original.closed and not Path(original.directory.name).exists()
+    assert not original.listeners[0].is_serving()
+    assert all(method != "session/load" for method, _ in client.calls)
+    await machine._handle(query)
+    (_, reply), = client.prompts
+    reply.set_result({"stopReason": "end_turn"})
+    await ctx.turn_task
+
+
+@pytest.mark.asyncio
+async def test_browsing_gemini_never_opens_computer_or_tool_listeners(wire, monkeypatch, tmp_path):
+    machine, _, runtime, client = wire
+    client.capabilities = {**client.capabilities, "sessionCapabilities": {
+        **client.capabilities["sessionCapabilities"], "resume": {}}}
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: tmp_path)
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = client.controls["neon"].copy()
+    ctx = await runtime.context(sid)
+    tools = ctx.sdk.tools
+    assert tools.directory is None and not tools.listeners and not tools.computer_server_name
+    assert (await machine._antigravity_idle.sample(machine))["observing"] == {"browse": 1}
+    async with runtime.setup_lock:
+        await runtime.load_resumed_history(ctx.sdk)
+    assert tools.directory and tools.listeners and tools.computer_server_name
+    assert (await machine._antigravity_idle.sample(machine))["blocked"] == {"computer": 1}
+
+
+@pytest.mark.asyncio
+async def test_cold_model_picker_does_not_resume_or_evict(wire):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    resident = await new_session(machine)
+    machine.cfg.max_concurrent_sessions = 1
+    runtime.control_store.save(sid, {"model": "flash", "thought_level": "extra"})
+    client.calls.clear()
+    result = await machine._handle(GetModels(engine="antigravity", sid=sid))
+    assert result.sid == sid and result.default_model == "flash" and result.models
+    assert result.default_effort == "extra"
+    options = {item.category: item.current for item in result.antigravity_options}
+    assert options["thought_level"] == "extra"
+    assert runtime.catalog["flash"][1].effort == "low"
+    other = await machine._handle(GetModels(engine="antigravity", sid=sid, antigravity_model="neon"))
+    assert other.default_model == "neon" and other.default_effort is None
+    selection = {item.category: item.current for item in other.antigravity_options}
+    assert selection["model"] == "neon" and "thought_level" not in selection
+    assert runtime.control_store.get(sid) == {"model": "flash", "thought_level": "extra"}
+    assert (await machine._handle(GetModels(engine="antigravity", sid=sid))).default_effort == "extra"
+    assert list(machine.sessions) == [resident.key] and resident.sdk.connected
+    assert machine.focused_sid == resident.key
+    assert not any(params.get("sessionId") == _DELETE_NATIVE_ID or params.get("mcpServers")
+                   for _, params in client.calls)
 
 
 @pytest.mark.asyncio
@@ -2563,6 +2932,129 @@ async def test_browser_mcp_is_bound_to_the_active_gemini_session(wire, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["lost_reply", "cancelled", "evicted", "replaced"])
+@pytest.mark.parametrize("resume", [False, True], ids=["load-only", "resume-then-load"])
+async def test_computer_mount_retires_on_uncertain_close_or_replacement(wire, monkeypatch, tmp_path, action, resume):
+    machine, _, runtime, client = wire
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: tmp_path)
+    if resume:
+        client.capabilities["sessionCapabilities"]["resume"] = {}
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = client.controls["neon"].copy()
+    ctx = await runtime.context(sid)
+    original = ctx.sdk
+    if resume:
+        assert original.tools.directory is None
+        async with runtime.setup_lock:
+            await runtime.load_resumed_history(original)
+    path = Path(original.tools.directory.name) / "computer-lifetime.sock"
+    reader, writer = await asyncio.open_unix_connection(path)
+    assert await reader.readexactly(1) == b"1"
+    try:
+        call = client.call
+
+        async def lost(method, args, **kwargs):
+            if method == "session/close":
+                if action == "cancelled":
+                    raise asyncio.CancelledError
+                raise AcpError("timeout", "no receipt", unknown=True)
+            return await call(method, args, **kwargs)
+
+        if action == "replaced":
+            original.tools.workspace_id = (-1, -1)
+            assert await runtime.context(sid) is ctx
+            assert ctx.sdk is not original and not ctx.sdk.tools.closed
+        else:
+            monkeypatch.setattr(client, "call", lost)
+            if action == "evicted":
+                await machine._detach_idle_session(sid)
+                assert sid not in machine.sessions
+            else:
+                if action == "cancelled":
+                    with pytest.raises(asyncio.CancelledError):
+                        await runtime.handle_delete_session(delete_command(sid))
+                else:
+                    with pytest.raises(AcpError, match="no receipt"):
+                        await runtime.handle_delete_session(delete_command(sid))
+                assert sid in machine.sessions and not client.cleaned
+                assert not runtime.reusable(ctx)
+                monkeypatch.setattr(client, "call", call)
+                await runtime.handle_delete_session(delete_command(sid))
+                assert client.cleaned == {_DELETE_NATIVE_ID}
+                assert any(name == "session/close" for name, _ in client.calls)
+        assert await asyncio.wait_for(reader.read(), 2) == b""
+        assert original.tools.closed and not path.exists()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_computer_mcp_exits_with_its_mount_even_with_open_stdin(wire, monkeypatch, tmp_path):
+    machine, _, _, _ = wire
+    monkeypatch.setattr(desktop_computer, "installed_helper", lambda: tmp_path)
+    first, other = await new_session(machine), await new_session(machine)
+    path = Path(first.sdk.tools.directory.name) / "computer-lifetime.sock"
+    sibling = Path(other.sdk.tools.directory.name) / path.name
+    reader, writer = await asyncio.open_unix_connection(sibling)
+    assert await reader.readexactly(1) == b"1"
+    # Run the real stdio transport with a passive helper. agy retains the
+    # child's stdin even after session/close, including partial frames.
+    program = """
+import asyncio, sys
+from contextlib import asynccontextmanager
+from plugins.cc_remote_computer import server
+
+class Passive:
+    cursor = None
+    async def call(self, action, args):
+        assert action == "capabilities"
+        return {}
+
+@asynccontextmanager
+async def launch(*args):
+    print("opened", flush=True)
+    try:
+        yield Passive()
+    finally:
+        print("closed", flush=True)
+
+server.launch_helper = launch
+asyncio.run(server.serve(None, [], lifetime_socket=sys.argv[1]))
+"""
+    async def start():
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-B", "-c", program, str(path),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+
+    proc = await start()
+    try:
+        assert await asyncio.wait_for(proc.stdout.readline(), 10) == b"opened\n"
+        frame = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"},
+        }}
+        proc.stdin.write(json.dumps(frame).encode() + b'\n{"json')
+        await proc.stdin.drain()
+        reply = json.loads(await asyncio.wait_for(proc.stdout.readline(), 5))
+        assert reply["result"]["serverInfo"]["name"] == "cc_remote_computer"
+        await first.sdk.disconnect(require_native_close=True)
+        assert await asyncio.wait_for(proc.wait(), 5) == 0
+        assert await proc.stdout.read() == b"closed\n"
+        assert not reader.at_eof() and other.sdk.connected
+        # A stale launch cannot create another App after this mount has gone.
+        proc = await start()
+        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.stdout.read() == b""
+        await machine._detach_idle_session(other.key)
+        assert await asyncio.wait_for(reader.read(), 2) == b""
+    finally:
+        writer.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+@pytest.mark.asyncio
 async def test_computer_mcp_skips_duplicate_permission_only_for_its_owned_mount_in_auto(wire, monkeypatch, tmp_path):
     machine, _, runtime, acp = wire
     helper = tmp_path / "cc-remote Computer.app"
@@ -2574,7 +3066,8 @@ async def test_computer_mcp_skips_duplicate_permission_only_for_its_owned_mount_
     mount = next(mount for mount in params["mcpServers"] if mount["name"] == name)
     cursor_socket = str(Path(source.sdk.tools.directory.name) / "computer-cursor.sock")
     assert mount["args"] == ["-I", "-B", desktop_computer.__file__, "--helper", str(helper),
-                             "--allow-app-requests", "--cursor-socket", cursor_socket]
+                             "--allow-app-requests", "--cursor-socket", cursor_socket,
+                             "--lifetime-socket", str(Path(source.sdk.tools.directory.name) / "computer-lifetime.sock")]
     assert not source.sdk.tools.owns_computer_tool(f"mcp_{name}_computer_status")
     await machine._handle(Query(sid=source.key, msg_id="desktop", prompt="Inspect the running desktop"))
 

@@ -55,6 +55,7 @@ class IdleBinding:
 
 class IdleObserver:
     engine: str
+    native_commands: frozenset[str] = frozenset()
 
     def __init__(self):
         self.unknown_view_until = 0
@@ -71,7 +72,7 @@ class IdleObserver:
             # list of cached cursors says nothing about which tab is on screen.
             self.unknown_view_until = monotonic() + _VIEW_SECONDS
             return
-        if not view and cmd.type not in _ACTIVITY_COMMANDS:
+        if not view and cmd.type not in _ACTIVITY_COMMANDS and cmd.type not in self.native_commands:
             return
         # Sampling must not change alias LRU order or the command target.
         alias = machine._session_aliases.get(sid)

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cc_remote.protocol import Query, SwitchSession
+from cc_remote.protocol import ActDshGoal, ActDshSubagent, DshGoal, Query, SwitchSession
 from cc_remote.wrapper.dsh_runtime import DshHandle
 from tests.test_dsh_mutations import create_command, prepared
 from tests.test_multisession import _mk_ctx
@@ -18,6 +18,77 @@ def resident(machine, engine, key="resident"):
     ctx.sdk.disconnect = AsyncMock()
     machine.sessions[key] = ctx
     return ctx
+
+
+@pytest.mark.asyncio
+async def test_dsh_observes_existing_subscriptions_without_opening_an_agent():
+    machine, _, runtime, client = prepared()
+    observer = machine._dsh_idle
+    ctx = resident(machine, "dsh", "dsh@parent")
+    handle = ctx.sdk
+    assert (await observer.sample(machine))["blocked"] == {"disconnected": 1}
+    handle.connected = True
+    handle.ready.set()
+    handle.watch = asyncio.current_task()
+    handle.admitted.add("previously-sent")
+    assert (await observer.sample(machine))["observing"] == {"subscription": 1}
+    ctx.idle_clock.since -= 3601
+    assert (await observer.sample(machine))["candidates"]["balanced"] == {"subscription": 1}
+    handle.projection.cursor += 1
+    assert (await observer.sample(machine))["candidates"]["low_memory"] == {}
+    observer.observe_command(machine, ActDshGoal(
+        sid=ctx.key, action="create", objective="test", cmd_id="goal"))
+    assert ctx.idle_clock.since is None
+    child = resident(machine, "dsh", "dsh@child")
+    child.idle_clock.since = ctx.idle_clock.since = 1
+    observer.observe_command(machine, ActDshSubagent(
+        sid=ctx.key, target_sid=child.key, action="stop", cmd_id="subagent"))
+    assert child.idle_clock.since is ctx.idle_clock.since is None
+    machine._session_presentation.mark_completion("dsh", ctx.key, "turn")
+    assert (await observer.sample(machine))["blocked"] == {"unread": 1, "disconnected": 1}
+    assert client.calls == []
+    handle.disconnect.assert_not_awaited()
+    machine.sessions.clear()
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["goal", "terminal", "watch", "export", "plan", "activation", "download"])
+async def test_dsh_busy_resources_belong_only_to_the_target_session(reason):
+    machine, _, runtime, _ = prepared()
+    ctx = resident(machine, "dsh", "dsh@protected")
+    other = resident(machine, "dsh", "dsh@other")
+    features = runtime.features
+    if reason == "goal":
+        ctx.sdk.state.goal = DshGoal(
+            id="g", revision=1, objective="task", phase="active", rounds=1, max_rounds=5)
+    elif reason == "terminal":
+        features.terminals.attachments["term"] = SimpleNamespace(sid=ctx.key)
+    elif reason == "watch":
+        features.watch.tasks[("client", ctx.key, "lease")] = asyncio.current_task()
+    elif reason == "export":
+        features.inflight["transfer"] = ctx.key, "client", asyncio.current_task()
+    elif reason == "download":
+        features.exports["file"] = (ctx.key, "client", "cached.zip", 1000, 1)
+        assert machine._session_can_evict(ctx.key, ctx)
+        features.downloading.add("file")
+        reason = "export"
+    elif reason == "activation":
+        ctx.sdk.goal_activation = {"id": "g", "revision": 1, "activation": "armed"}
+        reason = "goal"
+    else:
+        ctx.sdk.state.plan_pending = True
+    assert not machine._session_can_evict(ctx.key, ctx)
+    assert machine._session_can_evict(other.key, other)
+    sample = await machine._dsh_idle.sample(machine)
+    assert sample["observe_only"] and sample["blocked"] == {reason: 1, "disconnected": 1}
+    features.terminals.attachments.clear()
+    features.watch.tasks.clear()
+    features.inflight.clear()
+    features.downloading.clear()
+    features.exports.clear()
+    machine.sessions.clear()
+    await runtime.close()
 
 
 @pytest.mark.asyncio

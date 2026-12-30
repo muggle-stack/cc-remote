@@ -938,7 +938,7 @@ class DshRuntime:
 
     async def handle_switch_session(self, cmd):
         ctx = await self.ctx(cmd.session_id)
-        self.machine.focused_sid = ctx.key
+        self.machine._focus_session(ctx)
         await self.machine.transport.send(SessionFocus(
             session_id=ctx.key, cwd=ctx.cwd, to=getattr(cmd, "client_id", None)))
         # Discovery is needed before the first prompt, including after a
@@ -991,7 +991,7 @@ class DshRuntime:
         return tuple(frame for frame in (focus, reply) if frame is not None)
 
     async def created_focus(self, ctx, cmd):
-        self.machine.focused_sid = ctx.key
+        self.machine._focus_session(ctx)
         focus = SessionFocus(session_id=ctx.key, cwd=ctx.cwd,
                              request_id=cmd.request_id, to=cmd.client_id)
         await self.machine.transport.send(focus)
@@ -1691,6 +1691,7 @@ class DshRuntime:
                     "maxMessages": 16, "assistantStream": True}}):
                     kind = frame.get("type")
                     if kind == "snapshot":
+                        ctx.idle_clock.reset()
                         generation = self.client.generation if self.desktop_shared else None
                         snapshot = await self.client.history_snapshot(ctx.key, through_seq=frame["cursor"], max_messages=100)
                         projection, _ = self._project(self.sidechats.filter_snapshot(ctx.key, snapshot))
