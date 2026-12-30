@@ -162,6 +162,52 @@ async def test_native_archive_only_counts_public_process(tmp_path, tool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timed", [False, True])
+async def test_steer_clocks_match_across_live_page_detail_and_archive(tmp_path, timed):
+    rollout = tmp_path / "session.jsonl"
+    rollout.write_bytes(b"{}\n")
+    items = [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "Start"}]},
+        {"id": "user-b", "type": "userMessage", "content": [{"type": "text", "text": "Continue"}]},
+        {"id": "command", "type": "commandExecution", "command": "pwd", "status": "completed",
+         "cwd": "/project", "exitCode": 0, "aggregatedOutput": "/project"},
+        {"id": "answer-b", "type": "agentMessage", "phase": "final_answer", "text": "Done"},
+    ]
+    _write_native_history(rollout, items)
+    if timed:
+        with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as conn, conn:
+            conn.execute("ALTER TABLE thread_items ADD COLUMN created_at_ms INTEGER")
+            conn.execute("ALTER TABLE thread_items ADD COLUMN started_at_ms INTEGER")
+            conn.execute("UPDATE thread_items SET created_at_ms=104125 WHERE item_id='user-b'")
+            conn.execute("UPDATE thread_items SET started_at_ms=106375 WHERE item_id='command'")
+            conn.execute("INSERT INTO thread_items VALUES "
+                         "('other', 'task', 'user-b', 1, 'userMessage', '{}', 107999, NULL)")
+
+    async def rpc(method, params, cwd=None):
+        if method == "thread/items/list":
+            return {"data": [
+                {"turnId": "task", "item": item, "startedAtMs": stamp}
+                for item, stamp in zip(items, [100000, 104125, 106375, 107000])
+            ], "nextCursor": None}
+        return {"data": [{"id": "task", "items": items, "itemsView": params["itemsView"],
+                          "status": "inProgress", "startedAt": 100}], "nextCursor": None}
+
+    reader = CodexOfficialHistory(1024, rpc=rpc, timing_source=lambda sid: (tmp_path, "native"))
+    page = await reader.summary_page("wire", before=None, limit=1,
+                                     active_turn_ids={"task"}, include_live_detail=True)
+    first, second = page.turns
+    assert first["ts"] == 100000 and first["done"] and not second["done"]
+    assert second.get("ts") == (104125 if timed else None)
+    tool = next(b for b in second["blocks"] if b["kind"] == "tool")
+    assert tool.get("activityTs") == (106375 if timed else None)
+    detail = await reader.turn_events("wire", "user-b")
+    assert detail[0]["ts"] == 104.125
+    assert next(e["ts"] for e in detail if e["type"] == "tool_use") == 106.375
+    _, archived = await reader.navigation_archive("wire", "native", tmp_path, str(rollout))
+    assert archived.ts == second.get("ts")
+
+
+@pytest.mark.asyncio
 async def test_codex_unopened_questions_survive_archive_cache_and_steer(tmp_path):
     rollout = tmp_path / "session.jsonl"
     rollout.write_bytes(b"{}\n")

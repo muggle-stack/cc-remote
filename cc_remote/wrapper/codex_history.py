@@ -28,12 +28,12 @@ from cc_remote.wrapper.codex_delegation import (
 
 from cc_remote.attachments import MAX_SINGLE_ATTACHMENT_BYTES
 from cc_remote.media_upload import original_chat_images, split_chat_media_prompt
-from cc_remote.protocol import History, NavigationTurn, TurnEnd, TurnResult, UserMsg
+from cc_remote.protocol import MAX_SAFE_WIRE_INTEGER, History, NavigationTurn, TurnEnd, TurnResult, UserMsg
 from cc_remote.wrapper.claude_compaction import compact_completion_events
 from cc_remote.wrapper.codex_history_prefetch import CodexHistoryPrefetch
 from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from cc_remote.wrapper.codex_navigation import (
-    CodexArchiveLocation, ReadNavigationItem, read_codex_navigation,
+    CodexArchiveLocation, ReadNavigationItem, read_codex_item_starts, read_codex_navigation,
 )
 from cc_remote.wrapper.codex_rpc import (
     CodexRpcRejected,
@@ -90,8 +90,8 @@ _MAX_TERMINAL_REFRESH_FALLBACKS = 64
 _NAVIGATION_IMAGE_ITEM_BYTES = (MAX_SINGLE_ATTACHMENT_BYTES + 2) // 3 * 4 + 512 * 1024
 # Match the browser's ordinary older-page request, without changing wire pages.
 _READ_AHEAD_TURNS = 12
-# Rebuild navigation that predates receipt ownership across native restarts.
-CODEX_NAVIGATION_CACHE_KIND = "navigation-v6"
+# Rebuild navigation that dated every steer at the native task's start.
+CODEX_NAVIGATION_CACHE_KIND = "navigation-v7"
 CODEX_HEAD_CACHE_KIND = "history-head-v2"
 _MAX_NAVIGATION_CACHE_JSON = 48 * 1024 * 1024
 
@@ -414,7 +414,9 @@ def _translate_segment(
     native_turn_id = _wire_id(turn["id"], "turn")
     started = turn.get("startedAt")
     completed = turn.get("completedAt")
-    started_ts = float(started) if isinstance(started, int) else None
+    # A native turn may contain several prompts. Its start is evidence only
+    # for the first segment. Omit unknown later times to preserve live clocks.
+    started_ts = float(started) if segment_index == 0 and isinstance(started, int) else None
     completed_ts = float(completed) if isinstance(completed, int) else None
     translator = CodexStreamTranslator(tool_result_max)
     if turn.get("_task_origin") in ("callback", "in_turn"):
@@ -456,11 +458,17 @@ def _translate_segment(
             if image is None:
                 continue
             item = image
+        item_ts = started_ts
+        stamp = item.get("startedAtMs")
+        if (segment_count > 1 and type(stamp) is int and 0 <= stamp <= MAX_SAFE_WIRE_INTEGER
+                and (started is None or stamp // 1000 >= started)
+                and (completed is None or stamp // 1000 <= completed)):
+            item_ts = stamp / 1000
         if item.get("type") == "userMessage":
-            event = _user_message(item, ts=started_ts)
+            event = _user_message(item, ts=item_ts)
             translator.task_origin = "in_turn"
             translator.manual_compact = event.prompt == "/compact"
-            events.append(serialized(event, started_ts))
+            events.append(serialized(event, item_ts))
             continue
         if (
             item.get("type") == "agentMessage"
@@ -483,7 +491,7 @@ def _translate_segment(
                 "completedAtMs": item.get("_compact_end"),
             },
         })
-        events.extend(serialized(event, started_ts) for event in translated)
+        events.extend(serialized(event, item_ts) for event in translated)
 
     final_segment = segment_index == segment_count - 1
     status = turn["status"]
@@ -523,6 +531,22 @@ def _translate_segment(
         events.append(serialized(terminal, None))
 
     return events
+
+
+def _apply_steer_clocks(row: dict, events: list[dict]) -> None:
+    # The generic materializer falls back to the first dated event. A command
+    # or the terminal of the enclosing task cannot date an undated prompt.
+    if events and events[0]["type"] == "user_msg" and events[0].get("ts") is None:
+        row.pop("ts", None)
+    # The compact live summary omits tool payloads. Keep the same group time
+    # as the corresponding detail item when the user expands the process.
+    if not any(block["kind"] == "tool" for block in row["blocks"]):
+        return
+    starts = {event["tool_use_id"]: round(event["ts"] * 1000)
+              for event in events if event["type"] == "tool_use" and event.get("ts") is not None}
+    for block in row["blocks"]:
+        if block["kind"] == "tool" and block["tool_use_id"] in starts:
+            block["activityTs"] = starts[block["tool_use_id"]]
 
 
 def _translate_turn(
@@ -602,11 +626,13 @@ class CodexOfficialHistory:
         rpc: _Rpc = codex_rpc,
         recover_user: _RecoverUser | None = None,
         recover_users: _RecoverUsers | None = None,
+        timing_source: Callable[[str], tuple[Path, str]] | None = None,
     ) -> None:
         self.tool_result_max = tool_result_max
         self._rpc = rpc
         self._recover_user = recover_user
         self._recover_users = recover_users
+        self._timing_source = timing_source
         self._before_cursors: OrderedDict[
             tuple[str, str], str | None
         ] = OrderedDict()
@@ -754,6 +780,8 @@ class CodexOfficialHistory:
                 if len(projected) != 1:
                     raise CodexHistoryInvalidResponse("invalid archived Codex segment")
                 row = projected[0]
+                if len(segments) > 1:
+                    _apply_steer_clocks(row, segment)
                 has_summary = any(item["type"] == "reasoning" for item in items)
                 if (turn["has_process"] or has_summary) and row["processDetailState"] == "none":
                     row["processDetailState"] = "present"
@@ -1407,6 +1435,7 @@ class CodexOfficialHistory:
                 turn["items"],
             )
             projected_rows.append(turn)
+            turn = await self._with_steer_times(thread_id, turn)
             segments = _translate_turn(
                 thread_id, turn, tool_result_max=self.tool_result_max)
             automatic_prefix = len(segments) > 1 and not any(
@@ -1529,6 +1558,8 @@ class CodexOfficialHistory:
             process_detail_exact,
         ) in zip(turns, ordered):
             visible_id = turn["id"]
+            if locator.segment_count > 1:
+                _apply_steer_clocks(turn, segment_events)
             if (
                 locator.native_turn_id in active_turn_ids
                 and locator.segment_index == locator.segment_count - 1
@@ -1550,10 +1581,8 @@ class CodexOfficialHistory:
                 and isinstance(process_done, int)
                 and process_done - process_started < MIN_PROCESS_DURATION_MS
             ):
-                # Full native items inherit the turn-level second timestamp,
-                # so parsing several real process items can otherwise invent a
-                # misleading 0s interval. Presence remains exact; timing waits
-                # for a source-backed witness with distinct event timestamps.
+                # Several native items may only have turn-level precision.
+                # Don't invent a 0s interval when their times coincide.
                 turn.pop("processStartedTs", None)
                 turn.pop("processDoneTs", None)
             self._remember(
@@ -1682,6 +1711,25 @@ class CodexOfficialHistory:
                 "Codex item projection omits source-proven user segments")
         return turn
 
+    async def _with_steer_times(self, thread_id: str, turn: dict) -> dict:
+        # Full turn RPCs omit the per-item envelope returned by items/list.
+        # Only look up missing clocks for turns that actually split in the UI.
+        if self._timing_source is None or len(_segments(turn["items"])) < 2:
+            return turn
+        missing = [item["id"] for item in turn["items"] if item.get("startedAtMs") is None]
+        if not missing:
+            return turn
+        home, native = self._timing_source(thread_id)
+        times = await asyncio.to_thread(
+            read_codex_item_starts, home, native, turn["id"], missing[-_MAX_DETAIL_ITEMS:])
+        if not times:
+            return turn
+        return {**turn, "items": [
+            {**item, "startedAtMs": times[item["id"], item["type"]]}
+            if (item["id"], item["type"]) in times else item
+            for item in turn["items"]
+        ]}
+
     async def _items_for_turn(
         self,
         thread_id: str,
@@ -1728,6 +1776,8 @@ class CodexOfficialHistory:
                     "items": [item],
                 }, expected_view="full")
                 normalized_item = checked["items"][0]
+                if type(row.get("startedAtMs")) is int:
+                    normalized_item = {**normalized_item, "startedAtMs": row["startedAtMs"]}
                 if normalized_item["type"] == "contextCompaction":
                     normalized_item = {**normalized_item, "_compact_start": row.get("startedAtMs"),
                                        "_compact_end": row.get("completedAtMs")}
@@ -1889,6 +1939,7 @@ class CodexOfficialHistory:
                 turn["items"] = [
                     _automatic_user_item(locator.native_turn_id, automatic), *turn["items"],
                 ]
+        turn = await self._with_steer_times(thread_id, turn)
         segments = _translate_turn(
             thread_id, turn, tool_result_max=self.tool_result_max)
         selected = None

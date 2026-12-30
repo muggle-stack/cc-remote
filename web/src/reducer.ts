@@ -1024,6 +1024,20 @@ function findTurnByEngineId(turns: Turn[], id: string | null | undefined): Turn 
       && block.turn_id === id));
 }
 
+function findExplicitToolOwner(
+  turns: Turn[], task: string | null | undefined, toolId: string,
+): Turn | undefined {
+  const head = findTurnByEngineId(turns, task);
+  if (!task || !head || head.done || head.forkPointId !== task) return head;
+  // A native Codex task may span several visible user prompts. A late
+  // update for a unique older tool stays there even when it names the task.
+  const owns = (turn: Turn) => mutableTurnBlocks(turn).some(
+    block => block.kind === "tool" && block.tool_use_id === toolId);
+  if (owns(head)) return head;
+  const older = turns.filter(turn => turn.done && turn.forkPointId === task && owns(turn));
+  return older.length === 1 ? older[0] : head;
+}
+
 function findMessageEventOwner(
   turns: Turn[], messageId: string, turnId: string | null | undefined,
 ): Turn | undefined {
@@ -1407,7 +1421,12 @@ function recoverCodexSteeredHistoryOwner(
   const binding = pending?.generation === runtimeOrderingGeneration(runtime)
     ? pending : null;
   if (!owner || !newestId
-      || seq < Math.max(owner.seq, runtime.historyLiveSeq, binding?.seq ?? 0)) return null;
+      || seq < Math.max(runtime.historyLiveSeq, binding?.seq ?? 0)) return null;
+  // A tool can advance the provisional owner's sequence by consuming the
+  // old binding. Only that still-bound predecessor may be corrected below.
+  // A newer explicit steer clears the binding and always wins.
+  if (owner.seq > seq && (!binding || owner.seq !== runtime.lastNarrativeSeq
+      || owner.seq === runtime.lastLifecycleSeq)) return null;
   const predecessors = sourceTurns.filter(turn =>
     turnHasIdentityAlias(turn, owner.turnId));
   const heads = sourceTurns.filter(turn => turnHasIdentityAlias(turn, newestId));
@@ -1429,7 +1448,7 @@ function recoverCodexSteeredHistoryOwner(
         && turnHasExactNativeTerminalId(turn, task))) return null;
   const resolved = turns.filter(turn => turnHasIdentityAlias(turn, newestId));
   return resolved.length === 1 && !resolved[0].done
-    ? { turnId: resolved[0].id, seq } : null;
+    ? { turnId: resolved[0].id, seq: Math.max(seq, owner.seq) } : null;
 }
 
 function remapTurnProvenanceIds(
@@ -2298,6 +2317,13 @@ function findAuthoritativeActiveHistoryHead(
     !turn.done
     && turnHasIdentityAlias(turn, runtime.historyNewestId));
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+// Updates to a closed segment still carry content, but must not move the
+// running indicator back from the accepted supplemental prompt.
+function isDetachedUpdate(runtime: SessionRuntime, turn: Turn, background?: boolean | null): boolean {
+  return turn.done && (background === true
+    || (!!runtime.liveOwner && !turnHasIdentityAlias(turn, runtime.liveOwner.turnId)));
 }
 
 function markTurnAsLive(
@@ -4730,10 +4756,9 @@ function reduceEvent(
         && base.lastLifecycleSeq > e.live_seq);
       const runningGeneration = preControlBase.controlGeneration
         ?? preControlBase.historyGeneration;
-      const currentRunningHistory = e.in_progress === true
-        && e.live_seq != null
-        && !racedTurnEvent
+      const runningPage = e.in_progress === true && e.live_seq != null
         && (runningGeneration == null || e.generation === runningGeneration);
+      const currentRunningHistory = runningPage && !racedTurnEvent;
       const preserveProjectionOpenPlans = racedTurnEvent
         || e.in_progress === true
         || (e.in_progress == null && base.state !== "idle");
@@ -5049,12 +5074,18 @@ function reduceEvent(
           );
           boundHistoryOwner = bindingRuntime.liveOwner;
         }
-        if (!boundHistoryOwner && !compactBridgeOwner
-            && isCodexHistory && runningGeneration != null
-            && !e.error && !e.reset && !e.external && !base.external) {
-          boundHistoryOwner = recoverCodexSteeredHistoryOwner(
-            base, built.turns, turns, e.newest_id, e.live_seq);
-        }
+      }
+      // A switch-session running echo or a tool update can overtake the
+      // summary without superseding its exact same-task steer boundary.
+      // Repair only ownership. Never reopen a row or roll back lifecycle
+      // from a raced page. The helper fences newer owners and bindings.
+      if (!boundHistoryOwner && !compactBridgeOwner && isCodexHistory
+          && runningPage && e.live_seq != null && runningGeneration != null
+          && (!racedTurnEvent || (base.state === "running" && !base.replaying
+            && !base.mirroredRunning && liveDetailScopeMatches))
+          && !e.error && !e.reset && !e.external && !base.external) {
+        boundHistoryOwner = recoverCodexSteeredHistoryOwner(
+          base, built.turns, turns, e.newest_id, e.live_seq);
       }
       // A later canonical terminal is sufficient to settle a shell which an
       // earlier running History reopened across a compact boundary. Do not
@@ -6976,8 +7007,7 @@ function reduceEvent(
         // An explicit owner outside the materialized page must never fall
         // through to a newer live tail. Canonical History will restore it.
         if (!t) { rt.turns = turns; return; }
-        const detachedBackground = t.done && (e.background === true
-          || (!!rt.liveOwner && !turnHasIdentityAlias(t, rt.liveOwner.turnId)));
+        const detachedBackground = isDetachedUpdate(rt, t, e.background);
         if (!detachedBackground) {
           markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
         }
@@ -7018,8 +7048,7 @@ function reduceEvent(
               rt, turns, e.message_id, eventTimestampMs(e.ts), e.seq)
           : undefined);
         if (!t) { rt.turns = turns; return; }
-        const detachedBackground = t.done && (e.background === true
-          || (!!rt.liveOwner && !turnHasIdentityAlias(t, rt.liveOwner.turnId)));
+        const detachedBackground = isDetachedUpdate(rt, t, e.background);
         if (!detachedBackground) {
           markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
         }
@@ -7070,7 +7099,7 @@ function reduceEvent(
     case "tool_use":
       return patch(state, e.sid, (rt) => {
         const turns = cloneTurns(rt.turns);
-        const explicit = findTurnByEngineId(turns, e.turn_id);
+        const explicit = findExplicitToolOwner(turns, e.turn_id, e.tool_use_id);
         const t = explicit ?? (!e.turn_id
           ? findTurnOwningItem(turns, e.tool_use_id)
             ?? findTurnOwningMessage(turns, e.message_id)
@@ -7079,7 +7108,7 @@ function reduceEvent(
               rt, turns, e.message_id, eventTimestampMs(e.ts), e.seq)
           : undefined);
         if (!t) { rt.turns = turns; return; }
-        const detachedBackground = e.background === true && t.done;
+        const detachedBackground = isDetachedUpdate(rt, t, e.background);
         if (!detachedBackground) {
           markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
         }
@@ -7119,7 +7148,7 @@ function reduceEvent(
     case "tool_delta":
       return patch(state, e.sid, (rt) => {
         const turns = cloneTurns(rt.turns);
-        const explicit = findTurnByEngineId(turns, e.turn_id);
+        const explicit = findExplicitToolOwner(turns, e.turn_id, e.tool_use_id);
         const candidates = e.turn_id ? [explicit] : turns;
         for (const t of candidates) {
           if (!t) continue;
@@ -7127,7 +7156,7 @@ function reduceEvent(
             && b.tool_use_id === e.tool_use_id) as ToolBlock | undefined;
           if (!block) continue;
           if (e.background === true) block.background = true;
-          const detachedBackground = t.done && (e.background === true || e.sid?.startsWith("agy@"));
+          const detachedBackground = isDetachedUpdate(rt, t, e.background || e.sid?.startsWith("agy@"));
           if (!detachedBackground) {
             markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
           }
@@ -7151,14 +7180,14 @@ function reduceEvent(
     case "tool_result":
       return patch(state, e.sid, (rt) => {
         const turns = cloneTurns(rt.turns);
-        const explicit = findTurnByEngineId(turns, e.turn_id);
+        const explicit = findExplicitToolOwner(turns, e.turn_id, e.tool_use_id);
         const candidates = e.turn_id ? [explicit] : turns;
         for (const t of candidates) {
           if (!t) continue;
           const b = mutableTurnBlocks(t).find((b) => b.kind === "tool"
             && b.tool_use_id === e.tool_use_id) as ToolBlock | undefined;
           if (b) {
-            const detachedBackground = t.done && (e.background === true || e.sid?.startsWith("agy@"));
+            const detachedBackground = isDetachedUpdate(rt, t, e.background || e.sid?.startsWith("agy@"));
             if (!detachedBackground) {
               markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
             }
@@ -7195,8 +7224,7 @@ function reduceEvent(
           const b = mutableTurnBlocks(t).find((b) => b.kind === "text"
             && matchesTextMessage(b, e.message_id)) as TextBlock | undefined;
           if (b) {
-            const detachedBackground = t.done && (e.background === true
-              || (!!rt.liveOwner && !turnHasIdentityAlias(t, rt.liveOwner.turnId)));
+            const detachedBackground = isDetachedUpdate(rt, t, e.background);
             if (!detachedBackground) {
               markTurnAsLive(rt, t.id, boundCompletedTurns, e.seq);
             }
