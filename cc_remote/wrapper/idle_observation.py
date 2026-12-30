@@ -30,11 +30,13 @@ class IdleClock:
 
     viewed_until: float = 0
     since: float | None = None
+    verified_at: float | None = None
     generation: int = 0
     binding: IdleBinding | None = None
 
     def reset(self) -> None:
         self.since = None
+        self.verified_at = None
         self.generation += 1
 
     def renew_view(self) -> None:
@@ -81,6 +83,9 @@ class IdleObserver:
                 ctx.idle_clock.reset()
 
     def _binding(self, machine, sid, ctx, now) -> IdleBinding | str:
+        return self.common_blocker(machine, sid, ctx, now) or self.binding(machine, sid, ctx, now)
+
+    def common_blocker(self, machine, sid, ctx, now) -> str | None:
         if ctx.btw or ctx.space != "code":
             return "other_owner"
         if not ctx.session_id or sid.startswith("tmp-") or ctx.key != sid or not ctx.cwd:
@@ -97,7 +102,15 @@ class IdleObserver:
             return "active"
         if self.unknown_view_until > now:
             return "unknown_view"
-        return self.binding(machine, sid, ctx, now)
+        return None
+
+    def observed_for(self, clock: IdleClock, seconds: int | None) -> bool:
+        # Only a completed sampling interval counts. A delayed worker must
+        # never turn yesterday's last successful sample into a fresh decision.
+        return bool(seconds and self.last_sample is not None and clock.since is not None
+                    and clock.verified_at == self.last_sample
+                    and 0 <= monotonic() - self.last_sample <= _MAX_SAMPLE_GAP
+                    and self.last_sample - clock.since >= seconds)
 
     def binding(self, machine, sid, ctx, now) -> IdleBinding | str:
         raise NotImplementedError
@@ -115,6 +128,7 @@ class IdleObserver:
             if ctx.engine != self.engine:
                 continue
             clock = ctx.idle_clock
+            clock.verified_at = None
             binding = self._binding(machine, sid, ctx, now)
             if isinstance(binding, str):
                 clock.reset()
@@ -150,6 +164,7 @@ class IdleObserver:
                 continue
             if clock.since is None:
                 clock.since = now
+            clock.verified_at = now
             observing[binding.kind] += 1
             for name, counts in windows.items():
                 if now - clock.since >= RESOURCE_PROFILES[name].observe_idle_seconds:

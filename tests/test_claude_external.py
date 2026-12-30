@@ -1797,6 +1797,27 @@ def test_injected_system_prompt_keeps_its_native_process_provenance(entrypoint, 
     assert owned == (("injected",) if expected == "sdk" else ())
 
 
+def test_idle_checkpoint_metadata_requires_the_same_native_session_and_no_other_writes():
+    prompt = b'{"type":"last-prompt","lastPrompt":"hello","leafUuid":"leaf","sessionId":"s"}\n'
+    mode = b'{"type":"mode","mode":"normal","sessionId":"s"}\n'
+    latch = b'{"type":"atis-latch","atis":"","sessionId":"s"}\n'
+    data = prompt + mode + latch + b'{"type":"cost-state","sessionId":"s"}\n'
+    assert classify_claude_growth(data) == ("unknown", ())
+    assert classify_claude_growth(data, idle_checkpoint_sid="s") == ("metadata", ())
+    assert classify_claude_growth(data, idle_checkpoint_sid="other") == ("unknown", ())
+    for other in (
+        mode + latch, data[:-1], data.replace(b'normal', b'plan'),
+        data.replace(b'"atis":""', b'"atis":"custom"'),
+        data.replace(b'"mode":"normal"', b'"mode":"normal","message":"new"'),
+        data.replace(b'"lastPrompt":', b'"rewound":true,"lastPrompt":'),
+        data + b'{"type":"user","sessionId":"s"}\n',
+    ):
+        assert classify_claude_growth(other, idle_checkpoint_sid="s") == ("unknown", ())
+    assert classify_claude_growth(
+        data + b'{"type":"user","entrypoint":"cli"}\n', idle_checkpoint_sid="s",
+    ) == ("external", ())
+
+
 def test_claude_growth_classifier_treats_atis_latch_as_neutral_metadata():
     assistant_id = "11111111-1111-4111-8111-111111111111"
     origin, owned = classify_claude_growth(

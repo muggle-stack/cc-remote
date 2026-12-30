@@ -3393,7 +3393,8 @@ def test_status_failure_keeps_request_correlation(monkeypatch):
         ctx.state = "idle"
         machine.sessions[ctx.key] = ctx
 
-        async def generation_ready(_ctx, *, reason):
+        async def generation_ready(_ctx, *, reason, passive):
+            assert passive
             return True
 
         monkeypatch.setattr(
@@ -3440,7 +3441,8 @@ def test_idle_status_is_emitted_after_running_generation_read(monkeypatch):
         ctx.state = "running"
         machine.sessions[ctx.key] = ctx
 
-        async def generation_ready(_ctx, *, reason):
+        async def generation_ready(_ctx, *, reason, passive):
+            assert passive
             return True
 
         monkeypatch.setattr(

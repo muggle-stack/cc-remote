@@ -1892,10 +1892,21 @@ class CodexHandle:
     @property
     def idle_observation_blocker(self) -> str | None:
         """Inspect only this proxy's memory. Never launch or poll an app-server."""
-        if (not self.using_daemon_proxy or self._reader is None or self._reader.done()
+        if (not self._daemon_proxy_established or not self.using_daemon_proxy
+                or self._reader is None or self._reader.done()
                 or self._daemon_process_identity is None or self._ephemeral_thread_id
                 or self._control_only_connection):
             return "proxy_unconfirmed"
+        if reason := self.idle_operation_blocker:
+            return reason
+        status = self.last_thread_status
+        if status is None:
+            return None if self._initial_idle else "proxy_unconfirmed"
+        return None if status.get("type") == "idle" else "native_active"
+
+    @property
+    def idle_operation_blocker(self) -> str | None:
+        """Local work that also bars replacing an unsubscribed proxy."""
         if self._pending_server_request_ids or self._server_request_tasks:
             return "question"
         if self.last_goal is not None and self.last_goal.get("status") != "complete":
@@ -1905,13 +1916,10 @@ class CodexHandle:
                 or self._turn_q is not None or self._review_active
                 or self._managed_compaction_continuation or self._manual_compact_request):
             return "native_active"
-        if (self._pending or self._pending_response_boundaries
+        if (self._pending or self._pending_response_boundaries or self._send_lock.locked()
                 or self._thread_settings_lock.locked() or self._http_provider_repair_tasks):
             return "operation"
-        status = self.last_thread_status
-        if status is None:
-            return None if self._initial_idle else "proxy_unconfirmed"
-        return None if status.get("type") == "idle" else "native_active"
+        return None
 
     @property
     def daemon_process_generation_current(self) -> bool:
@@ -4711,6 +4719,53 @@ class CodexHandle:
         if generation != self._generation or not self.using_daemon_proxy:
             raise RuntimeError("Codex daemon connection changed during activity read")
         return state, latest
+
+    async def unsubscribe_idle_thread(self, thread_id: str) -> bool:
+        """Drop only this client's subscription. Keep the proxy for status reads."""
+        if (self.thread_id != thread_id or not self.shared_daemon_affinity
+                or not self.daemon_process_generation_current or self.idle_observation_blocker):
+            return False
+        generation = self._generation
+        self._invalidate_direct_input()
+        result = await self._request("thread/unsubscribe", {"threadId": thread_id})
+        return (self._generation == generation and self.thread_id == thread_id
+                and self.daemon_process_generation_current and isinstance(result, dict)
+                and result.get("status") == "unsubscribed")
+
+    async def resume_idle_thread(
+        self, thread_id: str, cwd: str, *, verify: Callable[[], Awaitable[bool]],
+    ) -> bool:
+        """Own the replacement proxy until its native bind and resident both check out."""
+        if (not self.shared_daemon_affinity or not self._daemon_proxy_established
+                or self.thread_id != thread_id or self.idle_operation_blocker):
+            return False
+        previous, generation = self.proc, self._generation
+        accepted = False
+        try:
+            try:
+                await self.force_reconnect(thread_id, cwd, reason="resume idle Codex subscription")
+            finally:
+                # A cancellation can arrive after spawning but before returning.
+                proxy, opened = self.proc, self._generation
+            # _initial_idle requires an exact id and status in the bind response.
+            # A later status notification alone cannot prove this subscription.
+            accepted = bool(
+                proxy is not None and opened != generation and self._initial_idle
+                and self.thread_id == thread_id and not self.idle_observation_blocker
+                and self.daemon_process_generation_current and await verify()
+                and self.proc is proxy and self._generation == opened and self.thread_id == thread_id
+                and self.daemon_process_generation_current and not self.idle_observation_blocker
+            )
+            return accepted
+        finally:
+            # Never disconnect a pre-existing proxy or a successor that won
+            # while the Wrapper was checking the resident and its ownership.
+            if (not accepted and proxy is not None and proxy is not previous
+                    and self.proc is proxy and self._generation == opened):
+                try:
+                    await self.disconnect()
+                except Exception as exc:
+                    log.warning("idle Codex proxy cleanup failed", error_type=type(exc).__name__)
 
     async def list_thread_delete_candidates(
         self,
