@@ -1,14 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 
-/** The drop location owns the files, independently of keyboard/session focus. */
+/** Main owns drops outside side chats. A visible side chat identifies its own
+ * panel by its composer, independent of keyboard focus. Retained panels pass null. */
 export function useAttachmentDrop(
-  surface: "main" | "btw", disabled: boolean,
+  surface: "main" | RefObject<HTMLElement | null> | null, disabled: boolean,
   onFiles: (files: FileList) => void,
 ): boolean {
   const latest = useRef({ disabled, onFiles });
-  latest.current = { disabled, onFiles };
+  useLayoutEffect(() => { latest.current = { disabled, onFiles }; }, [disabled, onFiles]);
   const [over, setOver] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (surface === null) {
+      setOver(false);
+      return;
+    }
     const clear = () => setOver(false);
     const drag = (event: DragEvent) => {
       if (event.type === "dragleave" || event.type === "dragend") {
@@ -18,9 +23,11 @@ export function useAttachmentDrop(
       if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
       // Locked panes also suppress the browser's navigation to a dropped file.
       event.preventDefault();
-      const side = event.target instanceof Element
-        && !!event.target.closest('[data-attachment-target="btw"]');
-      const active = surface === (side ? "btw" : "main") && !latest.current.disabled;
+      const target = event.target instanceof Element ? event.target
+        : event.target instanceof Node ? event.target.parentElement : null;
+      const panel = target?.closest('[data-attachment-target="btw"]');
+      const ownsDrop = surface === "main" ? !panel : panel?.contains(surface.current);
+      const active = !!ownsDrop && !latest.current.disabled;
       if (event.type === "drop") {
         clear();
         if (active && event.dataTransfer?.files.length) latest.current.onFiles(event.dataTransfer.files);

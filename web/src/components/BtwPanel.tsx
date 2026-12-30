@@ -381,7 +381,7 @@ export function BtwPanel(props: Props) {
       setImporting(false);
     }
   };
-  const dragOver = useAttachmentDrop("btw", composerDisabled || importing, onPickFiles);
+  const dragOver = useAttachmentDrop(visible ? taRef : null, composerDisabled || importing, onPickFiles);
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     if (composerDisabled) return;
     const clipboard = readClipboardImport(event.clipboardData, images.length + files.length);
