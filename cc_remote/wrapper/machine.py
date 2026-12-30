@@ -117,6 +117,9 @@ from cc_remote.wrapper.history_navigation import (
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
+from cc_remote.wrapper.resource_profiles import (
+    RESOURCE_PROFILE_COMMANDS, RESOURCE_PROFILES, ResourceBudget, read_budget, save_budget,
+)
 from cc_remote.wrapper.history_metrics import (
     HistoryReadProfile, history_profile, history_stage, history_timed,
 )
@@ -1978,6 +1981,10 @@ class _CodexHistoryProfiles:
     def page_native_ids(self, thread_id, turn_ids):
         return self._reader(thread_id).page_native_ids(thread_id, turn_ids)
 
+    def set_detail_limit(self, limit: int) -> None:
+        for reader in self._readers.values():
+            reader.set_detail_limit(limit)
+
     def prefetch_summary_page(self, thread_id: str, before: str) -> None:
         self._reader(thread_id).prefetch_summary_page(thread_id, before)
 
@@ -2127,7 +2134,9 @@ class WrapperMachine:
         **AUDIO_PREVIEW_MEDIA_TYPES,
         ".pdf": "application/pdf",
     }
+    _resource_budget = RESOURCE_PROFILES["performance"]
     SAFE_RETRY_COMMANDS = frozenset({
+        "get_resource_profile",
         "get_rewind_preview",
         "list_sessions", "get_history", "get_turn_detail", "get_agent_detail", "get_agent_settings",
         "get_history_image", "read_dsh",
@@ -2597,6 +2606,9 @@ class WrapperMachine:
             recover_users=self._recover_official_codex_users,
             archive_store=self._history_index,
         )
+        self._resource_path = Path(cfg.antigravity_owner_state_dir or cfg.state_dir) / "resource-profile.json"
+        self._resource_lock = asyncio.Lock()
+        self._apply_resource_budget(read_budget(self._resource_path))
         self._codex_detail_pages = CodexDetailPages()
         # In-memory at-most-once window for client retries. The outer and inner
         # OrderedDicts are both bounded; wrapper process restart intentionally
@@ -12572,6 +12584,11 @@ class WrapperMachine:
 
     async def _dispatch_incoming_command(self, cmd) -> None:
         """Admit commands without waiting for SDK I/O on the receive loop."""
+        if cmd.type in RESOURCE_PROFILE_COMMANDS:
+            # Keep reads and writes ordered across clients, independent of
+            # session focus changes and native engine startup.
+            await self._command_scheduler.submit(cmd, lane="resource")
+            return
         if cmd.type == "list_sessions":
             self._start_session_list_command(cmd)
             return
@@ -12853,7 +12870,7 @@ class WrapperMachine:
         cmd_id = getattr(cmd, "cmd_id", None)
         reliable = is_reliable_command(cmd) and client_id and cmd_id
         # The Wrapper owns quota reads even when a retained worker handles sessions.
-        if (reliable and cmd.type != "get_antigravity_quota"
+        if (reliable and cmd.type != "get_antigravity_quota" and cmd.type not in RESOURCE_PROFILE_COMMANDS
                 and self._gemini_controller and self._antigravity.targets(cmd)):
             await self._gemini_controller.process(cmd)
             return
@@ -12984,6 +13001,9 @@ class WrapperMachine:
             )
             await self._emit(ctx, error)
             return error
+        if cmd.type in RESOURCE_PROFILE_COMMANDS:
+            # Device requests have no implicit engine or focused session.
+            return await self._command_router.dispatch(cmd)
         if cmd.type == "get_antigravity_quota":
             return await self._antigravity.dispatch(cmd)
         if self._gemini_controller and self._antigravity.targets(cmd):
@@ -15774,10 +15794,54 @@ class WrapperMachine:
             if watch.get("mirror_retry") and self._watch.get(sid) is watch:
                 await self._mirror_or_defer(sid)
 
+    def _register_resident(self, key: str, ctx: SessionContext) -> None:
+        # A profile change may finish while a new native session is connecting.
+        ctx.buffer.set_target_bytes(self._resource_budget.replay_bytes(self.cfg.ring_max_bytes))
+        self.sessions[key] = ctx
+
+    def _apply_resource_budget(self, budget: ResourceBudget) -> None:
+        self._resource_budget = budget
+        for ctx in self.sessions.values():
+            ctx.buffer.set_target_bytes(budget.replay_bytes(self.cfg.ring_max_bytes))
+        self._codex_history.set_detail_limit(budget.codex_detail_bytes)
+
+    async def _handle_resource_profile(self, cmd):
+        from cc_remote.protocol import ResourceProfile
+
+        if not cmd.client_id:
+            return
+        async with self._resource_lock:
+            error = None
+            changed = False
+            if cmd.type == "set_resource_profile":
+                requested = RESOURCE_PROFILES[cmd.mode]
+                try:
+                    await asyncio.to_thread(save_budget, self._resource_path, requested)
+                except OSError as exc:
+                    log.warning("resource profile write failed", error_type=type(exc).__name__)
+                    error = "设备未能保存设置，请检查写入权限和可用空间。"
+                else:
+                    changed = requested != self._resource_budget
+                    self._apply_resource_budget(requested)
+            active = self._resource_budget
+            status = ResourceProfile(
+                mode=active.mode, replay_bytes=active.replay_bytes(self.cfg.ring_max_bytes),
+                detail_bytes=active.codex_detail_bytes, prefetch=active.prefetch)
+            reply = status.model_copy(update=dict(
+                request_id=cmd.request_id, to=cmd.client_id, route_id=cmd.route_id,
+                owner_id=cmd.owner_id, error=error))
+            await self.transport.send(reply)
+            if changed:
+                # Browser-independent, machine-scoped notification. Never replay a
+                # write receipt (or its request id) to another client.
+                await self.transport.send(status)
+            return reply
+
     def _resource_snapshot(self) -> dict:
         readers = getattr(self._codex_history, "_readers", {})
         dsh = getattr(self._dsh, "primary", self._dsh)
         return {
+            "resource_mode": self._resource_budget.mode,
             "commands": self._command_scheduler.snapshot(),
             "history": {
                 **self._history_scheduler.snapshot(),
@@ -18347,12 +18411,12 @@ class WrapperMachine:
             try:
                 # Yield to foreground/live messages before speculative work.
                 await asyncio.sleep(0.1)
-                if not self._history_scheduler.can_prefetch():
+                if not self._resource_budget.prefetch or not self._history_scheduler.can_prefetch():
                     return
                 if self._history_refresh_in_progress(sid) or self._history_revision(sid) != revision:
                     return
                 source = await self._history_page_source(sid, True)
-                if source is None or source.size < 32 * 1024 * 1024:
+                if not self._resource_budget.prefetch or source is None or source.size < 32 * 1024 * 1024:
                     return
                 await self._build_requested_history(
                     sid, before=history.oldest_id, limit=12, cwd=None,
@@ -18781,7 +18845,7 @@ class WrapperMachine:
 
     def _warm_codex_navigation(self, sid: str) -> None:
         store = self._history_index
-        if store is None:
+        if store is None or not self._resource_budget.prefetch:
             return
         revision = self._history_revision(sid)
 
@@ -18792,7 +18856,7 @@ class WrapperMachine:
             if (await asyncio.to_thread(store.has_codex_readout, sid, CODEX_NAVIGATION_CACHE_KIND)
                     and self._history_revision(sid) == revision
                     and not self._history_refresh_in_progress(sid)
-                    and self._history_scheduler.can_prefetch()):
+                    and self._resource_budget.prefetch and self._history_scheduler.can_prefetch()):
                 await self._codex_complete_navigation(sid)
 
         self._history_navigation.warm_native(sid, revision, prepare)
@@ -19092,7 +19156,8 @@ class WrapperMachine:
         history_ctx = self._ctx_by_sid(sid)
         codex_history = ((history_ctx is not None and history_ctx.engine == "codex")
                          or (self._watch.get(sid) or {}).get("engine") == "codex")
-        if (codex_history and hist.detail == "summary" and hist.authoritative is not False
+        if (self._resource_budget.prefetch and codex_history
+                and hist.detail == "summary" and hist.authoritative is not False
                 and hist.error is None and hist.has_more and hist.oldest_id
                 and not hist.in_progress
                 and not (self._watch.get(sid) or {}).get("saved_head_cursor")
@@ -41503,7 +41568,7 @@ class WrapperMachine:
             if engine == "claude" and ctx.session_id and claude_profile is not None
             else ctx.session_id or f"tmp-{uuid4().hex}"
         )
-        self.sessions[key] = ctx
+        self._register_resident(key, ctx)
         ctx.key = key
         self._evicted_codex_parents.pop(key, None)
         if engine == "claude":
@@ -41896,7 +41961,7 @@ class WrapperMachine:
                 reason="connect_failed" if stage == "fork" else "setup_failed", stage=stage,
             ) from e
         key = f"btw-{uuid4().hex}"
-        self.sessions[key] = ctx
+        self._register_resident(key, ctx)
         ctx.key = key
         ctx.btw_created_at = time.time()
         log.info("btw fork spawned", engine=engine)

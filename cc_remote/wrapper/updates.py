@@ -289,9 +289,14 @@ class UIUpdates(InstallationUpdates):
                 or cmd.type in {"hello", "ping", "interrupt", "cancel_queued_query", "answer_question",
                                 "acknowledge_completion"}):
             return None
-        sid = getattr(cmd, "session_id", None) or getattr(cmd, "sid", None) or self.machine.focused_sid
+        # A device preference is a connection-bound request, independent of
+        # whichever session another client currently has in focus.
+        profile = cmd.type == "set_resource_profile"
+        sid = None if profile else (
+            getattr(cmd, "session_id", None) or getattr(cmd, "sid", None) or self.machine.focused_sid)
         error = Error(code="update_in_progress", message="设备正在安装更新，请在重新连接后继续。",
-                      sid=sid, request_id=getattr(cmd, "cmd_id", None),
+                      sid=sid, request_id=cmd.request_id if profile else getattr(cmd, "cmd_id", None),
+                      route_id=cmd.route_id if profile else None, owner_id=cmd.owner_id if profile else None,
                       msg_id=getattr(cmd, "msg_id", None), to=getattr(cmd, "client_id", None))
         await self.machine.transport.send(error)
         return error

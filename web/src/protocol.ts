@@ -610,6 +610,18 @@ export interface TurnNavigation extends Base {
 export interface GetTurnDetail extends Base { type: "get_turn_detail"; session_id: string; turn_id: string; client_id?: string | null; revision?: string | null; before?: string | null; limit?: number | null }
 export interface TurnDetail extends Base { type: "turn_detail"; session_id: string; turn_id: string; revision: string; authoritative?: boolean; error?: string | null; reset_required?: boolean; events: ServerEvent[]; has_more?: boolean; oldest_cursor?: string | null; has_newer?: boolean; newer_cursor?: string | null; before?: string | null }
 export interface AgentRuntimeSettings { model?: string | null; effort?: string | null }
+export type ResourceMode = "performance" | "balanced" | "low_memory";
+export interface GetResourceProfile extends Base {
+  type: "get_resource_profile"; request_id: string;
+}
+export interface SetResourceProfile extends Base {
+  type: "set_resource_profile"; request_id: string; mode: ResourceMode;
+}
+export interface ResourceProfile extends Base {
+  type: "resource_profile"; request_id?: string | null; mode?: ResourceMode | null;
+  replay_bytes?: number | null; detail_bytes?: number | null; prefetch?: boolean | null;
+  error?: string | null;
+}
 export interface GetAgentSettings extends Base { type: "get_agent_settings"; session_id: string; request_id: string; run_ids: string[] }
 export interface AgentSettings extends Base {
   type: "agent_settings"; session_id: string; request_id: string;
@@ -928,7 +940,7 @@ export interface CodexContext extends Base {
   error: string | null;
 }
 
-export type ServerEvent = AgentSettings | SessionArtifacts | FilesListed | CodexContext | AntigravityQuota
+export type ServerEvent = ResourceProfile | AgentSettings | SessionArtifacts | FilesListed | CodexContext | AntigravityQuota
   | DirectoryActionPlan | DirectoryActionProgress
   | TurnFileChangesPage | TurnNavigation
   | Pong | CommandAck | ReplayStart | ReplayEnd | Snapshot | StateEvent | QueryQueueState | QueuedQueryDetail | QueuedQueryUpdated | Model | Effort | AutoCompact | Fast | CollaborationMode | BtwOpened | BtwSync | BtwClosed | Perm | PermissionProfiles | PermissionProfile | WebSearch | ContextReport | DiffReport | FilePreview | FileSaveResult | PreviewAsset | PreviewAuthorizationRequired | PreviewAuthorizationResult | History | TurnDetail | AgentDetail | HistoryImage | HistoryInvalidated | ArtifactInvalidated | Models | AntigravityState | AntigravityAvailability | AntigravityAuthResult | DshState | DshCommandResult | DshReadResult | DshDownloadChunk | EngineCapabilities | TakeoverState | SessionControl
@@ -939,7 +951,7 @@ export type ServerEvent = AgentSettings | SessionArtifacts | FilesListed | Codex
   | ProcessEvent | BackgroundProcessSync | TurnPlan | TurnDiff | TurnFileChanges | TurnBinding
   | TurnUsage | TurnEnd | ErrorMsg | WrapperDisconnected | WrapperReconnected | Hello;
 
-export const PROTOCOL_VERSION = 106;
+export const PROTOCOL_VERSION = 107;
 export const MIN_AUTO_COMPACT_TOKENS = 100_000;
 export const MAX_AUTO_COMPACT_TOKENS = 1_000_000;
 

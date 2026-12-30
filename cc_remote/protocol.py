@@ -28,7 +28,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 106
+PROTOCOL_VERSION = 107
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -3266,6 +3266,31 @@ class TurnDetail(_Base):
     before: Optional[WireId] = None
 
 
+ResourceMode = Literal["performance", "balanced", "low_memory"]
+
+
+class GetResourceProfile(_Command):
+    type: Literal["get_resource_profile"] = "get_resource_profile"
+    request_id: WireId
+
+
+class SetResourceProfile(_Command):
+    type: Literal["set_resource_profile"] = "set_resource_profile"
+    request_id: WireId
+    mode: ResourceMode
+
+
+class ResourceProfile(_Base):
+    """Machine-scoped budgets. A change notification has no request id."""
+    type: Literal["resource_profile"] = "resource_profile"
+    request_id: Optional[WireId] = None
+    mode: Optional[ResourceMode] = None
+    replay_bytes: Optional[int] = None
+    detail_bytes: Optional[int] = None
+    prefetch: Optional[bool] = None
+    error: Optional[str] = None
+
+
 class GetAgentSettings(_Command):
     """Read only observed child settings for the visible cards in one session."""
     type: Literal["get_agent_settings"] = "get_agent_settings"
@@ -3583,6 +3608,7 @@ AnyMessage = Union[
     AntigravityAvailability, AntigravityState, SetAntigravityOption, AntigravityAuth, AntigravityAuthResult,
     GetAntigravityQuota, AntigravityQuota,
     BrowseFiles, FilesListed, SetCodexContext, CodexContext,
+    GetResourceProfile, SetResourceProfile, ResourceProfile,
     GetAgentSettings, AgentSettings,
     GetTurnFileChanges, TurnFileChangesPage,
     Hello, Query, CancelQueuedQuery, GetQueuedQuery, QueuedQueryDetail, UpdateQueuedQuery, QueuedQueryUpdated, QueryQueueState, Steer, Interrupt, StopBackgroundAgent, Takeover, TakeoverState, SessionControl, SetModel, SetEffort, SetAutoCompact, SetServiceTier, SetCollaborationMode, SetPerm, GetPermissionProfiles, SetPermissionProfile, SetWebSearch, Fast, CollaborationMode, OpenBtw, CloseBtw, SyncBtw, BtwOpened, BtwSync, BtwClosed, GetContext, GetStatus, ConsumeRateLimitResetCredit, GetDiff, GetFilePreview, SaveMarkdown, GetPreviewAsset, AuthorizePreview, GetHistory, GetTurnDetail, GetAgentDetail, GetHistoryImage, GetModels, GetEngineCapabilities, ManageEnginePlugin, ManageEngineSkill, ManageEngineHook, ListSessions, SwitchSession, NewSession, DeleteWorkSession, DeleteSession, RollbackSession, RollbackResult, CompactSession, StartReview, GetWorkDashboard, CreateWorkProject, DeleteWorkProject, AddWorkSource, DeleteWorkSource, CreateWorkPlugin, DeleteWorkPlugin, CreateWorkSchedule, DeleteWorkSchedule, GetWorkArtifacts, ListDir, Ping, Pong, CommandAck,
@@ -3671,6 +3697,9 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "get_turn_navigation": GetTurnNavigation,
     "turn_navigation": TurnNavigation,
     "get_turn_detail": GetTurnDetail,
+    "get_resource_profile": GetResourceProfile,
+    "set_resource_profile": SetResourceProfile,
+    "resource_profile": ResourceProfile,
     "get_agent_settings": GetAgentSettings,
     "agent_settings": AgentSettings,
     "get_agent_detail": GetAgentDetail,

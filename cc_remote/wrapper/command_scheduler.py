@@ -19,6 +19,7 @@ log = logger("cc_remote.wrapper.command_scheduler")
 class _Pending:
     task: asyncio.Task
     kind: str
+    lane: str
     target: str | None
     serial: bool
     barrier: bool
@@ -60,6 +61,7 @@ class CommandScheduler:
     async def submit(
         self, command, *, target: str | None = None,
         serial: bool = True, barrier: bool = False, urgent: bool = False,
+        lane: str = "session",
     ) -> None:
         received = asyncio.get_running_loop().time()
         fields = {
@@ -94,7 +96,9 @@ class CommandScheduler:
 
         dependencies = []
         for (pending_client, _), pending in self._pending.items():
-            if pending.task.done() or urgent:
+            # Independent lanes share admission, shutdown and maintenance
+            # accounting. Focus barriers only order work in the session lane.
+            if pending.task.done() or urgent or pending.lane != lane:
                 continue
             # A client's replay envelope must finish before its next Hello.
             # Connection replays and session commands have independent order.
@@ -136,7 +140,7 @@ class CommandScheduler:
                                            - started) * 1000))
 
         task = asyncio.create_task(run())
-        pending = _Pending(task, command.type, target, serial, barrier, size)
+        pending = _Pending(task, command.type, lane, target, serial, barrier, size)
         # A completed task's callback may not have run yet. Retire its budget
         # before replacing it with a reliable replay of the same command id.
         if current is not None:

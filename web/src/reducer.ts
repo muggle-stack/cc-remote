@@ -650,7 +650,7 @@ export type Action =
   | { type: "history_detail_cancelled"; context: HistoryDetailRequestContext }
   | { type: "return_to_latest"; sid: string }
   | { type: "hydrate_cache"; sid: string; turns: Turn[]; revision: string | null; continuityRevision?: string | null; generation?: string | null; control?: SessionControl | null; historyAtStart?: boolean }
-  | { type: "prune_runtimes"; protectedSids: string[] }
+  | { type: "prune_runtimes"; protectedSids: string[]; budget?: { runtimes: number; previews: number } }
   | { type: "answer_question"; sid: string; ask_id: string }
   | { type: "dismiss_notice"; sid: string; noticeId: string }
   | { type: "enter_new_chat"; cwd: string; cwdSource?: "default" | "inherited" | "explicit"; model?: string | null; effort?: string | null; autoCompactMode?: AutoCompactMode; autoCompactThresholdTokens?: number | null; claudeProfileId?: string | null; codexProfileId?: string | null }
@@ -2629,8 +2629,8 @@ function mergeRateLimitUpdate(
   return report ? { ...report, rate_limits: limits } : null;
 }
 
-export function reduce(state: AppState, action: Action): AppState {
-  const next = reduceWithRetainedArtifacts(state, action, reduceCurrent);
+export function reduce(state: AppState, action: Action, previewLimit?: number): AppState {
+  const next = reduceWithRetainedArtifacts(state, action, reduceCurrent, previewLimit);
   const archive = next.archiveDetails;
   if (!archive) return next;
   const runtime = next.runtimes[archive.sid];
@@ -3650,7 +3650,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         for (const chat of group.chats) protectedSids.add(chat.sid);
       }
       if (state.artifact?.sid) protectedSids.add(state.artifact.sid);
-      const runtimes = pruneRuntimeMap(state.runtimes, protectedSids);
+      const runtimes = pruneRuntimeMap(state.runtimes, protectedSids, action.budget?.runtimes);
       return runtimes === state.runtimes ? state : { ...state, runtimes };
     }
     case "answer_question":
@@ -5531,6 +5531,7 @@ function reduceEvent(
     case "directory_action_plan":
     case "directory_action_progress":
     case "session_artifacts":
+    case "resource_profile":
     case "agent_settings":
     case "agent_detail":
       // Agent detail is a requester-correlated side panel projection. App owns

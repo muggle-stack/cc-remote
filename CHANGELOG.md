@@ -2,6 +2,11 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Choose independent device and browser cache profiles in Settings. Both default to high performance and keep existing session lifetimes.
+- Wire protocol v107 adds device profile reads and updates. Upgrade Relay and Web together before updating Wrappers.
+
 ## v6.0.24
 
 - Reduce Wrapper memory use when opening long Claude sessions and restoring plans. Page through tool-heavy turns, recover repeated records and parallel results, and keep resumed agents in their original cards.

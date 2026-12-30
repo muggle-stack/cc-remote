@@ -411,7 +411,7 @@ class DshRuntime:
         ctx.state = "running" if handle.projection.running else "idle"
         if self.handoff:
             self.handoff.bind(sid, self)
-        self.machine.sessions[sid] = ctx
+        self.machine._register_resident(sid, ctx)
         handle.model, handle.effort = handle.projection.model, handle.projection.effort
         await self.snapshot_projections(ctx, snapshot)
         handle.jobs_watch = asyncio.create_task(self._job_watch(ctx))

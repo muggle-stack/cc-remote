@@ -1,3 +1,4 @@
+import { WEB_RESOURCE_PROFILES } from "./resource-profiles.ts";
 import type {
   PreviewAsset,
   PreviewAuthorizationRequired,
@@ -72,7 +73,7 @@ interface PendingAsset extends InlineImageRequest {
   requestGeneration: number;
 }
 
-export const MAX_INLINE_IMAGE_ASSETS = 24;
+export const MAX_INLINE_IMAGE_ASSETS = WEB_RESOURCE_PROFILES.performance.inlineImages;
 export const INLINE_IMAGE_REQUEST_TIMEOUT_MS = 15_000;
 
 interface InlineImageWakeScheduler {
@@ -112,7 +113,7 @@ function publishInlineImageAssetCacheChange(): void {
 export class InlineImageAssetCache {
   private readonly entries = new Map<string, AssetEntry>();
   private readonly pending = new Map<string, PendingAsset>();
-  private readonly limit: number;
+  private limit: number;
   private readonly now: () => number;
   private readonly wakeScheduler: InlineImageWakeScheduler;
   private capacityWakeHandle: unknown = null;
@@ -174,11 +175,28 @@ export class InlineImageAssetCache {
     }, Math.max(0, wakeAt - now));
   }
 
-  private evictOneSettled(): boolean {
+  setLimit(limit: number): boolean {
+    const previous = this.limit;
+    this.limit = Math.max(0, Math.floor(limit));
+    const changed = this.trimToLimit();
+    if (this.limit > previous) this.cancelCapacityWake();
+    if (changed || this.limit > previous) publishInlineImageAssetCacheChange();
+    return changed;
+  }
+
+  private trimToLimit(): boolean {
+    const before = this.entries.size;
+    // Let in-flight work finish. New admissions still count pending entries.
+    while (this.entries.size - this.pending.size > this.limit && this.evictOneSettled(true)) { /* trim */ }
+    return before !== this.entries.size;
+  }
+
+  private evictOneSettled(resizing = false): boolean {
     let oldestKey: string | null = null;
     let oldestTick = Number.POSITIVE_INFINITY;
     const now = this.now();
     for (const [key, entry] of this.entries) {
+      if (resizing && (entry.status === "authorization" || entry.status === "loading")) continue;
       const activeLoading = entry.status === "loading"
         && now - (entry.startedAt ?? 0)
           < INLINE_IMAGE_REQUEST_TIMEOUT_MS;
@@ -287,6 +305,7 @@ export class InlineImageAssetCache {
       lastUsed: ++this.tick,
       requestGeneration: request.requestGeneration,
     });
+    this.trimToLimit();
     publishInlineImageAssetCacheChange();
     return true;
   }
@@ -398,6 +417,7 @@ export class InlineImageAssetCache {
         startedAt: undefined,
         lastUsed: ++this.tick,
       });
+      this.trimToLimit();
       publishInlineImageAssetCacheChange();
       return null;
     }

@@ -6,7 +6,9 @@
  * currently-synchronised active turn) is deliberately retained.
  */
 
-export const MAX_RUNTIME_SESSIONS = 64;
+import { WEB_RESOURCE_PROFILES } from "./resource-profiles.ts";
+
+export const MAX_RUNTIME_SESSIONS = WEB_RESOURCE_PROFILES.performance.runtimes;
 // The DOM is independently virtualized, so this is now a browser-data bound,
 // not a rendering bound. Keep enough canonical summary turns for deep history
 // browsing while the byte budget below still prevents heavyweight detail from
@@ -193,7 +195,7 @@ export function pruneRuntimeMap<T extends RetainedRuntime>(
     if (remaining <= maxSessions) break;
     const runtime = runtimes[sid];
     if (!Object.hasOwn(next, sid) || explicitlyProtected.has(sid) || runtime.syncReady
-        || runtime.replaying || runtime.queue.length || runtime.pendingSend) continue;
+        || runtime.replaying || runtime.queue.length || runtime.pendingSend || runtime.failedDeferred.length) continue;
     delete next[sid];
     remaining -= 1;
   }

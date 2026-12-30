@@ -17637,6 +17637,13 @@ const keepsBackgroundRuntime = pruneRuntimeMap({
 }, new Set(["protected"]), 1);
 assert.deepEqual(Object.keys(keepsBackgroundRuntime), ["protected", "background"]);
 const staleActive = { ...activeRuntime, syncReady: false };
+const keepsUnsentWork = pruneRuntimeMap({
+  current: idleRuntime(), send: { ...staleActive, pendingSend: {} },
+  retry: { ...staleActive, failedDeferred: [{}] }, replay: { ...staleActive, replaying: true },
+  queued: { ...staleActive, queue: [{}] }, question: { ...idleRuntime(), pendingQuestion: {} },
+  idle: idleRuntime(),
+}, new Set(["current"]), 1);
+assert.deepEqual(Object.keys(keepsUnsentWork), ["current", "send", "retry", "replay", "queued", "question"]);
 const dropsUnconfirmedOldGeneration = pruneRuntimeMap({
   protected: idleRuntime(), stale: staleActive,
 }, new Set(["protected"]), 1);

@@ -10,6 +10,7 @@ import { allowedDuringUpdate, isUpdateMaintenance } from "./update-maintenance.t
 // commands that target a session stamp `sid: focusedSid`.
 import type {
   AntigravityAuth, AntigravityAuthMethod, AntigravityConfigCategory, AskDismissAction, AutoCompactMode, DiffTheme, DshGoalAction, DshReadKind,
+  GetResourceProfile, ResourceMode, SetResourceProfile,
   Engine, GetAgentSettings, GetAntigravityQuota, GetTurnNavigation, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
 } from "./protocol.ts";
 import {
@@ -1225,6 +1226,18 @@ export class RelayWs {
     return this.send({ ...frame });
   }
 
+  requestResourceProfile(machineId: string, requestId: string, mode?: ResourceMode): boolean {
+    // A preference belongs to this device and socket. On reconnect re-read
+    // the effective mode rather than replaying a stale selection.
+    if (this.machineId !== machineId || this.maintenance || this.ws?.readyState !== WebSocket.OPEN) return false;
+    const base = { v: PROTOCOL_VERSION, ts: nowTs(), request_id: requestId };
+    const frame: GetResourceProfile | SetResourceProfile = mode
+      ? { ...base, type: "set_resource_profile", mode }
+      : { ...base, type: "get_resource_profile" };
+    this.sendUntracked({ ...frame, client_id: this.clientId });
+    return true;
+  }
+
   sendGetAgentSettings(sessionId: string, runIds: string[], requestId: string): void {
     // A label read only belongs to this connection and these mounted cards.
     const frame: GetAgentSettings = { v: PROTOCOL_VERSION, ts: nowTs(), type: "get_agent_settings",
@@ -2032,8 +2045,10 @@ export class RelayWs {
         if (msg.type === "error" && isUpdateMaintenance(msg)) {
           this.setMaintenance(true);
           // A login/reconnect switch may have raced the first maintenance read.
-          // Retry only the still-visible session, never a rejected query.
-          if (!msg.msg_id && (!msg.sid || msg.sid === this.focusedSid)) this.maintenanceSwitch = this.focusedSid;
+          // A device request has its own receipt and no session to restore.
+          if (!msg.msg_id && (msg.sid ? msg.sid === this.focusedSid : !msg.request_id)) {
+            this.maintenanceSwitch = this.focusedSid;
+          }
           this.cb.onMaintenance?.();
         }
         if ((msg as { type: string }).type === "pong") return;  // heartbeat reply — consume, don't dispatch
