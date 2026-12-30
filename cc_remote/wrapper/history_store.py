@@ -122,6 +122,7 @@ from cc_remote.wrapper.history_responses import event_ms as _event_ms, response_
 # v74 retains native compaction clocks and the verified Codex request input.
 # v75 keeps task receipts on a Goal reply across native continuations.
 _SCHEMA_VERSION = 75
+_BUSY_TIMEOUT_MS = 5_000
 # Serialize a session's first head/plan scan. Different sessions still
 # progress concurrently without one graph and WAL reader per subscriber.
 _CLAUDE_READERS = BoundedSemaphore(2)
@@ -1615,6 +1616,26 @@ class _CompactIndexChanged(Exception):
     """A concurrent scan committed a different source prefix."""
 
 
+def _touch_lru(
+    connection: sqlite3.Connection, sql: str, parameters: tuple[Any, ...],
+) -> None:
+    """Don't queue a cache hit behind another session's index write."""
+    # Removing a malformed detail before a page fallback already owns the
+    # writer lock. Keep that repair and the touch in the same transaction.
+    if not connection.in_transaction:
+        connection.execute("PRAGMA busy_timeout=0")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            # Extended codes such as SQLITE_BUSY_SNAPSHOT share the low byte.
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY:
+                return
+            raise
+        finally:
+            connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+    connection.execute(sql, parameters)
+
+
 class HistoryIndexStore:
     """Small SQLite LRU for source-bound materialized conversation pages.
 
@@ -1649,10 +1670,9 @@ class HistoryIndexStore:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
-        connection = sqlite3.connect(self.path, timeout=5)
+        connection = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000)
         try:
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA busy_timeout=5000")
             connection.execute("PRAGMA journal_mode=WAL")
             with connection:
                 if write:
@@ -2782,7 +2802,8 @@ class HistoryIndexStore:
             )
             if row is None:
                 return None
-            connection.execute(
+            _touch_lru(
+                connection,
                 """
                 UPDATE history_pages SET accessed_at=?
                 WHERE session_id=? AND engine=? AND source_token=?
@@ -3091,7 +3112,8 @@ class HistoryIndexStore:
                 events = self._decode_turn_detail_payload(
                     row["payload_json"], turn_id)
                 if events is not None:
-                    connection.execute(
+                    _touch_lru(
+                        connection,
                         """
                         UPDATE history_turn_details SET accessed_at=?
                         WHERE session_id=? AND engine=?
@@ -3167,7 +3189,8 @@ class HistoryIndexStore:
                         # synthetic Error/terminal envelope is not a valid
                         # replacement for an evicted source-complete detail row.
                         return None
-                    connection.execute(
+                    _touch_lru(
+                        connection,
                         "UPDATE history_pages SET accessed_at=? WHERE rowid=?",
                         (now, page_row["rowid"]),
                     )
@@ -3247,7 +3270,8 @@ class HistoryIndexStore:
                     (session_id, engine, source_token, turn_id),
                 )
                 return None
-            connection.execute(
+            _touch_lru(
+                connection,
                 """
                 UPDATE history_turn_details SET accessed_at=?
                 WHERE session_id=? AND engine=?
@@ -3333,7 +3357,8 @@ class HistoryIndexStore:
                     (session_id, source.token, run_id),
                 )
                 return None
-            connection.execute(
+            _touch_lru(
+                connection,
                 """
                 UPDATE history_agent_details SET accessed_at=?
                 WHERE session_id=? AND source_token=? AND run_id=?
@@ -3370,7 +3395,8 @@ class HistoryIndexStore:
             ).fetchone()
             if row is None:
                 return None
-            connection.execute(
+            _touch_lru(
+                connection,
                 """
                 UPDATE history_image_assets SET accessed_at=?
                 WHERE session_id=? AND engine=? AND source_token=?

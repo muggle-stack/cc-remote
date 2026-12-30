@@ -114,6 +114,14 @@ When Codex's own navigation projection catches up, the reader retrieves
 item counts and last mutation ordinals for the thread in one SQL statement.
 Late updates to earlier turns still invalidate their individual projections.
 
+## History index contention
+
+When another session holds the SQLite writer lock, a page, turn detail,
+agent detail or image cache hit skips its last-access update. The cached
+entry may be evicted sooner. The next uncontended hit records its access
+normally. Source validation, cache publication, invalidation and corrupt
+row cleanup retain their existing checks and write timeouts.
+
 ## Adding a reader
 
 - Perform permission checks before sharing work. Use the scoped wire session ID. Keep owner, revision and page parameters in the sharing key. Head and full event pages also require the same live sequence. Across live deltas only share authoritative older summaries with completed turns and verified source and projection receipts. Refresh control fields on a separate reply. Copy the page before adding recipient-specific fields. DSH and Gemini keep their native snapshot and ownership checks.

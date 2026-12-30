@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -615,6 +616,84 @@ def test_history_index_roundtrip_is_bound_to_exact_source_snapshot(tmp_path):
     assert changed.token != source.token
     assert store.get_page(
         "session-1", "codex", changed, before=None, limit=4) is None
+
+
+@pytest.mark.parametrize(("kind", "table"), [
+    ("page", "history_pages"),
+    ("summary", "history_pages"),
+    ("detail", "history_turn_details"),
+    ("snapshot", "history_turn_details"),
+    ("fallback", "history_pages"),
+    ("agent", "history_agent_details"),
+    ("image", "history_image_assets"),
+])
+def test_history_hit_does_not_wait_for_another_writer(tmp_path, kind, table):
+    path = tmp_path / "source.jsonl"
+    path.write_bytes(b"{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    page = _page("turn")
+    args = ("sid", "codex", source)
+    assert store.put_page(*args, before=None, limit=4, page=page)
+    store.put_agent_detail("sid", source, "run", page.events)
+    store.put_image_asset(*args, "turn", "img", "thumbnail", "image/png", 1, 1, b"png")
+
+    def read():
+        if kind in ("page", "summary"):
+            return store.get_page(*args, before=None, limit=4, summary_only=kind == "summary")
+        if kind == "snapshot":
+            return store.get_turn_detail_by_snapshot(
+                "sid", "codex", source.token, history_turn_snapshot_hash("turn"))
+        if kind == "agent":
+            return store.get_agent_detail("sid", source, "run")
+        if kind == "image":
+            return store.get_image_asset(*args, "turn", "img", "thumbnail")
+        return store.get_turn_detail(*args, "turn")
+
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as writer:
+        if kind == "fallback":
+            writer.execute("DELETE FROM history_turn_details")
+        expected = read()
+        assert expected is not None
+        writer.execute(f"UPDATE {table} SET accessed_at=0")
+        # The writer cannot finish until the cache hit returns.
+        writer.execute("BEGIN IMMEDIATE")
+        assert read() == expected
+        writer.rollback()
+        stamp = f"SELECT accessed_at FROM {table}"
+        assert writer.execute(stamp).fetchone()[0] == 0
+        assert read() == expected
+        assert writer.execute(stamp).fetchone()[0] > 0
+
+
+def test_detail_repair_and_page_touch_share_the_write_transaction(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_bytes(b"{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    page = _page("turn")
+    assert store.put_page("sid", "codex", source, before=None, limit=4, page=page)
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as db:
+        db.execute("UPDATE history_turn_details SET payload_json=x'ff'")
+        db.execute("UPDATE history_pages SET accessed_at=0")
+        assert store.get_turn_detail("sid", "codex", source, "turn") == page.events
+        assert db.execute("SELECT count(*) FROM history_turn_details").fetchone()[0] == 0
+        assert db.execute("SELECT accessed_at FROM history_pages").fetchone()[0] > 0
+
+
+def test_history_hit_propagates_unrelated_write_errors(tmp_path):
+    path = tmp_path / "source.jsonl"
+    path.write_bytes(b"{}\n")
+    source = HistorySourceFingerprint.capture(path)
+    store = HistoryIndexStore(tmp_path / "state")
+    assert store.put_page("sid", "codex", source, before=None, limit=4, page=_page("turn"))
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("""
+            CREATE TRIGGER fail_touch BEFORE UPDATE OF accessed_at ON history_pages
+            BEGIN SELECT missing_function(); END
+        """)
+    with pytest.raises(sqlite3.OperationalError, match="missing_function"):
+        store.get_page("sid", "codex", source, before=None, limit=4)
 
 
 def test_history_source_append_validation_rejects_truncate_and_replace(tmp_path):
