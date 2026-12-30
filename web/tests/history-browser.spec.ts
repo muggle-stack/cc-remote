@@ -7692,6 +7692,94 @@ test("side chat scope attachments follow the drop location and accept clipboard 
   await expect(panel.getByRole("textbox")).toHaveValue("side draft");
 });
 
+test("side chat scope attachments dropped on a text node stay out of the main draft", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 850 });
+  await mockRightPanelRelay(page, { visible: true });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  await expect(panel.getByRole("textbox")).toBeEnabled();
+  await page.locator(".composer").getByRole("textbox").fill("main draft");
+  await panel.locator(".btw-title").evaluate(el => {
+    const text = el.firstChild;
+    if (!(text instanceof Text)) throw new Error("Expected a side chat title text node");
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["side only"], "side-only.h", { type: "text/plain" }));
+    text.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }));
+  });
+  await expect(panel.locator(".attach-file")).toHaveText("side-only.h");
+  await expect(page.locator(".composer .attach-file")).toHaveCount(0);
+});
+
+for (const otherEngine of ["codex", "claude"] as const) {
+  test(`side chat scope attachments isolate drops from a retained ${otherEngine} panel`, async ({ page }) => {
+    await page.setViewportSize({ width: 1568, height: 940 });
+    const otherParent = otherEngine === "codex" ? "codex-parent" : "layout-other";
+    const first = "btw-layout-child", second = "btw-other-child";
+    await page.addInitScript(({ otherEngine, otherParent }) => {
+      sessionStorage.setItem("cc-remote:btw-panel-scopes-v1", JSON.stringify(
+        [["claude", "layout-parent"], [otherEngine, otherParent]].map(([engine, sid]) =>
+          JSON.stringify(["layout-machine", "code", engine, sid]))));
+    }, { otherEngine, otherParent });
+    const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude",
+      secondParent: otherEngine === "claude", listReply: otherHarnessList });
+    await page.goto("/");
+    const panel = page.locator(".btw-panel:visible");
+    const input = panel.getByRole("textbox");
+    const ready = async (sid: string) => {
+      await expect.poll(() => relay.commands.filter(c => c.type === "sync_btw").at(-1)?.sid).toBe(sid);
+      relay.emit({ type: "state", sid, state: "idle" });
+      await expect(input).toBeEnabled();
+    };
+    const modifier = await page.evaluate(() => navigator.platform.startsWith("Linux")
+      && !/Android|CrOS/.test(navigator.userAgent) ? "Alt" : "Meta");
+    const switchTo = async (sid: string) => {
+      if (otherEngine === "codex") await page.keyboard.press(modifier + (sid === first ? "+1" : "+2"));
+      else await page.getByText(sid === first ? "Layout parent" : "Second parent", { exact: true }).click();
+      await ready(sid);
+    };
+    await ready(first);
+    relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2, sessions: [
+      { btw_sid: first, parent_sid: "layout-parent", engine: "claude", created_at: 1, state: "idle" },
+      { btw_sid: second, parent_sid: otherParent, engine: otherEngine, created_at: 2, state: "idle" },
+    ] });
+    if (otherEngine === "claude") await page.keyboard.press("Control+b");
+    await switchTo(second);
+    await input.fill("text only");
+    await switchTo(first);
+    await expect(page.locator(".btw-panel")).toHaveCount(2);
+    const png = staticPng().toString("base64");
+    const transfer = await page.evaluateHandle(encoded => {
+      const data = new DataTransfer();
+      data.items.add(new File(["only Claude"], "private.c", { type: "text/plain" }));
+      data.items.add(new File([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], "private.png", { type: "image/png" }));
+      return data;
+    }, png);
+    // A late drag event addressed to the parked panel belongs to neither composer.
+    await page.locator(".btw-panel:not(:visible)").dispatchEvent("dragover", { dataTransfer: transfer });
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+    await input.dispatchEvent("dragover", { dataTransfer: transfer });
+    await expect(panel.locator(".drop-overlay")).toBeVisible();
+    await input.dispatchEvent("drop", { dataTransfer: transfer });
+    await transfer.dispose();
+    await expect(panel.locator(".attach-file")).toHaveText("private.c");
+    const send = panel.getByRole("button", { name: "发送", exact: true });
+    const sent = () => relay.commands.filter(c => c.type === "query" || c.type === "steer");
+    await send.click();
+    await expect.poll(() => sent().length).toBe(1);
+    expect(sent()[0]).toMatchObject({ sid: first,
+      images: [{ media_type: "image/png", data: png }],
+      files: [{ filename: "private.c", data: Buffer.from("only Claude").toString("base64") }] });
+    await switchTo(second);
+    await expect(input).toHaveValue("text only");
+    await expect(panel.locator(".btw-pastes")).toHaveCount(0);
+    await send.click();
+    await expect.poll(() => sent().length).toBe(2);
+    expect(sent()[1]).toMatchObject({ sid: second, prompt: "text only" });
+    expect(sent()[1].files ?? []).toEqual([]);
+    expect(sent()[1].images ?? []).toEqual([]);
+  });
+}
+
 test("side chat scope attachments stay with the original tab while importing", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { visible: true });
   await page.addInitScript(() => {
@@ -26791,6 +26879,30 @@ test("new-chat controls use custom account choices without losing the draft", as
     await page.getByRole("button", { name: `选择 ${engine} 账号` }).click();
     await expect(account).toHaveAttribute("aria-pressed", "true");
     await page.keyboard.press("Escape");
+  }
+});
+
+test("new-chat controls accept a dropped image and file in Code and Work", async ({ page }) => {
+  for (const space of ["code", "work"]) {
+    await page.goto("/tests/history-browser.html?newchat-controls=1&selection-controls=1");
+    if (space === "work") await page.getByTestId("switch-newchat-space").click();
+    const pane = page.locator(`.${space}-newchat`);
+    const dataTransfer = await page.evaluateHandle(encoded => {
+      const data = new DataTransfer();
+      data.items.add(new File(["hello"], "说明.txt", { type: "text/plain" }));
+      data.items.add(new File([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], "photo.png", { type: "image/png" }));
+      return data;
+    }, staticPng(8, 8).toString("base64"));
+    await pane.dispatchEvent("dragover", { dataTransfer });
+    await expect(pane.locator(".drop-overlay")).toBeVisible();
+    await pane.locator(".newchat-input").dispatchEvent("drop", { dataTransfer });
+    await dataTransfer.dispose();
+    await expect(pane.locator(".drop-overlay")).toHaveCount(0);
+    await expect(pane.locator(".attach-file")).toHaveText("说明.txt");
+    await expect(pane.locator(".attach-image-preview")).toHaveCount(1);
+    const submitted = await submitNewChatFixture(page);
+    expect(submitted.files).toEqual(["说明.txt"]);
+    expect(submitted.images).toHaveLength(1);
   }
 });
 

@@ -27,7 +27,7 @@ import { presentLegacyExternalControl, presentSessionControl, sessionControlHasO
 import type { ConnState } from "../ws";
 import type { ConnectionPhase } from "../header-feedback";
 import { Icon } from "../icons";
-import { AttachmentPicker } from "./AttachmentPicker";
+import { AttachmentDropOverlay, AttachmentPicker } from "./AttachmentPicker";
 import { parseContextCapacity } from "../codex-context";
 const CodexContextControl = lazy(() => import("./CodexContextControl"));
 import {
@@ -1423,15 +1423,7 @@ export function Composer(p: Props) {
         onPickWebSearch={p.onSetWebSearch}
       /></Suspense>}
 
-      {dragOver && (
-        <div className="drop-overlay drop-overlay-main" aria-hidden="true">
-          <div className="drop-card">
-            <span className="dc-ic"><Icon name="plus" size={36} /></span>
-            <div className="dc-tx">拖拽文件到此处发送</div>
-            <div className="dc-sub">图片直接进对话 · 其他文件写到 /tmp 用 @ 引用</div>
-          </div>
-        </div>
-      )}
+      {dragOver && <AttachmentDropOverlay />}
     </div>
   );
 }
