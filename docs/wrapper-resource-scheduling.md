@@ -289,6 +289,25 @@ and otherwise the saved selection. Each Gemini
 desktop MCP watches a dedicated mount socket so it can exit when its session
 closes even if the shared ACP process keeps stdin open.
 
+### Gemini MCP bridges
+
+The Wrapper mounts one stdio bridge per ordinary MCP server. Signed macOS
+executables and Linux executables are built on the corresponding native
+release runners. The Wrapper checks the bundled executable and its loader
+before giving any server commands to ACP. If unavailable, it supplies the
+isolated Python bridge for that mount. A missing binary is normal for source
+installs and stays quiet. If an installed binary fails validation, the process
+logs one warning per reason without paths or probe output. Each new mount
+checks again. The check never replays a tool call.
+Computer Use keeps its own helper and lifetime socket.
+
+The Wrapper holds an exclusive lock on a private file for the duration of
+the mount. Each bridge waits for a shared lock on that file independently
+of the data connection. A slow reader or a half-closed input can still
+receive the last reply. Explicit mount revocation or owner exit interrupts
+even a blocked stdout write. Revoking one mount leaves other sessions of
+the same ACP process alone. Browsing a resumed session creates no lock file.
+
 ## Resource profiles
 
 Choose a mode for the running device and a separate mode for the current browser

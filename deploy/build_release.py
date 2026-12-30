@@ -201,6 +201,46 @@ def _write_archive(staging: Path, destination: Path, prefix: str, epoch: int) ->
         temporary.unlink(missing_ok=True)
 
 
+def _check_bridge_glibc(binary: Path) -> None:
+    # The release runners are newer than Ubuntu 22.04. Check the linked
+    # artifact, including non-numeric requirements such as GLIBC_ABI_DT_RELR.
+    try:
+        versions = subprocess.run(
+            ["readelf", "--wide", "--version-info", binary], env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, check=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BuildError("readelf could not inspect MCP bridge glibc requirements") from exc
+    needed = re.findall(rb"\bName:\s+GLIBC_(\S+)", versions)
+    if not needed:
+        raise BuildError("could not verify MCP bridge glibc requirements")
+    for version in needed:
+        if (not re.fullmatch(rb"\d+\.\d+(?:\.\d+)?", version)
+                or tuple(map(int, version.split(b"."))) > (2, 35)):
+            symbol = version.decode("ascii", "replace")
+            raise BuildError(f"MCP bridge not compatible with glibc 2.35: GLIBC_{symbol}")
+
+
+def build_mcp_bridge(root: Path, destination: Path) -> None:
+    """Compile only on the native Wrapper builder. Target installs never need a compiler."""
+    flags = ["-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror"]
+    system = os.uname().sysname
+    if system == "Darwin":
+        flags += ["-mmacosx-version-min=12.0", "-Wl,-adhoc_codesign"]
+    try:
+        subprocess.run(["cc", *flags, "deploy/antigravity_mcp_bridge.c", "-o", destination.resolve()],
+                       cwd=root, check=True, timeout=60)
+        destination.chmod(0o755)
+        if system == "Linux":
+            _check_bridge_glibc(destination)
+        identity = subprocess.run([destination, "--probe"], env={}, check=True, timeout=5,
+                                  capture_output=True).stdout
+        if identity != b"cc-remote-mcp-bridge/1\n":
+            raise BuildError("unexpected MCP bridge version")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BuildError("could not build or execute the native MCP bridge") from exc
+
+
 def build_bundle(
     *,
     root: Path,
@@ -211,6 +251,7 @@ def build_bundle(
     uv_bin: Path,
     git_sha: str,
     source_date_epoch: int,
+    native_bridge: bool = False,
 ) -> Path:
     root = root.resolve()
     role = role.lower()
@@ -224,6 +265,11 @@ def build_bundle(
         raise BuildError(f"unsupported architecture: {machine}")
     if role == "relay" and system != "linux":
         raise BuildError("relay bundles only support linux")
+    if native_bridge:
+        host = os.uname()
+        arch = "arm64" if host.machine == "aarch64" else host.machine
+        if (role, system, machine) != ("wrapper", host.sysname.lower(), arch):
+            raise BuildError("the MCP bridge requires a native Wrapper builder")
     if not _SHA_RE.fullmatch(git_sha):
         raise BuildError("git_sha must be a lowercase 40-character SHA")
     if source_date_epoch < 0:
@@ -304,6 +350,8 @@ def build_bundle(
             if filename.endswith(".sh"):
                 (staging / "deploy" / filename).chmod(0o755)
         if role == "wrapper":
+            if native_bridge:
+                build_mcp_bridge(root, staging / "bin" / "cc-remote-mcp-bridge")
             _copy_tree(root / "integrations" / "dsh", staging / "integrations" / "dsh")
             for filename in ("__init__.py", "__main__.py", "server.py", "LICENSE"):
                 _copy_file(root / _BROWSER_PLUGIN / filename, staging / _BROWSER_PLUGIN / filename)
@@ -368,6 +416,8 @@ def main() -> int:
     parser.add_argument("--arch", dest="machine", required=True)
     parser.add_argument("--uv-bin", type=Path, required=True)
     parser.add_argument("--git-sha", required=True)
+    parser.add_argument("--native-bridge", action="store_true",
+                        help="build the Gemini MCP bridge on a matching Wrapper host")
     parser.add_argument(
         "--source-date-epoch",
         type=int,
@@ -384,6 +434,7 @@ def main() -> int:
             uv_bin=args.uv_bin,
             git_sha=args.git_sha,
             source_date_epoch=args.source_date_epoch,
+            native_bridge=args.native_bridge,
         )
     except BuildError as exc:
         parser.exit(1, f"ERROR: {exc}\n")

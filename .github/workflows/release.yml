@@ -118,7 +118,9 @@ jobs:
         run: |
           mkdir -p dist
           source_date_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
-          python -m deploy.build_release \
+          bridge=()
+          if [ "$RELEASE_ROLE" = wrapper ]; then bridge+=(--native-bridge); fi
+          python -m deploy.build_release "${bridge[@]}" \
             --output-dir dist \
             --role "$RELEASE_ROLE" \
             --os "$RELEASE_OS" \
@@ -138,6 +140,14 @@ jobs:
           bundle="$smoke/cc-remote-$RELEASE_ROLE-${GITHUB_REF_NAME}"
           test -x "$bundle/bin/uv"
           "$bundle/bin/uv" --version
+          if [ "$RELEASE_ROLE" = wrapper ]; then
+            bridge="$bundle/bin/cc-remote-mcp-bridge"
+            test "$(env -i "$bridge" --probe)" = cc-remote-mcp-bridge/1
+            if [ "$RELEASE_OS" = darwin ]; then
+              codesign --verify --strict "$bridge"
+              otool -l "$bridge" | grep -E '^[[:space:]]*minos 12[.]0([.]0)?$'
+            fi
+          fi
           python_runtime="$(cat deploy/python-version.txt)"
           UV_PYTHON_INSTALL_DIR="$smoke/python" \
             "$bundle/bin/uv" venv \

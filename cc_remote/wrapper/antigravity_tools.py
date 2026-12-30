@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import sys
 from contextlib import suppress
 from pathlib import Path
+import stat
+import subprocess
 from tempfile import TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
 import anyio
@@ -14,15 +18,61 @@ from mcp import types
 from mcp.shared.message import SessionMessage
 from pydantic import ValidationError
 
+from cc_remote.log import logger
 from cc_remote.session_messages import make_server, reference
 from cc_remote.wrapper.artifact_inspection import make_artifact_server
 from cc_remote.wrapper.ask import ASK_USER_TOOL, make_ask_server
 from plugins.cc_remote_browser import server as chrome_browser
 from plugins.cc_remote_computer import server as desktop_computer
 
+log = logger("antigravity_tools")
 _STDIO = Path(__file__).resolve().with_name("antigravity_mcp_stdio.py")
+_BRIDGE = _STDIO.parents[2] / "bin" / "cc-remote-mcp-bridge"
+_bridge_warnings: set[str] = set()
+_bridge_warning_lock = Lock()
 _MAX_FRAME = 4 * 1024 * 1024
 _MODES = ("default", "accept-edits", "plan")
+
+
+def _bridge_fallback(reason: str) -> bool:
+    # Concurrent mounts can probe on different threads. Suppress duplicate
+    # diagnostics, never the probe itself. Keep paths and loader output private.
+    with _bridge_warning_lock:
+        if reason in _bridge_warnings:
+            return False
+        _bridge_warnings.add(reason)
+    log.warning("Gemini MCP bridge unavailable, using Python", reason=reason)
+    return False
+
+
+def _usable_bridge(binary: Path) -> bool:
+    # Check the actual loader and mount permissions before giving agy any
+    # commands. Never retry a tool call after it may have reached its handler.
+    try:
+        for path, kind in ((binary, stat.S_ISREG), (binary.parent, stat.S_ISDIR)):
+            info = path.lstat()
+            if (not kind(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                    or info.st_mode & 0o022):
+                return _bridge_fallback("unsafe_path")
+        if not os.access(binary, os.X_OK):
+            return _bridge_fallback("not_executable")
+    except FileNotFoundError:
+        return False  # Source installs and Python-only bundles omit the binary.
+    except OSError:
+        return _bridge_fallback("stat_failed")
+    try:
+        result = subprocess.run([binary, "--probe"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={}, timeout=2, check=True)
+    except subprocess.TimeoutExpired:
+        return _bridge_fallback("timeout")
+    except subprocess.SubprocessError:
+        return _bridge_fallback("probe_failed")
+    except OSError:
+        return _bridge_fallback("launch_failed")
+    if result.stdout != b"cc-remote-mcp-bridge/1\n":
+        return _bridge_fallback("wrong_abi")
+    return True
 
 
 class AntigravityTools:
@@ -40,6 +90,7 @@ class AntigravityTools:
         self.browser_server_name: str | None = None
         self.computer_server_name: str | None = None
         self.directory: TemporaryDirectory | None = None
+        self._lifetime = None
         self.listeners: list[asyncio.Server] = []
         self.connections: set[asyncio.Task] = set()
         self.cursor_watches: dict[asyncio.StreamWriter, object] = {}
@@ -73,6 +124,15 @@ class AntigravityTools:
         # Browsing needs only the workspace identity. Allocate the short
         # socket path when ACP will actually receive the server list.
         self.directory = TemporaryDirectory(dir="/tmp", prefix="ccr-agy-")
+        # All relays wait for shared locks on this private inode. Closing
+        # our exclusive lock wakes every waiter, even on abrupt owner exit.
+        lifetime = Path(self.directory.name) / "mount.lock"
+        fd = os.open(lifetime, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        self._lifetime = os.fdopen(fd, "wb", buffering=0)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        native = await asyncio.to_thread(_usable_bridge, _BRIDGE)
+        if self.closed:
+            raise OSError("Gemini tool mount closed during startup")
         servers = [
             make_ask_server(self.ask, self.set_mode, ask_batch=self.ask_batch, modes=_MODES),
             make_artifact_server(self.cwd, before_inspect=self.active_context),
@@ -96,8 +156,9 @@ class AntigravityTools:
             await self._listen(path, connect, limit=_MAX_FRAME)
             commands.append({
                 "name": mount_names.get(server.name, server.name),
-                "command": sys.executable,
-                "args": ["-I", "-B", str(_STDIO), str(path)], "env": [],
+                "command": str(_BRIDGE) if native else sys.executable,
+                "args": [str(path)] if native else ["-I", "-B", str(_STDIO), str(path)],
+                "env": [],
             })
         helper = desktop_computer.installed_helper()
         if helper is not None:
@@ -173,6 +234,8 @@ class AntigravityTools:
         if self.closed:
             return
         self.closed = True
+        if self._lifetime is not None:
+            self._lifetime.close()
         connections = tuple(self.connections)
         for listener in self.listeners:
             listener.close()
