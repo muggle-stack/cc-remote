@@ -22,6 +22,8 @@ class ResourceBudget:
     codex_detail_bytes: int
     prefetch: bool
     observe_idle_seconds: int | None = None
+    dsh_page_bytes: int = 32 * _MIB  # Per pool: main turns and agent pages.
+    gemini_history_bytes: int = 48 * _MIB
 
     def replay_bytes(self, ceiling: int) -> int:
         return min(self.replay_target or ceiling, ceiling)
@@ -30,8 +32,10 @@ class ResourceBudget:
 # An explicit operator setting remains the hard frame ceiling in all modes.
 RESOURCE_PROFILES = {p.mode: p for p in (
     ResourceBudget("performance", None, 64 * _MIB, True),
-    ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True, 60 * 60),
-    ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False, 15 * 60),
+    ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True, 60 * 60,
+                   dsh_page_bytes=16 * _MIB, gemini_history_bytes=32 * _MIB),
+    ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False, 15 * 60,
+                   dsh_page_bytes=8 * _MIB, gemini_history_bytes=24 * _MIB),
 )}
 
 

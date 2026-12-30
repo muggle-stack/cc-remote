@@ -9,7 +9,7 @@ from cc_remote.protocol import (
     SwitchSession, TurnEnd, TurnResult, deserialize, is_downstream, serialize,
 )
 from cc_remote.wrapper.dsh_client import DshError
-from cc_remote.wrapper.dsh_runtime import DshHandle, DshRuntime, preset_presentation
+from cc_remote.wrapper.dsh_runtime import DshHandle, DshHistoryCursor, DshRuntime, preset_presentation
 from cc_remote.wrapper.dsh_stream import model_id
 from tests.test_multisession import _mk_ctx, _mk_machine
 
@@ -425,7 +425,7 @@ async def test_turn_detail_paginates_complete_tools_with_their_owner():
 @pytest.mark.asyncio
 async def test_history_failure_settles_exact_detail_or_image_request():
     machine, _, runtime, _ = setup_runtime()
-    runtime.history_cursors[("dsh@session", "turn")] = 4
+    runtime.history_cursors[("dsh@session", "turn")] = DshHistoryCursor(4)
     async def fail(*args, **kwargs):
         raise DshError("disconnected", "DSH 连接中断。")
     runtime.client.history_snapshot = fail
@@ -942,3 +942,106 @@ async def test_absolute_path_prompt_is_not_a_native_command():
     assert request['content'] == [{'type': 'text', 'text': '/tmp/report.txt please inspect'}]
     assert not any(call[0] == 'commands/execute' for call in client.calls)
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_history_eviction_keeps_older_page_and_oversize_detail_boundaries():
+    machine, _, runtime, client = setup_runtime()
+    sid = "dsh@session"
+    page = await long_native_snapshot(client, completed=True, steps=14)
+    stop = page["cursor"] + 1
+    # This page isn't at the tail. Rereading by watermark alone gets a
+    # different set of turns. The original source may since have advanced.
+    page["cursor"] = stop + 200
+    calls = []
+
+    async def snapshot(session_id, **kwargs):
+        assert session_id == sid
+        calls.append(kwargs)
+        if len(calls) == 1:
+            assert kwargs == {"before_seq": stop, "max_messages": 12}
+        else:
+            assert kwargs == {"through_seq": stop + 200, "before_seq": stop, "max_messages": 12}
+        return page
+
+    client.history_snapshot = snapshot
+    summary = await machine._handle(GetHistory(session_id=sid, detail="summary", before=f"dsh-seq-{stop}"))
+    turn, = summary.turns
+    cmd = GetTurnDetail(session_id=sid, turn_id=turn.id, revision=summary.revision, client_id="web", limit=4)
+    tail = await machine._handle(cmd)
+    assert tail.authoritative and tail.has_more
+    earlier = await machine._handle(cmd.model_copy(update={"before": tail.oldest_cursor}))
+    assert len(calls) == 1
+    runtime.history_pages.set_limit(1)
+    assert not runtime.history_pages
+    for before, expected in [(None, tail), (tail.oldest_cursor, earlier)]:
+        again = await machine._handle(cmd.model_copy(update={"before": before}))
+        assert again.authoritative and not again.error
+        assert again.events == expected.events
+        assert (again.newer_cursor, again.oldest_cursor) == (expected.newer_cursor, expected.oldest_cursor)
+    assert runtime.history_pages.bytes == 0 and len(calls) == 3 and not machine.sessions
+
+
+@pytest.mark.asyncio
+async def test_evicted_dsh_detail_cannot_overwrite_replacement():
+    machine, _, runtime, client = setup_runtime()
+    sid = "dsh@session"
+    old = await long_native_snapshot(client, completed=True, steps=1)
+    new = await long_native_snapshot(client, completed=True, steps=3)
+    pending, resume = asyncio.Event(), asyncio.Event()
+
+    async def snapshot(session_id, **kwargs):
+        return new if pending.is_set() else old
+
+    capture = runtime._capture_history_changes
+
+    async def changes(*args, **kwargs):
+        # Only pause the old detail after it has released its per-session
+        # native read slot, so the new page can finish first.
+        if "ctx" not in kwargs and not pending.is_set():
+            pending.set()
+            await resume.wait()
+        return await capture(*args, **kwargs)
+
+    runtime._capture_history_changes = changes
+    client.history_snapshot = snapshot
+    history = GetHistory(session_id=sid, detail="summary")
+    turn, = (await machine._handle(history)).turns
+    runtime.history_pages.clear()
+    req = GetTurnDetail(session_id=sid, turn_id=turn.id, client_id="web")
+    reading = asyncio.create_task(runtime.handle_get_turn_detail(req))
+    await asyncio.wait_for(pending.wait(), 1)
+    try:
+        await asyncio.wait_for(machine._handle(history), 2)
+    finally:
+        resume.set()
+    stale = await asyncio.wait_for(reading, 2)
+    assert stale.reset_required and not stale.authoritative
+    assert runtime.history_pages[sid, turn.id][1] == new["cursor"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["watermark", "mismatch", "invalid_history", "disconnected"])
+async def test_evicted_detail_resets_only_expired_native_cursors(failure):
+    from cc_remote.wrapper.dsh_client import DshClient
+
+    machine, _, runtime, client = setup_runtime()
+    sid = "dsh@session"
+    runtime.history_cursors[(sid, "turn")] = DshHistoryCursor(42)
+
+    async def snapshot(session, **params):
+        if failure == "watermark":
+            # The native stream has moved backwards. The real client rejects
+            # the saved watermark before making a session/page request.
+            return await DshClient.history_snapshot(
+                client, session, baseline={"asOfSeq": 41, "values": {}}, **params)
+        if failure == "mismatch":
+            return {"cursor": 41}
+        raise DshError(failure, "DSH 无法读取记录。")
+
+    client.history_snapshot = snapshot
+    reply = await machine._handle(GetTurnDetail(
+        session_id=sid, turn_id="turn", before="previous", client_id="web"))
+    assert reply.before == "previous" and reply.to == "web"
+    assert not reply.authoritative and reply.error and not reply.events
+    assert reply.reset_required is (failure in {"watermark", "mismatch"})

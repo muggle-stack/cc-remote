@@ -178,9 +178,11 @@ async def test_invalid_market_request_does_not_call_native_sources(query):
 
 
 @pytest.mark.asyncio
-async def test_child_detail_walks_both_directions_beyond_payload_cache():
+@pytest.mark.parametrize("max_bytes", [1, 32 * 1024**2])
+async def test_child_detail_walks_both_directions_beyond_payload_cache(max_bytes):
     from types import SimpleNamespace
     machine, _, runtime, client = setup_runtime()
+    runtime.agent_pages.set_limit(max_bytes)
     client.summaries = {"root": {"sessionId": "root"}, "child": {
         "sessionId": "child", "parentSessionId": "root", "origin": "subagent", "running": True}}
 
@@ -209,4 +211,5 @@ async def test_child_detail_walks_both_directions_beyond_payload_cache():
             cmd.before = getattr(page, direction)
         cmd.before = page.newer_cursor
     assert len(runtime.agent_pages) <= 12 and not machine.sessions
+    assert runtime.agent_pages.bytes <= max_bytes
     await runtime.close()

@@ -263,3 +263,18 @@ async def test_active_command_pins_its_route_and_does_not_block_other_sessions(r
     await router.reconcile()
     assert router.owner(SID) is router.desktop
     web.control.assert_awaited_once_with("release", sid="sample", generation=web.generation)
+
+
+def test_history_limits_apply_once_across_web_and_desktop(router):
+    from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
+
+    desktop, web = router.desktop, router.web
+    assert desktop.history_pages is web.history_pages and desktop.agent_pages is web.agent_pages
+    group = [{"type": "user_msg", "msg_id": "one", "prompt": "问候"}]
+    web.history_pages[SID, "one"] = group, 1
+    desktop.agent_pages[SID, "child", "turn"] = group, None
+    router.primary = web
+    router.machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+    sample = router.machine._resource_snapshot()["cache"]
+    assert sample["dsh_page_bytes"] == sample["dsh_agent_page_bytes"] == desktop.history_pages.bytes > 0
+    assert desktop.history_pages.limit == web.agent_pages.limit == 8 * 1024 * 1024

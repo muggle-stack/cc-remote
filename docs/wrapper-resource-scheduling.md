@@ -1,14 +1,25 @@
 # Wrapper history scheduling and resource counters
 
-Each Wrapper process owns one history scheduler. The budget covers Claude and Codex page builders, their image and native agent reads, Codex cursor seeding and native navigation, Claude resume preloads and plan recovery, DSH history snapshots, and Gemini native history and agent detail reads. A separate Gemini service runs its own scheduler. Sharing across processes would require a separate coordination mechanism.
+Each Wrapper process owns one history scheduler. The budget covers Claude and Codex page builders, their image and native agent reads, Codex cursor seeding and native navigation, Claude resume preloads and plan recovery, DSH history snapshots, and Gemini native history and agent detail reads. A separately hosted Gemini service keeps its own queue and shares active read permits with the Wrapper through the owner's private state directory.
 
-The scheduler admits up to four concurrent reads, at most two per engine and one per engine/session pair. Gemini keeps its previous single native reader. Navigation, background refresh and speculative work share one active slot. The scheduler queue holds up to 128 requests, including up to 16 background requests. With a full queue, an unrelated session can still use a free slot. A busy page request gets a non-authoritative error without overwriting existing turns.
+The scheduler admits up to four concurrent reads, at most two per engine and one per engine/session pair. Gemini keeps its previous single native reader. Navigation, background refresh and speculative work share one active slot. Each process queues up to 128 requests, including up to 16 background requests. With a full queue, an unrelated session can still use a free slot. A busy page request gets a non-authoritative error without overwriting existing turns.
+
+On a device with a separate Gemini service, both processes must run a version
+that supports shared permits. During a rolling upgrade an older peer still
+uses process-local admission. An in-process deployment needs no lock files.
+In shared mode, nonblocking file locks in `history-slots/` enforce the four
+active reads and the one background read across both processes. The files
+contain no session identifiers or history. Keep them in place while either
+process is running. Process exit releases the locks. A waiting process can
+reserve the next free permit, so a busy peer cannot immediately refill every
+slot. One timer per waiting scheduler retries after 20 ms. Queue priority,
+per-engine checks and counters remain local to each process.
 
 All four engines use background priority for navigation indexes, selected navigation pages and archives. When no slot or queue position is available, the Wrapper returns a requester-scoped `TurnNavigation` error. Ordinary `GetHistory` requests keep foreground priority. Only bounded internal producers can wait outside the queue.
 
-Eligible foreground reads go first. A queued background read joins foreground FIFO priority after two seconds. Running reads finish normally. Queued cancellations leave the queue immediately. A cancelled client cannot free an active slot while a thread continues reading. Wrapper shutdown cancels queued requests and drains the scheduler before closing history providers.
+Eligible foreground reads go first. A queued background read joins foreground FIFO priority after two seconds. Running reads finish normally. Queued cancellations leave the queue immediately. A cancelled client cannot free an active slot while a thread continues reading. Wrapper shutdown cancels queued requests and drains the scheduler before closing history providers. In shared mode, shutdown interrupts DSH snapshot and baseline RPCs and Codex history RPCs at their call boundaries. A mixed read retains its permit through the current disk operation. Once shutdown starts it cannot enter another RPC.
 
-A full queue admits bounded producers in FIFO order within each priority class. Only the first producer in each class listens for capacity. Admission resumes at the native read, preserving earlier catalog work. The Wrapper coalesces updates to a pending refresh and retains at most 128 distinct refresh tasks. It logs extra keys and counts them in `totals.refresh_overflow`. A superseded pagination cursor expires. Speculative prefetch starts only when readers are idle.
+A full queue admits bounded producers in FIFO order within each priority class. Only the first producer in each class listens for capacity. While the queue is full, those two heads participate in shared permit reservations without taking queue space. Cancelling a head withdraws its reservation. Admission resumes at the native read, preserving earlier catalog work. The Wrapper coalesces updates to a pending refresh and retains at most 128 distinct refresh tasks. It logs extra keys and counts them in `totals.refresh_overflow`. A superseded pagination cursor expires. Speculative prefetch starts only when readers are idle.
 
 Live Claude plan events continue to update the store when a reader is busy. One deferred native reconciliation per affected session checks the source when capacity returns. Invalidation cancels it. Plan queries, dismissals and rollback queue the actual projection under the resolved session ID with both locks released. Publication checks session identity, history continuity, the source fingerprint and the input plan. Recording a client-message alias preserves continuity. A destructive history change breaks it.
 
@@ -92,6 +103,8 @@ The Wrapper writes a `wrapper resources` log entry on startup and then every 60 
 - `commands` measures admitted command work. History runs separately. `history` reports admitted reads, waiting time, occupancy, failures and saturation. `backpressure` counts producers waiting for queue space, `deferred` counts immediate reads handed off and `busy` counts rejected requests. `totals.pages` counts pages returned without an error. `totals.page_joins` counts callers sharing an in-flight page. `page_cache_hits` and `indexed_page_hits` refer to different cache layers.
 - `claude_index_bytes` and `claude_verified_bytes` count logical bytes consumed during profiled page scans and strict prefix verification. `history_wire_bytes` measures serialized page replies. `preview_source_bytes` uses reported file sizes. None of these measures physical disk traffic.
 - `ring_wire_bytes` counts serialized replay entries. DSH page and agent page counts cover the shared cache once. The history index and its WAL report separate file sizes. The process tree sums sampled RSS, including shared pages once per process. Independently hosted services are outside that tree. Never base eviction on this sum alone. Service ownership, external service usage, system pressure and cgroup headroom require separate checks. Linux reports host available memory and cgroup v2 counters where readable. macOS reports the native pressure level. Missing probes and unlimited cgroup limits are null.
+- `history.shared_permits` reports local participation. `shared_contention` counts requests that encountered a busy shared permit at least once. The independent worker includes its own history counters and native cache usage in `antigravity_idle.history` when it supplies an idle sample.
+- DSH cache weights count serialized event groups once on insertion. Detail and image requests can recover evicted groups using the original snapshot and page boundaries. An expired DSH snapshot resets the detail cursor. Temporary transport errors preserve the retry position. The Gemini native history cache charges projected transcript bytes. Only reuse validated by the native reader counts as a hit. These gauges exclude Python object overhead and live handles.
 - `sessions.capacity` describes the existing resident pool checks. A candidate can still be visible to another client. Observation does not close any session. Disconnect counters distinguish a returned SDK call from an unconfirmed outcome.
 
 ## Claude idle observation
@@ -289,12 +302,21 @@ stay the same. RSS also depends on active work and external services.
 | Device · replay per session, all engines | configured ceiling (default 24 MiB) | 12 MiB | 8 MiB |
 | Device · Codex details per account | 64 MiB | 32 MiB | 16 MiB |
 | Device · speculative Codex history reads | on | on | off |
+| Device · DSH main turns (up to 64) | 32 MiB | 16 MiB | 8 MiB |
+| Device · DSH agent pages (up to 12) | 32 MiB | 16 MiB | 8 MiB |
+| Device · Gemini native history (up to 2) | 48 MiB | 32 MiB | 24 MiB |
 | Browser · history and inline images | 48 + 24 | 24 + 12 | 12 + 6 |
 | Browser · session runtimes | 64 | 24 | 10 |
 | Browser · parked previews | 8 | 3 | 1 |
 | Browser · pages per agent detail window | 3 | 2 | 1 |
 | Browser · serialized events per agent detail window | 16 MiB | 8 MiB | 4 MiB |
 | Browser · older page prefetch | on | on | off |
+
+Lowering a budget evicts the least recently used entries. An oversized result
+is served directly without flushing unrelated entries. A small budget can
+require extra reads when alternating between two large transcripts. DSH
+handoff shares the same caches across both transports. Cache limits leave
+the source history, live transcript and wire page sizes unchanged.
 
 The Wrapper persists only the mode and schema in `resource-profile.json` in
 its state directory. A successful write applies to resident and new sessions,

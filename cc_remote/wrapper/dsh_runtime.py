@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -17,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
+
+from pydantic import TypeAdapter
 
 from cc_remote.attachments import validate_attachments
 from cc_remote.protocol import (
@@ -28,7 +29,8 @@ from cc_remote.protocol import (
 )
 from cc_remote.log import logger
 from cc_remote.wrapper.command_router import UNHANDLED_COMMAND
-from cc_remote.wrapper.history_scheduler import HistoryReadBusy
+from cc_remote.wrapper.history_payload_cache import HistoryPayloadCache
+from cc_remote.wrapper.history_scheduler import HistoryReadBusy, history_rpc
 from cc_remote.wrapper.claude_questions import AskUnavailable
 from cc_remote.wrapper.dsh_client import (
     DshClient, DshConnection, DshDesktop, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
@@ -70,6 +72,24 @@ def preset_presentation(preset: dict) -> dict:
                          else (preset.get("name") or preset["id"], preset.get("description", "")))
     return {"id": preset["id"], "name": name, "description": description,
             "is_default": preset.get("isDefault", False), "available": "broken" not in preset}
+
+
+_EVENTS = TypeAdapter(list[dict])
+
+
+def _page_bytes(page):
+    return len(_EVENTS.dump_json(page[0]))
+
+
+@dataclass(frozen=True)
+class DshHistoryCursor:
+    """Retain the exact original native page independently of its heavier payload."""
+
+    through: int
+    before: int | None = None
+    limit: int = 100
+    owner: str | None = None
+    read_native: bool = True
 
 
 @dataclass
@@ -124,11 +144,12 @@ class DshRuntime:
         self.permissions: list[dict] = []
         self.default_model: str | None = None
         self.default_effort: str | None = None
-        self.history_pages: OrderedDict[tuple[str, str], tuple[list, int]] = OrderedDict()
+        limit = machine._resource_budget.dsh_page_bytes
+        self.history_pages = HistoryPayloadCache[tuple[str, str], tuple[list, int]](64, limit, _page_bytes)
         self.agent_links: OrderedDict[tuple[str, str, int, int], int] = OrderedDict()
-        self.agent_pages: OrderedDict[tuple[str, str, str], tuple[list, int | None, int]] = OrderedDict()
+        self.agent_pages = HistoryPayloadCache[tuple[str, str, str], tuple[list, int | None]](12, limit, _page_bytes)
         self.changes = DshChanges(self)
-        self.history_cursors: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self.history_cursors: OrderedDict[tuple[str, str], DshHistoryCursor] = OrderedDict()
         self.fork_boundaries: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.image_refs: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.builds: dict[str, int] = {}
@@ -337,7 +358,8 @@ class DshRuntime:
         if cmd.type == "get_turn_detail":
             msg = TurnDetail(session_id=sid, turn_id=cmd.turn_id,
                 revision=self.machine.instance_id, before=cmd.before,
-                authoritative=False, error=str(exc), to=cmd.client_id)
+                authoritative=False, reset_required=exc.code == "history_expired",
+                error=str(exc), to=cmd.client_id)
             await self.machine.transport.send(msg)
             return msg
         if cmd.type == "list_sessions":
@@ -441,22 +463,20 @@ class DshRuntime:
                 raise DshError("invalid_history", "DSH 记录格式不兼容，请检查版本后重新读取。") from None
         return projection, frames
 
-    def _cache_history(self, sid, snapshot, projection, events):
+    @staticmethod
+    def _history_groups(events):
+        for group in group_history_events(events):
+            for row in materialize_history_turns(group):
+                yield row["id"], group
+
+    def _cache_history(self, sid, snapshot, projection, events, *, before, limit, read_native=True):
         self.cache_forks(sid, projection)
-        groups = group_history_events(events)
-        for group in groups:
-            rows = materialize_history_turns(group)
-            for row in rows:
-                key = (sid, row["id"])
-                self.history_pages[key] = (group, snapshot["cursor"])
-                self.history_pages.move_to_end(key)
-                self.history_cursors[key] = snapshot["cursor"]
-                self.history_cursors.move_to_end(key)
-        # Finite heavyweight cache. Misses trigger another read-only page.
-        while len(self.history_pages) > 64 or sum(
-            sum(len(str(e)) for e in page[0]) for page in self.history_pages.values()
-        ) > 32 * 1024 * 1024:
-            self.history_pages.popitem(last=False)
+        for turn, group in self._history_groups(events):
+            key = (sid, turn)
+            owner = next((e["turn_id"] for e in group if e["type"] == "turn_binding"), None)
+            self.history_pages[key] = (group, snapshot["cursor"])
+            self.history_cursors[key] = DshHistoryCursor(snapshot["cursor"], before, limit, owner, read_native)
+            self.history_cursors.move_to_end(key)
         while len(self.history_cursors) > 8192:
             self.history_cursors.popitem(last=False)
         for refs in projection.image_refs.values():
@@ -502,14 +522,14 @@ class DshRuntime:
         client = self.client
         try:
             return await self.machine._history_scheduler.run(
-                "dsh", sid, lambda: client.history_snapshot(sid, **params), background=background)
+                "dsh", sid, lambda: history_rpc(client.history_snapshot, sid, **params), background=background)
         except HistoryReadBusy as exc:
             raise DshError("history_busy", str(exc)) from exc
 
     async def navigation_archive(self, sid):
         await self.connection()
         baseline = await self.machine._history_scheduler.run(
-            "dsh", sid, lambda: self.client.history_baseline(sid), background=True)
+            "dsh", sid, lambda: history_rpc(self.client.history_baseline, sid), background=True)
         outline = baseline["values"].get("turnOutline")
         if not isinstance(outline, list):
             return None
@@ -518,14 +538,11 @@ class DshRuntime:
         if (any(type(seq) is not int or not 0 <= seq <= cut for seq in starts)
                 or any(first >= second for first, second in zip(starts, starts[1:]))):
             raise HistoryNavigationUnavailable
-        autonomous = {f"dsh-turn-{item['turn']}": item["seq"] for item in outline
-                      if type(item.get("turn")) is int}
         if not starts:
             return []
         before = None
         pages = []
         seen_starts = set()
-        cursors = {}
         size = 0
         while True:
             snapshot = await self._read_snapshot(
@@ -546,15 +563,6 @@ class DshRuntime:
             for row in rows:
                 owner = bindings.get(row["id"], row["id"])
                 await self._attach_history_changes(sid, row, owner, changes)
-                seq = autonomous.get(owner)
-                if seq is None:
-                    seq = self._sequence(owner) if owner.startswith("dsh-seq-") else None
-                if seq is None:
-                    end = records[-1]["event"]["seq"]
-                else:
-                    i = bisect_right(starts, seq)
-                    end = starts[i] - 1 if i < len(starts) else cut
-                cursors[(sid, row["id"])] = end
                 refs = projection.image_refs.get(row["id"])
                 if refs:
                     row["imageRefs"] = [{k: v for k, v in ref.items() if k != "attachment"} for ref in refs]
@@ -563,7 +571,7 @@ class DshRuntime:
                 if size > ARCHIVE_MAX_BYTES:
                     raise HistoryNavigationUnavailable
                 page.append(turn)
-            self._cache_history(sid, snapshot, projection, events)
+            self._cache_history(sid, snapshot, projection, events, before=before, limit=144)
             pages.append(page)
             if not snapshot["hasMore"]:
                 break
@@ -573,11 +581,6 @@ class DshRuntime:
             before = next_before
         if not seen_starts.issuperset(starts):
             raise HistoryNavigationUnavailable
-        # An evicted process/image page must re-read the old native turn, not
-        # the newest page at the whole session's asOfSeq watermark.
-        self.history_cursors.update(cursors)
-        while len(self.history_cursors) > 8192:
-            self.history_cursors.popitem(last=False)
         return [turn for page in reversed(pages) for turn in page]
 
     async def handle_get_history(self, cmd, *, publish=True, index_only=False, background=False):
@@ -588,25 +591,27 @@ class DshRuntime:
         live_seq = ctx.seq if ctx else 0
         before_seq = None
         if cmd.before:
-            cached = self.history_pages.get((sid, cmd.before))
-            if cached:
-                bindings = [e for e in cached[0] if e["type"] == "turn_binding"]
-                before_seq = self._sequence(bindings[0]["turn_id"]) if bindings else None
+            cursor = self.history_cursors.get((sid, cmd.before))
+            if cursor:
+                before_seq = self._sequence(cursor.owner) if cursor.owner else None
             elif cmd.before.startswith("dsh-seq-"):
                 before_seq = self._sequence(cmd.before)
             else:
                 raise DshError("history_expired", "历史分页已过期，请刷新会话。")
+        limit = min(100, (cmd.limit or 4)*3)
         snapshot = await self._read_snapshot(
-            sid, background=background, before_seq=before_seq, max_messages=min(100, (cmd.limit or 4)*3))
+            sid, background=background, before_seq=before_seq, max_messages=limit)
         snapshot = self.sidechats.filter_snapshot(sid, snapshot)
         projection, frames = self._project(snapshot)
         changes = {}
+        read_native = getattr(cmd, "capture_changes", True)
         if not index_only:
             changes = await self._capture_history_changes(sid, projection, frames,
-                read_native=getattr(cmd, "capture_changes", True), ctx=ctx)
+                read_native=read_native, ctx=ctx)
         events = history_events(frames)
         if not index_only:
-            self._cache_history(sid, snapshot, projection, events)
+            self._cache_history(sid, snapshot, projection, events, before=before_seq, limit=limit,
+                                read_native=read_native)
         rows = list(materialize_history_turns(events, include_live_detail=True))
         owners = {frame.msg_id: frame.turn_id for frame in frames if isinstance(frame, TurnBinding)}
         for row in rows:
@@ -641,6 +646,15 @@ class DshRuntime:
             await self.snapshot_projections(ctx, snapshot)
         return result
 
+    async def _restore_page(self, sid, cursor):
+        # The watermark alone points to the newest page, even for a turn
+        # reached via an older page or the navigation archive.
+        snapshot = await self._read_snapshot(
+            sid, through_seq=cursor.through, before_seq=cursor.before, max_messages=cursor.limit)
+        if snapshot["cursor"] != cursor.through:
+            raise DshError("history_expired", "DSH 历史已更新，请刷新会话。")
+        return self._project(self.sidechats.filter_snapshot(sid, snapshot))
+
     async def handle_get_turn_detail(self, cmd):
         from cc_remote.wrapper.machine import _turn_detail_page
 
@@ -648,14 +662,20 @@ class DshRuntime:
         if cmd.revision not in {None, self.machine.instance_id}:
             cached = None
         else:
-            cached = self.history_pages.get(key)
-            if cached is None and key in self.history_cursors:
-                snapshot = await self._read_snapshot(cmd.session_id,
-                    through_seq=self.history_cursors[key], max_messages=100)
-                projection, frames = self._project(snapshot)
-                self._cache_history(cmd.session_id, snapshot, projection,
-                    history_events(frames))
-                cached = self.history_pages.get(key)
+            cached = self.history_pages.lookup(key)
+            if cached is None and (cursor := self.history_cursors.get(key)) is not None:
+                projection, frames = await self._restore_page(cmd.session_id, cursor)
+                if self.history_cursors.get(key) == cursor:
+                    await self._capture_history_changes(cmd.session_id, projection, frames, read_native=cursor.read_native)
+                # A newer page can arrive during I/O. Don't overwrite its
+                # cursor or cache the rest of an old page over current data.
+                if self.history_cursors.get(key) == cursor:
+                    for turn, group in self._history_groups(history_events(frames)):
+                        if turn == cmd.turn_id:
+                            # Serve even a single turn larger than the cache.
+                            cached = group, cursor.through
+                            self.history_pages[key] = cached
+                            break
         result = TurnDetail(session_id=cmd.session_id, turn_id=cmd.turn_id,
                             revision=self.machine.instance_id, before=cmd.before, to=cmd.client_id)
         if cached is not None:
@@ -751,7 +771,7 @@ class DshRuntime:
                 earliest = part == "head"
                 before = None if part in {"head", "tail"} else part
                 key = (cmd.session_id, cmd.run_id, f"{source}:{stop}")
-                cached = self.agent_pages.get(key)
+                cached = self.agent_pages.lookup(key)
                 if cached is None:
                     snapshot = await self._read_snapshot(cmd.run_id, through_seq=through,
                         before_seq=stop if stop <= through else None, max_messages=40)
@@ -769,14 +789,9 @@ class DshRuntime:
                 events = history_events(frames)
                 lower = (snapshot["records"][0]["event"]["seq"]
                          if snapshot.get("hasMore") and snapshot["records"] else None)
-                size = len(json.dumps(events, ensure_ascii=False).encode())
-                self.agent_pages[key] = (events, lower, size)
-                while (len(self.agent_pages) > 12 or
-                       sum(p[2] for p in self.agent_pages.values()) > 32 * 1024 * 1024):
-                    self.agent_pages.popitem(last=False)
+                self.agent_pages[key] = (events, lower)
             else:
-                events, lower, _ = cached
-                self.agent_pages.move_to_end(key)
+                events, lower = cached
             page, more, oldest, newer, newest = _turn_detail_page(events, before=before,
                 limit=cmd.limit or 192, max_bytes=2 * 1024 * 1024, earliest=earliest, agent=True)
             prefix = f"ds1:{through}:"
@@ -818,9 +833,7 @@ class DshRuntime:
             raise DshError("history_expired", "图片引用已更新，请刷新对应历史页。")
         attachment = self.image_refs.get((cmd.session_id, cmd.image_id))
         if not attachment and (cursor := self.history_cursors.get((cmd.session_id, cmd.turn_id))) is not None:
-            snapshot = await self._read_snapshot(cmd.session_id, through_seq=cursor, max_messages=100)
-            snapshot = self.sidechats.filter_snapshot(cmd.session_id, snapshot)
-            projection, frames = self._project(snapshot)
+            projection, _ = await self._restore_page(cmd.session_id, cursor)
             attachment = next((ref["attachment"] for ref in projection.image_refs.get(cmd.turn_id, ())
                                if ref["image_id"] == cmd.image_id), None)
         if not attachment:

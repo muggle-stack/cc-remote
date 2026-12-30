@@ -73,7 +73,7 @@ async def test_all_four_native_page_paths_share_budget(monkeypatch):
     machine._build_official_codex_history = AsyncMock(
         return_value=History(session_id="cx", revision="v"))
     machine._dsh.client = SimpleNamespace(history_snapshot=AsyncMock(return_value={}))
-    native = object()
+    native = SimpleNamespace(transcript=SimpleNamespace(total_bytes=7))
     monkeypatch.setattr(antigravity_runtime, "read_native_history", lambda *_: native)
     first, release = asyncio.Event(), asyncio.Event()
 
@@ -938,3 +938,334 @@ async def test_missed_mirror_survives_task_limit_and_does_not_cross_reopened_wat
     await machine._poll_watches_once()
     assert [msg.sid for msg in transport.sent if msg.type == "history"] == ["s"]
     assert not new.get("mirror_retry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_shared_history_fairness_and_cancelled_active_reader(tmp_path, background):
+    from cc_remote.wrapper.history_scheduler import HistoryReadDeferred
+
+    capacity = 2 if background else 1
+    wrapper, service = [HistoryScheduler(capacity=capacity, shared_owner=tmp_path) for _ in range(2)]
+    started, release = asyncio.Event(), asyncio.Event()
+    admitted, finish = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def first():
+        started.set()
+        await release.wait()
+
+    async def peer():
+        order.append("remote")
+        admitted.set()
+        await finish.wait()
+
+    async def local():
+        order.append("local")
+
+    tasks = [asyncio.create_task(wrapper.run("dsh", "a", first, background=background))]
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not service.can_prefetch()
+        with pytest.raises(HistoryReadDeferred):
+            await service.run("antigravity", "probe", peer, background=background, wait=False)
+        remote = asyncio.create_task(service.run("antigravity", "b", peer, background=background))
+        tasks.append(remote)
+        await asyncio.sleep(0)
+        assert service.snapshot()["waiting"] == 1
+        tasks.append(asyncio.create_task(wrapper.run("claude", "c", local, background=background)))
+        if background:
+            await wrapper.run("codex", "d", AsyncMock(), wait=False)
+        release.set()
+        await asyncio.wait_for(admitted.wait(), 2)
+        assert order == ["remote"]
+        remote.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await remote
+        # A disconnected waiter cannot return its worker's permit.
+        with pytest.raises(HistoryReadDeferred):
+            await wrapper.run("codex", "e", local, background=background, wait=False)
+        finish.set()
+        await asyncio.wait_for(tasks[-1], 2)
+        assert order == ["remote", "local"]
+        assert wrapper.can_prefetch()
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(wrapper.close(), service.close())
+
+
+@pytest.mark.asyncio
+async def test_shared_reservation_cancelled_and_separate_owner_isolated(tmp_path):
+    held, waiting = [HistoryScheduler(capacity=1, shared_owner=tmp_path) for _ in range(2)]
+    other = HistoryScheduler(capacity=1, shared_owner=tmp_path / "other")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def work():
+        entered.set()
+        await release.wait()
+
+    active = asyncio.create_task(held.run("dsh", "a", work, background=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await other.run("antigravity", "a", AsyncMock(), background=True, wait=False)
+        pending = asyncio.create_task(waiting.run("antigravity", "b", AsyncMock(), background=True))
+        await asyncio.sleep(0)
+        assert waiting.snapshot()["waiting"] == 1
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        release.set()
+        await active
+        await held.run("codex", "c", AsyncMock(), background=True, wait=False)
+    finally:
+        release.set()
+        await active
+        await asyncio.gather(held.close(), waiting.close(), other.close())
+
+
+@pytest.mark.asyncio
+async def test_shared_history_process_exit_returns_permits(tmp_path):
+    import sys
+
+    from cc_remote.wrapper.history_scheduler import HistoryReadDeferred
+
+    scheduler = HistoryScheduler(capacity=1, shared_owner=tmp_path)
+    code = """
+import asyncio, os, sys
+from pathlib import Path
+from cc_remote.wrapper.history_scheduler import HistoryScheduler
+
+async def hold():
+    print("ready", flush=True)
+    sys.stdin.readline()
+    os._exit(0)
+
+asyncio.run(HistoryScheduler(capacity=1, shared_owner=Path(sys.argv[1])).run(
+    "antigravity", "a", hold, background=True))
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-B", "-c", code, str(tmp_path),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        assert await asyncio.wait_for(process.stdout.readline(), 10) == b"ready\n"
+        with pytest.raises(HistoryReadDeferred):
+            await scheduler.run("claude", "b", AsyncMock(), wait=False)
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), 5) == 0
+        await scheduler.run("claude", "b", AsyncMock(), background=True, wait=False)
+    finally:
+        process.stdin.close()
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await scheduler.close()
+    assert all(p.stat().st_size == 0 and p.stat().st_mode & 0o077 == 0
+               for p in (tmp_path / "history-slots").iterdir())
+
+
+def test_shared_history_never_follows_slot_symlinks(tmp_path):
+    target = tmp_path / "unexpected"
+    target.write_bytes(b"unchanged")
+    root = tmp_path / "history-slots"
+    root.mkdir(mode=0o700)
+    (root / "next-read").symlink_to(target)
+    with pytest.raises(OSError):
+        HistoryScheduler(shared_owner=tmp_path)
+    assert target.read_bytes() == b"unchanged"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["snapshot", "baseline", "codex"])
+async def test_shared_shutdown_cancels_native_history_rpc_after_client_leaves(tmp_path, operation):
+    from cc_remote.wrapper.codex_history import CodexOfficialHistory
+    from tests.test_dsh_runtime import setup_runtime
+
+    machine, _, runtime, client = setup_runtime()
+    scheduler = machine._history_scheduler = HistoryScheduler(capacity=1, shared_owner=tmp_path)
+    started, stop, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def rpc(*args, **kwargs):
+        started.set()
+        try:
+            await stop.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    if operation == "codex":
+        reader = CodexOfficialHistory(4096, rpc=rpc)
+        request = scheduler.run("codex", "x", lambda: reader._fetch_summary("x", None, 4))
+    elif operation == "snapshot":
+        client.history_snapshot = rpc
+        request = runtime._read_snapshot("dsh@session")
+    else:
+        runtime.connection = AsyncMock()
+        client.history_baseline = rpc
+        request = runtime.navigation_archive("dsh@session")
+
+    waiter = asyncio.create_task(request)
+    await asyncio.wait_for(started.wait(), 2)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not cancelled.is_set() and scheduler.snapshot()["active"] == 1
+    closing = asyncio.create_task(scheduler.close())
+    try:
+        await asyncio.wait_for(cancelled.wait(), 1)
+    finally:
+        stop.set()
+        await asyncio.wait_for(closing, 2)
+    assert scheduler.snapshot()["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_shutdown_drains_thread_between_codex_rpcs(tmp_path):
+    import threading
+
+    from cc_remote.wrapper.codex_history import CodexOfficialHistory
+    from cc_remote.wrapper.history_scheduler import HistoryReadDeferred
+
+    scheduler, peer = [HistoryScheduler(capacity=1, shared_owner=tmp_path) for _ in range(2)]
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    rpc = AsyncMock()
+    reader = CodexOfficialHistory(4096, rpc=rpc)
+
+    def disk():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    async def mixed():
+        await reader._fetch_summary("a", None, 4)
+        await asyncio.to_thread(disk)
+        await reader._fetch_summary("a", "next", 4)
+
+    waiter = asyncio.create_task(scheduler.run("codex", "a", mixed))
+    await asyncio.wait_for(entered.wait(), 2)
+    closing = asyncio.create_task(scheduler.close())
+    try:
+        await asyncio.sleep(0)
+        assert not closing.done()
+        with pytest.raises(HistoryReadDeferred):
+            await peer.run("antigravity", "b", AsyncMock(), wait=False)
+    finally:
+        release.set()
+        await asyncio.wait_for(closing, 2)
+        await peer.run("antigravity", "b", AsyncMock(), wait=False)
+        await peer.close()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert rpc.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_full_background_queue_preserves_peer_turn_for_blocked_producer(tmp_path, cancel):
+    wrapper, service = [HistoryScheduler(shared_owner=tmp_path) for _ in range(2)]
+    local, remote = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def mark(name):
+        order.append(name)
+
+    tasks = [asyncio.create_task(wrapper.run("claude", "same", local.wait)),
+             asyncio.create_task(service.run("antigravity", "start", remote.wait, background=True))]
+    try:
+        await asyncio.sleep(0)
+        # Fill the queue with ineligible reads. A different engine could run
+        # immediately if the remote process yielded its background permit.
+        tasks.extend(asyncio.create_task(wrapper.run(
+            "claude", "same", AsyncMock(), background=True)) for _ in range(16))
+        tasks.append(asyncio.create_task(service.run(
+            "antigravity", "next", lambda: mark("service"), background=True)))
+        head = asyncio.create_task(wrapper.run(
+            "codex", "producer", lambda: mark("wrapper"), background=True, wait_for_space=True))
+        await asyncio.sleep(0)
+        assert wrapper.snapshot()["backpressure"] == 1
+        assert wrapper.snapshot()["background_waiting"] == 16
+        if cancel:
+            head.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await head
+        remote.set()
+        await asyncio.wait_for(tasks[-1], 2)
+        if not cancel:
+            await asyncio.wait_for(head, 2)
+        assert order == (["service"] if cancel else ["wrapper", "service"])
+    finally:
+        local.set()
+        remote.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(wrapper.close(), service.close())
+
+
+def test_shared_slots_close_partial_initialization_with_live_traceback(tmp_path, monkeypatch):
+    from cc_remote.wrapper import history_slots
+
+    with_string = history_slots.HistorySlots(str(tmp_path), 1)
+    with_string.close()
+    opened = []
+    real_open = history_slots._open
+
+    def fail(path):
+        if path.name == "1":
+            raise OSError("no file descriptors")
+        opened.append(real_open(path))
+        return opened[-1]
+
+    monkeypatch.setattr(history_slots, "_open", fail)
+    with pytest.raises(OSError, match="no file descriptors") as exc:
+        history_slots.HistorySlots(tmp_path, 4)
+    assert exc.value.__traceback__ and len(opened) == 4
+    assert all(file.closed for file in opened)
+
+
+@pytest.mark.asyncio
+async def test_full_queue_promotes_head_on_cancellation_even_when_sid_still_busy(tmp_path):
+    scheduler = HistoryScheduler(max_waiting=1, shared_owner=tmp_path)
+    release = asyncio.Event()
+    running = asyncio.create_task(scheduler.run("claude", "a", release.wait))
+    queued = asyncio.create_task(scheduler.run("claude", "a", AsyncMock()))
+    head = asyncio.create_task(scheduler.run("claude", "a", AsyncMock(), wait_for_space=True))
+    try:
+        await asyncio.sleep(0)
+        assert scheduler.snapshot()["backpressure"] == 1
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        await asyncio.sleep(0)
+        assert scheduler.snapshot()["waiting"] == 1
+        assert not head.done()
+    finally:
+        release.set()
+        await asyncio.gather(running, head)
+        await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_full_queue_cancel_after_grant_returns_shared_permit(tmp_path):
+    from cc_remote.wrapper.history_slots import HistorySlots
+
+    peer = HistorySlots(tmp_path, 1)
+    slot = peer.take(False)
+    scheduler = HistoryScheduler(capacity=1, max_waiting=0, shared_owner=tmp_path)
+    read = AsyncMock()
+    waiting = asyncio.create_task(scheduler.run("codex", "a", read, wait_for_space=True))
+    try:
+        await asyncio.sleep(0)
+        assert scheduler.snapshot()["backpressure"] == 1
+        peer.release(slot, False)
+        scheduler._dispatch()
+        assert scheduler.snapshot()["active"] == 1
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        read.assert_not_awaited()
+        assert scheduler.snapshot()["active"] == 0
+        assert peer.take(False) == slot
+        peer.release(slot, False)
+    finally:
+        peer.close()
+        await scheduler.close()

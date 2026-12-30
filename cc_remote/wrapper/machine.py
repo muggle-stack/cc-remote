@@ -2618,7 +2618,10 @@ class WrapperMachine:
         self._dsh_idle = DshIdleObserver()
         self._antigravity_idle = AntigravityIdleObserver()
         self._idle_observers = (self._claude_idle, self._codex_idle, self._dsh_idle, self._antigravity_idle)
-        self._history_scheduler = HistoryScheduler()
+        # The independent worker's own state directory differs from the
+        # owner's. Use the same device root as its resource profile.
+        shared_owner = cfg.state_dir if cfg.antigravity_service_socket else cfg.antigravity_owner_state_dir
+        self._history_scheduler = HistoryScheduler(shared_owner=shared_owner)
         self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
         self._history_refresh_tasks: dict[
@@ -15956,6 +15959,11 @@ class WrapperMachine:
         for ctx in self.sessions.values():
             ctx.buffer.set_target_bytes(budget.replay_bytes(self.cfg.ring_max_bytes))
         self._codex_history.set_detail_limit(budget.codex_detail_bytes)
+        # Both DSH transports share the same page objects across handoff.
+        dsh = getattr(self._dsh, "primary", self._dsh)
+        dsh.history_pages.set_limit(budget.dsh_page_bytes)
+        dsh.agent_pages.set_limit(budget.dsh_page_bytes)
+        self._antigravity.cached_history.set_limit(budget.gemini_history_bytes)
 
     async def _handle_resource_profile(self, cmd):
         from cc_remote.protocol import ResourceProfile
@@ -16006,8 +16014,21 @@ class WrapperMachine:
                 "history_page_bytes": self._finished_history_pages.bytes,
                 "codex_detail_bytes": sum(r._detail_cache_bytes for r in readers.values()),
                 "gemini_native_entries": len(self._antigravity.cached_history),
+                "gemini_native_bytes": self._antigravity.cached_history.bytes,
+                "gemini_native_hits": self._antigravity.history_cache_hits,
+                "gemini_native_projections": self._antigravity.history_projections,
                 "dsh_pages": len(dsh.history_pages),
+                "dsh_page_bytes": dsh.history_pages.bytes,
+                "dsh_page_hits": dsh.history_pages.hits,
+                "dsh_page_misses": dsh.history_pages.misses,
+                "dsh_page_evictions": dsh.history_pages.evictions,
+                "dsh_page_oversized": dsh.history_pages.oversized,
                 "dsh_agent_pages": len(dsh.agent_pages),
+                "dsh_agent_page_bytes": dsh.agent_pages.bytes,
+                "dsh_agent_page_hits": dsh.agent_pages.hits,
+                "dsh_agent_page_misses": dsh.agent_pages.misses,
+                "dsh_agent_page_evictions": dsh.agent_pages.evictions,
+                "dsh_agent_page_oversized": dsh.agent_pages.oversized,
                 "dsh_export_disk_bytes": sum(row[3] for host in dsh_hosts for row in host.features.exports.values()),
             },
             "totals": dict(self._resource_counts),
