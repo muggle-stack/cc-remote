@@ -126,6 +126,7 @@ class SessionContext:
     # deterministically (never leak into whatever is currently focused).
     key: Optional[str] = None
     seq: int = 0                       # per-session monotonic counter
+    retired: bool = field(default=False, init=False)  # detached from the resident pool
     state: State = "idle"
     engine: str = "claude"             # "claude" (SdkHandle) | "codex" (CodexHandle)
     # Claude's complete local account boundary. ``session_id`` remains the

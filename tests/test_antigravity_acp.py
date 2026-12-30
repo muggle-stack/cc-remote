@@ -3308,3 +3308,18 @@ async def test_gemini_history_budget_is_independent_of_native_turns_and_live_han
     assert again.turns == first.turns and again.revision == first.revision
     assert not cache and not machine.sessions and not client.prompts
     assert cache.oversized == 1 and runtime.history_projections == 2
+
+
+@pytest.mark.asyncio
+async def test_switch_to_evicted_gemini_continues_first_live_sequence(wire):
+    machine, transport, _, client = wire
+    ctx = await new_session(machine)
+    sid = add_saved_conversation(client, ctx.sdk.native_id)
+    assert ctx.seq > 0
+    await machine._detach_idle_session(sid)
+    transport.sent.clear()
+    await machine._handle(SwitchSession(engine="antigravity", session_id=sid))
+    frames = [m.seq for m in transport.sent if m.sid == sid and m.seq is not None]
+    assert machine.sessions[sid] is not ctx
+    assert frames and frames[0] == ctx.seq + 1
+    assert machine.sessions[sid].buffer.tail_seq == frames[-1]

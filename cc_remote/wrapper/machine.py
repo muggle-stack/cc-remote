@@ -2517,7 +2517,7 @@ class WrapperMachine:
         # pool key -> (confirmed subprocess exit, cwd). False retains an
         # uncertain close: neither a retry nor a cold resume may assume exit.
         self._released_claude_sessions: dict[str, tuple[asyncio.Future[bool], str]] = {}
-        # Last event sequence of each session that left the pool this lifetime.
+        # Last event sequence for nonresident wire IDs, scoped to this Wrapper.
         self._retired_seqs: OrderedDict[str, int] = OrderedDict()
         # Side chats are resident, owner-scoped state rather than one-shot UI
         # events. Serialize their catalog mutations with reconnect snapshots so
@@ -3372,9 +3372,9 @@ class WrapperMachine:
         return str(path) if path is not None else None
 
     def _claude_transcript_is_huge(self, profile_id: str | None, session_id: str) -> bool:
-        path = self._claude_transcript_path(
-            self._claude_profile(profile_id), session_id, directory=self.cfg.cc_cwd)
         try:
+            path = self._claude_transcript_path(
+                self._claude_profile(profile_id), session_id, directory=self.cfg.cc_cwd)
             return path is not None and os.path.getsize(path) > self.cfg.history_source_max_bytes
         except OSError:
             return False
@@ -10050,12 +10050,12 @@ class WrapperMachine:
                         and await asyncio.to_thread(
                             self._claude_transcript_is_huge, bootstrap_profile_id,
                             bootstrap_native_sid)):
-                    # Loading it takes a minute and nothing is served meanwhile;
-                    # whoever opens it resumes it. A blank session in its place
-                    # would hold a resident slot and, with the Claude service,
-                    # survive restarts and pile up.
-                    log.info("large session left for its viewer to resume",
-                             session_id=bootstrap_native_sid)
+                    # The command loop starts after bootstrap. Defer the SDK
+                    # resume to an explicit switch, without creating a blank
+                    # replacement that would survive in the Claude service.
+                    # Leave focus unset to avoid routing the next command
+                    # to a recovered resident from another working directory.
+                    log.info("deferred automatic Claude resume above history limit")
                     deferred = True
                 else:
                     ctx = await self._spawn(
@@ -10075,14 +10075,11 @@ class WrapperMachine:
                 self._focus_session(ctx)
                 log.info("wrapper running", session_id=ctx.session_id,
                          key=self.focused_sid)
-                # If the transport connected while bootstrap was still spawning, its
-                # first hello described an empty pool. Re-announce the focused session;
-                # when still disconnected this remains a harmless best-effort send.
-                await self._on_transport_connected()
-            else:
-                if not deferred:
-                    log.warning("Claude bootstrap unavailable; continuing with empty pool")
-                await self._on_transport_connected()
+            elif not deferred:
+                log.warning("Claude bootstrap unavailable; continuing with empty pool")
+            # The first transport hello may have described an empty pool while
+            # native sessions were still being restored.
+            await self._on_transport_connected()
 
             self._watch_task = asyncio.create_task(self._watch_loop())
             resource_watch = asyncio.create_task(self._resource_loop())
@@ -10671,7 +10668,7 @@ class WrapperMachine:
             # The lease was stale or the official turn completed while the
             # replacement wrapper connected. It was spawned only for recovery;
             # leave the resident slot available until the user focuses it.
-            self.sessions.pop(ctx.key, None)
+            self._retire_resident(ctx.key, ctx)
             self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
             try:
                 await ctx.sdk.disconnect()
@@ -11343,6 +11340,9 @@ class WrapperMachine:
 
     async def _emit_locked(self, ctx: SessionContext, msg) -> bool:
         """Publish one frame and report whether it announced a live terminal."""
+        if ctx.retired:
+            # A late SDK callback cannot consume the successor's first seq.
+            return False
         if isinstance(msg, (UserMsg, TurnSteered)):
             from cc_remote.session_messages import parse_message
             message = parse_message(msg.prompt)
@@ -11523,7 +11523,15 @@ class WrapperMachine:
                     session_id=msg.sid,
                     error_type=type(exc).__name__,
                 )
+        # Retirement may have run during the metadata awaits above. Keep this
+        # check, sequence allocation and ring append in one event-loop turn.
+        if ctx.retired:
+            return False
         if is_downstream(msg):
+            if ctx.key is None and msg.sid:
+                # Native callbacks can precede registration. Only a failed
+                # attempt needs to hand these numbers to another context.
+                self._continue_replay(msg.sid, ctx)
             msg.seq = ctx.next_seq()
             buffered = msg
             if isinstance(msg, AskUser) and msg.model_fallback is not None:
@@ -11632,6 +11640,8 @@ class WrapperMachine:
             log.warning("Codex compaction metadata unavailable", error_type=type(exc).__name__)
 
     async def _emit(self, ctx: SessionContext, msg) -> None:
+        if ctx.retired:
+            return
         if (isinstance(msg, ProcessEvent) and msg.kind == "compaction" and ctx.engine == "codex"
                 and msg.phase == "end" and msg.status == "succeeded"):
             await self._complete_codex_compaction(ctx, msg)
@@ -15974,10 +15984,37 @@ class WrapperMachine:
             if watch.get("mirror_retry") and self._watch.get(sid) is watch:
                 await self._mirror_or_defer(sid)
 
-    def _register_resident(self, key: str, ctx: SessionContext) -> None:
+    def _remember_replay_cursor(self, key: str, seq: int) -> None:
+        if not seq:
+            return
+        self._retired_seqs[key] = seq
+        self._retired_seqs.move_to_end(key)
+        while len(self._retired_seqs) > _RETIRED_SEQS_MAX:
+            self._retired_seqs.popitem(last=False)
+
+    def _retire_resident(self, key: str, ctx: SessionContext) -> None:
+        """Remove a resumable resident and fence late callbacks before disconnect."""
+        # Archive holds queue locks, so waiting for emit_lock would invert the
+        # publication lock order. _emit_locked checks retired just before next_seq.
+        if self.sessions.get(key) is not ctx:
+            return
+        self.sessions.pop(key)
+        ctx.retired = True
+        self._remember_replay_cursor(key, ctx.seq)
+
+    def _continue_replay(self, key: str, ctx: SessionContext) -> None:
+        if ctx.seq == 0 and (previous := self._retired_seqs.get(key)):
+            ctx.buffer.resume_after(previous)
+            ctx.seq = previous
+
+    def _register_resident(self, key: str, ctx: SessionContext) -> bool:
+        """Register any engine and report whether it continues an old replay cursor."""
+        self._continue_replay(key, ctx)
+        previous = self._retired_seqs.pop(key, None)
         # A profile change may finish while a new native session is connecting.
         ctx.buffer.set_target_bytes(self._resource_budget.replay_bytes(self.cfg.ring_max_bytes))
         self.sessions[key] = ctx
+        return bool(previous)
 
     def _apply_resource_budget(self, budget: ResourceBudget) -> None:
         self._resource_budget = budget
@@ -32286,9 +32323,6 @@ class WrapperMachine:
                 async with ctx.query_lock:
                     await self._recover_codex_owned_turn(ctx, sid)
         self._focus_session(ctx)
-        # A newly-spawned session isn't tracked by the client yet — send its
-        # snapshot + full replay so the client builds a runtime for it (else the
-        # client would show an empty/wrong view).
         snap = None
         if newly_spawned:
             # Build the client's runtime for a freshly-resumed session with a
@@ -35236,7 +35270,7 @@ class WrapperMachine:
             if candidate.btw:
                 await self._detach_btw_catalog(candidate)
             else:
-                self.sessions.pop(key, None)
+                self._retire_resident(key, candidate)
             uncertain_keys.add(key)
             if id(candidate) not in uncertain_ids:
                 uncertain_ids.add(id(candidate))
@@ -35328,7 +35362,7 @@ class WrapperMachine:
                 if candidate.btw:
                     await self._detach_btw_catalog(candidate)
                 else:
-                    self.sessions.pop(key, None)
+                    self._retire_resident(key, candidate)
         return confirmed_sids, archived_contexts
 
     @staticmethod
@@ -40553,7 +40587,7 @@ class WrapperMachine:
             row = (self._dsh.sidechats.rows or {}).get(key)
             if not row or not row.get("native") or not row.get("closed"):
                 return False
-        if (ctx.state != "idle"
+        if (ctx.state != "idle" or ctx.emit_lock.locked()
                 or ctx.queued_queries or ctx.pending_asks
                 or self._query_queue_task_active(ctx)
                 or self._command_scheduler.owns_target(key)
@@ -40590,13 +40624,8 @@ class WrapperMachine:
 
     async def _detach_idle_session(self, key: str) -> None:
         """Leave the pool first, so no command can reach the departing subprocess."""
-        ctx = self.sessions.pop(key)
-        # Viewers keep their cursor. A resumed context that restarted at zero
-        # would have its new events discarded as already seen.
-        self._retired_seqs.pop(key, None)
-        self._retired_seqs[key] = ctx.seq
-        while len(self._retired_seqs) > _RETIRED_SEQS_MAX:
-            self._retired_seqs.popitem(last=False)
+        ctx = self.sessions[key]
+        self._retire_resident(key, ctx)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
         try:
             await ctx.sdk.disconnect()
@@ -40742,6 +40771,26 @@ class WrapperMachine:
             saved_codex_controls = await self._load_codex_session_controls(
                 wire_resume_id)
 
+        ctx: SessionContext | None = None
+
+        async def discard_attempt() -> None:
+            if ctx is None or ctx.retired:
+                return
+            # Fence callbacks before the first cleanup await. A native event
+            # may already have reached the viewer during this failed attempt.
+            ctx.retired = True
+            if ctx.seq and (route := self._ctx_wire_sid(ctx)) and route not in self.sessions:
+                self._remember_replay_cursor(route, ctx.seq)
+            try:
+                description = getattr(getattr(ctx.sdk, "client", None), "description", None) or {}
+                if engine == "claude" and (_service_recovering or description.get("attached")):
+                    # The independent service still owns its existing worker.
+                    await ctx.sdk.detach_for_shutdown()
+                else:
+                    await ctx.sdk.disconnect()
+            except Exception as exc:
+                log.warning("spawn cleanup failed", engine=engine, error_type=type(exc).__name__)
+
         async def reject(
             code: str,
             message: str,
@@ -40751,6 +40800,7 @@ class WrapperMachine:
             typed_code: Optional[str] = None,
             unavailable_cwd: str | None = None,
         ) -> None:
+            await discard_attempt()
             if raise_on_failure:
                 raise _SpawnFailure(typed_code or code, message, cwd=unavailable_cwd)
             error = Error(code=code, message=message)
@@ -41492,56 +41542,57 @@ class WrapperMachine:
                         engine=engine,
                         work_id=work_record.work_id,
                     )
-        ctx = SessionContext(
-            session_id=resume_id,
-            sdk=sdk,
-            buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes),
-            cwd=target_cwd,
-            engine=engine,
-            claude_profile_id=(
-                claude_profile.id if claude_profile else None),
-            codex_profile_id=(codex_profile.id if codex_profile else None),
-            space=space,
-            work_id=work_id,
-            work_context_baseline_tokens=work_context_baseline,
-            work_context_baseline_pending=bool(
-                work_record is not None
-                and work_record.context_baseline_tokens is None
-                and work_record.session_id is None
-                and resume_id is None
-            ),
-        )
-        if retired_seq := self._retired_seqs.get(wire_resume_id or ""):
-            ctx.seq = retired_seq
-            ctx.buffer.resume_after(retired_seq)
-        # Per-ctx MCP ask server is Claude-only (the cc-remote-ask tools). Codex
-        # handles approvals through its own app-server protocol, so skip it.
-        if engine != "codex" and broker_handle is None:
-            self._configure_claude_sdk_callbacks(ctx, ctx.sdk)
-            ctx.sdk.service_defer_events = True
-            if _service_worker_id is not None:
-                ctx.sdk.service_metadata["service_id"] = _service_worker_id
-                ctx.sdk.service_socket_override = _service_socket
-        elif engine == "codex":
-            ctx.sdk.approval_callback = (
-                lambda method, params: self._on_codex_approval(
-                    ctx, method, params))
-            ctx.sdk.interaction_callback = (
-                lambda method, params: self._on_codex_interaction(
-                    ctx, method, params))
-            ctx.sdk.goal_callback = (
-                lambda goal: self._on_codex_goal(ctx, goal))
-            ctx.sdk.turn_lifecycle_callback = (
-                lambda phase, turn_id: self._on_codex_turn_lifecycle(
-                    ctx, phase, turn_id))
-            ctx.sdk.thread_started_callback = (
-                lambda thread_id: self._on_codex_thread_started_hint(
-                    ctx, thread_id))
-            ctx.sdk.metadata_changed_callback = (
-                lambda thread_id: self._on_codex_metadata_hint(ctx, thread_id))
-            ctx.sdk.runtime_event_callback = (
-                lambda event: self._on_codex_runtime_event(ctx, event))
 
+        def new_context() -> SessionContext:
+            ctx = SessionContext(
+                session_id=resume_id,
+                sdk=sdk,
+                buffer=RingBuffer(self.cfg.ring_max_events, self.cfg.ring_max_bytes),
+                cwd=target_cwd,
+                engine=engine,
+                claude_profile_id=(
+                    claude_profile.id if claude_profile else None),
+                codex_profile_id=(codex_profile.id if codex_profile else None),
+                space=space,
+                work_id=work_id,
+                work_context_baseline_tokens=work_context_baseline,
+                work_context_baseline_pending=bool(
+                    work_record is not None
+                    and work_record.context_baseline_tokens is None
+                    and work_record.session_id is None
+                    and resume_id is None
+                ),
+            )
+            # Per-ctx MCP ask server is Claude-only (the cc-remote-ask tools). Codex
+            # handles approvals through its own app-server protocol, so skip it.
+            if engine != "codex" and broker_handle is None:
+                self._configure_claude_sdk_callbacks(ctx, ctx.sdk)
+                ctx.sdk.service_defer_events = True
+                if _service_worker_id is not None:
+                    ctx.sdk.service_metadata["service_id"] = _service_worker_id
+                    ctx.sdk.service_socket_override = _service_socket
+            elif engine == "codex":
+                ctx.sdk.approval_callback = (
+                    lambda method, params: self._on_codex_approval(
+                        ctx, method, params))
+                ctx.sdk.interaction_callback = (
+                    lambda method, params: self._on_codex_interaction(
+                        ctx, method, params))
+                ctx.sdk.goal_callback = (
+                    lambda goal: self._on_codex_goal(ctx, goal))
+                ctx.sdk.turn_lifecycle_callback = (
+                    lambda phase, turn_id: self._on_codex_turn_lifecycle(
+                        ctx, phase, turn_id))
+                ctx.sdk.thread_started_callback = (
+                    lambda thread_id: self._on_codex_thread_started_hint(
+                        ctx, thread_id))
+                ctx.sdk.metadata_changed_callback = (
+                    lambda thread_id: self._on_codex_metadata_hint(ctx, thread_id))
+                ctx.sdk.runtime_event_callback = (
+                    lambda event: self._on_codex_runtime_event(ctx, event))
+            return ctx
+
+        ctx = new_context()
         try:
             if engine == "codex":
                 codex_connect_options = {
@@ -41649,14 +41700,10 @@ class WrapperMachine:
                     # merely because the wrapper restarted.
                     ctx.sdk.set_auto_compact(*desired_auto_compact)
                     ctx.auto_compact_phase = "waiting_terminal"
+        except asyncio.CancelledError:
+            await discard_attempt()
+            raise
         except CodexProfileDaemonUnavailable as e:
-            try:
-                await ctx.sdk.disconnect()
-            except Exception:
-                log.warning(
-                    "failed Codex profile spawn cleanup failed",
-                    profile_id=codex_profile.id if codex_profile else None,
-                )
             log.warning(
                 "required Codex profile daemon unavailable",
                 profile_id=codex_profile.id if codex_profile else None,
@@ -41671,10 +41718,6 @@ class WrapperMachine:
             )
             return None
         except _UnsupportedCodexModel:
-            try:
-                await ctx.sdk.disconnect()
-            except Exception:
-                log.warning("rejected Codex model spawn cleanup failed")
             await reject(
                 ERR_BAD_PROMPT,
                 "所选模型不适用于当前 Codex 账号，请重新选择。",
@@ -41691,33 +41734,22 @@ class WrapperMachine:
                 # The native writer can outlive the active turn. Do not infer
                 # a CLI owner, take over, or fall back to a different thread.
                 log.info("Codex resume blocked by active writer", sid=wire_resume_id)
-                try:
-                    await ctx.sdk.disconnect()
-                except Exception:
-                    log.warning("active writer spawn cleanup failed")
                 await reject(ERR_BUSY, _CODEX_RESUME_WRITER_BUSY,
                              route="sid", sid=wire_resume_id, unavailable_cwd=target_cwd)
                 return None
             if isinstance(e, CodexAppServerError) and e.model_provider_mismatch:
                 # An explicit native rejection must not enter bootstrap's
                 # resume-to-new-thread fallback or resubmit the user's prompt.
-                try:
-                    await ctx.sdk.disconnect()
-                except Exception:
-                    log.warning("provider mismatch spawn cleanup failed")
                 await reject(ERR_CC_CRASH, PROVIDER_MISMATCH_MESSAGE,
                              route="sid", sid=wire_resume_id)
                 return None
             if bootstrap and resume_id:
                 log.warning("resume failed, starting a fresh session", error=str(e))
-                ctx.session_id = None
-                try:
-                    # SdkHandle.connect() may fail after assigning a partially
-                    # connected client. Tear that generation down before the
-                    # documented bootstrap resume→fresh retry reuses the handle.
-                    await ctx.sdk.disconnect()
-                except Exception:
-                    log.warning("bootstrap resume cleanup failed")
+                # Reuse the SDK, but keep the failed connection's callbacks
+                # and replay cursor bound to its original session.
+                await discard_attempt()
+                resume_id = None
+                ctx = new_context()
                 try:
                     if (
                         engine == "claude"
@@ -41740,21 +41772,16 @@ class WrapperMachine:
                         ctx.auto_compact_phase = "stable"
                         ctx.auto_compact_compaction_done = False
                     await ctx.sdk.connect(resume_id=None, cwd=target_cwd)
+                except asyncio.CancelledError:
+                    await discard_attempt()
+                    raise
                 except Exception as e2:
                     log.exception("fresh connect also failed", error=str(e2))
-                    try:
-                        await ctx.sdk.disconnect()
-                    except Exception:
-                        log.warning("failed fresh spawn cleanup failed")
                     await reject(ERR_CC_CRASH, "会话连接未完成，请稍后重试。")
                     return None
             else:
                 if not _btw_resume:
                     log.exception("connect failed", error=str(e))
-                try:
-                    await ctx.sdk.disconnect()
-                except Exception:
-                    log.warning("failed spawn cleanup failed")
                 await reject(ERR_CC_CRASH, "会话连接未完成，请稍后重试。")
                 return None
         try:
@@ -41769,159 +41796,145 @@ class WrapperMachine:
                 )
             await self._stamp_codex_daemon_epoch(ctx)
         except asyncio.CancelledError:
-            try:
-                await ctx.sdk.disconnect()
-            except Exception:
-                log.warning("cancelled spawn cleanup failed")
+            await discard_attempt()
             raise
         except Exception as e:
             # The handle is connected but not resident yet. A failed effort or
             # daemon-epoch probe would otherwise orphan its private child/proxy.
             if not _btw_resume:
                 log.exception("post-connect spawn initialization failed", error=str(e))
-            try:
-                await ctx.sdk.disconnect()
-            except Exception:
-                log.warning("post-connect spawn cleanup failed")
             await reject(ERR_CC_CRASH, "会话连接未完成，请稍后重试。")
             return None
 
-        if (ctx.space == "work" and ctx.work_context_baseline_pending
-                and ctx.work_context_baseline_tokens is None):
-            sampled = getattr(ctx.sdk, "work_context_baseline_tokens", None)
-            if isinstance(sampled, int) and not isinstance(sampled, bool) and sampled >= 0:
-                ctx.work_context_baseline_tokens = sampled
+        try:
+            if (ctx.space == "work" and ctx.work_context_baseline_pending
+                    and ctx.work_context_baseline_tokens is None):
+                sampled = getattr(ctx.sdk, "work_context_baseline_tokens", None)
+                if isinstance(sampled, int) and not isinstance(sampled, bool) and sampled >= 0:
+                    ctx.work_context_baseline_tokens = sampled
 
-        if broker_handle is not None:
-            ctx.claude_broker_generation = broker_handle.generation
-            metadata = broker_handle.metadata
-            await self._set_session_control(
-                ctx,
-                control_mode="claude_broker",
-                write_state=(
-                    "input_busy" if metadata.get("input_busy") else "writable"
-                ),
-                terminal_attached=bool(metadata.get("attached_count", 0)),
-                reason=(
-                    "本机终端正在编辑输入，完成或取消后即可从 Remote 发送"
-                    if metadata.get("input_busy") else None
-                ),
-                can_takeover=False,
-                emit=False,
-            )
+            if broker_handle is not None:
+                ctx.claude_broker_generation = broker_handle.generation
+                metadata = broker_handle.metadata
+                await self._set_session_control(
+                    ctx,
+                    control_mode="claude_broker",
+                    write_state=(
+                        "input_busy" if metadata.get("input_busy") else "writable"
+                    ),
+                    terminal_attached=bool(metadata.get("attached_count", 0)),
+                    reason=(
+                        "本机终端正在编辑输入，完成或取消后即可从 Remote 发送"
+                        if metadata.get("input_busy") else None
+                    ),
+                    can_takeover=False,
+                    emit=False,
+                )
 
-        # Unlike Claude, Codex returns its durable thread id from thread/start
-        # before the first turn. Bind it now so SessionFocus, artifact reads and
-        # the sidebar never observe a temporary id.
-        if engine == "codex" and not resume_id:
-            native_sid = getattr(ctx.sdk, "thread_id", None)
-            if not isinstance(native_sid, str) or not native_sid:
-                log.error("fresh Codex session missing thread id")
-                try:
-                    await ctx.sdk.disconnect()
-                except Exception:
-                    pass
-                await reject(
-                    ERR_CC_CRASH, "Codex 未返回新会话 ID，已拒绝创建")
-                return None
-            ctx.session_id = native_sid
-            if space == "work" and work_id:
-                try:
-                    await asyncio.to_thread(
-                        self._work.for_engine("codex").bind_session,
-                        work_id,
-                        native_sid,
-                        codex_profile_id=codex_profile.id,
-                    )
-                except Exception:
-                    log.exception(
-                        "fresh Codex Work session binding failed",
-                        work_id=work_id)
-                    try:
-                        await ctx.sdk.disconnect()
-                    except Exception:
-                        pass
-                    await reject(ERR_INTERNAL, "Codex Work 会话登记失败")
-                    return None
-            self._invalidate_codex_session_catalog()
-
-        if engine == "codex":
-            await self._persist_codex_session_controls(ctx)
-
-        if engine == "codex" and space == "code":
-            await self._set_session_control(
-                ctx,
-                control_mode=(
-                    "codex_shared"
-                    if self._codex_shared_affinity(ctx)
-                    else "remote"
-                ),
-                write_state="writable",
-                terminal_attached=False,
-                reason=None,
-                can_takeover=False,
-                emit=False,
-            )
-
-        # cc model is a runtime switch on the live subprocess (set_model), so apply
-        # a pre-selected model now that we're connected. codex was set pre-connect.
-        service_attached = bool(getattr(
-            getattr(ctx.sdk, "client", None), "description", {}).get("attached"))
-        if service_attached:
-            model = getattr(ctx.sdk, "model", None)
-            if (effort is None and saved_claude_controls is not None
-                    and saved_claude_controls.effort is not None):
-                # This exact service worker still owns the conversation. A
-                # pending Remote choice survives controller replacement here;
-                # it must not become authority on a later true cold resume.
-                ctx.sdk.effort = saved_claude_controls.effort
-        if model and engine != "codex" and not service_attached:
-            try:
-                await ctx.sdk.set_model(model)
-            except Exception as e:
-                log.warning("spawn set_model failed", model=model, error=str(e))
-                if explicit_claude_model and raise_on_failure:
-                    try:
-                        await ctx.sdk.disconnect()
-                    except Exception:
-                        log.warning(
-                            "disconnect after explicit model failure failed")
+            # Unlike Claude, Codex returns its durable thread id from thread/start
+            # before the first turn. Bind it now so SessionFocus, artifact reads and
+            # the sidebar never observe a temporary id.
+            if engine == "codex" and not resume_id:
+                native_sid = getattr(ctx.sdk, "thread_id", None)
+                if not isinstance(native_sid, str) or not native_sid:
+                    log.error("fresh Codex session missing thread id")
                     await reject(
-                        ERR_INTERNAL,
-                        "所选 Claude 模型暂不可用，请检查 Provider 配置后重试。",
-                    )
+                        ERR_CC_CRASH, "Codex 未返回新会话 ID，已拒绝创建")
                     return None
-                # An implicit curated default is a preference, not a reason to
-                # discard an otherwise healthy provider connection. Report only
-                # the model proven by the connect-time control probe.
+                ctx.session_id = native_sid
+                if space == "work" and work_id:
+                    try:
+                        await asyncio.to_thread(
+                            self._work.for_engine("codex").bind_session,
+                            work_id,
+                            native_sid,
+                            codex_profile_id=codex_profile.id,
+                        )
+                    except Exception:
+                        log.exception(
+                            "fresh Codex Work session binding failed",
+                            work_id=work_id)
+                        await reject(ERR_INTERNAL, "Codex Work 会话登记失败")
+                        return None
+                self._invalidate_codex_session_catalog()
+
+            if engine == "codex":
+                await self._persist_codex_session_controls(ctx)
+
+            if engine == "codex" and space == "code":
+                await self._set_session_control(
+                    ctx,
+                    control_mode=(
+                        "codex_shared"
+                        if self._codex_shared_affinity(ctx)
+                        else "remote"
+                    ),
+                    write_state="writable",
+                    terminal_attached=False,
+                    reason=None,
+                    can_takeover=False,
+                    emit=False,
+                )
+
+            # cc model is a runtime switch on the live subprocess (set_model), so apply
+            # a pre-selected model now that we're connected. codex was set pre-connect.
+            service_attached = bool(getattr(
+                getattr(ctx.sdk, "client", None), "description", {}).get("attached"))
+            if service_attached:
                 model = getattr(ctx.sdk, "model", None)
-            else:
-                await self._refresh_pending_claude_work_baseline(ctx)
-                model = getattr(ctx.sdk, "model", None) or model
-        if (engine == "claude" and space == "code" and resume_id
-                and broker_handle is None):
-            # Seed a migrated/existing SDK-owned session as soon as its native
-            # controls are known; the next claude-remote resume must not depend
-            # on the user changing every chip once after an upgrade.
-            await self._persist_claude_session_controls(ctx)
-        # Record the pre-selected values so _run_turn doesn't redundantly re-announce
-        # them (the client already reflects its own pick optimistically).
-        if model:
-            ctx.announced_model = model
-        initial_effort = _session_effort(ctx)
-        if initial_effort:
-            ctx.announced_effort = initial_effort
-        # Resumed sessions know their native id. Fresh Claude sessions retain a
-        # temporary route until the first init/result exposes the UUID.
-        key = (
-            self._codex_wire_sid(codex_profile, ctx.session_id)
-            if engine == "codex" and ctx.session_id and codex_profile is not None
-            else self._claude_wire_sid(claude_profile, ctx.session_id)
-            if engine == "claude" and ctx.session_id and claude_profile is not None
-            else ctx.session_id or f"tmp-{uuid4().hex}"
-        )
-        self._register_resident(key, ctx)
-        ctx.key = key
+                if (effort is None and saved_claude_controls is not None
+                        and saved_claude_controls.effort is not None):
+                    # This exact service worker still owns the conversation. A
+                    # pending Remote choice survives controller replacement here;
+                    # it must not become authority on a later true cold resume.
+                    ctx.sdk.effort = saved_claude_controls.effort
+            if model and engine != "codex" and not service_attached:
+                try:
+                    await ctx.sdk.set_model(model)
+                except Exception as e:
+                    log.warning("spawn set_model failed", model=model, error=str(e))
+                    if explicit_claude_model and raise_on_failure:
+                        await reject(
+                            ERR_INTERNAL,
+                            "所选 Claude 模型暂不可用，请检查 Provider 配置后重试。",
+                        )
+                        return None
+                    # An implicit curated default is a preference, not a reason to
+                    # discard an otherwise healthy provider connection. Report only
+                    # the model proven by the connect-time control probe.
+                    model = getattr(ctx.sdk, "model", None)
+                else:
+                    await self._refresh_pending_claude_work_baseline(ctx)
+                    model = getattr(ctx.sdk, "model", None) or model
+            if (engine == "claude" and space == "code" and resume_id
+                    and broker_handle is None):
+                # Seed a migrated/existing SDK-owned session as soon as its native
+                # controls are known; the next claude-remote resume must not depend
+                # on the user changing every chip once after an upgrade.
+                await self._persist_claude_session_controls(ctx)
+            # Record the pre-selected values so _run_turn doesn't redundantly re-announce
+            # them (the client already reflects its own pick optimistically).
+            if model:
+                ctx.announced_model = model
+            initial_effort = _session_effort(ctx)
+            if initial_effort:
+                ctx.announced_effort = initial_effort
+            # Resumed sessions know their native id. Fresh Claude sessions retain a
+            # temporary route until the first init/result exposes the UUID.
+            key = (
+                self._codex_wire_sid(codex_profile, ctx.session_id)
+                if engine == "codex" and ctx.session_id and codex_profile is not None
+                else self._claude_wire_sid(claude_profile, ctx.session_id)
+                if engine == "claude" and ctx.session_id and claude_profile is not None
+                else ctx.session_id or f"tmp-{uuid4().hex}"
+            )
+            continuing = self._register_resident(key, ctx)
+            ctx.key = key
+        except BaseException:
+            # Includes cancellation during control persistence, Work binding,
+            # model selection or a broker probe, before the pool takes ownership.
+            await discard_attempt()
+            raise
         self._evicted_codex_parents.pop(key, None)
         if engine == "claude":
             self._released_claude_sessions.pop(key, None)
@@ -41959,8 +41972,7 @@ class WrapperMachine:
             )
         # Past a retired sequence, preloaded rows would be numbered as new and
         # reach a reconnecting browser twice; it reads them with GetHistory.
-        if (preload_history or service_attached
-                or broker_handle is not None) and not retired_seq:
+        if not continuing and (preload_history or service_attached or broker_handle is not None):
             await self._load_history(ctx, resume_id)
         if bootstrap:
             ctx.announced_perm = _session_permission_mode(ctx)
@@ -42340,6 +42352,8 @@ class WrapperMachine:
                 if restored_files and not event.files:
                     event.files = restored_files
         async with ctx.emit_lock:
+            if ctx.retired:
+                return
             authoritative_model = _session_model(ctx)
             history_model = authoritative_model or (
                 mdl if mdl and mdl.startswith("claude-") else None)
