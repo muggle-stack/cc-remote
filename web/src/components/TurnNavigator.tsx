@@ -20,13 +20,14 @@ export interface TurnNavigatorHandle {
 
 export interface TurnNavigatorProps {
   scopeKey: string;
+  label?: string;
   marks: readonly TurnNavigationMark[];
   onJump: (mark: TurnNavigationMark) => void;
   onPin?: (mark: TurnNavigationMark) => Promise<void>;
-  isPinned: (mark: TurnNavigationMark) => boolean;
+  isPinned?: (mark: TurnNavigationMark) => boolean;
 }
 
-export function TurnNavigator({ marks, onJump, onPin,
+export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
   isPinned, activeId, ref }: TurnNavigatorProps & {
     activeId?: string;
     ref?: Ref<TurnNavigatorHandle>;
@@ -187,8 +188,9 @@ export function TurnNavigator({ marks, onJump, onPin,
   };
 
   if (!marks.length) return null;
-  const pinLabel = peek && isPinned(peek) ? "取消置顶这轮问答" : "置顶这轮问答";
-  return <nav ref={navRef} className="turn-navigation" aria-label="会话导航"
+  const pinned = !!peek && !!isPinned?.(peek);
+  const pinLabel = pinned ? "取消置顶这轮问答" : "置顶这轮问答";
+  return <nav ref={navRef} className="turn-navigation" aria-label={label}
     data-touch-phase={touchVisibility}
     aria-hidden={touchHidden || undefined} inert={touchHidden} data-lock-horizontal-swipe
     onPointerEnter={() => {
@@ -202,7 +204,10 @@ export function TurnNavigator({ marks, onJump, onPin,
     onKeyDown={event => {
       if (event.key !== "Escape") return;
       if (peek) setPeekId(null);
-      else if (touchInput) hideTouch();
+      else if (touchInput && !touchHidden) hideTouch();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
     }}>
     <div className="turn-navigation-strip" data-older={older} data-newer={newer}
       style={{ height: Math.min(MAX_VISIBLE, marks.length) * ROW_HEIGHT - 1 }}>
@@ -246,7 +251,7 @@ export function TurnNavigator({ marks, onJump, onPin,
         <strong>{peek.question}</strong><span>{peek.answer}</span>
       </button>
       {onPin && <button type="button" className="turn-navigation-pin" aria-label={pinLabel}
-        title={pinLabel} disabled={pinning !== null} aria-pressed={isPinned(peek)}
+        title={pinLabel} disabled={pinning !== null} aria-pressed={pinned}
         onClick={() => {
           setPinning(peekId);
           void onPin(peek).finally(() => setPinning(null));

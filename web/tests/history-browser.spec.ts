@@ -198,7 +198,10 @@ for (const engine of ["claude", "codex", "dsh"] as const) {
         await expect(liveTurn.locator(".turn-working")).toHaveCount(1);
         await expect(liveTurn.locator(".turn-process-label")).toHaveText(/^正在处理/);
         await expect.poll(() => navigationReadingAnchor(page)).toEqual(before);
-        if (backgroundOutput) await expect(liveTurn).toContainText("正在调用 2 个工具");
+        if (backgroundOutput && engine === "dsh") {
+          await expect(liveTurn.locator(".flow-count")).toHaveText("2 步");
+          await expect(liveTurn.locator('.flow-step[data-step="2"][data-running]')).toContainText("继续检查");
+        } else if (backgroundOutput) await expect(liveTurn).toContainText("正在调用 2 个工具");
 
         // One downward gesture must resume following, including at a clamped
         // edge where the browser has no further physical distance to scroll.
@@ -795,7 +798,7 @@ async function mockRightPanelRelay(
     holdSnapshot?: (machineId: string) => boolean;
   } = {},
 ) {
-  const btwSid = "btw-layout-child";
+  const btwSid = engine === "dsh" ? "dsh@side" : "btw-layout-child";
   const commands: Record<string, unknown>[] = [];
   const connections: string[] = [];
   const allowedReads = new Set<string>();
@@ -924,6 +927,10 @@ async function mockRightPanelRelay(
           path: String(command.path), preview_id: String(command.preview_id),
           request_id: String(command.request_id), media_type: "image/png",
           data: imageData?.data ?? TEST_GENERATED_PNG });
+      } else if (engine === "dsh" && retained && command.type === "read_dsh"
+          && command.kind === "plugins" && command.query === "sidechats") {
+        emit({ type: "dsh_read_result", sid: String(command.sid), request_id: String(command.cmd_id),
+          kind: "plugins", available: true, items: [{ id: "sidechat", state: "available", data: { native: true } }] });
       } else if (command.type === "sync_btw") {
         if (btwReadOnly) {
           emit({ type: "user_msg", sid: String(command.sid),
@@ -2090,15 +2097,16 @@ test("turn navigation mobile preserves a swipe when an older mounted row grows",
   await dispatchTouchPhase(page, "touchend", 230);
 });
 
-async function swipeForTurnNavigation(page: import("@playwright/test").Page) {
-  await dispatchTouchPhase(page, "touchstart", 220);
-  await dispatchTouchPhase(page, "touchmove", 278);
-  await page.locator(".thread").evaluate(el => {
+async function swipeForTurnNavigation(page: Page, surface: Locator | Page = page) {
+  const thread = surface.locator(".thread");
+  await dispatchTouchPhase(page, "touchstart", 220, thread);
+  await dispatchTouchPhase(page, "touchmove", 278, thread);
+  await thread.evaluate(el => {
     el.scrollTop -= 40;
     el.dispatchEvent(new Event("scroll"));
   });
-  await dispatchTouchPhase(page, "touchend", 278);
-  await expect(page.locator(".turn-navigation")).toHaveAttribute("data-touch-phase", "hint");
+  await dispatchTouchPhase(page, "touchend", 278, thread);
+  await expect(surface.locator(".turn-navigation")).toHaveAttribute("data-touch-phase", "hint");
 }
 
 test("turn navigation mobile restores the first swipe after switching through four sessions", async ({ page, isMobile }) => {
@@ -5385,7 +5393,7 @@ test("history prefetch preserves a second native Android swipe while the index l
 
 test("side chat scope restores long Claude history atomically at the bottom with a completion spark", async ({ page }) => {
   const relay = await mockRightPanelRelay(page, { visible: true, engine: "claude" });
-  const sid = "btw-layout-child";
+  const chat = sideChatReplay(relay.emit, "btw-layout-child");
   const panel = page.locator(".btw-panel:visible");
   for (let attempt = 0; attempt < 2; attempt++) {
     const syncs = relay.commands.filter(c => c.type === "sync_btw").length;
@@ -5393,22 +5401,15 @@ test("side chat scope restores long Claude history atomically at the bottom with
     else await page.goto("/");
     await expect.poll(() => relay.commands.filter(c => c.type === "sync_btw").length).toBeGreaterThan(syncs);
     await expect(panel.getByRole("textbox")).toBeEnabled();
-    relay.emit({ type: "replay_start", sid, generation: "layout-generation",
-      from_seq: 0, to_seq: 100, rebuild: true, truncated: false });
+    chat.start();
     for (let i = 0; i < 20; i++) {
-      relay.emit({ type: "user_msg", sid, msg_id: `human-${i}`, prompt: `Question ${i}` });
-      relay.emit({ type: "delta", sid, message_id: `answer-${i}`, channel: "final",
-        text: `Answer ${i}\n\n` + "Long side conversation paragraph.\n\n".repeat(15) });
-      relay.emit({ type: "assistant_msg_end", sid, message_id: `answer-${i}`, channel: "final" });
-      relay.emit({ type: "turn_end", sid, turn_id: `answer-${i}`, checkpoint_id: `human-${i}`,
-        result: { subtype: "success", duration_ms: 1000, is_error: false } });
+      chat.turn(i, `Question ${i}`, `Answer ${i}\n\n` + "Long side conversation paragraph.\n\n".repeat(15));
       if (i % 5 === 0) {
         await expect(panel.getByText("正在恢复侧边对话…")).toBeVisible();
         await expect(panel.locator(".thread")).toHaveCount(0);
       }
     }
-    relay.emit({ type: "replay_end", sid, to_seq: 100, truncated: false });
-    relay.emit({ type: "state", sid, state: "idle" });
+    chat.finish();
     await expect(panel.getByText("正在恢复侧边对话…")).toHaveCount(0);
     const thread = panel.locator(".thread");
     await expect(thread).toBeVisible();
@@ -5417,9 +5418,261 @@ test("side chat scope restores long Claude history atomically at the bottom with
     await expect(panel.locator(".turn-done-mark")).toBeVisible();
     await expect(panel.locator(".turn-done-mark .engine-brand-icon.claude use")).toHaveAttribute("href", /#claude$/);
     await expect(panel.getByRole("button", { name: "Claude 已完成", exact: true })).toBeVisible();
+    await expect(panel.locator(".turn-navigation")).toHaveCount(0);
   }
   expect(relay.commands.some(c => ["query", "steer", "open_btw"].includes(String(c.type)))).toBe(false);
 });
+
+function sideChatReplay(emit: (event: PanelRelayEvent) => void, sid: string) {
+  const start = () => emit({ type: "replay_start", sid, generation: "layout-generation",
+    from_seq: 0, to_seq: 100, rebuild: true, truncated: false });
+  const turn = (i: number, question: string, answer: string) => {
+    // Deliberately reuse turn identities across sibling conversations.
+    emit({ type: "user_msg", sid, msg_id: `ask-${i}`, prompt: question });
+    emit({ type: "delta", sid, message_id: `answer-${i}`, channel: "final", text: answer });
+    emit({ type: "assistant_msg_end", sid, message_id: `answer-${i}`, channel: "final" });
+    emit({ type: "turn_end", sid, turn_id: `answer-${i}`, checkpoint_id: `ask-${i}`,
+      result: { subtype: "success", duration_ms: 1000, is_error: false } });
+  };
+  const finish = () => {
+    emit({ type: "replay_end", sid, to_seq: 100, truncated: false });
+    emit({ type: "state", sid, state: "idle" });
+  };
+  return { start, turn, finish };
+}
+
+test("side chat scope turn navigation previews, jumps and restores each tab independently",
+  async ({ page, isMobile }, info) => {
+    if (!isMobile) await page.setViewportSize({ width: 1460, height: 860 });
+    await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ turnNavigation: true })),
+      APPEARANCE_STORAGE_KEY);
+    const seedTurns = Array.from({ length: 10 }, (_, i) => ({
+      id: `main-${i}`, prompt: `主会话问题 ${i}`, done: true, blocks: [], detailLoaded: true, detailEventCount: 0,
+    }));
+    const relay = await mockRightPanelRelay(page, { visible: true, engine: "codex", seedTurns,
+      devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: true }],
+      navigationReply: command => {
+        const base = { type: "turn_navigation" as const, session_id: "layout-parent",
+          request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
+        return [{ ...base, status: "archive", archive_turns: seedTurns },
+          { ...base, status: "complete", archive_total: seedTurns.length }];
+      },
+    });
+    const sid = "btw-layout-child";
+    const sibling = "btw-layout-second";
+    const panel = page.locator(".btw-panel:visible");
+    const thread = panel.locator(".thread");
+    const rail = panel.locator(".turn-navigation");
+    const top = () => thread.evaluate(el => el.scrollTop);
+    const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    const main = page.locator(".pane .thread").first();
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "sync_btw")).toBe(true);
+    relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2,
+      sessions: [sid, sibling].map((btw_sid, i) => ({ btw_sid, parent_sid: "layout-parent",
+        engine: "codex", created_at: i + 1, state: "idle" })) });
+    const replay = (id: string, title: string) => {
+      const chat = sideChatReplay(relay.emit, id);
+      chat.start();
+      for (let i = 1; i <= 20; i++) {
+        if (i === 1) chat.turn(i, title + "方案", "先把两种思路分开讨论。");
+        else if (i === 3 && id === sid) chat.turn(i, "手机上怎么跳回之前的问题？",
+          "滑动聊天记录，轻点左侧刻度查看问答摘要，再点卡片就能跳到原文。");
+        else if (i === 18) chat.turn(i, "切到另一个侧聊，刚才看的位置会保留吗？",
+          "会。你可以在不同侧聊间切换，回到原来的标签继续阅读。\n\n如果想看新到的消息，点底部的向下箭头就能回到最新一轮。");
+        else if (i === 19) chat.turn(i, "收起面板后会发生什么？",
+          "收起面板不会结束侧聊。你可以继续处理主会话，稍后再回来查看回复。");
+        else if (i === 20) chat.turn(i, "我能同时查看两个方案吗？",
+          "可以。把设计方案留在主会话，再在侧聊里验证另一种思路。\n\n两边的阅读位置互相独立，查看侧聊时，主会话仍能继续工作。");
+        else chat.turn(i, `${title}问题 ${i}`, `第 ${i} 轮的答案。\n\n` + "这是一段用于验证长侧聊虚拟滚动的文本。".repeat(8));
+      }
+      chat.finish();
+    };
+    replay(sid, "设计");
+    await expect(rail).toHaveAttribute("aria-label", "侧聊会话导航");
+    await expect(rail.locator(".turn-navigation-tick")).toHaveCount(20);
+    await expect.poll(gap).toBeLessThan(3);
+    await expect(thread.getByText(/^两边的阅读位置/)).toBeInViewport();
+    await expect(page.locator(".pane .turn-navigation-tick")).toHaveCount(10);
+    const parentTop = await main.evaluate(el => el.scrollTop);
+    const prompt = "手机上怎么跳回之前的问题？";
+    const question = thread.getByText(prompt, { exact: true });
+    await expect(question).toHaveCount(0);
+    if (isMobile) {
+      await expect(rail).toHaveAttribute("data-touch-phase", "hidden");
+      await swipeForTurnNavigation(page, panel);
+    }
+    const before = await top();
+    const tick = rail.getByRole("button", { name: prompt, exact: true });
+    if (isMobile) await tick.tap();
+    else await tick.hover();
+    const card = rail.locator(".turn-navigation-card");
+    await expect(card).toContainText("轻点左侧刻度");
+    await expect(card.locator(".turn-navigation-pin")).toHaveCount(0);
+    const box = (await card.boundingBox())!;
+    const view = (await thread.boundingBox())!;
+    expect(box.x + box.width).toBeLessThanOrEqual(view.x + view.width);
+    const line = (await tick.locator("span").boundingBox())!;
+    const textLeft = await thread.locator(".thread-in").evaluate(el =>
+      el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
+    expect(line.x + line.width).toBeLessThan(textLeft);
+    expect(await top()).toBeCloseTo(before, 0);
+    await panel.screenshot({ path: info.outputPath("side-navigation.png"), animations: "disabled" });
+    if (isMobile) await card.getByRole("button", { name: `跳到 ${prompt}` }).tap();
+    else await tick.click();
+    await expect(question).toBeInViewport();
+    await expect(card).toHaveCount(0);
+    const rowTop = () => question.evaluate(el => el.getBoundingClientRect().top);
+    const target = await rowTop();
+    relay.emit({ type: "user_msg", sid, msg_id: "live", prompt: "继续讨论" });
+    relay.emit({ type: "delta", sid, message_id: "live-answer", channel: "final", text: "最新回复" });
+    await expect(rail.locator(".turn-navigation-tick")).toHaveCount(21);
+    expect(await rowTop()).toBeCloseTo(target, 0);
+    await panel.getByRole("tab").nth(1).click();
+    await expect.poll(() => relay.commands.some(c => c.type === "sync_btw" && c.sid === sibling)).toBe(true);
+    replay(sibling, "验证");
+    await expect.poll(gap).toBeLessThan(3);
+    await expect(thread.getByText(/^两边的阅读位置/)).toBeInViewport();
+    await expect(rail.locator('[aria-label="验证问题 3"]')).toHaveCount(1);
+    await expect(rail.locator(`[aria-label="${prompt}"]`)).toHaveCount(0);
+    await panel.getByRole("tab").first().click();
+    await expect(question).toBeInViewport();
+    await expect.poll(rowTop).toBeCloseTo(target, 0);
+    expect(await main.evaluate(el => el.scrollTop)).toBeCloseTo(parentTop, 0);
+    if (!isMobile) {
+      await panel.getByRole("button", { name: "居中展开侧边对话" }).click();
+      const latest = rail.getByRole("button", { name: "继续讨论", exact: true });
+      await latest.focus();
+      await latest.hover();
+      await expect(card).toContainText("最新回复");
+      relay.emit({ type: "delta", sid, message_id: "live-answer", channel: "final", text: "还在继续" });
+      await expect(card).toContainText("最新回复还在继续");
+      await expect(question).toBeInViewport();
+      await expect(latest).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(card).toHaveCount(0);
+      await expect(panel).toHaveAttribute("aria-modal", "true");
+      await page.keyboard.press("Escape");
+      await expect(panel).not.toHaveAttribute("aria-modal", "true");
+    }
+    await panel.getByRole("button", { name: "滚动到底部", exact: true }).click();
+    await expect(thread.getByText(/^最新回复/)).toBeInViewport();
+    expect(relay.commands.filter(c => ["get_turn_navigation", "get_history", "switch_session"].includes(String(c.type))
+      && [sid, sibling].includes(String(c.session_id ?? c.sid)))).toEqual([]);
+  });
+
+test("side chat scope turn navigation keeps a paused bookmark through parent switches and panel eviction",
+  async ({ page, isMobile }) => {
+    await page.setViewportSize({ width: 1568, height: 940 });
+    const parents = ["layout-parent", "layout-other", "third", "fourth"];
+    const children = ["btw-layout-child", "btw-b", "btw-c", "btw-d"];
+    await page.addInitScript(({ key, parents }) => {
+      localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+      sessionStorage.setItem("cc-remote:btw-panel-scopes-v1", JSON.stringify(parents.map(sid =>
+        JSON.stringify(["layout-machine", "code", "codex", sid]))));
+    }, { key: APPEARANCE_STORAGE_KEY, parents });
+    const relay = await mockRightPanelRelay(page, { visible: true,
+      listReply: cmd => cmd.space !== "code" || cmd.engine !== "codex" ? undefined : {
+        type: "session_list", engine: "codex", space: "code", request_id: String(cmd.cmd_id),
+        sessions: parents.map((session_id, i) => ({ session_id, engine: "codex" as const, space: "code" as const,
+          state: "idle" as const, cwd: "/tmp/layout", summary: "Parent " + i, last_modified: String(100 - i) })),
+      },
+    });
+    const synced = () => relay.commands.filter(cmd => cmd.type === "sync_btw").at(-1)?.sid;
+    const panel = page.locator(".btw-panel:visible");
+    const thread = panel.locator(".thread");
+    const switchTo = async (i: number) => {
+      await page.getByText("Parent " + i, { exact: true }).click();
+      await expect.poll(synced).toBe(children[i]);
+    };
+    await page.goto("/");
+    await expect.poll(synced).toBe(children[0]);
+    relay.emit({ type: "btw_sync", generation: "layout-generation", revision: 2,
+      sessions: parents.map((parent_sid, i) => ({ btw_sid: children[i], parent_sid,
+        engine: "codex" as const, created_at: i + 1, state: "idle" as const })) });
+    const chat = sideChatReplay(relay.emit, children[0]);
+    chat.start();
+    for (let i = 1; i <= 20; i++) chat.turn(i, "问题 " + i, "侧聊阅读位置。".repeat(32));
+    chat.finish();
+    await expect(panel.locator(".turn-navigation-tick")).toHaveCount(20);
+    await page.keyboard.press("Control+b");
+    const tick = panel.getByRole("button", { name: "问题 12", exact: true });
+    if (isMobile) {
+      await swipeForTurnNavigation(page, panel);
+      await tick.tap();
+      await panel.getByRole("button", { name: "跳到 问题 12" }).tap();
+    } else await tick.click();
+    const row = thread.getByText("问题 12", { exact: true });
+    const offset = () => row.evaluate(el => el.getBoundingClientRect().top - el.closest(".thread")!.getBoundingClientRect().top);
+    await expect(row).toBeInViewport();
+    await waitForScrollIdle(page, thread);
+    const target = await offset();
+    const original = (await thread.elementHandle())!;
+    await switchTo(1);
+    chat.turn(21, "新问题", "隐藏期间收到的回复");
+    await switchTo(0);
+    await expect(panel.locator(".turn-navigation-tick")).toHaveCount(21);
+    expect(await original.evaluate(el => el.isConnected)).toBe(true);
+    await expect.poll(offset).toBeCloseTo(target, 0);
+
+    // A fourth parent evicts the original hidden panel, but not its bookmark.
+    for (const i of [1, 2, 3]) await switchTo(i);
+    await expect.poll(() => original.evaluate(el => el.isConnected)).toBe(false);
+    await switchTo(0);
+    await expect(row).toBeInViewport();
+    await expect.poll(offset).toBeCloseTo(target, 0);
+    await panel.getByRole("button", { name: "滚动到底部", exact: true }).click();
+    await expect(thread.getByText("隐藏期间收到的回复")).toBeInViewport();
+    for (const i of [1, 2, 3, 0]) await switchTo(i);
+    await expect(thread.getByText("隐藏期间收到的回复")).toBeInViewport();
+  });
+
+test("side chat scope turn navigation fades into the DSH canvas", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Touch rails use a transparent mask.");
+  const relay = await mockRightPanelRelay(page, { visible: true, engine: "dsh", parentSid: "dsh@parent" });
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ turnNavigation: true })),
+    APPEARANCE_STORAGE_KEY);
+  await page.goto("/");
+  await expect.poll(() => relay.commands.some(cmd => cmd.type === "sync_btw")).toBe(true);
+  const chat = sideChatReplay(relay.emit, "dsh@side");
+  chat.start();
+  for (let i = 1; i <= 60; i++) chat.turn(i, "问题 " + i, "回答 " + i);
+  chat.finish();
+  const panel = page.locator(".btw-panel.dsh-sidechat:visible");
+  const strip = panel.locator(".turn-navigation-strip");
+  await expect(strip).toHaveAttribute("data-older", "true");
+  const background = await panel.evaluate(el => getComputedStyle(el).backgroundColor);
+  expect(await strip.evaluate(el => getComputedStyle(el, "::before").backgroundImage)).toContain(background);
+});
+
+for (const engine of ["claude", "dsh"] as const) {
+  test(`side chat scope turn navigation swaps ${engine} marks only after a complete replay`, async ({ page }) => {
+    await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ turnNavigation: true })),
+      APPEARANCE_STORAGE_KEY);
+    const relay = await mockRightPanelRelay(page, { visible: true, engine,
+      parentSid: engine === "dsh" ? "dsh@parent" : "layout-parent" });
+    const panel = page.locator(".btw-panel:visible");
+    const ticks = panel.locator(".turn-navigation-tick");
+    await page.goto("/");
+    await expect.poll(() => relay.commands.some(c => c.type === "sync_btw")).toBe(true);
+    const chat = sideChatReplay(relay.emit, engine === "dsh" ? "dsh@side" : "btw-layout-child");
+    chat.start();
+    chat.turn(1, "首轮", "第一条回复");
+    chat.finish();
+    await expect(panel.locator(".thread")).toContainText("第一条回复");
+    await expect(ticks).toHaveCount(0);
+    chat.turn(2, "第二轮", "第二条回复");
+    await expect(ticks).toHaveCount(2);
+    chat.start();
+    chat.turn(1, "更新后首轮", "同步后的回答");
+    await expect(ticks.first()).toHaveAttribute("aria-label", "首轮");
+    await expect(ticks).toHaveCount(2);
+    chat.turn(2, "更新后第二轮", "同步后的第二条回答");
+    chat.finish();
+    await expect(ticks.first()).toHaveAttribute("aria-label", "更新后首轮");
+    await expect(ticks.last()).toHaveAttribute("aria-label", "更新后第二轮");
+  });
+}
 
 function newChatSkillResponse(command: Record<string, unknown>, name: string, errors: string[] = []): PanelRelayEvent {
   return { type: "engine_capabilities", request_id: String(command.cmd_id),

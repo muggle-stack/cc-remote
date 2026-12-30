@@ -75,7 +75,7 @@ export class ChatReadingMemory {
         || view.revision !== runtime.historyRevision
         || view.generation !== runtime.historyGeneration) return;
     if (view.position.browsing) return view;
-    const matches = runtime.turns.filter(turn =>
+    const matches = (runtime.btwReplayView?.turns ?? runtime.turns).filter(turn =>
       [turn.id, turn.clientMsgId, turn.historyTurnId].includes(view.position.turnId));
     if (matches.length !== 1) {
       return view.browse ? {
@@ -94,15 +94,15 @@ export class ChatReadingMemory {
 }
 
 export function useChatReadingMemory(
-  scope: string, sid: string | null, runtime: SessionRuntime,
-  browse: HistoryBrowseProjection | null, dispatch: Dispatch<Action>,
+  scope: string, sid: string | null, runtime: SessionRuntime | undefined,
+  browse: HistoryBrowseProjection | null, dispatch: Dispatch<Action> | null,
   enabled = true, authenticated = true,
   pageScopeKey = scope, archive: readonly Turn[] | null = null,
 ) {
   const memory = useRef(new ChatReadingMemory());
   useEffect(() => { if (!authenticated) memory.current.clear(); }, [authenticated]);
   const key = `${scope}\u0000${sid ?? ""}`;
-  const available = enabled && authenticated;
+  const available = enabled && authenticated && !!runtime;
   // Read once per navigation. In-place history/detail changes still belong to
   // ChatView's existing scroll transactions, not a second restore operation.
   const navigation = useRef<{
@@ -114,13 +114,13 @@ export function useChatReadingMemory(
   }
   const entry = navigation.current;
   const saved = entry.saved;
-  const valid = saved && !runtime.historyInvalidated
+  const valid = saved && runtime && !runtime.historyInvalidated
     && saved.revision === runtime.historyRevision
     && saved.generation === runtime.historyGeneration;
   useLayoutEffect(() => {
     if (entry.restored) return;
     entry.restored = true;
-    if (!valid || !saved.browse) return;
+    if (!dispatch || !valid || !saved.browse) return;
     dispatch({ type: "restore_history_browse", projection: {
       ...saved.browse, viewId: uuid(), windowEpoch: saved.browse.windowEpoch + 1,
       latestDirty: true,
@@ -135,7 +135,8 @@ export function useChatReadingMemory(
       memory.current.save(key, position ? {
         position,
         revision: runtime.historyRevision, generation: runtime.historyGeneration,
-        browse: readingWindow(position, sid, runtime, browse, pageScopeKey, archive),
+        // Side chats restore within their own replay, never in the main history browser.
+        browse: dispatch ? readingWindow(position, sid, runtime, browse, pageScopeKey, archive) : null,
       } : null);
     },
   };

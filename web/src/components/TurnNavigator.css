@@ -17,6 +17,7 @@
   pointer-events: none;
 }
 .work-thread-shell .turn-navigation { --turn-navigation-bg: var(--raised); }
+.btw-panel:not(.dsh-sidechat) .turn-navigation { --turn-navigation-bg: var(--surface); }
 .turn-navigation-strip { position: relative; max-height: 100%; flex: none; pointer-events: auto; }
 .turn-navigation-track {
   height: 100%; overflow: hidden auto; scrollbar-width: none;
@@ -63,6 +64,7 @@
   overflow: hidden; padding-right: 30px; font-size: 14px; line-height: 1.5;
   text-overflow: ellipsis; white-space: nowrap;
 }
+.turn-navigation-copy:only-child strong { padding-right: 0; }
 .turn-navigation-copy span {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
   overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 13px;
@@ -114,6 +116,9 @@
   .turn-navigation-tick span { width: 7px; }
   .turn-navigation-tick[data-major="true"] span { width: 10px; }
   .turn-navigation-tick:is([aria-current="true"],[aria-expanded="true"]) span { width: 15px; }
+  /* Keep the full touch target, but fit the ticks inside the side chat's text inset. */
+  .btw-panel .turn-navigation-tick { padding-inline-start: 0; }
+  .btw-panel .turn-navigation-tick span { max-width: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .turn-navigation[data-touch-phase] .turn-navigation-strip { transition: none; }
