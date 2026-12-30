@@ -199,15 +199,25 @@ document.getElementById('embedded-rotate').onclick=()=>{
             (root / "viewer/mixed.html").write_text("""<!doctype html><head>
 <script src="./library.js"></script><script type="module">window.plugin = window.library;</script>
 </head><body>
-<iframe title="child" srcdoc='<script>parent.postMessage("ready", "*")</script>'></iframe>
+<iframe title="child" srcdoc='<script>
+  parent.postMessage("ready", "*");
+  addEventListener("message", e => {
+    if (e.source === parent && e.data === "init") parent.postMessage("initialized", "*");
+  });
+</script>'></iframe>
 <iframe title="edited" srcdoc="<p>original</p>"></iframe>
+<iframe title="removed" srcdoc="<p>removed</p>"></iframe>
 <output>waiting</output>
 <script>
   const frame = document.querySelector('iframe');
   document.querySelector('[title=edited]').srcdoc = '<p>replacement</p>';
+  document.addEventListener('DOMContentLoaded', () => document.querySelector('[title=removed]').remove());
+  addEventListener('load', () => frame.contentWindow.postMessage('init', '*'));
   addEventListener('message', event => {
-    if (event.source === frame.contentWindow && event.data === window.plugin)
-      document.querySelector('output').textContent = event.data;
+    if (event.source !== frame.contentWindow) return;
+    const output = document.querySelector('output');
+    if (event.data === window.plugin) output.textContent = event.data;
+    if (event.data === 'initialized') output.dataset.initialized = 'yes';
   });
 </script>""")
             sites.append(site.model_copy(update={"id": "mixed", "label": "混合脚本测试", "entry": "/viewer/mixed.html",

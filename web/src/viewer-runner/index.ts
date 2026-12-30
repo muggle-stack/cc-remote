@@ -34,6 +34,41 @@ function followFragment(event: MouseEvent) {
   else if (!name || name.toLowerCase() === "top") window.scrollTo(0, 0);
 }
 
+// Listen before mounting inline children. Deferred frames initially load
+// about:blank while the parent scripts run, which must not signal readiness.
+function trackInlineFrames(frames: HTMLIFrameElement[]) {
+  const pending = new Set(frames);
+  const controller = new AbortController();
+  let finish: (() => void) | undefined;
+  for (const frame of frames) {
+    const loaded = () => {
+      if (!frame.hasAttribute("srcdoc") || !pending.delete(frame)) return;
+      if (!pending.size) finish?.();
+    };
+    frame.addEventListener("load", loaded, { signal: controller.signal });
+    frame.addEventListener("error", loaded, { signal: controller.signal });
+  }
+  return async () => {
+    // DOMContentLoaded handlers can remove or replace a frame. Lazy frames
+    // do not block window.load, and a cancelled navigation may never finish.
+    for (const frame of pending) {
+      if (!frame.isConnected || !frame.hasAttribute("srcdoc") || frame.loading === "lazy") pending.delete(frame);
+    }
+    if (pending.size) {
+      await new Promise<void>(resolve => {
+        const timeout = window.setTimeout(resolve, 5000);
+        finish = () => {
+          window.clearTimeout(timeout);
+          // A promise continuation can run between listeners of the same
+          // load event. Let the page finish its own iframe handlers first.
+          window.setTimeout(resolve, 0);
+        };
+      });
+    }
+    controller.abort();
+  };
+}
+
 const id = /^\/__cc_viewer\/bridge\/([a-f0-9]{32})$/.exec(location.pathname)?.[1];
 let opaque = false;
 try { opaque = parent !== window && !parent.document; } catch { opaque = true; }
@@ -82,10 +117,12 @@ if (id && parent !== window && opaque) {
       // A preceding module or external script can yield before the parent
       // installs its message listener. Keep the frame available to scripts,
       // but delay its first srcdoc navigation until they have all run.
-      const pendingFrames = new Map<HTMLIFrameElement, string>();
+      const frames = Array.from(doc.querySelectorAll<HTMLIFrameElement>("iframe[srcdoc]"));
+      const waitForFrames = frames.length ? trackInlineFrames(frames) : undefined;
+      const deferredFrames = new Map<HTMLIFrameElement, string>();
       if (scripts.some(item => item.type !== "inline")) {
-        for (const frame of doc.querySelectorAll<HTMLIFrameElement>("iframe[srcdoc]")) {
-          pendingFrames.set(frame, frame.srcdoc);
+        for (const frame of frames) {
+          deferredFrames.set(frame, frame.srcdoc);
           frame.removeAttribute("srcdoc");
         }
       }
@@ -127,10 +164,11 @@ if (id && parent !== window && opaque) {
           document.body.append(script);
         });
       }
-      for (const [frame, source] of pendingFrames) {
+      for (const [frame, source] of deferredFrames) {
         if (frame.isConnected && !frame.hasAttribute("srcdoc") && !frame.hasAttribute("src")) frame.srcdoc = source;
       }
       document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
+      if (waitForFrames) await waitForFrames();
       window.dispatchEvent(new Event("load"));
       installViewerZoom();
       resources.send({ type: "loaded" });

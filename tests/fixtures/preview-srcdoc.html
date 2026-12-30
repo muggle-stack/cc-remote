@@ -7,7 +7,8 @@ iframe { display: block; width: 95%; height: 90px }
 </style></head><body>
 <noscript><!--</noscript><span id="outer-fallback">仅无脚本可见</span>--></noscript>
 <button id="switch">切换状态</button><button id="accent">原有配色</button>
-<iframe title="内嵌页面" srcdoc='<!doctype html><html lang="zh">
+<iframe title="内嵌页面" srcdoc='<!-- license > -->
+<!-- generated for <!doctype html> --> <!doctype html><html lang="zh">
 <head>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2Zy8+">
 <link rel="preconnect" href="http://127.0.0.1:4178">
@@ -23,7 +24,9 @@ iframe { display: block; width: 95%; height: 90px }
   fetch("https://cc-remote-preview-test.invalid/private")
     .catch(() => { document.body.dataset.offline = "yes"; });
   addEventListener("message", event => {
-    if (event.source !== parent || event.data !== "next") return;
+    if (event.source !== parent) return;
+    if (event.data === "init") document.body.dataset.initialized = "yes";
+    if (event.data !== "next") return;
     document.querySelector("output").textContent = "已切换";
     parent.postMessage("done", "*");
   });
@@ -34,6 +37,11 @@ iframe { display: block; width: 95%; height: 90px }
 <script>
   const child = document.querySelector("iframe");
   const button = document.getElementById("switch");
+  child.addEventListener("load", () => button.dataset.childLoaded = "yes");
+  addEventListener("load", () => {
+    button.dataset.loadOrder = button.dataset.childLoaded || "early";
+    child.contentWindow.postMessage("init", "*");
+  });
   button.onclick = () => child.contentWindow.postMessage("next", "*");
   addEventListener("message", event => {
     if (event.source === child.contentWindow && event.data === "ready") button.dataset.ready = "yes";

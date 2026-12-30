@@ -11,7 +11,7 @@ const INTERACTIVE_PREVIEW_CSP =
 
 const MAX_INLINE_FRAMES = 8;
 const MAX_INLINE_FRAME_BYTES = 2 * 1024 * 1024;
-const HTML5_DOCTYPE = /^\uFEFF?[\t\n\f\r ]*<!doctype[\t\n\f\r ]+html[\t\n\f\r ]*>/i;
+const HTML5_DOCTYPE = /^[\t\n\f\r ]*<!doctype[\t\n\f\r ]+html[\t\n\f\r ]*>/i;
 const INLINE_ICON = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,/i;
 
 function inlineIcon(rel?: string | null, href?: string | null) {
@@ -49,6 +49,23 @@ function stripFrameFallbacksAndHints(source: string, scripts: boolean) {
   return kept.join("") + source.slice(start);
 }
 
+function insertFramePolicy(source: string, meta: string) {
+  const html = source.replace(/^\uFEFF/, "");
+  let start = 0;
+  // Only a document-level doctype may precede the policy. Do not search
+  // past markup or mistake a declaration inside a license comment for it.
+  if (/^[\t\n\f\r ]*<!--/.test(html)) {
+    const doc = parse(html, { sourceCodeLocationInfo: true });
+    const doctype = doc.childNodes.find(node => node.nodeName === "#documentType");
+    if (!doctype?.sourceCodeLocation) return meta + source;
+    start = doctype.sourceCodeLocation.startOffset;
+  }
+  const prefix = html.slice(start).match(HTML5_DOCTYPE)?.[0];
+  if (!prefix) return meta + source;
+  const end = start + prefix.length;
+  return html.slice(0, end) + meta + html.slice(end);
+}
+
 // Parse only in inert trees. A child gets inline code and postMessage,
 // never a resource resolver, the Bridge port or its parent's CDN allowlist.
 function isolateFrame(frame: Element, checkCode?: (source: string) => void): string | undefined {
@@ -80,8 +97,7 @@ function isolateFrame(frame: Element, checkCode?: (source: string) => void): str
   frame.referrerPolicy = "no-referrer";
   const csp = scripts ? INTERACTIVE_PREVIEW_CSP : STATIC_PREVIEW_CSP;
   const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
-  const prefix = source.match(HTML5_DOCTYPE)?.[0];
-  frame.srcdoc = prefix ? "<!doctype html>" + meta + source.slice(prefix.length) : meta + source;
+  frame.srcdoc = insertFramePolicy(source, meta);
 }
 
 /** Remove unsupported frames and report the first reason to the preview UI. */

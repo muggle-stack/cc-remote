@@ -17289,6 +17289,7 @@ test("HTML preview keeps srcdoc interaction and visible buttons under a dark the
   await expect(outer.locator("#switch")).toHaveCSS("color", "rgb(32, 35, 37)");
   await expect(outer.locator("#accent")).toHaveCSS("color", "rgb(23, 99, 66)");
   await expect(outer.locator("#switch")).toHaveAttribute("data-ready", "yes");
+  await expect(outer.locator("#switch")).toHaveAttribute("data-load-order", "yes");
   await expect(inner).toHaveAttribute("sandbox", "allow-scripts");
   await expect(outer.locator("#outer-fallback")).toHaveCount(0);
   const child = inner.contentFrame();
@@ -17296,6 +17297,8 @@ test("HTML preview keeps srcdoc interaction and visible buttons under a dark the
   await expect(child.locator("link")).toHaveCount(1);
   await expect(child.locator("link")).toHaveAttribute("rel", "icon");
   await expect(child.locator("body")).toHaveAttribute("data-demo", "yes");
+  await expect(child.locator("body")).toHaveAttribute("data-initialized", "yes");
+  await expect(child.locator("head meta[http-equiv]")).toHaveAttribute("http-equiv", "Content-Security-Policy");
   expect(await child.locator("html").evaluate(el => [
     el.ownerDocument.doctype?.name, el.ownerDocument.compatMode, el.getAttribute("lang"),
   ])).toEqual(["html", "CSS1Compat", "zh"]);

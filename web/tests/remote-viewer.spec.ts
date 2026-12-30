@@ -50,6 +50,9 @@ test("Bridge isolates inline srcdoc pages and still rejects URL frames", async (
   const inner = outer.locator('iframe[title="内嵌页面"]');
   await expect(inner).toHaveAttribute("sandbox", "allow-scripts");
   await expect(outer.locator("#switch")).toHaveAttribute("data-ready", "yes");
+  await expect(outer.locator("#switch")).toHaveAttribute("data-load-order", "yes");
+  await expect(inner.contentFrame().locator("body")).toHaveAttribute("data-initialized", "yes");
+  await expect(inner.contentFrame().locator("head meta[http-equiv]")).toHaveAttribute("http-equiv", "Content-Security-Policy");
   await expect(outer.locator("#outer-fallback")).toHaveCount(0);
   await expect(inner.contentFrame().locator("#child-fallback")).toHaveCount(0);
   await expect(inner.contentFrame().locator("link")).toHaveCount(1);
@@ -79,6 +82,8 @@ test("Bridge starts srcdoc after external and module scripts without replacing a
   await page.getByRole("button", { name: /^混合脚本测试/ }).click();
   const outer = page.frameLocator(".viewer-stage iframe");
   await expect(outer.locator("output")).toHaveText("ready");
+  await expect(outer.locator("output")).toHaveAttribute("data-initialized", "yes");
+  await expect(outer.locator('iframe[title="removed"]')).toHaveCount(0);
   await expect(outer.frameLocator('iframe[title="edited"]').locator("p")).toHaveText("replacement");
   await expect(page.locator(".viewer-error-banner")).toHaveCount(0);
 });
