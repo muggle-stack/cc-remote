@@ -211,6 +211,10 @@ Opening a file replaces the list with
 its preview; Back returns to the list. New uploads have durable private copies,
 while delivered files reference their original paths. Older sessions are indexed
 one history page at a time; previously deleted temporary uploads cannot be recovered.
+In Code, Claude and Codex can keep using the same saved upload paths after an
+interruption or a completed turn. The preview tool can also read the current
+session's uploads. If a warning says an attachment is only available for this
+turn, upload it again after stopping or finishing the turn.
 After upload retries run out, you can reselect the same file in the original
 browser tab. The browser checks the bytes already on the session device before
 resuming. The device keeps unfinished drafts for 24 hours.

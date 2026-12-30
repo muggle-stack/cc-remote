@@ -47,9 +47,13 @@ class ArtifactService:
     def context_scope(self, ctx, sid=None):
         return self.scope(ctx.engine, ctx.space, sid or self.machine._ctx_wire_sid(ctx) or ctx.key)
 
-    async def uploads(self, ctx, msg_id, files=None, images=None):
+    async def uploads(self, ctx, msg_id, files=None, images=None, *, native=False):
         try:
-            await asyncio.to_thread(self.store.uploads, self.context_scope(ctx), msg_id, files, images)
+            grant = getattr(ctx.sdk, "_artifact_scope", None) if native and ctx.engine == "codex" else None
+            return await asyncio.to_thread(
+                self.store.uploads, self.context_scope(ctx), msg_id, files, images,
+                native=native, codex_key=grant[1] if grant else None,
+            )
         except ArtifactStorageFull as exc:
             log.warning("artifact upload copy skipped: storage limit", reason=str(exc))
         except Exception as exc:

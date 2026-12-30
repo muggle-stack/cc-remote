@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
+import re
 import struct
 from typing import Optional
 
@@ -22,6 +24,12 @@ MAX_FILENAME_BYTES = 240
 ALLOWED_IMAGE_TYPES = frozenset({
     "image/png", "image/jpeg", "image/jpg", "image/webp",
 })
+
+
+def safe_attachment_name(filename: str, index: int) -> str:
+    """Keep the basename unambiguous in native prompts, including Claude's @ syntax."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename))
+    return name.strip(".") or f"file-{index}"
 
 
 def decode_attachment(data: str) -> bytes:

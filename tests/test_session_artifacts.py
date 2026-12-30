@@ -937,16 +937,20 @@ async def test_claude_steering_upload_outlives_its_temporary_prompt_files(tmp_pa
         files=[{"filename": "notes.txt", "data": "aGk="}]), reject)
     reject.assert_not_called()
     ctx.sdk.steer.assert_awaited_once()
+    sent = Path(ctx.sdk.steer.await_args.args[0].rsplit("@", 1)[1])
+    assert sent.read_bytes() == b"hi"
     staged = ctx.claude_steer_attachment_dirs[:]
-    assert staged
+    assert bool(staged) is storage_full
     claude_steer.cleanup(ctx)
     assert all(not Path(path).exists() for path in staged)
     rows = machine._artifacts.store.page(machine._artifacts.context_scope(ctx))[0]
     if storage_full:
+        assert not sent.exists()
         assert rows == []  # The optional copy must not block delivery to the SDK.
         return
     row = rows[0]
-    assert row["name"] == "notes.txt" and Path(row["path"]).read_text() == "hi"
+    assert row["name"] == "notes.txt" and Path(row["path"]) == sent
+    assert sent.read_bytes() == b"hi"
 
 
 @pytest.mark.asyncio

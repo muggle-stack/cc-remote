@@ -38,7 +38,7 @@ from mcp.server import Server
 from cc_remote.config import WrapperConfig
 from cc_remote.claude_paths import claude_config_dir
 from cc_remote.wrapper.artifact_inspection import SERVER_NAME as ARTIFACT_PREVIEW_SERVER
-from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE, make_artifact_server
+from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE, UploadReader, make_artifact_server
 from cc_remote.wrapper.claude_settings import save_user_defaults
 from cc_remote.claude_permissions import CLAUDE_PERMISSION_MODES, native_permission_mode
 from cc_remote.claude_process_work import ClaudeProcessWork
@@ -257,6 +257,7 @@ class SdkHandle:
         self.cfg = cfg
         self.ask_server = ask_server  # in-process MCP server exposing ask_user
         self.message_server = None
+        self.artifact_uploads: UploadReader | None = None
         self.needs_message_tools_refresh = False
         self._message_tools_toggle_started: str | None = None
         self.claude_config_dir = claude_config_dir
@@ -474,7 +475,7 @@ class SdkHandle:
             for name, instance in (
                 ("cc-remote-ask", self.ask_server),
                 ("cc_remote_messages", self.message_server),
-                (ARTIFACT_PREVIEW_SERVER, make_artifact_server(cwd) if cwd else None),
+                (ARTIFACT_PREVIEW_SERVER, make_artifact_server(cwd, uploads=self.artifact_uploads) if cwd else None),
             ):
                 if instance is not None:
                     mcp_servers[name] = {"type": "sdk", "name": name, "instance": instance}

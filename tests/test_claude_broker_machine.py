@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import asyncio
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1531,13 +1532,6 @@ def test_broker_attachment_paths_are_submitted_but_not_echoed(
         monkeypatch.setattr(
             machine_module, "transcript_path", lambda _sid: str(transcript))
         monkeypatch.setattr(machine, "_watch_session", AsyncMock(side_effect=lambda _sid: None))
-        monkeypatch.setattr(
-            machine,
-            "_stash_files",
-            lambda prompt, _files, temp_dir, engine: (
-                f"{prompt}\n\n@{temp_dir}/private-upload.txt"
-            ),
-        )
 
         async def mirror(_sid):
             return None
@@ -1546,18 +1540,20 @@ def test_broker_attachment_paths_are_submitted_but_not_echoed(
         task = asyncio.create_task(machine._run_claude_broker_turn(
             ctx,
             "inspect attachment",
-            files=[{"filename": "public.txt", "data": "contents"}],
+            files=[{"filename": "public.txt", "data": "aGk="}],
         ))
         ctx.turn_task = task
         await asyncio.wait_for(task, timeout=1)
 
         submitted = ctx.sdk.submitted[0]
-        assert "private-upload.txt" in submitted
+        sent = Path(submitted.rsplit("@", 1)[1])
+        assert sent.name.endswith("-00-public.txt")
+        assert sent.read_bytes() == b"hi"
         user = next(event for event in transport.sent
                     if event.type == "user_msg")
         assert user.prompt == "inspect attachment"
         assert user.files == [{"filename": "public.txt"}]
-        assert "private-upload.txt" not in user.model_dump_json()
+        assert str(sent) not in user.model_dump_json()
 
     asyncio.run(go())
 

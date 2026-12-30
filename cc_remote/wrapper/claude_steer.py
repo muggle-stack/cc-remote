@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import shutil
-import tempfile
 from uuid import NAMESPACE_URL, uuid5
 
 from claude_agent_sdk.types import ResultMessage
@@ -43,12 +41,14 @@ async def handle(machine, ctx, cmd, reject):
         [cmd.sid, cmd.client_id, cmd.cmd_id])))
     try:
         prompt = cmd.prompt
-        if cmd.files or cmd.images:
+        if cmd.files and ctx.space == "code":
+            prompt, _, directory = await machine._stage_code_attachments(
+                ctx, cmd.msg_id, prompt, cmd.files, cmd.images)
+        elif cmd.files or cmd.images:
             await machine._artifacts.uploads(ctx, cmd.msg_id, cmd.files, cmd.images)
-        if cmd.files:
-            directory = tempfile.mkdtemp(prefix="cc-remote-steer-")
-            os.chmod(directory, 0o700)
-            prompt = machine._stash_files(prompt, cmd.files, directory, ctx.engine)
+            if cmd.files:
+                prompt, _, _ = machine._stash_work_attachments(
+                    prompt, cmd.files, cmd.images, ctx.cwd, cmd.msg_id, ctx.engine)
         if cmd.images:
             prompt = ([{"type": "text", "text": prompt}] if prompt else []) + [
                 {"type": "image", "source": {"type": "base64", **image}}

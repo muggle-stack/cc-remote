@@ -7,6 +7,8 @@ import asyncio
 import base64
 from collections.abc import Awaitable, Callable
 from contextlib import closing
+from dataclasses import dataclass
+import hashlib
 from io import BytesIO
 import os
 from pathlib import Path
@@ -31,6 +33,8 @@ from cc_remote.wrapper.artifact_rendering import (
 )
 from cc_remote.wrapper.artifact_tables import inspect_table
 from cc_remote.wrapper.presentation_preview import prepare_word_preview, validate_presentation_preview
+from cc_remote.wrapper.preview_capabilities import PREVIEW_PATH_MAX_BYTES
+from cc_remote.wrapper.session_artifacts import SessionArtifactStore
 from cc_remote.wrapper.session_files import PreviewAuthorizationNeeded, read_session_file
 from cc_remote.wrapper.video_inspection import VIDEO_TOOL, VIDEO_TOOL_SPEC, inspect_video, video_tool_env
 
@@ -201,9 +205,61 @@ def codex_mcp_config(scope: CodexArtifactScope) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class UploadReader:
+    """Authorize one immutable input, never its siblings or the catalog directory."""
+
+    state_dir: Path
+    claude_scope: Callable[[], str] | None = None
+    codex_key: str | None = None
+
+    def read(self, path: Path) -> bytes:
+        try:
+            return self._read(path)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise ValueError("This upload is unavailable to the current conversation.") from exc
+
+    def _read(self, path: Path) -> bytes:
+        root = self.state_dir.resolve() / "session-artifacts"
+        directory = root.lstat()
+        database = root / "index.sqlite3"
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
+                or directory.st_mode & 0o077 or database.is_symlink()
+                or path.parent.resolve() != root or path.is_symlink()):
+            raise ValueError
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            row = db.execute("""SELECT a.scope,a.path,n.digest,n.codex_key FROM native_uploads n
+                JOIN artifacts a ON a.id=n.id WHERE n.id=? AND a.source='upload'
+                AND a.identity LIKE 'upload:%'""", (path.name.partition("-")[0],)).fetchone()
+            if row is None or Path(row[1]).name != path.name or Path(row[1]).parent.resolve() != root:
+                raise ValueError
+            if self.claude_scope is not None:
+                if SessionArtifactStore.canonical_scope(db, self.claude_scope()) != row[0]:
+                    raise ValueError
+            elif not self.codex_key or self.codex_key != row[3]:
+                raise ValueError
+        relative, data, info, _ = read_session_file(
+            str(root), path.name, allowed_suffixes=_SUPPORTED_SUFFIXES,
+            max_bytes=ARTIFACT_PREVIEW_MAX_BYTES, allow_truncate=False,
+            workspace_identity=(directory.st_dev, directory.st_ino))
+        if (relative != path.name or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or hashlib.sha256(data).digest() != row[2]):
+            raise ValueError
+        return data
+
+
 def _read_artifact(
     cwd: str, path: str, workspace_identity: tuple[int, int] | None,
-) -> tuple[str, bytes]:
+    uploads: UploadReader | None,
+) -> tuple[str, bytes, bool]:
+    if uploads is not None and len(path.encode("utf-8", "surrogatepass")) <= PREVIEW_PATH_MAX_BYTES:
+        root = uploads.state_dir.resolve() / "session-artifacts"
+        requested = Path(cwd) / path
+        if requested.parent.resolve() == root or requested.resolve().parent == root:
+            # Enforce the scope even if cwd happens to be the user's home.
+            if workspace_identity is not None and _workspace(cwd)[1] != workspace_identity:
+                raise ValueError("The session workspace has changed. Reconnect to inspect files.")
+            return requested.name, uploads.read(requested), True
     try:
         relative, data, _, _ = read_session_file(
             cwd, path, allowed_suffixes=_SUPPORTED_SUFFIXES,
@@ -212,7 +268,7 @@ def _read_artifact(
         )
     except PreviewAuthorizationNeeded as exc:
         raise ValueError("Only files inside this session's working directory can be inspected.") from exc
-    return relative, data
+    return relative, data, False
 
 
 def render_raster_image(data: bytes, expected_format: str, frame: int = 1) -> tuple[bytes, str, int]:
@@ -265,6 +321,7 @@ async def inspect_artifact(
     cwd: str, path: str, page: int = 1, *,
     frame: int = 1, sheet: str | None = None, cell_range: str | None = None, view: str = "visual",
     workspace_identity: tuple[int, int] | None = None,
+    uploads: UploadReader | None = None,
 ) -> list[types.ContentBlock]:
     if type(page) is not int or not 1 <= page <= 4000:
         raise ValueError("page must be a page number from 1 to 4000.")
@@ -274,7 +331,9 @@ async def inspect_artifact(
         raise ValueError("view must be visual or data.")
     if workspace_identity is None:
         cwd, workspace_identity = await asyncio.to_thread(_workspace, cwd)
-    relative, data = await asyncio.to_thread(_read_artifact, cwd, path, workspace_identity)
+    relative, data, uploaded = await asyncio.to_thread(_read_artifact, cwd, path, workspace_identity, uploads)
+    # Uploaded HTML/Markdown cannot load adjacent uploads or workspace resources.
+    assets = None if uploaded else WorkspaceAssets(cwd, relative, workspace_identity)
     suffix = Path(relative).suffix.lower()
     if suffix not in _PAGED_DOCUMENTS and page != 1:
         raise ValueError("Page selection is available for PDF, PPTX, DOCX, HTML and Markdown.")
@@ -296,7 +355,6 @@ async def inspect_artifact(
             screenshot = await render_table(table.as_html())
             summary += f", {table.title} {table.region.address}"
         elif suffix in {".html", ".htm"}:
-            assets = WorkspaceAssets(cwd, relative, workspace_identity)
             screenshot, count = await render_static_page(data, page, assets=assets)
             summary += f", viewport {page} of {count} (static HTML)"
         else:
@@ -307,7 +365,7 @@ async def inspect_artifact(
                 data = await asyncio.to_thread(prepare_word_preview, data)
             if kind == "markdown":
                 screenshot, info = await _render_document(
-                    data, kind, page, assets=WorkspaceAssets(cwd, relative, workspace_identity),
+                    data, kind, page, assets=assets,
                 )
             else:
                 screenshot, info = await _render_document(data, kind, page)
@@ -328,16 +386,20 @@ async def inspect_artifact(
 def _make_artifact_server(
     workspace: Callable[[], _Workspace], *, before_inspect: Callable[[], Awaitable[object]] | None = None,
     video_path: Callable[[str], Path] | None = None,
+    uploads: UploadReader | None = None,
 ) -> Server:
     server = Server(SERVER_NAME)
     limit = asyncio.Lock()
 
     @server.list_tools()
     async def list_tools():
+        source = "this session's workspace"
+        if uploads is not None:
+            source += " or its uploaded attachments"
         files = [types.Tool(
             name=TOOL_NAME,
             description=(
-                "Inspect files inside this session's workspace without opening a desktop app. "
+                f"Inspect files inside {source} without opening a desktop app. "
                 "Returns an image for common raster files, SVG, PPTX, PDF, DOCX, static HTML, Markdown, "
                 "Mermaid, XLSX, CSV, and TSV. Choose a page, frame, or table region as appropriate. "
                 "If an image is returned as a file URI, read that resource with the native file reader. "
@@ -348,7 +410,7 @@ def _make_artifact_server(
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1, "description": "Workspace file path"},
+                    "path": {"type": "string", "minLength": 1, "description": f"Path in {source}"},
                     "page": {
                         "type": "integer", "minimum": 1, "maximum": 4000,
                         "description": "One-based PPTX slide, PDF/DOCX page, or HTML/Markdown viewport. Defaults to 1.",
@@ -399,7 +461,7 @@ def _make_artifact_server(
                 cwd, arguments["path"], arguments.get("page", 1),
                 frame=arguments.get("frame", 1), sheet=arguments.get("sheet"),
                 cell_range=arguments.get("range"), view=arguments.get("view", "visual"),
-                workspace_identity=identity,
+                workspace_identity=identity, uploads=uploads,
             )
 
     return server
@@ -407,6 +469,7 @@ def _make_artifact_server(
 
 def make_artifact_server(
     cwd: str, *, before_inspect: Callable[[], Awaitable[object]] | None = None,
+    uploads: UploadReader | None = None,
 ) -> Server:
     try:
         scope = _workspace(cwd)
@@ -418,11 +481,12 @@ def make_artifact_server(
             raise ValueError("The session workspace is unavailable.")
         return scope
 
-    return _make_artifact_server(workspace, before_inspect=before_inspect)
+    return _make_artifact_server(workspace, before_inspect=before_inspect, uploads=uploads)
 
 
 async def _serve(scope: CodexArtifactScope) -> None:
     server = _make_artifact_server(lambda: _codex_workspace(scope),
+                                   uploads=UploadReader(scope[0].parent.parent, codex_key=scope[1]),
                                    video_path=lambda identifier: _codex_video_path(scope, identifier))
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
