@@ -19,7 +19,8 @@ function afterEdit(frozen: string, next: string): string | null {
     matched += lower.length;
     if (matched === words.length) return next.slice(index);
   }
-  return null;
+  // All non-punctuation characters matched a prefix of the edited segment.
+  return "";
 }
 
 export function useEditableVoiceDraft(
@@ -36,9 +37,9 @@ export function useEditableVoiceDraft(
   const voice = useVoiceInput(enabled, scope, setFinal, onError);
   const transcript = voice.stage === "idle" ? final : voice.transcript.trim();
   const start = (gesture: VoiceInputGesture) => {
+    if (!enabled || voice.stage !== "idle" || final || !voice.start(gesture)) return;
     setAlternative("");
     recording.current = { scope, base: input, written: input, heard: "", frozen: "" };
-    voice.start(gesture);
   };
 
   useLayoutEffect(() => {
@@ -83,7 +84,8 @@ export function useEditableVoiceDraft(
           setInput(value);
         }
       }
-      segment.heard = transcript;
+      // A second edit during a retraction must still protect the longer prefix.
+      segment.heard = tail === "" ? segment.frozen : transcript;
     }
     if (final) setFinal("");
   }, [composing, enabled, final, input, scope, setInput, textarea, transcript, voice.stage]);

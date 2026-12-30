@@ -881,7 +881,7 @@ export function BtwPanel(props: Props) {
             />
             {showVoice && <VoiceInputButton key={"voice:" + p.draftKey} stage={voice.stage}
               start={voice.start} release={voice.release} cancel={voice.cancel}
-              disabled={!voice.active && importing} />}
+              disabled={voice.stage === "idle" && (importing || voice.active)} />}
             <button className={sendClass}
               onPointerDown={() => {
                 if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) {

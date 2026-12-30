@@ -7498,6 +7498,29 @@ test("side chat scope voice appends to edited drafts and sends only on request",
   await expect.poll(t.sent).toMatchObject([{ type: "query", sid: "btw-layout-child", prompt: "最终确认：上海出差两天。" }]);
 });
 
+test("side chat scope voice keeps deleted words frozen across punctuation and shorter snapshots", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.start();
+  await expect(t.input).toHaveValue("明天去北京");
+  t.transcript("明天，去北京");
+  await expect(t.input).toHaveValue("明天，去北京");
+  await t.input.fill("");
+  for (const temporary of ["明天去", "……"]) {
+    t.transcript(temporary);
+    await expect(t.panel.locator(".btw-voice-segment")).toHaveText(temporary);
+    await expect(t.input).toHaveValue("");
+  }
+  await t.input.fill("计划");
+  t.transcript("明天去北京开会");
+  await expect(t.input).toHaveValue("计划开会");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  t.transcript("明天去北京开会。", "completed");
+  await expect(t.input).toHaveValue("计划开会。");
+  await expect(t.panel.locator(".btw-voice-review")).toHaveCount(0);
+  expect(t.sent()).toHaveLength(0);
+});
+
 test("side chat scope voice preserves deletions, IME composition and draft scope", async ({ page }, info) => {
   const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
   await t.start();
@@ -7514,9 +7537,13 @@ test("side chat scope voice preserves deletions, IME composition and draft scope
   await expect.poll(t.commits).toBe(1);
   t.transcript("明天去北京再出发！", "completed");
   await expect(t.panel.locator(".voice-input-status")).toHaveCount(0);
+  await expect(t.mic).toBeDisabled();
+  await t.mic.evaluate((button: HTMLButtonElement) => button.click());
+  await expect(t.panel.locator(".btw-send")).toBeDisabled();
   await expect(t.input).toHaveValue("等我");
   await t.input.dispatchEvent("compositionend");
   await expect(t.input).toHaveValue("等我！");
+  await expect(t.mic).toBeEnabled();
   await t.start();
   await expect(t.input).toHaveValue("等我！明天去北京");
   t.emit({ type: "btw_opened", sid: "btw-next", btw_sid: "btw-next", parent_sid: "layout-parent",
