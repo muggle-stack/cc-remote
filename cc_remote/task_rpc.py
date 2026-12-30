@@ -9,6 +9,7 @@ from pathlib import Path
 from websockets.asyncio.client import unix_connect
 from websockets.protocol import State
 
+from cc_remote.rpc_reply import release_reply
 from cc_remote.task_store import parse_task_receipt
 from cc_remote.wrapper.codex_daemon import socket_identity
 
@@ -77,7 +78,7 @@ class NativeTasks:
             await self.ws.send(json.dumps({"id": key, "method": method, "params": params}))
             return await asyncio.wait_for(future, timeout)
         finally:
-            self.pending.pop(key, None)
+            release_reply(self.pending, key, future)
 
     async def thread(self, sid):
         result = await self.rpc("thread/read", {"threadId": sid, "includeTurns": False})
