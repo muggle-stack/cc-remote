@@ -41,6 +41,7 @@ from cc_remote.wrapper.artifact_inspection import SERVER_NAME as ARTIFACT_PREVIE
 from cc_remote.wrapper.artifact_inspection import FILE_LINK_GUIDANCE, make_artifact_server
 from cc_remote.wrapper.claude_settings import save_user_defaults
 from cc_remote.claude_permissions import CLAUDE_PERMISSION_MODES, native_permission_mode
+from cc_remote.claude_process_work import ClaudeProcessWork
 from cc_remote.claude_steering import (
     ClaudeSteerRejected, PendingSteers, background_end_ids, is_human_result, is_managed_input,
     is_synthetic_user, steer_message,
@@ -262,6 +263,7 @@ class SdkHandle:
         self.isolate_account_env = isolate_account_env
         self._client: ClaudeSDKClient | RemoteClient | None = None
         self.client_generation = 0
+        self._process_work = ClaudeProcessWork()
         self.service_metadata: dict | None = None
         self.service_socket_override: str | None = None
         self._service_owner_identity = None
@@ -429,6 +431,7 @@ class SdkHandle:
         if value is not self._client:
             self._client = value
             self.client_generation = next(self._client_generations)
+            self._process_work = ClaudeProcessWork()
 
     async def _can_use_tool(self, tool_name: str, tool_input: dict[str, Any], context: Any):
         callback = self.permission_callback
@@ -2029,6 +2032,7 @@ class SdkHandle:
         assert self._background_messages is not None
         compaction: ClaudeCompaction | None = None
         compaction_owner: str | None = None
+        work = self._process_work
         try:
             query = getattr(client, "_query", None)
             if query is not None and hasattr(query, "receive_messages"):
@@ -2051,6 +2055,8 @@ class SdkHandle:
                 )
                 compact_claim = False
                 if parse_raw and isinstance(data, dict):
+                    if getattr(client, "process_work_pending", None) is None and not service_seed:
+                        work.observe(data)
                     pending_compact = self._turn_active and self._pending_compact
                     compact_claim = pending_compact and self._steers.claims_pending_compaction(
                         data, unclaimed=self._message_route_owner != "background")
@@ -2066,6 +2072,10 @@ class SdkHandle:
                 steer = data.get("__cc_steer") if parse_raw else None
                 intermediate = bool(parse_raw and data.get("__cc_steer_intermediate"))
                 message = self._parse_compat_message(data) if parse_raw else data
+                if message is None and service_seq is not None and data.get("type") == "command_lifecycle":
+                    # CLI completion follows Result. Acknowledge the otherwise
+                    # ignored journal row in order, after any earlier callbacks.
+                    message = SystemMessage(subtype="cc_remote_command_lifecycle", data={})
                 if message is None:
                     continue
                 if service_seed:
@@ -2346,6 +2356,12 @@ class SdkHandle:
             )
 
     @property
+    def process_work_pending(self) -> bool:
+        if self._process_work.pending:
+            self._process_work.recheck_overdue(idle=not self._stream_busy())
+        return self._process_work.pending or getattr(self.client, "process_work_pending", None) is True
+
+    @property
     def idle_observation_blocked(self) -> bool:
         """A callback can be routed before the machine sees the corresponding task."""
         return self._message_route_lock.locked() or self.idle_activity_pending
@@ -2357,6 +2373,9 @@ class SdkHandle:
     @property
     def idle_stream_pending(self) -> bool:
         """Activity other than the control locks held during idle close."""
+        return self._stream_busy() or self.process_work_pending
+
+    def _stream_busy(self) -> bool:
         return bool(
             self.client is None or self._message_pump_task is None
             or self.message_pump_failed or self.control_plane_failed

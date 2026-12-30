@@ -72,6 +72,7 @@ class UIUpdates(InstallationUpdates):
                                    for child in getattr(ctx.sdk, "children", [])))
                            or any(task is not None and not task.done() for task in tasks))
                 if not (running or ctx.pending_asks or background is not None
+                        or (ctx.engine == "claude" and getattr(ctx.sdk, "process_work_pending", False) is True)
                         or self.machine._claude_has_background_work(ctx)):
                     continue
                 replacing_owner = replacing_claude_service and ctx.engine == "claude"

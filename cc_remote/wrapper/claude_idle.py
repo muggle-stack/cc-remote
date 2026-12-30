@@ -15,6 +15,8 @@ def _local_blocker(machine, sid, ctx, *, guarded=False):
         return "other_owner"
     if ctx.claude_write_active:
         return "active"
+    if getattr(sdk, "process_work_pending", False) is True:
+        return "native_work"
     if machine._claude_has_background_work(ctx) or machine._claude_autonomous_followup_pending(ctx):
         return "background"
     if getattr(sdk, "goal", None):
@@ -34,6 +36,7 @@ def _local_blocker(machine, sid, ctx, *, guarded=False):
 def owns_transcript(machine, sid, ctx, *, reloading=False):
     watch = machine._watch.get(sid)
     return bool(watch and watch.get("engine") == "claude" and watch.get("file_available")
+                and watch.get("path") and watch.get("file_id") is not None
                 and watch.get("scan_complete") and not watch.get("external") and not watch.get("holders")
                 and not watch.get("takeover_pending") and not watch.get("broker_active")
                 and ctx.write_state == "writable" and (reloading or not ctx.needs_reload)
@@ -82,7 +85,7 @@ def resume_target(ctx, watch):
     """The native identity must survive both the observation and a cold start."""
     sdk = ctx.sdk
     service = sdk.service_metadata
-    return (ctx.key, ctx.session_id, ctx.cwd, ctx.claude_profile_id, sdk.claude_config_dir,
+    return (ctx.key, ctx.session_id, ctx.cwd, ctx.space, ctx.work_id, ctx.claude_profile_id, sdk.claude_config_dir,
             watch.get("path"), watch.get("file_id"),
             sdk.isolate_account_env, sdk.service_socket_override or sdk.cfg.claude_service_socket,
             None if service is None else (service.get("profile_id"), service.get("profile_root")))

@@ -40,6 +40,7 @@ def _resident(machine, sid):
     ctx.sdk.permission_mode = "default"
     machine._register_resident(sid, ctx)
     machine._watch[sid] = dict(engine="claude", native_session_id=sid, cwd=ctx.cwd,
+                               path=str(machine.cfg.state_dir / f"{sid}.jsonl"), file_id=(0, 1),
                                scan_complete=True, file_available=True, holders=set(), external=False)
     return ctx
 
@@ -853,6 +854,7 @@ async def _failed_service_wake(machine, ctx, service, path, monkeypatch):
     *((False, path) for path in ("model", "permission", "effort", "auto-compact", "compact")),
     (True, "permission"), (True, "lost-close"), (True, "lost-open"), (True, "before-open"),
     (True, "ownership"), (True, "startup"), (True, "attached"), (True, "refused"), (True, "lost-reply"),
+    (True, "eviction-focus"), (True, "eviction-cancelled"), (True, "eviction-work"),
 ])
 async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, now):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cc-idle-") as root:
@@ -871,6 +873,10 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
             server = await asyncio.start_unix_server(service.connection, machine.cfg.claude_service_socket)
         sid = str(uuid4())
         ctx = _resident(machine, sid)
+        if path == "eviction-work":
+            ctx.space, ctx.work_id = "work", "isolated-work"
+            ctx.sdk.work_mode = True
+            machine._work = Mock()
         claude_service.configure(machine, ctx)
         machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
         machine._prime_claude_ownership = AsyncMock(return_value=False)
@@ -901,7 +907,11 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                         machine.cfg.claude_service_socket))[0]["metadata"]["session_id"] == sid
                 for now[0] in range(1000, 1901, 60):
                     sample = await machine._claude_idle.sample(machine)
-                assert sample["candidates"]["low_memory"] == {"service" if managed else "direct": 1}, sample
+                if path == "eviction-work":
+                    assert sample["candidates"]["low_memory"] == {}
+                    assert not await claude_sleep.try_sleep(machine, sid)
+                else:
+                    assert sample["candidates"]["low_memory"] == {"service" if managed else "direct": 1}, sample
                 first = int(pids.read_text())
                 os.kill(first, 0)
                 if managed and path == "history-first":
@@ -963,7 +973,32 @@ async def test_native_close_and_resume_in_isolation(managed, path, monkeypatch, 
                     assert await sleeping
                     assert await send is None
                 else:
-                    if path == "lost-close":
+                    if path.startswith("eviction-"):
+                        machine.cfg.max_concurrent_sessions = 1
+                        machine.focused_sid = None
+                        close = sdk.client.close_if_idle
+
+                        async def refocus_during_close(native):
+                            machine.focused_sid = native
+                            assert await close(native)
+                            if path == "eviction-cancelled":
+                                raise asyncio.CancelledError()
+                            return True
+
+                        sdk.client.close_if_idle = refocus_during_close
+                        watch = machine._watch.pop(sid)
+                        assert not await machine._ensure_session_capacity()
+                        assert ctx.claude_sleep is None and sdk.client is not None
+                        machine._watch[sid] = watch
+                        if path == "eviction-cancelled":
+                            with pytest.raises(asyncio.CancelledError):
+                                await machine._ensure_session_capacity()
+                            assert ctx.claude_sleep.closed_generation is None
+                            async with ctx.query_lock:
+                                assert await claude_sleep.reconcile(machine, ctx)
+                        else:
+                            assert not await machine._ensure_session_capacity()
+                    elif path == "lost-close":
                         close = service._close_if_idle
 
                         async def lose_close_response(*args):

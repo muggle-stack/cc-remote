@@ -21490,13 +21490,14 @@ class WrapperMachine:
                 msg_id=getattr(cmd, "msg_id", None),
             )
             return await self._reject_query(ctx, cmd, error)
-        if ctx.engine == "claude" and ctx.space == "code":
+        if ctx.engine == "claude" and ctx.claude_sleep is not None:
             from cc_remote.wrapper.claude_sleep import reconcile
 
-            if ctx.claude_sleep is not None and not await reconcile(self, ctx):
+            if not await reconcile(self, ctx):
                 return await self._reject_query(ctx, cmd, Error(
                     code=ERR_NOT_RUNNING, message="Claude 进程退出状态未确认，本次消息未发送。请稍后重试。",
                     msg_id=cmd.msg_id))
+        if ctx.engine == "claude" and ctx.space == "code":
             await self._adopt_claude_broker_handle(ctx)
             if ctx.state != "idle":
                 error = Error(
@@ -40712,7 +40713,8 @@ class WrapperMachine:
                     ctx.turn_task, ctx.auto_compact_apply_task,
                     ctx.claude_followup_recovery_task))):
             return False
-        if ctx.engine == "claude" and self._claude_has_background_work(ctx):
+        if ctx.engine == "claude" and (self._claude_has_background_work(ctx)
+                                      or getattr(ctx.sdk, "process_work_pending", False) is True):
             return False
         if (ctx.engine == "antigravity" and ctx.sdk.connected
                 and (ctx.sdk.turn_active or ctx.sdk.background_processes)):
@@ -40726,24 +40728,42 @@ class WrapperMachine:
     async def _ensure_session_capacity(self, *, parent: SessionContext | None = None) -> bool:
         if len(self.sessions) < self.cfg.max_concurrent_sessions:
             return True
-        victim = next((key for key, ctx in self.sessions.items()
-                       if ctx is not parent and self._session_can_evict(key, ctx)), None)
-        if victim is None:
-            return False
-        try:
-            await self._detach_idle_session(victim)
-        except Exception:
-            log.exception("idle session detach failed during eviction", key=victim)
-        log.info("evicted idle session for cap", key=victim)
-        return True
+        for victim, ctx in list(self.sessions.items()):
+            if (ctx is parent or self.sessions.get(victim) is not ctx
+                    or not self._session_can_evict(victim, ctx)):
+                continue
+            try:
+                if not await self._detach_idle_session(victim, for_capacity=True):
+                    if len(self.sessions) < self.cfg.max_concurrent_sessions:
+                        return True
+                    continue
+            except Exception:
+                log.exception("idle session detach failed during eviction", key=victim)
+                return len(self.sessions) < self.cfg.max_concurrent_sessions
+            log.info("evicted idle session for cap", key=victim)
+            return True
+        return False
 
-    async def _detach_idle_session(self, key: str) -> None:
-        """Leave the pool first, so no command can reach the departing subprocess."""
+    async def _detach_idle_session(self, key: str, *, for_capacity: bool = False) -> bool:
+        """Retire locally owned clients first. Service workers can veto a stale choice."""
         ctx = self.sessions[key]
+        conditional = (
+            ctx.engine == "claude" and ctx.session_id
+            and isinstance(ctx.sdk, SdkHandle) and ctx.sdk.service_metadata is not None
+            and "process_work_pending" in getattr(ctx.sdk.client, "description", {})
+        )
+        if conditional:
+            from cc_remote.wrapper.claude_sleep import close_for_eviction
+
+            if not await close_for_eviction(self, key, ctx):
+                return False
+            if for_capacity and self.focused_sid == key:
+                return False
         self._retire_resident(key, ctx)
         self._purge_preview_image_snapshots(ctx.preview_snapshot_token)
         try:
-            await ctx.sdk.disconnect()
+            if not conditional:
+                await ctx.sdk.disconnect()
         except BaseException:
             self._resource_counts["idle_disconnect_unconfirmed"] += 1
             raise
@@ -40757,6 +40777,7 @@ class WrapperMachine:
             parents.move_to_end(key)
             while len(parents) > self.CODEX_EVICTED_PARENTS:
                 parents.popitem(last=False)
+        return True
 
     async def release_claude_session(self, config_dir: str, native_sid: str) -> str:
         """Let another local process resume an idle Claude Code session.
@@ -40787,7 +40808,10 @@ class WrapperMachine:
         exited = asyncio.get_running_loop().create_future()
         self._released_claude_sessions[key] = (exited, ctx.cwd)
         try:
-            await self._detach_idle_session(key)
+            if not await self._detach_idle_session(key):
+                if ctx.claude_sleep is not None and ctx.claude_sleep.closed_generation is None:
+                    return "unknown"
+                return "busy"
         except Exception:
             log.exception("local session release could not confirm native exit", key=key)
             return "unknown"
@@ -40798,6 +40822,10 @@ class WrapperMachine:
             # Viewer waits use shield so they cannot cancel this shared result.
             if not exited.done():
                 exited.set_result(False)
+                # A vetoed or cancelled conditional close still has a resident.
+                # Its sleep fence, if any, owns reconciliation and retry.
+                if self.sessions.get(key) is ctx:
+                    self._released_claude_sessions.pop(key, None)
         log.info("released idle session for a local process", key=key)
         return "released"
 

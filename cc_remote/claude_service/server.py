@@ -20,6 +20,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from cc_remote.claude_permissions import native_permission_mode
+from cc_remote.claude_process_work import ClaudeProcessWork, terminal_task_update
 from cc_remote.claude_steering import (
     PendingSteers, background_end_ids, is_human_result, is_managed_input, steer_message,
 )
@@ -118,6 +119,7 @@ class Session:
         self.model_revision = 0
         self.supported_dialog_kinds: list[str] = []
         self.task_seeds: dict[str, dict] = {}
+        self.process_work = ClaudeProcessWork()
         self.background_turns: list[dict] = []
         self.submitted_turns: set[str] = set()
         self.question_answers: dict[str, object] = {}
@@ -215,6 +217,8 @@ class Session:
             async for value in self.client._query.receive_messages():
                 if self.closed:
                     return
+                # This worker survives controller changes and journal pruning.
+                self.process_work.observe(value)
                 managed_pending = bool(self.turn and self.terminal_seq is None
                                        and not self.turn.get("awaiting_steer"))
                 pending_compact = managed_pending and self.pending_compact
@@ -277,6 +281,10 @@ class Session:
                         self.task_seeds[str(task_id)] = {
                             "data": value, "origin_id": self.origin_id, "seq": seq,
                         }
+                    elif subtype == "task_updated" and task_id and terminal_task_update(value):
+                        seed = self.task_seeds.get(str(task_id))
+                        if seed and seed["data"].get("subtype") == "task_started":
+                            self.task_seeds.pop(str(task_id))
                 sid = value.get("session_id")
                 if isinstance(sid, str) and sid:
                     self.metadata["session_id"] = sid
@@ -300,9 +308,22 @@ class Session:
         finally:
             await self.notify()
 
+    def _process_work_pending(self) -> bool:
+        if self.process_work.pending:
+            self.process_work.recheck_overdue(idle=(
+                not self.closed and not self.failure and not self.lock.locked()
+                and self.turn is None and self.background_start is None and not self.steers.pending
+                and self.ack == self.journal.seq
+                and not any(not future.done() for _, future in self.callbacks.values())
+                and not any(seed["data"].get("subtype") == "task_started"
+                            for seed in self.task_seeds.values())
+            ))
+        return self.process_work.pending
+
     def description(self) -> dict:
         return {
             "conditional_idle_close": True,
+            "process_work_pending": self._process_work_pending(),
             "id": self.id, "metadata": self.metadata, "turn": self.turn,
             "origin_id": self.origin_id, "terminal_seq": self.terminal_seq,
             "after": self.turn["start_seq"] if self.turn else (
@@ -328,7 +349,8 @@ class Session:
                 await asyncio.wait_for(self.changed.wait_for(
                     lambda: self.closed or self.failure or self.journal.seq > after
                 ), 20)
-        return {"events": [] if self.closed else self.journal.after(after), "failure": self.failure}
+        return {"events": [] if self.closed else self.journal.after(after), "failure": self.failure,
+                "process_work_pending": self._process_work_pending()}
 
     async def pending(self, known: list[str]) -> dict:
         async with self.changed:
@@ -685,8 +707,13 @@ class Service:
         # Recheck the live controller and the exact acknowledged prefix here.
         # close() sets closed before its first await, excluding further writers.
         abandoned = owner is None and bool(session.idle_open_id) and session.idle_open_id == params.get("opening")
+        space = params.get("space", "code")  # Older controllers only close Code.
+        work_id = params.get("work_id")
         if (self.sessions.get(session.id) is not session or session.controller is not owner
-                or session.metadata.get("space") != "code" or session.metadata.get("btw")
+                or session.metadata.get("btw") or session.metadata.get("space") != space
+                or session.metadata.get("work_id") != work_id
+                or not ((space == "code" and work_id is None)
+                        or (space == "work" and isinstance(work_id, str) and work_id))
                 or not self._idle(session, abandoned=abandoned) or session.journal.seq != params.get("after")
                 or not params.get("native_id")
                 or session.metadata.get("session_id") != params["native_id"]):
@@ -724,6 +751,7 @@ class Service:
                     return False
                 return await asyncio.shield(self._close_if_idle(candidate, None, {
                     "native_id": params["native_id"], "after": 0, "opening": opening,
+                    "space": params.get("space", "code"), "work_id": params.get("work_id"),
                 }))
             return True
         if method == "list":

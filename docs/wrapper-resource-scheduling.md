@@ -136,7 +136,7 @@ device mode or the switch starts a fresh observation window. Disabling it
 prevents further releases and leaves sleeping sessions available on demand.
 
 - `blocked` counts one protection reason per excluded resident. Examples include
-  `viewed`, `question`, `queued`, `background`, `goal`, `plan`, `unread`,
+  `viewed`, `question`, `queued`, `background`, `native_work`, `goal`, `plan`, `unread`,
   `message`, `ownership` and `service_unconfirmed`. Work, private side chats
   and broker-owned terminal processes are outside the candidate pool.
 - `observing` counts residents currently passing the checks, grouped by
@@ -182,6 +182,40 @@ session IDs, paths or content are included in the aggregate log.
 Sampling is approximate. An inactive tab may suspend its heartbeats and a
 short operation may occur between observations. Never use logged counts to
 authorize a close.
+
+### Native timers and detached tools
+
+`native_work` protects Claude's scheduled wakeups, cron jobs, monitors and
+background Bash commands even when the ordinary background list is empty.
+This also prevents capacity eviction and local release. The CLI owner tracks
+native tool IDs, deadlines and command lifecycle receipts in memory. It keeps
+no prompt or command text in this accounting. A started wakeup stays
+protected until its own command finishes or is cancelled. Scheduling the
+next wakeup keeps the process alive. A recurring job needs confirmed
+cancellation or an empty native inventory.
+
+The CLI may remove a one-shot before it starts without sending a delivery
+receipt. For a single outstanding one-shot with a known deadline, the owner
+allows one hour of lateness on both the wall and monotonic clocks. It then
+requires two quiet checks at least 60 seconds apart, with no observed
+intervening work, before lifting the timer guard. A queued command, an
+unresolved call, running work, missing deadlines and overlapping schedules
+block this timeout. The usual idle window and final close checks still apply.
+For a single one-shot cron, a native start up to one second early counts
+as delivery. Loop wakeups require an exact match on the scheduled timestamp.
+
+The independent service retains this state when a controller disconnects or
+the journal is pruned. It reports only a busy flag for this check. If an
+older service already discarded events before reattachment, the Wrapper
+cannot rule out a pending timer and keeps that worker resident. Starting a
+new CLI gives it fresh tracking. These guards do not persist timers across
+an explicit process stop or a machine restart.
+
+Capacity eviction of a managed Code or Work session rechecks the worker's
+identity, workspace and journal at the service. A retained session needs a
+verified transcript path and file identity to resume after a concurrent
+request or a lost close reply. An incomplete watch defers eviction. Work
+sessions remain outside automatic idle release.
 
 ### Closing and waking a worker
 

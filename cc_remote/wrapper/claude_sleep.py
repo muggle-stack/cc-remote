@@ -70,6 +70,7 @@ async def reconcile(machine, ctx) -> bool:
                 exited = await conn.call("verify_idle_exit", {
                     "instance": instance, "worker": worker, "opening": opening, "native_id": ctx.session_id,
                     "profile_root": sdk.service_metadata.get("profile_root"),
+                    "space": ctx.space, "work_id": ctx.work_id,
                 })
             if exited is not True or not unchanged():
                 return False
@@ -140,7 +141,7 @@ def sleep_counts(machine) -> tuple[int, int]:
 async def try_sleep(machine, sid: str) -> bool:
     """Revalidate one resident, with no global lock held over native I/O."""
     ctx = machine.sessions.get(sid)
-    if (ctx is None or ctx.engine != "claude" or ctx.claude_sleep is not None
+    if (ctx is None or ctx.engine != "claude" or ctx.space != "code" or ctx.claude_sleep is not None
             or not isinstance(ctx.sdk, SdkHandle)):
         return False
     observer = machine._claude_idle
@@ -179,24 +180,72 @@ async def try_sleep(machine, sid: str) -> bool:
     async with ctx.query_lock, sdk.idle_disconnect_barrier() as quiet:
         if not quiet or not eligible(guarded=True):
             return False
-        clock.reset()
-        sleep = ClaudeSleep(resume_target(ctx, watch))
-        ctx.claude_sleep = sleep
-        sleep.closing(sdk)
-        try:
-            if not await sdk.disconnect_if_idle(ctx.session_id):
-                ctx.claude_sleep = None
-                return False
-        except Exception:
-            # Disconnect may clear client even on failure. Keep the fence.
+        return await _close_worker(machine, sid, ctx, watch)
+
+
+async def close_for_eviction(machine, sid, ctx) -> bool:
+    """A service can accept native work before the controller sees its next batch."""
+    sdk = ctx.sdk
+    client = sdk.client
+    # The first prompt may predate the transcript. Retry discovery outside the
+    # locks, then verify the exact resident again before installing a fence.
+    try:
+        if sid not in machine._watch:
+            await machine._watch_session(sid)
+        watch = machine._watch.get(sid)
+        if not watch or not getattr(client, "idle_instance", None):
             return False
-        finally:
-            if sdk.client is None:
-                sleep.generation = sdk.client_generation
-        if sdk.client is not None or machine.sessions.get(sid) is not ctx or ctx.sdk is not sdk:
+        if not watch.get("scan_complete") and await machine._prime_claude_ownership(sid):
             return False
-        sleep.confirmed(sdk)
-        return True
+    except OSError:
+        return False
+    async with ctx.query_lock, sdk.idle_disconnect_barrier() as quiet:
+        if (not quiet or machine.sessions.get(sid) is not ctx or ctx.sdk is not sdk
+                or sdk.client is not client or ctx.claude_sleep is not None
+                or not machine._session_idle(sid, ctx, query_owned=True)):
+            return False
+        if not await _close_worker(machine, sid, ctx, watch):
+            return False
+        # Deferred input can arrive while the RPC is in flight. Leave the
+        # confirmed sleeper resident so its own queue can wake it normally.
+        return machine._session_idle(sid, ctx, query_owned=True)
+
+
+def _resumable_space(ctx) -> bool:
+    # Capacity eviction can leave a Work session resident if input arrived
+    # during close. Only its original managed Work configuration may resume it.
+    sdk = ctx.sdk
+    if ctx.space == "code":
+        return not sdk.work_mode and ctx.work_id is None
+    metadata = sdk.service_metadata
+    return bool(ctx.space == "work" and ctx.work_id and sdk.work_mode and metadata
+                and metadata.get("space") == "work" and metadata.get("work_id") == ctx.work_id)
+
+
+async def _close_worker(machine, sid, ctx, watch) -> bool:
+    """Under query and SDK barriers, retain the exit fence through a lost reply."""
+    sdk, clock = ctx.sdk, ctx.idle_clock
+    if (machine._watch.get(sid) is not watch or not owns_transcript(machine, sid, ctx)
+            or not _resumable_space(ctx)):
+        return False
+    clock.reset()
+    sleep = ClaudeSleep(resume_target(ctx, watch))
+    ctx.claude_sleep = sleep
+    sleep.closing(sdk)
+    try:
+        if not await sdk.disconnect_if_idle(ctx.session_id):
+            ctx.claude_sleep = None
+            return False
+    except Exception:
+        # Disconnect may clear client even on failure. Keep the fence.
+        return False
+    finally:
+        if sdk.client is None:
+            sleep.generation = sdk.client_generation
+    if sdk.client is not None or machine.sessions.get(sid) is not ctx or ctx.sdk is not sdk:
+        return False
+    sleep.confirmed(sdk)
+    return True
 
 
 async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
@@ -223,7 +272,8 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
         return (machine.sessions.get(sid) is ctx and ctx.sdk is sdk
                 and ctx.claude_sleep is sleep and isinstance(sdk, SdkHandle)
                 and ctx.state == "idle" and ctx.engine == "claude" and not ctx.btw
-                and ctx.space == "code" and not machine._ui_updates.guarded()
+                and _resumable_space(ctx) and (not takeover or ctx.space == "code")
+                and not machine._ui_updates.guarded()
                 and resume_target(ctx, watch) == sleep.target)
 
     async def competing_writer():

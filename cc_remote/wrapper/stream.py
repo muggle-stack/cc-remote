@@ -33,6 +33,10 @@ from claude_agent_sdk.types import (
 )
 
 from cc_remote.attachments import decode_attachment, image_dimensions, validate_attachments
+from cc_remote.claude_process_work import (
+    single_native_result as _single_native_result,
+    tool_result_block as _claude_history_tool_result_block,
+)
 from cc_remote.wrapper.claude_index import (
     COMMAND, IMAGE_RECEIPT, MANUAL, PLAN, RECEIPT, RESULT_PREVIEW_BYTES, TEAM,
     ClaudeWindow, IndexLimit, index_line,
@@ -169,27 +173,6 @@ def _claude_history_tool_use_block(block: Any) -> bool:
         isinstance(block, dict)
         and block.get("type") in {"tool_use", "server_tool_use"}
     )
-
-
-def _claude_history_tool_result_block(block: Any) -> bool:
-    if not isinstance(block, dict):
-        return False
-    block_type = block.get("type")
-    return bool(
-        block_type == "tool_result"
-        or (
-            isinstance(block_type, str)
-            and block_type.endswith("_tool_result")
-            and block.get("tool_use_id")
-        )
-    )
-
-
-def _single_native_result(content: Any, native: Any) -> Any:
-    # The envelope has no tool id. Count receipts before any plan filtering.
-    if isinstance(content, list) and sum(map(_claude_history_tool_result_block, content)) == 1:
-        return native
-    return None
 
 
 def _claude_history_tool_result_error(block: dict[str, Any]) -> bool:

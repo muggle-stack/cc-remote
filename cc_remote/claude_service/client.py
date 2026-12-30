@@ -113,6 +113,7 @@ async def upgrade_inventory(socket_path: str) -> tuple[dict, list]:
 def worker_busy_for_upgrade(worker: dict) -> bool:
     return (
         worker["turn"] is not None
+        or worker.get("process_work_pending") is True
         or worker["head"] != worker["after"]
         or bool(worker.get("pending_steers"))
         or bool(worker.get("callbacks_pending"))
@@ -159,6 +160,7 @@ class RemoteClient:
         self.next_turn: dict | None = None
         self.recovery: dict | None = None
         self.last_seq = 0
+        self.process_work_pending: bool | None = None
         self.ready = asyncio.Event()
         self._idle_closed = False
         self.idle_instance = None
@@ -228,6 +230,11 @@ class RemoteClient:
         self.owner_identity = process_identity(self.description["pid"])
         self.recovery = self.description["turn"]
         self.last_seq = self.description["after"]
+        # A newly opened legacy worker can be tracked locally from seq 0.
+        # An old service may have pruned timer receipts before reattachment.
+        self.process_work_pending = self.description.get("process_work_pending")
+        if self.process_work_pending is None and self.description.get("attached") and self.last_seq:
+            self.process_work_pending = True
         self.callback_task = asyncio.create_task(self._callbacks())
 
     async def _open(self, params, *, legacy):
@@ -277,6 +284,8 @@ class RemoteClient:
         while True:
             await self.ready.wait()
             result = await self.call("events", {"after": self.last_seq})
+            if "process_work_pending" in result:
+                self.process_work_pending = result["process_work_pending"] is not False
             for event in result["events"]:
                 self.last_seq = event["seq"]
                 yield {**event["data"], "__cc_service_seq": event["seq"],
@@ -420,6 +429,7 @@ class RemoteClient:
         try:
             self._idle_closed = await self.call("close_if_idle", {
                 "after": self.last_seq, "native_id": native_id,
+                "space": self.metadata.get("space"), "work_id": self.metadata.get("work_id"),
             }, timeout=10) is True
             return self._idle_closed
         finally:
