@@ -5843,6 +5843,13 @@ for (const browsing of [false, true]) {
   });
 }
 
+async function expectHarnessMenuReady(trigger: Locator) {
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  // Read once: retrying the menu lookup would hide a blank first open.
+  const menu = trigger.page().getByRole("menu", { name: "会话引擎" });
+  expect(await menu.getByRole("menuitemradio").count()).toBe(4);
+}
+
 test("session workspace harness menu follows the mouse without changing the draft or engine", async ({ page, hasTouch }) => {
   await mockRightPanelRelay(page, { retained: false, seedTurns: [
     { id: "ready", prompt: "当前会话", done: true, blocks: [
@@ -5857,7 +5864,7 @@ test("session workspace harness menu follows the mouse without changing the draf
   await expect(trigger).toContainText("Codex");
   if (hasTouch) {
     await trigger.tap();
-    await expect(menu).toBeVisible();
+    await expectHarnessMenuReady(trigger);
     await page.waitForTimeout(300);
     await claude.tap();
   } else {
@@ -5870,7 +5877,7 @@ test("session workspace harness menu follows the mouse without changing the draf
     await page.waitForTimeout(250);
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await trigger.hover();
-    await expect(menu).toBeVisible();
+    await expectHarnessMenuReady(trigger);
     await expect(input).toBeFocused();
     const rect = (await trigger.boundingBox())!;
     // Pause in the 8px gap between the toolbar and its portaled menu.
@@ -5905,6 +5912,7 @@ test("session workspace harness menu clears pointer focus and preserves keyboard
   await page.goto("/");
   const select = page.locator(".engine-toggle");
   await select.click();
+  await expectHarnessMenuReady(select);
   await page.getByRole("menuitemradio", { name: "Claude", exact: true }).click();
   await expect(select).not.toBeFocused();
   await expect(select).toHaveCSS("outline-style", "none");

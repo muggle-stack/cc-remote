@@ -1,9 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ENGINE_LABELS, type Engine } from "../protocol";
 import { EngineIcon } from "../icons";
 import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
+import EngineMenu from "./EngineMenu";
 
-const EngineMenu = lazy(() => import("./EngineMenu"));
 type MenuSource = "hover" | "click" | "keyboard";
 
 export function EngineSelector({ engine, onChange }: {
@@ -80,10 +80,10 @@ export function EngineSelector({ engine, onChange }: {
       <span className="engine-label"><EngineIcon engine={engine} />
         <span className="engine-name">{ENGINE_LABELS[engine]}</span></span>
     </button>
-    {menu !== null && <Suspense fallback={null}><EngineMenu engine={engine} anchor={button}
+    {menu !== null && <EngineMenu engine={engine} anchor={button}
       keyboard={menu === "keyboard"} altShortcuts={altShortcuts} onClose={close} onSelect={(next, keyboard) => {
         close(keyboard);
         if (next !== engine) onChange(next);
-      }} /></Suspense>}
+      }} />}
   </span>;
 }
