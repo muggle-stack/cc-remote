@@ -17988,7 +17988,7 @@ function setPageHidden(hidden: boolean): void {
   browserDocument.dispatchEvent(new Event("visibilitychange"));
 }
 
-function heartbeatFrames(socket: FakeWebSocket): Array<{ n: number }> {
+function heartbeatFrames(socket: FakeWebSocket): Array<{ n: number; sid?: string }> {
   return socket.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === "ping");
 }
 
@@ -18213,9 +18213,12 @@ function assertForegroundKeepsLiveSocket(): void {
   });
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   try {
+    client.setFocusedSid("desktop-a", "claude", "code");
     client.start();
     const socket = FakeWebSocket.instances.at(-1)!;
     socket.onopen?.();
+    assert.equal(JSON.parse(socket.sent[0]).sid, "desktop-a");
+    client.setFocusedSid("desktop-b", "claude", "code");
     // Simulate the delayed interval reaching the client before foreground events.
     mock.timers.setTime(Date.now() + 60_000);
     mock.timers.tick(0);
@@ -18227,6 +18230,7 @@ function assertForegroundKeepsLiveSocket(): void {
     browserWindow.dispatchEvent(new Event("focus"));
     assert.equal(heartbeatFrames(socket).length, 1,
       "one foreground transition needs only one outstanding probe");
+    assert.equal(heartbeatFrames(socket)[0].sid, "desktop-b");
     socket.receive({ type: "pong", n: heartbeatFrames(socket)[0].n });
     browserWindow.dispatchEvent(new Event("focus"));
     assert.equal(heartbeatFrames(socket).length, 1,
@@ -18242,10 +18246,17 @@ function assertForegroundKeepsLiveSocket(): void {
     assert.equal(socket.readyState, FakeWebSocket.OPEN,
       "going into the background must cancel the foreground probe deadline");
     const beforeWake = heartbeatFrames(socket).length;
+    client.setFocusedSid(null);
     setPageHidden(false);
     assert.equal(heartbeatFrames(socket).length, beforeWake + 1,
       "becoming visible must probe immediately even between heartbeat ticks");
+    assert.equal(heartbeatFrames(socket).at(-1)?.sid, "view:none");
     socket.receive({ type: "pong", n: heartbeatFrames(socket).at(-1)!.n });
+    client.sendHello(false);
+    const emptyHello = JSON.parse(socket.sent.at(-1)!);
+    assert.equal(emptyHello.type, "hello");
+    assert.equal(emptyHello.sid, "view:none");
+    assert.equal("view:none" in emptyHello.cursors, false);
     assert.equal(FakeWebSocket.instances.at(-1), socket);
   } finally {
     client.stop();

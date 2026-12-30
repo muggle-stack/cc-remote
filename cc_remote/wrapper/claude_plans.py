@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cc_remote.protocol import ClaudePlan, Perm, ToolResult, ToolUse, TurnPlan
@@ -230,6 +230,23 @@ class ClaudePlanStore:
     def get(self, sid: str) -> ClaudePlan | None:
         with self.lock, self._db() as db:
             return self._plan(self._load(db, sid))
+
+    def unfinished_sessions(self, sids: tuple[str, ...]) -> set[str]:
+        """Sample the resident subset in one short read-only transaction."""
+        if not sids:
+            return set()
+        placeholders = ",".join("?" for _ in sids)
+        query = f"SELECT sid, data FROM plans WHERE sid IN ({placeholders})"
+        pending = set()
+        with closing(sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            for sid, data in db.execute(query, sids):
+                plan = self._plan(json.loads(data))
+                if plan and not plan.dismissed and (
+                    plan.phase in {"draft", "pending", "changes_requested"}
+                    or any(step["status"] != "completed" for step in plan.steps)
+                ):
+                    pending.add(sid)
+        return pending
 
     def source(self, sid: str):
         return self.recovery_state(sid)[1]

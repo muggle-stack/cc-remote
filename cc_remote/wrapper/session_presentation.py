@@ -174,6 +174,12 @@ class SessionPresentationStore:
             self._sessions.move_to_end(key)
             return snapshot
 
+    def completion_unread(self, engine: str, session_id: str) -> bool:
+        """A periodic eligibility check must not refresh the presentation LRU."""
+        with self._lock:
+            snapshot = self._sessions.get(_scope_key(engine, session_id))
+            return bool(snapshot and snapshot.completion_unread)
+
     def entries_for_engine(self, engine: str) -> dict[str, SessionPresentationSnapshot]:
         prefix = f"{_engine(engine)}\0"
         with self._lock:

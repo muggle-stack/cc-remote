@@ -338,6 +338,12 @@ class _Command(_Base):
 
 # ---- client -> wrapper (via relay); no seq ----
 
+# Reserved on client Hello/Ping only. Old clients omit sid, and the relay
+# normalizes missing and null fields alike. Keep this a valid WireId so
+# existing relays can forward an explicitly empty view without a new field.
+EMPTY_VIEW_SID = "view:none"
+
+
 class Hello(_Base):
     """First frame after upgrade. `role` distinguishes client vs wrapper.
 

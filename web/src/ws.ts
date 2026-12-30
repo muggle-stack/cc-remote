@@ -91,6 +91,9 @@ const OUTBOX_MAX_BYTES = 64 * 1024 * 1024;
 // that can enter the 64 MiB aggregate outbox but can never cross the relay.
 const OUTBOX_MAX_FRAME_BYTES = 14 * 1024 * 1024;
 const MAX_REPLAY_SESSIONS = 128;
+// Reserved on Hello/Ping only (cc_remote.protocol.EMPTY_VIEW_SID).
+// Omitting sid means the client cannot report which session is open.
+const EMPTY_VIEW_SID = "view:none";
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const HEARTBEAT_IDLE_LIMIT_MS = 45_000;
 const SOCKET_PROBE_TIMEOUT_MS = 3_000;
@@ -356,7 +359,10 @@ export class RelayWs {
   }
 
   private sendHeartbeat(): void {
-    this.sendUntracked({ v: PROTOCOL_VERSION, type: "ping", n: ++this.pingSeq, ts: nowTs() });
+    // Each tab renews just the view it has open. Replay cursors include
+    // inactive sessions and must never stand in for a viewer.
+    this.sendUntracked({ v: PROTOCOL_VERSION, type: "ping", n: ++this.pingSeq,
+      sid: this.focusedSid || EMPTY_VIEW_SID, ts: nowTs() });
   }
 
   private probeOpenSocket(ws: WebSocket): void {
@@ -1920,6 +1926,7 @@ export class RelayWs {
     this.catchup.reset(replay.cursors);
     this.sendUntracked({
       v: PROTOCOL_VERSION, type: "hello", role: "client", client_id: this.clientId,
+      sid: this.focusedSid || EMPTY_VIEW_SID,
       machine_id: this.machineId, cursors: replay.cursors, ts: nowTs(),
       generations: replay.generations, discover_engines: true,
     });

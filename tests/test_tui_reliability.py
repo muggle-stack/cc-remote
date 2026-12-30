@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from cc_remote.protocol import Query
+from cc_remote.protocol import EMPTY_VIEW_SID, Query
 from cc_remote.tui import Tui, _safe_remote_text, _validate_relay_url
+from cc_remote.tui_app import WorkspaceClient
 
 
 class _Ws:
@@ -15,6 +18,27 @@ class _Ws:
 
     async def send(self, raw: str) -> None:
         self.frames.append(raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [Tui, WorkspaceClient])
+async def test_tui_view_hint_tracks_attach_and_detach_without_using_replay_cursors(client):
+    tui = client("ws://127.0.0.1:8765/ws", "", "", "claude", None)
+    ws = tui.ws = _Ws()
+    tui.cursors["cached"] = 2
+    await tui._recovery_preamble()
+    hello = json.loads(ws.frames[0])
+    assert hello["type"] == "hello" and hello["sid"] == EMPTY_VIEW_SID
+    assert hello["cursors"] == {"cached": 2}
+
+    for sid in ("a", "b", None):
+        tui.attached_sid = sid
+        tui.last_recv = time.monotonic()
+        with patch("cc_remote.tui.asyncio.sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])):
+            with pytest.raises(asyncio.CancelledError):
+                await tui._heartbeat(ws)
+        ping = json.loads(ws.frames[-1])
+        assert ping["type"] == "ping" and ping["sid"] == (sid or EMPTY_VIEW_SID)
 
 
 def test_tui_context_command_requests_an_explicit_native_refresh():
@@ -135,7 +159,7 @@ def test_tui_recovery_switches_then_flushes_each_session_in_order():
 
         assert [(frame["type"], frame.get("sid"), frame.get("session_id"))
                 for frame in frames] == [
-            ("hello", None, None),
+            ("hello", "s2", None),
             ("switch_session", None, "s1"),
             ("query", "s1", None),
             ("switch_session", None, "s2"),

@@ -101,11 +101,11 @@ async def restore(machine) -> None:
                         service_id=item.get("id"), error_type=type(exc).__name__)
 
 
-async def _list_sessions(socket):
+async def _list_sessions(socket, *, activity_only=False):
     connection = Connection(socket)
     await connection.connect()
     try:
-        return await connection.call("list")
+        return await connection.call("list", {"activity_only": True} if activity_only else None)
     finally:
         await connection.disconnect()
 

@@ -1,4 +1,4 @@
-"""Per-device cache targets. They do not control native session lifetimes."""
+"""Per-device cache targets and observation-only idle thresholds."""
 from __future__ import annotations
 
 import os
@@ -21,6 +21,7 @@ class ResourceBudget:
     replay_target: int | None
     codex_detail_bytes: int
     prefetch: bool
+    observe_idle_seconds: int | None = None
 
     def replay_bytes(self, ceiling: int) -> int:
         return min(self.replay_target or ceiling, ceiling)
@@ -29,8 +30,8 @@ class ResourceBudget:
 # An explicit operator setting remains the hard frame ceiling in all modes.
 RESOURCE_PROFILES = {p.mode: p for p in (
     ResourceBudget("performance", None, 64 * _MIB, True),
-    ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True),
-    ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False),
+    ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True, 60 * 60),
+    ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False, 15 * 60),
 )}
 
 

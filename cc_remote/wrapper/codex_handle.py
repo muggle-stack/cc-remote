@@ -1695,6 +1695,10 @@ class CodexHandle:
         self._rollout_context_recovery_attempted = False
         self.app_server_version: Optional[str] = None
         self.last_thread_status: Optional[dict] = None
+        # A new token invalidates observations without retaining this handle.
+        self.idle_activity = object()
+        self._initial_idle = False
+        self.bound_codex_home: str | None = None
         self.last_rate_limits: Optional[dict] = None
         self.last_rate_limits_by_id: dict[str, dict] = {}
         self.last_goal: Optional[dict[str, Any]] = None
@@ -1879,6 +1883,35 @@ class CodexHandle:
             and not self._dead
             and getattr(self.proc, "returncode", None) is None
         )
+
+    @property
+    def bound_daemon_identity(self) -> CodexServerIdentity | None:
+        """Server generation seen at bind, without probing or launching it."""
+        return self._daemon_process_identity
+
+    @property
+    def idle_observation_blocker(self) -> str | None:
+        """Inspect only this proxy's memory. Never launch or poll an app-server."""
+        if (not self.using_daemon_proxy or self._reader is None or self._reader.done()
+                or self._daemon_process_identity is None or self._ephemeral_thread_id
+                or self._control_only_connection):
+            return "proxy_unconfirmed"
+        if self._pending_server_request_ids or self._server_request_tasks:
+            return "question"
+        if self.last_goal is not None and self.last_goal.get("status") != "complete":
+            return "goal"
+        if (self.turn_active or self.turn_id or self.turn_attribution_pending
+                or self._spontaneous_turn_id or self._spontaneous_q is not None
+                or self._turn_q is not None or self._review_active
+                or self._managed_compaction_continuation or self._manual_compact_request):
+            return "native_active"
+        if (self._pending or self._pending_response_boundaries
+                or self._thread_settings_lock.locked() or self._http_provider_repair_tasks):
+            return "operation"
+        status = self.last_thread_status
+        if status is None:
+            return None if self._initial_idle else "proxy_unconfirmed"
+        return None if status.get("type") == "idle" else "native_active"
 
     @property
     def daemon_process_generation_current(self) -> bool:
@@ -2142,6 +2175,9 @@ class CodexHandle:
         # snapshot if its first status refresh partially fails.
         self.app_server_version = None
         self.last_thread_status = None
+        self.bound_codex_home = None
+        self.idle_activity = object()
+        self._initial_idle = False
         self.last_rate_limits = None
         self.last_rate_limits_by_id = {}
         self.last_goal = None
@@ -2437,8 +2473,12 @@ class CodexHandle:
                 log.info("codex control connection established", cwd=self._cwd)
                 return
             state_dir = getattr(self.cfg, "state_dir", None)
-            if not self.work_mode and state_dir is not None:
-                account = os.path.realpath(child_env.get("CODEX_HOME") or Path.home() / ".codex")
+            if not self.work_mode:
+                # A legacy/default account can omit the codex_home argument.
+                self.bound_codex_home = os.path.realpath(
+                    child_env.get("CODEX_HOME") or Path.home() / ".codex")
+            if self.bound_codex_home is not None and state_dir is not None:
+                account = self.bound_codex_home
                 if fork and resume_id:
                     fork_account = account
                 try:
@@ -2631,7 +2671,14 @@ class CodexHandle:
             if not self.thread_id:
                 raise RuntimeError("codex app-server did not return a thread id")
             if self.using_daemon_proxy and isinstance(res, dict):
-                self._observe_direct_input(res.get("thread"))
+                thread = res.get("thread")
+                self._observe_direct_input(thread)
+                # A quiet resume may never emit thread/status/changed.
+                self._initial_idle = bool(
+                    isinstance(thread, dict) and thread.get("id") == self.thread_id
+                    and isinstance(thread.get("status"), dict)
+                    and thread["status"].get("type") == "idle")
+
             if http_only_fork:
                 await self._restore_http_provider_state(strict=True)
             if isinstance(res, dict):
@@ -7516,6 +7563,10 @@ class CodexHandle:
             return
         if not self._notification_is_current(m):
             return
+        if (method in {"turn/started", "turn/completed", "thread/status/changed",
+                       "thread/goal/updated", "thread/goal/cleared", "thread/queue/changed"}
+                and _notification_thread_id(m) == self.thread_id):
+            self.idle_activity = object()
         logical_stream_message = self._logicalize_active_stream_notification(m)
         if logical_stream_message is not m:
             m = logical_stream_message

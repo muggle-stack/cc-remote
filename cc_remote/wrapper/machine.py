@@ -117,6 +117,8 @@ from cc_remote.wrapper.history_navigation import (
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
+from cc_remote.wrapper.claude_idle import ClaudeIdleObserver
+from cc_remote.wrapper.codex_idle import CodexIdleObserver, record_codex_activity
 from cc_remote.wrapper.resource_profiles import (
     RESOURCE_PROFILE_COMMANDS, RESOURCE_PROFILES, ResourceBudget, read_budget, save_budget,
 )
@@ -2601,6 +2603,8 @@ class WrapperMachine:
             tuple[str, str], asyncio.Task
         ] = {}
         self._resource_counts = Counter()
+        self._claude_idle = ClaudeIdleObserver()
+        self._codex_idle = CodexIdleObserver()
         self._history_scheduler = HistoryScheduler()
         self._codex_agent_indexes = AgentIndexCache()
         self._history_page_tasks: dict[tuple, asyncio.Task] = {}
@@ -5539,6 +5543,13 @@ class WrapperMachine:
     def _focused_ctx(self) -> Optional[SessionContext]:
         return self.sessions.get(self.focused_sid) if self.focused_sid else None
 
+    def _focus_session(self, ctx: SessionContext) -> None:
+        # Routing focus can outlive every viewer. Grant a finite initial
+        # lease even when a cold switch arrived before its context existed.
+        self.focused_sid = ctx.key
+        if ctx.engine in {"claude", "codex"}:
+            ctx.idle_clock.renew_view()
+
     def _bind_control_revision(self, ctx: SessionContext) -> None:
         """Bind one resident context to the machine-local monotonic sid epoch."""
         key = self._ctx_wire_sid(ctx) or ctx.key
@@ -6924,6 +6935,7 @@ class WrapperMachine:
         return permission, model, effort
 
     def _reset_claude_task_lifecycle(self, ctx: SessionContext) -> None:
+        ctx.idle_clock.reset()
         watchdog = ctx.claude_autonomous_interrupt_task
         ctx.claude_autonomous_interrupt_wakeup.set()
         try:
@@ -7325,6 +7337,8 @@ class WrapperMachine:
                 if not residents:
                     continue
                 activity = agents = None
+                checked = time.monotonic()
+                agent_checks = None
                 try:
                     activity = await asyncio.to_thread(read_task_activity, home)
                 except Exception as exc:
@@ -7344,7 +7358,7 @@ class WrapperMachine:
                     idle, until = self._codex_agent_idle.get(home, (set(), 0.0))
                     if not periodic or parents != idle or time.monotonic() >= until or any(
                             ctx.state == "running" for ctx, _ in account_residents):
-                        agents, caught_up = await self._history_scheduler.run(
+                        agents, caught_up, agent_checks = await self._history_scheduler.run(
                             "codex", f"agent-activity:{home}",
                             lambda: asyncio.to_thread(reader.read_with_progress, home, parents),
                             background=True, wait=False)
@@ -7353,16 +7367,18 @@ class WrapperMachine:
                         else:
                             self._codex_agent_idle.pop(home, None)
                 except HistoryReadBusy:
-                    pass  # Keep the last published membership until the next poll.
+                    # A forced scan can collide during the 15s idle backoff.
+                    # Retry on the next regular poll without waiting for a slot.
+                    self._codex_agent_idle.pop(home, None)
                 except Exception as exc:
+                    agent_checks = {}  # A failed read invalidates prior evidence immediately.
+                    self._codex_agent_idle.pop(home, None)
                     if home not in self._codex_agent_read_errors:
                         log.warning("Codex native agent snapshot unavailable",
                                     error_type=type(exc).__name__)
                         self._codex_agent_read_errors.add(home)
                 else:
                     self._codex_agent_read_errors.discard(home)
-                if activity is None and agents is None:
-                    continue
                 for ctx, native_sid in residents:
                     # Serialize with live terminal publication so a read taken
                     # before completion cannot reintroduce a retired callback.
@@ -7372,6 +7388,11 @@ class WrapperMachine:
                                 or self._codex_profile_for_ctx(ctx).home != home):
                             continue
                         scope = (str(home), native_sid)
+                        record_codex_activity(
+                            ctx, scope, checked=checked, now=time.monotonic(),
+                            tasks_ok=activity is not None, agent_checks=agent_checks)
+                        if activity is None and agents is None:
+                            continue
                         previous = ctx.codex_background_processes
                         retained = (previous or {}).values() if ctx.codex_background_scope == scope else ()
                         tasks = (activity.get(native_sid, []) if activity is not None else
@@ -7383,6 +7404,7 @@ class WrapperMachine:
                         replacement = {item.item_id: item for item in tasks + native_agents}
                         ctx.codex_background_scope = scope
                         if replacement != previous:
+                            ctx.idle_clock.reset()
                             ctx.codex_background_processes = replacement
                             # The first verified empty level clears stale cards.
                             # Later receipt-only updates must not repaint the dock.
@@ -9979,7 +10001,7 @@ class WrapperMachine:
                     cap=self.cfg.max_concurrent_sessions,
                 )
             if ctx is not None:
-                self.focused_sid = ctx.key
+                self._focus_session(ctx)
                 log.info("wrapper running", session_id=ctx.session_id,
                          key=self.focused_sid)
                 # If the transport connected while bootstrap was still spawning, its
@@ -10523,6 +10545,7 @@ class WrapperMachine:
             )
 
     async def _on_transport_connected(self) -> None:
+        self._claude_idle.last_sample = self._codex_idle.last_sample = None
         ctx = self._focused_ctx()
         await self.transport.send(Hello(
             role="wrapper",
@@ -12482,6 +12505,8 @@ class WrapperMachine:
         continuation: bool = False,
     ) -> None:
         ctx.state = state
+        if ctx.engine in {"claude", "codex"}:
+            ctx.idle_clock.reset()
         ctx.queued_query_wakeup.set()
         await self._emit(ctx, StateEvent(state=state, msg_id=msg_id, continuation=continuation))
         log.info("state transition", sid=ctx.session_id, state=state)
@@ -12655,6 +12680,11 @@ class WrapperMachine:
 
     async def _dispatch_incoming_command(self, cmd) -> None:
         """Admit commands without waiting for SDK I/O on the receive loop."""
+        self._claude_idle.observe_command(self, cmd)
+        self._codex_idle.observe_command(self, cmd)
+        if cmd.type in {"hello", "ping"} and getattr(cmd, "sid", None):
+            # The view hint is not a routing override for heartbeat or replay.
+            cmd = cmd.model_copy(update={"sid": None})
         if cmd.type in RESOURCE_PROFILE_COMMANDS:
             # Keep reads and writes ordered across clients, independent of
             # session focus changes and native engine startup.
@@ -15046,6 +15076,7 @@ class WrapperMachine:
         cold_control: CodexHandle | None = None,
         mirrors=None,
     ) -> None:
+        checked_at = time.monotonic()
         if writers is None:
             writers = set(holders)
         if private_holders is None:
@@ -15527,6 +15558,7 @@ class WrapperMachine:
             if takeover_cleared and ctx is not None:
                 w["mirror_notice"] = (weakref.ref(ctx), takeover_clear_message)
             await self._mirror_or_defer(sid, mirrors)
+        w["idle_checked_at"] = checked_at
 
     async def _poll_claude_watch(
         self,
@@ -15936,7 +15968,15 @@ class WrapperMachine:
             try:
                 host = await asyncio.to_thread(
                     host_snapshot, self.cfg.state_dir, getattr(self._history_index, "path", None))
-                log.info("wrapper resources", host=host, **self._resource_snapshot())
+                idle = {}
+                for observer in (self._claude_idle, self._codex_idle):
+                    try:
+                        sample = await observer.sample(self)
+                    except Exception as exc:
+                        observer.last_sample = None
+                        sample = {"observe_only": True, "unavailable": type(exc).__name__}
+                    idle[observer.engine + "_idle"] = sample
+                log.info("wrapper resources", host=host, **idle, **self._resource_snapshot())
             except Exception as exc:
                 log.warning("resource sample unavailable", error_type=type(exc).__name__)
             await asyncio.sleep(60)
@@ -32066,7 +32106,7 @@ class WrapperMachine:
             if not newly_spawned and ctx.state == "idle":
                 async with ctx.query_lock:
                     await self._recover_codex_owned_turn(ctx, sid)
-        self.focused_sid = ctx.key
+        self._focus_session(ctx)
         # A newly-spawned session isn't tracked by the client yet — send its
         # snapshot + full replay so the client builds a runtime for it (else the
         # client would show an empty/wrong view).
@@ -32551,7 +32591,7 @@ class WrapperMachine:
             )
             await self.transport.send(error)
             return error
-        self.focused_sid = ctx.key
+        self._focus_session(ctx)
         # Establish the temp runtime's wrapper lifetime before any other
         # sequenced frame. Otherwise its cursor has no paired generation and a
         # normal transport reconnect is mistaken for a wrapper restart.

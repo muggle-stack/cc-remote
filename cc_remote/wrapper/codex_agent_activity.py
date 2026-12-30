@@ -26,11 +26,17 @@ _MAX_RECORD = 16 * 1024 * 1024
 _READ_BUDGET = 32 * 1024 * 1024
 
 
-def _catalog(home: Path, parents: set[str]) -> dict[str, tuple[str, str]]:
+# Only an explicit None confirms a complete inventory for that parent.
+# A missing key is unverified. Values are fixed, non-identifying log labels.
+_AgentChecks = dict[str, str | None]
+
+
+def _catalog(home: Path, parents: set[str]) -> tuple[dict[str, tuple[str, str]], _AgentChecks]:
     """Select only direct native subagents, never ordinary user forks."""
     database = _state_db_path(home)
     if database is None:
-        return {}
+        return {}, {}
+    checks: _AgentChecks = {}
     uri = Path(database).resolve().as_uri() + "?mode=ro"
     result = {}
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
@@ -54,14 +60,16 @@ def _catalog(home: Path, parents: set[str]) -> dict[str, tuple[str, str]]:
             if len(rows) > _MAX_CHILDREN:
                 # Do not publish a truncated inventory or block other parents.
                 # Missing rows retain this parent's previous agents as unknown.
+                checks[parent] = "agent_catalog_limit"
                 continue
+            checks[parent] = None
             for sid, path, raw_source in rows:
                 if (not isinstance(sid, str) or not _ID.fullmatch(sid)
                         or not isinstance(path, str) or len(path) > 16384
                         or _parent({"source": json.loads(raw_source)}) != parent):
                     raise ValueError("invalid native agent catalog")
                 result[sid] = (parent, path)
-    return result
+    return result, checks
 
 
 def _local_path(home: Path, path: str) -> Path:
@@ -246,20 +254,20 @@ class CodexAgentActivity:
 
     def read_with_progress(
         self, home: Path, parents: set[str],
-    ) -> tuple[dict[str, list[BackgroundProcessItem]], bool]:
+    ) -> tuple[dict[str, list[BackgroundProcessItem]], bool, _AgentChecks]:
         # A settings reader can start as soon as this worker releases its slot.
-        # Publish both values from the same scan, without locking the event loop.
+        # Publish all values from the same scan, without locking the event loop.
         with self._lock:
-            agents = self._snapshot(home, parents)
-            return agents, all(cursor.complete for cursor in self._cursors.values())
+            agents, checks = self._snapshot(home, parents)
+            return agents, all(cursor.complete for cursor in self._cursors.values()), checks
 
     def _snapshot(self, home, parents):
         parents = {sid for sid in parents if _ID.fullmatch(sid)}
         if not parents:
             self._cursors.clear()
             self._previous.clear()
-            return {}
-        catalog = _catalog(home, parents)
+            return {}, {}
+        catalog, checks = _catalog(home, parents)
         budget = [_READ_BUDGET]
         result: dict[str, dict[str, BackgroundProcessItem]] = {sid: {} for sid in parents}
         keep = set(catalog)
@@ -298,11 +306,17 @@ class CodexAgentActivity:
             except (OSError, ValueError, TypeError, RecursionError) as exc:
                 # Keep other agents/tasks live when one rollout is being rewritten.
                 self._cursors.pop(sid, None)
+                checks[parent] = ("agent_file_missing" if isinstance(exc, FileNotFoundError)
+                                  else "agent_read_failed")
                 if isinstance(exc, FileNotFoundError) and not child_read and old is None:
                     # Native catalogs can retain deleted/archived child paths for
                     # months. A stale row alone cannot introduce a live task.
                     # Previously observed activity still remains unknown below.
                     continue
+            # A partial scan may deliberately suppress a new card. It must not
+            # look like an empty inventory to the idle observer.
+            if scan_pending and checks[parent] is None:
+                checks[parent] = "agent_scan_incomplete"
             if status in {"succeeded", "failed", "interrupted"}:
                 continue
             if scan_pending and old is None:
@@ -323,4 +337,4 @@ class CodexAgentActivity:
         self._previous = {
             parent: {item.item_id: item for item in items} for parent, items in bounded.items()
         }
-        return bounded
+        return bounded, checks

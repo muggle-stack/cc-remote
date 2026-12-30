@@ -16,7 +16,8 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Callable, Literal
+from itertools import count
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from uuid import uuid4
 
 from claude_agent_sdk import (
@@ -83,6 +84,9 @@ from cc_remote.wrapper.claude_goal import (
     make_claude_goal,
     read_claude_goal,
 )
+
+if TYPE_CHECKING:
+    from cc_remote.claude_service.client import RemoteClient
 
 log = logger("cc_remote.wrapper.sdk")
 
@@ -237,6 +241,10 @@ def _valid_context_summary(usage: dict) -> bool:
 
 
 class SdkHandle:
+    # Unique across handles too: a resident can replace its entire SDK
+    # between two idle samples. Never keep the old native client alive.
+    _client_generations = count(1)
+
     def __init__(
         self,
         cfg: WrapperConfig,
@@ -252,7 +260,8 @@ class SdkHandle:
         self._message_tools_toggle_started: str | None = None
         self.claude_config_dir = claude_config_dir
         self.isolate_account_env = isolate_account_env
-        self.client: ClaudeSDKClient | None = None
+        self._client: ClaudeSDKClient | RemoteClient | None = None
+        self.client_generation = 0
         self.service_metadata: dict | None = None
         self.service_socket_override: str | None = None
         self._service_owner_identity = None
@@ -410,6 +419,16 @@ class SdkHandle:
         self._pending_task_starts: set[int] = set()
         self._background_callbacks_drained = asyncio.Event()
         self._background_callbacks_drained.set()
+
+    @property
+    def client(self) -> ClaudeSDKClient | RemoteClient | None:
+        return self._client
+
+    @client.setter
+    def client(self, value: ClaudeSDKClient | RemoteClient | None) -> None:
+        if value is not self._client:
+            self._client = value
+            self.client_generation = next(self._client_generations)
 
     async def _can_use_tool(self, tool_name: str, tool_input: dict[str, Any], context: Any):
         callback = self.permission_callback
@@ -2322,6 +2341,19 @@ class SdkHandle:
                 "Claude message pump failure callback failed",
                 error_type=type(exc).__name__,
             )
+
+    @property
+    def idle_observation_blocked(self) -> bool:
+        """A callback can be routed before the machine sees the corresponding task."""
+        return bool(
+            self.client is None or self._message_pump_task is None
+            or self.message_pump_failed or self.control_plane_failed
+            or self._service_delivery_error or self._service_pending_commit or self._service_ack_lock.locked()
+            or self._turn_active or self._turn_consumer_active or self.has_pending_steers
+            or self.autonomous_steer_pending or self._background_callbacks_pending
+            or self._control_request_lock.locked() or self._permission_reconnect_lock.locked()
+            or self._message_route_lock.locked()
+        )
 
     @property
     def background_task_start_pending(self) -> bool:
