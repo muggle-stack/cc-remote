@@ -4,10 +4,28 @@ The quota meter reads the Wrapper's account cache on session focus/reconnect,
 when opened or refreshed, and once per minute while the Claude page is visible.
 Native `RateLimitEvent` updates remain enabled. Active helper queries are **off
 by default**, even if a helper is already configured or the cache is empty.
-The subscription badge can use Claude Code's saved account display name for the
-selected profile while active queries are disabled. Only the display name is
-sent to the browser. It reflects the last account information saved by Claude
-Code, and a display name from a successful helper read takes precedence.
+The subscription badge uses the selected profile's saved
+`oauthAccount.planDisplayName`. If it is absent, the Wrapper recognizes the
+explicit Max 5x and Max 20x organization rate-limit tiers. It never guesses
+from `subscriptionType`. A display name from a successful enabled helper read
+takes precedence.
+
+When Claude Code has saved a `cachedUsageUtilization` snapshot in the same
+account file, the Wrapper also reads its percentage windows, including Fable.
+Both account IDs must be present and match. For each window the newer
+observation wins, with SDK and helper observations preferred on a tie.
+When the provider clears a window, the local v1 store keeps its clear time
+so an older snapshot cannot bring it back after a restart.
+Reading the file never updates the snapshot time or copies the account ID
+or raw data to the Wrapper cache. Expired or malformed windows are ignored.
+This requires no migration or helper. Older clients keep their SDK windows
+and subscription badge even without a usage snapshot.
+
+By default, Refresh reads the latest local data. It does not launch Claude
+Code or force a provider refresh. If the SDK has not reported Fable, opening
+`/usage` in the same account's interactive Claude Code can populate the
+snapshot on versions that save it. Missing data never implies a full balance.
+
 For an opted-in account, these same reads also refresh through its helper, with
 a 15-second minimum interval, including failures, across sessions and clients.
 Neither path sends a prompt, resumes an engine, modifies history, interrupts

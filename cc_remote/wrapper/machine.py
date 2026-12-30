@@ -232,7 +232,8 @@ from cc_remote.wrapper.claude_runtime import ClaudeCliNotFound, UnsupportedClaud
 from cc_remote.wrapper.claude_rate_limits import (
     ClaudeRateLimitStore,
     ClaudeRateLimitStoreError,
-    read_cached_claude_plan,
+    NativeClaudeUsage,
+    read_cached_claude_usage,
 )
 from cc_remote.wrapper.claude_usage import ClaudeUsageError, ClaudeUsageReader
 from cc_remote.wrapper.codex_agent_index import AgentIndexCache
@@ -25541,13 +25542,13 @@ class WrapperMachine:
             if failure == "usage helper unavailable":
                 query_state = "unconfigured"
                 failure = None
-        native_plan = await asyncio.to_thread(
-            read_cached_claude_plan, self._claude_config_root(profile),
+        native = await asyncio.to_thread(
+            read_cached_claude_usage, self._claude_config_root(profile),
             isolate_account_env=self._claude_profiles_explicit,
         )
         windows = await self._claude_rate_limit_snapshot(
             ctx, include_plan=query_state == "enabled" and failure is None,
-            native_plan=native_plan,
+            native=native,
         )
         report = StatusReport(
             thread={"thread_id": ctx.session_id or ctx.key,
@@ -25751,7 +25752,7 @@ class WrapperMachine:
 
     async def _claude_rate_limit_snapshot(
         self, ctx: SessionContext, *, include_plan: bool = False,
-        native_plan: str | None = None,
+        native: NativeClaudeUsage | None = None,
     ) -> tuple[RateLimitUpdate, ...]:
         store = self._claude_rate_limit_stores.get(
             self._claude_profile_for_ctx(ctx).id)
@@ -25760,13 +25761,13 @@ class WrapperMachine:
                 try:
                     return await asyncio.to_thread(
                         store.snapshot, include_plan=include_plan,
-                        native_plan=native_plan,
+                        native=native,
                     )
                 except ClaudeRateLimitStoreError:
                     log.warning("Claude rate-limit snapshot unavailable")
-        if native_plan is None:
+        if native is None:
             return ()
-        return (RateLimitUpdate(limit_id="claude", name="Claude", plan_type=native_plan),)
+        return ClaudeRateLimitStore.updates(native.windows, plan_type=native.plan_type)
 
     async def _seed_claude_rate_limits(
         self, ctx: SessionContext,
