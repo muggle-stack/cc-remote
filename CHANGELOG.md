@@ -2,11 +2,13 @@
 
 [中文](CHANGELOG_zh.md)
 
-## Unreleased
+## v6.0.25
 
-- Choose device and browser cache profiles independently. Both default to high performance.
-- Optionally release idle Claude Code workers on the device after 60 minutes in Balanced or 15 minutes in Low memory. Browsing history keeps them asleep. Sending a message or changing runtime settings resumes the same session.
-- Wire protocol v108 adds the idle release switch. Upgrade Relay and Web together before updating Wrappers. Devices on v107 retain their cache controls.
+- Set device and browser cache budgets independently. Claude Code idle release is off by default. When enabled, Balanced waits 60 minutes, Low memory waits 15 minutes and High performance pauses release.
+- Page through long sessions and agent activity faster. Reduce Gemini tool and history cache memory use. Keep events in order when resuming a released session. Fix Claude sessions that stayed busy after subagent messages.
+- Search settings, hover to switch engines and group tool calls. Fix shaking when scrolling back to the bottom on iOS. Preserve rejected Codex input and show plan and Fable limits when Claude provides them.
+
+Wire protocol v108. Update Relay and Web together before updating Wrappers. See the [release notes](docs/releases/v6.0.25.md).
 
 ## v6.0.24
 

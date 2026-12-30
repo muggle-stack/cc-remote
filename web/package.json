@@ -1,7 +1,7 @@
 {
   "name": "web",
   "private": true,
-  "version": "6.0.24",
+  "version": "6.0.25",
   "author": "muggle",
   "license": "MIT",
   "type": "module",
