@@ -7388,6 +7388,220 @@ test("policy refusal remains specific through live delivery and history reload",
   }
 });
 
+async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) {
+  const relay = await mockRightPanelRelay(page, { visible: true });
+  await page.route("**/api/voice-config", route => route.fulfill({
+    json: { transcription: true, speech: false },
+  }));
+  let commits = 0;
+  let socket: import("@playwright/test").WebSocketRoute;
+  const transcript = (text: string, kind = "delta") => socket.send(JSON.stringify({
+    type: `conversation.item.input_audio_transcription.${kind}`, transcript: text,
+  }));
+  await page.routeWebSocket("**/v1/realtime?intent=transcription", ws => {
+    socket = ws;
+    let first = true;
+    ws.onMessage(data => {
+      const event = JSON.parse(String(data));
+      if (event.type === "session.update") ws.send(JSON.stringify({ type: "session.updated" }));
+      if (event.type === "input_audio_buffer.append" && first) {
+        first = false;
+        expect(Buffer.from(event.audio, "base64").byteLength).toBe(4800);
+        transcript("明天去北京");
+      }
+      if (event.type === "input_audio_buffer.commit") commits++;
+    });
+  });
+  await page.goto("/");
+  const panel = page.locator(".btw-panel:visible");
+  const input = panel.locator("[data-btw-composer]");
+  const mic = panel.locator(".voice-input");
+  await expect(input).toBeEnabled();
+  relay.emit({ type: "state", sid: "btw-layout-child", state: "idle" });
+  await page.evaluate(deny => {
+    // Exercise the real capture worklet without asking for the system mic.
+    let stream: MediaStream;
+    const tracks: MediaStreamTrack[] = [];
+    Object.assign(window, { testMicTracks: tracks });
+    document.addEventListener("pointerdown", event => {
+      if (!(event.target as Element).closest(".btw-input .voice-input") || deny) return;
+      if (stream?.active) return;
+      const context = new AudioContext();
+      const destination = context.createMediaStreamDestination();
+      const oscillator = context.createOscillator();
+      oscillator.connect(destination);
+      oscillator.start();
+      void context.resume();
+      stream = destination.stream;
+    }, { capture: true });
+    // WebKit may replace the mediaDevices wrapper between the gesture and
+    // the hold timer. Keep the simulated microphone on the shared prototype.
+    Object.defineProperty(Object.getPrototypeOf(navigator.mediaDevices), "getUserMedia", { value: async () => {
+      if (deny) {
+        deny = false;
+        throw new DOMException("permission", "NotAllowedError");
+      }
+      tracks.push(stream.getAudioTracks()[0]);
+      return stream;
+    } });
+  }, denyOnce);
+  const start = async () => {
+    await expect(mic).toHaveAccessibleName(mobile ? "按住说话" : "开始语音转写");
+    if (mobile) {
+      await mic.hover();
+      await page.mouse.down();
+    } else await mic.click();
+  };
+  return {
+    panel, input, mic, start, transcript, commits: () => commits,
+    release: () => mobile ? page.mouse.up() : mic.click(),
+    disconnect: () => socket.close(),
+    fail: () => socket.send(JSON.stringify({ type: "error" })),
+    stopped: () => page.evaluate(() => (window as Window & { testMicTracks: MediaStreamTrack[] })
+      .testMicTracks.map(track => track.readyState)),
+    sent: () => relay.commands.filter(cmd => ["query", "steer", "interrupt"].includes(String(cmd.type))),
+    emit: relay.emit,
+  };
+}
+
+test("side chat scope voice appends to edited drafts and sends only on request", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.input.fill("计划：");
+  await t.start();
+  await expect(t.input).toHaveValue("计划：明天去北京");
+  await expect(t.panel.locator(".btw-voice")).toContainText("追加到末尾");
+  await expect(t.panel.locator(".voice-input-status")).toHaveText("正在录音");
+  await expect(t.input).toBeEditable();
+  await expect(t.panel.locator(".btw-send")).toBeDisabled();
+  expect(await t.panel.locator(".btw-input").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await t.panel.screenshot({ path: info.outputPath("side-voice.png") });
+  await t.input.fill("新计划：明天去上海");
+  await t.input.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(1, 3));
+  t.transcript("明天去北京开会");
+  await expect(t.input).toHaveValue("新计划：明天去上海开会");
+  expect(await t.input.evaluate((node: HTMLTextAreaElement) =>
+    [node.selectionStart, node.selectionEnd])).toEqual([1, 3]);
+  await t.input.fill("上海出差");
+  t.transcript("明天去北京开会三天");
+  await expect(t.input).toHaveValue("上海出差三天");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  await t.input.fill("上海出差两天");
+  t.transcript("明天去北京，开会三天。", "completed");
+  await expect(t.input).toHaveValue("上海出差两天。");
+  await expect(t.panel.locator(".btw-voice")).toHaveCount(0);
+  expect(await t.stopped()).toEqual(["ended"]);
+  expect(t.sent()).toHaveLength(0);
+  await t.input.fill("最终确认：上海出差两天。");
+  await expect(t.mic).toBeVisible();
+  await t.panel.locator(".btw-send").click();
+  await expect.poll(t.sent).toMatchObject([{ type: "query", sid: "btw-layout-child", prompt: "最终确认：上海出差两天。" }]);
+});
+
+test("side chat scope voice keeps deleted words frozen across punctuation and shorter snapshots", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.start();
+  await expect(t.input).toHaveValue("明天去北京");
+  t.transcript("明天，去北京");
+  await expect(t.input).toHaveValue("明天，去北京");
+  await t.input.fill("");
+  for (const temporary of ["明天去", "……"]) {
+    t.transcript(temporary);
+    await expect(t.panel.locator(".btw-voice-segment")).toHaveText(temporary);
+    await expect(t.input).toHaveValue("");
+  }
+  await t.input.fill("计划");
+  t.transcript("明天去北京开会");
+  await expect(t.input).toHaveValue("计划开会");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  t.transcript("明天去北京开会。", "completed");
+  await expect(t.input).toHaveValue("计划开会。");
+  await expect(t.panel.locator(".btw-voice-review")).toHaveCount(0);
+  expect(t.sent()).toHaveLength(0);
+});
+
+test("side chat scope voice preserves deletions, IME composition and draft scope", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.start();
+  await expect(t.input).toHaveValue("明天去北京");
+  await t.input.fill("");
+  t.transcript("明天去");
+  await expect(t.panel.locator(".btw-voice-segment")).toHaveText("明天去");
+  await expect(t.input).toHaveValue("");
+  t.transcript("明天去北京再出发");
+  await expect(t.input).toHaveValue("再出发");
+  await t.input.dispatchEvent("compositionstart");
+  await t.input.fill("等我");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  t.transcript("明天去北京再出发！", "completed");
+  await expect(t.panel.locator(".voice-input-status")).toHaveCount(0);
+  await expect(t.mic).toBeDisabled();
+  await t.mic.evaluate((button: HTMLButtonElement) => button.click());
+  await expect(t.panel.locator(".btw-send")).toBeDisabled();
+  await expect(t.input).toHaveValue("等我");
+  await t.input.dispatchEvent("compositionend");
+  await expect(t.input).toHaveValue("等我！");
+  await expect(t.mic).toBeEnabled();
+  await t.start();
+  await expect(t.input).toHaveValue("等我！明天去北京");
+  t.emit({ type: "btw_opened", sid: "btw-next", btw_sid: "btw-next", parent_sid: "layout-parent",
+    engine: "codex", created_at: 2, revision: 2, request_id: "next" });
+  await expect(t.input).toHaveValue("");
+  await expect.poll(t.stopped).toEqual(["ended", "ended"]);
+  if (info.project.use.hasTouch) await page.mouse.up();
+  await t.panel.getByRole("tab").first().click();
+  await expect(t.input).toHaveValue("等我！明天去北京");
+  expect(t.sent()).toHaveLength(0);
+});
+
+test("side chat scope voice accepts corrections only on the unedited segment", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.input.fill("出行：");
+  await t.start();
+  await expect(t.input).toHaveValue("出行：明天去北京");
+  t.transcript("后天去北京");
+  await expect(t.input).toHaveValue("出行：后天去北京");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  t.transcript("后天去杭州。", "completed");
+  await expect(t.input).toHaveValue("出行：后天去杭州。");
+  await t.start();
+  await expect(t.input).toHaveValue("出行：后天去杭州。明天去北京");
+  await t.input.fill("手改行程");
+  await t.release();
+  await expect.poll(t.commits).toBe(2);
+  t.transcript("去广州待三天。", "completed");
+  await expect(t.input).toHaveValue("手改行程");
+  await t.panel.locator(".btw-voice-review summary").click();
+  await expect(t.panel.getByText("去广州待三天。")).toBeVisible();
+  expect(t.sent()).toHaveLength(0);
+});
+
+test("side chat scope voice handles denied permission, connection loss and upstream errors", async ({ page }, info) => {
+  const mobile = !!info.project.use.hasTouch;
+  const t = await openVoiceSidechat(page, mobile, true);
+  await t.input.fill("保留草稿");
+  await t.start();
+  await expect(t.panel).toContainText("请允许麦克风访问");
+  if (mobile) await page.mouse.up();
+  await expect(t.input).toHaveValue("保留草稿");
+  for (const fail of [t.fail, t.disconnect]) {
+    await t.start();
+    await expect(t.input).toHaveValue("保留草稿明天去北京");
+    await t.input.fill("保留草稿");
+    await fail();
+    await expect(t.panel).toContainText("实时转写暂不可用");
+    await expect(t.panel.locator(".btw-voice")).toHaveCount(0);
+    if (mobile) await page.mouse.up();
+    await expect(t.input).toHaveValue("保留草稿");
+    await expect(t.panel.locator(".btw-send")).toBeEnabled();
+  }
+  expect(await t.stopped()).toEqual(["ended", "ended"]);
+  expect(t.sent()).toHaveLength(0);
+});
+
 for (const [engine, delivery] of [
   ["codex", "query"], ["codex", "steer"], ["codex", "queue"], ["claude", "query"],
 ] as const) {
@@ -15683,6 +15897,7 @@ test("side chat scope manages hidden tabs from an empty parent without opening t
   await expect(directory).toContainText("Codex · Second parent");
   await expect(directory).toContainText("Claude · claude-other");
   await expect(directory).toContainText("运行中");
+  await panel.screenshot({ path: test.info().outputPath("side-manager.png") });
   const release = directory.getByRole("button", { name: "关闭 Second parent 的 侧聊 1" });
   const closed = () => relay.commands.filter(cmd => cmd.type === "close_btw");
   page.once("dialog", dialog => dialog.dismiss());

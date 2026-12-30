@@ -109,7 +109,7 @@ export function useVoiceInput(
   };
 
   const start = (gesture: VoiceInputGesture) => {
-    if (!enabled || recordingRef.current) return;
+    if (!enabled || recordingRef.current) return false;
     let context: AudioContext;
     try {
       // Use the user gesture to unlock Web Audio before requesting the mic.
@@ -117,7 +117,7 @@ export function useVoiceInput(
       void context.resume().catch(() => {});
     } catch (error) {
       onError(candidateError(error));
-      return;
+      return false;
     }
     const recording: Recording = {
       scope, context, timer: 0, ready: false, pending: [], bytes: 0, sent: 0,
@@ -221,6 +221,7 @@ export function useVoiceInput(
     };
     if (gesture === "hold") recording.timer = window.setTimeout(() => void connect(), HOLD_MS);
     else void connect();
+    return true;
   };
 
   const release = () => {

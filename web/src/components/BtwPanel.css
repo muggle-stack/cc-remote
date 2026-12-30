@@ -45,6 +45,13 @@
 .btw-input-card:focus-within{ border-color:var(--accent); }
 .btw-composer .btw-pastes{ padding:0 0 10px; max-height:min(160px,22vh); overflow-y:auto; overscroll-behavior:contain; }
 .btw-input{ display:flex; align-items:flex-end; gap:6px; }
+.btw-voice{ display:flex; align-items:center; gap:8px; padding:2px 4px 6px; color:var(--dim); font-size:11px; white-space:nowrap; }
+.btw-voice .voice-input-status{ position:static; flex:none; transform:none; padding:3px 8px; font-size:inherit; box-shadow:none; }
+.btw-voice-segment{ overflow:hidden; text-overflow:ellipsis; color:var(--accent-text,var(--accent)); }
+.btw-voice-review{ display:flex; align-items:flex-start; gap:6px; padding:0 4px; font-size:12px; }
+.btw-voice-review details{ flex:1; min-width:0; }
+.btw-voice-review summary{ cursor:pointer; padding:7px 0; color:var(--dim); }
+.btw-voice-review details div{ max-height:15vh; overflow:auto; overflow-wrap:anywhere; white-space:pre-wrap; user-select:text; }
 .btw-input textarea{ flex:1; min-width:0; resize:none; border:0; border-radius:8px; background:transparent; color:var(--text); font:inherit; font-size:14px; padding:9px 4px; max-height:120px; line-height:1.4; }
 .btw-input .cmdbtn{ flex:none; align-self:center; }
 .btw-input textarea:focus{ outline:none; }
