@@ -8402,6 +8402,7 @@ export default function App() {
             <WithoutAgentSettings>
             <BtwPanel sid={activeBtwSid ?? undefined} rt={activeBtwSid ? state.runtimes[activeBtwSid] : undefined}
             parentSid={visibleParentSid} directory={state}
+            voiceEnabled={voiceConfig?.transcription && state.wrapperOnline && !appUpdates.maintenance}
             engine={activeBtw?.engine ?? focusedEngine} opening={btwOpening}
             openingError={typeof btwOpenState === "string" ? btwOpenState : undefined}
             onDismissOpeningError={() => visibleParentSid && setBtwOpeningFor(visibleParentSid, false)}

@@ -74,6 +74,9 @@ import { QuestionSheet, type QuestionDraft } from "./QuestionSheet";
 import { sessionControlLocksInput } from "../protocol";
 import type { QueryImg, QueryFile } from "../protocol";
 import { AttachmentPicker } from "./AttachmentPicker";
+import { VoiceInputButton, VoiceInputStatus } from "./VoiceInputButton";
+import { voiceInputAvailable } from "../use-voice-input";
+import { useEditableVoiceDraft } from "../use-editable-voice-draft";
 import { PendingImageAttachments } from "./PendingImageAttachments";
 import { attachmentBytes, snapshotAttachmentFiles } from "../img";
 import {
@@ -92,6 +95,7 @@ import "./DshSidechat.css";
 
 interface Props {
   onOpenArtifacts?: () => void;
+  voiceEnabled?: boolean;
   parentSid?: string | null;
   directory?: Pick<AppState, "btwByParentSid" | "btwCatalogReady" | "runtimes" | "sessions">;
   sid?: string;
@@ -306,9 +310,6 @@ export function BtwPanel(props: Props) {
     updateDraft((current) => ({ ...current, input: prompt, quote: undefined, pastes: [] }));
     taRef.current?.focus({ preventScroll: true });
   }, [updateDraft]);
-  const clearDraft = useCallback(() => {
-    updateDraft(() => ({ input: "", images: [], files: [], pastes: [] }));
-  }, [updateDraft]);
 
   useLayoutEffect(() => {
     if (draftKeyRef.current === p.draftKey) return;
@@ -352,6 +353,12 @@ export function BtwPanel(props: Props) {
       noticeTimerRef.current = null;
       setNotice(null);
     }, duration);
+  };
+  const showVoice = !!p.voiceEnabled && !composerDisabled && voiceInputAvailable();
+  const voice = useEditableVoiceDraft(showVoice && visible, p.draftKey, taRef, input, setInput, flash);
+  const clearDraft = () => {
+    voice.dismissAlternative();
+    updateDraft(() => ({ input: "", images: [], files: [], pastes: [] }));
   };
   const onPickFiles = async (
     selected: FileList | File[] | null, clipboard?: ClipboardImport, paste?: PasteReceipt,
@@ -422,7 +429,7 @@ export function BtwPanel(props: Props) {
   }, [input, p.draftKey, lockReason, expanded, visible]);
 
   const submit = (value = taRef.current?.value ?? input, mode: SendMode = "steer") => {
-    if (awaitingFirstChat || !p.sid || inputLockedRef.current) return;
+    if (voice.active || awaitingFirstChat || !p.sid || inputLockedRef.current) return;
     if (importingRef.current) { flash("请等待附件导入完成"); return; }
     const command = parseSlash(value.trim());
     if (isDsh && (command?.slash === "side" || command?.slash === "btw")) {
@@ -553,7 +560,7 @@ export function BtwPanel(props: Props) {
   const sendIcon = stopping ? "stop" : "send";
   const sendClass = "btw-send"
     + (stopping ? " interrupt" : "");
-  const sendDisabled = composerDisabled || importing
+  const sendDisabled = composerDisabled || importing || voice.active
     || (!runtimeBusy && !hasContent)
     || isSettlingStopDisabled(submitState, hasContent);
 
@@ -811,6 +818,19 @@ export function BtwPanel(props: Props) {
           </div>
         )}
         <div className="btw-input-card">
+          {!voice.active && voice.alternative && <div className="btw-voice-review">
+            <details>
+              <summary>识别结果改写了前文，查看未合入的转写</summary>
+              <div>{voice.alternative}</div>
+            </details>
+            <button type="button" className="iconbtn" aria-label="收起并丢弃转写原文"
+              onClick={voice.dismissAlternative}><Icon name="close" size={14} /></button>
+          </div>}
+          {voice.active && <div className="btw-voice">
+            <VoiceInputStatus stage={voice.stage} />
+            <span>追加到末尾</span>
+            <span className="btw-voice-segment">{voice.transcript.slice(-36)}</span>
+          </div>}
           {draft.quote && <QuoteCard key={"quote:" + p.draftKey} text={draft.quote}
             onRemove={() => updateDraft(current => ({ ...current, quote: undefined }))} />}
           <div className="btw-input">
@@ -831,14 +851,18 @@ export function BtwPanel(props: Props) {
                 setInput(event.target.value);
                 grow(event.target);
               }}
-              onCompositionStart={() => imeSubmitRef.current.startComposition()}
+              onCompositionStart={() => {
+                imeSubmitRef.current.startComposition();
+                voice.setComposing(true);
+              }}
               onCompositionEnd={(event) => {
                 imeSubmitRef.current.endComposition();
                 setInput(event.currentTarget.value);
+                voice.setComposing(false);
               }}
               onPaste={onPaste}
               onKeyDown={(event) => {
-                if (imeSubmitRef.current.isComposingInput(event.nativeEvent)) return;
+                if (voice.active || imeSubmitRef.current.isComposingInput(event.nativeEvent)) return;
                 if (shouldQueueOnTab(event, submitState,
                     !!event.currentTarget.value.trim() || hasAttachments || pastes.length > 0)) {
                   event.preventDefault();
@@ -855,6 +879,9 @@ export function BtwPanel(props: Props) {
                 submit(event.currentTarget.value);
               }}
             />
+            {showVoice && <VoiceInputButton key={"voice:" + p.draftKey} stage={voice.stage}
+              start={voice.start} release={voice.release} cancel={voice.cancel}
+              disabled={!voice.active && importing} />}
             <button className={sendClass}
               onPointerDown={() => {
                 if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) {
