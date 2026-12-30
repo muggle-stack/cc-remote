@@ -59,7 +59,7 @@ export default defineConfig({
     },
     {
       name: "webkit-desktop-selection",
-      grep: /desktop (text selection|native selection|wheel scrolling)|turn regressions/,
+      grep: /desktop (text selection|native selection|wheel scrolling)|harness menu|turn regressions/,
       use: {
         ...devices["Desktop Safari"],
         viewport: { width: 900, height: 720 },
