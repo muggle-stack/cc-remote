@@ -2491,6 +2491,59 @@ def test_rollout_user_recovery_selects_later_steer_images(
     assert len(recovered.images) == 1
 
 
+@pytest.mark.parametrize("use_turns", [True, False])
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_reverse_boundaries_reuse_only_adjacent_complete_records(
+        tmp_path, monkeypatch, use_turns, newline):
+    stream = codex_stream_module
+    path = str(tmp_path / "legacy.jsonl")
+
+    def row(kind, **payload):
+        return json.dumps({"type": kind, "payload": payload}).encode() + newline
+
+    def pair(i):
+        return (row("response_item", type="message", id=f"item-{i}", role="user")
+                + row("event_msg", type="user_message", message=f"prompt {i}"))
+
+    # Blank and malformed intervening lines must break item pairing. A large
+    # envelope crosses multiple read chunks and must keep its original offset.
+    data = ((row("event_msg", type="task_started", turn_id="native") if use_turns else b"")
+            + pair(0) + pair(1)
+            + row("response_item", type="message", id="private", role="user")
+            + newline + row("event_msg", type="user_message", message="blank")
+            + row("response_item", type="message", id="hidden", role="user")
+            + b"bad" + newline + row("event_msg", type="user_message", message="invalid")
+            + row("response_item", type="message", id="wide", role="user", data="x" * 65536)
+            + row("event_msg", type="user_message", message="image") + pair(2))
+    (tmp_path / "legacy.jsonl").write_bytes(data)
+
+    def boundaries():
+        return [(b.cursor, b.offset) for b in stream._history_boundary_records(
+            path, use_turns=use_turns)]
+
+    # Independent reference via the original, file-based predecessor lookup.
+    lookup = stream._legacy_user_item_before
+    with monkeypatch.context() as direct:
+        direct.setattr(stream, "_legacy_user_item_before", lambda p, off, *_: lookup(p, off))
+        reference = boundaries()
+    assert len(reference) == 6
+    ids = {key for key, off in reference}
+    assert ids >= {"item-0", "item-1", "item-2", "wide"}
+    assert not ids & {"private", "hidden"}
+
+    def unexpected(*_):
+        pytest.fail("in-buffer adjacency should not reopen the rollout")
+
+    with monkeypatch.context() as fast:
+        fast.setattr(stream, "_previous_jsonl_record_offset", unexpected)
+        assert boundaries() == reference
+
+    # Unproven predecessor at the beginning of a chunk must fall back.
+    for size in (233, 1024, len(data) - 1):
+        monkeypatch.setattr(stream, "_REVERSE_HISTORY_CHUNK_BYTES", size)
+        assert boundaries() == reference
+
+
 def test_legacy_rollout_user_pair_reuses_live_item_identity(tmp_path):
     rollout = tmp_path / "rollout-legacy-user-item-id.jsonl"
     rows = [

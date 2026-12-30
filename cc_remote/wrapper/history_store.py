@@ -22,13 +22,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore, RLock
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
 from cc_remote.wrapper.rollout_io import rollout_fstat, rollout_open
 from cc_remote.wrapper.codex_delegation import codex_message_target
 from cc_remote.wrapper.claude_rewind_history import rewind_anchor_row
 from cc_remote.wrapper.history_metrics import history_profile
 from cc_remote.wrapper.claude_index import (
-    NEED_WALK, PLAN_ROWS, PendingRows, QueueContent, index_line, prefix_digest, row_facts,
+    NEED_WALK, PLAN_ROWS, VERIFY_MIN_BYTES, PendingRows, QueueContent, index_line,
+    prefix_digest, row_facts, verify_large_prefix,
 )
 
 from cc_remote.attachments import (
@@ -297,6 +299,15 @@ class ClaudeCompactChainIndex:
     rows: dict[str, tuple[object, ...]]
     queued_notifications: frozenset[tuple[int, str]]
     indexed_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedPrefix:
+    version: tuple[int, ...]
+    size: int
+    checksum: str
+    digest: Any
+    checkpoint: tuple[int, Any] | None
 
 
 def history_prefix_samples(source, size: int) -> tuple[str, str]:
@@ -1626,8 +1637,9 @@ class HistoryIndexStore:
         self._compact_memory: OrderedDict[tuple, tuple] = OrderedDict()
         self._compact_memory_bytes = 0
         self._compact_memory_lock = RLock()
-        # One SHA-256 continuation per source, never transcript bytes.
-        self._verified_prefixes: OrderedDict[str, tuple] = OrderedDict()
+        self._compact_scans = WeakValueDictionary()
+        # Final SHA-256 state plus at most one midpoint per source, never row payloads.
+        self._verified_prefixes: OrderedDict[str, _VerifiedPrefix] = OrderedDict()
         self._ensure_schema()
 
     @contextmanager
@@ -2169,6 +2181,14 @@ class HistoryIndexStore:
         cursor = before or ""
         return f"summary-v1|{cursor}" if engine == "codex" else cursor
 
+    def _compact_scan_lock(self, source_path):
+        # The graph and bounded window publish to the same index. Wait on
+        # this store's source only, before taking a reader slot or sampling
+        # a file version. The last reader releases the lock's registry entry.
+        path = os.path.realpath(source_path)
+        with self._compact_memory_lock:
+            return self._compact_scans.setdefault(path, RLock())
+
     def get_claude_compact_index(
         self,
         source_path: str,
@@ -2185,6 +2205,14 @@ class HistoryIndexStore:
         more than reading the selected turn bodies. No message payloads are
         cached, and callers receive their own mutable row dictionary.
         """
+        with self._compact_scan_lock(source_path):
+            return self._get_claude_graph(
+                source_path, snapshot_size, max_record_bytes, max_entries, visible_user,
+            )
+
+    def _get_claude_graph(
+        self, source_path, snapshot_size, max_record_bytes, max_entries, visible_user,
+    ):
         try:
             source = HistorySourceFingerprint.capture(source_path)
         except OSError:
@@ -2248,7 +2276,7 @@ class HistoryIndexStore:
     ):
         """Project a bounded result within the same WAL snapshot as the offsets."""
         lock = _CLAUDE_PATH_LOCKS[hash(os.path.realpath(source_path)) % len(_CLAUDE_PATH_LOCKS)]
-        with lock, _CLAUDE_READERS:
+        with self._compact_scan_lock(source_path), lock, _CLAUDE_READERS:
             for _ in range(3):
                 try:
                     return self._read_claude_compact_index(
@@ -2329,21 +2357,31 @@ class HistoryIndexStore:
             # them again on a genuine append. Unchanged reads use no scan.
             version = (device, inode, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             digest = None
+            checkpoint = None
             if not rebuild and (stat.st_ctime_ns != state["checked_ctime_ns"]
                                 or stat.st_size != indexed_size):
                 # An older page can verify the prefix before the head reader
                 # extends it. Reuse only this exact file version and prefix.
                 with self._compact_memory_lock:
                     saved = self._verified_prefixes.get(resolved)
-                if saved and saved[:3] == (version, indexed_size, state["prefix_digest"]):
-                    digest = saved[3].copy()
-                else:
-                    digest = prefix_digest(source, indexed_size)
-                    if (profile := history_profile.get()) is not None:
+                if (saved and saved.version[:2] == version[:2]
+                        and saved.size == indexed_size and saved.checksum == state["prefix_digest"]):
+                    checkpoint = saved.checkpoint
+                    if saved.version == version:
+                        digest = saved.digest.copy()
+                if digest is None:
+                    profile = history_profile.get()
+                    if (indexed_size >= VERIFY_MIN_BYTES and profile and profile.parallel_claude_verify
+                            and hasattr(os, "pread") and (os.process_cpu_count() or 1) >= 4):
+                        digest, checkpoint = verify_large_prefix(source, indexed_size, checkpoint)
+                    else:
+                        digest = prefix_digest(source, indexed_size)
+                    if profile is not None:
                         profile.claude_verified_bytes += indexed_size
-                    rebuild = digest.hexdigest() != state["prefix_digest"]
+                    rebuild = digest is None or digest.hexdigest() != state["prefix_digest"]
             if rebuild:
                 digest = hashlib.sha256()
+                checkpoint = None
                 indexed_size = 0
                 record_count = 0
 
@@ -2388,6 +2426,9 @@ class HistoryIndexStore:
                         row = None
                     digest = next_digest
                     scan_offset = source.tell()
+                    if (checkpoint is None and target_size >= VERIFY_MIN_BYTES
+                            and scan_offset >= target_size // 2):
+                        checkpoint = (scan_offset, digest.copy())
                     if not isinstance(row, dict):
                         continue
                     row = rewind_anchor_row(row, offset)
@@ -2442,11 +2483,13 @@ class HistoryIndexStore:
             if current_stat.st_ctime_ns != stat.st_ctime_ns:
                 raise _CompactIndexChanged
             checksum = digest.hexdigest() if digest is not None else state["prefix_digest"]
-            if digest is not None and (not scan_needed or indexed_size < stat.st_size):
-                # Publish a continuation only after checking the source didn't
-                # change during the read. The next append invalidates it.
+            if digest is not None and (checkpoint is not None or not scan_needed or indexed_size < stat.st_size):
+                # A full scan also seeds the midpoint for the next append.
+                # Only an unchanged file version can reuse the final digest.
                 with self._compact_memory_lock:
-                    self._verified_prefixes[resolved] = (version, indexed_size, checksum, digest.copy())
+                    self._verified_prefixes[resolved] = _VerifiedPrefix(
+                        version, indexed_size, checksum, digest.copy(), checkpoint,
+                    )
                     self._verified_prefixes.move_to_end(resolved)
                     if len(self._verified_prefixes) > _COMPACT_SOURCE_LIMIT:
                         self._verified_prefixes.popitem(last=False)
@@ -3593,3 +3636,4 @@ class HistoryIndexStore:
         with self._compact_memory_lock:
             self._compact_memory.clear()
             self._compact_memory_bytes = 0
+            self._verified_prefixes.clear()

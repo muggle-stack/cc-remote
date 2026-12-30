@@ -8,11 +8,15 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from dataclasses import dataclass
+from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any, Callable, Coroutine, TypeVar
 
 
 T = TypeVar("T")
+
+# A single extra worker across engines. Never queue a history read for it.
+VERIFY_HELPER = BoundedSemaphore(1)
 
 
 class HistoryReadBusy(Exception):
@@ -62,6 +66,10 @@ class HistoryScheduler:
     def can_prefetch(self) -> bool:
         # Speculation can be skipped. Necessary refreshes use the queue.
         return not self._closed and not self._queue and not self._active
+
+    def has_spare_capacity_for_current_read(self) -> bool:
+        return (self.capacity > 1 and len(self._active) == 1
+                and not self._queue and not self._closed)
 
     def _eligible(self, request):
         if request.background and any(r.background for r in self._active):
