@@ -43,6 +43,10 @@ paging and the dark-theme snow effect.
 - **Manage longer tasks.** `/goal` exposes each engine's native progress, budget
   and controls. Use `/btw` in Claude, Codex or DSH 0.3.0-rc.4 with the side chat
   plugin enabled to ask a separate question while the main task continues.
+  Enable conversation navigation in Settings → Appearance → Reading and input.
+  Each side chat with at least two questions gets its own navigation rail and
+  remembers its reading position. Hover over a mark to preview and click to jump.
+  On phones, scroll to reveal the marks, tap one to preview, then tap the card to jump.
 - **Read files directly.** File and directory links in messages connect to
   `/open` and the preview panel: source, Markdown, images, HTML, PDF, audio and XLSX.
 - **Connect machines and accounts.** Pair, switch and revoke devices in Device

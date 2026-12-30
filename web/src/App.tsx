@@ -69,8 +69,8 @@ import {
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
 import { matchesPinnedTurn, pinnedTurnsShortcut, samePinSource, usePinnedTurns, type PinnedTurn, type PinSource } from "./turn-pins";
-import { matchesNavigationTurn, turnNavigationMark, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
-import { mergeNavigationArchive, useNavigationArchive, useTurnNavigation,
+import { matchesNavigationTurn, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
+import { mergeNavigationArchive, useNavigationArchive, useTurnNavigation, useTurnNavigationMarks,
   type TurnNavigationResult, type TurnNavigationSource } from "./use-turn-navigation";
 import { uuid } from "./util";
 import { TurnFilePageRequests, type LoadTurnFilePage } from "./turn-file-pages";
@@ -1397,7 +1397,8 @@ export default function App() {
       : visibleRightPanel === "files" ? fileBrowser?.id
       : visibleRightPanel === "agent" ? agentPanel?.runId : undefined) : null;
   const btwScope = panelScope("btw");
-  const btwChatViewRef = useMemo(() => ({ scope: btwScope, current: null as ChatViewHandle | null }), [btwScope]);
+  const btwChatViewRef = useMemo(() => ({ scope: btwScope, sid: activeBtwSid, current: null as ChatViewHandle | null }),
+    [btwScope, activeBtwSid]);
   // Keep each surface's presentation when navigating away; only an explicit
   // open/close changes it. Returning must not request composer autofocus.
   const setCenteredBtw = (visible: boolean) => setCenteredBtwScopes(
@@ -1665,17 +1666,15 @@ export default function App() {
   const pinSources = useMemo(() => completeTurns ?? (historyView.turns === rt.turns ? rt.turns
     : [...rt.turns, ...historyView.turns]), [completeTurns, historyView.turns, rt.turns]);
   const turnPins = usePinnedTurns(authed ? pinAccount : undefined, pinSource, pinSources);
-  const memoizedMarks = useRef(new WeakMap<Turn, TurnNavigationMark | null>());
+  const btwRuntime = visibleBtwSid ? state.runtimes[visibleBtwSid] : undefined;
+  const btwView = btwRuntime?.btwReplayView ?? (btwRuntime?.loading || btwRuntime?.replaying ? null : btwRuntime);
+  const btwReadingMemory = useChatReadingMemory(
+    btwScope, visibleBtwSid, btwRuntime, null, null,
+    appearance.turnNavigation && !!btwView?.turns.length, authed,
+  );
   const retainNavigation = navigationArchive.retained && historyView.turns === archiveTurns;
   const navigationTurns = retainNavigation ? archiveTurns : completeTurns;
-  const archiveMarks = useMemo(() => navigationTurns?.flatMap(turn => {
-    let mark = memoizedMarks.current.get(turn);
-    if (mark === undefined) {
-      mark = turnNavigationMark(turn, null);
-      memoizedMarks.current.set(turn, mark);
-    }
-    return mark ?? [];
-  }), [navigationTurns]);
+  const archiveMarks = useTurnNavigationMarks(navigationTurns);
   const turnNavigation = useTurnNavigation(turnNavigationSource,
     rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current,
     readTurnNavigationPage, readTurnNavigationIndex,
@@ -8400,7 +8399,8 @@ export default function App() {
           }}>
         {btwRendered ? (<Suspense fallback={null}>
             <WithoutAgentSettings>
-            <BtwPanel sid={activeBtwSid ?? undefined} rt={activeBtwSid ? state.runtimes[activeBtwSid] : undefined}
+            <BtwPanel sid={activeBtwSid ?? undefined} rt={btwRuntime}
+            navigation={appearance.turnNavigation ? btwReadingMemory : undefined}
             parentSid={visibleParentSid} directory={state}
             engine={activeBtw?.engine ?? focusedEngine} opening={btwOpening}
             openingError={typeof btwOpenState === "string" ? btwOpenState : undefined}

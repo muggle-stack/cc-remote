@@ -102,7 +102,7 @@ export default function ThemePicker({ engine, appearance, boldText, onBoldText, 
           </button>}
           <button type="button" className="header-menu-item" role="switch" aria-label="会话导航"
             aria-checked={appearance.turnNavigation} onClick={() => appearance.setTurnNavigation(!appearance.turnNavigation)}>
-            <span><b>会话导航</b><small>在聊天左侧显示历史刻度，手机滑动时浮现</small></span>
+            <span><b>会话导航</b><small>在主会话和侧聊左侧显示历史刻度，手机滑动时浮现</small></span>
             <span className="header-menu-switch" aria-hidden="true" />
           </button>
           {appearance.turnNavigation && turnNavigationStatus && (

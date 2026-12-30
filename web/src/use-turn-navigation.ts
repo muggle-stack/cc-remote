@@ -7,10 +7,23 @@ import { mergeHistoryPageCopies, reconcileCodexFinals } from "./history-merge";
 import { summaryHistoryTurns } from "./history-summary";
 import type { History, TurnNavigationPage } from "./protocol";
 import {
-  matchesNavigationTurn,
+  matchesNavigationTurn, turnNavigationMark,
   turnNavigationPageCursor, turnNavigationPageKey, TurnNavigationIndex,
   type TurnIdentity, type TurnNavigationMark,
 } from "./turn-navigation";
+
+/** A live delta replaces just its turn. Reuse excerpts for the unchanged rows. */
+export function useTurnNavigationMarks(turns: readonly Turn[] | null | undefined) {
+  const cache = useRef(new WeakMap<Turn, TurnNavigationMark | null>());
+  return useMemo(() => turns?.flatMap(turn => {
+    let mark = cache.current.get(turn);
+    if (mark === undefined) {
+      mark = turnNavigationMark(turn, null);
+      cache.current.set(turn, mark);
+    }
+    return mark ?? [];
+  }), [turns]);
+}
 
 export interface TurnNavigationSource {
   key: string;

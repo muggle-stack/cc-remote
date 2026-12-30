@@ -1540,10 +1540,13 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
 
   const saveReadingStateRef = useRef<() => void>(() => {});
   saveReadingStateRef.current = () => {
-    if (!visibleRef.current) return;
     const el = scrollRef.current;
-    if (!el || pendingReadingRestoreRef.current) return;
+    if (!onReadingStateSave || !el?.clientHeight || pendingReadingRestoreRef.current) return;
     const bookmark = controllerRef.current?.isFollowing() ? null : captureReadingBookmark(el);
+    if (!bookmark) {
+      onReadingStateSave(null);
+      return;
+    }
     const sizes: Record<string, number> = {};
     for (const item of virtualizer.takeSnapshot()) {
       const turn = turns[item.index];
@@ -1553,11 +1556,14 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
     for (const [key, value] of Object.entries(processDisclosureOpen)) {
       if (key.startsWith(`${disclosureScope}\u0000`)) disclosures[key.slice(disclosureScope.length + 1)] = value;
     }
-    onReadingStateSave?.(bookmark ? { ...bookmark, sizes,
-      disclosures: Object.fromEntries(Object.entries(disclosures).slice(-512)), browsing: browseMode } : null);
+    onReadingStateSave({ ...bookmark, sizes,
+      disclosures: Object.fromEntries(Object.entries(disclosures).slice(-512)), browsing: browseMode });
   };
-  // Layout cleanup runs while the departing DOM is still measurable.
-  useLayoutEffect(() => () => saveReadingStateRef.current(), []);
+  // Save as the visible view leaves, before RetainedPanel hides the thread.
+  // A later eviction of that hidden panel must not overwrite the bookmark.
+  useLayoutEffect(() => {
+    if (visible) return () => saveReadingStateRef.current();
+  }, [visible]);
 
   const measureDetailEdge = useCallback((
     turnId: string,

@@ -14,11 +14,13 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
-  type Ref,
+  type RefObject,
   type SetStateAction,
 } from "react";
 import { PanelVisible, RetainedPanelData } from "../right-panel-presentation";
 import { ChatView, type ChatViewHandle } from "./ChatView";
+import type { useChatReadingMemory } from "../chat-reading-memory";
+import { useTurnNavigationMarks } from "../use-turn-navigation";
 import type { QueryAcceptanceResult } from "../outbox";
 import { CommandSheet } from "./CommandSheet";
 import { Icon } from "../icons";
@@ -109,7 +111,8 @@ interface Props {
   onDismissOpeningError?: () => void;
   focusRequested?: boolean;
   onFocusConsumed?: () => void;
-  chatViewRef?: Ref<ChatViewHandle>;
+  chatViewRef?: RefObject<ChatViewHandle | null>;
+  navigation?: ReturnType<typeof useChatReadingMemory>;
   active: RightPanelView;
   hasArtifact: boolean;
   artifactKind?: Artifact["kind"];
@@ -222,6 +225,7 @@ export function BtwPanel(props: Props) {
   }, [visible, expanded, chats.length, p.sid]);
   const historyView = p.rt?.btwReplayView ?? p.rt;
   const turns = historyView?.turns ?? [];
+  const marks = useTurnNavigationMarks(p.navigation ? historyView?.turns : undefined);
   const runtimeState = p.rt?.state ?? "idle";
   const inputLocked = p.rt?.control
     ? sessionControlLocksInput(p.rt.control) : !!p.rt?.external;
@@ -701,7 +705,7 @@ export function BtwPanel(props: Props) {
                   ? "问一个基于当前会话的侧边问题 —— 回答不会写进主线。"
                   : "暂无侧边对话。点 + 新建一个基于当前会话上下文的对话。"}
               </div>
-            // Cold opens mount only the complete replay at its final tail.
+            // Mount a cold replay only once its tail and bookmark targets are available.
             // Warm syncs keep that same ChatView mounted on the prior complete
             // view, then swap its data once without a blank/loading frame.
             : <ChatView key={p.sid} ref={p.chatViewRef} sid={p.sid ?? null} turns={turns}
@@ -714,6 +718,15 @@ export function BtwPanel(props: Props) {
                 imageAssets={p.imageAssets}
                 onLoadImage={visible ? p.onLoadImage : undefined}
                 onAuthorizeImage={p.onAuthorizeImage}
+                initialReadingState={p.navigation?.initialReadingState}
+                onReadingStateSave={p.navigation?.onReadingStateSave}
+                completeArchive={!!p.navigation}
+                turnNavigator={p.navigation ? {
+                  scopeKey: p.draftKey,
+                  label: "侧聊会话导航",
+                  marks: marks && marks.length > 1 ? marks : [],
+                  onJump: mark => p.chatViewRef?.current?.revealTurn(mark.id),
+                } : undefined}
                 pendingReplyId={p.rt?.acceptancePending}
                 ambiguousActiveTurnIds={activeTurnCandidates.length > 1
                   ? activeTurnCandidates : []} />}
