@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -18,6 +19,7 @@ from PIL import Image
 
 from cc_remote.wrapper import artifact_inspection as preview
 from cc_remote.wrapper.codex_stream import _legacy_mcp_result, _mcp_result_content
+from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 def test_standalone_preview_starts_without_wire_protocol():
@@ -97,6 +99,101 @@ def test_codex_fork_publishes_only_its_confirmed_workspace(tmp_path: Path):
     with pytest.raises(ValueError, match="unavailable"):
         preview._codex_workspace(second)
     assert preview._codex_workspace(first) == preview._workspace(str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_codex_mcp_reads_only_its_own_upload_even_with_shared_workspace(tmp_path):
+    machine, _ = _mk_machine()
+    state = machine.cfg.state_dir
+    original = png_bytes()
+    payload = [{"filename": "same.png", "data": base64.b64encode(original).decode()}]
+
+    async def upload(thread, account):
+        grant = preview.prepare_codex_scope(state, account, None)
+        preview.bind_codex_scope(grant, thread, str(tmp_path))
+        ctx = _mk_ctx(f"{account}-{thread}", thread)
+        ctx.engine, ctx.sdk = "codex", SimpleNamespace(_artifact_scope=grant)
+        [path] = await machine._artifacts.uploads(ctx, "msg", payload, native=True)
+        return path
+
+    mine = await upload("first", "primary")
+    sibling = await upload("second", "primary")
+    other = await upload("first", "other")
+    resumed = preview.prepare_codex_scope(state, "primary", "first")
+    config = preview.codex_mcp_config(resumed)
+    params = StdioServerParameters(command=config["command"], args=config["args"], cwd=config["cwd"])
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as client:
+            await client.initialize()
+            response = await client.call_tool(preview.TOOL_NAME, {"path": mine})
+            assert not response.isError
+            assert base64.b64decode(response.content[1].data) == original
+            for denied in (sibling, other, str(Path(mine).parent / "index.sqlite3")):
+                assert (await client.call_tool(preview.TOOL_NAME, {"path": denied})).isError
+            machine._artifacts.store.drop_session(machine.cfg.machine_id, "codex", "primary-first")
+            assert (await client.call_tool(preview.TOOL_NAME, {"path": mine})).isError
+            assert Path(sibling).exists() and Path(other).exists()
+
+
+@pytest.mark.asyncio
+async def test_claude_upload_preview_follows_rekey_and_checks_content_and_scope(tmp_path):
+    from cc_remote.wrapper.sdk import SdkHandle
+
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("tmp-new")
+    ctx.sdk = SdkHandle(machine.cfg)
+    machine._configure_claude_sdk_callbacks(ctx, ctx.sdk)
+    reader = ctx.sdk.artifact_uploads
+    assert reader is not None
+    store = machine._artifacts.store
+    original = png_bytes()
+    files = [{"filename": "view.png", "data": base64.b64encode(original).decode()}]
+    [filename] = await machine._artifacts.uploads(ctx, "initial", files, native=True)
+    path = Path(filename)
+    old_scope = machine._artifacts.context_scope(ctx)
+    ctx.key = ctx.session_id = "confirmed"
+    store.move(old_scope, machine._artifacts.context_scope(ctx))
+    [again] = await machine._artifacts.uploads(ctx, "initial", files, native=True)
+    assert again == filename
+    response = await preview.inspect_artifact(str(tmp_path), filename, uploads=reader)
+    assert base64.b64decode(response[1].data) == original
+    [another] = await machine._artifacts.uploads(ctx, "another", files, native=True)
+    assert another != filename
+    ctx.key = "unrelated"
+    # Even a workspace above the private catalog cannot widen upload grants.
+    with pytest.raises(ValueError, match="unavailable"):
+        await preview.inspect_artifact(str(machine.cfg.state_dir), filename, uploads=reader)
+    ctx.key = "confirmed"
+    alias = tmp_path / "alias.png"
+    alias.hardlink_to(path)
+    with pytest.raises(ValueError, match="unavailable"):
+        await preview.inspect_artifact(str(tmp_path), filename, uploads=reader)
+    alias.unlink()
+    path.unlink()
+    path.symlink_to(another)
+    with pytest.raises(ValueError, match="unavailable"):
+        await preview.inspect_artifact(str(tmp_path), filename, uploads=reader)
+    path.unlink()
+    path.write_bytes(original + b"changed")
+    with pytest.raises(ValueError, match="unavailable"):
+        await preview.inspect_artifact(str(tmp_path), filename, uploads=reader)
+
+
+@pytest.mark.asyncio
+async def test_uploaded_html_has_no_relative_file_access(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("session", "session")
+    reader = preview.UploadReader(machine.cfg.state_dir, claude_scope=lambda: machine._artifacts.context_scope(ctx))
+    html = b'<img src="view.png">'
+    [path] = await machine._artifacts.uploads(ctx, "msg", [
+        {"filename": "page.html", "data": base64.b64encode(html).decode()}], native=True)
+
+    async def render(data, page, *, assets):
+        assert data == html and assets is None
+        return png_bytes(), 1
+
+    monkeypatch.setattr(preview, "render_static_page", render)
+    assert await preview.inspect_artifact(str(tmp_path), path, uploads=reader)
 
 
 @pytest.mark.asyncio

@@ -1,13 +1,14 @@
-"""Uploaded steering files follow the native owner's lifetime, not its socket."""
+"""Session copies survive native close. Temporary files live until the owner exits."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from cc_remote.protocol import ERR_STEER_UNKNOWN, Steer
-from cc_remote.wrapper import claude_steer
+from cc_remote.wrapper import session_artifacts
 from cc_remote.wrapper.sdk import SdkHandle
 from cc_remote.wrapper.stream import StreamTranslator
 from tests.test_claude_service import environment, released
@@ -16,10 +17,11 @@ from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("storage_full", [False, True])
 @pytest.mark.parametrize("uncertain_write", [False, True])
 @pytest.mark.parametrize("exit_path", ["disconnect", "drain_reconnect", "shutdown"])
-async def test_abnormal_turn_files_are_removed_after_native_close(
-    tmp_path, monkeypatch, uncertain_write, exit_path,
+async def test_abnormal_turn_releases_only_temporary_files_after_native_close(
+    monkeypatch, storage_full, uncertain_write, exit_path,
 ):
     machine, _ = _mk_machine()
     ctx = _mk_ctx("sid", "sid")
@@ -33,13 +35,12 @@ async def test_abnormal_turn_files_are_removed_after_native_close(
     ctx.state = "running"
     ctx.active_msg_id = "root"
     ctx.translator = StreamTranslator(4000, turn_id="root")
-    directory = tmp_path / "upload"
-    directory.mkdir()
-    monkeypatch.setattr(claude_steer.tempfile, "mkdtemp", lambda **kwargs: str(directory))
+    if storage_full:
+        monkeypatch.setattr(session_artifacts, "MAX_SESSION_UPLOAD_FILES", 0)
     native.fail_write = uncertain_write
 
     async def close_native():
-        assert directory.exists()
+        assert sent.read_bytes() == b"hello"
 
     native.disconnect = AsyncMock(side_effect=close_native)
     sdk.connect = AsyncMock()
@@ -52,11 +53,12 @@ async def test_abnormal_turn_files_are_removed_after_native_close(
             assert reply.code == ERR_STEER_UNKNOWN
         else:
             assert reply is None
-        assert (directory / "00-note.txt").read_text() == "hello"
+        sent = Path(native.inputs[1][0]["message"]["content"].rsplit("@", 1)[1])
+        assert sent.read_bytes() == b"hello"
         # Losing the reader does not establish that the native owner stopped.
         await machine._on_claude_message_pump_failure(ctx, ConnectionError("reader lost"))
-        assert directory.exists()
-        assert ctx.claude_steer_attachment_dirs == [str(directory)]
+        assert sent.read_bytes() == b"hello"
+        assert ctx.claude_steer_attachment_dirs == ([str(sent.parent)] if storage_full else [])
         if exit_path == "drain_reconnect":
             await sdk.force_reconnect(ctx.session_id, ctx.cwd)
             sdk.connect.assert_awaited_once()
@@ -65,7 +67,11 @@ async def test_abnormal_turn_files_are_removed_after_native_close(
         else:
             await sdk.disconnect()
         native.disconnect.assert_awaited_once()
-        assert not directory.exists()
+        if storage_full:
+            assert not sent.parent.exists()
+        else:
+            assert sent.parent == machine._artifacts.store.root
+            assert sent.read_bytes() == b"hello"
         assert ctx.claude_steer_attachment_dirs == []
         assert len(native.inputs) == 2 and native.interrupts == 0
     finally:

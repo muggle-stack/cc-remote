@@ -94,6 +94,7 @@ from cc_remote.attachments import (
     MAX_TOTAL_ATTACHMENT_BYTES,
     decode_attachment,
     image_dimensions,
+    safe_attachment_name,
     validate_attachments,
 )
 from cc_remote.claude_paths import claude_config_dir
@@ -6896,6 +6897,10 @@ class WrapperMachine:
         self, ctx: SessionContext, sdk: SdkHandle,
     ) -> None:
         """Install the complete per-session Claude bridge on one SDK handle."""
+        from cc_remote.wrapper.artifact_inspection import UploadReader
+
+        sdk.artifact_uploads = UploadReader(
+            self.cfg.state_dir, claude_scope=lambda: self._artifacts.context_scope(ctx))
         self._reset_claude_task_lifecycle(ctx)
         if ctx.space == "code" and ctx.claude_agents is None:
             ctx.claude_agents = ClaudeAgentRegistry(
@@ -21891,8 +21896,8 @@ class WrapperMachine:
         try:
             image_paths: list[str] = []
             if files or images:
-                await self._artifacts.uploads(ctx, cmd.msg_id, files, images)
                 if ctx.space == "work":
+                    await self._artifacts.uploads(ctx, cmd.msg_id, files, images)
                     prompt, image_paths, temp_dir = (
                         self._stash_work_attachments(
                             prompt,
@@ -21905,13 +21910,8 @@ class WrapperMachine:
                     )
                     persistent_attachments = True
                 else:
-                    temp_dir = tempfile.mkdtemp(prefix="cc-remote-turn-")
-                    os.chmod(temp_dir, 0o700)
-                    if files:
-                        prompt = self._stash_files(
-                            prompt, files, temp_dir, ctx.engine)
-                    if images:
-                        image_paths = self._stash_images(images, temp_dir)
+                    prompt, image_paths, temp_dir = await self._stage_code_attachments(
+                        ctx, cmd.msg_id, prompt, files, images)
 
             # Multiple clients may steer concurrently. Serialize steer requests
             # per session, but do not take launch_lock: Stop must be able to send
@@ -42728,6 +42728,38 @@ class WrapperMachine:
                     task.cancel()
             await asyncio.gather(get_task, interrupt_task, return_exceptions=True)
 
+    async def _stage_code_attachments(self, ctx, msg_id, prompt, files, images):
+        """Use the session copy as the native reference, including after Stop.
+
+        Only the optional temporary fallback belongs to turn/steer cleanup.
+        Claude SDK images are embedded directly and need no path.
+        """
+        paths = await self._artifacts.uploads(ctx, msg_id, files, images, native=True)
+        count = len(files or [])
+        if paths:
+            if count:
+                prompt = self._with_file_paths(prompt, paths[:count], ctx.engine)
+            return prompt, paths[count:], None
+
+        # Keep the existing send path usable when the private copy budget is
+        # exhausted. Make the shorter lifetime visible to the sender.
+        await self._emit(ctx, Notice(
+            notice_id="temporary-attachments", severity="warning", category="runtime",
+            title="附件仅本轮可用",
+            message="未能保存会话附件。打断或本轮结束后，继续使用时请重新上传。",
+            thread_id=self._ctx_wire_sid(ctx),
+        ))
+        directory = tempfile.mkdtemp(prefix="cc-remote-turn-")
+        try:
+            os.chmod(directory, 0o700)
+            if files:
+                prompt = self._stash_files(prompt, files, directory, ctx.engine)
+            image_paths = self._stash_images(images, directory) if images else []
+            return prompt, image_paths, directory
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+
     def _stash_files(
         self,
         prompt: str,
@@ -42743,15 +42775,17 @@ class WrapperMachine:
         so codex gets an explicit 'read these files' block with bare paths."""
         paths = []
         for i, f in enumerate(files):
-            fn = f.get("filename") or f"file-{i}"
-            safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(fn))
-            safe = safe.strip(".") or f"file-{i}"
+            safe = safe_attachment_name(f.get("filename") or "", i)
             name = f"{i:02d}-{safe}"
             path = os.path.join(temp_dir, name)
             data = decode_attachment(f.get("data", ""))
             self._write_staged_attachment(path, name, data, dir_fd=dir_fd)
             paths.append(path)
             log.info("attachment stashed", index=i, bytes=len(data))
+        return self._with_file_paths(prompt, paths, engine)
+
+    @staticmethod
+    def _with_file_paths(prompt, paths, engine):
         if engine == "codex":
             block = CODEX_FILE_MARKER + "\n".join(paths)
         else:
@@ -42917,21 +42951,19 @@ class WrapperMachine:
         if CODEX_FILE_MARKER in prompt:
             return split_codex_file_prompt(prompt)
 
-        matches = list(re.finditer(
-            r"@(?P<path>(?:/\S*cc-remote-turn-[A-Za-z0-9_-]+|"
-            r"/\S*/cc-remote/work/chats/work-[0-9a-f]+/"
-            r"(?:workspace/)?uploads/[A-Za-z0-9._:@-]+)"
-            r"/\d{2}-(?P<name>[^\s]+))",
-            prompt,
-        ))
-        if matches:
-            suffix = prompt[matches[0].start():]
-            without_paths = re.sub(r"@/\S+", "", suffix)
-            if not without_paths.strip():
-                return (
-                    prompt[:matches[0].start()].rstrip(),
-                    [{"filename": match.group("name")} for match in matches],
-                )
+        attachment = re.compile(
+            r"@/(?:[^\r\n@]*/)?(?:cc-remote-(?:turn|steer)-[A-Za-z0-9_-]+/|"
+            r"session-artifacts/[0-9a-f]{64}-|"
+            r"cc-remote/work/chats/work-[0-9a-f]+/"
+            r"(?:workspace/)?uploads/[A-Za-z0-9._:@-]+/)"
+            r"(?:\d{2}-(?P<name>[A-Za-z0-9._-]+)|(?P<image>image-\d{2}\.(?:png|jpg|webp)))"
+        )
+        matches = list(attachment.finditer(prompt))
+        if matches and not attachment.sub("", prompt[matches[0].start():]).strip():
+            return (
+                prompt[:matches[0].start()].rstrip(),
+                [{"filename": m["name"] or m["image"]} for m in matches],
+            )
         return prompt, []
 
     @staticmethod
@@ -43149,16 +43181,9 @@ class WrapperMachine:
                     return
 
                 if files or images:
-                    await self._artifacts.uploads(ctx, ctx.active_msg_id or uuid4().hex, files, images)
-                    temp_dir = tempfile.mkdtemp(prefix="cc-remote-turn-")
-                    os.chmod(temp_dir, 0o700)
-                if files:
-                    assert temp_dir is not None
-                    prompt = self._stash_files(
-                        prompt, files, temp_dir, engine="claude")
+                    prompt, image_paths, temp_dir = await self._stage_code_attachments(
+                        ctx, ctx.active_msg_id or uuid4().hex, prompt, files, images)
                 if images:
-                    assert temp_dir is not None
-                    image_paths = self._stash_images(images, temp_dir)
                     image_block = " ".join(f"@{image_path}" for image_path in image_paths)
                     prompt = (prompt + "\n\n" if prompt else "") + image_block
 
@@ -44032,12 +44057,12 @@ class WrapperMachine:
                         await close_unsubmitted_turn()
                         return
 
-                    if files:
-                        await self._artifacts.uploads(ctx, ctx.active_msg_id or uuid4().hex, files, images)
                     stage_images = bool(images and (
                         is_codex or ctx.space == "work"))
                     staged_image_paths: list[str] = []
                     if ctx.space == "work" and (files or stage_images):
+                        if files:
+                            await self._artifacts.uploads(ctx, ctx.active_msg_id or uuid4().hex, files, images)
                         prompt, staged_image_paths, temp_dir = (
                             self._stash_work_attachments(
                                 prompt,
@@ -44049,16 +44074,10 @@ class WrapperMachine:
                             )
                         )
                         persistent_attachments = True
-                    else:
-                        if files or stage_images:
-                            temp_dir = tempfile.mkdtemp(prefix="cc-remote-turn-")
-                            os.chmod(temp_dir, 0o700)
-                            ctx.transient_turn_attachment_dir = temp_dir
-                        if files:
-                            prompt = self._stash_files(
-                                prompt, files, temp_dir, ctx.engine)
-                        if stage_images:
-                            staged_image_paths = self._stash_images(images, temp_dir)
+                    elif files or stage_images:
+                        prompt, staged_image_paths, temp_dir = await self._stage_code_attachments(
+                            ctx, ctx.active_msg_id or uuid4().hex, prompt, files, images)
+                        ctx.transient_turn_attachment_dir = temp_dir
                     if ctx.interrupt_event.is_set() or ctx.state == "interrupting":
                         await close_unsubmitted_turn()
                         return
@@ -44111,7 +44130,7 @@ class WrapperMachine:
                         # replays that row through receive_response().
                         self._start_claude_client_alias_probe(ctx)
                     if is_codex:
-                        # codex: images -> private temp dir -> localImage items; files already
+                        # codex: images -> private paths -> localImage items; files already
                         # referenced by path in the prompt text above.
                         img_paths = staged_image_paths
                         # Keep the final ownership check adjacent to turn/start. A

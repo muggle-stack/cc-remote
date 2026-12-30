@@ -19,7 +19,7 @@ from pathlib import Path
 from contextlib import contextmanager
 from urllib.parse import unquote, urlsplit
 
-from cc_remote.attachments import MAX_IMAGE_PIXELS, decode_attachment, validate_attachments
+from cc_remote.attachments import MAX_IMAGE_PIXELS, decode_attachment, safe_attachment_name, validate_attachments
 from cc_remote.media_upload import media_storage_name
 
 
@@ -36,10 +36,10 @@ class ArtifactStorageFull(OSError):
     """An optional durable copy would exceed its storage budget."""
 
 
-def _upload_copy_name(name: str, digest: str) -> str:
+def _upload_copy_name(name: str, prefix: str) -> str:
     """Fit one filesystem component, keeping the extension used by previews."""
     safe = re.sub(r"[^\w. -]", "_", Path(name).name).strip(". ") or "attachment"
-    budget = 255 - len(digest) - 1  # SHA-256 hex plus the separating dash.
+    budget = 255 - len(prefix) - 1
     if len(safe.encode("utf-8")) > budget:
         suffix = Path(safe).suffix
         if len(suffix.encode("utf-8")) >= budget:
@@ -48,7 +48,7 @@ def _upload_copy_name(name: str, digest: str) -> str:
         stem_budget = budget - len(suffix.encode("utf-8"))
         stem = stem.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
         safe = (stem.rstrip(". ") or "_") + suffix
-    return f"{digest}-{safe}"
+    return f"{prefix}-{safe}"
 
 
 def image_thumbnail(data: bytes) -> bytes:
@@ -273,6 +273,10 @@ class SessionArtifactStore:
                     turn_id TEXT, image_id TEXT, UNIQUE(scope, identity), UNIQUE(scope, id)
                 );
                 CREATE TABLE IF NOT EXISTS scope_aliases (old TEXT PRIMARY KEY, current TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_uploads (
+                    id TEXT PRIMARY KEY, digest BLOB NOT NULL, codex_key TEXT
+                );
+                CREATE INDEX IF NOT EXISTS upload_by_id ON artifacts(id) WHERE source='upload';
                 CREATE INDEX IF NOT EXISTS artifact_page ON artifacts(scope, created_at DESC, seq DESC);
                 CREATE TABLE IF NOT EXISTS media_uploads (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, filename TEXT NOT NULL,
@@ -375,7 +379,7 @@ class SessionArtifactStore:
         if shutil.disk_usage(self.root).free - sum(new_files.values()) - reserved_bytes < MIN_FREE_UPLOAD_BYTES:
             raise ArtifactStorageFull("attachment disk reserve")
 
-    def uploads(self, scope, msg_id, files=None, images=None):
+    def uploads(self, scope, msg_id, files=None, images=None, *, native=False, codex_key=None):
         if validate_attachments(images, files):
             raise ValueError("invalid artifact upload")
         items = [(f.get("filename") or "attachment", f["data"]) for f in files or []]
@@ -395,8 +399,14 @@ class SessionArtifactStore:
                 data = decode_attachment(encoded)
                 previous = db.execute("SELECT path FROM artifacts WHERE scope=? AND identity=?",
                                       (scope, identity)).fetchone()
-                digest = hashlib.sha256(f"{scope}\0{identity}".encode()).hexdigest()
-                path = Path(previous[0]) if previous else self.root / _upload_copy_name(name, digest)
+                prefix = hashlib.sha256(f"{scope}\0{identity}".encode()).hexdigest()
+                staged = name
+                if native and i < len(files or []):
+                    # Keep the index outside the truncatable name. The catalog
+                    # still holds the original, including non-ASCII characters.
+                    prefix += f"-{i:02d}"
+                    staged = safe_attachment_name(name, i)
+                path = Path(previous[0]) if previous else self.root / _upload_copy_name(staged, prefix)
                 if path.parent != self.root:
                     raise OSError("unsafe artifact upload path")
                 try:
@@ -418,14 +428,21 @@ class SessionArtifactStore:
             try:
                 for identity, name, path, data in pending:
                     if path in new_files:
-                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o400 if native else 0o600)
                         created.append(path)
                         with os.fdopen(fd, "wb") as out:
                             out.write(data)
                             out.flush()
                             os.fsync(out.fileno())
                     self._add(db, scope, identity, name, str(path), "upload", turn_id=msg_id)
+                    if native:
+                        # The row ID (and therefore the filename) survives tmp → native rekey.
+                        db.execute("""INSERT OR REPLACE INTO native_uploads (id,digest,codex_key)
+                            SELECT id,?,? FROM artifacts WHERE scope=? AND identity=? AND source='upload'""",
+                            (hashlib.sha256(data).digest(), codex_key, scope, identity))
                 db.commit()
+                return [str(path) for _, _, path, _ in pending]
             except BaseException:
                 for path in created:
                     path.unlink(missing_ok=True)
@@ -533,6 +550,7 @@ class SessionArtifactStore:
                     path = Path(row[0])
                     if path.parent == self.root:
                         path.unlink(missing_ok=True)
+                db.execute("DELETE FROM native_uploads WHERE id IN (SELECT id FROM artifacts WHERE scope=?)", (scope,))
                 db.execute("DELETE FROM artifacts WHERE scope=?", (scope,))
 
     def move(self, old_scope, new_scope):

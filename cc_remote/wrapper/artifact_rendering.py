@@ -253,9 +253,10 @@ async def render_document(
 
 
 async def render_static_page(
-    data: bytes, page_number: int, *, assets: WorkspaceAssets,
+    data: bytes, page_number: int, *, assets: WorkspaceAssets | None,
 ) -> tuple[bytes, int]:
-    async with _browser_page(assets.url, source=data, assets=assets) as page:
+    url = assets.url if assets else _ORIGIN + "/upload.html"
+    async with _browser_page(url, source=data, assets=assets) as page:
         body = page.frame_locator("iframe").locator("body")
         count = await body.evaluate("""async (_, pageNumber) => {
           await document.fonts.ready;

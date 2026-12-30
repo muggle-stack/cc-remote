@@ -27,12 +27,16 @@ CODEX_FILE_MARKER = _CODEX_FILE_LABEL + "\n"
 _ATTACHMENT_PREVIEW_MARKER = re.compile(
     re.escape(_MEDIA_PROMPT_LABEL) + r"(?=\s+[0-9a-f]{1,32}(?:\s|,|$)|\s*$)"
     + "|" + re.escape(_CODEX_FILE_LABEL)
-    + r"(?=\s+/(?:[^\r\n]*/)?(?:cc-remote-turn-|cc-remote/work/chats/work-))"
+    + r"(?=\s+/(?:[^\r\n]*/)?(?:cc-remote-turn-|cc-remote/work/chats/work-|session-artifacts/))"
 )
 _STAGED_FILE = re.compile(
     r"(?P<directory>/(?:[^\r\n]*/)?(?:cc-remote-turn-[A-Za-z0-9_-]+|"
     r"cc-remote/work/chats/work-[0-9a-f]+/(?:workspace/)?uploads/[A-Za-z0-9._:@-]+))"
     rf"/(?P<index>[0-9]{{2}})-(?P<name>[A-Za-z0-9._-]{{1,{MAX_FILENAME_BYTES}}})"
+)
+_SESSION_FILE = re.compile(
+    r"(?P<directory>/(?:[^\r\n]*/)?session-artifacts)/[0-9a-f]{64}-"
+    rf"(?P<index>[0-9]{{2}})-(?P<name>[A-Za-z0-9._-]{{1,{MAX_FILENAME_BYTES}}})"
 )
 MEDIA_ID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$", min_length=32, max_length=32)]
 UPLOAD_OWNER = Annotated[str, StringConstraints(pattern=r"^owner-[0-9a-f]{32}$", min_length=38, max_length=38)]
@@ -67,7 +71,7 @@ def split_codex_file_prompt(prompt: str) -> tuple[str, list[dict[str, str]]]:
     files = []
     directory = None
     for index, path in enumerate(paths):
-        match = _STAGED_FILE.fullmatch(path)
+        match = _SESSION_FILE.fullmatch(path) or _STAGED_FILE.fullmatch(path)
         if not match or int(match["index"]) != index:
             return prompt, []
         if directory is not None and directory != match["directory"]:

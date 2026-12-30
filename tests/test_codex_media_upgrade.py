@@ -46,19 +46,27 @@ def test_media_instructions_stay_out_of_native_previews_and_notification_titles(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caption", ["看一下文件", ""])
 @pytest.mark.parametrize("with_video", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
 async def test_codex_recovers_staged_files_in_live_and_history_messages(
-    tmp_path, monkeypatch, caption, with_video,
+    tmp_path, monkeypatch, caption, with_video, persistent,
 ):
     machine, _ = _mk_machine()
     ctx = _mk_ctx("native", "native")
     ctx.engine = "codex"
-    directory = tmp_path / "cc-remote-turn-abcd"
-    directory.mkdir()
     names = ["notes.txt", "data.csv"]
-    raw = machine._stash_files(caption, [
-        {"filename": name, "data": "YWJj"} for name in names
-    ], str(directory), "codex")
-    shutil.rmtree(directory)  # History must not need the original files on disk.
+    files = [{"filename": name, "data": "YWJj"} for name in names]
+    if persistent:
+        raw, _, directory = await machine._stage_code_attachments(ctx, "msg", caption, files, None)
+        assert directory is None
+        machine._artifacts.store.drop_session(machine.cfg.machine_id, "codex", ctx.key)
+        marker = "session-artifacts/"
+    else:
+        directory = tmp_path / "cc-remote-turn-abcd"
+        directory.mkdir()
+        raw = machine._stash_files(caption, files, str(directory), "codex")
+        shutil.rmtree(directory)
+        marker = "cc-remote-turn-"
+    # History must not need the original files on disk.
     expected = [{"filename": name} for name in names]
     identifier = "a" * 32
     video = {"filename": "recording.mp4", "media_type": "video/mp4", "media_id": identifier}
@@ -80,7 +88,7 @@ async def test_codex_recovers_staged_files_in_live_and_history_messages(
         assert history.turns[0].prompt == caption and history.turns[0].files == expected
         assert history.events[0]["prompt"] == caption and history.events[0]["files"] == expected
     assert await machine._live_codex_user_fields(ctx, raw) == {"prompt": caption, "files": expected}
-    clipped = raw[:raw.index("cc-remote-turn-abcd") + len("cc-remote-turn-")]
+    clipped = raw[:raw.index(marker) + len(marker)]
     for preview in (raw, " ".join(raw.split()), clipped):
         assert codex_thread_catalog_row({"id": "native", "preview": preview})["first_prompt"] == (caption or None)
         assert WrapperMachine._clean_notification_title(preview) == (caption or None)
