@@ -16,10 +16,14 @@ from cc_remote.session_messages import (
     envelope, parse_message, reference, receipt_status, rpc, split_reference,
 )
 from cc_remote.wrapper.session_messages import MessageStore, SessionMessages
-from cc_remote.wrapper.codex_stream import codex_live_user_message
+from cc_remote.wrapper.codex_history import CodexOfficialHistory
+from cc_remote.wrapper.codex_stream import (
+    CodexStreamTranslator, codex_live_user_message, codex_translate_history,
+)
 from cc_remote.wrapper.codex_external import visible_codex_user_message
 from cc_remote.wrapper.history_store import materialize_history_turns
 from cc_remote.wrapper.stream import translate_history
+from tests.test_codex_history import _agent, _turn, _user
 from tests.test_multisession import _mk_ctx, _mk_machine
 from tests.test_codex_spontaneous_stream import _notification
 
@@ -64,6 +68,118 @@ def test_unified_outgoing_receipts_are_honest_in_summary(status, expected):
         ToolResult(tool_use_id="call", content=content, is_error=status == "rejected")]
     turn = materialize_history_turns([e.model_dump(mode="json") for e in events])[0]
     assert turn["sessionMessages"] == [{"itemId": "call", "threadId": TARGET, "status": expected}]
+
+
+@pytest.mark.parametrize("is_error,status,content,expected", [
+    (True, None, "unavailable", "failed"),
+    (False, "cancelled", "", "failed"),
+    (True, "failed", '{"status":"accepted"}', "failed"),
+    (False, "succeeded", "unavailable", "sending"),
+])
+def test_unified_receipt_requires_explicit_evidence_of_failure(is_error, status, content, expected):
+    events = [UserMsg(msg_id="input", prompt="send"), ToolUse(
+        message_id="reply", tool_use_id="call", tool="mcp__cc_remote_messages__send_message",
+        input={"session_ref": TARGET, "request_id": "r", "message": "hi"}),
+        ToolResult(tool_use_id="call", content=content, is_error=is_error, status=status)]
+    turn = materialize_history_turns([e.model_dump(mode="json") for e in events])[0]
+    assert turn["sessionMessages"] == [{"itemId": "call", "threadId": TARGET, "status": expected}]
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("Completed", "queued"), ("Failed", "failed"), ("Canceled", "failed"),
+    ("inProgress", "sending"),
+])
+def test_codex_nested_receipt_normalizes_rollout_status(tmp_path, status, expected):
+    item = {"type": "McpToolCall", "id": "call", "server": "cc_remote_messages",
+            "tool": "send_message", "status": status,
+            "arguments": {"session_ref": TARGET, "message": "hi", "request_id": "r"}}
+    if status == "Completed":
+        item["result"] = {"content": [{"type": "text", "text": '{"status":"queued"}'}]}
+    elif status == "Failed":
+        item["error"] = {"message": "unavailable"}
+    path = tmp_path / "rollout.jsonl"
+    records = [{"type": "task_started", "turn_id": "task"},
+               {"type": "user_message", "message": "check"},
+               {"type": "item_completed", "turn_id": "task", "item": item}]
+    path.write_text("".join(json.dumps({"type": "event_msg", "payload": p}) + "\n" for p in records))
+    history, _ = codex_translate_history(str(path), 65536)
+    results = [e for e in history if isinstance(e, ToolResult)]
+    assert [e.is_error for e in results] == ([] if expected == "sending" else [expected == "failed"])
+    turn = materialize_history_turns([e.model_dump(mode="json") for e in history])[0]
+    assert turn["sessionMessages"] == [{"itemId": "call", "threadId": TARGET, "status": expected}]
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("queued", "queued"), ("accepted", "sent"), ("rejected", "failed"), ("unknown", "sending"),
+    ("tool-error", "failed"),
+])
+def test_codex_message_receipts_match_live_official_history_and_rollout(tmp_path, status, expected):
+    body = json.dumps({"request_id": "r", "session_ref": SOURCE, "message_id": "msg", "status": status})
+    if status == "tool-error":
+        body = "unavailable"
+    result = {"content": [{"type": "text", "text": body}], "isError": status in {"rejected", "tool-error"},
+              "_meta": {"opaque": "not-for-display"}}
+    item = {"type": "mcpToolCall", "id": "send-1", "server": "cc_remote_messages",
+            "tool": "send_message", "arguments": {"session_ref": SOURCE, "message": "hello", "request_id": "r"},
+            "status": "completed", "result": result}
+    receipt = [{"itemId": "send-1", "threadId": SOURCE, "status": expected}]
+    translator = CodexStreamTranslator(65536)
+    events = translator.feed(_notification("item/completed", "task", item=item))
+    output = next(e for e in events if isinstance(e, ToolResult))
+    assert output.content == body
+    assert output.is_error is result["isError"]
+    assert receipt_status(output.content) == ("sending" if status == "tool-error" else expected)
+
+    async def rpc(method, params, *_):
+        return {"data": [_turn("task", [_user("u", "check"), item, _agent("a", "done")])], "nextCursor": None}
+
+    page = asyncio.run(CodexOfficialHistory(65536, rpc=rpc).summary_page("sender", before=None, limit=4))
+    assert page.turns[0]["sessionMessages"] == receipt
+
+    # Nested exec calls persist a completed MCP item without a matching
+    # function_call_output. Older rollouts may also contain a legacy end.
+    modern = {"type": "item_completed", "turn_id": "task", "item": {**item, "type": "McpToolCall"}}
+    legacy = {"type": "mcp_tool_call_end", "call_id": item["id"], "invocation": item,
+              "result": {"Ok": result}}
+    path = tmp_path / "rollout.jsonl"
+    for calls in ([modern], [legacy], [modern, legacy]):
+        records = [{"type": "task_started", "turn_id": "task"},
+                   {"type": "user_message", "message": "check"}, *calls,
+                   {"type": "task_complete", "turn_id": "task"}]
+        path.write_text("".join(json.dumps({"type": "event_msg", "payload": p}) + "\n" for p in records))
+        history, _ = codex_translate_history(str(path), 65536)
+        assert [e.content for e in history if isinstance(e, ToolResult)] == [body]
+        assert materialize_history_turns([e.model_dump(mode="json") for e in history])[0]["sessionMessages"] == receipt
+
+    # Earlier Codex builds persist an MCP function call and serialized result instead.
+    rows = [
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "check"}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": item["id"],
+            "name": "mcp__cc_remote_messages__send_message", "arguments": json.dumps(item["arguments"])}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": item["id"],
+            "output": json.dumps(result)}},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    history, _ = codex_translate_history(str(path), 65536)
+    assert [e.content for e in history if isinstance(e, ToolResult)] == [body]
+    assert materialize_history_turns([e.model_dump(mode="json") for e in history])[0]["sessionMessages"] == receipt
+
+
+def test_codex_receipts_only_unwrap_one_public_message_tool_text():
+    text = {"type": "text", "text": '{"status":"accepted"}'}
+    translator = CodexStreamTranslator(65536)
+
+    def output(server, tool, parts):
+        item = {"type": "mcpToolCall", "id": "message", "server": server, "tool": tool,
+                "status": "completed", "result": {"content": parts, "_meta": {"secret": "private"}}}
+        return translator._tool_result(item).content
+
+    assert output("cc_remote_messages", "message_status", [text]) == text["text"]
+    for content in (output("other", "send_message", [text]),
+                    output("cc_remote_messages", "list_sessions", [text]),
+                    output("cc_remote_messages", "send_message", [text, text])):
+        assert "private" not in content
+        assert receipt_status(content) == "sending"
 
 
 def test_store_survives_restart_conflicts_and_caller_isolation(tmp_path):

@@ -1,4 +1,5 @@
 import {
+  blockIdentity,
   UNKNOWN_TERMINAL_ERROR,
   type Block,
   type ProcessBlock,
@@ -313,6 +314,9 @@ function mergeBlocks(
           : undefined;
         const returnMetadata = returnSource && compactReturnReceipt(returnSource);
         const sourceOrder = existing.sourceOrder ?? block.sourceOrder;
+        // processBlockMatches also pairs compactions by occurrence while
+        // their live status still has a temporary ID. Keep the paired slot.
+        const pairedOrder = existing.item_id !== block.item_id ? existing.liveOrder : undefined;
         const historyLifecycle = {
           done: existing.done, phase: existing.phase, status: existing.status,
           title: existing.title, progress: existing.progress,
@@ -323,6 +327,7 @@ function mergeBlocks(
           ? existing.plan : block.plan ?? existing.plan;
         if (!keepHistoryPayload) Object.assign(existing, block);
         if (sourceOrder != null) existing.sourceOrder = sourceOrder;
+        if (pairedOrder != null) existing.liveOrder = pairedOrder;
         if (returnMetadata) Object.assign(existing, returnMetadata);
         if (plan) existing.plan = plan.map((entry) => ({ ...entry }));
         // A completed transcript is authoritative over stale cache/live state.
@@ -673,14 +678,6 @@ export function reconcileCodexFinals(source: Turn, observed: Turn): Turn {
   if (observed.blocks.every(keep) && (observed.liveSpillBlocks?.every(keep) ?? true)
       && (observed.detailProjection?.blocks.every(keep) ?? true)) return observed;
   return retainOwnedTurnBlocks(observed, keep);
-}
-
-function blockIdentity(block: Block): string {
-  return block.kind === "text"
-    ? `text:${block.message_id}`
-    : block.kind === "tool"
-      ? `tool:${block.tool_use_id}`
-      : `process:${block.item_id}`;
 }
 
 function isSettledReplayTool(block: Block): block is ToolBlock {

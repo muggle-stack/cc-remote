@@ -53,6 +53,20 @@ const sendTool: ToolBlock = { kind: "tool", message_id: "m", tool_use_id: "send-
   tool: "mcp__cc_remote_messages__send_message", done: false,
   input: { session_ref: "ccr:claude:nyx@claude", message: "Line one\nLine two", request_id: "r" } };
 assert.equal(sessionMessageForTool(sendTool)?.message, "Line one\nLine two");
+const oldCodexReceipt = (overrides = {}) => "{content: {type: text, text: " + JSON.stringify({
+  request_id: "r", session_ref: sendTool.input.session_ref, message_id: "message-one", status: "queued", ...overrides,
+}) + "}}";
+const codexStatus = (content: string) => sessionMessageForTool({
+  ...sendTool, tool: "send_message", server: "cc_remote_messages", done: true,
+  result: { content, is_error: false },
+})?.status;
+assert.equal(codexStatus(oldCodexReceipt()), "queued");
+assert.equal(codexStatus(oldCodexReceipt({ status: "accepted" })), "sent");
+assert.equal(codexStatus(oldCodexReceipt({ status: "rejected" })), "failed");
+for (const invalid of [
+  oldCodexReceipt({ request_id: "other" }), oldCodexReceipt({ session_ref: "ccr:claude:other" }),
+  oldCodexReceipt({ message_id: null }), oldCodexReceipt().slice(0, -2), "log " + oldCodexReceipt(),
+]) assert.equal(codexStatus(invalid), "sending");
 assert.equal(sessionMessageForTool({ ...sendTool,
   input: { ...sendTool.input, session_ref: "ccr:antigravity:gemini-session" },
 })?.threadId, "ccr:antigravity:gemini-session");

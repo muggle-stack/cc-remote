@@ -141,6 +141,7 @@ import {
   type ViewportReading,
 } from "../src/use-mobile-viewport.ts";
 import type {
+  Engine,
   EngineCapabilities,
   History,
   PreviewAsset,
@@ -17983,6 +17984,220 @@ function setPageHidden(hidden: boolean): void {
 function heartbeatFrames(socket: FakeWebSocket): Array<{ n: number }> {
   return socket.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === "ping");
 }
+
+// On phone wake, switch_session may publish live settings before Hello reaches
+// this ring. The newer sequence cannot acknowledge work the tab never received.
+function assertReconnectKeepsMissedSteps(engine: Engine): void {
+  const sid = engine + "-phone-wake";
+  const seen: ServerEvent[] = [];
+  const client = new RelayWs({ onEvent: event => seen.push(event), onConnState() {} });
+  client.seedReplayState({ [sid]: 4 }, { [sid]: "g" });
+  client.setSurface(engine, "code");
+  client.setFocusedSid(sid, engine, "code");
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    const model = { type: "model", sid, seq: 8, model: "current" };
+    const last = { type: "delta", sid, seq: 7, message_id: "m", text: "end" };
+    socket.receive(model);
+    socket.receive({ type: "state", sid, seq: 9, state: "idle" });
+    // A retried create or switch can resend its original sequenced snapshot.
+    socket.receive({ type: "snapshot", sid, seq: 1, generation: "g", state: "running", tail_text: "" });
+    socket.receive({ type: "delta", sid: "other", seq: 80, message_id: "n", text: "live" });
+    assert.equal(client.lastSeqFor("other"), 80);
+    assert.equal(client.lastSeqFor(sid), 4, "do not persist a cursor beyond the missing suffix");
+    socket.receive({ type: "replay_start", sid, generation: "g", from_seq: 5, to_seq: 8, truncated: false });
+    socket.receive({ type: "tool_use", sid, seq: 5, tool: "Bash", tool_use_id: "t", input: {} });
+    // Once replay starts, only its end can release the queued live state.
+    socket.receive({ type: "snapshot", sid, generation: "g", state: "running", tail_text: "" });
+    assert.equal(client.lastSeqFor(sid), 5);
+    socket.receive({ type: "delta", sid, seq: 6, message_id: "m", text: "begin" });
+    socket.receive(last);
+    socket.receive(model);
+    socket.receive({ type: "replay_end", sid, to_seq: 8, truncated: false });
+    socket.receive(last);
+    socket.receive({ type: "state", sid, seq: 9, state: "idle" });
+    assert.deepEqual(seen.filter(e => e.sid === sid).map(e => e.type),
+      ["replay_start", "tool_use", "snapshot", "delta", "delta", "model", "replay_end", "state"]);
+    assert.equal(client.lastSeqFor(sid), 9);
+    socket.receive({ type: "model", sid, seq: 15, model: "changed" });
+    assert.equal(client.lastSeqFor(sid), 15, "normal live traffic can skip other clients' private frames");
+  } finally { client.stop(); }
+}
+
+function assertInterruptedCatchup(): void {
+  const sid = "resuming";
+  const seen: number[] = [];
+  const client = new RelayWs({
+    onEvent(event) { if (event.seq != null) seen.push(event.seq); }, onConnState() {},
+  });
+  client.seedReplayState({ [sid]: 10 }, { [sid]: "g" });
+  try {
+    client.start();
+    const first = FakeWebSocket.instances.at(-1)!;
+    first.onopen?.();
+    const model = { type: "model", sid, seq: 14, model: "opus" };
+    const replay = { type: "replay_start", sid, generation: "g", from_seq: 11, to_seq: 14, truncated: false };
+    first.receive(model);
+    first.receive(replay);
+    first.receive({ type: "delta", sid, seq: 11, text: "one", message_id: "m" });
+    first.onclose?.({ code: 1006 });
+    const next = FakeWebSocket.instances.at(-1)!;
+    assert.notEqual(first, next);
+    next.onopen?.();
+    assert.equal(JSON.parse(next.sent[0]).cursors[sid], 11);
+    first.receive({ type: "replay_end", sid, to_seq: 14, truncated: false });
+    next.receive(model);
+    next.receive({ ...replay, from_seq: 12 });
+    // Seq 12 is private to another client. The wrapper's replay is authoritative.
+    next.receive({ type: "delta", sid, seq: 13, text: "two", message_id: "m" });
+    next.receive(model);
+    next.receive({ type: "replay_end", sid, to_seq: 14, truncated: false });
+    assert.deepEqual(seen, [11, 13, 14]);
+  } finally { client.stop(); }
+}
+assertInterruptedCatchup();
+
+function assertRebuildRetainsReplayBoundary(engine: Engine): void {
+  const sid = engine + "-rebuild";
+  const seen: (number | string)[] = [];
+  const client = new RelayWs({
+    onEvent(e) { seen.push(e.seq ?? e.type); }, onConnState() {},
+  });
+  client.seedReplayState({ [sid]: 50 }, { [sid]: "old" });
+  client.setSurface(engine, "code");
+  client.setFocusedSid(sid, engine, "code");
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    const delta = (seq: number) => socket.receive({ type: "delta", sid, seq, message_id: "m", text: "x" });
+    delta(52); // Buffered before we knew the old sequence was obsolete.
+    socket.receive({ type: "replay_start", sid, generation: "new", rebuild: true,
+      from_seq: 1, to_seq: 3, truncated: false });
+    delta(1);
+    socket.receive({ type: "turn_end", sid, seq: 4, turn_id: "u",
+      result: { subtype: "success", is_error: false, duration_ms: 1 } });
+    assert.equal(client.lastSeqFor(sid), 1);
+    // A snapshot in the ring is itself a replay item, not a boundary.
+    socket.receive({ type: "snapshot", sid, seq: 2, generation: "new", state: "running", tail_text: "" });
+    assert.equal(client.lastSeqFor(sid), 2);
+    delta(3);
+    socket.receive({ type: "replay_end", sid, to_seq: 3, truncated: false });
+    assert.deepEqual(seen, ["replay_start", 1, 2, 3, "replay_end", 4]);
+    assert.equal(client.lastSeqFor(sid), 4);
+  } finally { client.stop(); }
+}
+for (const engine of ["claude", "codex", "dsh", "antigravity"] as const) {
+  assertReconnectKeepsMissedSteps(engine);
+  assertRebuildRetainsReplayBoundary(engine);
+}
+
+function assertRekeyDuringCatchup(): void {
+  const seen: number[] = [];
+  const client = new RelayWs({
+    onEvent(e) { if (e.seq != null) seen.push(e.seq); }, onConnState() {},
+  });
+  client.seedReplayState({ tmp: 5, real: 5 }, { tmp: "g", real: "g" });
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    const delta = (sid: string, seq: number) =>
+      socket.receive({ type: "delta", sid, seq, message_id: "m", text: "x" });
+    delta("real", 9);
+    socket.receive({ type: "replay_start", sid: "tmp", generation: "g",
+      from_seq: 6, to_seq: 7, truncated: false });
+    delta("tmp", 8);
+    socket.receive({ type: "session_rekey", sid: "real", old_key: "tmp", session_id: "real", cwd: "/" });
+    delta("real", 7); // The sixth event was private to a different client.
+    socket.receive({ type: "replay_end", sid: "real", to_seq: 7, truncated: false });
+    assert.deepEqual(seen, [7, 8, 9]);
+    assert.equal(client.lastSeqFor("real"), 9);
+  } finally { client.stop(); }
+}
+assertRekeyDuringCatchup();
+
+function assertCatchupBackpressure(): void {
+  const client = new RelayWs({ onEvent() {}, onConnState() {} });
+  client.seedReplayState({ first: 2, second: 5 }, { first: "g", second: "g" });
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    // No individual session exceeds the limit. All early frames together do.
+    for (let i = 0; i < 257; i++) {
+      socket.receive({ type: "delta", sid: i % 2 ? "first" : "second", seq: 10 + i,
+        message_id: "overflow", text: "x" });
+    }
+    assert.equal(socket.readyState, 3);
+    const retry = FakeWebSocket.instances.at(-1)!;
+    retry.onopen?.();
+    assert.deepEqual(JSON.parse(retry.sent[0]).cursors, { first: 2, second: 5 });
+  } finally { client.stop(); }
+}
+assertCatchupBackpressure();
+
+function assertCatchupBoundaries(): void {
+  const seen: string[] = [];
+  const client = new RelayWs({
+    onEvent(e) { if (e.type === "model") seen.push(e.model); }, onConnState() {},
+  });
+  const sids = ["tmp", "cold", "restarted", "private-dsh", "btw-private", "inactive", "stalled"];
+  client.seedReplayState({ ...Object.fromEntries(sids.map(sid => [sid, 4])), fresh: 0 },
+    Object.fromEntries(sids.map(sid => [sid, "g"])));
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  try {
+    client.start();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.onopen?.();
+    const model = (sid: string, seq: number) => socket.receive({ type: "model", sid, seq, model: sid });
+    // A cold cache with no committed sequence doesn't request a replay.
+    assert.equal(JSON.parse(socket.sent[0]).cursors.fresh, undefined);
+    model("fresh", 2);
+    assert.equal(client.lastSeqFor("fresh"), 2);
+    socket.receive({ type: "btw_sync", generation: "g", revision: 1, sessions: [
+      { btw_sid: "private-dsh", parent_sid: "parent", engine: "dsh", created_at: 1 },
+      { btw_sid: "btw-private", parent_sid: "parent", engine: "claude", created_at: 1 },
+    ] });
+    model("private-dsh", 8);
+    model("btw-private", 8);
+    model("tmp", 8);
+    socket.receive({ type: "session_rekey", sid: "real", old_key: "tmp", session_id: "real", cwd: "/" });
+    socket.receive({ type: "replay_start", sid: "real", generation: "g", from_seq: 5, to_seq: 7, truncated: false });
+    socket.receive({ type: "replay_end", sid: "real", to_seq: 7, truncated: false });
+    assert.equal(client.lastSeqFor("real"), 8);
+    socket.receive({ type: "snapshot", sid: "cold", generation: "g", state: "idle", tail_text: "" });
+    model("cold", 8);
+    model("restarted", 8);
+    socket.receive({ type: "replay_start", sid: "restarted", generation: "g2",
+      from_seq: 1, to_seq: 1, truncated: false, rebuild: true });
+    model("restarted", 1);
+    socket.receive({ type: "replay_end", sid: "restarted", to_seq: 1, truncated: false });
+    assert.equal(client.lastSeqFor("restarted"), 1);
+    assert.deepEqual(seen, ["fresh", "private-dsh", "btw-private", "tmp", "cold", "restarted"]);
+    // A quiet nonresident session shouldn't leave a permanent catch-up guard.
+    const heartbeat = () => {
+      socket.receive({ type: "pong", n: 1 });
+      mock.timers.tick(20_000);
+    };
+    heartbeat(); heartbeat(); heartbeat();
+    model("inactive", 8);
+    assert.equal(client.lastSeqFor("inactive"), 8);
+    client.sendHello();
+    model("stalled", 8);
+    heartbeat(); heartbeat(); heartbeat();
+    assert.equal(socket.readyState, 3, "a missing replay must not block the session indefinitely");
+    const retry = FakeWebSocket.instances.at(-1)!;
+    retry.onopen?.();
+    assert.equal(JSON.parse(retry.sent[0]).cursors.stalled, 4);
+  } finally {
+    client.stop();
+    mock.timers.reset();
+  }
+}
+assertCatchupBoundaries();
 
 function assertForegroundKeepsLiveSocket(): void {
   const states: string[] = [];

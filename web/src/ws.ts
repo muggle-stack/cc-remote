@@ -33,6 +33,7 @@ import {
 import { probeSession, shouldReconnectAfterSessionProbe } from "./session-auth.ts";
 import { uuid } from "./util.ts";
 import { RecoverableReadCoordinator } from "./recoverable-read.ts";
+import { ReplayCatchup } from "./replay-catchup.ts";
 import { engineSetupProblem } from "./problem-presentation.ts";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "disconnected";
@@ -207,6 +208,7 @@ export class RelayWs {
   // reducer repeats this guard because cached control may hydrate independently.
   private controlBySession: Record<string, SessionControl> = {};
   private rebuildingSessions = new Set<string>();
+  private readonly catchup = new ReplayCatchup();
   private replayOrder: string[] = [];
   private engineBySession: Record<string, Engine> = {};
   private spaceBySession: Record<string, Space> = {};
@@ -310,6 +312,7 @@ export class RelayWs {
     // queued open/message/close callbacks synchronously while an App effect is
     // replacing this RelayWs instance.
     this.connectionGeneration += 1;
+    this.catchup.reset();
     this.ws = null;
     ws?.close();
   }
@@ -338,6 +341,8 @@ export class RelayWs {
       if (ws?.readyState !== WebSocket.OPEN || this.socketProbeTimer !== null) return;
       if (!document.hidden && Date.now() - this.lastRecvAt > HEARTBEAT_IDLE_LIMIT_MS) {
         this.probeOpenSocket(ws);
+      } else if (!document.hidden && this.catchup.stalledBefore(Date.now() - HEARTBEAT_IDLE_LIMIT_MS)) {
+        this.handleSocketClose(ws);
       } else {
         this.sendHeartbeat();
       }
@@ -434,6 +439,7 @@ export class RelayWs {
       delete this.spaceBySession[expired];
       delete this.historyHeadBySession[expired];
       this.rebuildingSessions.delete(expired);
+      this.catchup.forget(expired);
     }
   }
 
@@ -1898,6 +1904,7 @@ export class RelayWs {
     // Hello must remain the first frame on a fresh relay socket. Once it binds
     // client_id, replay every still-unacknowledged command in insertion order.
     const replay = this.boundedReplayState();
+    this.catchup.reset(replay.cursors);
     this.sendUntracked({
       v: PROTOCOL_VERSION, type: "hello", role: "client", client_id: this.clientId,
       machine_id: this.machineId, cursors: replay.cursors, ts: nowTs(),
@@ -2011,6 +2018,15 @@ export class RelayWs {
         // A real frame proves that this bundle and the relay agree. Clear the
         // one-shot mismatch guard so a future deployment may refresh once too.
         clearProtocolReloadMarker();
+        this.catchup.receive(decoded, e.data.length, this.lastSeqBySession, deliver);
+        if (this.catchup.overLimit) this.handleSocketClose(ws);
+      } catch (err) {
+        console.warn("dropping malformed frame", err);
+      }
+    };
+    const deliver = (decoded: ServerEvent) => {
+      if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
+      try {
         const msg = this.filterControl(decoded);
         if (!msg) return;
         if (msg.type === "error" && isUpdateMaintenance(msg)) {
@@ -2035,10 +2051,12 @@ export class RelayWs {
         if (msg.type === "btw_sync") {
           this.knownBtwSids.clear();
           for (const session of msg.sessions) {
+            this.catchup.forget(session.btw_sid);
             this.knownBtwSids.add(session.btw_sid);
             this.engineBySession[session.btw_sid] = session.engine;
           }
         } else if (msg.type === "btw_opened") {
+          this.catchup.forget(msg.btw_sid);
           this.knownBtwSids.add(msg.btw_sid);
           this.engineBySession[msg.btw_sid] = msg.engine;
         } else if (msg.type === "btw_closed") {
@@ -2328,6 +2346,7 @@ export class RelayWs {
               this.ownershipBySession[session_id] = ownership;
               delete this.ownershipBySession[old_key];
             }
+            this.catchup.rekey(old_key, session_id);
             this.outbox.rekeySession(old_key, session_id);
             this.queryAcceptance.rekeySession(old_key, session_id);
             this.replayOrder = this.replayOrder.filter((sid) => sid !== old_key);
@@ -2418,6 +2437,7 @@ export class RelayWs {
 
   private handleSocketClose(ws: WebSocket, code?: number): void {
     if (this.ws !== ws) return;
+    this.catchup.reset();
     this.ws = null;
     this.stopHeartbeat();
     this.listReadRetries.clear();

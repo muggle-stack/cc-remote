@@ -3,11 +3,18 @@ import type { ToolBlock, Turn } from "./domain/conversation";
 import { localSessionReference } from "./session-messages.ts";
 const NATIVE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-function unifiedReceiptStatus(content: string): SessionMessageReceipt["status"] {
+// Older Codex wrappers rendered a single MCP text part with bounded_text.
+// Only accept that exact envelope with both original request identifiers.
+const LEGACY_TEXT = "{content: {type: text, text: ";
+
+function unifiedReceiptStatus(content: string, target: string, request: unknown): SessionMessageReceipt["status"] {
   try {
-    const value = JSON.parse(content);
+    const flattened = content.startsWith(LEGACY_TEXT) && content.endsWith("}}");
+    const value = JSON.parse(flattened ? content.slice(LEGACY_TEXT.length, -2) : content);
+    if (flattened && (typeof request !== "string" || value?.request_id !== request
+        || value.session_ref !== target || typeof value.message_id !== "string")) return "sending";
     if (Array.isArray(value) && value.length === 1 && typeof value[0]?.text === "string") {
-      return unifiedReceiptStatus(value[0].text);
+      return unifiedReceiptStatus(value[0].text, target, request);
     }
     return value?.status === "accepted" ? "sent" : value?.status === "rejected" ? "failed"
       : value?.status === "queued" ? "queued" : "sending";
@@ -40,7 +47,7 @@ export function sessionMessageForTool(
     status: result?.is_error || ["failed", "cancelled", "declined", "interrupted"].includes(result?.status ?? "") ? "failed"
       : receipt?.status === "sent" || receipt?.status === "failed" ? receipt.status
       : !result ? receipt?.status ?? "sending"
-      : unified ? unifiedReceiptStatus(result.content)
+      : unified ? unifiedReceiptStatus(result.content, target, block.input.request_id)
       : "sent",
   };
 }
