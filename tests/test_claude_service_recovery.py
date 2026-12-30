@@ -1,6 +1,7 @@
 """Isolate service-session recovery failures without weakening identity checks."""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -8,9 +9,253 @@ import pytest
 from claude_agent_sdk import PermissionResultAllow, ToolPermissionContext
 
 from cc_remote.claude_service.client import RemoteClient
-from cc_remote.wrapper import claude_service
-from tests.test_claude_service import environment, released
+from cc_remote.wrapper import claude_service, claude_sleep, idle_observation
+from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
+from tests.test_claude_service import FakeClient, environment, released
 from tests.test_multisession import _mk_ctx, _mk_machine
+
+
+@pytest.fixture
+def prewarm(monkeypatch, tmp_path):
+    from cc_remote.wrapper.sdk import SdkHandle
+
+    async def reply(*args, **kwargs):
+        return {}
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "profile"))
+    for name in ("_send_control_request", "set_model", "set_permission_mode"):
+        monkeypatch.setattr(FakeClient, name, reply, raising=False)
+    monkeypatch.setattr(SdkHandle, "preflight", staticmethod(lambda _: None))
+
+    def machine_for(service):
+        machine, _ = _mk_machine()
+        machine.cfg.cc_cwd = str(tmp_path.resolve())
+        machine.cfg.resume_session_id = ""
+        machine.cfg.claude_service_socket = str(service.directory / "service.sock")
+        machine.cfg.max_concurrent_sessions = 3
+        return machine
+
+    return machine_for
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_missing_saved_route_keeps_one_prewarm_across_restarts(prewarm, legacy):
+    from cc_remote.wrapper.machine import WrapperMachine
+    from cc_remote.wrapper.session import load_session_state, save_session_id
+    from tests.test_claude_profiles import NATIVE_ID
+    from tests.test_codex_controls import _FiniteTransport
+
+    async with environment() as (service, _):
+        owner = prewarm(service)
+        cfg = owner.cfg
+        save_session_id(cfg.state_dir, cfg.cc_cwd, NATIVE_ID)
+        original = None
+        for _ in range(5):
+            machine = WrapperMachine(cfg, _FiniteTransport())
+            await machine.run()
+            assert load_session_state(cfg.state_dir, cfg.cc_cwd).session_id == NATIVE_ID
+            assert len(service.sessions) == len(machine.sessions) == 1
+            worker, = service.sessions.values()
+            await released(worker)
+            assert not worker.client.prompts and not worker.client.closed
+            if legacy:
+                worker.metadata.pop("bootstrap_prewarm", None)
+            identity = worker.id, machine.focused_sid
+            original = original or identity
+            assert identity == original
+            assert worker.metadata["key"] == machine.focused_sid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "connect-failure", "manual", "other-cwd", "other-account",
+                                  "work", "queued", "journal", "explicit"])
+async def test_prewarm_fallback_never_replaces_a_real_resume_or_another_session(prewarm, monkeypatch, case):
+    from cc_remote.wrapper.sdk import SdkHandle
+    from tests.test_claude_profiles import NATIVE_ID
+
+    async with environment() as (service, _):
+        original = prewarm(service)
+        directory = original.cfg.cc_cwd
+        blank = await original._spawn(None, cwd=directory, bootstrap=case != "manual")
+        worker = service.sessions[blank.sdk.client.id]
+        await blank.sdk.detach_for_shutdown()
+        await released(worker)
+        machine = prewarm(service)
+        await claude_service.restore(machine)
+        recovered = machine.sessions[blank.key]
+        if case == "other-cwd":
+            machine.cfg.cc_cwd = str(service.directory.resolve())
+        elif case == "other-account":
+            recovered.claude_profile_id = "different"
+        elif case == "work":
+            recovered.space = "work"
+        elif case == "queued":
+            recovered.queued_queries.append(object())
+        elif case == "journal":
+            recovered.sdk.client.last_seq = 1
+        elif case == "explicit":
+            machine.cfg.resume_session_id = NATIVE_ID
+        if case in ("valid", "connect-failure"):
+            machine._claude_catalog_session_info = Mock(return_value=SimpleNamespace(cwd=directory))
+            machine._load_history = AsyncMock()
+            machine._prime_claude_ownership = AsyncMock(return_value=False)
+            machine._watch_session = AsyncMock()
+            if case == "connect-failure":
+                monkeypatch.setattr(SdkHandle, "connect", AsyncMock(side_effect=RuntimeError("resume failed")))
+        try:
+            chosen = await machine._spawn(NATIVE_ID, cwd=directory, bootstrap=True)
+            assert chosen is not None
+            assert (chosen is recovered) == (case == "connect-failure")
+            assert (chosen.session_id == NATIVE_ID) == (case == "valid")
+            assert not worker.client.prompts and not worker.client.closed
+        finally:
+            for ctx in machine.sessions.values():
+                await ctx.sdk.detach_for_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["initialize", "tools/call"])
+async def test_recovered_mcp_initialization_allows_focus_but_never_close(prewarm, method):
+    from cc_remote.wrapper.claude_idle import recovered_prewarm
+
+    async with environment() as (service, _):
+        machine = prewarm(service)
+        ctx = await machine._spawn(None, cwd=machine.cfg.cc_cwd, bootstrap=True)
+        worker = service.sessions[ctx.sdk.client.id]
+        await ctx.sdk.detach_for_shutdown()
+        await released(worker)
+        message = {"method": method, "id": 1}
+        worker.initializers["test"] = message
+        pending = asyncio.get_running_loop().create_future()
+        worker.callbacks["request"] = ({"id": "request", "kind": "mcp", "name": "test",
+                                        "message": message}, pending)
+        machine = prewarm(service)
+        await claude_service.restore(machine)
+        ctx = machine.sessions[ctx.key]
+        try:
+            chosen = recovered_prewarm(machine, machine._claude_profile(), ctx.cwd)
+            assert (chosen is ctx) == (method == "initialize")
+            assert not await ctx.sdk.client.call("close_if_idle", {
+                "native_id": None, "prewarm_key": ctx.key, "after": 0})
+            assert not worker.client.closed and not pending.done()
+        finally:
+            pending.cancel()
+            await ctx.sdk.detach_for_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovered_duplicate_prewarms_release_only_the_unviewed_extra(prewarm, monkeypatch):
+    now = [1000]
+    monkeypatch.setattr(idle_observation, "monotonic", lambda: now[0])
+    async with environment() as (service, _):
+        # Reproduce the old accumulation, plus a user's own New Chat.
+        for automatic in (True, True, False):
+            original = prewarm(service)
+            ctx = await original._spawn(None, cwd=original.cfg.cc_cwd, bootstrap=automatic)
+            worker = service.sessions[ctx.sdk.client.id]
+            await ctx.sdk.detach_for_shutdown()
+            await released(worker)
+        machine = prewarm(service)
+        await claude_service.restore(machine)
+        try:
+            chosen, extra, manual = machine.sessions.values()
+            ids = [ctx.sdk.client.id for ctx in (chosen, extra, manual)]
+            machine._apply_resource_budget(replace(RESOURCE_PROFILES["low_memory"], claude_idle_reclaim=True))
+            for now[0] in range(1000, 1901, 60):
+                chosen.idle_clock.renew_view()
+                sample = await machine._claude_idle.sample(machine)
+                await claude_sleep.maintain(machine, sample)
+            assert sample["closed"] == 1 and not sample["unconfirmed"]
+            assert set(service.sessions) == {ids[0], ids[2]}
+            assert extra.sdk.client is None and extra.claude_sleep is not None
+            assert not chosen.claude_sleep and not manual.claude_sleep
+        finally:
+            for ctx in machine.sessions.values():
+                await ctx.sdk.detach_for_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["automatic", "manual", "legacy", "unsupported", "seen", "lost", "busy", "lost-open"])
+async def test_only_untouched_bootstrap_can_sleep_without_a_transcript(prewarm, monkeypatch, path):
+    now = [1000]
+    monkeypatch.setattr(idle_observation, "monotonic", lambda: now[0])
+    async with environment() as (service, _):
+        machine = prewarm(service)
+        cfg = machine.cfg
+        ctx = await machine._spawn(None, cwd=cfg.cc_cwd, bootstrap=path != "manual")
+        key, client = ctx.key, ctx.sdk.client
+        worker = service.sessions[client.id]
+        if path == "legacy":
+            worker.metadata.pop("bootstrap_prewarm")
+        await ctx.sdk.detach_for_shutdown()
+        await released(worker)
+        machine = prewarm(service)
+        await claude_service.restore(machine)
+        ctx = machine.sessions[key]
+        client = ctx.sdk.client
+        machine._focus_session(ctx)
+        machine._apply_resource_budget(replace(RESOURCE_PROFILES["low_memory"], claude_idle_reclaim=True))
+        try:
+            if path == "unsupported":
+                client.description.pop("prewarm_idle_close")
+            if path == "lost":
+                close = service._close_if_idle
+
+                async def lose_reply(*args):
+                    assert await close(*args)
+                    raise ConnectionError
+
+                monkeypatch.setattr(service, "_close_if_idle", lose_reply)
+            if path == "busy":
+                close = client.close_if_idle
+
+                async def late_input(*args):
+                    worker.submitted_turns.add("just-accepted")
+                    return await close(*args)
+
+                monkeypatch.setattr(client, "close_if_idle", late_input)
+            for now[0] in range(1000, 2021, 60):
+                if path == "seen":
+                    ctx.idle_clock.renew_view()
+                sample = await machine._claude_idle.sample(machine)
+                await claude_sleep.maintain(machine, sample)
+                if now[0] < 2020:
+                    assert not worker.client.closed
+            if path in ("manual", "legacy", "unsupported", "seen", "busy"):
+                assert not sample["closed"] and not worker.client.closed
+                assert ctx.claude_sleep is None
+                assert list(service.sessions) == [worker.id]
+                return
+            assert worker.client.closed and not service.sessions
+            assert not worker.client.prompts and ctx.claude_sleep is not None
+            assert sample["unconfirmed"] == int(path == "lost")
+            async with ctx.query_lock:
+                assert await claude_sleep.reconcile(machine, ctx)
+                if path == "lost-open":
+                    original = service._open
+
+                    async def lost_open(*args):
+                        await original(*args)
+                        raise ConnectionError
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(service, "_open", lost_open)
+                        assert not await claude_sleep.wake_for_query(machine, ctx)
+                    abandoned, = service.sessions.values()
+                    await released(abandoned)
+                    assert await claude_sleep.reconcile(machine, ctx)
+                    assert abandoned.client.closed and not abandoned.client.prompts
+                assert await claude_sleep.wake_for_query(machine, ctx)
+            assert machine._ctx_for(None) is ctx and ctx.key == key
+            new, = service.sessions.values()
+            assert new.metadata["key"] == key and new.metadata["session_id"] is None
+            ctx.sdk.next_turn_id = "first"
+            await ctx.sdk.query("one")
+            assert new.client.prompts == ["one"]
+            assert (await machine._claude_idle.sample(machine))["blocked"] == {"not_resumable": 1}
+        finally:
+            await ctx.sdk.detach_for_shutdown()
 
 
 @pytest.mark.parametrize("native_id", [None, "11111111-1111-4111-8111-111111111111"])

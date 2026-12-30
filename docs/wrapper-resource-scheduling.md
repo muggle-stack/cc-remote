@@ -43,6 +43,13 @@ stays unset even if another directory has a recovered session.
 An explicit `CC_RESUME_SESSION_ID` and
 recovery of sessions already running in the Claude service take precedence.
 
+If the saved route no longer resolves or the native resume fails, automatic
+startup first looks for an unused Claude Code prewarm already recovered for
+that account and working directory. This preserves its temporary routing key
+without changing the saved route. An older Wrapper may have left an unmarked
+blank worker. With no journal events, submitted turn or pending work it can
+supply startup focus, but it cannot authorize automatic shutdown.
+
 ## Large Claude transcripts
 
 The bounded page reader and the ancestry graph share one scan at a time per
@@ -218,6 +225,26 @@ request or a lost close reply. An incomplete watch defers eviction. Work
 sessions remain outside automatic idle release.
 
 ### Closing and waking a worker
+
+An unused automatic startup worker has no transcript yet. The Wrapper marks
+its origin at creation and applies the same opt-in idle windows and view
+leases as for native sessions. This also lets redundant prewarms sleep one
+at a time. A manual New Chat does not receive the marker. A service must
+support conditional prewarm close and verify the exact temporary key, empty
+journal and absence of submissions and pending callbacks. MCP initialization
+can finish after reattachment and still blocks shutdown.
+
+The first prompt or runtime control wakes the worker on its temporary route.
+Model, permission, effort and auto-compaction changes all verify the previous
+exit first. A new compaction threshold is validated and passed to the first
+launch, avoiding a second restart. The first prompt binds the native ID as
+usual. No placeholder transcript is created.
+
+Startup events wait for the wake to commit. If a late update guard rejects
+the command and the service explicitly vetoes closing the newly opened worker,
+the Wrapper keeps the verified controller to drain its events. A lost reply
+keeps the route blocked until the service confirms exit, using the temporary
+key captured at shutdown even if a later event changed idle eligibility.
 
 Once enabled, the Wrapper can release at most one eligible Claude worker
 per resource sample. It starts with the longest completed idle window and

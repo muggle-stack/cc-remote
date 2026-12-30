@@ -144,6 +144,9 @@ async def activate(machine, ctx) -> None:
         return
     recovery = ctx.sdk.service_recovery
     await client.call("metadata", {"value": {"key": ctx.key}})
+    if getattr(ctx.sdk, "bootstrap_prewarm", False):
+        # Keep this temporary route across a cold start before the first query.
+        ctx.sdk.service_metadata["key"] = client.metadata["key"] = ctx.key
     if client.description["head"] > client.description["after"]:
         ctx.claude_service_background_replay = ReplayProjection(client.description["head"])
     if recovery is not None and recovery.get("background_steer"):

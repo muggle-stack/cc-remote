@@ -109,10 +109,13 @@ class IdleObserver:
     def _binding(self, machine, sid, ctx, now) -> IdleBinding | str:
         return self.common_blocker(machine, sid, ctx, now) or self.binding(machine, sid, ctx, now)
 
+    def resumable(self, sid, ctx) -> bool:
+        return bool(ctx.session_id and not sid.startswith("tmp-"))
+
     def common_blocker(self, machine, sid, ctx, now) -> str | None:
         if ctx.btw or ctx.space != "code":
             return "other_owner"
-        if not ctx.session_id or sid.startswith("tmp-") or ctx.key != sid or not ctx.cwd:
+        if not self.resumable(sid, ctx) or ctx.key != sid or not ctx.cwd:
             return "not_resumable"
         if ctx.idle_clock.viewed_until > now:
             return "viewed"

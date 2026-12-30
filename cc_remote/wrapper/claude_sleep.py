@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from cc_remote.claude_service.client import Connection
 from cc_remote.wrapper import idle_observation
-from cc_remote.wrapper.claude_idle import owns_transcript, resume_target
+from cc_remote.wrapper.claude_idle import is_prewarm, owns_idle_target, owns_transcript, resume_target
 from cc_remote.wrapper.idle_observation import IdleBinding
 from cc_remote.wrapper.sdk import SdkHandle
 
@@ -22,6 +22,9 @@ class ClaudeSleep:
     process: object | None = None
     worker: tuple[str, str, str | None, str | None] | None = None
     generation: int | None = None
+    # Snapshot the identity at close. Receiving a frame can revoke future
+    # idle eligibility, but cannot change which opening must be reconciled.
+    prewarm_key: str | None = None
 
     def closing(self, sdk):
         client = sdk.client
@@ -35,6 +38,8 @@ class ClaudeSleep:
     def confirmed(self, sdk):
         self.closed_generation = sdk.client_generation
         self.process = self.worker = self.generation = None
+        if self.prewarm_key is not None:
+            sdk.bootstrap_prewarm = True
 
 
 async def reconcile(machine, ctx) -> bool:
@@ -69,6 +74,7 @@ async def reconcile(machine, ctx) -> bool:
                 await conn.connect()
                 exited = await conn.call("verify_idle_exit", {
                     "instance": instance, "worker": worker, "opening": opening, "native_id": ctx.session_id,
+                    "prewarm_key": sleep.prewarm_key,
                     "profile_root": sdk.service_metadata.get("profile_root"),
                     "space": ctx.space, "work_id": ctx.work_id,
                 })
@@ -168,7 +174,7 @@ async def try_sleep(machine, sid: str) -> bool:
     try:
         # No query lock during process inspection, SQLite reads or worker
         # inventory. An intervening query/view invalidates the generation.
-        if (await machine._prime_claude_ownership(sid) or not eligible()
+        if ((not is_prewarm(ctx) and await machine._prime_claude_ownership(sid)) or not eligible()
                 or await observer.pending(machine, {sid: binding})):
             clock.reset()
             return False
@@ -190,12 +196,15 @@ async def close_for_eviction(machine, sid, ctx) -> bool:
     # The first prompt may predate the transcript. Retry discovery outside the
     # locks, then verify the exact resident again before installing a fence.
     try:
-        if sid not in machine._watch:
+        if not is_prewarm(ctx) and sid not in machine._watch:
             await machine._watch_session(sid)
         watch = machine._watch.get(sid)
-        if not watch or not getattr(client, "idle_instance", None):
+        if not getattr(client, "idle_instance", None):
             return False
-        if not watch.get("scan_complete") and await machine._prime_claude_ownership(sid):
+        if is_prewarm(ctx):
+            if watch is not None or client.description.get("prewarm_idle_close") is not True:
+                return False
+        elif not watch or (not watch.get("scan_complete") and await machine._prime_claude_ownership(sid)):
             return False
     except OSError:
         return False
@@ -225,11 +234,11 @@ def _resumable_space(ctx) -> bool:
 async def _close_worker(machine, sid, ctx, watch) -> bool:
     """Under query and SDK barriers, retain the exit fence through a lost reply."""
     sdk, clock = ctx.sdk, ctx.idle_clock
-    if (machine._watch.get(sid) is not watch or not owns_transcript(machine, sid, ctx)
+    if (machine._watch.get(sid) is not watch or not owns_idle_target(machine, sid, ctx)
             or not _resumable_space(ctx)):
         return False
     clock.reset()
-    sleep = ClaudeSleep(resume_target(ctx, watch))
+    sleep = ClaudeSleep(resume_target(ctx, watch or {}), prewarm_key=sid if is_prewarm(ctx) else None)
     ctx.claude_sleep = sleep
     sleep.closing(sdk)
     try:
@@ -248,7 +257,7 @@ async def _close_worker(machine, sid, ctx, watch) -> bool:
     return True
 
 
-async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
+async def wake_for_query(machine, ctx, *, takeover_watch=None, prewarm_auto_compact=None) -> bool:
     """Resume a verified sleeper under query_lock, without sending a prompt.
 
     A takeover holds launch_lock and the watch lock after the terminal exits.
@@ -258,8 +267,11 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
     if sleep is None:
         return True
     takeover = takeover_watch is not None
+    prewarm = sleep.prewarm_key is not None
+    if prewarm_auto_compact is not None and not prewarm:
+        return False
 
-    def matches(*, reloading=False):
+    def owns_target(*, reloading=False):
         watch = machine._watch.get(sid)
         if takeover:
             if (watch is not takeover_watch or watch.get("engine") != "claude"
@@ -267,16 +279,43 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
                     or not watch.get("scan_complete") or not watch.get("file_available")
                     or watch.get("broker_active") or (not reloading and ctx.needs_reload)):
                 return False
+        elif prewarm:
+            if (sid != sleep.prewarm_key or ctx.session_id is not None or watch is not None
+                    or ctx.needs_reload or ctx.write_state != "writable"):
+                return False
         elif not owns_transcript(machine, sid, ctx, reloading=reloading):
             return False
         return (machine.sessions.get(sid) is ctx and ctx.sdk is sdk
                 and ctx.claude_sleep is sleep and isinstance(sdk, SdkHandle)
                 and ctx.state == "idle" and ctx.engine == "claude" and not ctx.btw
                 and _resumable_space(ctx) and (not takeover or ctx.space == "code")
-                and not machine._ui_updates.guarded()
-                and resume_target(ctx, watch) == sleep.target)
+                and resume_target(ctx, watch or {}) == sleep.target)
+
+    def matches(*, reloading=False):
+        return owns_target(reloading=reloading) and not machine._ui_updates.guarded()
+
+    def publish():
+        ctx.claude_sleep = None
+        ctx.idle_clock.reset()
+        if prewarm:
+            sdk.start_service_events()
+
+    def retain_prewarm():
+        # A guard can arrive after connect. If the service vetoes closing
+        # our new worker (e.g. an unread startup event), keep its controller
+        # so the event can drain. The triggering command is still rejected.
+        client = sdk.client
+        if (connected != sdk.client_generation or not owns_target() or not client.id
+                or client.description.get("attached") is not False or sdk.service_recovery is not None
+                or client.id != sdk.service_metadata.get("service_id")
+                or client.metadata.get("key") != sleep.prewarm_key):
+            return False
+        publish()
+        return True
 
     async def competing_writer():
+        if prewarm:
+            return False  # No existing transcript or native id to contend for.
         if not takeover:
             return await machine._prime_claude_ownership(sid)
         # _prime_claude_ownership would reacquire the watch lock. Probe the
@@ -297,6 +336,7 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
     sleep.closed_generation = None
     connected = generation
     reload_native = ctx.needs_reload
+    previous = (sdk.applied_auto_compact_mode, sdk.applied_auto_compact_threshold_tokens)
     try:
         # A cold resume itself reloads the transcript. Even an abandoned CLI
         # may append a partial exit checkpoint. Consume only the old flag;
@@ -308,7 +348,9 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
             if not matches() or sdk.client is not None or sdk.client_generation != generation:
                 return False
         connected = None
-        if not await sdk.resume_from_idle(ctx.session_id, ctx.cwd, generation):
+        if not await sdk.resume_from_idle(
+            ctx.session_id, ctx.cwd, generation, prewarm_auto_compact=prewarm_auto_compact,
+        ):
             connected = generation  # A different generation won the reconnect lock.
             return False
         connected = sdk.client_generation
@@ -317,8 +359,7 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
                 or await competing_writer() or not matches()
                 or sdk.client_generation != connected or sdk.idle_activity_pending):
             return False
-        ctx.claude_sleep = None
-        ctx.idle_clock.reset()
+        publish()
         return True
     except Exception:
         return False
@@ -329,10 +370,15 @@ async def wake_for_query(machine, ctx, *, takeover_watch=None) -> bool:
                 and (connected is None or sdk.client_generation == connected)):
             try:
                 sleep.closing(sdk)
-                if await sdk.abort_idle_resume(ctx.session_id) and sdk.client is None:
+                closed = await sdk.abort_idle_resume(
+                    ctx.session_id, retain_on_veto=retain_prewarm if prewarm and connected is not None else None,
+                )
+                if closed and sdk.client is None:
                     sleep.confirmed(sdk)
             except Exception:
                 pass  # Keep the fence on an uncertain shutdown.
             finally:
+                if prewarm_auto_compact is not None and ctx.claude_sleep is sleep:
+                    sdk.applied_auto_compact_mode, sdk.applied_auto_compact_threshold_tokens = previous
                 if sdk.client is None and sleep.closed_generation is None:
                     sleep.generation = sdk.client_generation

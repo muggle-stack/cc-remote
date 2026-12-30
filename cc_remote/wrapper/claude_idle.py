@@ -2,11 +2,58 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from cc_remote.claude_service.client import worker_busy_for_upgrade
 from cc_remote.session_messages import reference
 from cc_remote.wrapper.claude_service import _list_sessions
 from cc_remote.wrapper.idle_observation import IdleBinding, IdleObserver
+from cc_remote.wrapper.sdk import SdkHandle
+
+
+def _empty_code_slot(ctx):
+    return (ctx.engine == "claude" and ctx.space == "code" and ctx.work_id is None
+            and not ctx.btw and ctx.session_id is None and (ctx.key or "").startswith("tmp-")
+            and isinstance(ctx.sdk, SdkHandle) and ctx.write_state == "writable"
+            and not ctx.needs_reload)
+
+
+def is_prewarm(ctx):
+    return _empty_code_slot(ctx) and ctx.sdk.bootstrap_prewarm is True
+
+
+def owns_idle_target(machine, sid, ctx):
+    if ctx.session_id is None:
+        return is_prewarm(ctx) and sid == ctx.key and sid not in machine._watch
+    return owns_transcript(machine, sid, ctx)
+
+
+def recovered_prewarm(machine, profile, cwd):
+    """Reuse a pristine service attachment only for an implicit startup fallback."""
+    directory = os.path.realpath(cwd)
+    legacy = None
+    for sid, ctx in machine.sessions.items():
+        if (not _empty_code_slot(ctx) or sid != ctx.key or ctx.claude_profile_id != profile.id
+                or os.path.realpath(ctx.cwd) != directory or ctx.claude_sleep is not None
+                or ctx.sdk.bootstrap_prewarm is False or not ctx.sdk.service_metadata
+                or ctx.sdk.service_metadata.get("profile_root") != str(profile.config_dir)
+                or _local_blocker(machine, sid, ctx)):
+            continue
+        client = ctx.sdk.client
+        state = client.description
+        # A restart can arrive halfway through the first MCP handshake.
+        # Focus may use this worker. Actual release still requires zero callbacks.
+        if state.get("callbacks_pending") and state.get("initialization_only") is True:
+            state = {**state, "callbacks_pending": False}
+        if (not state.get("attached") or state.get("head") != 0 or client.last_seq != 0
+                or client.id != ctx.sdk.service_metadata.get("service_id") or sid in machine._watch
+                or state.get("failure") or worker_busy_for_upgrade(state)):
+            continue
+        if ctx.sdk.bootstrap_prewarm is True:
+            return ctx
+        if ctx.sdk.bootstrap_prewarm is None:
+            legacy = ctx
+    return legacy
 
 
 def _local_blocker(machine, sid, ctx, *, guarded=False):
@@ -28,8 +75,6 @@ def _local_blocker(machine, sid, ctx, *, guarded=False):
         return "operation"
     if getattr(sdk, "idle_stream_pending" if guarded else "idle_observation_blocked", True):
         return "sdk_busy"
-    if not owns_transcript(machine, sid, ctx):
-        return "ownership"
     return None
 
 
@@ -94,14 +139,21 @@ def resume_target(ctx, watch):
 class ClaudeIdleObserver(IdleObserver):
     engine = "claude"
 
+    def resumable(self, sid, ctx):
+        return super().resumable(sid, ctx) or is_prewarm(ctx)
+
     def binding(self, machine, sid, ctx, now, *, guarded=False):
         reason = _local_blocker(machine, sid, ctx, guarded=guarded)
         if reason:
             return reason
-        identity = (ctx.sdk.client_generation, resume_target(ctx, machine._watch[sid]))
+        if not owns_idle_target(machine, sid, ctx):
+            return "ownership"
+        identity = (ctx.sdk.client_generation, resume_target(ctx, machine._watch.get(sid, {})))
         metadata = ctx.sdk.service_metadata
         if metadata is None:
             return IdleBinding("direct", identity, ())
+        if ctx.session_id is None and ctx.sdk.client.description.get("prewarm_idle_close") is not True:
+            return "unsupported_service"
         socket = ctx.sdk.service_socket_override or machine.cfg.claude_service_socket
         worker = metadata.get("service_id")
         if not socket or not worker:

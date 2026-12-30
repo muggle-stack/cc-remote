@@ -735,15 +735,21 @@ async def test_failed_wake_never_sends_and_requires_confirmed_cleanup_for_retry(
 _CLI = """
 import json, os, sys
 from pathlib import Path
+from uuid import uuid4
 
 if "--version" in sys.argv:
     print("2.1.263 (Claude Code)")
     sys.exit(0)
-sid = next(arg.removeprefix("--resume=") for arg in sys.argv if arg.startswith("--resume="))
+resume = next((arg.removeprefix("--resume=") for arg in sys.argv if arg.startswith("--resume=")), None)
+sid = resume or str(uuid4())
 state = Path(sid + ".json")
-history = json.loads(state.read_text())
+history = json.loads(state.read_text()) if resume else []
 with Path("children").open("a") as record:
     print(os.getpid(), file=record)
+if "--autocompact" in sys.argv:
+    Path("autocompact").write_text(sys.argv[sys.argv.index("--autocompact") + 1])
+if Path("early-status").exists():
+    print(json.dumps(dict(type="system", subtype="status", status=None)), flush=True)
 for line in sys.stdin:
     frame = json.loads(line)
     if frame["type"] == "control_request":
@@ -765,6 +771,330 @@ for line in sys.stdin:
               duration_ms=1, duration_api_ms=0, num_turns=1, is_error=False,
               total_cost_usd=0, result=text)), flush=True)
 """
+
+
+@asynccontextmanager
+async def _prewarm_session(managed, monkeypatch, now, *, sleep=True):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="cc-prewarm-") as root:
+        directory = Path(root).resolve()
+        monkeypatch.setenv("HOME", root)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory / "account"))
+        machine, _ = _mk_machine()
+        cli = directory / "claude"
+        cli.write_text(f"#!{sys.executable}\n" + _CLI)
+        cli.chmod(0o700)
+        machine.cfg.claude_bin = str(cli)
+        machine.cfg.cc_cwd = str(directory)
+        machine.cfg.resume_session_id = ""
+        service = Service(directory)
+        server = None
+        if managed:
+            machine.cfg.claude_service_socket = str(directory / "service.sock")
+            server = await asyncio.start_unix_server(service.connection, machine.cfg.claude_service_socket)
+        machine._apply_resource_budget(replace(RESOURCE_PROFILES["low_memory"], claude_idle_reclaim=True))
+        ctx = None
+        try:
+            async with asyncio.timeout(12):
+                ctx = await machine._spawn(None, cwd=str(directory), bootstrap=True)
+                machine._focus_session(ctx)
+                key = ctx.key
+                assert key.startswith("tmp-") and not ctx.session_id
+                for now[0] in range(1000, 2021, 60):
+                    sample = await machine._claude_idle.sample(machine)
+                if sleep:
+                    await claude_sleep.maintain(machine, sample)
+                    assert sample["closed"] == 1 and ctx.sdk.client is None and ctx.claude_sleep
+                yield machine, ctx, service, directory, sample
+        finally:
+            if ctx:
+                await ctx.sdk.disconnect()
+            if server:
+                server.close()
+                await server.wait_closed()
+                for worker in service.sessions.values():
+                    await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_first_prompt_during_prewarm_close_keeps_its_route_and_runs_once(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now, sleep=False) as (machine, ctx, _, directory, sample):
+        key = ctx.key
+        first = int((directory / "children").read_text())
+        close = ctx.sdk.disconnect_if_idle
+        send = None
+
+        async def racing_close(native_id):
+            nonlocal send
+            assert native_id is None and ctx.query_lock.locked()
+            send = asyncio.create_task(machine._handle_query(
+                Query(sid=key, msg_id="first", prompt="only once")))
+            await asyncio.sleep(0)
+            assert not send.done()
+            return await close(native_id)
+
+        ctx.sdk.disconnect_if_idle = racing_close
+        await claude_sleep.maintain(machine, sample)
+        assert sample["closed"] == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(first, 0)
+        assert await send is None
+        await ctx.turn_task
+        assert ctx.session_id and machine._ctx_for(key) is ctx
+        assert ctx.key == machine.focused_sid == ctx.session_id
+        assert json.loads((directory / (ctx.session_id + ".json")).read_text()) == ["only once"]
+        assert len((directory / "children").read_text().splitlines()) == 2
+        assert ctx.claude_sleep is None and not ctx.sdk.bootstrap_prewarm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("control", ["model", "permission", "effort", "auto", "custom", "invalid"])
+async def test_prewarm_first_control_wakes_once(managed, control, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        key, sdk = ctx.key, ctx.sdk
+        sdk.get_model_context_window = AsyncMock(return_value=300_000)
+        command = {
+            "model": SetModel(sid=key, model="sonnet"),
+            "permission": SetPerm(sid=key, mode="plan"),
+            "effort": SetEffort(sid=key, effort="high"),
+            "auto": SetAutoCompact(sid=key, mode="auto"),
+            "custom": SetAutoCompact(sid=key, mode="custom", threshold_tokens=250_000),
+            "invalid": SetAutoCompact(sid=key, mode="custom", threshold_tokens=400_000),
+        }[control]
+        result = await machine._handle(command)
+        event = result[0] if isinstance(result, tuple) else result
+        children = (root / "children").read_text().splitlines()
+        if control == "invalid":
+            assert event.code == "bad_prompt" and len(children) == 1
+            assert ctx.claude_sleep and sdk.client is None and sdk.auto_compact_mode == "inherit"
+            return
+        assert event.type != "error" and ctx.claude_sleep is None and sdk.client is not None
+        assert len(children) == 2 and ctx.key == key and ctx.session_id is None
+        if managed:
+            assert list(service.sessions) == [sdk.client.id]
+        if control == "model":
+            assert sdk.model == "sonnet"
+        elif control == "permission":
+            assert sdk.permission_mode == "plan"
+        elif control == "effort":
+            assert sdk.effort == "high"
+        else:
+            assert event.mode == event.applied_mode == control and not event.pending
+            assert event.applied_threshold_tokens == command.threshold_tokens
+            expected = str(command.threshold_tokens) if control == "custom" else "auto"
+            assert (root / "autocompact").read_text() == expected
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_controls_cannot_bypass_lost_open(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        original = service._open
+
+        async def lose_open(*args):
+            await original(*args)
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_open", lose_open)
+            async with ctx.query_lock:
+                assert not await claude_sleep.wake_for_query(machine, ctx)
+        worker, = service.sessions.values()
+        while worker.controller is not None:
+            await asyncio.sleep(0)
+        worker.submitted_turns.add("unsettled")
+        key = ctx.key
+        ctx.sdk.get_model_context_window = AsyncMock(return_value=300_000)
+        for cmd in (SetModel(sid=key, model="sonnet"), SetPerm(sid=key, mode="plan"),
+                    SetEffort(sid=key, effort="high"), SetAutoCompact(sid=key, mode="auto"),
+                    SetAutoCompact(sid=key, mode="custom", threshold_tokens=250_000)):
+            result = await machine._handle(cmd)
+            assert (result[0] if isinstance(result, tuple) else result).code == "not_running"
+            assert ctx.claude_sleep.closed_generation is None and ctx.sdk.client is None
+            assert list(service.sessions) == [worker.id] and not worker.closed
+        ctx.sdk.get_model_context_window.assert_not_awaited()
+        assert len((root / "children").read_text().splitlines()) == 2
+        assert ctx.sdk.auto_compact_mode == ctx.sdk.applied_auto_compact_mode == "inherit"
+        worker.submitted_turns.clear()
+        event = await machine._handle(SetAutoCompact(sid=key, mode="auto"))
+        assert worker.closed and ctx.claude_sleep is None and len(service.sessions) == 1
+        assert event.applied_mode == "auto" and not event.pending
+        assert len((root / "children").read_text().splitlines()) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_prewarm_startup_frame_waits_for_wake_commit(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        reads, statuses = [], []
+        start, resume = sdk._start_message_pump, sdk.resume_from_idle
+
+        def track_reader():
+            query = sdk.client._query
+            receive = query.receive_messages
+
+            async def read():
+                reads.append(ctx.claude_sleep is None)
+                async for data in receive():
+                    if data.get("subtype") == "status":
+                        statuses.append(ctx.claude_sleep is None)
+                    yield data
+
+            monkeypatch.setattr(query, "receive_messages", read)
+            start()
+
+        async def after_connect(*args, **kwargs):
+            result = await resume(*args, **kwargs)
+            if managed:
+                worker = service.sessions[sdk.client.id]
+                while not worker.journal.seq:
+                    await asyncio.sleep(0)
+            # Give the pump an opportunity to run before the final ownership check.
+            await asyncio.sleep(0)
+            return result
+
+        monkeypatch.setattr(sdk, "_start_message_pump", track_reader)
+        monkeypatch.setattr(sdk, "resume_from_idle", after_connect)
+        async with ctx.query_lock:
+            assert await claude_sleep.wake_for_query(machine, ctx)
+        while not statuses or sdk.idle_activity_pending:
+            await asyncio.sleep(0)
+        assert reads == statuses == [True] and not sdk.bootstrap_prewarm
+        if managed:
+            assert service.sessions[sdk.client.id].ack == 1
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+        assert len((root / "children").read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_prewarm_rejected_wake_does_not_apply_compaction(managed, monkeypatch, now):
+    async with _prewarm_session(managed, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk = ctx.sdk
+        if not managed:
+            (root / "early-status").touch()
+        with monkeypatch.context() as patch:
+            patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+            result = await machine._handle(SetAutoCompact(sid=ctx.key, mode="auto"))
+        assert isinstance(result, tuple) and result[0].code == "not_running"
+        assert sdk.client is None and not service.sessions
+        assert sdk.auto_compact_mode == sdk.applied_auto_compact_mode == "inherit"
+        assert ctx.claude_sleep.closed_generation == sdk.client_generation
+        assert (root / "autocompact").read_text() == "auto"
+        (root / "autocompact").unlink()
+        assert await machine._handle_query(Query(sid=ctx.key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert not (root / "autocompact").exists()
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_late_guard_keeps_ownership_of_a_refused_close(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        resume = sdk.resume_from_idle
+
+        async def after_status(*args, **kwargs):
+            result = await resume(*args, **kwargs)
+            while not service.sessions[sdk.client.id].journal.seq:
+                await asyncio.sleep(0)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sdk, "resume_from_idle", after_status)
+            patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+            result = await machine._handle_query(Query(sid=key, msg_id="denied", prompt="not sent"))
+        assert result is not None and not list(root.glob("*.json"))
+        worker, = service.sessions.values()
+        assert worker.controller is not None and ctx.claude_sleep is None
+        assert sdk.client.id == worker.id and not worker.submitted_turns
+        while not worker.ack or sdk.idle_activity_pending:
+            await asyncio.sleep(0)
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
+        assert len((root / "children").read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cancel", "lost-reply"])
+async def test_prewarm_interrupted_launch_never_publishes_an_unknown_worker(failure, monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        resume, close = sdk.resume_from_idle, service._close_if_idle
+
+        async def cancel(*args, **kwargs):
+            await resume(*args, **kwargs)
+            raise asyncio.CancelledError
+
+        async def lost_reply(*args):
+            assert await close(*args)
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            cmd = SetAutoCompact(sid=key, mode="auto")
+            if failure == "cancel":
+                patch.setattr(sdk, "resume_from_idle", cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await machine._handle(cmd)
+            else:
+                patch.setattr(machine._ui_updates, "guarded", lambda: sdk.client is not None)
+                patch.setattr(service, "_close_if_idle", lost_reply)
+                result = await machine._handle(cmd)
+                assert isinstance(result, tuple) and result[0].code == "not_running"
+        assert not service.sessions and sdk.client is None
+        assert ctx.claude_sleep and (ctx.claude_sleep.closed_generation is None) == (failure == "lost-reply")
+        assert sdk.auto_compact_mode == sdk.applied_auto_compact_mode == "inherit"
+        event = await machine._handle(SetPerm(sid=key, mode="plan"))
+        assert event.type != "error" and sdk.permission_mode == "plan"
+        assert ctx.claude_sleep is None and list(service.sessions) == [sdk.client.id]
+        assert len((root / "children").read_text().splitlines()) == 3
+
+
+@pytest.mark.asyncio
+async def test_prewarm_unconfirmed_exit_keeps_original_key_after_early_frame(monkeypatch, now):
+    async with _prewarm_session(True, monkeypatch, now) as (machine, ctx, service, root, _):
+        sdk, key = ctx.sdk, ctx.key
+        (root / "early-status").touch()
+        resume = sdk.resume_from_idle
+
+        async def fail_after_frame(*args, **kwargs):
+            await resume(*args, **kwargs)
+            worker = service.sessions[sdk.client.id]
+            while not worker.journal.seq:
+                await asyncio.sleep(0)
+            raise OSError("lost wake")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sdk, "resume_from_idle", fail_after_frame)
+            async with ctx.query_lock:
+                assert not await claude_sleep.wake_for_query(machine, ctx)
+        worker, = service.sessions.values()
+        while worker.controller is not None:
+            await asyncio.sleep(0)
+        assert not worker.closed and worker.ack == 0 and worker.journal.seq == 1
+        assert sdk.client is None and ctx.claude_sleep.closed_generation is None
+        # A later change of eligibility must not erase the original exit proof.
+        sdk.bootstrap_prewarm = False
+        async with ctx.query_lock:
+            assert not await claude_sleep.reconcile(machine, ctx)
+            assert not await claude_sleep.wake_for_query(machine, ctx)
+            assert len((root / "children").read_text().splitlines()) == 2
+            await service.dispatch(worker.controller, "fixture-close", "close", {"session": worker.id})
+            assert await claude_sleep.reconcile(machine, ctx)
+            assert sdk.bootstrap_prewarm and ctx.claude_sleep.closed_generation == sdk.client_generation
+        assert await machine._handle_query(Query(sid=key, msg_id="first", prompt="once")) is None
+        await ctx.turn_task
+        assert ctx.claude_sleep is None and len(service.sessions) == 1
+        assert json.loads((root / (ctx.session_id + ".json")).read_text()) == ["once"]
 
 
 async def _turn(machine, ctx, prompt):

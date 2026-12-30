@@ -117,7 +117,7 @@ from cc_remote.wrapper.history_navigation import (
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
-from cc_remote.wrapper.claude_idle import ClaudeIdleObserver
+from cc_remote.wrapper.claude_idle import ClaudeIdleObserver, is_prewarm, recovered_prewarm
 from cc_remote.wrapper.codex_idle import CodexIdleObserver, record_codex_activity
 from cc_remote.wrapper.harness_idle import (
     AntigravityIdleObserver, DshIdleObserver, antigravity_activity, dsh_activity,
@@ -23019,7 +23019,7 @@ class WrapperMachine:
             message=f"Claude TUI {action}失败，真实状态暂未确认",
         )
 
-    async def _wake_claude_control(self, ctx, *, query_owned=False) -> bool:
+    async def _wake_claude_control(self, ctx, *, query_owned=False, prewarm_auto_compact=None) -> bool:
         if ctx.claude_sleep is None:
             return True
         from cc_remote.wrapper.claude_sleep import reconcile, wake_for_query
@@ -23031,13 +23031,18 @@ class WrapperMachine:
                 return True
             if await self._prime_claude_ownership(ctx.key):
                 return False
-            return await wake_for_query(self, ctx)
+            if prewarm_auto_compact is not None:
+                # A window cache miss may itself start a read-only CLI probe.
+                # Prove the previous exit before validating a cold launch.
+                await self._validate_claude_compact_selection(ctx, *prewarm_auto_compact)
+            return await wake_for_query(self, ctx, prewarm_auto_compact=prewarm_auto_compact)
 
     async def _runtime_control_preflight(
         self, ctx: SessionContext, *, action: str,
         request_id: Optional[str] = None,
         client_id: Optional[str] = None,
         query_owned: bool = False,
+        prewarm_auto_compact: tuple[str, int | None] | None = None,
     ) -> Optional[Error]:
         """Bind a control to the session's real writer before changing state.
 
@@ -23063,7 +23068,9 @@ class WrapperMachine:
             await self._emit(ctx, error)
             return error
 
-        if not ctx.session_id or is_claude_broker:
+        # A sleeping startup worker already has a routable tmp key. Controls
+        # must verify its last exit even before Claude assigns a native id.
+        if is_claude_broker or (not ctx.session_id and ctx.claude_sleep is None):
             return None
         if ctx.engine == "claude" and ctx.space != "code":
             return None
@@ -23091,7 +23098,9 @@ class WrapperMachine:
             else await self._prime_claude_ownership(route_sid)
         )
         if not external:
-            if ctx.engine == "claude" and not await self._wake_claude_control(ctx, query_owned=query_owned):
+            if ctx.engine == "claude" and not await self._wake_claude_control(
+                ctx, query_owned=query_owned, prewarm_auto_compact=prewarm_auto_compact,
+            ):
                 error = Error(code=ERR_NOT_RUNNING, request_id=request_id, to=client_id,
                               message=f"Claude 会话未能安全唤醒，{action}未生效，请稍后重试。")
                 await self._emit(ctx, error)
@@ -23626,6 +23635,14 @@ class WrapperMachine:
                 await self._apply_codex_context(ctx)
             return await self._publish_codex_context(ctx)
 
+    async def _validate_claude_compact_selection(self, ctx, mode, threshold):
+        if mode != "custom":
+            return
+        maximum = await self._claude_context_ceiling(ctx)
+        if maximum is None and isinstance(ctx.sdk, SdkHandle):
+            raise ValueError("尚未读取到模型最大窗口，请稍后重试或跟随 Claude")
+        validate_claude_auto_compact_window(mode, threshold, maximum)
+
     async def _handle_set_auto_compact(self, cmd):
         """Change Claude's per-session spawn-time compaction threshold safely."""
         ctx = self._ctx_for(getattr(cmd, "sid", None))
@@ -23646,13 +23663,29 @@ class WrapperMachine:
             if not self._is_resident_context(ctx):
                 return await self._missing_session_error(
                     cmd, "切换自动压缩阈值")
-            control_error = await self._runtime_control_preflight(
-                ctx,
-                action="切换自动压缩阈值",
-                query_owned=True,
-                request_id=getattr(cmd, "cmd_id", None),
-                client_id=getattr(cmd, "client_id", None),
-            )
+
+            async def invalid_selection(exc):
+                error = Error(code=ERR_BAD_PROMPT, message=str(exc),
+                              request_id=getattr(cmd, "cmd_id", None),
+                              to=getattr(cmd, "client_id", None))
+                await self._emit(ctx, error)
+                return error
+
+            # A blank sleeper has no context to compact. Validate before
+            # starting the CLI so the first launch can use the requested flag.
+            cold = ctx.claude_sleep is not None and ctx.session_id is None
+            selection = (cmd.mode, cmd.threshold_tokens)
+            try:
+                control_error = await self._runtime_control_preflight(
+                    ctx,
+                    action="切换自动压缩阈值",
+                    query_owned=True,
+                    prewarm_auto_compact=selection if cold else None,
+                    request_id=getattr(cmd, "cmd_id", None),
+                    client_id=getattr(cmd, "client_id", None),
+                )
+            except ValueError as exc:
+                return await invalid_selection(exc)
             if control_error is not None:
                 event, _ = await self._publish_claude_auto_compact(
                     ctx, force=True)
@@ -23676,12 +23709,9 @@ class WrapperMachine:
                 await self._emit(ctx, error)
                 return event, error
 
-            maximum = await self._claude_context_ceiling(ctx) if cmd.mode == "custom" else None
             try:
-                if (cmd.mode == "custom" and maximum is None
-                        and isinstance(ctx.sdk, SdkHandle)):
-                    raise ValueError("尚未读取到模型最大窗口，请稍后重试或跟随 Claude")
-                validate_claude_auto_compact_window(cmd.mode, cmd.threshold_tokens, maximum)
+                if not cold:
+                    await self._validate_claude_compact_selection(ctx, *selection)
                 setter = getattr(ctx.sdk, "set_auto_compact", None)
                 if callable(setter):
                     setter(cmd.mode, cmd.threshold_tokens)
@@ -23689,11 +23719,7 @@ class WrapperMachine:
                     ctx.sdk.auto_compact_mode = cmd.mode
                     ctx.sdk.auto_compact_threshold_tokens = cmd.threshold_tokens
             except ValueError as exc:
-                error = Error(code=ERR_BAD_PROMPT, message=str(exc),
-                              request_id=getattr(cmd, "cmd_id", None),
-                              to=getattr(cmd, "client_id", None))
-                await self._emit(ctx, error)
-                return error
+                return await invalid_selection(exc)
             ctx.auto_compact_error = None
             ctx.auto_compact_phase = "waiting_terminal"
             ctx.auto_compact_compaction_done = False
@@ -40747,11 +40773,12 @@ class WrapperMachine:
     async def _detach_idle_session(self, key: str, *, for_capacity: bool = False) -> bool:
         """Retire locally owned clients first. Service workers can veto a stale choice."""
         ctx = self.sessions[key]
-        conditional = (
-            ctx.engine == "claude" and ctx.session_id
-            and isinstance(ctx.sdk, SdkHandle) and ctx.sdk.service_metadata is not None
-            and "process_work_pending" in getattr(ctx.sdk.client, "description", {})
-        )
+        conditional = False
+        if ctx.engine == "claude" and isinstance(ctx.sdk, SdkHandle) and ctx.sdk.service_metadata is not None:
+            description = getattr(ctx.sdk.client, "description", {})
+            conditional = "process_work_pending" in description and (
+                ctx.session_id or (is_prewarm(ctx) and description.get("prewarm_idle_close") is True)
+            )
         if conditional:
             from cc_remote.wrapper.claude_sleep import close_for_eviction
 
@@ -40884,6 +40911,8 @@ class WrapperMachine:
         ):
             raise ValueError("side chat recovery requires an exact, non-bootstrap Codex resume")
         explicit_claude_model = engine == "claude" and model is not None
+        automatic_bootstrap = (bootstrap and engine == "claude" and space == "code"
+                               and not self.cfg.resume_session_id)
         explicit_claude_auto_compact = bool(
             engine == "claude" and auto_compact_mode is not None)
         explicit_codex_model = engine == "codex" and model is not None
@@ -41111,9 +41140,9 @@ class WrapperMachine:
                     # A saved bootstrap id that can't be resumed (e.g. it now points
                     # at a codex thread, or the session was deleted) must NOT crash
                     # startup — fall back to a fresh session.
-                    log.warning("saved bootstrap session not resumable; starting fresh", session_id=resume_id)
+                    log.warning("saved bootstrap session not resumable", session_id=resume_id)
                     resume_id = None
-                    target_cwd = self.cfg.cc_cwd
+                    target_cwd = os.path.realpath(self.cfg.cc_cwd)
                 else:
                     await reject(
                         ERR_INTERNAL, f"session not found: {wire_resume_id}")
@@ -41141,6 +41170,11 @@ class WrapperMachine:
                 return None
         else:
             target_cwd = self.cfg.cc_cwd
+
+        if automatic_bootstrap and resume_id is None:
+            recovered = recovered_prewarm(self, claude_profile, target_cwd)
+            if recovered is not None:
+                return recovered
 
         work_record = None
         if space == "work":
@@ -41710,6 +41744,7 @@ class WrapperMachine:
             # handles approvals through its own app-server protocol, so skip it.
             if engine != "codex" and broker_handle is None:
                 self._configure_claude_sdk_callbacks(ctx, ctx.sdk)
+                ctx.sdk.bootstrap_prewarm = automatic_bootstrap and resume_id is None
                 ctx.sdk.service_defer_events = True
                 if _service_worker_id is not None:
                     ctx.sdk.service_metadata["service_id"] = _service_worker_id
@@ -41892,6 +41927,10 @@ class WrapperMachine:
                 # and replay cursor bound to its original session.
                 await discard_attempt()
                 resume_id = None
+                if automatic_bootstrap and broker_handle is None:
+                    recovered = recovered_prewarm(self, claude_profile, target_cwd)
+                    if recovered is not None:
+                        return recovered
                 ctx = new_context()
                 try:
                     if (

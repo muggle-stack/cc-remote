@@ -320,9 +320,19 @@ class Session:
             ))
         return self.process_work.pending
 
+    def pending_beyond_initialization(self) -> bool:
+        """A controller can finish SDK initialization without resubmitting a turn."""
+        return any(
+            not reply.done() and not (
+                call.get("kind") == "mcp" and call.get("message", {}).get("method") == "initialize"
+                and self.initializers.get(call.get("name")) == call["message"])
+            for call, reply in self.callbacks.values()
+        )
+
     def description(self) -> dict:
         return {
             "conditional_idle_close": True,
+            "prewarm_idle_close": self.metadata.get("bootstrap_prewarm") is True,
             "process_work_pending": self._process_work_pending(),
             "id": self.id, "metadata": self.metadata, "turn": self.turn,
             "origin_id": self.origin_id, "terminal_seq": self.terminal_seq,
@@ -633,7 +643,8 @@ class Service:
             self._check_open_identity(session, identity, owner)
             session.idle_open_id = None  # An attachment supersedes the original opener.
             session.controller = owner
-            return {**session.description(), "attached": True}
+            return {**session.description(), "attached": True,
+                    "initialization_only": not session.pending_beyond_initialization()}
 
     async def connection(self, reader, writer) -> None:
         if not same_user(writer):
@@ -688,12 +699,7 @@ class Service:
         if abandoned:
             # Before the open reply, the lost controller cannot service MCP
             # initialization. A tool call, permission or dialog still blocks.
-            state["callbacks_pending"] = any(
-                not reply.done() and not (
-                    call.get("kind") == "mcp" and call.get("message", {}).get("method") == "initialize"
-                    and session.initializers.get(call.get("name")) == call["message"])
-                for call, reply in session.callbacks.values()
-            )
+            state["callbacks_pending"] = session.pending_beyond_initialization()
         return (
             (session.controller is not None or abandoned) and not session.closed and session.failure is None
             and session.id not in self._opening and session.reader is not None
@@ -702,6 +708,21 @@ class Service:
             and not any(not task.done() for task in session.mutations.values())
             and not worker_busy_for_upgrade(state)
         )
+
+    @staticmethod
+    def _idle_target(session, params) -> bool:
+        native = params.get("native_id")
+        if native:
+            return session.metadata.get("session_id") == native
+        # Blank sessions do not share an identity. Only the exact startup
+        # route can be closed, and never after a submission or native event.
+        key = params.get("prewarm_key")
+        return (native is None and isinstance(key, str) and key.startswith("tmp-")
+                and session.metadata.get("key") == key
+                and session.metadata.get("bootstrap_prewarm") is True
+                and session.metadata.get("session_id") is None
+                and session.metadata.get("space") == "code"
+                and not session.submitted_turns and session.journal.seq == 0)
 
     async def _close_if_idle(self, session, owner, params) -> bool:
         # Recheck the live controller and the exact acknowledged prefix here.
@@ -715,8 +736,7 @@ class Service:
                 or not ((space == "code" and work_id is None)
                         or (space == "work" and isinstance(work_id, str) and work_id))
                 or not self._idle(session, abandoned=abandoned) or session.journal.seq != params.get("after")
-                or not params.get("native_id")
-                or session.metadata.get("session_id") != params["native_id"]):
+                or not self._idle_target(session, params)):
             return False
         if abandoned:
             for _, reply in session.callbacks.values():
@@ -736,21 +756,33 @@ class Service:
         if method == "verify_idle_exit":
             # list() hides workers as soon as close starts. Only removal
             # from this exact service's registry proves teardown finished.
-            if params.get("instance") != self.instance or not params.get("native_id"):
+            if params.get("instance") != self.instance:
+                return False
+            prewarm = params.get("prewarm_key")
+            if not params.get("native_id") and not (params.get("native_id") is None
+                                                    and isinstance(prewarm, str) and prewarm.startswith("tmp-")):
                 return False
             worker, opening = params.get("worker"), params.get("opening")
             if worker in self.sessions or not (worker or opening):
                 return False
             for candidate in list(self.sessions.values()):
-                if (candidate.metadata.get("session_id") != params["native_id"]
-                        or candidate.metadata.get("profile_root") != params.get("profile_root")):
+                # A prewarm has no native id. Match its original temporary
+                # route even if another controller has since submitted input.
+                if candidate.metadata.get("profile_root") != params.get("profile_root"):
+                    continue
+                if params.get("native_id"):
+                    if candidate.metadata.get("session_id") != params["native_id"]:
+                        continue
+                elif candidate.metadata.get("key") != prewarm and not (
+                        opening and candidate.idle_open_id == opening):
                     continue
                 # A lost open reply may leave our own brand-new, untouched
                 # worker. Never close an attachment or a journal with events.
                 if worker or not opening or candidate.idle_open_id != opening:
                     return False
                 return await asyncio.shield(self._close_if_idle(candidate, None, {
-                    "native_id": params["native_id"], "after": 0, "opening": opening,
+                    "native_id": params.get("native_id"), "prewarm_key": prewarm,
+                    "after": 0, "opening": opening,
                     "space": params.get("space", "code"), "work_id": params.get("work_id"),
                 }))
             return True
