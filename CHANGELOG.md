@@ -2,6 +2,14 @@
 
 [中文](CHANGELOG_zh.md)
 
+## v6.0.26
+
+- Open up to eight side chats per parent session and manage hidden tabs. Edit a draft during voice input and jump between questions without losing your place.
+- Drop images and files into a new chat. Keep dropped files out of other side chats. Claude and Codex can reuse saved Code uploads after an interruption.
+- Interact with self-contained HTML prototypes in file and Bridge previews, including one level of sandboxed `iframe srcdoc` content.
+
+Wire protocol v108 is unchanged. See the [release notes](docs/releases/v6.0.26.md).
+
 ## v6.0.25
 
 - Set device and browser cache budgets independently. Claude Code idle release is off by default. When enabled, Balanced waits 60 minutes, Low memory waits 15 minutes and High performance pauses release.
