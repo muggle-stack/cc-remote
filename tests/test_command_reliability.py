@@ -659,7 +659,7 @@ def test_open_btw_missing_parent_error_is_correlated_targeted_and_replayed():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("limit", "reason"), [(1, "no_side_slots"), (2, "owner_limit")])
+@pytest.mark.parametrize(("limit", "reason"), [(1, "no_side_slots"), (20, "parent_limit")])
 async def test_codex_btw_preflight_logs_only_reason_once(monkeypatch, limit, reason):
     machine, transport = _mk_machine()
     machine.cfg.max_concurrent_sessions = limit
@@ -667,9 +667,11 @@ async def test_codex_btw_preflight_logs_only_reason_once(monkeypatch, limit, rea
     parent.engine = "codex"
     machine.sessions[parent.key] = parent
     if limit > 1:
-        other = _mk_ctx("private-child")
-        other.btw, other.owner_client_id = True, "private-owner"
-        machine.sessions[other.key] = other
+        for i in range(8):
+            other = _mk_ctx(f"private-child-{i}")
+            other.btw = other.btw_announced = True
+            other.owner_client_id, other.parent_sid = "private-owner", parent.key
+            machine.sessions[other.key] = other
     logger = Mock()
     monkeypatch.setattr(machine_module, "log", logger)
     command = OpenBtw(sid=parent.key, client_id="private-client", owner_id="private-owner",
@@ -680,6 +682,7 @@ async def test_codex_btw_preflight_logs_only_reason_once(monkeypatch, limit, rea
     assert len(errors) == 2 and all(e.code == "busy" and e.to == "private-client" for e in errors)
     logger.warning.assert_called_once_with(
         "side chat open failed", engine="codex", stage="preflight", reason=reason)
+    assert ("当前主会话" if limit > 1 else "MAX_CONCURRENT_SESSIONS") in errors[0].message
 
 
 @pytest.mark.asyncio
