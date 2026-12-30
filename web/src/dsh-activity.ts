@@ -1,7 +1,7 @@
 import type { ProcessBlock, TextBlock, ToolBlock } from "./domain/conversation";
 import type { Engine, ProcessStatus } from "./protocol";
 import { isToolFailure, presentTool } from "./tool-presentation";
-import { displayCommand } from "./tool-command";
+import { displayCommand, parseSimpleCommand } from "./tool-command";
 import { codexWebInfo } from "./tool-details";
 
 export function isDshContext(block: ProcessBlock) {
@@ -93,11 +93,19 @@ function codexAction(tool: ToolBlock) {
   if (tool.category !== "command" && tool.tool !== "exec_command") return;
   const { actions, description, command, cmd } = tool.input;
   const first = Array.isArray(actions) ? actions[0] : undefined;
+  // A native read/search action may only describe the first command.
+  if (Array.isArray(actions) && actions.length) {
+    const raw = displayCommand(command ?? cmd);
+    const simple = parseSimpleCommand(raw);
+    if (actions.length > 1 || (raw && (!simple || simple.verb.startsWith("python") || simple.verb === "curl"))) {
+      return { title: "终端", icon: "term", summary: commandPreview(raw) || firstLine(description) };
+    }
+  }
   const path = firstLine(first?.path) || firstLine(first?.name);
   if (tool.tool === "readFile" || first?.type === "read") {
     return { title: "读取文件", icon: "read", summary: path.split(/[\\/]/).at(-1) || "" };
   }
-  if (tool.tool === "listFiles" || first?.type === "listFiles") {
+  if (tool.tool === "listFiles" || first?.type === "listFiles" || first?.type === "list_files") {
     return { title: "列出文件", icon: "folder", summary: path };
   }
   if (tool.tool === "search" || first?.type === "search") {
@@ -106,19 +114,35 @@ function codexAction(tool: ToolBlock) {
   return { title: "终端", icon: "term", summary: firstLine(description) || commandPreview(command ?? cmd) };
 }
 
+// Native history can carry JSON string literals inside its input fields.
+// Decode one layer for display only. A lone quoted command can itself be
+// valid shell syntax, so require a quoted summary as corroboration.
+function geminiString(value: unknown) {
+  if (typeof value !== "string" || !value.startsWith('"') || !value.endsWith('"')) return value;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed === "string") return parsed;
+  } catch { /* Keep partial or non-JSON provider text. */ }
+  return value;
+}
+
 // ACP uses the tool kind as its name. The detailed fields retain the
 // provider's casing, and file_paths can contain more than one location.
 export function geminiToolInput(input: ToolBlock["input"]): ToolBlock["input"] {
+  const summary = geminiString(input.toolSummary);
+  const paths = Array.isArray(input.file_paths) ? input.file_paths.map(geminiString) : undefined;
+  const command = summary !== input.toolSummary ? geminiString(input.CommandLine) : input.CommandLine;
   return {
     ...input,
-    file_path: input.file_path ?? (Array.isArray(input.file_paths) && input.file_paths.length
-      ? undefined : input.Path ?? input.AbsolutePath ?? input.TargetFile),
-    command: input.CommandLine ?? input.command ?? input.cmd,
+    toolSummary: summary,
+    file_paths: paths ?? input.file_paths,
+    file_path: input.file_path ?? (paths?.length ? undefined : geminiString(input.Path ?? input.AbsolutePath ?? input.TargetFile)),
+    command: command ?? input.command ?? input.cmd,
     cwd: input.Cwd ?? input.cwd,
     query: input.Query ?? input.query ?? input.pattern,
     include: input.SearchPath ?? input.include,
     url: input.Url ?? input.URL ?? input.url,
-    description: input.Prompt ?? input.description ?? input.Role ?? input.toolSummary,
+    description: input.Prompt ?? input.description ?? input.Role ?? summary,
   };
 }
 
@@ -135,7 +159,7 @@ function geminiAction(tool: ToolBlock): DshToolPresentation | undefined {
       return { icon: "term", title: "终端", command,
         summary: summary || (title === "run_command" ? "" : title) || commandPreview(command) };
     }
-    case "read": case "view_file":
+    case "read": case "view_file": case "read_file":
       return { icon: "read", title: "读取文件", summary: file || summary || title };
     case "edit": case "write_to_file": case "replace_file_content":
       return { icon: "code", title: "修改文件", summary: file || summary || title };
@@ -275,7 +299,7 @@ export function toolSearchQuery(input: ToolBlock["input"], matches?: number) {
   return query.slice(7).split(",").map(name => name.trim().replace(/^mcp__.+?__/, "")).join("、");
 }
 
-function toolAction(tool: ToolBlock, engine: Engine) {
+export function toolAction(tool: ToolBlock, engine: Engine) {
   if (engine === "codex" || engine === "antigravity") {
     const action = engine === "codex" ? codexAction(tool) : geminiAction(tool);
     if (action) return { action: action.title === "终端" ? "运行命令" : action.title, icon: action.icon };
@@ -303,53 +327,4 @@ export function dshToolStatus(tool: ToolBlock, active: boolean): ProcessStatus |
   if (isToolFailure(tool)) return "failed";
   if (!tool.done && active) return "running";
   return status === "unknown" ? status : undefined;
-}
-
-export function dshActivitySummary(rows: TimelineRow[], active: boolean, engine: Engine = "dsh", task?: ProcessBlock) {
-  const actions = new Map<string, string>();
-  let running: (ReturnType<typeof toolAction> & { detail: string }) | undefined;
-  let thinking = false;
-  let thoughtCount = 0;
-  let webSearches = 0;
-  let outcome: ProcessStatus | undefined;
-  for (const row of rows) {
-    if (row.kind === "item") {
-      if (row.block.kind === "text" && row.block.channel === "thinking") {
-        thoughtCount++;
-        thinking ||= active && !row.block.done;
-      }
-      continue;
-    }
-    for (const tool of row.tools) {
-      const status = dshToolStatus(tool, active);
-      if (status && status !== "running" && outcome !== "failed") outcome = status;
-    }
-    for (const tool of dshToolRoots(row.tools, engine)) {
-      const entry = toolAction(tool, engine);
-      if (engine === "codex" && tool.category === "web_search" && entry.action === "搜索网页") webSearches++;
-      actions.set(entry.action, entry.icon);
-      if (active && !tool.done) {
-        // Claude supplies titles such as "读取 · /workspace/src/file.ts".
-        // Use the compact detail and avoid repeating the verb or full path.
-        const text = engine !== "dsh"
-          ? tool.tool === "ToolSearch" || tool.tool === "tool_search" ? toolSearchQuery(tool.input)
-            : firstLine(tool.input.description) || dshToolPresentation(tool, undefined, false, engine).summary
-          : firstLine(tool.input.description) || firstLine(tool.title);
-        const repeated = task?.parent_id === tool.tool_use_id && task.command
-          && task.command === tool.input.command && task.title.trim() === text;
-        running = { ...entry, detail: !repeated && text && text !== entry.action ? ` · ${text.slice(0, 120)}` : "" };
-      }
-    }
-  }
-  const labels = [...actions.keys()];
-  if (labels.length === 1 && webSearches > 1) labels[0] += ` · ${webSearches} 次`;
-  const summary = labels.length > 3 ? `${labels.slice(0, 3).join("、")}等`
-    : labels.join(labels.length === 2 ? "并" : "、");
-  const label = running ? `正在${running.action}${running.detail}` : thinking ? "正在思考"
-    : !summary ? thoughtCount ? "已完成分析" : "上下文注入" : outcome ? summary : `已${summary}`;
-  // A new summary can stream after several finished tool calls.
-  // In that case the leading icon belongs to the current step.
-  const icon = running?.icon ?? (thinking && engine !== "dsh" ? "analysis" : actions.values().next().value)
-    ?? (thoughtCount ? "analysis" : "download");
-  return { label, icon, busy: !!running || thinking, outcome, thoughtCount, thinking };
 }

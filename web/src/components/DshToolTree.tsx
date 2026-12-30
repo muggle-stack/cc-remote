@@ -1,16 +1,21 @@
+import { memo } from "react";
 import type { Engine } from "../protocol";
-import type { ToolBlock } from "../domain/conversation";
+import type { ProcessBlock, ToolBlock } from "../domain/conversation";
 import { dshToolRoots } from "../dsh-activity";
 import type { SessionMessageToolContext } from "../session-messages";
 import { ToolCallCard } from "./ToolCallCard";
 
+// The elapsed-time clock ticks while many completed steps stay visible.
+const ActivityTool = memo(ToolCallCard);
+
 /** Native PTC enclosure, never guessed from tool names or completion order. */
-export default function DshToolTree({ tools, engine, active, liveTodoId, ...session }: {
-  tools: ToolBlock[]; engine?: Engine; active: boolean; liveTodoId?: string;
+export default function DshToolTree({ tools, engine, active, liveTodoId, task, ...session }: {
+  tools: ToolBlock[]; engine?: Engine; active: boolean; liveTodoId?: string; task?: ProcessBlock;
 } & SessionMessageToolContext) {
-  // The enclosing activity already summarizes these tools.
   const card = (tool: ToolBlock) => (
-    <ToolCallCard key={tool.tool_use_id} block={tool} active={active} groupedEngine={engine ?? "dsh"}
+    <ActivityTool key={tool.tool_use_id} block={tool} active={active} groupedEngine={engine ?? "dsh"}
+      taskTitle={task?.parent_id === tool.tool_use_id && task.command && task.command === tool.input.command
+        ? task.title.trim() : undefined}
       liveTodo={tool.tool_use_id === liveTodoId} {...session} />
   );
   const roots = dshToolRoots(tools, engine);
@@ -18,7 +23,10 @@ export default function DshToolTree({ tools, engine, active, liveTodoId, ...sess
   const rendered = new Set<string>();
   const byParent = new Map<string, ToolBlock[]>();
   for (const tool of tools) {
-    if (tool.parent_id) byParent.set(tool.parent_id, [...(byParent.get(tool.parent_id) ?? []), tool]);
+    if (!tool.parent_id) continue;
+    const children = byParent.get(tool.parent_id) ?? [];
+    children.push(tool);
+    byParent.set(tool.parent_id, children);
   }
   const render = (tool: ToolBlock, visited: Set<string>) => {
     rendered.add(tool.tool_use_id);
@@ -26,10 +34,9 @@ export default function DshToolTree({ tools, engine, active, liveTodoId, ...sess
     const children = (byParent.get(tool.tool_use_id) ?? []).filter(child => !path.has(child.tool_use_id));
     return <div key={tool.tool_use_id} className="dsh-tool-node">
       {card(tool)}
-      {children.length > 0 && path.size < 32 && <details className="dsh-tool-children">
-        <summary>{children.length} 个内部调用</summary>
+      {children.length > 0 && path.size < 32 && <div className="dsh-tool-children">
         {children.map(child => render(child, path))}
-      </details>}
+      </div>}
     </div>;
   };
   const tree = roots.map(tool => render(tool, new Set()));

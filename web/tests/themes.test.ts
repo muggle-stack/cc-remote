@@ -66,8 +66,11 @@ console.log("themes: legacy migration, per-engine persistence, cross-tab merge, 
 // Custom appearance is independent for every engine and resolved mode.
 const appearance = await import("../src/appearance.ts");
 const { APPEARANCE_STORAGE_KEY, readAppearancePreferences, saveAppearanceChange, appearanceColors,
-  appearanceVariables, normalizeHex, colorContrast } = appearance;
+  appearanceVariables, normalizeHex, colorContrast, resolveProcessLayout } = appearance;
 values.clear();
+const fresh = readAppearancePreferences(storage);
+const defaultLayout = { processHeight: "full", processSticky: true };
+assert.deepEqual(resolveProcessLayout(), defaultLayout);
 values.set(THEME_STORAGE_KEY, JSON.stringify({ claude: "rose", codex: "dark", dsh: "heritage" }));
 const migrated = readAppearancePreferences(storage);
 assert.deepEqual(migrated.claude, { mode: "light", light: { preset: "rose" }, dark: {} });
@@ -106,10 +109,24 @@ current = saveAppearanceChange(storage, beforeNavigation, "claude", { target: "d
 assert.equal(readAppearancePreferences(storage).turnNavigation, true, "engine and appearance edits keep the global switch");
 current = saveAppearanceChange(storage, current, "dsh", { turnNavigation: false });
 assert.equal(readAppearancePreferences(storage).turnNavigation, false, "the switch can be disabled from a different engine");
+const priorHeight = current;
+for (const name of ["codex", "claude", "antigravity", "dsh"] as const) {
+  assert.deepEqual(resolveProcessLayout(fresh[name]), defaultLayout);
+  assert.deepEqual(resolveProcessLayout(priorHeight[name]), defaultLayout);
+  current = saveAppearanceChange(storage, current, name, { processHeight: "full" });
+  current = saveAppearanceChange(storage, priorHeight, name, { processSticky: false });
+  assert.equal(current[name]?.processHeight, "full", "a stale tab preserves the height choice");
+}
+current = saveAppearanceChange(storage, current, "claude", { processHeight: "limited" });
+assert.deepEqual(resolveProcessLayout(readAppearancePreferences(storage).claude),
+  { processHeight: "limited", processSticky: false });
+assert.equal(readAppearancePreferences(storage).codex?.processHeight, "full");
+assert.equal(readAppearancePreferences(storage).claude?.processSticky, false);
+assert.equal(readAppearancePreferences(storage).dsh?.processHeight, "full");
 values.set(APPEARANCE_STORAGE_KEY, JSON.stringify({ codex: { mode: "light", light: {
   accent: "red; background: url(https://example.com)", background: "#abc", foreground: "#12345G",
   preset: "__proto__", font: "constructor", evil: "ignored",
-}, dark: { preset: "rose" }, sessionLayout: "invalid" } }));
+}, dark: { preset: "rose" }, sessionLayout: "invalid", processHeight: "100%", processSticky: "true" } }));
 assert.deepEqual(readAppearancePreferences(storage).codex, { mode: "light", light: { background: "#AABBCC" }, dark: {} });
 values.set(APPEARANCE_STORAGE_KEY, "{");
 assert.deepEqual(readAppearancePreferences(storage), migrated);

@@ -46,6 +46,27 @@ export interface PendingScrollWrite {
   priorTop: number | null;
 }
 
+export interface ArchiveScrollOrigin {
+  priorTop: number;
+  target: number;
+  expires: number;
+}
+
+/** A synchronous prepend can still have native samples in flight. Only
+ * switch origins for a discontinuity near the old position. Use the last
+ * observed position in both ranges so an intervening pan isn't counted twice. */
+export function pendingArchiveScroll(
+  origin: ArchiveScrollOrigin, previous: number, top: number, height: number, now: number,
+): PendingScrollWrite | null {
+  const shift = origin.target - origin.priorTop;
+  if (now >= origin.expires || height <= 0 || shift <= height || Math.abs(top - previous) <= height
+      || Math.abs(previous - origin.target) > height) return null;
+  const priorTop = previous - shift;
+  const distance = Math.abs(top - priorTop);
+  if (distance > height || distance >= Math.abs(top - previous)) return null;
+  return { target: previous, priorTop };
+}
+
 /** Use the closer of the two known origins to separate native movement
  * (top - baseline) from the programmatic shift (baseline - previous).
  * Retire the old origin as soon as the pan continues in the new range. */

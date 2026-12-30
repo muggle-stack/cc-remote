@@ -411,6 +411,10 @@ body{
    scroll container itself stays padding-free so keyed offset restoration has
    one coordinate system across Chromium and WebKit. */
 .thread-in{ width:100%; max-width:var(--thread-content-width,792px); margin:0 auto; padding:0 16px; }
+/* Keep free space above a partial tail even when the last older page
+   still fits. Work's paper fills the viewport, so align inside the paper. */
+.thread[data-partial-tail]{ align-content:safe end; }
+.work-thread-shell .thread[data-partial-tail] > .thread-in{ align-content:safe end; }
 .work-thread-shell .thread{ background:var(--raised); }
 .work-thread-shell .thread-in{ width:calc(100% - 32px); max-width:var(--thread-content-width,820px); min-height:100%; margin:22px auto 0; padding:0 clamp(24px,4vw,48px);
   background:var(--bg); border:1px solid var(--border); border-bottom:0; border-radius:18px 18px 0 0;

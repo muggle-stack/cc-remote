@@ -45,6 +45,7 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   let orderedHistory: Record<string, unknown>[] | undefined;
   let orderedDetail: Record<string, Record<string, unknown>> | undefined;
   let historyBuild = 0;
+  let seedLiveSeq: number | undefined;
   let finishFollowup: (() => void) | undefined;
   let model = "neon";
   let mode = "default";
@@ -187,8 +188,11 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
                 message_id: "engine-switch-thinking", text: "实时检查还在继续。" }] }] });
           return;
         }
+        // A delayed refresh of this fixed snapshot cannot include any of the
+        // subsequent live turns. Advertising their sequence erases them.
+        seedLiveSeq ??= seq;
         emit({ type: "history", sid, session_id: sid, detail: "summary", generation: "current-wrapper",
-          revision: "native-history", build_seq: 1, live_seq: seq, in_progress: state !== "idle", events: [], turns: emptyGeminiHistory ? [] : [{ id: "test-turn", prompt: "验证 Gemini 接入",
+          revision: "native-history", build_seq: 1, live_seq: seedLiveSeq, in_progress: state !== "idle", events: [], turns: emptyGeminiHistory ? [] : [{ id: "test-turn", prompt: "验证 Gemini 接入",
             done: true, doneTs: Date.now(),
             tokenUsage: { input_tokens: 17, output_tokens: 9, cache_read_tokens: 5, thought_tokens: 3 },
             blocks: [{ kind: "text", channel: "final", text: "Gemini 已就绪。", message_id: "test-response", done: true }] }] });
@@ -603,17 +607,18 @@ for (const style of ["classic", "compact"]) test(`Gemini ${style} orders replies
     const process = turn.locator(".turn-process");
     const heading = process.locator(".turn-process-head");
     const answers = turn.locator(".assistant-answer-segment");
-    const steps = process.locator(".process-commentary, .dsh-activity > summary");
+    const steps = process.locator(".process-commentary, .tool-h");
     await expect(heading).toHaveAttribute("aria-expanded", "true");
     await expect(answers).toHaveCount(0);
-    await expect(steps).toHaveText(["我先看看构建脚本。", /正在读取文件/]);
+    await expect(steps).toHaveText(["我先看看构建脚本。", /读取.*进行中/]);
     const originalHeading = await heading.elementHandle();
     replay(...text("second-reply", "unknown", "配置已确认。我再运行检查。"));
     await expect(answers).toHaveText("配置已确认。我再运行检查。");
     // A late update to an existing tool cannot displace the latest text.
     replay({ type: "tool_result", tool_use_id: "read-config", content: "配置读取完成",
       status: "succeeded", is_error: false, background: true });
-    await expect(steps).toHaveText(["我先看看构建脚本。", /已读取文件/]);
+    await expect(steps).toHaveText(["我先看看构建脚本。", /读取/]);
+    await expect(process.locator(".flow-busy")).toHaveCount(0);
     await expect(answers).toHaveText("配置已确认。我再运行检查。");
     replay(tool("check-build", "核对产物"));
     await expect(answers).toHaveCount(0);
@@ -815,8 +820,8 @@ for (const style of ["classic", "compact"]) test(`Gemini ${style} restores sourc
     await expect(process.locator(".turn-process-label")).toHaveText("已处理 5s");
     const original = await heading.elementHandle();
     await (hasTouch ? heading.tap() : heading.click());
-    await expect(process.locator(".process-commentary, .dsh-activity > summary"))
-      .toHaveText(["已经读过配置。", /已完成分析/, "找到输出目录了。", /已读取文件/]);
+    await expect(process.locator(".process-commentary, .process-reasoning > summary, .tool-h"))
+      .toHaveText(["已经读过配置。", /思考/, "找到输出目录了。", /读取/, /思考/]);
     await expect(process.getByText("加载更早过程")).toHaveCount(0);
     await expect(answer).toHaveText("核对完成。");
     expect(await original!.evaluate(node => node.isConnected)).toBe(true);
@@ -1441,7 +1446,7 @@ for (const style of ["classic", "compact"]) test(`returning to a running engine 
   relay.useLongRunningHistory();
   await selectEngine("Gemini");
   const progress = style === "classic" ? page.getByText("实时检查还在继续。")
-    : page.locator('[data-turn-id="engine-switch-active"] .dsh-activity > summary');
+    : page.locator('[data-turn-id="engine-switch-active"] .process-reasoning > summary');
   await expect(progress).toBeVisible();
   await expect.poll(() => relay.seen.some(cmd => cmd.type === "get_turn_detail")).toBe(true);
   await selectEngine("Codex");
@@ -1520,10 +1525,11 @@ test("Gemini compact activity keeps replies in order, collapses thinking and sho
       title: "run_command", input: { CommandLine: command, toolSummary: "验证 8 组 Markdown 导出样例" } });
   await expect(process).toBeVisible();
   await expect(process.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "true");
-  await expect(process.locator(".dsh-activity > summary")).toContainText("正在运行命令");
+  await expect(process.locator(".claude-process-viewport")).toHaveCSS("max-height", "none");
+  await expect(process.locator(".turn-process-controls")).toHaveCSS("position", "sticky");
+  await expect(process.locator(".flow-busy")).toHaveText("进行中");
   await expect(process.locator(".process-reasoning-body")).toHaveCount(0);
   await expect(process).toHaveCSS("border-top-width", "0px");
-  await process.locator(".dsh-activity > summary").click();
   await expect(process.locator(".tool-h").last()).toContainText("正在运行命令");
   await expect(process.locator(".process-reasoning-body")).toHaveCount(0);
   replay({ type: "tool_result", tool_use_id: "run", content: "{output: PASS  markdown/export.test.ts\n8 passed, 8 total, exit_code: 0}", status: "succeeded", is_error: false, exit_code: 0 },
@@ -1538,7 +1544,6 @@ test("Gemini compact activity keeps replies in order, collapses thinking and sho
   await process.locator(".turn-process-head").click();
   await expect(process.locator(".process-commentary")).toHaveText("我先检查导出逻辑，再验证样例。");
   await page.screenshot({ path: info.outputPath("gemini-process.png"), animations: "disabled", scale: "css" });
-  await process.locator(".dsh-activity > summary").click();
   await expect(process.locator(".process-reasoning-body")).toHaveCount(0);
   await expect(process.locator(".tool-h").first()).toContainText("export.ts");
   await expect(process.locator(".tool-h").last()).toContainText("验证 8 组 Markdown 导出样例");
@@ -1557,6 +1562,8 @@ test("Gemini compact activity keeps replies in order, collapses thinking and sho
   await page.getByRole("button", { name: /^外观/ }).click();
   const picker = page.getByRole("dialog", { name: "外观", exact: true });
   await expect(picker.getByRole("button", { name: "简洁", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(picker.getByRole("button", { name: "不限高" })).toHaveAttribute("aria-pressed", "true");
+  await expect(picker.getByRole("switch", { name: "标题吸顶" })).toHaveAttribute("aria-checked", "true");
   await expect(picker.getByRole("switch", { name: "在顶栏显示提问记录" })).toHaveCount(0);
   await picker.locator(".proc-look").screenshot({ path: info.outputPath("gemini-appearance.png"), animations: "disabled", scale: "css" });
   await picker.getByRole("button", { name: "经典", exact: true }).click();
@@ -1596,10 +1603,9 @@ test("Gemini compact renders single file edits, search results and failed comman
   await expect(processes).toHaveCount(1);
   await expect(processes).toContainText("再检查标题引用。");
   await processes.locator(".turn-process-head").click();
-  await processes.locator(".solo-tool .tool-h").click();
+  await processes.locator(".tool-h").first().click();
   await expect(turn.locator(".diff-add")).toContainText("newTitle");
-  await processes.locator(".dsh-activity > summary").click();
-  await processes.locator(".dsh-activity .tool-h").first().click();
+  await processes.locator(".dsh-activity .tool-h").nth(1).click();
   await expect(turn.locator(".search-hit mark")).toHaveText("newTitle");
   await processes.locator(".tool-h").last().click();
   await expect(turn.locator(".claude-command-state")).toContainText("退出码 23");

@@ -7026,6 +7026,7 @@ function reduceEvent(
           && b.tool_use_id === e.tool_use_id) as ToolBlock | undefined;
         if (existing) {
           existing.tool = e.tool;
+          existing.activityTs ??= eventTimestampMs(e.ts);
           existing.input = e.input;
           existing.category = e.category ?? "tool";
           existing.title = e.title;
@@ -7037,6 +7038,7 @@ function reduceEvent(
           }
         } else {
           const nextBlock: ToolBlock = { kind: "tool", message_id: e.message_id,
+            activityTs: eventTimestampMs(e.ts),
             tool_use_id: e.tool_use_id, tool: e.tool, input: e.input,
             category: e.category ?? "tool", title: e.title, parent_id: e.parent_id,
             server: e.server, done: false };

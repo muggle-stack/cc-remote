@@ -1,9 +1,10 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
-import type { TimelineRow } from "../dsh-activity";
+import { useCallback, useLayoutEffect, useRef, type ReactNode } from "react";
+import { OpenProcessTools } from "../process-appearance";
 import type { ProcessBlock } from "../domain/conversation";
 import { Icon } from "../icons";
 import type { ProcessStatus } from "../protocol";
 import { ClaudePageContents, useClaudeProcessPages, type ViewportPages } from "../claude-process-pages";
+import { resolveProcessItem } from "../reading-position";
 
 const outcomes: Partial<Record<ProcessStatus, string>> = {
   failed: "失败", declined: "已拒绝", interrupted: "已停止", cancelled: "已取消",
@@ -51,15 +52,20 @@ export function DshProcessLabel({ block, icon, expandable }: {
 }
 
 /** One scroll position for all groups and commentary in a turn. */
-export function ActivityViewport({ live, children, pages, onReadStep }: {
+export function ActivityViewport({ live, children, pages, onReadStep, onRestore, full = false }: {
+  full?: boolean;
   live: boolean;
   pages?: ViewportPages;
   onReadStep?: () => (() => void) | undefined;
+  onRestore?: () => void;
   children: ReactNode;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const following = useRef(live);
+  const lastTop = useRef(0);
+  const opened = useRef(new Set<string>());
+  const previousFull = useRef(full);
   const reading = useRef<{
     steps: Set<HTMLDetailsElement>; follow: boolean; resume?: () => void;
   } | null>(null);
@@ -67,40 +73,97 @@ export function ActivityViewport({ live, children, pages, onReadStep }: {
     reading.current?.resume?.();
     reading.current = null;
   }, [live]);
-  useClaudeProcessPages(viewport, pages);
+  useClaudeProcessPages(viewport, pages, full);
   const paged = !!(pages?.older || pages?.newer);
   useLayoutEffect(() => {
     const body = viewport.current;
+    if (!body) return;
+    for (const key of opened.current) {
+      if (!body.querySelector(`[data-process-item="${CSS.escape(key)}"]`)) opened.current.delete(key);
+    }
+  }, [pages?.older, pages?.newer]);
+
+  const reconcileReading = useCallback((body: HTMLElement, movedOnly = false) => {
+    const held = reading.current;
+    if (!held) return;
+    for (const item of held.steps) {
+      const next = resolveProcessItem(body, item);
+      // The capture handler can commit the pause before the summary's own
+      // click handler sets open. Check connected nodes only after the click.
+      if (item === next && (movedOnly || item.open)) continue;
+      held.steps.delete(item);
+      if (next instanceof HTMLDetailsElement && next.open) held.steps.add(next);
+    }
+    if (held.steps.size) return;
+    reading.current = null;
+    following.current = held.follow;
+    if (held.follow && !full) {
+      body.scrollTop = body.scrollHeight;
+      // WebKit can coalesce this clamp with the next result's resize.
+      // Rebase now so the shorter range isn't mistaken for a swipe up.
+      lastTop.current = body.scrollTop;
+    }
+    held.resume?.();
+  }, [full]);
+  // Moving the last open detail, or evicting it, need not produce another
+  // click or a local scroll event. This also runs in full-height mode.
+  useLayoutEffect(() => {
+    if (viewport.current && reading.current) reconcileReading(viewport.current, true);
+  });
+  useLayoutEffect(() => {
+    const body = viewport.current;
+    if (!body) return;
+    // A native or controlled disclosure may close without a second click.
+    // The toggle event does not bubble.
+    const toggle = (event: Event) => {
+      const step = event.target;
+      if (!(step instanceof HTMLDetailsElement) || step.open) return;
+      if (step.dataset.processItem) opened.current.delete(step.dataset.processItem);
+      if (reading.current?.steps.has(step)) reconcileReading(body);
+    };
+    body.addEventListener("toggle", toggle, true);
+    return () => body.removeEventListener("toggle", toggle, true);
+  }, [reconcileReading]);
+  useLayoutEffect(() => {
+    const body = viewport.current;
     if (!body || !content.current) return;
-    const dsh = !!body.closest('[data-process-engine="dsh"]');
-    let lastTop = body.scrollTop;
+    const switched = previousFull.current !== full;
+    previousFull.current = full;
+    if (full) {
+      body.removeAttribute("data-scroll-up");
+      body.removeAttribute("data-scroll-down");
+      body.removeAttribute("tabindex");
+      body.parentElement?.removeAttribute("data-overflow");
+      return;
+    }
+    if (switched && !reading.current) {
+      const thread = body.closest(".thread");
+      following.current = live && (thread ? thread.hasAttribute("data-following-tail")
+        : body.scrollTop + body.clientHeight >= body.scrollHeight - 1);
+    }
+    lastTop.current = body.scrollTop;
     const update = (resized: boolean) => {
       const end = body.scrollHeight - body.clientHeight;
-      // A scroll event from our last write can arrive after the next append,
-      // before its resize notification. Only upward movement breaks follow.
+      // The browser clamps scrollTop when a standalone thought moves into
+      // a tool row. Only an upward move away from the tail breaks follow.
       const current = body.scrollTop;
-      if (current < lastTop) following.current = false;
+      if (current < lastTop.current && end - current > 1) following.current = false;
       if (resized && live && following.current && end > current + 1) {
         body.scrollTop = end;
       }
       const top = body.scrollTop;
       const more = end - top > 1;
       // Only an actual downward scroll back to the tail resumes follow.
-      if (!resized && live && end > 0 && top > lastTop && !more) {
-        // DSH readers can follow an open group of live commands at its tail.
-        // An individual detail still holds its position until it is closed.
-        const held = reading.current;
-        if (!held || (dsh && [...held.steps].every(step => step.classList.contains("dsh-activity")))) {
-          following.current = true;
-        }
+      if (!resized && live && end > 0 && top > lastTop.current && !more) {
+        if (!reading.current) following.current = true;
       }
-      lastTop = Math.max(0, Math.min(end, top));
+      lastTop.current = Math.max(0, Math.min(end, top));
       body.toggleAttribute("data-scroll-up", end > 1 && top > 1);
       body.toggleAttribute("data-scroll-down", end > 1 && more);
       if (body.scrollHeight > 0) {
         const rail = body.parentElement!;
         rail.toggleAttribute("data-overflow", end > 1);
-        rail.style.setProperty("--rail-top", `${100 * lastTop / body.scrollHeight}%`);
+        rail.style.setProperty("--rail-top", `${100 * lastTop.current / body.scrollHeight}%`);
         rail.style.setProperty("--rail-length", `${100 * body.clientHeight / body.scrollHeight}%`);
       }
       if (resized) body.tabIndex = end > 1 || paged ? 0 : -1;
@@ -116,8 +179,8 @@ export function ActivityViewport({ live, children, pages, onReadStep }: {
       resize.disconnect();
       body.removeEventListener("scroll", scroll);
     };
-  }, [live, paged]);
-  const view = <div className="claude-process-viewport"
+  }, [live, paged, full]);
+  const view = <div className="claude-process-viewport" data-full={full || undefined}
     data-page-older={!!pages?.older && !pages.error || undefined}
     data-page-newer={!!pages?.newer && !pages.error || undefined}
     ref={viewport} role="group" aria-label="本轮处理过程"
@@ -137,18 +200,9 @@ export function ActivityViewport({ live, children, pages, onReadStep }: {
       requestAnimationFrame(() => {
         const el = viewport.current;
         if (!el) return;
-        const held = reading.current;
-        if (held) {
-          for (const item of held.steps) if (!el.contains(item) || !item.open) held.steps.delete(item);
-          if (!held.steps.size) {
-            reading.current = null;
-            following.current = held.follow;
-            if (held.follow) el.scrollTop = el.scrollHeight;
-            held.resume?.();
-          }
-        }
+        reconcileReading(el);
         // A wheel, touch, or keyboard scroll after the click takes precedence.
-        if (!opening || !step.open || !el.contains(trigger) || Math.abs(el.scrollTop - before) > 1) return;
+        if (full || !opening || !step.open || !el.contains(trigger) || Math.abs(el.scrollTop - before) > 1) return;
         const view = el.getBoundingClientRect();
         const row = trigger.getBoundingClientRect();
         const bottom = Math.min(view.bottom, el.closest(".thread")?.getBoundingClientRect().bottom ?? view.bottom);
@@ -162,17 +216,22 @@ export function ActivityViewport({ live, children, pages, onReadStep }: {
       });
     }}>
     <div className="process-timeline" ref={content}>
-      <ClaudePageContents viewport={viewport} pages={pages}>{children}</ClaudePageContents>
+      <OpenProcessTools value={opened}>
+        <ClaudePageContents viewport={viewport} pages={pages} full={full} onRestore={onRestore}>{children}</ClaudePageContents>
+      </OpenProcessTools>
     </div>
   </div>;
-  return <div className="claude-process-rail" data-live={live}>{view}</div>;
-}
-
-export function DshActivityBody({ rows, renderRow }: {
-  rows: TimelineRow[];
-  renderRow: (row: TimelineRow, nested: boolean) => ReactNode;
-}) {
-  return <div className="dsh-activity-body"><div className="dsh-activity-content">
-    {rows.map(row => renderRow(row, true))}
-  </div></div>;
+  return <div className="claude-process-rail" data-live={live}>
+    {view}
+    {live && !full && !pages?.newer && <button type="button" className="flow-latest"
+      aria-label="回到最新一步" title="回到最新一步" onClick={() => {
+        const body = viewport.current;
+        if (!body) return;
+        reading.current?.resume?.();
+        reading.current = null;
+        following.current = true;
+        body.scrollTop = body.scrollHeight;
+        lastTop.current = body.scrollTop;
+      }}><Icon name="chev" size={18} /></button>}
+  </div>;
 }
