@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.26** · Current source uses wire protocol v108
+**Product version: v6.0.26** · Current source uses wire protocol v109
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -41,7 +41,7 @@ paging and the dark-theme snow effect.
   Claude, Codex, DSH and Gemini support steering or queueing while busy, depending
   on the current session state.
 - **Manage longer tasks.** `/goal` exposes each engine's native progress, budget
-  and controls. Use `/btw` in Claude, Codex or DSH 0.3.0-rc.4 with the side chat
+  and controls. Use `/btw` in Claude, Codex or DSH (0.3.0-rc.4 or 0.4.0-rc.2) with the side chat
   plugin enabled to ask a separate question while the main task continues.
   Enable conversation navigation in Settings → Appearance → Reading and input.
   Each side chat with at least two questions gets its own navigation rail and
@@ -87,7 +87,7 @@ library. Work sessions and material are separate from Code.
 
 ## Engines and features
 
-Code supports **DSH 0.3.0-rc.4** and **0.2.2-rc.1** with a white and blue
+Code supports **DSH 0.4.0-rc.2**, **0.3.0-rc.4** and **0.2.2-rc.1** with a white and blue
 default palette. It supports native commands, Skills,
 questions and approvals, steering/queueing, Goals, subagents, jobs and artifact
 previews. On macOS, [Desktop sharing](docs/dsh-integration.md#desktop-sharing)
@@ -108,7 +108,7 @@ and extensions still depend on the native installation on the selected device.
 | Models and reasoning | Native models and supported levels | Native models, reasoning effort, service tier | Native models, reasoning levels, permissions and presets | Native models, supported reasoning levels and permission modes |
 | Plan | Native Plan mode | Native Plan collaboration mode | Native command catalog; depends on the preset | Native `/plan` |
 | Goal | Completion condition, check count, latest feedback, token usage and elapsed time | Objective, optional token budget, pause/resume, complete and clear | Objective, round limit, pause/resume, complete and clear | Native `/goal` and goal panel |
-| `/btw` side conversation | Supported | Supported | Requires 0.3.0-rc.4 and the active side chat plugin | — |
+| `/btw` side conversation | Supported | Supported | Requires 0.3.0-rc.4 or 0.4.0-rc.2 with the active side chat plugin | — |
 | Archive and delete | Archive, restore, delete | Archive, restore, delete | Archive and restore; no deletion | Hide and restore visibility. Deletion requires agy ≥ 1.5.19 |
 | Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree | — |
 | File changes | Project Git diff and per-turn records | Project Git diff and per-turn records | Project Git diff and native per-turn snapshots; released, unsaved snapshots cannot be recovered | Project Git diff and tool diffs exposed by ACP |
@@ -151,9 +151,9 @@ outputs, automation, runtime settings, plugins, presets, terminals and diagnosti
 - **Settings and extensions:** save settings according to native application scopes and manage local plugins/bundles. Changes requiring restart remain pending until the next launch.
 - **Plugin market:** enable the native market bundle to add indexes, search, install and read plugin details. Installed packages support compatible version updates. Optional official-plugin cards support explicit enablement and conversation dismissal.
 
-**Native side chats** require the updated Web client, Wrapper and DSH 0.3.0-rc.4.
+**Native side chats** require the updated Web client, Wrapper and DSH 0.3.0-rc.4 or 0.4.0-rc.2.
 Follow the [DSH integration guide](docs/dsh-integration.md) to activate
-`@deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4`. Use the side chat menu, a text
+the matching version of `@deepseek-ai/dsh-client-ui-sidechat`. Use the side chat menu, a text
 selection, `/side` or `/btw` to start a side chat. Reopen recent side chats from
 their parent session.
 
@@ -327,7 +327,7 @@ Prepare at least one working engine:
 - **Codex:** an authenticated official CLI. Shared control requires both
   `codex app-server daemon --help` and `codex app-server proxy --help`.
 
-- **DSH (optional):** Use `@deepseek-ai/dsh` at `0.2.2-rc.1` or `0.3.0-rc.4`. Node 24.x from 24.22.3 works with both. Follow [DSH integration](docs/dsh-integration.md)
+- **DSH (optional):** Use `@deepseek-ai/dsh` at `0.2.2-rc.1`, `0.3.0-rc.4` or `0.4.0-rc.2`. All three support Node 24.x from 24.22.3. Follow [DSH integration](docs/dsh-integration.md)
   to start the local API, load the metadata plugin and pair. Wrapper installation does not install or upgrade DSH automatically.
 
 Codex and Claude Code sessions can call `inspect_file` to inspect files inside their workspace in the background.

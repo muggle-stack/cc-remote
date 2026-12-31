@@ -1,12 +1,13 @@
 """Host-owned DSH schedules; management reads never activate a session."""
 from __future__ import annotations
 
+import asyncio
 import os
 import hashlib
 import json
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, native_session_id, native_side_ids, wire_session_id
+from cc_remote.wrapper.dsh_client import DSH_040_VERSION, DshError, native_session_id, native_side_ids, wire_session_id, write_generation
 
 FIELDS = ("id", "kind", "title", "prompt", "scheduledAt", "afterSeconds", "everySeconds",
           "time", "timeZone", "weekdays", "expression", "rrule", "updatedAt", "executionActive", "deliveryFloorEndsAt")
@@ -41,7 +42,7 @@ def item(row):
     if sid:
         data["target"]["sid"] = sid
     if target.get("create"):
-        data["target"]["create"] = {k: target["create"][k] for k in ("cwd", "agentPreset") if k in target["create"]}
+        data["target"]["create"] = {k: target["create"][k] for k in ("cwd", "workspaceId", "agentPreset") if k in target["create"]}
     return DshItem(id=row["id"], sid=sid, title=row["title"], detail=row["prompt"][:65536],
                    state=row["status"], data=data)
 
@@ -53,6 +54,15 @@ async def read(runtime, cmd, response):
         return [DshItem(id="cleanup", data={"count": len(ended), "revision": cleanup_revision(ended)})]
     if cmd.kind == "schedules":
         offset = cmd.before_seq or 0
+        if not offset and await runtime.client.host_version() == DSH_040_VERSION:
+            try:
+                async with asyncio.timeout(2):
+                    limits = await runtime.client.rpc("schedule/deliveryLimits", generation=runtime.client.generation)
+                seconds = limits.get("newSessionIntervalSeconds") if isinstance(limits, dict) else None
+                if type(seconds) is int and 0 < seconds <= 2**53 - 1:
+                    response.new_session_interval_seconds = seconds
+            except (DshError, TimeoutError):
+                pass  # Optional hint; never hide the actual task list.
         response.has_more = len(rows) > offset + 128
         response.next_seq = offset + 128 if response.has_more else None
         return [item(row) for row in rows[offset:offset + 128]]
@@ -85,10 +95,15 @@ async def target(runtime, value):
             raise DshError("private_session", "请选择当前设备上的普通会话。")
         return {"kind": kind, "sessionId": native}
     create = value.get("create", {})
-    if not isinstance(create, dict) or set(create) - {"cwd", "agentPreset"}:
+    if not isinstance(create, dict) or set(create) - {"cwd", "workspaceId", "agentPreset"}:
         raise DshError("invalid_control", "新会话配置无效。")
     if any(not isinstance(v, str) or not v or "\0" in v or len(v) > 4096 for v in create.values()):
         raise DshError("invalid_control", "新会话配置无效。")
+    if "workspaceId" in create:
+        from cc_remote.wrapper.dsh_workspace import choices
+        if "cwd" in create or not any(row.id == create["workspaceId"] and not row.data.get("unavailable")
+                                      for row in await choices(runtime)):
+            raise DshError("invalid_control", "请选择当前可用的 DSH 工作区，工作区不能与项目目录同时指定。")
     if create.get("cwd") and not os.path.isabs(create["cwd"]):
         raise DshError("invalid_control", "项目路径必须为设备上的绝对路径。")
     return {"kind": kind, "create": create}
@@ -112,6 +127,7 @@ def fields(value, *, creating=False):
 
 async def manage(runtime, body):
     action = body["action"]
+    generation = await write_generation(runtime.client)
     if action == "schedule_cleanup":
         allowed = [row for row in await catalog(runtime) if row.get("status") == "ended"]
         if body.get("revision") != cleanup_revision(allowed):
@@ -129,7 +145,7 @@ async def manage(runtime, body):
         for identity, revision in confirmed:
             try:
                 value = await runtime.client.rpc("schedule/edit", {"request": {
-                    "id": identity, "expectedUpdatedAt": revision, "action": "delete"}})
+                    "id": identity, "expectedUpdatedAt": revision, "action": "delete"}}, generation=generation)
                 if not isinstance(value, dict):
                     raise DshError("schedule_unknown", "本项清理结果未确认。", outcome_unknown=True)
                 if value.get("code"):
@@ -146,7 +162,7 @@ async def manage(runtime, body):
     if action == "schedule_create":
         request = fields(body.get("request"), creating=True)
         request["target"] = await target(runtime, request.get("target"))
-        value = await runtime.client.rpc("schedule/create", {"request": request})
+        value = await runtime.client.rpc("schedule/create", {"request": request}, generation=generation)
         if not isinstance(value, dict) or not value.get("id"):
             raise DshError("schedule_unknown", "创建结果未确认，请刷新任务列表；不会自动重建。", outcome_unknown=True)
         return "定时任务已创建。"
@@ -154,7 +170,7 @@ async def manage(runtime, body):
     if not row:
         raise DshError("not_found", "任务不存在或当前不可见，请刷新。")
     if action == "schedule_run":
-        value = await runtime.client.rpc("schedule/run", {"request": {"id": row["id"]}})
+        value = await runtime.client.rpc("schedule/run", {"request": {"id": row["id"]}}, generation=generation)
         text = "执行指令已送达；完成情况请查看目标会话。"
     else:
         if "expectedUpdatedAt" not in body or body["expectedUpdatedAt"] != row.get("updatedAt"):
@@ -173,7 +189,7 @@ async def manage(runtime, body):
             text = "任务已更新。"
         else:
             raise DshError("unsupported", "任务操作尚未适配。")
-        value = await runtime.client.rpc("schedule/edit", {"request": request})
+        value = await runtime.client.rpc("schedule/edit", {"request": request}, generation=generation)
     if not isinstance(value, dict):
         raise DshError("schedule_unknown", "任务操作结果未确认，请刷新核实。", outcome_unknown=True)
     if value.get("code"):

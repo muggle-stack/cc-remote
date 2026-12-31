@@ -24,6 +24,8 @@
 .dsh-reader-message{padding:15px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 .dsh-reader-message>small{display:block;color:var(--dim);margin-bottom:8px}
 .dsh-reader-message .md{font-size:14px}
+.dsh-reader-match{white-space:pre-wrap;font-size:14px;line-height:1.6}
+.dsh-reader-match mark,.dsh-search mark{background:var(--accent-weak);color:var(--accent);font-weight:600}
 .dsh-references{max-height:270px;overflow:auto;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 4px 18px #0001;margin:0 0 8px;padding:6px;overscroll-behavior:contain}
 .dsh-feature-caption{font-size:12px;color:var(--dim);padding:5px 9px}
 .dsh-references [role=option]{width:100%;display:flex;align-items:center;gap:9px;border:0;background:transparent;border-radius:6px;text-align:left;padding:9px;cursor:pointer}

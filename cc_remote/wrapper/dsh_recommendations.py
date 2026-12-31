@@ -1,6 +1,6 @@
 """Native official-plugin action cards, with exact proposal and turn ownership."""
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id
+from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS, native_session_id
 from cc_remote.wrapper.dsh_card_blocks import ACTION, card_answer
 from cc_remote.wrapper.dsh_plugins import label
 from cc_remote.wrapper.dsh_stream import DshProjection
@@ -21,7 +21,7 @@ async def read(runtime, cmd):
                  if row.get("action") == ACTION}
     if not proposals:
         return []
-    modern = await client.host_version() == TESTED_DSH_VERSION
+    modern = await client.host_version() in MODERN_DSH_VERSIONS
     bundles = {row["name"]: row for row in await client.rpc("pluginManager/listBundles")
                if row.get("official") and row.get("optional") and row.get("availability") != "missing"
                and not row.get("readOnlyReason") and not row.get("error")}
@@ -62,7 +62,7 @@ async def act(runtime, sid, body):
     cards = await view(runtime.client, sid)
     call, verb = body.get("call"), body.get("verb")
     proposal = cards.get("proposals", {}).get(call) if isinstance(call, str) else None
-    modern = await runtime.client.host_version() == TESTED_DSH_VERSION
+    modern = await runtime.client.host_version() in MODERN_DSH_VERSIONS
     identity = "cardId" if modern else "callId"
     if (not proposal or proposal.get("action") != ACTION or verb not in ("enable", "dismiss")
             or (modern and proposal.get(identity) != call)

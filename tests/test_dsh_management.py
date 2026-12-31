@@ -44,7 +44,9 @@ async def test_schedule_edit_preserves_original_session_and_observed_record():
     machine, _, runtime, client = setup_runtime()
     record = {"id": "task", "kind": "every", "title": "Review", "prompt": "Check", "everySeconds": 300, "scheduledAt": "2026-10-22T00:00:00Z"}
     calls = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
+        if endpoint in ("schedule/create", "schedule/edit"):
+            assert generation == client.generation
         calls.append((endpoint, args))
         if endpoint == "schedule/catalog":
             return [{**record, "target": {"kind": "session", "sessionId": "other"}, "status": "active", "updatedAt": "rev1"}]

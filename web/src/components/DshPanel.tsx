@@ -12,6 +12,7 @@ import type { DshApiClient } from "../dsh-api";
 import { DshTeam, DshChildModel } from "./DshTeam";
 import type { CatalogModel, DshItem, DshState } from "../protocol";
 import { EngineIcon, Icon } from "../icons";
+import { DshExcerpt } from "./DshSearch";
 import { MessageBlock } from "./MessageBlock";
 import { mergeDshPages } from "../dsh-management-pages";
 import "./DshFeatures.css";
@@ -21,7 +22,11 @@ const DshWorkspace = lazy(() => import("./DshWorkspace"));
 const DshConnectors = lazy(() => import("./DshConnectors"));
 const DshTerminal = lazy(() => import("./DshTerminal"));
 
-export type DshPanelSelection = { kind: "subagents" | "jobs" | "deliverables" | "diagnostics" | "conversation" | "plugins" | "workflows" | "trajectory" | "stats" | "schedules" | "settings" | "presets" | "bundles" | "terminals" | "workspace" | "mcp"; target?: string; query?: string };
+function focusMatch(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "center" });
+}
+
+export type DshPanelSelection = { kind: "subagents" | "jobs" | "deliverables" | "diagnostics" | "conversation" | "plugins" | "workflows" | "trajectory" | "stats" | "schedules" | "settings" | "presets" | "bundles" | "terminals" | "workspace" | "mcp"; target?: string; query?: string; match?: string };
 const states: Record<string, string> = { error: "运行异常", enabled: "已启用", disabled: "已停用", running: "运行中", inactive: "未运行", stopping: "停止中", completed: "已结束", killed: "已停止", failed: "失败", active: "正常", unknown: "未知", unavailable: "暂不可用", corrupt: "记录异常" };
 
 export default function DshPanel({ sid, selection, api, state, models = [], onClose, onOpenFile, onOpenSession, onOpenAgent, onCompose }: {
@@ -72,7 +77,8 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
     if (tab === "workspace" || tab === "mcp" || tab === "stats" || tab === "jobs" || tab === "settings" || tab === "presets" || tab === "bundles" || tab === "schedules" || tab === "terminals") { setLoading(false); return; }
     setLoading(true);
     api.read(sid, child ? "conversation" : tab === "conversation" ? "conversation" : tab,
-      { target_sid: child?.sid ?? (parent !== sid ? parent : undefined), query: !child && tab === "subagents" ? "team" : selection.query, signal: abort.signal })
+      { target_sid: child?.sid ?? (parent !== sid ? parent : undefined), query: !child && tab === "subagents" ? "team" : tab === "conversation" ? selection.query : undefined,
+        search_match: tab === "conversation" ? selection.match : undefined, signal: abort.signal })
       .then(async result => {
         if (abort.signal.aborted) return;
         if (tab === "subagents" && !child && parent === sid && result.has_more && result.next_seq != null) {
@@ -88,7 +94,7 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
       }).catch(err => { if (!abort.signal.aborted) setError(String(err.message)); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [api, sid, tab, parent, child, selection.query, revision]);
+  }, [api, sid, tab, parent, child, selection.query, selection.match, revision]);
 
   useEffect(() => {
     if (tab !== "jobs" || !jobId) return;
@@ -197,7 +203,10 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
             {jobId === job.id && <>{jobLossy && <p>较早输出已被原生运行时清理。</p>}<pre className="dsh-job-output">{jobOutput || "暂无输出"}</pre></>}</article>)}
           {!state?.jobs?.length && <p className="dsh-feature-empty">当前没有后台任务</p>}
         </> : items.map(item => child || tab === "conversation"
-          ? <article key={item.id} className="dsh-reader-message"><small>{item.title}</small><MessageBlock text={item.detail} done onOpenFile={(path, line) => onOpenFile(path, child?.sid ?? sid, line)} /></article>
+          ? item.state === "match"
+            ? <article key={item.id} className="dsh-reader-message dsh-reader-match" ref={focusMatch}>
+                <span><DshExcerpt item={item} /></span></article>
+            : <article key={item.id} className="dsh-reader-message"><small>{item.title}</small><MessageBlock text={item.detail} done onOpenFile={(path, line) => onOpenFile(path, child?.sid ?? sid, line)} /></article>
           : tab === "subagents" && item.state === "team"
           ? <DshTeam key={"team-" + item.data?.generation} item={item} busy={actionPending} notice={notice} manage={manageTeam} />
           : <article key={item.id} className="dsh-feature-row">

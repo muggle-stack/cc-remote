@@ -186,16 +186,17 @@ async def test_workspace_path_alias_and_invalid_baseline(tmp_path):
     real.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(real, target_is_directory=True)
-    frame = {"type": "baseline", "value": {"items": [{"path": str(alias), "workspaceId": "project"}]}}
+    frame = {"type": "baseline", "value": {"archivedSessionIds": [], "items": [
+        {"path": str(alias), "workspaceId": "project", "sessionIds": []}]}}
 
     async def stream(*args):
         yield frame
 
     client.stream = stream
-    assert await dsh_workspace.destination(client, str(real)) == {"workspaceId": "project"}
+    assert await dsh_workspace.destination(runtime, str(real)) == {"workspaceId": "project"}
     frame["type"] = "changed"
     with pytest.raises(DshError):
-        await dsh_workspace.destination(client, str(real))
+        await dsh_workspace.destination(runtime, str(real))
     await runtime.close()
 
 
@@ -276,6 +277,7 @@ async def test_fork_pagination_ignores_turns_before_descriptor():
         return {"type": "event", "event": {"seq": seq, "type": kind}}
 
     client = SimpleNamespace(
+        host_version=AsyncMock(return_value="0.3.0-rc.4"), generation="peer",
         list_sessions=AsyncMock(return_value=[dict(sessionId="kid", origin="subagent", parentSessionId="root")]),
         rpc=AsyncMock(side_effect=[
             {"records": [row(12, "turn/start"), row(13, "turn/end")], "hasMore": True},

@@ -31,7 +31,8 @@ async def test_search_read_is_private_and_never_creates_an_agent(private):
     assert deserialize(serialize(cmd)) == cmd
     response = await machine._handle(cmd)
     assert [item.sid for item in response.items] == ([] if private else ["dsh@match"])
-    assert response.has_more
+    # Only the native Host claims there is another hit. None was visible.
+    assert not response.has_more
     assert response.request_id == cmd.cmd_id and response.to == "browser"
     assert not is_downstream(response) and machine.sessions == {}
     assert not response.error

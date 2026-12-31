@@ -4,7 +4,7 @@ import {
   acceptanceKindFor, canSubmitSteer, pendingAcceptanceIds,
   type SteerAcceptanceKind,
 } from "./pending-steers";
-import type { AskDismissAction, AntigravityState, AntigravityOption, NativeCommandInfo, DshState, DshPreset, DshPermissionOption, DshCommandResult } from "./protocol";
+import type { AskDismissAction, AntigravityState, AntigravityOption, NativeCommandInfo, DshState, DshItem, DshPreset, DshPermissionOption, DshCommandResult } from "./protocol";
 import type { DeviceView } from "./device-view-cache";
 import { isPresentableProcessBlock } from "./process-blocks";
 import { reduceWithRetainedArtifacts } from "./artifact-retention";
@@ -448,6 +448,7 @@ export interface AppState {
     error?: string | null;
   };
   dshPresets?: DshPreset[];
+  dshWorkspaces?: DshItem[];
   dshPermissions?: DshPermissionOption[];
   dshError?: string | null;
   // connection / global UI
@@ -5687,7 +5688,7 @@ function reduceEvent(
           cwd: e.cwd, model: e.antigravity_model,
           options: e.antigravity_options ?? [], commands: e.antigravity_commands ?? [], error: e.error,
         } } : {}),
-        ...(e.engine === "dsh" ? { dshPresets: e.dsh_presets ?? [], dshPermissions: e.dsh_permissions ?? [], dshError: e.error ?? null } : {}),
+        ...(e.engine === "dsh" ? { dshPresets: e.dsh_presets ?? [], dshWorkspaces: e.dsh_workspaces ?? [], dshPermissions: e.dsh_permissions ?? [], dshError: e.error ?? null } : {}),
         catalogDefaultCwd,
       };
     }

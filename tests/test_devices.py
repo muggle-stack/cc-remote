@@ -18,7 +18,7 @@ from cc_remote.protocol import (
     GetAgentSettings, GetResourceProfile, SetResourceProfile,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
-    deserialize, serialize,
+    NewSession, ReadDsh, deserialize, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
 from cc_remote.relay import server
@@ -164,11 +164,15 @@ def test_incompatible_device_is_visible_only_to_its_owner_and_clears_on_reconnec
                 time.sleep(0.01)
 
 
-@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105, 106, 107])
+@pytest.mark.parametrize("legacy_version", [100, 102, 103, 104, 105, 106, 107, 108])
 def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, monkeypatch, legacy_version):
     monkeypatch.setattr(server, "_login_limiter", server.LoginRateLimiter())
     server._pair_limiter.reset()
     cfg = _cfg(tmp_path)
+    create_dsh = NewSession(engine="dsh", cwd="/demo", dsh_workspace_id="beta",
+                            request_id="dsh-create", cmd_id="create-workspace", msg_id="first")
+    read_dsh = ReadDsh(sid="dsh@a", kind="conversation", target_sid="dsh@b", query="needle",
+                       search_match="response:" + "f" * 64, cmd_id="read-match")
     with TestClient(create_app(cfg), base_url=cfg.public_origin) as client:
         assert client.post("/api/login", json={"password": cfg.login_password}).status_code == 200
         code = client.post("/api/devices/pairing").json()["code"]
@@ -226,16 +230,33 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                                 SetResourceProfile(request_id="idle", mode="balanced",
                                                    claude_idle_reclaim=True, cmd_id="enable")):
                     browser.send_text(serialize(request))
-                    if legacy_version == 107 and request.request_id != "idle":
+                    if legacy_version >= 108 or (legacy_version == 107 and request.request_id != "idle"):
                         forwarded = wrapper.receive_json()
-                        assert forwarded["v"] == 107 and forwarded["type"] == request.type
-                        assert "claude_idle_reclaim" not in forwarded
+                        assert forwarded["v"] == legacy_version and forwarded["type"] == request.type
+                        assert ("claude_idle_reclaim" in forwarded) == (request.request_id == "idle")
                         continue
                     unsupported = browser.receive_json()
                     assert unsupported["type"] == "resource_profile" and unsupported["error"]
                     assert unsupported["request_id"] == request.request_id
                     if request.cmd_id:
                         assert browser.receive_json()["cmd_id"] == request.cmd_id
+
+                browser.send_text(serialize(create_dsh))
+                rejected = deserialize(browser.receive_text())
+                assert rejected.code == "dsh_workspace_upgrade" and rejected.request_id == create_dsh.request_id
+                assert rejected.msg_id == create_dsh.msg_id and rejected.to == "browser"
+                assert browser.receive_json()["cmd_id"] == create_dsh.cmd_id
+                browser.send_text(serialize(read_dsh))
+                unavailable = deserialize(browser.receive_text())
+                assert unavailable.type == "dsh_read_result" and unavailable.request_id == read_dsh.cmd_id
+                assert unavailable.sid == read_dsh.sid and unavailable.kind == read_dsh.kind
+                assert not unavailable.available and unavailable.to == "browser" and "Wrapper" in unavailable.error
+                assert browser.receive_json()["cmd_id"] == read_dsh.cmd_id
+                for regular, field in ((create_dsh, "dsh_workspace_id"), (read_dsh, "search_match")):
+                    browser.send_text(serialize(regular.model_copy(update={field: None, "cmd_id": "plain-" + field})))
+                    forwarded = wrapper.receive_json()
+                    assert forwarded["cmd_id"] == "plain-" + field and field not in forwarded
+
                 browser.send_text(serialize(GetAgentSettings(
                     session_id="session", request_id="labels", run_ids=["agent"])))
                 if legacy_version < 104:
@@ -310,6 +331,9 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
             with client.websocket_connect(browser_url, headers=browser_headers) as browser:
                 browser.send_text(serialize(Hello(role="client", client_id="browser")))
                 assert wrapper.receive_json()["v"] == PROTOCOL_VERSION
+                for command, field in ((create_dsh, "dsh_workspace_id"), (read_dsh, "search_match")):
+                    browser.send_text(serialize(command))
+                    assert wrapper.receive_json()[field] == getattr(command, field)
 
 
 def test_resource_mode_is_confirmed_to_writer_and_synced_to_other_device_viewers(tmp_path, monkeypatch):

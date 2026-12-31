@@ -4,7 +4,7 @@
 
 自托管 · 多会话 · 多设备 · 实时工具过程 · Code / Work · Web / PWA / TUI
 
-**产品版本：v6.0.26** · 当前源码通信协议（Wire protocol v108）
+**产品版本：v6.0.26** · 当前源码通信协议（Wire protocol v109）
 
 [English](README_en.md) · [Release 安装（推荐）](#安装与升级) · [功能对照](#引擎与功能) · [源码体验](#快速开始) ·
 [界面导览](#界面导览) · [终端工作台](#terminal-workspace) · [文档](#文档) · [更新记录](CHANGELOG_zh.md)
@@ -34,7 +34,7 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 - **跟进完整过程**：查看流式回复、引擎公开的思考摘要、计划、工具调用、命令输出、
   文件改动和审批。Claude、Codex、DSH 和 Gemini 均支持运行中补充或排队，具体操作取决于当前会话状态。
 - **管理长任务**：通过 `/goal` 设置目标，查看进展并使用各引擎原生的预算与控制。
-  Claude、Codex 和已启用侧聊插件的 DSH 0.3.0-rc.4 支持用 `/btw` 单独提问，主任务继续运行。
+  Claude、Codex 和已启用配套侧聊插件的 DSH 0.3.0-rc.4 或 0.4.0-rc.2 支持用 `/btw` 单独提问，主任务继续运行。
   每位用户在每条主会话下最多可打开 8 个侧聊，设备总会话数仍受配置限制。收起面板会保留侧聊。
   其他主会话有未关闭的侧聊时，点侧聊面板顶部带数字的「管理侧聊」图标即可查看和关闭。
   在「设置 → 外观 → 阅读与输入」开启「会话导航」后，侧聊有两轮及以上问答时，左侧会显示历史刻度。
@@ -64,7 +64,7 @@ cc-remote 把本机 agent 的会话、工具过程、文件和运行控制带到
 
 ## 引擎与功能
 
-Code 可接入 **DSH 0.3.0-rc.4** 和 **0.2.2-rc.1**，默认使用白蓝配色。
+Code 可接入 **DSH 0.4.0-rc.2**、**0.3.0-rc.4** 和 **0.2.2-rc.1**，默认使用白蓝配色。
 支持原生命令、Skills、询问与审批、引导/排队、Goal、子代理、后台任务和产物预览。
 macOS 上可选用 [DSH 桌面端共享](docs/dsh-integration.md#desktop-sharing)，在官方桌面端和 cc-remote 里继续同一个会话。
 默认共享模式会在桌面应用退出后暂停写入，重开后自动重连。希望退出后继续用手机对话，可以在安装 Wrapper 时启用[自动交接](docs/dsh-integration.md#installer-managed-handoff)。只用 [Web 配对](docs/dsh-integration.md#standalone-web-host) 无需安装桌面应用。
@@ -81,7 +81,7 @@ macOS 上可选用 [DSH 桌面端共享](docs/dsh-integration.md#desktop-sharing
 | 模型与思考 | 原生模型与支持的档位 | 原生模型、思考强度、服务档位 | 原生模型、推理档位、权限与模式预设 | 原生模型、支持的思考档位和权限模式 |
 | Plan | 原生 Plan 模式 | 原生 Plan 协作模式 | 原生命令；以当前预设目录为准 | 原生 `/plan` |
 | Goal | 完成条件、检查轮次、最近检查结果、Token 用量和耗时 | 目标、可选 Token 预算、暂停／继续、完成和清除 | 目标、轮次上限、暂停／继续、完成和清除 | 原生 `/goal` 和目标面板 |
-| `/btw` 侧聊 | 支持 | 支持 | 需 0.3.0-rc.4 和已激活的侧聊插件 | — |
+| `/btw` 侧聊 | 支持 | 支持 | 需 0.3.0-rc.4 或 0.4.0-rc.2，且已激活侧聊插件 | — |
 | 归档与删除 | 归档、恢复、删除 | 归档、恢复、删除 | 归档、恢复；不支持删除 | 隐藏、恢复显示；删除需 agy ≥ 1.5.19 |
 | 会话派生 | 支持 | 支持；可派生到独立 worktree | 原生持久化派生；不支持 worktree | — |
 | 文件差异 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、逐轮改动记录 | 项目 Git Diff、原生逐轮快照；已释放且未保存的旧快照不可恢复 | 项目 Git Diff、ACP 提供的工具差异 |
@@ -119,8 +119,8 @@ macOS 和 Linux 上可为新建或重新打开的 Gemini 会话接入[后台 Chr
 - **运行设置与扩展**：按原生接口的生效范围保存参数，管理本机插件与插件包；需要重启的修改保留到下次启动。
 - **插件市场**：启用原生插件市场后，在插件源页添加索引、搜索、安装并查看详情；本机插件可选择兼容版本更新。可选插件推荐支持直接启用或在本会话忽略。
 
-**原生侧聊**需要配套的网页、Wrapper 和 DSH 0.3.0-rc.4。按 [DSH 接入说明](docs/dsh-integration.md)启用并激活
-`@deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4` 后，可从侧聊菜单、选中文本、`/side` 或 `/btw` 发起侧聊。
+**原生侧聊**需要配套的网页、Wrapper 和 DSH 0.3.0-rc.4 或 0.4.0-rc.2。按 [DSH 接入说明](docs/dsh-integration.md)启用并激活
+与 Host 同版本的 `@deepseek-ai/dsh-client-ui-sidechat` 后，可从侧聊菜单、选中文本、`/side` 或 `/btw` 发起侧聊。
 可从原会话重新打开用过的侧聊。
 
 DSH 仅支持 Code。归档会隐藏会话并保留原生历史，当前不支持删除会话。插件市场使用本机 DSH 配置的来源。
@@ -246,7 +246,7 @@ Wrapper 主动出站连接 Relay，设备不需要开放公网入站端口。Rel
 - **Codex**：已登录的官方 CLI。共享控制需要同时支持
   `codex app-server daemon --help` 和 `codex app-server proxy --help`。
 
-- **DSH（可选）**：支持 `@deepseek-ai/dsh` 的 `0.2.2-rc.1` 和 `0.3.0-rc.4`，两版可共用 Node 24.22.3 及以上的 24.x。先按 [DSH 接入说明](docs/dsh-integration.md)
+- **DSH（可选）**：支持 `@deepseek-ai/dsh` 的 `0.2.2-rc.1`、`0.3.0-rc.4` 和 `0.4.0-rc.2`，三版可共用 Node 24.22.3 及以上的 24.x。先按 [DSH 接入说明](docs/dsh-integration.md)
   启动本地 API、加载元数据插件并完成配对；普通 Wrapper 安装不会自动安装或升级 DSH。
 
 Codex 和 Claude 的 Code 会话可以用 `inspect_file` 在后台查看当前工作目录中的文件。

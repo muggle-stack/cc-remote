@@ -36,8 +36,8 @@ async def exercise(machine, runtime, sid, child):
             client_id=browser, cmd_id=uuid4().hex))
         assert (result.status == "success") == success, result
         return result
-    from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
-    if await runtime.client.host_version() == TESTED_DSH_VERSION:
+    from cc_remote.wrapper.dsh_client import MODERN_DSH_VERSIONS
+    if await runtime.client.host_version() in MODERN_DSH_VERSIONS:
         activity = (await read("diagnostics", query="session-activity")).items
         header = activity[0].data
         assert header["reading"]

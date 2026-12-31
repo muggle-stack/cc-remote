@@ -1,4 +1,5 @@
 /** Bounded authenticated integration endpoints over native DSH services. */
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isAbsolute, normalize, relative, resolve } from 'node:path';
 export const name = 'cc-remote-metadata';
@@ -11,20 +12,42 @@ export function apply(ctx) {
 export async function metadata(ctx, request) {
   const params = new URL(request.url).searchParams;
   const sid = params.get('sessionId'), query = params.get('query');
-  if (!SID.test(sid ?? '') || [...params.keys()].some(k => !['sessionId','query'].includes(k) || params.getAll(k).length !== 1) || (query && query.length > 1000)) return Response.json({}, {status:400});
+  const match = params.get('match');
+  if (match !== null && (!query || !/^(prompt|response|thinking|tool-call):[a-f0-9]{64}$/u.test(match)))
+    return Response.json({}, {status:400});
+  if (!SID.test(sid ?? '') || [...params.keys()].some(k => !['sessionId','query','match'].includes(k) || params.getAll(k).length !== 1) || (query && query.length > 1000)) return Response.json({}, {status:400});
   let observation, lease;
   try {
     observation = await ctx.sessionQuery.observeSession(sid, {signal: request.signal, projectionMode: 'all'});
     if (observation.header.version !== 4) return Response.json({}, {status:409});
     const live = ctx.agents.get(sid);
     if (!live) lease = await ctx.agentPresets.acquireScope(observation.projections?.values?.agentPreset ?? observation.header.agentPreset);
-    let matchSeq;
-    if (query) {
+    const version = createRequire(process.argv[1])('@deepseek-ai/dsh/package.json').version;
+    let matchSeq, excerpt;
+    if (query && version === '0.4.0-rc.2') {
+      // Optional service: the pre-0.4 Hosts do not register this dependency.
+      const search = ctx.get('sessionSearch');
+      if (!search) return Response.json({}, {status:503});
+      const fields = match ? [match.split(':')[0]] : ['prompt', 'response'];
+      const result = await search.searchSession({sessionId:sid, query, fields, limit:50}, {signal:request.signal});
+      if (result.sessionId !== sid) return Response.json({}, {status:409});
+      for (const {field, seq, snippet, highlights} of result.items) {
+        if (!Number.isSafeInteger(seq) || seq < 0 || !fields.includes(field)) continue;
+        if (match) {
+          const spans = highlights.map(({start, end}) => [start, end]);
+          const hash = createHash('sha256').update(snippet).update(JSON.stringify(spans)).digest('hex');
+          if (match !== field + ':' + hash) continue;
+          excerpt = {field, snippet, highlights};
+        }
+        matchSeq = seq;
+        break;
+      }
+    } else if (query && !match) {
       const matches = await ctx.sessionQuery.searchEvents({sessionId:sid,query,
         filters:[{kind:'type',values:['user/message','assistant/message']},{kind:'surface',values:['current']}],limit:20});
       matchSeq = matches.items.find(e => e.sessionId === sid && e.surface === 'current')?.seq;
     }
-    const body = JSON.stringify({contract:3,version:createRequire(process.argv[1])('@deepseek-ai/dsh/package.json').version,
+    const body = JSON.stringify({contract:3,version,excerpt,
       sessionId:sid,commands:ctx.commands.list(live ?? lease.key),deliverables:producedFiles(observation.events, observation.header.cwd),matchSeq});
     if (Buffer.byteLength(body) > 1024 * 1024) return Response.json({}, {status:413});
     return new Response(body,{headers:{'content-type':'application/json','cache-control':'no-store'}});

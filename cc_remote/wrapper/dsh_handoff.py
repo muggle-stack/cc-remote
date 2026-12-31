@@ -129,6 +129,8 @@ class DshHandoff:
         self.authority = desktop.origin
         self.desktop = DshRuntime(machine, DshClient(desktop), handoff=self)
         self.web = DshRuntime(machine, WebOwner(socket, self), handoff=self)
+        self._pin_version(machine.cfg.dsh_handoff_version)
+        self.version_conflict = False
         # Same journal and owner-scoped sidechat index across both transports.
         self.sidechats = self.desktop.sidechats
         self.web.sidechats.rows = self.sidechats.rows
@@ -150,6 +152,9 @@ class DshHandoff:
         self.initialized = False
         self.web_generation = None
         self.closed = False
+
+    def _pin_version(self, version):
+        self.desktop.client.expected_version = self.web.client.expected_version = version
 
     def targets(self, cmd):
         return self.desktop.targets(cmd)
@@ -181,7 +186,9 @@ class DshHandoff:
                     await self.reconcile()
                     self.initialized = True
                     self.start()
-        return await self.primary.connection()
+        primary = self.primary
+        primary.client.check_version(await primary.client.host_version())
+        return await primary.connection()
 
     async def _watch(self):
         while not self.closed:
@@ -203,13 +210,15 @@ class DshHandoff:
         if not all(p.is_absolute() for p in paths) or paths[0] == paths[1]:
             raise DshError("invalid_connection", "自动交接需要两个不同的 DSH 本机套接字。")
         try:
-            await self.desktop.client.host_version()
+            version = await self.desktop.client.host_version()
+            self.desktop.client.check_version(version)
             target = self.desktop
         except DshError as exc:
             if exc.code != "desktop_offline":
                 raise
             target = self.web
         web = self.web.client
+        owned = None
         if not self.web_generation or self.web_generation != web.generation or target is not self.primary:
             try:
                 owned = await web.ownership()
@@ -224,18 +233,34 @@ class DshHandoff:
                     self.claimed.clear()
                     self.foreign.clear()
                     self.web_generation = None
-                elif self.claimed:
+                elif (self.claimed or self.returning
+                      or exc.code not in {"disconnected", "handoff_unavailable"}):
                     raise
-            else:
-                if web.generation != self.web_generation:
-                    self.foreign.clear()
                 else:
-                    # A claim can finish while the ownership snapshot is in flight.
-                    owned.update(self.claimed)
-                self.web_generation = web.generation
-                self.claimed = owned
-                for sid in owned:
-                    self.routes.setdefault(sid, self.web)
+                    self.web_generation = None
+        if target is self.web:
+            version = await web.host_version()
+            web.check_version(version)
+        elif owned is not None or self.web_generation:
+            if await web.host_version() != version:
+                # An unregistered socket pair has no trusted version on its
+                # first poll. Losing either side cannot resolve a conflict.
+                self.version_conflict = web.expected_version is None
+                raise DshError("version_mismatch", "DSH 桌面端与 Web Host 版本不同，已暂停交接。")
+            self.version_conflict = False
+        if self.version_conflict:
+            raise DshError("version_mismatch", "请确认两个 DSH Host 版本一致后重试。")
+        self._pin_version(version)
+        if owned is not None:
+            if web.generation != self.web_generation:
+                self.foreign.clear()
+            else:
+                # A claim can finish while the ownership snapshot is in flight.
+                owned.update(self.claimed)
+            self.web_generation = web.generation
+            self.claimed = owned
+            for sid in owned:
+                self.routes.setdefault(sid, self.web)
         if self.active[None]:
             return
         if target is not self.primary:

@@ -40,7 +40,7 @@ interface Props {
   readDsh?: DshRead;
   dshApi?: DshApiClient;
   dshTurns?: Turn[];
-  onDshSearch?: (sid: string, query: string) => void;
+  onDshSearch?: (sid: string, query: string, match?: string) => void;
   open: boolean;
   engine: Engine;
   space: Space;

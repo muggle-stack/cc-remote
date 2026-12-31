@@ -166,11 +166,16 @@ function Management({ sid, kind, api, onCompose, initialSearch = "" }: {
         {item.detail && <p>{item.detail}</p>}
         <div className="dsh-management-actions">
             {kind === "presets" && <>
-            {item.data?.current === item.id ? <small>当前会话</small> :
-              item.data?.selectable === true && item.state !== "failed" && <button className="dsh-primary" disabled={busy}
-                onClick={() => void mutate({ action: "preset_select", id: item.id, current: item.data?.current,
-                  generation: item.data?.generation })}>切换当前会话</button>}
-            <button disabled={busy || item.state === "failed"} onClick={() => onCompose("", item.id)}>用此预设新建会话</button><button disabled={busy || item.state !== "available"} onClick={() => void makeDefault(item)}>设为默认</button></>}
+              {item.data?.current === item.id && <small>当前会话</small>}
+              {item.state !== "missing" && <>
+                {item.data?.current !== item.id && item.data?.selectable === true && item.state !== "failed" &&
+                  <button className="dsh-primary" disabled={busy}
+                    onClick={() => void mutate({ action: "preset_select", id: item.id, current: item.data?.current,
+                      generation: item.data?.generation })}>切换当前会话</button>}
+                <button disabled={busy || item.state === "failed"} onClick={() => onCompose("", item.id)}>用此预设新建会话</button>
+                <button disabled={busy || item.state !== "available"} onClick={() => void makeDefault(item)}>设为默认</button>
+              </>}
+            </>}
           </div></>}
         {remove?.id === item.id && <div className="dsh-inline-confirm"><p>卸载这个插件包？正在使用的插件由 DSH 决定是否允许卸载。</p><button disabled={busy} onClick={() => setRemove(null)}>取消</button><button disabled={busy} onClick={() => void mutate({ action: "bundle_remove", name: item.id })}>确认卸载</button></div>}
       </article>)}

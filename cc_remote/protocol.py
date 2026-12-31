@@ -29,7 +29,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 108
+PROTOCOL_VERSION = 109
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -1437,6 +1437,7 @@ class NewSession(_Command):
     codex_profile_id: Optional[WireId] = None
     dsh_permission: Optional[str] = Field(default=None, min_length=1, max_length=256)
     dsh_agent_preset: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    dsh_workspace_id: Optional[WireId] = Field(default=None, exclude_if=lambda value: value is None)
     dsh_effort: Optional[str] = Field(default=None, min_length=1, max_length=64)
     antigravity_mode: Optional[str] = Field(default=None, min_length=1, max_length=256)
     antigravity_effort: Optional[str] = Field(default=None, min_length=1, max_length=256)
@@ -1469,7 +1470,7 @@ class NewSession(_Command):
             raise ValueError("a new session requires an explicit service tier")
         if self.engine == "dsh" and self.space != "code":
             raise ValueError("DSH supports Code sessions")
-        if self.engine != "dsh" and (self.dsh_agent_preset or self.dsh_effort or self.dsh_permission):
+        if self.engine != "dsh" and (self.dsh_agent_preset or self.dsh_effort or self.dsh_permission or self.dsh_workspace_id):
             raise ValueError("DSH controls require the DSH engine")
         if self.engine == "antigravity" and self.space != "code":
             raise ValueError("Gemini supports Code sessions")
@@ -2075,6 +2076,8 @@ class ReadDsh(_Command):
     job_id: Optional[str] = Field(default=None, min_length=1, max_length=256)
     query: str = Field(default="", max_length=1000)
     target_sid: Optional[WireId] = None
+    search_match: Optional[str] = Field(default=None, pattern=r"^(prompt|response|thinking|tool-call):[a-f0-9]{64}$",
+                                        exclude_if=lambda v: v is None)
     before_seq: Optional[int] = Field(default=None, ge=0)
 
 
@@ -2084,6 +2087,7 @@ class DshReadResult(_Base):
     request_id: WireId
     kind: DshReadKind
     items: list[DshItem] = Field(default_factory=list, max_length=256)
+    new_session_interval_seconds: Optional[int] = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     next_seq: Optional[int] = Field(default=None, ge=0)
     has_more: bool = False
     available: bool = True
@@ -2299,6 +2303,7 @@ class Models(_Base):
     antigravity_commands: list[NativeCommandInfo] = Field(default_factory=list, max_length=256)
     dsh_permissions: list[DshPermissionOption] = Field(default_factory=list, max_length=256)
     dsh_presets: list[DshPreset] = Field(default_factory=list, max_length=256)
+    dsh_workspaces: list[DshItem] = Field(default_factory=list, max_length=256, exclude_if=lambda value: not value)
     error: Optional[str] = Field(default=None, max_length=4096)
     engine: str
     models: list[dict[str, Any]] = []

@@ -50,11 +50,12 @@ async def test_cleanup_reads_full_catalog_rechecks_revision_and_never_replays_un
     rows = [{"id": str(i), "status": "ended", "updatedAt": "1", "target": {"kind": "session", "sessionId": "root"}} for i in range(140)]
     rows.append({"id": "active", "status": "active", "target": {"kind": "session", "sessionId": "root"}})
     calls = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
         calls.append(endpoint)
         if endpoint == "schedule/catalog":
             return rows
         assert endpoint == "schedule/edit"
+        assert generation == client.generation
         assert args == {"request": {"id": "0", "expectedUpdatedAt": "2", "action": "delete"}}
         raise DshError("lost", "未知", outcome_unknown=True)
     client.rpc = rpc
@@ -104,10 +105,11 @@ async def test_cleanup_only_deletes_confirmed_ids_when_more_visible_and_private_
     runtime.sidechats.rows["dsh@hidden"] = {"owner": "another", "parent": "dsh@root", "created": 1, "cut": 1}
     rows = [{"id": str(i), "status": "ended", "updatedAt": "1", "target": {"kind": "session", "sessionId": "root"}} for i in range(140)]
     requests = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
         if endpoint == "schedule/catalog":
             return rows
         assert endpoint == "schedule/edit"
+        assert generation == client.generation
         request = args["request"]
         requests.append(request)
         if len(requests) == 1:
@@ -134,10 +136,11 @@ async def test_cleanup_stops_on_partial_failure_and_replays_only_the_saved_resul
     machine, _, runtime, client = setup_runtime()
     rows = [{"id": str(i), "status": "ended", "updatedAt": "1", "target": {"kind": "session", "sessionId": "root"}} for i in range(3)]
     requests = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
         if endpoint == "schedule/catalog":
             return rows
         assert endpoint == "schedule/edit"
+        assert generation == client.generation
         request = args["request"]
         requests.append(request)
         if len(requests) == 1:

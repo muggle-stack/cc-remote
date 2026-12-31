@@ -126,7 +126,8 @@ Codex。已有的 `CC_REMOTE_CODEX_DAEMON=off` 设置也会保留。
 
 首次交互配对时，检测到 DSH Desktop 或命令行工具会询问是否允许接入 DSH。
 按回车接受推荐选项，输入 `n` 保留原设置并跳过接入。自动化安装仅在显式传入
-`--dsh-handoff` 时启用。已有 Desktop 需要与支持的 DSH `0.3.0-rc.4` 版本一致。
+`--dsh-handoff` 时启用。Desktop 和 Web Host 必须同为 `0.3.0-rc.4` 或同为 `0.4.0-rc.2`。
+全新安装默认选用 0.4.0-rc.2。升级已有的 DSH 前，先按[迁移说明](dsh-integration.md#upgrading-to-04)停写备份并验证配置。
 只装了 Desktop 也可以接入。新建 Web 服务时先复用兼容的 npm 版 DSH CLI 和 Node.js，
 缺少时从 nodejs.org 和 registry.npmjs.org 下载并校验专用版本，放在 Wrapper 私有目录。
 不会改变全局命令或复制登录凭据。尚未登录时请使用 DSH 原生登录。官方侧聊插件仍需按需启用。

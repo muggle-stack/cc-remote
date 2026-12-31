@@ -4296,7 +4296,7 @@ export default function App() {
               setCreateError(null);
               dispatch({ type: "exit_new_chat" });
             } else {
-              if (msg.code === "invalid_cwd"
+              if ((msg.code === "invalid_cwd" || msg.code === "dsh_invalid_cwd")
                   && createRequest.cwdSource === "inherited") {
                 dispatch({
                   type: "clear_scope_cwd",
@@ -6457,7 +6457,7 @@ export default function App() {
                             permissionMode?: PermissionMode,
                             permissionProfile?: string,
                             webSearch?: CodexWebSearchMode,
-                            serviceTier?: CodexServiceTier, nativeMode?: string): boolean => {
+                            serviceTier?: CodexServiceTier, nativeMode?: string, dshWorkspace?: string): boolean => {
     if (geminiSetup || engineSetupError || !wsRef.current || !state.newChat || newChatCodexProfileMissing
         || newChatClaudeProfileMissing
         || restoringSurfaceScope === activeScopeKey) {
@@ -6487,7 +6487,7 @@ export default function App() {
       } : undefined,
       engine === "claude" ? newChatClaudeProfileId : undefined,
       engine === "dsh" ? newChatDshPreset ?? undefined : undefined,
-      isCodeOnlyEngine(engine) ? nativeMode : undefined);
+      isCodeOnlyEngine(engine) ? nativeMode : undefined, dshWorkspace);
     if (queued) {
       pendingCreateRef.current = msg_id;
       createRequestsRef.current.set(msg_id, {
@@ -7458,10 +7458,10 @@ export default function App() {
         dshTurns={engine === "dsh" && visibleParentSid === focusedSid && rt.syncReady && !rt.loading
           && !rt.replaying && !rt.awaitingFocusState && !historyView.browsing && !historyView.recovering
           && !pinsShowing ? rt.turns : undefined}
-        onDshSearch={(sid, query) => {
+        onDshSearch={(sid, query, match) => {
           if (!focusedSid && !state.sessions.length) return;
           setDshPanel({ sid: focusedSid ?? state.sessions[0].session_id, scope: activeScopeKey,
-            selection: { kind: "conversation", target: sid, query } });
+            selection: { kind: "conversation", target: sid, query, match } });
           if (isMobile()) setSidebarOpen(false);
         }}
         onSelect={(id) => {
@@ -7721,7 +7721,8 @@ export default function App() {
             draftKey={composerDraftKey(machineId, space, engine, "new")}
             draftStore={composerDraftsRef.current}
             editPrompt={editPrompt} onEditConsumed={() => setEditPrompt(null)}
-            dshPresets={state.dshPresets} dshPermissions={state.dshPermissions}
+            dshPresets={state.dshPresets} dshWorkspaces={state.dshWorkspaces} dshPermissions={state.dshPermissions}
+            onPickDshDirectory={cwd => dispatch({ type: "set_new_chat_cwd", cwd, cwdSource: "explicit" })}
             dshError={state.dshError}
             antigravity={antigravityCatalog}
             geminiSetup={geminiSetup}
@@ -8240,7 +8241,7 @@ export default function App() {
           }} />
       </Suspense>}
       {visibleRightPanel === "dsh" && dshPanel && <Suspense fallback={null}>
-        <DshPanel key={`${dshPanel.sid}:${dshPanel.selection.target ?? ""}:${dshPanel.selection.query ?? ""}`}
+        <DshPanel key={`${dshPanel.sid}:${dshPanel.selection.target ?? ""}:${dshPanel.selection.query ?? ""}:${dshPanel.selection.match ?? ""}`}
           models={focusedCatalog.dsh}
           onOpenAgent={(run, title) => { setDshPanel(null); openAgentDetail(run, title); }}
           onCompose={(prompt, preset) => {

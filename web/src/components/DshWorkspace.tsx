@@ -87,6 +87,7 @@ export default function DshWorkspace({ api, sid, onOpenFile }: { api: DshApiClie
       {rows.map((row, i) => <article key={row.id} className="dsh-management-card">
         <div className="dsh-management-title"><strong>{row.title}</strong><small>{row.data?.current ? "当前 · " : ""}{Number(row.data?.count)} 个会话</small></div>
         <p>{row.detail}</p>
+        {row.data?.unavailable === true && <small className="dsh-feature-error">主目录不可用，请检查设备上的目录后刷新。</small>}
         <div className="dsh-management-actions">
           <button disabled={busy || i === 0} onClick={() => void change("workspace_move", row, -1)}>上移</button>
           <button disabled={busy || i === rows.length - 1} onClick={() => void change("workspace_move", row, 1)}>下移</button>

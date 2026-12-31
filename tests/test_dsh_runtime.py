@@ -15,6 +15,8 @@ from tests.test_multisession import _mk_ctx, _mk_machine
 
 
 class Client:
+    generation = "test-peer"
+
     async def check_session(self, sid):
         if self.summaries.get(sid[4:], {}).get("origin") == "side":
             raise DshError("private_session", "请在 DSH 中打开原生侧聊。")
@@ -60,7 +62,8 @@ class Client:
     async def list_subagents(self, sid):
         return {"parentAvailable": True, "entries": []}
 
-    async def rpc(self, endpoint, args=None):
+    async def rpc(self, endpoint, args=None, *, generation=None):
+        assert generation in (None, self.generation)
         self.calls.append((endpoint, args))
         if endpoint == "session/modelCatalog":
             return self.catalog

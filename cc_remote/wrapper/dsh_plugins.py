@@ -8,7 +8,7 @@ import re
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS
 from cc_remote.wrapper.dsh_watch import current_host
 
 
@@ -18,7 +18,7 @@ def source_id(row):
 
 async def sources(client):
     rows = await client.rpc("pluginMarket/listIndexes")
-    capabilities = {"revision": sources_revision(rows), "gitSupported": await client.host_version() == TESTED_DSH_VERSION}
+    capabilities = {"revision": sources_revision(rows), "gitSupported": await client.host_version() in MODERN_DSH_VERSIONS}
     return [DshItem(id=source_id(row), title=(label(row.get("title")) or f"插件源 {index + 1} · {urlsplit(row['url']).hostname or '本机'}")[:2048],
                    data={"url": public_url(row["url"]), **capabilities})
             for index, row in enumerate(rows[:128])] or [DshItem(id="sources-empty", state="empty", data=capabilities)]
@@ -108,7 +108,7 @@ async def change_source(client, body):
     if body["action"] == "market_source_add":
         url = body.get("url")
         if body.get("git") is True or (isinstance(url, str) and url.startswith("git+")):
-            if await client.host_version() != TESTED_DSH_VERSION:
+            if await client.host_version() not in MODERN_DSH_VERSIONS:
                 raise DshError("unsupported", "当前 DSH 不支持 Git 插件源。")
             try:
                 url = git_index(url, body.get("path"), body.get("ref"))
@@ -235,6 +235,7 @@ async def read(client, cmd):
         return [DshItem(id=version, title=version, state="compatible",
                         data={"revision": revision, "prerelease": "-" in version})
                 for version, (revision, _) in candidates.items()]
+    host_version = await client.host_version()
     value = await versions(client, query.get("name"))
     # Do not forward registry credentials or native diagnostic strings.
     return [DshItem(id=row["version"], title=row["version"],
@@ -243,7 +244,8 @@ async def read(client, cmd):
              {"deprecated": bool(row.get("deprecated")),
               **({"exemption": row["incompatible"]["runtimeVersion"]}
                  if row.get("bundle") and isinstance(row.get("incompatible"), dict)
-                 and row["incompatible"].get("runtimeVersion") == TESTED_DSH_VERSION
+                 and host_version in MODERN_DSH_VERSIONS
+                 and row["incompatible"].get("runtimeVersion") == host_version
                  and row["incompatible"].get("name") == query.get("name")
                  and row["incompatible"].get("version") == row["version"] else {})}) for row in value.get("versions", [])[:128]]
 
@@ -364,7 +366,7 @@ async def change_exemption(client, body):
     args = {"packageVersion": package, "runtimeVersion": version, "enabled": enabled}
     if enabled:
         name, _, target = package.rpartition("@")
-        if version != TESTED_DSH_VERSION or body.get("acceptRisk") is not True or not name or not target:
+        if version != await client.host_version() or body.get("acceptRisk") is not True or not name or not target:
             raise DshError("invalid", "未确认此插件版本的兼容性风险。")
         listing = await versions(client, name)
         def matches(row):

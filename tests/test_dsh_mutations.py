@@ -241,8 +241,8 @@ async def test_creation_crash_never_creates_or_prompts_twice(boundary):
     machine, _, runtime, client = prepared()
     rpc = client.rpc
 
-    async def crash_response(endpoint, args=None):
-        result = await rpc(endpoint, args)
+    async def crash_response(endpoint, args=None, *, generation=None):
+        result = await rpc(endpoint, args, generation=generation)
         if endpoint == "session/create":
             raise asyncio.CancelledError
         return result

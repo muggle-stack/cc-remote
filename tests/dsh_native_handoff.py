@@ -1,6 +1,7 @@
 """Isolated, offline two-Host exercise. Never uses the installed Desktop profile."""
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import tempfile
 from unittest.mock import patch
 
 from cc_remote.protocol import AnswerQuestion, NewSession, Query, SwitchSession
-from cc_remote.wrapper.dsh_client import DshDesktop, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DSH_040_VERSION, DshDesktop, MODERN_DSH_VERSIONS
 from cc_remote.wrapper.dsh_pair import verify_handoff
 from cc_remote.wrapper.dsh_handoff import DshHandoff
 from deploy.install_dsh_handoff import SetupError, idle, profiles
@@ -17,7 +18,7 @@ from tests.dsh_native_shared import wait
 from tests.test_multisession import _mk_machine
 
 
-def prepare(base, installation, plugin):
+def prepare(base, installation, plugin, version):
     root = base / plugin
     root.mkdir(mode=0o700)
     (root / "user").mkdir()
@@ -39,12 +40,14 @@ def prepare(base, installation, plugin):
     - id: offline-model
       name: {root}/scripted-adapter.mjs
 """
+    if version == DSH_040_VERSION:
+        original = original[original.index("- id: llm-deepseek"):]
     # Exercise the same generated layers as an upgrade from standalone Web.
     sockets = {"socket": str(base / "desktop-shared/dsh.sock"),
                "handoff_socket": str(base / "web-handoff/dsh.sock")}
     native = [shutil.which("node"), installation / "node_modules/.bin/dsh"]
-    result = profiles(native, original, [original], "", REPO / "integrations/dsh", sockets)
-    again = profiles(native, result["desktop"], [original], "", REPO / "integrations/dsh", sockets)
+    result = profiles(native, original, [original], "", REPO / "integrations/dsh", sockets, version)
+    again = profiles(native, result["desktop"], [original], "", REPO / "integrations/dsh", sockets, version)
     assert result == again
     text = result["desktop"] if plugin == "desktop-shared" else original + result["web"]
     (root / "patch.yml").write_text(text)
@@ -80,8 +83,10 @@ async def desktop_prompt(client, native, request):
 
 async def exercise(installation, base):
     (base / "sessions").mkdir()
-    desktop = prepare(base, installation, "desktop-shared")
-    standalone = prepare(base, installation, "web-handoff")
+    version = json.loads((installation / "node_modules/@deepseek-ai/dsh/package.json").read_bytes())["version"]
+    assert version in MODERN_DSH_VERSIONS
+    desktop = prepare(base, installation, "desktop-shared", version)
+    standalone = prepare(base, installation, "web-handoff", version)
 
     def machine():
         with patch.dict(os.environ, {
@@ -98,9 +103,9 @@ async def exercise(installation, base):
         return wrapper._focused_ctx()
 
     def desk():
-        return isolated_host(installation, desktop, TESTED_DSH_VERSION)
+        return isolated_host(installation, desktop, version)
 
-    async with isolated_host(installation, standalone, TESTED_DSH_VERSION) as web:
+    async with isolated_host(installation, standalone, version) as web:
         await verify_handoff(DshDesktop(standalone / "dsh.sock"))
         wrapper = machine()
         rt = wrapper._dsh
@@ -135,7 +140,9 @@ async def exercise(installation, base):
             ctx = wrapper.sessions[key]
             await wait(lambda: ctx.sdk.connected)
             assert key in rt.claimed
+            await web.rpc("workspace/create", {"request": {"path": str(base)}})
             held = await new_session("question", "ask")
+            assert Path(held.cwd).resolve() == base
             await wait(lambda: held.pending_asks)
             job = await new_session("job", "simple")
             await completed(web, job.key, "job")

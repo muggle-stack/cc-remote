@@ -293,7 +293,7 @@ async def test_workspace_archive_rechecks_membership_and_skips_running_private_o
 @pytest.mark.asyncio
 async def test_old_host_keeps_cwd_and_does_not_mutate_or_subscribe():
     machine, _, runtime, client = setup_runtime()
-    assert await dsh_workspace.destination(client, "/tmp") == {"cwd": "/tmp"}
+    assert await dsh_workspace.destination(runtime, "/tmp") == {"cwd": "/tmp"}
     assert (await machine._handle(watch(watch="plugins"))).error
     for action in ("workspace_add", "question_answer", "mcp_add", "exemption", "preset_select"):
         assert (await machine._handle(manage(action))).status == "error"
@@ -313,5 +313,5 @@ async def test_workspace_listener_rejects_traversal_and_external_symlinks(tmp_pa
     for path in ("link", "../outside", str(link)):
         with pytest.raises(ValueError):
             await dsh_workspace.watch_path(client, SID, {"path": path})
-    client.rpc.assert_awaited_once()
+    client.rpc.assert_not_awaited()
     await runtime.close()
