@@ -628,15 +628,17 @@ class RelayHub:
                 except (SlowClientError, ConnectionError):
                     return False
                 return True
-            if wire_protocol < 109 and getattr(msg, "antigravity_profile_id", None):
+            gemini_fork = msg.type == "fork_session" and msg.session_id.startswith("agy@")
+            if wire_protocol < 109 and (getattr(msg, "antigravity_profile_id", None) or gemini_fork):
                 # Never strip the account selector on a retry after a device downgrade.
-                message = "请先升级这台设备的 Wrapper，再使用 Gemini 多账号。"
+                message = ("请先升级这台设备的 Wrapper，再派生 Gemini 会话。" if gemini_fork else
+                           "请先升级这台设备的 Wrapper，再使用 Gemini 多账号。")
                 try:
                     if msg.type in {"get_models", "get_engine_capabilities"} and msg.engine == "antigravity":
                         await conn.send(antigravity_catalog_error(msg, message, to=client_id))
                     else:
                         await conn.send(Error(
-                            code="gemini_profile", message=message,
+                            code="gemini_fork_upgrade" if gemini_fork else "gemini_profile", message=message,
                             request_id=getattr(msg, "request_id", None) or msg.cmd_id,
                             msg_id=getattr(msg, "msg_id", None),
                         ))
