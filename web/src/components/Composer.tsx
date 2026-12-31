@@ -414,11 +414,12 @@ export function Composer(p: Props) {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(null), duration);
   };
-  const showVoice = displayedState !== null && p.voiceEnabled === true && !busy && !locked && !importing
-    && !hasText && !hasAttachments && voiceInputAvailable();
-  const voice = useVoiceInput(showVoice && !stateSyncing, p.draftKey, setInput, flash);
+  const showVoice = displayedState !== null && p.voiceEnabled === true && !locked && !importing
+    && voiceInputAvailable();
+  const voice = useVoiceInput(showVoice && !stateSyncing, p.draftKey,
+    text => setInput(previous => previous + text), flash);
   const voiceActive = voice.stage !== "idle";
-  const displayedInput = voiceActive ? voice.transcript : input;
+  const displayedInput = voiceActive ? input + voice.transcript : input;
   useLayoutEffect(() => {
     growTa();
   }, [growTa, displayedInput, p.draftKey]);
@@ -872,10 +873,15 @@ export function Composer(p: Props) {
   };
 
   const forceGeminiStop = p.engine === "antigravity" && p.state === "draining";
+  const commitComposition = () => {
+    if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) taRef.current?.blur();
+  };
   const requestButtonSend = () => {
     if (buttonSendTimerRef.current !== null) return;
+    commitComposition();
     buttonSendTimerRef.current = window.setTimeout(() => {
       buttonSendTimerRef.current = null;
+      if (draftKeyRef.current !== p.draftKey) return;
       const buttonPrompt = taRef.current?.value ?? input;
       if (busy && !buttonPrompt.trim() && !hasAttachments && pastes.length === 0) {
         if (!p.protectBackgroundSubagents && (p.state === "running" || forceGeminiStop)) p.onInterrupt();
@@ -1058,21 +1064,24 @@ export function Composer(p: Props) {
     />
   );
 
+  const sendLabel = stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送";
+  const sendTitle = p.sessionOpenError ? "会话恢复失败" : stateSyncing ? "正在同步会话状态"
+    : stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
+      : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined;
   const sendControl = showVoice || voiceActive ? (
-    <VoiceInputButton stage={voice.stage} disabled={stateSyncing}
-      start={voice.start} release={voice.release} cancel={voice.cancel} />
+    <VoiceInputButton key={"voice:" + p.draftKey} stage={voice.stage}
+      disabled={stateSyncing || (!voiceActive && stopping && disabled)}
+      tap={busy || hasText || hasAttachments ? {
+        label: sendLabel, title: sendTitle, icon: sendIcon, className: sendClass, prepare: commitComposition, run: requestButtonSend,
+      } : undefined}
+      start={voice.start} release={voice.release} cancel={voice.cancel} onInterrupted={flash} />
   ) : (
     <button className={sendClass}
-      onPointerDown={() => {
-        if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) taRef.current?.blur();
-      }}
+      onPointerDown={commitComposition}
       onClick={requestButtonSend}
       disabled={disabled}
       aria-busy={stateSyncing || undefined}
-      aria-label={stopping ? forceGeminiStop ? "强制停止 Gemini" : interruptSettling ? "正在停止" : "停止" : "发送"}
-      title={p.sessionOpenError ? "会话恢复失败" : stateSyncing ? "正在同步会话状态"
-        : stopping && p.protectBackgroundSubagents ? "Gemini 无法单独停止主回合"
-          : stopping && forceGeminiStop ? "再次请求停止并恢复 Gemini 会话" : undefined}>
+      aria-label={sendLabel} title={sendTitle}>
       <Icon name={sendIcon} size={19} />
     </button>
   );

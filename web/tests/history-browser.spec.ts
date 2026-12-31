@@ -7641,6 +7641,36 @@ test("policy refusal remains specific through live delivery and history reload",
   }
 });
 
+test("voice action preserves attachments and steers the running main session once", async ({ page, hasTouch }, info) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, parentState: "running",
+    seedTurns: [{ id: "voice-turn", prompt: "检查测试结果", done: false, blocks: [] }],
+  });
+  await page.route("**/api/voice-config", route => route.fulfill({
+    json: { transcription: true, speech: false },
+  }));
+  await page.goto("/");
+  const composer = page.locator(".composer");
+  const action = composer.locator(".sendbtn");
+  await expect(action).toHaveAccessibleName("停止");
+  await expect(action).toHaveClass(/interrupt/);
+  await page.screenshot({ path: info.outputPath("main-running-empty.png"), animations: "disabled" });
+  await composer.getByLabel("添加文件", { exact: true }).setInputFiles({
+    name: "checks.txt", mimeType: "text/plain", buffer: Buffer.from("fixture"),
+  });
+  await expect(composer.locator(".attach-file")).toContainText("checks.txt");
+  await expect(action).toHaveAccessibleName("发送");
+  await expect(action).toHaveAccessibleDescription(/长按追加语音/);
+  await composer.locator("textarea").fill("也看看这份日志");
+  await page.screenshot({ path: info.outputPath("main-running-append.png"), animations: "disabled" });
+  if (hasTouch) await action.tap();
+  else await action.click();
+  await expect.poll(() => relay.commands.filter(c =>
+    ["steer", "interrupt", "query"].includes(String(c.type)))).toMatchObject([{
+    type: "steer", sid: "layout-parent", prompt: "也看看这份日志", files: [{ filename: "checks.txt" }],
+  }]);
+  await expect(action).toHaveAccessibleName("停止");
+});
+
 async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) {
   const relay = await mockRightPanelRelay(page, { visible: true });
   await page.route("**/api/voice-config", route => route.fulfill({
@@ -7668,7 +7698,7 @@ async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) 
   await page.goto("/");
   const panel = page.locator(".btw-panel:visible");
   const input = panel.locator("[data-btw-composer]");
-  const mic = panel.locator(".voice-input");
+  const mic = panel.locator(".btw-input .voice-input, .btw-input .btw-send");
   await expect(input).toBeEnabled();
   relay.emit({ type: "state", sid: "btw-layout-child", state: "idle" });
   await page.evaluate(deny => {
@@ -7677,7 +7707,7 @@ async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) 
     const tracks: MediaStreamTrack[] = [];
     Object.assign(window, { testMicTracks: tracks });
     document.addEventListener("pointerdown", event => {
-      if (!(event.target as Element).closest(".btw-input .voice-input") || deny) return;
+      if (!(event.target as Element).closest(".btw-input .voice-input, .btw-input .btw-send") || deny) return;
       if (stream?.active) return;
       const context = new AudioContext();
       const destination = context.createMediaStreamDestination();
@@ -7698,16 +7728,20 @@ async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) 
       return stream;
     } });
   }, denyOnce);
+  let holding = false;
   const start = async () => {
-    await expect(mic).toHaveAccessibleName(mobile ? "按住说话" : "开始语音转写");
-    if (mobile) {
+    const append = !!(await input.inputValue()).trim();
+    await expect(mic).toHaveCount(1);
+    await expect(mic).toHaveAccessibleName(append ? "发送" : mobile ? "按住说话" : "开始语音转写");
+    holding = mobile || append;
+    if (holding) {
       await mic.hover();
       await page.mouse.down();
     } else await mic.click();
   };
   return {
     panel, input, mic, start, transcript, commits: () => commits,
-    release: () => mobile ? page.mouse.up() : mic.click(),
+    release: () => holding ? page.mouse.up() : mic.click(),
     disconnect: () => socket.close(),
     fail: () => socket.send(JSON.stringify({ type: "error" })),
     stopped: () => page.evaluate(() => (window as Window & { testMicTracks: MediaStreamTrack[] })
@@ -7717,15 +7751,91 @@ async function openVoiceSidechat(page: Page, mobile: boolean, denyOnce = false) 
   };
 }
 
+test("side chat scope voice uses a single action and a quick tap never requests audio", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await expect(t.mic).toHaveCount(1);
+  await expect(t.mic).toHaveAccessibleName(info.project.use.hasTouch ? "按住说话" : "开始语音转写");
+  await t.input.fill("只发这条文字");
+  await expect(t.mic).toHaveAccessibleName("发送");
+  if (info.project.use.hasTouch) await t.mic.tap();
+  else await t.mic.click();
+  await expect.poll(t.sent).toMatchObject([{ type: "query", prompt: "只发这条文字" }]);
+  expect(await t.stopped()).toEqual([]);
+  expect(t.commits()).toBe(0);
+});
+
+test("side chat scope voice cancels a pending hold without sending or opening the microphone", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.input.fill("暂不发送");
+  await t.mic.evaluate(button => {
+    button.addEventListener("pointerdown", event => {
+      (button as HTMLElement).dataset.pointer = String((event as PointerEvent).pointerId);
+    }, { once: true });
+  });
+  await t.start();
+  await t.mic.evaluate(button => {
+    const id = Number((button as HTMLElement).dataset.pointer);
+    if (!button.hasPointerCapture(id)) throw new Error("missing capture");
+    button.releasePointerCapture(id);
+  });
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  await expect(t.input).toHaveValue("暂不发送");
+  expect(await t.stopped()).toEqual([]);
+  expect(t.sent()).toHaveLength(0);
+  await t.mic.press("Enter");
+  await expect.poll(t.sent).toMatchObject([{ type: "query", prompt: "暂不发送" }]);
+});
+
+test("side chat scope voice never sends when the final result lands during a press", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  await t.input.fill("草稿");
+  await t.start();
+  await expect(t.input).toHaveValue("草稿明天去北京");
+  await t.release();
+  await expect.poll(t.commits).toBe(1);
+  await expect(t.mic).toHaveAccessibleName("正在完成语音转写");
+  await t.mic.hover();
+  await page.mouse.down();
+  t.transcript("明天去北京。", "completed");
+  await expect(t.mic).toHaveAccessibleName("发送");
+  await page.mouse.up();
+  await expect(t.input).toHaveValue("草稿明天去北京。");
+  expect(t.sent()).toHaveLength(0);
+});
+
+test("side chat scope voice hold on stop never interrupts the running task", async ({ page }, info) => {
+  const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
+  t.emit({ type: "state", sid: "btw-layout-child", state: "running" });
+  await expect(t.mic).toHaveAccessibleName("停止");
+  await t.mic.hover();
+  await page.mouse.down();
+  await expect(t.input).toHaveValue("明天去北京");
+  await page.mouse.up();
+  await expect.poll(t.commits).toBe(1);
+  t.transcript("明天去北京。", "completed");
+  await expect(t.input).toHaveValue("明天去北京。");
+  await expect(t.mic).toHaveAccessibleName("发送");
+  expect(t.sent()).toHaveLength(0);
+  await t.input.fill("");
+  await t.mic.click();
+  await expect.poll(t.sent).toMatchObject([{ type: "interrupt", sid: "btw-layout-child" }]);
+});
+
 test("side chat scope voice appends to edited drafts and sends only on request", async ({ page }, info) => {
   const t = await openVoiceSidechat(page, !!info.project.use.hasTouch);
   await t.input.fill("计划：");
+  await expect(t.mic).toHaveAttribute("title", /长按追加语音/);
+  await page.screenshot({ path: info.outputPath("btw-single-send.png"), animations: "disabled" });
   await t.start();
   await expect(t.input).toHaveValue("计划：明天去北京");
   await expect(t.panel.locator(".btw-voice")).toContainText("追加到末尾");
   await expect(t.panel.locator(".voice-input-status")).toHaveText("正在录音");
   await expect(t.input).toBeEditable();
-  await expect(t.panel.locator(".btw-send")).toBeDisabled();
+  await expect(t.panel.locator(".btw-send")).toHaveCount(0);
+  await expect(t.mic).toHaveCount(1);
+  await page.screenshot({ path: info.outputPath("btw-single-recording.png"), animations: "disabled" });
   expect(await t.panel.locator(".btw-input").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   await t.panel.screenshot({ path: info.outputPath("side-voice.png") });
   await t.input.fill("新计划：明天去上海");
@@ -7746,7 +7856,7 @@ test("side chat scope voice appends to edited drafts and sends only on request",
   expect(await t.stopped()).toEqual(["ended"]);
   expect(t.sent()).toHaveLength(0);
   await t.input.fill("最终确认：上海出差两天。");
-  await expect(t.mic).toBeVisible();
+  await expect(t.mic).toHaveAccessibleName("发送");
   await t.panel.locator(".btw-send").click();
   await expect.poll(t.sent).toMatchObject([{ type: "query", sid: "btw-layout-child", prompt: "最终确认：上海出差两天。" }]);
 });
@@ -7803,7 +7913,7 @@ test("side chat scope voice preserves deletions, IME composition and draft scope
     engine: "codex", created_at: 2, revision: 2, request_id: "next" });
   await expect(t.input).toHaveValue("");
   await expect.poll(t.stopped).toEqual(["ended", "ended"]);
-  if (info.project.use.hasTouch) await page.mouse.up();
+  await page.mouse.up();
   await t.panel.getByRole("tab").first().click();
   await expect(t.input).toHaveValue("等我！明天去北京");
   expect(t.sent()).toHaveLength(0);
@@ -7838,7 +7948,7 @@ test("side chat scope voice handles denied permission, connection loss and upstr
   await t.input.fill("保留草稿");
   await t.start();
   await expect(t.panel).toContainText("请允许麦克风访问");
-  if (mobile) await page.mouse.up();
+  await t.release();
   await expect(t.input).toHaveValue("保留草稿");
   for (const fail of [t.fail, t.disconnect]) {
     await t.start();
@@ -7847,7 +7957,7 @@ test("side chat scope voice handles denied permission, connection loss and upstr
     await fail();
     await expect(t.panel).toContainText("实时转写暂不可用");
     await expect(t.panel.locator(".btw-voice")).toHaveCount(0);
-    if (mobile) await page.mouse.up();
+    await t.release();
     await expect(t.input).toHaveValue("保留草稿");
     await expect(t.panel.locator(".btw-send")).toBeEnabled();
   }
