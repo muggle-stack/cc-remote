@@ -120,7 +120,10 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
         pairingError();
         emit({ type: "models", engine: "dsh", models: [], error: pairingRequired });
       } else if (cmd.type === "get_models") emit({ type: "models", engine: cmd.engine, models: cmd.engine === "dsh" ? models : [],
-        dsh_workspaces: dsh040 ? ["Alpha", "Beta"].map(id => ({ id, title: id, detail: "/tmp/dsh-test", data: { home: true } })) : undefined,
+        dsh_workspaces: dsh040 ? [
+          ...["Alpha", "Beta"].map(id => ({ id, title: id, detail: "/tmp/dsh-test", data: { home: true } })),
+          { id: "Missing", title: "Missing", detail: "/tmp/dsh-missing", data: { unavailable: true } },
+        ] : undefined,
         default_model: "dsh:deepseek-official:deepseek-flash", default_effort: "low", dsh_permissions: nativeState.permissions, dsh_presets: [
         { id: "standard", name: "标准模式", description: "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。", available: true, is_default: true },
         { id: "ptc", name: "PTC 模式", description: "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。", available: true, is_default: false },
@@ -210,15 +213,20 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           question: [{ id: "clock", state: "continue", data: { ms: 30000 } }],
         };
         const panels: Record<string, unknown[]> = {
-          workspaces: ["Alpha", "Beta"].map(title => ({ id: title, title, detail: "/tmp/dsh-test", state: "workspace",
-            data: { scheduleTarget: dsh040, generation: "peer", order: "order", revision: "idle", count: 4, eligible: 2, includes_current: title === "Alpha" } })),
+          workspaces: ["Alpha", "Beta"].map(title => ({ id: title, title,
+            detail: dsh040 && title === "Alpha" ? "/tmp/dsh-missing" : "/tmp/dsh-test", state: "workspace",
+            data: { scheduleTarget: dsh040, unavailable: dsh040 && title === "Alpha", generation: "peer", order: "order", revision: "idle", count: 4, eligible: 2, includes_current: title === "Alpha" } })),
           files: [{ id: "f", title: "test.md", path: "src/test.md", state: "file" }],
           "mcp-import": [{ id: "c1", title: "local", state: "codex", controllable: true, data: { generation: "peer", digest: "d" } }],
           exemptions: [{ id: "e", title: "example@1.0", detail: "0.3.0-rc.4" }],
         };
         const items = query.watch ? frames[query.watch] : query.panel ? panels[query.panel] :
-          cmd.kind === "terminals" ? [agentRow] : cmd.kind === "presets" ? ["standard", "chat"].map(id =>
-            ({ id, title: id, state: "available", data: { current: "standard", selectable: true, generation: "peer" } })) : undefined;
+          cmd.kind === "terminals" ? [agentRow] : cmd.kind === "presets" ? [
+            ...(dsh040 ? [{ id: "retired", title: "旧项目专用预设", state: "missing", detail: "该预设已不在当前列表中。",
+              data: { current: "retired", selectable: false, generation: "peer" } }] : []),
+            ...["standard", "chat"].map(id => ({ id, title: id, state: "available",
+              data: { current: dsh040 ? "retired" : "standard", selectable: !dsh040, generation: "peer" } })),
+          ] : undefined;
         if (items || query.lease) {
           emit({ type: "dsh_read_result", sid, request_id: cmd.cmd_id, kind: cmd.kind,
             has_more: !!query.watch, items: items ?? [],
@@ -376,6 +384,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           : [{ id: "version", title: "DSH 版本", detail: "0.2.2-rc.1", state: "active" }];
         emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false,
           ...(dsh040 && cmd.kind === "search" ? { has_more: true, error: "索引暂不完整" } : {}),
+          ...(dsh040 && cmd.kind === "schedules" ? { new_session_interval_seconds: 180 } : {}),
           ...(modern && cmd.kind === "subagents" && !cmd.before_seq ? { has_more: true, next_seq: 255 } : {}),
           ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
       }
@@ -1794,6 +1803,12 @@ test("DSH 0.4 distinguishes workspaces sharing a main directory", async ({ page 
   const submit = page.locator(".newchat").getByRole("button", { name: "开始", exact: true });
   await expect(submit).toBeDisabled();
   await page.getByRole("button", { name: "选择 DSH 工作区", exact: true }).click();
+  await expect(page.getByRole("dialog").getByRole("button", { name: /Missing/ })).toContainText("主目录不可用");
+  await page.getByRole("dialog").getByRole("button", { name: /Missing/ }).click();
+  await expect(page.locator(".newchat")).toContainText("DSH 无法访问工作区主目录");
+  await page.screenshot({ path: info.outputPath("workspace-missing.png"), animations: "disabled" });
+  await expect(page.locator(".newchat textarea")).toHaveValue("选择工作区");
+  await page.getByRole("button", { name: "选择 DSH 工作区", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: /Beta/ }).click();
   await page.screenshot({ path: info.outputPath("workspace-choice.png"), animations: "disabled" });
   await submit.click();
@@ -1809,21 +1824,32 @@ test("DSH 0.4 distinguishes workspaces sharing a main directory", async ({ page 
   await expect(submit).toBeEnabled();
   await page.getByRole("button", { name: "选择 DSH 工作区", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: /Alpha/ }).click();
+  await expect(page.locator(".newchat")).not.toContainText("DSH 无法访问工作区主目录");
   await submit.click();
   await expect.poll(() => relay.commands.filter(c => c.type === "new_session").map(c => c.dsh_workspace_id))
     .toEqual(["Beta", "Alpha"]);
 });
 
-for (const success of [true, false]) test(`DSH 0.4 schedules select workspace IDs and retain choices (save=${success})`, async ({ page }) => {
+for (const success of [true, false]) test(`DSH 0.4 schedules select workspace IDs and retain choices (save=${success})`, async ({ page }, info) => {
   const relay = await openDsh(page, { features: true, dsh040: true, controls: true, commandSuccess: success });
   await openDshTools(page); await selectDshTool(page, "自动化");
   const panel = page.getByLabel("DSH 会话工具", { exact: true });
   await panel.getByRole("button", { name: "新建任务", exact: true }).click();
   await panel.getByLabel("任务名称", { exact: true }).fill("每日检查");
   await panel.getByLabel("任务内容", { exact: true }).fill("总结项目的新增改动");
+  await panel.getByText("首次新建，之后复用", { exact: true }).click();
+  await expect(panel).not.toContainText("两次投递至少间隔");
   await panel.getByText("每次新建会话", { exact: true }).click();
+  const interval = panel.getByText("两次投递至少间隔 3 分钟");
+  await expect(interval).toBeVisible();
+  if (success) {
+    await interval.scrollIntoViewIfNeeded();
+    await expect(interval).toBeInViewport();
+    await page.screenshot({ path: info.outputPath("schedule-interval.png"), animations: "disabled" });
+  }
   await panel.getByRole("button", { name: "选择任务工作区", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toContainText("undefined");
+  await expect(page.getByRole("dialog").getByRole("button", { name: /Alpha/ })).toBeDisabled();
   await page.getByRole("dialog").getByRole("button", { name: /Beta/ }).click();
   if (!success) relay.failWorkspaceRead();
   await panel.getByRole("button", { name: "创建任务", exact: true }).click();
@@ -3312,6 +3338,18 @@ test("DSH controls answer continued calls and pause the active question on edit"
   await page.locator(".question-batch .qa-collapse").click();
   await expect(page.getByRole("dialog", { name: "操作确认" })).toBeHidden();
   expect(relay.commands.filter(c => String(c.query).includes(String(lease)) && String(c.query).includes('"stop":true'))).toEqual([]);
+});
+
+test("DSH 0.4 keeps the current missing preset visible and read-only", async ({ page }, info) => {
+  await openDsh(page, { ...controlsOptions, dsh040: true });
+  await openDshTools(page);
+  await selectDshTool(page, "预设");
+  const current = page.locator(".dsh-management-card", { hasText: "旧项目专用预设" });
+  await expect(current).toContainText("当前会话");
+  await expect(current).toContainText("该预设已不在当前列表中");
+  await expect(current.getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "用此预设新建会话" })).toHaveCount(2);
+  await page.screenshot({ path: info.outputPath("current-preset.png"), animations: "disabled" });
 });
 
 test("DSH controls switch presets, confirm archive and follow one selected file", async ({ page }) => {

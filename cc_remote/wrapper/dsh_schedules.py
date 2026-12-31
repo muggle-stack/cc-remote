@@ -1,12 +1,13 @@
 """Host-owned DSH schedules; management reads never activate a session."""
 from __future__ import annotations
 
+import asyncio
 import os
 import hashlib
 import json
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, native_session_id, native_side_ids, wire_session_id, write_generation
+from cc_remote.wrapper.dsh_client import DSH_040_VERSION, DshError, native_session_id, native_side_ids, wire_session_id, write_generation
 
 FIELDS = ("id", "kind", "title", "prompt", "scheduledAt", "afterSeconds", "everySeconds",
           "time", "timeZone", "weekdays", "expression", "rrule", "updatedAt", "executionActive", "deliveryFloorEndsAt")
@@ -53,6 +54,15 @@ async def read(runtime, cmd, response):
         return [DshItem(id="cleanup", data={"count": len(ended), "revision": cleanup_revision(ended)})]
     if cmd.kind == "schedules":
         offset = cmd.before_seq or 0
+        if not offset and await runtime.client.host_version() == DSH_040_VERSION:
+            try:
+                async with asyncio.timeout(2):
+                    limits = await runtime.client.rpc("schedule/deliveryLimits", generation=runtime.client.generation)
+                seconds = limits.get("newSessionIntervalSeconds") if isinstance(limits, dict) else None
+                if type(seconds) is int and 0 < seconds <= 2**53 - 1:
+                    response.new_session_interval_seconds = seconds
+            except (DshError, TimeoutError):
+                pass  # Optional hint; never hide the actual task list.
         response.has_more = len(rows) > offset + 128
         response.next_seq = offset + 128 if response.has_more else None
         return [item(row) for row in rows[offset:offset + 128]]
@@ -91,7 +101,8 @@ async def target(runtime, value):
         raise DshError("invalid_control", "新会话配置无效。")
     if "workspaceId" in create:
         from cc_remote.wrapper.dsh_workspace import choices
-        if "cwd" in create or not any(row.id == create["workspaceId"] for row in await choices(runtime)):
+        if "cwd" in create or not any(row.id == create["workspaceId"] and not row.data.get("unavailable")
+                                      for row in await choices(runtime)):
             raise DshError("invalid_control", "请选择当前可用的 DSH 工作区，工作区不能与项目目录同时指定。")
     if create.get("cwd") and not os.path.isabs(create["cwd"]):
         raise DshError("invalid_control", "项目路径必须为设备上的绝对路径。")
