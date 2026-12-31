@@ -68,7 +68,7 @@ private DSH registration and leave the Web service running.
 Relay + Web activate as one transaction. Newer product versions can cross chat
 protocol versions through the independent schema-1 maintenance channel. Devices
 can catch up individually, including after their chat link becomes incompatible.
-The v108 Relay can keep v100, v102, v103, v104, v105, v106 and v107 Wrappers connected for chat while they catch up.
+The v109 Relay can keep v100, v102, v103, v104, v105, v106, v107 and v108 Wrappers connected for chat while they catch up.
 Claude question history and the last progress note on turns without a final answer require
 a v105 or newer Wrapper for unopened turns. Per-response question IDs and MOV
 uploads in the Codex Code main chat require at least a v106 Wrapper.
@@ -628,7 +628,7 @@ Quarantine is temporary transaction state, not another retained backup or Trash.
 Publish Relay/Web and Wrapper artifacts from the same tagged commit. Chat requires
 the current protocol or an explicitly supported Wrapper transition. The maintenance
 channel remains available while devices catch up to the server. `setup-vps.sh` verifies that its
-Web build matches the Relay. Protocol v108 uses this same flow. Activate Relay/Web
+Web build matches the Relay. Protocol v109 uses this same flow. Activate Relay/Web
 together, upgrade each Wrapper through maintenance, then reload Web/PWA clients.
 
 The wrapper installer treats local Work data and versioned private control state

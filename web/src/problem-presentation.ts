@@ -282,6 +282,8 @@ export function presentCommandProblem(
       return "DSH 无法访问工作区主目录，请检查目录或选择其他工作区。";
     case "dsh_workspace_stale":
       return "DSH 工作区或目录已变化，请刷新并重新选择。";
+    case "dsh_workspace_upgrade":
+      return "请先升级这台设备的 Wrapper，再选择 DSH 工作区。";
     case "dsh_version_mismatch":
       return "DSH 版本不一致，已暂停接管。请核对桌面端、Web Host 和登记的版本。";
     case "dsh_sidechat_limit":
