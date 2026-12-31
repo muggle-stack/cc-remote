@@ -1,4 +1,5 @@
 """DSH workspace navigation, scoped file search and confirmed idle-session batches."""
+import asyncio
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -43,13 +44,38 @@ async def catalog(runtime, generation):
     return result
 
 
+async def unavailable_roots(client, generation, rows):
+    # Only check main directories in the filtered Host catalog. Never probe
+    # additional directories, paths or execution hosts supplied by a browser.
+    paths = dict.fromkeys(w["path"] for w, _, _ in rows[:256] if Path(w["path"]).is_absolute())
+    if not paths or not generation:
+        return set()
+    resources = [{"kind": "dir", "path": path} for path in paths]
+    try:
+        async with asyncio.timeout(2):
+            reply = await client.rpc("workspace/checkResources", {"request": {"resources": resources}},
+                                     generation=generation)
+    except (DshError, TimeoutError):
+        # This check is advisory. Keep the existing Host validation on write.
+        reply = None
+    if generation != client.generation:
+        raise DshError("workspace_stale", "工作区连接已变化，请刷新。")
+    missing = reply.get("unavailable") if isinstance(reply, dict) else None
+    if not isinstance(missing, list):
+        return set()
+    return {r["path"] for r in missing if isinstance(r, dict) and r.get("kind") == "dir"
+            and isinstance(r.get("path"), str) and r["path"] in paths}
+
+
 async def choices(runtime):
     if await runtime.client.host_version() != DSH_040_VERSION:
         return []
-    rows = await catalog(runtime, runtime.client.generation)
+    generation = runtime.client.generation
+    rows = await catalog(runtime, generation)
+    missing = await unavailable_roots(runtime.client, generation, rows)
     home = str(Path.home().resolve())
     return [DshItem(id=w["workspaceId"], title=(w["title"] or w["path"])[:2048],
-                    detail=w["path"], data={"home": w["path"] == home})
+                    detail=w["path"], data={"home": w["path"] == home, "unavailable": w["path"] in missing})
             for w, _, _ in rows[:256]]
 
 
@@ -57,10 +83,11 @@ async def read(runtime, sid):
     generation = await current_host(runtime.client)
     rows = await catalog(runtime, generation)
     schedule_target = await runtime.client.host_version() == DSH_040_VERSION
+    missing = await unavailable_roots(runtime.client, generation, rows) if schedule_target else set()
     order = digest([w["workspaceId"] for w, _, _ in rows])
     return [DshItem(id=w["workspaceId"], title=w["title"] or w["path"], detail=w["path"], state="workspace",
             data={"generation": generation, "order": order, "count": len(members), "scheduleTarget": schedule_target,
-                  "current": native_session_id(sid) in w["sessionIds"],
+                  "unavailable": w["path"] in missing, "current": native_session_id(sid) in w["sessionIds"],
                   "eligible": len(eligible), "includes_current": native_session_id(sid) in eligible,
                   "revision": digest(eligible)})
             for w, members, eligible in rows[:256]]
@@ -95,11 +122,15 @@ async def destination(runtime, cwd, workspace_id=None):
         if workspace_id is not None:
             if workspace_id not in matches:
                 raise DshError("workspace_stale", "工作区或主目录已变化，请重新选择。")
-            return {"workspaceId": workspace_id}
-        if version == DSH_040_VERSION and len(matches) > 1:
+        elif version == DSH_040_VERSION and len(matches) > 1:
             raise DshError("ambiguous_workspace", "该目录属于多个 DSH 工作区，请指定工作区。")
-        if len(matches) == 1:
-            return {"workspaceId": matches[0]}
+        if workspace_id is not None or len(matches) == 1:
+            selected = workspace_id or matches[0]
+            if version == DSH_040_VERSION:
+                rows = [row for row in workspaces if row[0]["workspaceId"] == selected]
+                if await unavailable_roots(client, generation, rows):
+                    raise DshError("workspace_directory", "DSH 无法访问工作区主目录，请检查目录或选择其他工作区。")
+            return {"workspaceId": selected}
     return {"cwd": cwd}
 
 

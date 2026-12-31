@@ -676,7 +676,7 @@ export interface ActDshGoal extends Base { type: "act_dsh_goal"; cmd_id: string;
 export type DshGoalAction = Pick<ActDshGoal, "action" | "goal_id" | "revision" | "objective" | "max_rounds">;
 export interface DshJob { id: string; label: string; status: "running" | "stopping" | "completed" | "killed" | "failed"; detail: string }
 export interface DshItem { id: string; title: string; detail: string; sid?: string | null; path?: string | null; mention?: string | null; state: string; mode?: "one-shot" | "continuable" | null; has_children: boolean; controllable?: boolean; data?: Record<string, unknown> | null }
-export interface DshReadResult extends Base { type: "dsh_read_result"; request_id: string; kind: DshReadKind; items: DshItem[]; next_seq?: number | null; has_more: boolean; available: boolean; error?: string | null }
+export interface DshReadResult extends Base { type: "dsh_read_result"; request_id: string; kind: DshReadKind; items: DshItem[]; new_session_interval_seconds?: number; next_seq?: number | null; has_more: boolean; available: boolean; error?: string | null }
 export interface DshDownloadChunk extends Base { type: "dsh_download_chunk"; request_id: string; export_id?: string | null; offset: number; total: number; data: string; done: boolean; error?: string | null }
 export interface DshState extends Base { type: "dsh_state"; plan_active?: boolean | null; plan_pending?: boolean; jobs?: DshJob[]; connected: boolean; error?: string | null; agent_preset?: string | null; commands: DshCommandInfo[]; permissions: DshPermissionOption[]; permission?: string | null; goal?: DshGoal | null }
 export type DshControlKind = "permission" | "effort" | "command" | "job_stop" | "plugin_enable" | "plugin_disable" | "manage" | "terminal";

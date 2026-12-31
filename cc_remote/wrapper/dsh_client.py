@@ -47,7 +47,8 @@ log = logger("dsh_client")
 _SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,123}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 READ_ENDPOINTS = frozenset({
-    "agentPresets/composed", "connectors/scanImports", "pluginManager/listVersionExemptions",
+    "agentPresets/composed", "agentPresets/label", "workspace/checkResources",
+    "connectors/scanImports", "pluginManager/listVersionExemptions",
     "workspaceFiles/search", "workspaceFiles/stat",
     "pluginMarket/listIndexes", "pluginMarket/search", "pluginMarket/readEntryDetail",
     "session/list", "session/search", "session/modelCatalog", "models/catalog", "session/page",

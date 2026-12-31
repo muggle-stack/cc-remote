@@ -2087,6 +2087,7 @@ class DshReadResult(_Base):
     request_id: WireId
     kind: DshReadKind
     items: list[DshItem] = Field(default_factory=list, max_length=256)
+    new_session_interval_seconds: Optional[int] = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     next_seq: Optional[int] = Field(default=None, ge=0)
     has_more: bool = False
     available: bool = True

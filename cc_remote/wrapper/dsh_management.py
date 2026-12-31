@@ -4,7 +4,7 @@ import json
 
 from cc_remote.protocol import DshItem
 from cc_remote.wrapper import dsh_plugins, dsh_schedules, dsh_stats, dsh_team
-from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DSH_040_VERSION, DshError, MODERN_DSH_VERSIONS, native_session_id, wire_session_id
 from cc_remote.wrapper.dsh_watch import current_host
 from cc_remote.wrapper import dsh_connectors, dsh_workspace
 
@@ -106,12 +106,26 @@ def visible_settings(value):
 
 async def preset_state(runtime, sid):
     client = runtime.client
-    if await client.host_version() not in MODERN_DSH_VERSIONS:
+    version = await client.host_version()
+    if version not in MODERN_DSH_VERSIONS:
         return {}
     baseline = (await client.history_baseline(sid))["values"]
     ctx = runtime.machine.sessions.get(sid)
     active = baseline.get("agentPreset")
-    # composed resolves an Agent. Never use it on a cold session for discovery.
+    # Both label and composed resolve an Agent. Never warm up a cold session
+    # to display a name. The projection remains authoritative for selection.
+    name = ""
+    if version == DSH_040_VERSION and ctx and ctx.state == "running":
+        try:
+            async with asyncio.timeout(2):
+                label = await client.rpc("agentPresets/label", {"agentId": native_session_id(sid)},
+                                         generation=client.generation)
+            if (isinstance(label, dict) and isinstance(label.get("id"), str) and label["id"]
+                    and (not active or label["id"] == active)):
+                active = label["id"]
+                name = localized(label.get("name"))[:2048]
+        except (DshError, TimeoutError):
+            pass
     if not active and ctx and ctx.state == "running":
         try:
             active = await client.rpc("agentPresets/composed", {"agentId": native_session_id(sid)})
@@ -119,7 +133,7 @@ async def preset_state(runtime, sid):
             active = None
     if not isinstance(active, str):
         active = None
-    return {"current": active, "selectable": baseline.get("agentPresetSelectable") is True
+    return {"current": active, "currentName": name, "selectable": baseline.get("agentPresetSelectable") is True
             and native_session_id(sid) not in runtime.archived
             and bool(ctx and ctx.state == "idle" and not ctx.queued_queries), "generation": client.generation}
 
@@ -177,9 +191,19 @@ async def read(runtime, cmd, response=None):
     if cmd.kind == "presets":
         roster = await client.rpc("agentPresets/list")
         state = await preset_state(runtime, cmd.sid) if cmd.query == "session" else None
-        return [DshItem(id=p["id"], title=p.get("name") or p["id"], data=state,
+        name = state.pop("currentName", "") if state else ""
+        result = [DshItem(id=p["id"], title=p.get("name") or p["id"], data=state,
             detail=p.get("description") or "", state="failed" if p.get("broken") else "default" if p.get("isDefault") else "available")
             for p in roster.get("presets", [])[:128]]
+        if state and state.get("current"):
+            active = state["current"]
+            row = next((row for row in result if row.id == active), None)
+            if row and name:
+                row.title = name
+            elif not row and len(active) <= 256:
+                result.insert(0, DshItem(id=active, title=name or active, data=state,
+                                         state="missing", detail="该预设已不在当前列表中。"))
+        return result
     if cmd.kind == "bundles":
         if cmd.query:
             try:

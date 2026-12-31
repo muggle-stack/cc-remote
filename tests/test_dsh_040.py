@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cc_remote.protocol import NewSession, ReadDsh
-from cc_remote.wrapper import dsh_schedules, dsh_search, dsh_workspace
+from cc_remote.wrapper import dsh_management, dsh_schedules, dsh_search, dsh_workspace
 from cc_remote.wrapper.dsh_client import DSH_030_VERSION, DSH_040_VERSION, DshError
 from tests.test_dsh_controls import SID, modern
 
@@ -21,7 +21,9 @@ def test_workspace_and_match_are_optional_and_scoped():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", ["invalid_cwd", "ambiguous_workspace", "workspace_stale", "disconnected"])
+@pytest.mark.parametrize("error", [
+    "invalid_cwd", "workspace_directory", "ambiguous_workspace", "workspace_stale", "disconnected",
+])
 async def test_create_errors_release_the_matching_draft_before_any_write(tmp_path, error):
     machine, output, runtime, client = modern()
     original = client.rpc
@@ -29,6 +31,9 @@ async def test_create_errors_release_the_matching_draft_before_any_write(tmp_pat
     async def rpc(name, *args, **kwargs):
         if name == "models/catalog":
             return client.catalog
+        if name == "workspace/checkResources":
+            assert error == "workspace_directory"
+            return {"unavailable": [{"kind": "dir", "path": str(tmp_path)}]}
         return await original(name, *args, **kwargs)
 
     async def stream(name, args):
@@ -42,8 +47,9 @@ async def test_create_errors_release_the_matching_draft_before_any_write(tmp_pat
     client.rpc, client.stream = rpc, stream
     if error == "disconnected":
         runtime.ensure_capacity = lose_peer
+    workspace = {"workspace_stale": "gone", "workspace_directory": "a", "invalid_cwd": "a"}.get(error)
     cmd = NewSession(engine="dsh", cwd=str(tmp_path / "missing" if error == "invalid_cwd" else tmp_path),
-                     dsh_workspace_id="gone" if error == "workspace_stale" else None, prompt="keep me",
+                     dsh_workspace_id=workspace, prompt="keep me",
                      client_id="browser", cmd_id="transport", msg_id="draft", request_id="draft")
     try:
         await machine._process_command(cmd)
@@ -141,6 +147,89 @@ async def test_schedule_run_never_writes_to_an_unverified_generation():
         with pytest.raises(DshError, match="连接已变化"):
             await dsh_schedules.manage(runtime, body)
         assert client.rpc.await_count == 2
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_resource_preflight_is_scoped_batched_and_rechecked_on_write(tmp_path):
+    _, _, runtime, client = modern()
+    rows = [{"workspaceId": key, "path": str(tmp_path), "title": key, "sessionIds": []} for key in ("a", "b")]
+    rows.append({"workspaceId": "private", "path": "/private", "title": "private", "sessionIds": ["private"]})
+
+    async def stream(name, args):
+        yield {"type": "baseline", "value": {"items": rows, "archivedSessionIds": []}}
+
+    client.stream = stream
+    resources = [{"kind": "dir", "path": str(tmp_path)}]
+    client.rpc = AsyncMock(return_value={"unavailable": resources + [{"kind": "dir", "path": "/other"}]})
+    try:
+        choices = await dsh_workspace.choices(runtime)
+        assert [row.id for row in choices if row.data["unavailable"]] == ["a", "b"]
+        client.rpc.assert_awaited_once_with("workspace/checkResources", {"request": {"resources": resources}},
+                                            generation="peer")
+        assert all(w.data["unavailable"] for w in await dsh_workspace.read(runtime, SID))
+        with pytest.raises(DshError, match="无法访问"):
+            await dsh_workspace.destination(runtime, tmp_path, "a")
+        with pytest.raises(DshError, match="工作区"):
+            await dsh_schedules.target(runtime, {"kind": "new", "create": {"workspaceId": "a"}})
+        client.rpc.return_value = {"unavailable": []}
+        assert await dsh_workspace.destination(runtime, tmp_path, "a") == {"workspaceId": "a"}
+        client.rpc.side_effect = DshError("unsupported", "unavailable")
+        assert not any(w.data["unavailable"] for w in await dsh_workspace.choices(runtime))
+        client.rpc.reset_mock()
+        client.host_version.return_value = DSH_030_VERSION
+        assert await dsh_workspace.read(runtime, SID)
+        client.rpc.assert_not_awaited()
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_preset_label_is_display_only_and_never_resolves_a_cold_agent():
+    machine, _, runtime, client = modern()
+    client.history_baseline = AsyncMock(return_value={"values": {"agentPreset": "old"}})
+    cmd = ReadDsh(sid=SID, cmd_id="preset", kind="presets", query="session")
+    roster = {"presets": [{"id": "old"}, {"id": "new"}]}
+    label = {"id": "old", "name": "当前预设", "private": "not for display"}
+    client.rpc = AsyncMock(side_effect=[roster, roster, label, roster, {**label, "id": "new"},
+                                        {"presets": []}, None, roster])
+    try:
+        assert (await dsh_management.read(runtime, cmd, None))[0].title == "old"
+        assert client.rpc.await_count == 1
+        machine.sessions[SID] = SimpleNamespace(state="running")
+        rows = await dsh_management.read(runtime, cmd, None)
+        assert rows[0].title == "当前预设" and not rows[0].data["selectable"]
+        assert "not for display" not in str(rows)
+        assert client.rpc.await_args.args == ("agentPresets/label", {"agentId": "root"})
+        assert (await dsh_management.read(runtime, cmd, None))[0].title == "old"
+        missing, = await dsh_management.read(runtime, cmd, None)
+        assert missing.state == "missing" and missing.id == "old"
+        client.host_version.return_value = DSH_030_VERSION
+        assert (await dsh_management.read(runtime, cmd, None))[0].title == "old"
+        assert client.rpc.await_count == 8
+    finally:
+        machine.sessions.pop(SID, None)
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,expected", [(180, 180), (75, 75), (0, None), (True, None), (None, None)])
+async def test_delivery_limits_apply_even_to_empty_lists_and_stay_optional(limit, expected):
+    machine, _, runtime, client = modern()
+    client.rpc = AsyncMock(side_effect=[[], {"newSessionIntervalSeconds": limit}, [], TimeoutError(), []])
+    try:
+        cmd = ReadDsh(sid=SID, cmd_id="schedule", kind="schedules")
+        reply = await machine._handle(cmd)
+        assert not reply.error and not reply.items
+        assert reply.new_session_interval_seconds == expected
+        assert ("new_session_interval_seconds" in reply.model_dump()) == (expected is not None)
+        assert client.rpc.await_args.args == ("schedule/deliveryLimits",)
+        reply = await machine._handle(cmd)
+        assert reply.available and not reply.error and reply.new_session_interval_seconds is None
+        client.host_version.return_value = DSH_030_VERSION
+        assert (await machine._handle(cmd)).available
+        assert client.rpc.await_count == 5
     finally:
         await runtime.close()
 

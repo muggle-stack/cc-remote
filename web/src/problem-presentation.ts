@@ -278,6 +278,8 @@ export function presentCommandProblem(
       return "DSH 会话尚未选定或已失效，请重新选择会话。";
     case "dsh_ambiguous_workspace":
       return "此目录对应多个 DSH 工作区，请先选择工作区。";
+    case "dsh_workspace_directory":
+      return "DSH 无法访问工作区主目录，请检查目录或选择其他工作区。";
     case "dsh_workspace_stale":
       return "DSH 工作区或目录已变化，请刷新并重新选择。";
     case "dsh_version_mismatch":

@@ -425,6 +425,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     ? dshWorkspaces.filter(w => cwd === "~" ? w.data?.home : w.detail === cwd.replace(/\/+$/, "") || w.detail === cwd) : [];
   const selectedWorkspace = chosenWorkspace?.scope === workspaceScope
     ? workspaceChoices.find(w => w.id === chosenWorkspace.id) : undefined;
+  const currentWorkspace = selectedWorkspace ?? (workspaceChoices.length === 1 ? workspaceChoices[0] : undefined);
   const needsWorkspace = workspaceChoices.length > 1 && !selectedWorkspace;
   const canSend = !setupBlocked && !needsWorkspace
     && !(engine === "dsh" && (dshError || !dshPresets.some(p => p.id === dshPreset && p.available)))
@@ -947,17 +948,23 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
             {cwdButton}
             {engine === "dsh" && dshWorkspaces.length > 0 && <ChoicePicker className="newchat-profile"
               label="选择 DSH 工作区"
-              value={selectedWorkspace?.id ?? (workspaceChoices.length === 1 ? workspaceChoices[0].id : "")}
+              value={currentWorkspace?.id ?? ""}
               disabled={creating || importing}
-              options={dshWorkspaces.map(w => ({ value: w.id, label: w.title, description: w.detail + " · " + w.id }))}
+              options={dshWorkspaces.map(w => ({
+                value: w.id, label: w.title,
+                description: [w.data?.unavailable && "主目录不可用", w.detail, w.id].filter(Boolean).join(" · "),
+              }))}
               onChange={id => {
                 const directory = dshWorkspaces.find(w => w.id === id)?.detail;
                 if (!directory) return;
                 setChosenWorkspace({ scope: JSON.stringify([controlScopeKey, directory]), id });
                 onPickDshDirectory?.(directory);
               }}>
-              <b>{selectedWorkspace?.title ?? (workspaceChoices.length === 1 ? workspaceChoices[0].title : "选择工作区")}</b>
+              <b>{currentWorkspace?.title ?? "选择工作区"}</b>
             </ChoicePicker>}
+            {currentWorkspace?.data?.unavailable === true && <p className="newchat-profile-error" role="status">
+              DSH 无法访问工作区主目录，请检查目录或选择其他工作区。
+            </p>}
             {needsWorkspace && <p className="newchat-profile-error" role="status">
               此目录对应多个 DSH 工作区，请先选择工作区。
             </p>}

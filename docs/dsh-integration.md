@@ -438,6 +438,8 @@ an Electron window or access to an existing profile.
   Pause/resume/delete/edit use the observed `updatedAt` revision; conflicts
   retain drafts. Run-now respects native admission and delivery floors. History
   shows the actual delivered-to session, never claiming task completion.
+  On 0.4 the editor shows the Host's `schedule/deliveryLimits` minimum interval
+  only for a fresh session on every delivery. The Host enforces the limit.
   Management mutations have durable intent receipts and never replay an unknown
   write after disconnect or Wrapper recovery. Conversational creation remains available. Preset creation stages a native
   conversational request for the user to review and send.
@@ -457,6 +459,9 @@ an Electron window or access to an existing profile.
   only while the Host reports `agentPresetSelectable` and the session is idle.
   The Wrapper checks both facts again at submission. Choosing the default
   preset for future sessions remains a separate action.
+  On 0.4 a running session can supply its current preset name through
+  `agentPresets/label`. Idle sessions use the projection and preset list so
+  opening the panel cannot start a cold agent. Missing presets are read-only.
 - Questions respect the Host's configured tool mode. Blocking timeouts close
   the question on expiry. Timed asks can continue without a reply. Editing
   pauses the countdown through the native hold or foreground claim. Dismissing
@@ -467,7 +472,11 @@ an Electron window or access to an existing profile.
   current directory is explicit. Future sessions in an exact, unique registered
   directory use its native workspace ID. On 0.4, choose a workspace explicitly
   when multiple projects have the same main directory. Schedule edits retain
-  that ID. File lookup and watches stay within the session's working directory.
+  that ID. The 0.4 Host checks visible main directories with `workspace/checkResources`.
+  The chooser marks unavailable roots and the Wrapper rechecks the destination
+  before creating a session or scheduling a workspace target. If the probe times
+  out, normal Host validation still applies.
+  File lookup and watches stay within the session's working directory.
   Additional roots, remote execution Hosts and editing environments are outside
   this integration. Existing sessions stay put. Bulk
   archive revalidates the confirmed idle member set and requests each archive

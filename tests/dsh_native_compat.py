@@ -84,6 +84,24 @@ async def exercise(client, root):
         print("PASS", version, "fork at first turn/end", flush=True)
         if version == DSH_040_VERSION:
             assert await dsh_workspace.destination(runtime, str(project), wid) == {"workspaceId": wid}
+            label = await client.rpc("agentPresets/label", {"agentId": native})
+            assert label["id"] == "standard"
+            limits = await client.rpc("schedule/deliveryLimits")
+            reply = await machine._handle(ReadDsh(sid=sid, cmd_id="delivery", kind="schedules"))
+            assert reply.new_session_interval_seconds == limits["newSessionIntervalSeconds"] > 0
+            moved = project.rename(root / "moved")
+            try:
+                row = next(w for w in await dsh_workspace.choices(runtime) if w.id == wid)
+                assert row.data["unavailable"]
+                try:
+                    await dsh_workspace.destination(runtime, str(project), wid)
+                    raise AssertionError("Missing workspace directory accepted")
+                except DshError as exc:
+                    assert exc.code == "workspace_directory"
+            finally:
+                moved.rename(project)
+            print("PASS 0.4 preset, unavailable root, delivery interval", label["id"],
+                  reply.new_session_interval_seconds, flush=True)
             target = {"kind": "new", "create": {"workspaceId": wid, "agentPreset": "standard"}}
             await dsh_schedules.manage(runtime, {"action": "schedule_create", "request": {
                 "title": "Scoped", "prompt": "fixture", "target": target,
