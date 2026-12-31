@@ -27217,7 +27217,7 @@ test("new-chat controls Claude permissions use local commands and reset on accou
   await access.click();
   await sheet.getByRole("button", { name: /^Bypass Permissions / }).click();
   await page.getByTestId("switch-newchat-space").click();
-  await expect(access).toHaveCount(0);
+  await expect(access).toHaveText("Accept Edits");
   const work = await submitNewChatFixture(page);
   expect(work).not.toHaveProperty("permissionMode");
   await page.getByTestId("switch-newchat-space").click();

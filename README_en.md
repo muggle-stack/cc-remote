@@ -4,7 +4,7 @@
 
 Self-hosted · Multiple sessions and devices · Live tool activity · Code / Work · Web / PWA / TUI
 
-**Product version: v6.0.26** · Current source uses wire protocol v108
+**Product version: v6.0.26** · Current source uses wire protocol v109
 
 [中文](README.md) · [Release install (recommended)](#install-and-upgrade) · [Engine comparison](#engines-and-features) · [Try from source](#quick-start) ·
 [Interface tour](#interface-tour) · [Terminal workspace](#terminal-workspace) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
@@ -120,7 +120,8 @@ and extensions still depend on the native installation on the selected device.
 Install and sign in to Antigravity CLI (`agy`) on the Wrapper device. Enable Gemini,
 authorize the project directory, then select **Gemini** in the upper-right menu to
 open Code. Resume the same native session from another client, inspect tool
-activity, answer questions, or steer or queue a message. See the
+activity, answer questions, or steer or queue a message. If you add gateway
+accounts, you can select one for each new chat and filter the sidebar by account. See the
 [Gemini integration guide](docs/antigravity-integration.md).
 
 New or reopened Gemini sessions can use the optional

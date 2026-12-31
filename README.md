@@ -4,7 +4,7 @@
 
 自托管 · 多会话 · 多设备 · 实时工具过程 · Code / Work · Web / PWA / TUI
 
-**产品版本：v6.0.26** · 当前源码通信协议（Wire protocol v108）
+**产品版本：v6.0.26** · 当前源码通信协议（Wire protocol v109）
 
 [English](README_en.md) · [Release 安装（推荐）](#安装与升级) · [功能对照](#引擎与功能) · [源码体验](#快速开始) ·
 [界面导览](#界面导览) · [终端工作台](#terminal-workspace) · [文档](#文档) · [更新记录](CHANGELOG_zh.md)
@@ -92,7 +92,7 @@ macOS 上可选用 [DSH 桌面端共享](docs/dsh-integration.md#desktop-sharing
 
 在 Wrapper 所在设备安装并登录 Antigravity CLI（`agy`），启用 Gemini 并授权工作目录。
 然后在网页右上角切换到 **Gemini**，进入 Code 会话。可以换一台客户端继续同一原生会话，
-查看工具过程、回答询问、补充指令或排队。具体配置见 [Gemini 接入说明](docs/antigravity-integration.md)。
+查看工具过程、回答询问、补充指令或排队。配置额外网关后，新建会话时可以选择账号，侧栏也可以按账号筛选。具体配置见 [Gemini 接入说明](docs/antigravity-integration.md)。
 
 macOS 和 Linux 上可为新建或重新打开的 Gemini 会话接入[后台 Chrome MCP](docs/chrome-browser.md)，
 沿用本机 Chrome 的站点授权。macOS 还可接入 [Computer Use](plugins/cc_remote_computer/) 操作已授权的 App。

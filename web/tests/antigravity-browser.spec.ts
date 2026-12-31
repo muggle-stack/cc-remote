@@ -32,7 +32,9 @@ const options = (model: string, mode: string, effort = "low"): AntigravityOption
   ] } satisfies AntigravityOption] : []),
 ];
 
-async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMessage = false, emptyGeminiHistory = false) {
+async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMessage = false, emptyGeminiHistory = false, multi = false) {
+  const profiles = multi ? [{ id: "default", label: "default" }, { id: "backup", label: "Backup" }] : undefined;
+  const sid = multi ? "agy@backup@native-session" : "agy@native-session";
   const seen: Record<string, unknown>[] = [];
   let emit = (_event: Record<string, unknown>) => {};
   let created = withSessionMessage || emptyGeminiHistory;
@@ -57,6 +59,7 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   let pendingQuota: Record<string, unknown> | undefined;
   const missingLocalCli = new Set<"codex" | "claude">();
   let codexCatalogError = false;
+  let gatewayError = "";
   let geminiSetupCode = "gemini_unavailable";
   await page.addInitScript(() => {
     localStorage.setItem("cc_remote_engine", "codex");
@@ -90,14 +93,17 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
           connected = true;
           emit({ type: "wrapper_reconnected", generation: "current-wrapper" });
         }
-        if (cmd.discover_engines && enabled !== undefined) emit({ type: "antigravity_availability", enabled });
+        if (cmd.discover_engines && enabled !== undefined) emit({ type: "antigravity_availability", enabled, antigravity_profiles: profiles });
         if (created) { snapshot(); controls(); }
       }
       if (cmd.type === "list_sessions") {
         emit({ type: "session_list", engine: cmd.engine ?? "claude", space: cmd.space ?? "code",
+          antigravity_profiles: cmd.engine === "antigravity" ? profiles : undefined,
           request_id: cmd.cmd_id, sessions: cmd.engine === "antigravity" && created
             ? [{ session_id: sid, engine: "antigravity", space: "code", state: "idle", cwd: "/tmp",
-              summary: title, tag: hidden ? "archived" : null }]
+              summary: title, tag: hidden ? "archived" : null },
+              ...(multi ? [{ session_id: "agy@native-session", engine: "antigravity", state: "idle",
+                cwd: "/tmp", summary: "Original Gemini" }] : [])]
             : withSessionMessage && cmd.engine === "codex"
               ? [{ session_id: messageReceiver, engine: "codex", space: "code", state: "idle", cwd: "/tmp",
                 summary: "Codex receiver" }] : [],
@@ -115,10 +121,22 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
         emit({ type: "error", code: `${cmd.engine}_cli_missing`,
           message: "CLI unavailable", request_id: cmd.cmd_id });
       }
+      if (gatewayError && cmd.engine === "antigravity" && cmd.antigravity_profile_id) {
+        const target = { engine: cmd.engine, sid: cmd.sid, cwd: cmd.cwd, antigravity_profile_id: cmd.antigravity_profile_id };
+        if (cmd.type === "get_models") {
+          emit({ ...target, type: "models", antigravity_model: cmd.antigravity_model, models: [], error: gatewayError });
+          return;
+        }
+        if (cmd.type === "get_engine_capabilities") {
+          emit({ ...target, type: "engine_capabilities", space: cmd.space, request_id: cmd.cmd_id,
+            skills_only: cmd.skills_only, items: [], errors: [gatewayError] });
+          return;
+        }
+      }
       if (cmd.type === "get_models" && cmd.engine === "antigravity") {
-        const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : "neon"));
-        emit({ type: "models", engine: cmd.engine, sid: cmd.sid, cwd: cmd.cwd, antigravity_model: cmd.antigravity_model,
-          default_model: "neon", antigravity_options: options(selected, mode, cmd.sid ? effort : "low"), antigravity_commands: commands,
+        const selected = String(cmd.antigravity_model ?? (cmd.sid ? model : cmd.antigravity_profile_id ? "pro" : "neon"));
+        emit({ type: "models", engine: cmd.engine, antigravity_profile_id: cmd.antigravity_profile_id, sid: cmd.sid, cwd: cmd.cwd, antigravity_model: cmd.antigravity_model,
+          default_model: cmd.antigravity_profile_id ? "pro" : "neon", antigravity_options: options(selected, mode, cmd.sid ? effort : "low"), antigravity_commands: commands,
           models: [{ id: "neon", display_name: "Gemini 4 Neon (High)", efforts: [] },
             { id: "pro", display_name: "Gemini Pro", efforts: selected === "pro" ? ["low", "extra"] : [],
               effort_names: { low: "Low", extra: "Extra" } }] });
@@ -220,6 +238,7 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
       }
       if (cmd.type === "get_engine_capabilities" && cmd.engine === "antigravity") {
         emit({ type: "engine_capabilities", engine: "antigravity", space: "code", cwd: cmd.cwd,
+          antigravity_profile_id: cmd.antigravity_profile_id,
           request_id: cmd.cmd_id, skills_only: cmd.skills_only, items: [
             { kind: "skill", id: "review", name: "Fixture Review" },
           ] });
@@ -261,11 +280,12 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
       missingLocalCli.delete(engine);
       emit({ type: "models", engine, models: [] });
     },
+    failGatewayCatalog: (message: string) => { gatewayError = message; },
     failCodexCatalog: () => { codexCatalogError = true; },
     setGeminiSetupCode: (code: string) => { geminiSetupCode = code; },
-    setAvailability: (value: boolean) => {
+    setAvailability: (value: boolean, profile_warning?: string) => {
       enabled = value;
-      emit({ type: "antigravity_availability", enabled });
+      emit({ type: "antigravity_availability", enabled, antigravity_profiles: profiles, profile_warning });
     },
     reconnectWrapper: () => {
       enabled = undefined;
@@ -381,6 +401,90 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
     },
   };
 }
+
+test("Gemini reports a malformed account registry without blocking the default draft", async ({ page }) => {
+  const relay = await mockRelay(page, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  const input = page.locator(".newchat-input");
+  await input.fill("保留草稿");
+  relay.setAvailability(true, "请检查 antigravity-profiles.json 的格式和权限。");
+  const warning = page.getByText(/antigravity-profiles[.]json/);
+  await expect(warning).toBeVisible();
+  await expect(page.getByRole("button", { name: "开始", exact: true })).toBeEnabled();
+  relay.setAvailability(true);
+  await expect(warning).toHaveCount(0);
+  await expect(input).toHaveValue("保留草稿");
+});
+
+test("Gemini accounts handle scoped model and extension errors after a downgrade", async ({ page }) => {
+  const relay = await mockRelay(page, true, false, false, true);
+  const error = "请先升级这台设备的 Wrapper，再使用 Gemini 多账号。";
+  relay.failGatewayCatalog(error);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  await page.getByRole("button", { name: "选择 Gemini 账号" }).click();
+  await page.getByRole("dialog", { name: "选择 Gemini 账号" }).getByRole("button", { name: "backup" }).click();
+  await expect(page.getByText(error)).toBeVisible();
+  const input = page.locator(".newchat-input");
+  await input.fill("/extensions");
+  await input.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Extensions" });
+  await expect(dialog.getByText("部分目录暂不可用")).toBeVisible();
+  await expect(dialog.getByText("正在读取扩展目录…")).toHaveCount(0);
+  expect(relay.seen.filter(cmd => cmd.type === "get_engine_capabilities" && !cmd.skills_only)
+    .at(-1)?.antigravity_profile_id).toBe("backup");
+  expect(relay.seen.some(cmd => cmd.type === "new_session")).toBe(false);
+});
+
+test("Gemini accounts keep drafts and gateway requests separate", async ({ page, hasTouch }, info) => {
+  const relay = await mockRelay(page, true, false, false, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  const picker = page.getByRole("button", { name: "选择 Gemini 账号" });
+  const input = page.locator(".newchat-input");
+  const select = async (account: string) => {
+    await picker.click();
+    const menu = page.getByRole("dialog", { name: "选择 Gemini 账号" });
+    await expect(menu).toBeVisible();
+    if (account === "default") await page.screenshot({ path: info.outputPath("gemini-picker.png") });
+    await menu.getByRole("button", { name: account }).click();
+    await expect(picker).toContainText(account);
+  };
+  await expect(picker).toContainText("default");
+  await input.fill("private draft");
+  await select("backup");
+  await expect(input).toHaveValue("");
+  await expect.poll(() => relay.seen.filter(m => m.type === "get_models").at(-1))
+    .toMatchObject({ engine: "antigravity", antigravity_profile_id: "backup" });
+  await input.fill("gateway draft");
+  await select("default");
+  await expect(input).toHaveValue("private draft");
+  await select("backup");
+  await expect(input).toHaveValue("gateway draft");
+  await expect(page.getByText("Gemini Pro", { exact: true })).toBeVisible();
+  await expect(page.getByText("网关", { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("gemini-accounts.png") });
+  await page.getByRole("button", { name: "开始", exact: true }).click();
+  await expect.poll(() => relay.seen.filter(m => m.type === "new_session")).toMatchObject([
+    { engine: "antigravity", antigravity_profile_id: "backup", prompt: "gateway draft" },
+  ]);
+  await expect(page.locator(".newchat-input")).toHaveCount(0);
+  await expect(page.getByText("网关", { exact: true })).toBeVisible();
+  expect(relay.seen.filter(m => m.type === "get_status" && String(m.sid).startsWith("agy@"))).toHaveLength(0);
+  if (!hasTouch) {
+    await page.getByRole("button", { name: "显示会话侧栏" }).click();
+    const filters = page.getByRole("group", { name: "筛选 Gemini 账号" });
+    await filters.getByRole("button", { name: "backup" }).click();
+    await expect(page.locator(".scard", { hasText: "Gemini session" })).toBeVisible();
+    await expect(page.locator(".scard", { hasText: "Original Gemini" })).toHaveCount(0);
+    await page.locator(".newbtn").click();
+    await expect(picker).toContainText("backup");
+  }
+});
 
 test("Gemini deletes a conversation after the wrapper confirms the updated list", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });

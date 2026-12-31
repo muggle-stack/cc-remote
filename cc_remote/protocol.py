@@ -29,7 +29,7 @@ from cc_remote.attachments import (
     MAX_SINGLE_ATTACHMENT_BYTES,
 )
 
-PROTOCOL_VERSION = 108
+PROTOCOL_VERSION = 109
 
 # Codex Desktop renders a 53-week daily token-activity calendar. Keep the wire
 # payload to that same bounded window so an account response can never turn a
@@ -1325,6 +1325,14 @@ class ClaudeProfileInfo(BaseModel):
     error: Optional[str] = Field(default=None, min_length=1, max_length=384)
 
 
+class AntigravityProfileInfo(BaseModel):
+    """Public label only. Gateway credentials and native homes stay on the device."""
+    model_config = ConfigDict(extra="forbid")
+    id: WireId
+    label: str = Field(min_length=1, max_length=48)
+    error: Optional[str] = Field(default=None, max_length=384)
+
+
 class SessionInfo(BaseModel):
     """A row in the sessions sidebar (subset of SDK SDKSessionInfo)."""
     model_config = ConfigDict(extra="forbid")
@@ -1346,6 +1354,7 @@ class SessionInfo(BaseModel):
     # ``session_id`` is the routing id. Multi-profile engines namespace it;
     # copy/resume surfaces should use the native id below.
     native_session_id: Optional[WireId] = None
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     claude_profile_id: Optional[WireId] = None
     claude_profile_label: Optional[str] = Field(default=None, max_length=48)
     codex_profile_id: Optional[WireId] = None
@@ -1380,6 +1389,8 @@ class SessionList(_Base):
     default_claude_profile_id: Optional[WireId] = None
     codex_profiles: list[CodexProfileInfo] = Field(default_factory=list, max_length=32)
     default_codex_profile_id: Optional[WireId] = None
+    antigravity_profiles: list[AntigravityProfileInfo] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda v: not v)
 
 
 class SessionListInvalidated(_Base):
@@ -1439,6 +1450,7 @@ class NewSession(_Command):
     dsh_agent_preset: Optional[str] = Field(default=None, min_length=1, max_length=256)
     dsh_workspace_id: Optional[WireId] = Field(default=None, exclude_if=lambda value: value is None)
     dsh_effort: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     antigravity_mode: Optional[str] = Field(default=None, min_length=1, max_length=256)
     antigravity_effort: Optional[str] = Field(default=None, min_length=1, max_length=256)
     space: Space = "code"
@@ -1474,7 +1486,8 @@ class NewSession(_Command):
             raise ValueError("DSH controls require the DSH engine")
         if self.engine == "antigravity" and self.space != "code":
             raise ValueError("Gemini supports Code sessions")
-        if self.engine != "antigravity" and (self.antigravity_mode or self.antigravity_effort):
+        if self.engine != "antigravity" and (
+                self.antigravity_profile_id or self.antigravity_mode or self.antigravity_effort):
             raise ValueError("ACP controls require the Antigravity engine")
         if _attachment_count(self.images, self.files) > MAX_ATTACHMENT_COUNT:
             raise ValueError(
@@ -1988,6 +2001,7 @@ class GetModels(_Command):
     """
     type: Literal["get_models"] = "get_models"
     engine: Optional[Literal["cc", "claude", "codex", "dsh", "antigravity"]] = None
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     antigravity_model: Optional[ModelName] = None
     client_id: Optional[WireId] = None  # requester, so the wrapper routes Models back to=<client_id>
     # Legacy Claude defaults can depend on project/local settings, so resolve
@@ -2219,6 +2233,9 @@ class AntigravityAvailability(_Base):
     """Device-local opt-in and binary discovery, without starting the agent."""
 
     type: Literal["antigravity_availability"] = "antigravity_availability"
+    profile_warning: Optional[str] = Field(default=None, max_length=384, exclude_if=lambda v: v is None)
+    antigravity_profiles: list[AntigravityProfileInfo] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda v: not v)
     enabled: bool
 
 
@@ -2297,6 +2314,7 @@ class Models(_Base):
     no-override session. Neither replaces the focused thread's controls.
     """
     type: Literal["models"] = "models"
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     antigravity_model: Optional[ModelName] = None
     antigravity_options: list[AntigravityOption] = Field(default_factory=list, max_length=3)
     antigravity_commands: list[NativeCommandInfo] = Field(default_factory=list, max_length=256)
@@ -2318,6 +2336,7 @@ class Models(_Base):
 class GetEngineCapabilities(_Command):
     """Read the engine's real skill/plugin/app/MCP inventory on demand."""
     type: Literal["get_engine_capabilities"] = "get_engine_capabilities"
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     dsh_agent_preset: Optional[str] = Field(default=None, max_length=256)
     engine: Engine
     space: Space = "code"
@@ -2399,6 +2418,7 @@ class EngineCapabilityItem(BaseModel):
 
 
 class EngineCapabilities(_Base):
+    antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     dsh_commands: list[DshCommandInfo] = Field(default_factory=list, max_length=256)
     type: Literal["engine_capabilities"] = "engine_capabilities"
     engine: Engine
@@ -2411,6 +2431,19 @@ class EngineCapabilities(_Base):
     skills_only: bool = False
     claude_profile_id: Optional[WireId] = None
     codex_profile_id: Optional[WireId] = None
+
+
+def antigravity_catalog_error(
+    cmd: GetModels | GetEngineCapabilities, message: str, *, to: str | None, default_cwd: str = "",
+) -> Models | EngineCapabilities:
+    """Echo the read scope even when an older peer cannot accept the request."""
+    target = dict(engine="antigravity", sid=cmd.sid, to=to, antigravity_profile_id=cmd.antigravity_profile_id)
+    if cmd.type == "get_models":
+        return Models(cwd=cmd.cwd, antigravity_model=cmd.antigravity_model, error=message, **target)
+    return EngineCapabilities(
+        space=cmd.space, request_id=cmd.cmd_id, cwd=cmd.cwd or default_cwd,
+        skills_only=cmd.skills_only, items=[], errors=[message], **target,
+    )
 
 
 class SetPerm(_Command):

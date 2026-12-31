@@ -29,7 +29,7 @@ from cc_remote.log import logger
 from cc_remote.protocol import (
     AgentSettings, ResourceProfile, CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
     GetTurnNavigation, HISTORY_ARCHIVE_HEADER, TurnNavigation, TURN_NAVIGATION_HEADER,
-    PROTOCOL_VERSION, deserialize, is_client_message, serialize,
+    PROTOCOL_VERSION, antigravity_catalog_error, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
 )
 from cc_remote.relay.forward import ClientConn, SlowClientError
@@ -50,7 +50,7 @@ WRAPPER_LIMIT_CLOSE_REASON = "wrapper capacity reached"
 
 # Older Wrappers still carry ordinary chat during a phased upgrade. The Relay
 # rejects commands introduced after each connected Wrapper at dispatch.
-LEGACY_WRAPPER_PROTOCOLS = {108: frozenset({100, 102, 103, 104, 105, 106, 107})}
+LEGACY_WRAPPER_PROTOCOLS = {109: frozenset({100, 102, 103, 104, 105, 106, 107, 108})}
 
 
 WrapperEventHook = Callable[[str, object], Awaitable[None]]
@@ -625,6 +625,23 @@ class RelayHub:
                         request_id=getattr(msg, "request_id", None),
                         msg_id=getattr(msg, "msg_id", None),
                     ))
+                except (SlowClientError, ConnectionError):
+                    return False
+                return True
+            if wire_protocol < 109 and getattr(msg, "antigravity_profile_id", None):
+                # Never strip the account selector on a retry after a device downgrade.
+                message = "请先升级这台设备的 Wrapper，再使用 Gemini 多账号。"
+                try:
+                    if msg.type in {"get_models", "get_engine_capabilities"} and msg.engine == "antigravity":
+                        await conn.send(antigravity_catalog_error(msg, message, to=client_id))
+                    else:
+                        await conn.send(Error(
+                            code="gemini_profile", message=message,
+                            request_id=getattr(msg, "request_id", None) or msg.cmd_id,
+                            msg_id=getattr(msg, "msg_id", None),
+                        ))
+                    if msg.cmd_id:
+                        await conn.send(CommandAck(cmd_id=msg.cmd_id, client_id=client_id, to=client_id))
                 except (SlowClientError, ConnectionError):
                     return False
                 return True

@@ -23,6 +23,41 @@ Gemini 是 CC Remote 的可选 Code 引擎。Wrapper 在会话所在设备运行
 在 Wrapper 上设置 `CC_REMOTE_ANTIGRAVITY=0` 会关闭该设备的 Gemini 新会话和新消息入口。
 独立 Gemini 服务在 Wrapper 重新连接时接收该设置，已接收的回合和排队消息继续处理。
 
+### 多个 Gemini 账号
+
+从协议 v109 起，Gemini Code 可以使用默认账号和最多 7 个额外的网关账号。
+默认账号沿用现有登录和配置，已有会话仍归属 `default`。未配置额外账号时，界面和启动方式保持不变。
+
+1. 保持 Wrapper 已启用 Gemini，并在运行 Wrapper 的系统用户下为每个网关准备单独的
+   CLI 主目录。例如，账号 `backup` 对应 `~/.antigravity-backup`，目录权限设为 `0700`。
+   在该目录的 `.antigravity/settings.json` 中启用 `gateway.enabled`，填写
+   `gateway.url`、`gateway.apiKey`，按需配置 `gateway.wireProtocol`（默认 `genai`）
+   和 `models.defaultModelId`。配置文件权限设为 `0600`。不要链接到其他账号的目录。
+2. 在 Wrapper 状态目录（通常为 `~/.cc-remote`）建立 `antigravity-profiles.json`，
+   权限建议为 `0600`。这里只登记账号 ID 和可选的显示名。
+
+   ```json
+   {
+     "profiles": [
+       {"id": "backup", "label": "备用网关"}
+     ]
+   }
+   ```
+
+   ID 由小写字母开头，最多 31 位，可使用小写字母、数字、下划线和连字符。
+   `default` 和 `all` 保留。ID 决定存储位置，改显示名时请保留原 ID。
+3. 使用支持 v109 的 Web、Relay 和 Wrapper。在原有工作结束后让 Wrapper 重新加载配置。
+   如果使用独立 Gemini 服务，先确认该服务也支持多账号，并在空闲时一起重新加载。
+   双方的账号清单必须一致。如果清单格式或文件权限异常，新会话页会提示检查配置。
+   默认账号可以继续使用，现有网关会话不会被改为默认账号。
+4. 在 Gemini 的新会话页选择账号。侧栏可以按账号筛选，在筛选结果中新建会话会沿用该账号。
+   每个账号使用独立的 `agy acp` 进程、模型选择和原生历史。已创建的会话始终绑定原账号。
+   网关的额度请在服务商处查看。网页的 Google 登录只用于默认账号。
+
+移除账号配置后，其原生历史仍保留在设备上。要再次访问，请恢复相同的账号 ID 和
+对应的 CLI 主目录。账号不可用时，请求会报错，不会自动切换账号。不同账号仍共享设备的
+工作目录授权和系统用户权限，项目中的文件对获准访问该项目的账号可见。
+
 ### 授权工作目录
 
 在 Wrapper 的运行环境设置 `CC_REMOTE_ANTIGRAVITY_TRUSTED_WORKSPACES`，值为
@@ -127,7 +162,7 @@ Python 再运行同一命令并加 `--upgrade`。忙碌时安装器保留旧服�
 新服务自检期间暂不接收命令，启动验证失败会恢复上一个服务定义。
 工作目录授权由 Wrapper 随连接转交给独立服务。已安装过实验版的设备需要先用
 `--upgrade` 更新到支持私有协议 v3 的独立服务，才能接入新版 Wrapper。
-显式目录列表仍使用 v3。使用 `["*"]` 前，需用 `--upgrade` 更新到支持此次授权的
+配置多个账号时连接使用 v5。单账号的显式目录列表仍使用 v3。单账号使用 `["*"]` 前，需用 `--upgrade` 更新到支持此次授权的
 新版独立服务，连接时使用 v4。Wrapper 直接运行 agy 时设置环境变量即可。
 首次接管时，独立服务从 Wrapper 导入 Gemini 完成回执，保留未读状态和版本。
 Gemini 视频和原件下载的描述符在 Wrapper 登记，流式读取沿用独立服务的文件授权。

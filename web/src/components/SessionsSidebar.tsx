@@ -1,6 +1,6 @@
 import { ENGINE_LABELS, isCodeOnlyEngine } from "../protocol";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent } from "react";
-import type { ClaudeProfileInfo, CodexProfileInfo, Engine, SessionInfo, Space, State } from "../protocol";
+import type { AntigravityProfileInfo, ClaudeProfileInfo, CodexProfileInfo, Engine, SessionInfo, Space, State } from "../protocol";
 import type { CompletionBadgeKind } from "../completion-badges";
 import type { SessionLayout } from "../appearance";
 import type { DshApiClient, DshRead } from "../dsh-api";
@@ -25,7 +25,7 @@ import {
   sessionMenuCapabilities,
 } from "../session-worktree";
 import { useImeSubmit } from "../use-ime-submit";
-import { codexProfilePresentation } from "../codex-profile-presentation";
+import { codexProfilePresentation, geminiProfileIdForSession } from "../codex-profile-presentation";
 import { newWorkProfileForSidebarFilter } from "../work-profile-selection";
 import { manualUnreadKey } from "../manual-unread";
 import { useManualUnread } from "../use-manual-unread";
@@ -47,6 +47,7 @@ interface Props {
   sessionLayout?: SessionLayout;
   profileScopeKey: string;
   machineId?: string;
+  antigravityProfiles?: AntigravityProfileInfo[];
   claudeProfiles?: ClaudeProfileInfo[];
   defaultClaudeProfileId?: string | null;
   codexProfiles?: CodexProfileInfo[];
@@ -163,7 +164,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
 }
 
 export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, dshApi, dshTurns, onDshSearch,
-  profileScopeKey, machineId, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
+  profileScopeKey, machineId, antigravityProfiles = NO_ACCOUNT_PROFILES, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates, backgroundCounts, runningSideChats,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose, onOpenChange,
@@ -194,8 +195,9 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     pressStart.current = null;
   }, []);
 
-  const accountProfiles = isCodeOnlyEngine(engine) ? NO_ACCOUNT_PROFILES : engine === "codex" ? codexProfiles : claudeProfiles;
-  const defaultAccountProfileId = engine === "codex"
+  const accountProfiles = engine === "antigravity" ? antigravityProfiles
+    : engine === "dsh" ? NO_ACCOUNT_PROFILES : engine === "codex" ? codexProfiles : claudeProfiles;
+  const defaultAccountProfileId = engine === "antigravity" ? "default" : engine === "codex"
     ? defaultCodexProfileId : defaultClaudeProfileId;
   const showProfileManagement = accountProfiles.length > 1;
   const profileFilter = profileFilters[profileScopeKey] ?? "all";
@@ -207,19 +209,20 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     ));
   };
 
+  const accountOf = useCallback((s: SessionInfo) => engine === "antigravity"
+    ? geminiProfileIdForSession(s.session_id)
+    : engine === "codex" ? s.codex_profile_id : s.claude_profile_id, [engine]);
   const profilePresentationFor = useCallback((session: SessionInfo) =>
     codexProfilePresentation(
       accountProfiles,
       defaultAccountProfileId,
-      engine === "codex"
-        ? session.codex_profile_id : session.claude_profile_id,
-    ), [accountProfiles, defaultAccountProfileId, engine]);
+      accountOf(session), engine === "antigravity",
+    ), [accountProfiles, defaultAccountProfileId, accountOf, engine]);
   const filter = q.toLowerCase();
   const filtered = useMemo(() => sessions.filter((s) => (
     (!showProfileManagement
       || profileFilter === "all"
-      || (engine === "codex"
-        ? s.codex_profile_id : s.claude_profile_id) === profileFilter)
+      || accountOf(s) === profileFilter)
     && (!filter
       || (s.summary || "").toLowerCase().includes(filter)
       || (s.first_prompt || "").toLowerCase().includes(filter)
@@ -228,7 +231,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
       || (s.codex_profile_label || "").toLowerCase().includes(filter)
       || (profilePresentationFor(s)?.fullLabel ?? "").toLowerCase().includes(filter)
       || (s.native_session_id || s.session_id).toLowerCase().includes(filter))
-  )), [sessions, showProfileManagement, engine, profileFilter, filter, profilePresentationFor]);
+  )), [sessions, showProfileManagement, accountOf, profileFilter, filter, profilePresentationFor]);
   const archived = filtered.filter((s) => s.tag === "archived");
   const active = filtered.filter((s) => s.tag !== "archived");
   const pinned = active.filter((s) => s.pinned).sort(compareSessionsByActivity);
@@ -456,8 +459,8 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           <span
             className={`${comfortable ? "scard-profile-ribbon" : "scard-profile-dot"} tone-${profilePresentation.tone}`}
             role="img"
-            title={`${engine === "codex" ? "Codex" : "Claude"} 账号：${profilePresentation.fullLabel}`}
-            aria-label={`${engine === "codex" ? "Codex" : "Claude"} 账号：${profilePresentation.fullLabel}`}
+            title={`${ENGINE_LABELS[engine]} 账号：${profilePresentation.fullLabel}`}
+            aria-label={`${ENGINE_LABELS[engine]} 账号：${profilePresentation.fullLabel}`}
           >{comfortable ? profilePresentation.name : null}</span>
         )}
         <div className={"scard-top" + ((sessionBusy && visibleCompletion === "btw") || (btwRunning && visibleCompletion) ? " has-btw-completion" : "")}>
@@ -497,7 +500,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           <SessionCardMenu anchor={menuAnchor} onClose={closeMenu}>
             {profilePresentation && <div className="card-menu-account">
               <i className={`profile-tone tone-${profilePresentation.tone}`} aria-hidden="true" />
-              <span>{engine === "codex" ? "Codex" : "Claude"} 账号：{profilePresentation.fullLabel}</span>
+              <span>{ENGINE_LABELS[engine]} 账号：{profilePresentation.fullLabel}</span>
             </div>}
             {capabilities.rename && (
               <button disabled={maintenance} onClick={() => startRename(s)}><Icon name="edit" size={15} />重命名</button>
@@ -651,13 +654,13 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           </div>
           {showProfileManagement && (
             <div className="codex-profile-filter" role="group"
-              aria-label={`筛选 ${engine === "codex" ? "Codex" : "Claude"} 账号`}>
+              aria-label={`筛选 ${ENGINE_LABELS[engine]} 账号`}>
               <button className={profileFilter === "all" ? "active" : ""}
                 onClick={() => setProfileFilter("all")}>全部</button>
               {accountProfiles.map((profile) => (
                 (() => {
                   const presentation = codexProfilePresentation(
-                    accountProfiles, defaultAccountProfileId, profile.id);
+                    accountProfiles, defaultAccountProfileId, profile.id, engine === "antigravity");
                   return (
                     <button key={profile.id}
                       className={profileFilter === profile.id ? "active" : ""}
@@ -697,7 +700,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
           </div>
           <div className="s-foot">
             <button disabled={maintenance} title={maintenance ? "设备正在更新" : undefined} className="newbtn" onClick={() => onNew(
-              newWorkProfileForSidebarFilter(
+              engine === "antigravity" && profileFilter !== "all" ? profileFilter : newWorkProfileForSidebarFilter(
                 engine, space, profileFilter,
               ),
             )}><Icon name="plus" size={19} />{space === "work" ? "新工作" : "新会话"}</button>

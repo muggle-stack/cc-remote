@@ -3359,3 +3359,221 @@ async def test_switch_to_evicted_gemini_continues_first_live_sequence(wire):
     assert machine.sessions[sid] is not ctx
     assert frames and frames[0] == ctx.seq + 1
     assert machine.sessions[sid].buffer.tail_seq == frames[-1]
+
+
+def _gateway_registry(machine, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    state = Path(machine.cfg.antigravity_owner_state_dir or machine.cfg.state_dir)
+    (state / "antigravity-profiles.json").write_text(json.dumps({
+        "profiles": [{"id": "backup", "label": "Backup"}],
+    }))
+    home = tmp_path / ".antigravity-backup"
+    home.mkdir(mode=0o700)
+    (home / ".antigravity").mkdir(mode=0o700)
+    path = home / ".antigravity/settings.json"
+    path.write_text(json.dumps({
+        "gateway": {"enabled": True, "url": "https://gateway.test", "apiKey": "gateway-sentinel"},
+        "models": {"defaultModelId": "flash"},
+    }))
+    path.chmod(0o600)
+    return home
+
+
+def _profile_runtime(machine):
+    base = AntigravityLaunch("/fixture/agy", {
+        "HOME": str(Path.home()), "GEMINI_API_KEY": "default-sentinel",
+        "GOOGLE_APPLICATION_CREDENTIALS": "private", "XDG_CONFIG_HOME": "other",
+        "AGY_LLM_GATEWAY_API_KEY": "default-sentinel", "HTTPS_PROXY": "proxy",
+    }, "neon")
+    machine._antigravity = AntigravityRuntime(machine, launch_factory=lambda: base)
+    return machine._antigravity
+
+
+def test_gateway_launch_is_private_and_rejects_unsafe_homes(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    home = _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    account = runtime.account(requested="backup")
+    launch = account.launch()
+    assert launch.default_model == "flash"
+    assert launch.environment == {
+        "HOME": str(home), "AGY_LLM_GATEWAY_URL": "https://gateway.test",
+        "AGY_LLM_GATEWAY_API_KEY": "gateway-sentinel", "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+        "HTTPS_PROXY": "proxy",
+    }
+    assert runtime.launch().environment["GEMINI_API_KEY"] == "default-sentinel"
+    assert "sentinel" not in repr(launch)
+    hello = serialize(runtime.availability(Hello(role="client", client_id="browser")))
+    assert "backup" in hello and not any(v in hello for v in ("sentinel", "gateway.test", str(home)))
+    for sid in ("agy@default@id", "agy@removed@id", "agy@backup@a@b", "agy@backup@../bad", "agy@@id"):
+        with pytest.raises(AcpError):
+            runtime.account(sid)
+    (home / ".antigravity/settings.json").chmod(0o644)
+    with pytest.raises(AcpError):
+        account.launch()
+    (home / ".gemini").symlink_to(tmp_path)
+    with pytest.raises(AcpError):
+        account.history_home(None)
+
+
+@pytest.mark.asyncio
+async def test_profile_routing_separates_same_native_id_and_never_falls_back(wire, tmp_path, monkeypatch):
+    machine, _, _, _ = wire
+    _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    backup = runtime.account(requested="backup")
+    first = runtime.client = ScriptedAcp(runtime, tmp_path)
+    second = backup.client = ScriptedAcp(backup, tmp_path)
+    second.launch = backup.launch()
+    try:
+        a = await new_session(machine, model="neon")
+        b = await new_session(machine, antigravity_profile_id="backup")
+        assert a.key == "agy@native-1" and b.key == "agy@backup@native-1"
+        assert (a.sdk.model, b.sdk.model) == ("neon", "flash")
+        assert runtime.control_store.get(a.key)["model"] == "neon"
+        assert runtime.control_store.get(b.key)["model"] == "flash"
+        assert await runtime.context(b.key) is b
+        assert reference("antigravity", b.key) == "ccr:antigravity:backup@native-1"
+        await machine._handle(Query(sid=b.key, msg_id="message", prompt="gateway only"))
+        assert len(second.prompts) == 1 and not first.prompts
+        assert second.prompts[0][0]["sessionId"] == "native-1"
+        await second.update("native-1", "agent_message_chunk", content={"type": "text", "text": "backup answer"})
+        second.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await b.turn_task
+        assert not a.sdk.transcript.groups and b.sdk.transcript.groups
+        listing = await machine._handle(ListSessions(engine="antigravity"))
+        assert {(r.session_id, r.antigravity_profile_id) for r in listing.sessions} == {
+            (a.key, "default"), (b.key, "backup")}
+        assert "sentinel" not in serialize(listing)
+        assert (await machine._handle(GetModels(
+            engine="antigravity", sid=a.key, antigravity_profile_id="backup"))).error
+        assert (await machine._handle(NewSession(
+            engine="antigravity", antigravity_profile_id="removed"))).code == "gemini_profile"
+        assert len(machine.sessions) == 2
+        assert runtime.cached_history is backup.cached_history
+        assert runtime.catalog_path != backup.catalog_path
+        assert (await machine._handle(NewSession(engine="antigravity", sid=b.key))).code == "gemini_profile"
+    finally:
+        await runtime.close()
+    assert not first.running and not second.running
+
+
+@pytest.mark.parametrize("invalid", ["content", "permissions"])
+def test_gateway_registry_error_is_visible_without_exposing_content(tmp_path, monkeypatch, invalid):
+    machine, _ = _mk_machine()
+    _gateway_registry(machine, tmp_path, monkeypatch)
+    registry = machine.cfg.state_dir / "antigravity-profiles.json"
+    if invalid == "content":
+        registry.write_text('{"profiles": "private-sentinel"}')
+    else:
+        registry.chmod(0o666)
+    runtime = _profile_runtime(machine)
+    frame = runtime.availability(Hello(role="client", client_id="viewer"))
+    assert frame.enabled and frame.to == "viewer" and not frame.antigravity_profiles
+    assert "antigravity-profiles.json" in frame.profile_warning
+    assert "private-sentinel" not in serialize(frame) and str(tmp_path) not in serialize(frame)
+    registry.unlink()
+    assert "profile_warning" not in serialize(_profile_runtime(machine).availability(Hello(role="client")))
+
+
+@pytest.mark.asyncio
+async def test_gateway_unavailable_returns_scoped_catalog_errors(wire, tmp_path, monkeypatch):
+    machine, _, _, _ = wire
+    home = _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    home.chmod(0o755)
+    try:
+        for skills in (True, False):
+            read = GetEngineCapabilities(
+                engine="antigravity", client_id="viewer", cmd_id="read", cwd=str(tmp_path),
+                antigravity_profile_id="backup", skills_only=skills)
+            reply = await machine._handle(read)
+            assert reply.type == "engine_capabilities" and reply.to == "viewer"
+            assert reply.cwd == read.cwd and reply.request_id == "read" and reply.space == "code"
+            assert reply.antigravity_profile_id == "backup" and reply.skills_only is skills
+            assert not reply.items and reply.errors and "gateway-sentinel" not in serialize(reply)
+        assert all(account.client is None for account in runtime.accounts.values())
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_unavailable_preserves_default_and_allows_unsent_retry(wire, tmp_path, monkeypatch):
+    machine, _, _, _ = wire
+    home = _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    backup = runtime.account(requested="backup")
+    original = runtime.client = ScriptedAcp(runtime, tmp_path)
+    try:
+        a = await new_session(machine, model="neon")
+        original.calls.clear()
+        settings = home / ".antigravity/settings.json"
+        settings.chmod(0o644)
+        listing = await machine._handle(ListSessions(engine="antigravity"))
+        assert [s.session_id for s in listing.sessions] == [a.key]
+        assert [p.id for p in listing.antigravity_profiles if p.error] == ["backup"]
+        original.calls.clear()
+        request = NewSession(engine="antigravity", antigravity_profile_id="backup",
+                             request_id="unavailable", client_id="browser")
+        error = await machine._handle(request)
+        assert error.code == "gemini_profile" and error.request_id == request.request_id
+        assert not original.calls and backup.client is None
+        settings.chmod(0o600)
+        backup.client = ScriptedAcp(backup, tmp_path)
+        backup.client.launch = backup.launch()
+        focus, _ = await machine._handle(request)
+        assert focus.session_id == "agy@backup@native-1"
+        assert not original.calls
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_cold_history_and_delete_are_scoped(wire, tmp_path, monkeypatch):
+    machine, _, _, _ = wire
+    _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    backup = runtime.account(requested="backup")
+    try:
+        original = runtime.client = ScriptedAcp(runtime, tmp_path)
+        other = backup.client = ScriptedAcp(backup, tmp_path)
+        other.launch = backup.launch()
+        native = _DELETE_NATIVE_ID
+        for client, question in ((original, "original"), (other, "gateway")):
+            add_saved_conversation(client, native)
+            write_native_history(client, native, {"type": "USER_INPUT", "content": question},
+                                 {"type": "PLANNER_RESPONSE", "content": "answer"})
+        sid, alt = "agy@" + native, "agy@backup@" + native
+        for key, expected in ((sid, "original"), (alt, "gateway")):
+            history = await runtime.handle_get_history(GetHistory(session_id=key, detail="summary"), publish=False)
+            assert history.turns[0].prompt == expected
+        assert not original.calls and not other.calls
+        listing = await machine._handle(delete_command(alt))
+        assert [s.session_id for s in listing.sessions] == [sid]
+        assert not original.cleaned and other.cleaned == {native}
+        assert sid in runtime.cached_history and alt not in runtime.cached_history
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_independent_gemini_service_must_match_gateway_profiles(managed_gemini, tmp_path, monkeypatch):
+    wrapper, _, worker, service, _ = managed_gemini
+    _gateway_registry(wrapper, tmp_path, monkeypatch)
+    trust_workspaces(wrapper, tmp_path)
+    controller_runtime = _profile_runtime(wrapper)
+    cmd = NewSession(engine="antigravity", antigravity_profile_id="backup", request_id="chosen")
+    # Older workers ignore additive command fields, so refuse during attach.
+    rejected = await wrapper._handle(cmd)
+    assert rejected.code == "gemini_profile" and not worker.sessions
+    worker_runtime = _profile_runtime(worker)
+    worker_runtime.client = ScriptedAcp(worker_runtime, tmp_path)
+    backup = worker_runtime.account(requested="backup")
+    backup.client = ScriptedAcp(backup, tmp_path)
+    backup.client.launch = backup.launch()
+    assert service.machine._antigravity.labels == controller_runtime.labels
+    focus = await wrapper._handle(cmd)
+    assert focus.type == "session_focus", focus
+    assert focus.session_id == "agy@backup@native-1"
+    assert worker.sessions[focus.session_id].sdk.client is backup.client
+    assert not worker_runtime.client.calls

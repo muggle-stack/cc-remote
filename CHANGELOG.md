@@ -2,6 +2,12 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Select a Gemini gateway account when starting a Code session, and filter sessions by account. Existing Gemini sessions stay with the default account.
+
+Wire protocol v109 adds account selection. Update Relay and Web together, then upgrade the Wrapper and any separate Gemini service before enabling additional accounts.
+
 ## v6.0.26
 
 - Open up to eight side chats per parent session and manage hidden tabs. Edit a draft during voice input and jump between questions without losing your place.

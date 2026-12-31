@@ -21,6 +21,7 @@ export function engineSetupProblem(code: string) {
 }
 
 const GEMINI_PROBLEMS: Readonly<Record<string, string>> = {
+  gemini_profile: "Gemini 账号不可用或与会话不匹配，请检查设备上的多账号配置和服务版本。",
   gemini_authentication: "Gemini 需要认证。请在 Wrapper 主机登录 agy 或配置本机网关。",
   gemini_unavailable: "此设备未启用 Gemini 或没有安装 agy。",
   gemini_startup: "无法启动本机 agy，请检查安装和工作目录。",

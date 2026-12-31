@@ -8,7 +8,7 @@ from pathlib import Path
 from cc_remote.update import UpdateError
 from cc_remote.update_jobs import read_json, write_json
 from cc_remote.wrapper.antigravity_client import AcpError
-from cc_remote.wrapper.antigravity_stream import wire_session_id
+from cc_remote.wrapper.antigravity_profiles import session_account
 
 CONTROL_CATEGORIES = ("model", "thought_level", "mode")
 
@@ -18,8 +18,10 @@ class AntigravityControlStore:
         self.directory = state_dir / "antigravity-session-controls"
 
     def path(self, sid: str) -> Path:
-        if wire_session_id(sid.removeprefix("agy@")) != sid:
-            raise ValueError("Invalid Gemini session ID")
+        try:
+            session_account(sid)
+        except AcpError:
+            raise ValueError("Invalid Gemini session ID") from None
         info = self.directory.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077):

@@ -16,6 +16,8 @@ export interface DeviceView {
   metadata: Pick<AppState,
     "claudeProfiles" | "defaultClaudeProfileId" | "claudeProfileByScope"
     | "codexProfiles" | "defaultCodexProfileId" | "codexProfileByScope"
+    // Labels are safe for immediate display. Live availability must come from the new connection.
+    | "antigravityProfiles"
     | "catalog" | "catalogDefault" | "catalogDefaultEffort" | "catalogDefaultCwd">;
 }
 
@@ -56,6 +58,7 @@ export class DeviceViewCache {
         codexProfiles: state.codexProfiles,
         defaultCodexProfileId: state.defaultCodexProfileId,
         codexProfileByScope: state.codexProfileByScope,
+        antigravityProfiles: state.antigravityProfiles,
         catalog: state.catalog, catalogDefault: state.catalogDefault,
         catalogDefaultEffort: state.catalogDefaultEffort,
         catalogDefaultCwd: state.catalogDefaultCwd,

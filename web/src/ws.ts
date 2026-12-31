@@ -1303,6 +1303,7 @@ export class RelayWs {
     claudeProfileId?: string | null,
     sessionId?: string | null,
     antigravityModel?: string | null,
+    antigravityProfileId?: string | null,
   ): void {
     const frame: Record<string, unknown> = {
       v: PROTOCOL_VERSION, type: "get_models", engine,
@@ -1313,6 +1314,7 @@ export class RelayWs {
       frame.codex_profile_id = codexProfileId;
     }
     if ((engine === "codex" || engine === "antigravity") && sessionId) frame.sid = sessionId;
+    if (engine === "antigravity" && antigravityProfileId) frame.antigravity_profile_id = antigravityProfileId;
     if (engine === "antigravity" && antigravityModel) frame.antigravity_model = antigravityModel;
     if (engine === "claude" && claudeProfileId) {
       frame.claude_profile_id = claudeProfileId;
@@ -1343,13 +1345,15 @@ export class RelayWs {
                             skillsOnly = false,
                             codexProfileId?: string | null,
                             claudeProfileId?: string | null,
-                            sid?: string | null, dshPreset?: string | null): string | null {
+                            sid?: string | null, dshPreset?: string | null,
+                            antigravityProfileId?: string | null): string | null {
     const frame: Record<string, unknown> = {
       v: PROTOCOL_VERSION, type: "get_engine_capabilities", ...(engine === "dsh" && dshPreset ? {dsh_agent_preset: dshPreset} : {}), engine, space,
       client_id: this.clientId, skills_only: skillsOnly, ts: nowTs(),
     };
     if (cwd) frame.cwd = cwd;
     if (sid) frame.sid = sid;
+    if (engine === "antigravity" && antigravityProfileId) frame.antigravity_profile_id = antigravityProfileId;
     if (engine === "codex" && codexProfileId) {
       frame.codex_profile_id = codexProfileId;
     }
@@ -1672,7 +1676,8 @@ export class RelayWs {
                    mode: AutoCompactMode;
                    thresholdTokens?: number | null;
                  },
-                 claudeProfileId?: string | null, dshPreset?: string | null, nativeMode?: string, dshWorkspace?: string): boolean {
+                 claudeProfileId?: string | null, dshPreset?: string | null, nativeMode?: string, dshWorkspace?: string,
+                 antigravityProfileId?: string | null): boolean {
     const targetEngine = engine ?? "claude";
     if (targetEngine === "claude" && autoCompact?.mode === "custom"
         && !validAutoCompactThreshold(autoCompact.thresholdTokens)) {
@@ -1705,6 +1710,7 @@ export class RelayWs {
     if (model) obj.model = model;
     if (effort) obj[targetEngine === "dsh" ? "dsh_effort" : targetEngine === "antigravity" ? "antigravity_effort" : "effort"] = effort;
     if (targetEngine === "dsh" && nativeMode) obj.dsh_permission = nativeMode;
+    if (targetEngine === "antigravity" && antigravityProfileId) obj.antigravity_profile_id = antigravityProfileId;
     if (targetEngine === "antigravity" && nativeMode) obj.antigravity_mode = nativeMode;
     if (targetEngine === "dsh" && dshWorkspace) obj.dsh_workspace_id = dshWorkspace;
     if (targetEngine === "dsh" && dshPreset) obj.dsh_agent_preset = dshPreset;

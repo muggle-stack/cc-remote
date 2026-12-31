@@ -34,13 +34,16 @@ _DISCONNECT = (OSError, ValueError, asyncio.IncompleteReadError, TimeoutError)
 _SOCKET = "service.sock"
 GEMINI_SERVICE_VERSION = 3
 _GEMINI_TRUST_ALL_VERSION = 4
+_GEMINI_PROFILE_VERSION = 5
 GEMINI_CONTROL_VERSION = 1
 GEMINI_SWITCH_FENCE = "service-switching"
 _MAX_VIEWS = 512
 _IDLE_SAMPLE = "view-ttl-v1"
 
 
-def _attach_protocol(trusted_workspaces: str) -> int:
+def _attach_protocol(trusted_workspaces: str, profiles=None) -> int:
+    if profiles:
+        return _GEMINI_PROFILE_VERSION
     # Older workers understand path lists. Require the new attach contract
     # before sending a trust setting whose meaning they cannot enforce.
     if parse_trusted_workspaces(trusted_workspaces) == ["*"]:
@@ -194,7 +197,8 @@ class GeminiService:
                 or any(not isinstance(value, str) or "\0" in value for value in environment.values())
                 or sum(len(value) for value in environment.values()) > 131072
                 or not isinstance(trusted_workspaces, str) or len(trusted_workspaces) > 131072
-                or version != _attach_protocol(trusted_workspaces)):
+                or settings.get("profiles", {}) != self.machine._antigravity.labels
+                or version != _attach_protocol(trusted_workspaces, self.machine._antigravity.labels)):
             await write_frame(writer, {"error": "scope"})
             return False
         async with self.attach_lock:
@@ -472,7 +476,10 @@ class GeminiController:
                 "session_messages": self.machine.cfg.session_messages_enabled,
                 "trusted_workspaces": self.machine.cfg.antigravity_trusted_workspaces,
             }
-            version = _attach_protocol(settings["trusted_workspaces"])
+            profiles = self.machine._antigravity.labels
+            if profiles:
+                settings["profiles"] = profiles
+            version = _attach_protocol(settings["trusted_workspaces"], profiles)
             async with asyncio.timeout(3):
                 while True:
                     reader, writer = await asyncio.open_unix_connection(str(self.path))
@@ -483,6 +490,8 @@ class GeminiController:
                     reply = await read_frame(reader)
                     if reply.get("attached") is True:
                         break
+                    if version == _GEMINI_PROFILE_VERSION and reply.get("error") == "scope":
+                        raise AcpError("profile", "请更新本机 Gemini 服务并重新加载一致的多账号配置。")
                     if version == _GEMINI_TRUST_ALL_VERSION and reply.get("error") == "scope":
                         raise AcpError("service_workspace_trust",
                                        "本机 Gemini 服务拒绝了所有目录授权。请核对设备配置，旧版服务需用 --upgrade 更新。")
@@ -510,7 +519,9 @@ class GeminiController:
                 frame = await read_frame(reader)
                 if "event" in frame:
                     event = local_message(frame["event"])
-                    if isinstance(event, FilePreview) and event.media_id:
+                    if isinstance(event, AntigravityAvailability) and self.machine._antigravity.profile_warning:
+                        event.profile_warning = self.machine._antigravity.profile_warning
+                    elif isinstance(event, FilePreview) and event.media_id:
                         event = self._register_media(event, frame.get("media_registration"))
                     elif isinstance(event, AntigravityAuthResult):
                         # The browser refreshes quota as soon as it sees the
@@ -582,6 +593,12 @@ class GeminiController:
             release_reply(self.pending, key, future)
 
     async def _request_command(self, cmd, *, reliable=False):
+        # Old services intentionally ignore additive fields. A stale browser
+        # selection must never turn into a request against the default account.
+        requested = getattr(cmd, "antigravity_profile_id", None)
+        sid = self.machine._antigravity.sid(cmd)
+        if requested or (sid and sid.startswith("agy@") and sid.count("@") > 1):
+            self.machine._antigravity.account(sid, requested)
         payload = {"command": service_message(cmd)}
         if reliable:
             payload["reliable"] = True
@@ -631,10 +648,11 @@ class GeminiController:
     async def replay(self, hello):
         try:
             await self.call(hello)
-        except AcpError:
+        except AcpError as exc:
             if hello.discover_engines:
                 await self.machine.transport.send(AntigravityAvailability(
-                    enabled=False, to=hello.client_id, route_id=hello.route_id))
+                    enabled=False, to=hello.client_id, route_id=hello.route_id,
+                    profile_warning=str(exc) if exc.code == "profile" else self.machine._antigravity.profile_warning))
 
     async def close(self):
         if self.writer:
