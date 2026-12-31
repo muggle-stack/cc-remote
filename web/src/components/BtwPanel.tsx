@@ -537,11 +537,15 @@ export function BtwPanel(props: Props) {
       resetTaHeight();
     }
   };
+  const commitComposition = () => {
+    if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) taRef.current?.blur();
+  };
   const requestButtonAction = () => {
     if (inputLockedRef.current || importingRef.current || buttonSendTimerRef.current !== null) return;
+    commitComposition();
     buttonSendTimerRef.current = window.setTimeout(() => {
       buttonSendTimerRef.current = null;
-      if (inputLockedRef.current || importingRef.current) return;
+      if (inputLockedRef.current || importingRef.current || draftKeyRef.current !== p.draftKey) return;
       const value = taRef.current?.value ?? input;
       // Stopping is an explicit button action. Empty Enter goes through submit
       // and remains a no-op.
@@ -562,6 +566,7 @@ export function BtwPanel(props: Props) {
   const stopping = runtimeBusy && !hasContent;
   const interruptSettling = isInterruptSettling(submitState);
   const sendIcon = stopping ? "stop" : "send";
+  const sendLabel = interruptSettling && stopping ? "正在停止" : stopping ? "停止" : "发送";
   const sendClass = "btw-send"
     + (stopping ? " interrupt" : "");
   const sendDisabled = composerDisabled || importing || voice.active
@@ -892,21 +897,18 @@ export function BtwPanel(props: Props) {
                 submit(event.currentTarget.value);
               }}
             />
-            {showVoice && <VoiceInputButton key={"voice:" + p.draftKey} stage={voice.stage}
-              start={voice.start} release={voice.release} cancel={voice.cancel}
-              disabled={voice.stage === "idle" && (importing || voice.active)} />}
-            <button className={sendClass}
-              onPointerDown={() => {
-                if (imeSubmitRef.current.shouldCommitBeforeButtonSubmit()) {
-                  taRef.current?.blur();
-                }
-              }}
-              onClick={requestButtonAction}
-              disabled={sendDisabled}
-              aria-label={interruptSettling && stopping
-                ? "正在停止" : stopping ? "停止" : "发送"}>
-              <Icon name={sendIcon} size={18} />
-            </button>
+            {showVoice && visible
+              ? <VoiceInputButton key={"voice:" + p.draftKey} stage={voice.stage}
+                  start={voice.start} release={voice.release} cancel={voice.cancel} onInterrupted={flash}
+                  tap={hasContent || stopping ? {
+                    icon: sendIcon, label: sendLabel, className: sendClass, prepare: commitComposition, run: requestButtonAction,
+                  } : undefined}
+                  disabled={voice.stage === "idle" && (importing || voice.active
+                    || isSettlingStopDisabled(submitState, hasContent))} />
+              : <button className={sendClass} onPointerDown={commitComposition} onClick={requestButtonAction}
+                  disabled={sendDisabled} aria-label={sendLabel}>
+                  <Icon name={sendIcon} size={18} />
+                </button>}
           </div>
         </div>
         <div className="btw-controls">

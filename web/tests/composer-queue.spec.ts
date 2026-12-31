@@ -313,9 +313,13 @@ for (const fresh of [false, true]) {
   });
 }
 
-for (const fresh of [false, true]) {
-  test(`voice streams to the ${fresh ? "new" : "existing"} chat draft before the desktop click or mobile release`, async ({ page }, testInfo) => {
+for (const draft of ["new", "existing", "idle-append", "running-append", "running-empty"]) {
+  test(`voice streams to the ${draft} chat draft before the desktop click or mobile release`, async ({ page }, testInfo) => {
     const mobile = testInfo.project.use.hasTouch === true;
+    const fresh = draft === "new";
+    const running = draft.startsWith("running");
+    const prefix = draft.endsWith("-append") ? "保留已有草稿，" : "";
+    const holdAction = running || !!prefix;
     let chunks = 0;
     await page.routeWebSocket("**/v1/realtime?intent=transcription", (ws) => {
       ws.onMessage((data) => {
@@ -334,8 +338,11 @@ for (const fresh of [false, true]) {
         }));
       });
     });
-    await page.goto(`${url}?voice=1${fresh ? "&new=1" : ""}`);
-    await page.evaluate((nativeHaptics) => {
+    await page.goto(`${url}?voice=1${fresh ? "&new=1" : running ? "&engine=codex" : ""}`);
+    if (running) await page.getByTestId("state").click();
+    const input = page.locator("textarea");
+    if (prefix) await input.fill(prefix);
+    await page.evaluate(({ nativeHaptics, waitForMic }) => {
       const stats: { opened: number; track?: MediaStreamTrack; haptics: (number | string)[] } =
         { opened: 0, haptics: [] };
       Object.assign(window, { voiceTest: stats });
@@ -347,8 +354,16 @@ for (const fresh of [false, true]) {
         window.ccRemoteHarmonyRecordingHaptic = () => { stats.haptics.push("harmony"); };
       }
       let syntheticMic: MediaStream | null = null;
-      document.addEventListener("click", () => {
-        const context = new AudioContext();
+      const NativeContext = AudioContext;
+      // Model a browser that will not unlock audio from the hold timer.
+      if (waitForMic) window.AudioContext = class extends NativeContext {
+        constructor() {
+          if (stats.track?.readyState !== "live") throw new Error("audio before active capture");
+          super();
+        }
+      };
+      document.addEventListener("pointerdown", () => {
+        const context = new NativeContext();
         const microphone = context.createMediaStreamDestination();
         const tone = context.createOscillator();
         tone.connect(microphone);
@@ -362,9 +377,9 @@ for (const fresh of [false, true]) {
         stats.track = syntheticMic.getAudioTracks()[0];
         return syntheticMic;
       } });
-    }, mobile && fresh);
+    }, { nativeHaptics: mobile && fresh, waitForMic: holdAction });
     const mic = page.locator(".voice-input");
-    const input = page.locator("textarea");
+    const action = page.locator(".sendbtn");
     const stats = () => page.evaluate(() => {
       const stats = (window as Window & {
         voiceTest: { opened: number; track?: MediaStreamTrack; haptics: (number | string)[] };
@@ -373,7 +388,15 @@ for (const fresh of [false, true]) {
         opened: stats.opened, stopped: Number(stats.track?.readyState === "ended"), haptics: stats.haptics,
       };
     });
-    if (mobile) {
+    if (holdAction) {
+      await expect(action).toHaveCount(1);
+      await expect(action).toHaveAccessibleName(prefix ? "发送" : "停止");
+      if (prefix) await expect(action.locator('path[d^="M3 11v2"]')).toHaveCount(1);
+      else await expect(action).toHaveClass(/interrupt/);
+      const box = (await action.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+    } else if (mobile) {
       await expect(mic).toHaveAccessibleName("按住说话");
       await mic.click();
       expect(await stats()).toEqual({ opened: 0, stopped: 0, haptics: [] });
@@ -386,63 +409,100 @@ for (const fresh of [false, true]) {
       await mic.click();
     }
     await expect.poll(async () => (await stats()).opened).toBe(1);
-    await expect(input).toHaveValue("实时中间结果");
+    await expect(input).toHaveValue(prefix + "实时中间结果");
     await expect(mic).toHaveClass(/voice-input-held/);
     await expect(page.locator(".voice-input-status")).toHaveText("正在录音");
     await expect(page.locator(".voice-input-status")).toBeVisible();
     await expect(page.getByTestId("events")).toHaveText("[]");
-    if (mobile) {
+    if (mobile || holdAction) {
       await page.mouse.up();
     } else {
       await expect(mic).toHaveAccessibleName("停止语音转写");
       await mic.click();
     }
-    await expect(input).toHaveValue("最终转写草稿");
+    await expect(input).toHaveValue(prefix + "最终转写草稿");
     await expect(page.locator(".voice-input-status")).toHaveCount(0);
     await expect(mic).toHaveCount(0);
     await expect(page.getByRole("button", { name: fresh ? "开始" : "发送", exact: true })).toBeEnabled();
     await expect(page.getByTestId("events")).toHaveText("[]");
-    expect(await stats()).toEqual({ opened: 1, stopped: 1, haptics: mobile ? [fresh ? "harmony" : 25] : [] });
+    expect(await stats()).toEqual({
+      opened: 1, stopped: 1, haptics: mobile || holdAction ? [fresh ? "harmony" : 25] : [],
+    });
+    if (holdAction) {
+      await expect(action).toHaveAccessibleName("发送");
+      if (mobile) await action.tap();
+      else await action.click();
+      const events = [{ kind: running ? "steer" : "send", prompt: prefix + "最终转写草稿" }];
+      await expect(page.getByTestId("events")).toHaveText(JSON.stringify(events));
+      if (running) {
+        await expect(action).toHaveClass(/interrupt/);
+        if (mobile) await action.tap();
+        else await action.click();
+        await expect(page.getByTestId("events")).toHaveText(JSON.stringify([...events, { kind: "stop", prompt: "" }]));
+      }
+      expect((await stats()).opened).toBe(1);
+    }
   });
 }
 
-test("voice desktop stop cancels a pending microphone request", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.use.hasTouch === true, "Desktop click behavior");
-  let connections = 0;
-  await page.routeWebSocket("**/v1/realtime?intent=transcription", () => { connections++; });
-  await page.goto(`${url}?voice=1`);
-  await page.evaluate(() => {
-    const pending = { grant: () => {}, track: null as MediaStreamTrack | null };
-    Object.assign(window, { pendingVoiceTest: pending });
-    Object.defineProperty(Object.getPrototypeOf(navigator.mediaDevices), "getUserMedia", {
-      value: () => new Promise<MediaStream>((resolve) => {
-        const context = new AudioContext();
-        const stream = context.createMediaStreamDestination().stream;
-        pending.track = stream.getAudioTracks()[0];
-        pending.grant = () => {
-          resolve(stream);
-          void context.close();
-        };
-      }),
+for (const lostPress of [false, true]) {
+  const scenario = lostPress ? "losing hold capture" : "desktop stop";
+  test(`voice ${scenario} cancels a pending microphone request`, async ({ page }, testInfo) => {
+    test.skip(!lostPress && testInfo.project.use.hasTouch === true, "Desktop click behavior");
+    let connections = 0;
+    await page.routeWebSocket("**/v1/realtime?intent=transcription", () => { connections++; });
+    await page.goto(`${url}?voice=1`);
+    await page.evaluate(() => {
+      const pending = { grant: () => {}, track: null as MediaStreamTrack | null };
+      Object.assign(window, { pendingVoiceTest: pending });
+      Object.defineProperty(Object.getPrototypeOf(navigator.mediaDevices), "getUserMedia", {
+        value: () => new Promise<MediaStream>((resolve) => {
+          const context = new AudioContext();
+          const stream = context.createMediaStreamDestination().stream;
+          pending.track = stream.getAudioTracks()[0];
+          pending.grant = () => {
+            resolve(stream);
+            void context.close();
+          };
+        }),
+      });
     });
+    if (lostPress) {
+      const input = page.locator("textarea");
+      await input.fill("先别发");
+      const action = page.locator(".sendbtn");
+      await action.evaluate(el => el.addEventListener("pointerdown", event => {
+        el.setAttribute("data-pointer", String((event as PointerEvent).pointerId));
+      }, { once: true }));
+      await action.hover();
+      await page.mouse.down();
+      await expect(page.locator(".voice-input-status")).toHaveText("正在打开麦克风");
+      await action.evaluate(el => el.releasePointerCapture(Number(el.getAttribute("data-pointer"))));
+      await page.mouse.move(1, 1);
+      await page.mouse.up();
+      await expect(page.getByText(/录音已取消/)).toBeVisible();
+      await expect(input).toHaveValue("先别发");
+      await expect(page.getByTestId("events")).toHaveText("[]");
+    } else {
+      const mic = page.locator(".voice-input");
+      await mic.press("Enter");
+      await expect(mic).toHaveAccessibleName("停止语音转写");
+      await expect(page.locator(".voice-input-status")).toHaveText("正在打开麦克风");
+      await mic.press("Enter");
+      await expect(mic).toHaveAccessibleName("开始语音转写");
+    }
+    const state = await page.evaluate(async () => {
+      const pending = (window as Window & {
+        pendingVoiceTest: { grant: () => void; track: MediaStreamTrack };
+      }).pendingVoiceTest;
+      pending.grant();
+      await Promise.resolve();
+      return pending.track.readyState;
+    });
+    expect(state).toBe("ended");
+    expect(connections).toBe(0);
   });
-  const mic = page.locator(".voice-input");
-  await mic.press("Enter");
-  await expect(mic).toHaveAccessibleName("停止语音转写");
-  await expect(page.locator(".voice-input-status")).toHaveText("正在打开麦克风");
-  await mic.press("Enter");
-  await expect(mic).toHaveAccessibleName("开始语音转写");
-  const state = await page.evaluate(async () => {
-    const pending = (window as Window & {
-      pendingVoiceTest: { grant: () => void; track: MediaStreamTrack };
-    }).pendingVoiceTest;
-    pending.grant();
-    await Promise.resolve();
-    return pending.track.readyState;
-  });
-  expect(state).toBe("ended");
-  expect(connections).toBe(0);
-});
+}
 
 test("voice narration only requests the selected completed reply", async ({ page }) => {
   const requests: string[] = [];
@@ -533,6 +593,29 @@ for (const side of [false, true]) {
       await expect(events).toContainText('"kind":"stop"');
     });
   }
+
+  for (const voice of [true, false]) test(`${voice ? "voice" : "plain"} ${side ? "side" : "main"} tap commits IME before releasing Send`, async ({ page }) => {
+    await page.goto(`${url}?engine=claude${voice ? "&voice=1" : ""}${side ? "&side=1" : ""}`);
+    if (!voice) await page.getByTestId("state").click(); // The non-voice fixture starts running.
+    const input = page.locator("textarea");
+    await input.fill("草稿拼音");
+    await input.focus();
+    await input.dispatchEvent("compositionstart");
+    await input.evaluate(el => el.addEventListener("blur", () => {
+      (el as HTMLTextAreaElement).value = "草稿已上屏";
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    }, { once: true }));
+    const button = page.getByRole("button", { name: "发送", exact: true });
+    if (voice) await expect(button).toHaveAttribute("aria-description", /长按追加语音/);
+    else await expect(button).not.toHaveAttribute("aria-description", /长按追加语音/);
+    // Do not rely on a browser default focus change to commit the IME.
+    await button.evaluate(el => el.addEventListener("pointerdown", e => e.preventDefault(), { once: true }));
+    await button.hover();
+    await page.mouse.down();
+    expect(await input.inputValue()).toBe("草稿已上屏");
+    await page.mouse.up();
+    await expect(page.getByTestId("events")).toHaveText(JSON.stringify([{ kind: "send", prompt: "草稿已上屏" }]));
+  });
 
   test(`${side ? "side" : "main"} composer preserves focus keys, IME and unsent drafts`, async ({ page }) => {
     await page.goto(`${url}?engine=claude${side ? "&side=1" : ""}`);

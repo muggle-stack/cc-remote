@@ -45,6 +45,7 @@
 .btw-input-card:focus-within{ border-color:var(--accent); }
 .btw-composer .btw-pastes{ padding:0 0 10px; max-height:min(160px,22vh); overflow-y:auto; overscroll-behavior:contain; }
 .btw-input{ display:flex; align-items:flex-end; gap:6px; }
+.btw-input .sendbtn.voice-input-held{ transform:none; }
 .btw-voice{ display:flex; align-items:center; gap:8px; padding:2px 4px 6px; color:var(--dim); font-size:11px; white-space:nowrap; }
 .btw-voice .voice-input-status{ position:static; flex:none; transform:none; padding:3px 8px; font-size:inherit; box-shadow:none; }
 .btw-voice-segment{ overflow:hidden; text-overflow:ellipsis; color:var(--accent-text,var(--accent)); }

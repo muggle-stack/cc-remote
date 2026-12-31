@@ -111,7 +111,7 @@ export function Fixture() {
       onGetPermissionProfiles={() => record("catalog")} permissionProfiles={profiles}
       onSend={(prompt, _images, files, _collaboration, permission, permissionProfile, webSearch) =>
         media ? recordMedia(prompt, files) : record("create", JSON.stringify({ prompt, permission, permissionProfile, webSearch }))} />
-      : side ? <BtwPanel {...common} sid={sid} rt={runtime}
+      : side ? <BtwPanel {...common} voiceEnabled={voice} sid={sid} rt={runtime}
       chats={[{ sid, engine, title: "Test", state, needsAnswer: false }]}
       active="btw" hasArtifact={false} onTab={() => {}} onNew={() => {}}
       onSelect={() => {}} onCloseChat={() => {}}
