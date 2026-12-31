@@ -447,23 +447,35 @@ def read_native_turn_times(home: Path, native_id: str) -> list[NativeTurnTime]:
     return turns
 
 
-def _replay_key(group: list[dict]) -> tuple[bytes, bytes | None]:
+def _replay_keys(group: list[dict]) -> list[tuple[bytes, bytes | None]]:
     prompt = _fingerprint(group[0]["prompt"])
     visible = [entry for entry in group if entry["type"] == "delta" and entry.get("channel") != "thinking"]
     if not visible:
-        return prompt, None
+        return [(prompt, None)]
     final_id = visible[-1]["message_id"]
     answer = "".join(entry["text"] for entry in visible if entry["message_id"] == final_id)
-    return prompt, _fingerprint(answer)
+    keys = [(prompt, _fingerprint(answer))]
+    # agy 1.6.7 logs the first and last 2 KiB of long responses. Recreate
+    # the exact log entry (including its byte count) from ACP's full answer.
+    # Whole UTF-8 characters crossing either cut belong to the omitted span.
+    raw = answer.encode("utf-8", errors="replace")
+    if len(raw) > 4096:
+        head = raw[:2048].decode("utf-8", errors="ignore")
+        tail = raw[-2048:].decode("utf-8", errors="ignore")
+        missing = len(raw) - len(head.encode()) - len(tail.encode())
+        clipped = _fingerprint(f"{head}\n<truncated {missing} bytes>\n{tail}")
+        if clipped != keys[0][1]:
+            keys.append((prompt, clipped))
+    return keys
 
 
 def apply_native_turn_times(transcript: AntigravityTranscript, native: list[NativeTurnTime]) -> None:
     groups = [group for group in transcript.groups.values() if group and group[0]["type"] == "user_msg"]
     if not groups or not native:
         return
-    keys = [_replay_key(group) for group in groups]
+    candidates = [_replay_keys(group) for group in groups]
     tail = native[-len(groups):]
-    if len(native) == transcript.replay_turns and [turn.prompt for turn in tail] == [key[0] for key in keys]:
+    if len(native) == transcript.replay_turns and [turn.prompt for turn in tail] == [keys[0][0] for keys in candidates]:
         # Matching prompt order also resolves repeated identical turns.
         matches = tail
     else:
@@ -472,9 +484,15 @@ def apply_native_turn_times(transcript: AntigravityTranscript, native: list[Nati
         by_key: dict[tuple[bytes, bytes | None], list[NativeTurnTime]] = defaultdict(list)
         for turn in native:
             by_key[turn.prompt, turn.answer].append(turn)
-        counts = Counter(keys)
-        matches = [by_key[key][0] if counts[key] == len(by_key[key]) == 1 else None for key in keys]
-    for group, key, match in zip(groups, keys, matches, strict=True):
+        counts = Counter(key for keys in candidates for key in keys)
+        matches = []
+        for keys in candidates:
+            found = [key for key in keys if key in by_key]
+            if len(found) == 1 and counts[found[0]] == len(by_key[found[0]]) == 1:
+                matches.append(by_key[found[0]][0])
+            else:
+                matches.append(None)
+    for group, keys, match in zip(groups, candidates, matches, strict=True):
         if match is None:
             continue
         if match.sent_at is not None:
@@ -487,7 +505,7 @@ def apply_native_turn_times(transcript: AntigravityTranscript, native: list[Nati
                 for count, checkpoint in reversed(match.checkpoints):
                     frame = checkpoint.frame(transcript.native_id, group[0]["msg_id"])
                     transcript.remember(frame, replay=True, before=boundaries[count])
-        if (key[1] is not None and key[1] == match.answer and match.answered_at is not None
+        if (match.answer is not None and (match.prompt, match.answer) in keys and match.answered_at is not None
                 and (match.sent_at is None or match.answered_at >= match.sent_at)):
             for entry in group:
                 if entry["type"] == "turn_end":

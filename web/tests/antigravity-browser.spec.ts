@@ -764,6 +764,28 @@ test("Gemini classic completion holds the reading paragraph and honors a manuall
     JSON.stringify({ before, frames })).toBeLessThan(3);
 });
 
+test("Gemini earlier and latest completed turns keep their own history duration", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, true);
+  relay.useOrderedHistory([227, 347].map((seconds, index) => {
+    const ts = 1_790_000_000_000 + index * 86_400_000;
+    const blocks = Array.from({ length: 24 }, (_, i) => ({
+      message_id: `m-${index}-${i}`, done: true, sourceOrder: i,
+      ...(i % 5 === 0 ? { kind: "text", text: "检查进度", channel: "thinking" }
+        : { kind: "tool", tool_use_id: `t-${index}-${i}`, tool: "read",
+          category: "file", title: "读取文件", input: {}, result: { content: "ok", is_error: false } }),
+    }));
+    return { id: `completed-${index}`, prompt: `核查第 ${index + 1} 组`,
+      done: true, processDetailState: "present", detailEventCount: 116, detailLoaded: false,
+      ts, doneTs: ts + seconds * 1000, durationMs: 0,
+      blocks: [...blocks, { kind: "text", message_id: `a-${index}`, text: "核查完毕",
+        sourceOrder: 100, channel: "final", done: true }] };
+  }), {});
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  await expect(page.locator(".turn-process-label")).toHaveText(["已处理 3m 47s", "已处理 5m 47s"]);
+  await page.screenshot({ path: info.outputPath("gemini-duration.png"), animations: "disabled" });
+});
+
 for (const style of ["classic", "compact"]) test(`Gemini ${style} restores source order when detail pages add work around retained replies`, async ({ page, hasTouch }) => {
   const classic = style === "classic";
   if (classic) await useClassicProcess(page);

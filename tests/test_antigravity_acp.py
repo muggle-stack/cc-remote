@@ -1120,6 +1120,42 @@ async def test_gemini_history_replay_keeps_original_message_times(wire):
     assert [(item.ts, item.doneTs) for item in resumed.turns] == [(turn.ts, turn.doneTs)]
 
 
+def test_gemini_replay_matches_native_byte_excerpt_without_guessing(tmp_path):
+    # Both 2 KiB cuts land inside a UTF-8 character. The omitted byte count
+    # includes the entire character on each side of the missing text.
+    prefix, suffix = "中" * 682, "文" * 682
+    answer = prefix + "长回复" + suffix
+    clipped = prefix + "\n<truncated 9 bytes>\n" + suffix
+    client = SimpleNamespace(launch=SimpleNamespace(environment={"HOME": str(tmp_path)}))
+
+    def replay(log_answer, *answers, aligned=True):
+        write_native_history(client, _KEEP_NATIVE_ID,
+                             {"type": "USER_INPUT", "content": "check", "created_at": "2026-01-01T00:00:00Z"},
+                             {"type": "PLANNER_RESPONSE", "content": log_answer,
+                              "created_at": "2026-01-01T00:03:47Z"})
+        native = antigravity_history.read_native_turn_times(tmp_path, _KEEP_NATIVE_ID)
+        transcript = antigravity_stream.AntigravityTranscript(_KEEP_NATIVE_ID)
+        for text in answers:
+            transcript.load_update({"sessionUpdate": "user_message_chunk",
+                                    "content": {"type": "text", "text": "check"}})
+            for part in (text[:100], text[100:]):
+                transcript.load_update({"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": part}})
+        transcript.complete(replay=True)
+        if not aligned:
+            transcript.replay_turns += 1  # earlier turn already trimmed
+        antigravity_history.apply_native_turn_times(transcript, native)
+        return [group[-1].get("ts") for group in transcript.groups.values()]
+
+    assert replay(clipped, answer) == [1767225827]
+    assert replay(clipped, answer, aligned=False) == [1767225827]
+    assert replay(answer, answer) == [1767225827]  # native source did not truncate
+    assert replay(clipped.replace("9 bytes", "8 bytes"), answer) == [None]
+    assert replay(clipped, "错" + answer[1:]) == [None]
+    assert replay(clipped, answer[:-1] + "错") == [None]
+    assert replay(clipped, answer, prefix + "有歧义" + suffix) == [None, None]
+
+
 @pytest.mark.asyncio
 async def test_cold_gemini_history_pages_and_details_use_only_local_transcript(wire, monkeypatch):
     machine, transport, runtime, client = wire
