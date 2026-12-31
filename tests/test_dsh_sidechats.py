@@ -29,7 +29,7 @@ async def test_legacy_sidechat_open_never_forks(tmp_path, explicit_sid, monkeypa
     assert result.type == "error" and result.code == "dsh_sidechat_unavailable"
     assert result.request_id == "open" and result.to == "browser"
     assert result.owner_id == "owner" and "官方侧聊插件" in result.message
-    assert TESTED_DSH_VERSION in result.message
+    assert "同版本的官方侧聊插件" in result.message
     # A missing explicit parent must fail before probing the Host.
     log.warning.assert_called_once_with("side chat open failed", engine="dsh", stage="preflight",
                                         reason="version" if explicit_sid else "missing_parent")

@@ -21,7 +21,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshDesktop, DshError, TESTED_DSH_VERSION,
+    DshClient, DshConnection, DshDesktop, DshError, DSH_030_VERSION, DSH_040_VERSION, MODERN_DSH_VERSIONS, TESTED_DSH_VERSION,
 )
 from cc_remote.wrapper.dsh_pair import save_connection, verify, verify_handoff
 from cc_remote.wrapper.dsh_watch import first
@@ -91,10 +91,10 @@ def desktop_installed(home):
         if info.exists():
             app = plistlib.loads(info.read_bytes())
             if (app.get("CFBundleIdentifier") != "com.deepseek.dsh"
-                    or app.get("CFBundleShortVersionString") != TESTED_DSH_VERSION):
-                raise SetupError(f"桌面共享需要 DeepSeek Harness Desktop {TESTED_DSH_VERSION}。")
-            return True
-    return False
+                    or app.get("CFBundleShortVersionString") not in MODERN_DSH_VERSIONS):
+                raise SetupError(f"桌面共享需要 DeepSeek Harness Desktop {' 或 '.join(MODERN_DSH_VERSIONS)}。")
+            return app["CFBundleShortVersionString"]
+    return None
 
 
 def launchctl(*args, check=True):
@@ -144,7 +144,7 @@ class Web:
         return self.payload["ProgramArguments"]
 
 
-def web_service(home, native, overlay, paired, *, prepare):
+def web_service(home, native, overlay, paired, *, prepare, version):
     agents = home / "Library/LaunchAgents"
     directory(agents)
     matches = []
@@ -167,7 +167,11 @@ def web_service(home, native, overlay, paired, *, prepare):
     if not matches:
         if paired or other_web_running():
             raise SetupError("已有独立 Web 连接或进程，未新建第二个 Host。")
-        node, cli = dsh_cli.command(overlay.parent, prepare=prepare)
+        if not version and native.exists() and any(p.name not in {"profiles", "cordis.patch.yml"} for p in native.iterdir()):
+            # Never infer permission to migrate an existing home from the
+            # Wrapper version or the CLI that happens to come first on PATH.
+            raise SetupError("已有 DSH 数据，请先确认 Desktop 或已有 Web 服务的版本。")
+        node, cli = dsh_cli.command(overlay.parent, prepare=prepare, version=version or TESTED_DSH_VERSION)
         path = agents / f"{LABEL}.plist"
         argv = [node, str(Path(cli).resolve()), "--profile", "web", "--patch", str(overlay),
                 "--host", "127.0.0.1", "--port", "0", "--no-open"]
@@ -205,12 +209,34 @@ def web_service(home, native, overlay, paired, *, prepare):
     return Web(path, before, data, layers, int(rest[3]))
 
 
-def profiles(argv, desktop, web, common, plugins, sockets):
-    node, cli = map(Path, argv[:2])
-    if (not node.is_absolute() or not cli.is_absolute() or node.name != "node"
-            or cli.resolve().parts[-4:] != ("@deepseek-ai", "dsh", "lib", "bin.js")):
-        raise SetupError("需要官方 npm 安装的 DSH CLI 和 Node.js。")
-    payload = dict(cli=str(cli.resolve()), version=TESTED_DSH_VERSION, desktop=desktop,
+def official_cli(argv):
+    try:
+        node, cli = map(Path, argv[:2])
+        if not node.is_absolute() or not cli.is_absolute() or node.name != "node":
+            raise ValueError
+        cli = cli.resolve()
+        if cli.parts[-4:] != ("@deepseek-ai", "dsh", "lib", "bin.js"):
+            raise ValueError
+        return node, cli
+    except (TypeError, OSError, ValueError, RuntimeError):
+        raise SetupError("需要官方 npm 安装的 DSH CLI 和 Node.js。") from None
+
+
+def web_version(argv):
+    _, cli = official_cli(argv)
+    try:
+        data = json.loads((cli.parent.parent / "package.json").read_bytes())
+        if (not isinstance(data, dict) or data.get("name") != "@deepseek-ai/dsh"
+                or data.get("version") not in MODERN_DSH_VERSIONS):
+            raise ValueError
+        return data["version"]
+    except (OSError, ValueError, RecursionError):
+        raise SetupError("无法确认已有 Web Host 的 DSH 包名和版本，请检查安装。") from None
+
+
+def profiles(argv, desktop, web, common, plugins, sockets, version=TESTED_DSH_VERSION):
+    node, cli = official_cli(argv)
+    payload = dict(cli=str(cli), version=version, desktop=desktop,
                    web=web, common=common, plugins=str(plugins), sockets=sockets)
     result = subprocess.run([str(node), str(ROOT / "deploy/dsh_profiles.cjs")],
                             input=json.dumps(payload), text=True, capture_output=True, timeout=10,
@@ -218,15 +244,43 @@ def profiles(argv, desktop, web, common, plugins, sockets):
     if result.returncode == 3:
         raise SetupError("DSH 配置格式异常或已有冲突的 cc-remote 插件。")
     if result.returncode:
-        raise SetupError(f"请检查 Node.js 版本及 DSH {TESTED_DSH_VERSION} 的完整依赖。")
-    return json.loads(result.stdout)
+        raise SetupError(f"请检查 Node.js 版本及 DSH {version} 的完整依赖。")
+    prepared = json.loads(result.stdout)
+    if version == DSH_040_VERSION:
+        check_web_config(node, cli, web, common, prepared["web"])
+    return prepared
 
 
-async def idle(connection):
+def check_web_config(node, cli, layers, common, overlay):
+    # Compose the actual Web layers offline. Do not open the live store, start
+    # plugins or emit config (including credentials) to stdout or diagnostics.
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        native = home / ".dsh"
+        profile = native / "profiles/web"
+        profile.mkdir(parents=True)
+        if common:
+            (native / "cordis.patch.yml").write_text(common)
+        if layers[0]:
+            (profile / "cordis.patch.yml").write_text(layers[0])
+        argv = [node, cli, "--profile", "web"]
+        for i, text in enumerate([*layers[1:], overlay]):
+            patch = home / f"patch-{i}.yml"
+            patch.write_text(text)
+            argv.extend(["--patch", patch])
+        result = subprocess.run([*argv, "--dump-config"], cwd=home, timeout=15,
+                                env={"PATH": "/usr/bin:/bin", "HOME": tmp, "DSH_HOME": str(native)},
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise SetupError("DSH Web 配置合并失败，请先核对本机模型和插件配置。")
+
+
+async def idle(connection, version=None):
     client = DshClient(connection)
     try:
         async with asyncio.timeout(12):
-            if await client.host_version() != TESTED_DSH_VERSION:
+            actual = await client.host_version()
+            if actual not in MODERN_DSH_VERSIONS or (version and actual != version):
                 raise SetupError("原 Web Host 版本不匹配。")
             for row in await client.list_sessions():
                 if row.get("running") is not False:
@@ -248,7 +302,7 @@ async def idle(connection):
         await client.close()
 
 
-async def ready(binding, *, starting=False):
+async def ready(binding, *, starting=False, version=None):
     desktop = DshDesktop(Path(binding["socket"]))
     web = DshDesktop(Path(binding["handoff_socket"]))
     async with asyncio.timeout(30):
@@ -260,13 +314,17 @@ async def ready(binding, *, starting=False):
                 if not starting or exc.code != "desktop_offline":
                     raise
                 await asyncio.sleep(.2)
-        await verify(web)
+        web_version = await verify(web)
+        if version and web_version != version:
+            raise SetupError("Web Host 与指定的 DSH 版本不同。")
         try:
-            await verify(desktop)
+            desktop_version = await verify(desktop)
         except DshError as exc:
             if exc.code != "desktop_offline":
                 raise
             return False
+        if desktop_version != web_version:
+            raise SetupError("Desktop 与 Web Host 版本不同，请先统一版本。")
         return True
 
 
@@ -338,7 +396,7 @@ def restore(backup):
     (backup / "changes.json").rename(backup / "restored.json")
 
 
-def apply(backup, edits, service, pairing, binding):
+def apply(backup, edits, service, pairing, binding, version):
     backup.mkdir(mode=0o700)
     changes = {"service": str(service) if service else None, "pairing": pairing,
                "web": binding["handoff_socket"], "files": []}
@@ -356,7 +414,7 @@ def apply(backup, edits, service, pairing, binding):
         write(*change)
     if service:
         start(service)
-    online = asyncio.run(ready(binding, starting=bool(service)))
+    online = asyncio.run(ready(binding, starting=bool(service), version=version))
     write(backup / "ready", None, b"")
     write(*edits[-1])
     return online
@@ -370,24 +428,50 @@ def install(home, state, env, backup, *, check=False, prepare=False):
     native = Path(os.environ.get("DSH_HOME") or home / ".dsh")
     if not native.is_absolute() or native.resolve() != native:
         raise SetupError("DSH_HOME 需要使用绝对路径且不能经过符号链接。")
-    desktop = desktop_installed(home)
+    version = desktop_installed(home)
+    desktop = bool(version)
     base = state / "dsh-handoff"
     binding = {"socket": str(base / "desktop.sock"), "handoff_socket": str(base / "web.sock")}
     if any(len(os.fsencode(path)) > 103 for path in binding.values()):
         raise SetupError("DSH 套接字路径超过 macOS 的 103 字节限制。")
     registration = state / "dsh-service.json"
     registered = read(registration, private=True)
-    if registered is not None and json.loads(registered) != binding:
-        raise SetupError("已有其他 DSH 服务登记，保留原绑定。")
+    pinned = None
+    if registered is not None:
+        try:
+            saved = json.loads(registered)
+            if not isinstance(saved, dict):
+                raise ValueError
+            pinned = saved.pop("host_version", DSH_030_VERSION)
+            if saved != binding or pinned not in MODERN_DSH_VERSIONS:
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise SetupError("已有其他或无效的 DSH 服务登记，保留原绑定。") from None
+        if version and pinned != version:
+            raise SetupError("DSH Desktop 与已登记的 Host 版本不同，请先核对升级方案。")
     if check:
         if registered is None:
             raise SetupError("当前 Wrapper 未登记 DSH 自动接管。")
-        return desktop, asyncio.run(ready(binding))
+        return desktop, asyncio.run(ready(binding, version=version or pinned))
 
     overlay = base / "web.patch.yml"
     pairing = env.get("CC_REMOTE_DSH_CONNECTION_FILE")
-    web = web_service(home, native, overlay, bool(pairing or registered), prepare=prepare)
+    web = web_service(home, native, overlay, bool(pairing or registered), prepare=prepare, version=version)
+    if not version and web.before is None:
+        version = TESTED_DSH_VERSION
+    if not version:
+        # For a pre-existing Web-only installation use the CLI selected by launchd.
+        version = web_version(web.argv)
+    if pinned and version != pinned:
+        raise SetupError("DSH Web 与已登记的 Host 版本不同，请先核对升级方案。")
     assets = {name: (ROOT / "integrations/dsh" / name).read_bytes() for name in PLUGINS}
+    if registered and version == DSH_030_VERSION:
+        # v6.0.26 pinned these assets by content. Reuse only that exact set
+        # on its original 0.3 Host, without rewriting either live overlay.
+        previous_hash = "53fe99d489ab6dcbd86a49890c92eba57c9715b798b604c0c573bed2fdf8d69d"
+        previous_assets = {name: read(base / previous_hash[:20] / name) for name in PLUGINS}
+        if all(previous_assets.values()) and digest(b"".join(previous_assets.values())) == previous_hash:
+            assets = previous_assets
     plugins = base / digest(b"".join(assets.values()))[:20]
     patch = native / "profiles/desktop/cordis.patch.yml"
     previous = read(patch) if desktop else None
@@ -398,7 +482,7 @@ def install(home, state, env, backup, *, check=False, prepare=False):
             raise SetupError("已有 Web 服务的附加配置不存在。")
         layers.append(content.decode())
     prepared = profiles(web.argv, (previous or b"").decode() if desktop else None, layers,
-                        (read(native / "cordis.patch.yml") or b"").decode(), plugins, binding)
+                        (read(native / "cordis.patch.yml") or b"").decode(), plugins, binding, version)
     if prepare:
         return
     edits = []
@@ -421,7 +505,7 @@ def install(home, state, env, backup, *, check=False, prepare=False):
         if changed or any(path != patch for path, *_ in edits):
             raise SetupError("已登记的 Web 服务发生变化，未覆盖已有设置。")
         if not edits:
-            return desktop, asyncio.run(ready(binding))
+            return desktop, asyncio.run(ready(binding, version=version))
     elif not changed or old_overlay is not None or any(os.path.lexists(p) for p in binding.values()):
         raise SetupError("发现未登记的 DSH 接管文件，请先核对上一次安装。")
 
@@ -440,15 +524,15 @@ def install(home, state, env, backup, *, check=False, prepare=False):
                 raise SetupError("无法保证原 Web 服务回退后重新配对。")
             with private_log(log):
                 pass
-            asyncio.run(idle(connection))
+            asyncio.run(idle(connection, version))
         edits.append((web.path, web.before, plistlib.dumps(web.payload)))
     directory(plugins, private=True)
     if desktop:
         for folder in (native, native / "profiles", patch.parent):
             directory(folder)
-    edits.append((registration, registered, json.dumps(binding).encode()))
+    edits.append((registration, registered, registered or json.dumps({**binding, "host_version": version}).encode()))
     return desktop, apply(backup, edits, web.path if changed else None,
-                          pairing if changed and running else None, binding)
+                          pairing if changed and running else None, binding, version)
 
 
 def main():

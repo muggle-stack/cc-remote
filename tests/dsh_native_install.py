@@ -1,5 +1,6 @@
 """Offline opt-in installer probe. Real Web processes, disposable HOME, no launchctl."""
 import argparse
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -42,6 +43,7 @@ class Jobs:
 def exercise(home, installation, upgrade):
     jobs = Jobs()
     modules = installation / "node_modules"
+    version = json.loads((modules / "@deepseek-ai/dsh/package.json").read_bytes())["version"]
     (home / "node_modules").symlink_to(modules, target_is_directory=True)
     profile = home / ".dsh/profiles/web"
     profile.mkdir(parents=True)
@@ -66,7 +68,7 @@ def exercise(home, installation, upgrade):
     previous = None
     with patch.dict(os.environ, env, clear=True), patch.multiple(
         setup, start=jobs.start, stop=jobs.stop, loaded=jobs.loaded, other_web_running=lambda: False,
-        desktop_installed=lambda _: True), patch.object(setup.sys, "argv", args):
+        desktop_installed=lambda _: version), patch.object(setup.sys, "argv", args):
         try:
             if upgrade:
                 old = home / "old.patch.yml"
@@ -118,6 +120,7 @@ def exercise(home, installation, upgrade):
                 print("PASS invalid YAML stayed private and blocked startup")
             assert setup.main() == 0
             cfg = wrapper_config()
+            assert cfg.dsh_handoff_version == version
             assert Path(cfg.dsh_handoff_socket).is_socket()
             assert cfg.dsh_desktop_socket and not Path(cfg.dsh_desktop_socket).exists()
             pid = jobs.process.pid

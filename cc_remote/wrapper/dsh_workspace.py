@@ -4,7 +4,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id, native_side_ids, wire_session_id
+from cc_remote.wrapper.dsh_client import DSH_040_VERSION, DshError, MODERN_DSH_VERSIONS, native_session_id, native_side_ids, wire_session_id
 from cc_remote.wrapper.dsh_watch import current_host, first
 
 
@@ -43,32 +43,48 @@ async def catalog(runtime, generation):
     return result
 
 
+async def choices(runtime):
+    if await runtime.client.host_version() != DSH_040_VERSION:
+        return []
+    rows = await catalog(runtime, runtime.client.generation)
+    home = str(Path.home().resolve())
+    return [DshItem(id=w["workspaceId"], title=(w["title"] or w["path"])[:2048],
+                    detail=w["path"], data={"home": w["path"] == home})
+            for w, _, _ in rows[:256]]
+
+
 async def read(runtime, sid):
     generation = await current_host(runtime.client)
     rows = await catalog(runtime, generation)
+    schedule_target = await runtime.client.host_version() == DSH_040_VERSION
     order = digest([w["workspaceId"] for w, _, _ in rows])
     return [DshItem(id=w["workspaceId"], title=w["title"] or w["path"], detail=w["path"], state="workspace",
-            data={"generation": generation, "order": order, "count": len(members),
+            data={"generation": generation, "order": order, "count": len(members), "scheduleTarget": schedule_target,
                   "current": native_session_id(sid) in w["sessionIds"],
                   "eligible": len(eligible), "includes_current": native_session_id(sid) in eligible,
                   "revision": digest(eligible)})
             for w, members, eligible in rows[:256]]
 
 
-async def destination(client, cwd):
+async def destination(runtime, cwd, workspace_id=None):
     # The Host only accounts sessions created with workspaceId. A plain cwd
     # remains ungrouped. Do not create or migrate anything implicitly.
-    if await client.host_version() == TESTED_DSH_VERSION:
+    client = runtime.client
+    version = await client.host_version()
+    if workspace_id is not None and version != DSH_040_VERSION:
+        raise DshError("unsupported", "当前 DSH 不支持指定工作区。")
+    if version in MODERN_DSH_VERSIONS:
+        generation = client.generation
         try:
-            baseline = await first(client, "workspace/follow")
+            workspaces = await catalog(runtime, generation)
         except (DshError, TimeoutError):
+            if version == DSH_040_VERSION:
+                raise
             return {"cwd": cwd}
         try:
-            if baseline["type"] != "baseline" or not isinstance(baseline["value"]["items"], list):
-                raise ValueError
             directory = Path(cwd).resolve()
             matches = []
-            for workspace in baseline["value"]["items"]:
+            for workspace, _, _ in workspaces:
                 path, key = Path(workspace["path"]), workspace["workspaceId"]
                 if not path.is_absolute() or not isinstance(key, str) or not key:
                     raise ValueError
@@ -76,6 +92,12 @@ async def destination(client, cwd):
                     matches.append(key)
         except (KeyError, TypeError, ValueError, RuntimeError, OSError):
             raise DshError("workspace", "未收到有效的工作区列表，请刷新后重试。") from None
+        if workspace_id is not None:
+            if workspace_id not in matches:
+                raise DshError("workspace_stale", "工作区或主目录已变化，请重新选择。")
+            return {"workspaceId": workspace_id}
+        if version == DSH_040_VERSION and len(matches) > 1:
+            raise DshError("ambiguous_workspace", "该目录属于多个 DSH 工作区，请指定工作区。")
         if len(matches) == 1:
             return {"workspaceId": matches[0]}
     return {"cwd": cwd}
@@ -159,7 +181,10 @@ async def search(client, sid, query):
     if not isinstance(text, str) or not text.strip() or len(text) > 200:
         raise DshError("bad_search", "请输入文件名或相对路径。")
     native = native_session_id(sid)
-    result = await client.rpc("workspaceFiles/search", {"workspaceFileScopeId": native, "request": {
+    args = {"workspaceFileScopeId": native}
+    if await client.host_version() == DSH_040_VERSION:
+        args["location"] = {"path": str(await session_root(client, sid))}
+    result = await client.rpc("workspaceFiles/search", {**args, "request": {
         "query": text.strip(), "excludedPaths": [], "includeHidden": False, "respectGitignore": True}},
         generation=generation)
     rows = [DshItem(id=digest(row["path"]), title=PurePosixPath(row["path"]).name,
@@ -176,14 +201,26 @@ async def watch_path(client, sid, query):
         raise ValueError
     # The native watcher itself permits absolute paths outside the workspace.
     # Restrict the remote UI to a resolved regular file under this session root.
+    generation = await current_host(client)
+    root = await session_root(client, sid)
+    resolved = (root / path).resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ValueError
+    location = ({"location": {"path": str(resolved)}} if await client.host_version() == DSH_040_VERSION
+                else {"path": path})
+    args = {"workspaceFileScopeId": native_session_id(sid), **location}
+    stat = await client.rpc("workspaceFiles/stat", args, generation=generation)
+    absolute = Path(stat["absolutePath"])
+    if not absolute.is_absolute() or absolute.resolve() != resolved or not resolved.is_file():
+        raise ValueError
+    return args
+
+
+async def session_root(client, sid):
     root = (await client.history_baseline(sid))["values"].get("workingDirectory")
     if not root:
         native = native_session_id(sid)
         root = next((r.get("cwd") for r in await client.list_sessions() if r["sessionId"] == native), None)
     if not root or not Path(root).is_absolute():
         raise ValueError
-    stat = await client.rpc("workspaceFiles/stat", {"workspaceFileScopeId": native_session_id(sid), "path": path})
-    resolved = Path(stat["absolutePath"])
-    if not resolved.is_absolute() or not resolved.resolve().is_relative_to(Path(root).resolve()) or not resolved.is_file():
-        raise ValueError
-    return path
+    return Path(root).resolve()

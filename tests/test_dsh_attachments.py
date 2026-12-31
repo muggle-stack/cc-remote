@@ -61,7 +61,8 @@ async def test_invalid_attachment_never_activates_or_writes(entry, case, monkeyp
         assert result.code == ("not_steerable" if entry == "steer" else "bad_prompt")
         assert result.message == "附件不符合要求，请调整后重试。"
         assert result.msg_id == "input-message"
-    assert result.to == "browser" and result.request_id == "input-command"
+    assert result.to == "browser"
+    assert result.request_id == ("create-request" if entry == "new" else "input-command")
     assert ctx.state == ("running" if entry == "steer" else "idle")
     assert not ctx.sdk.admitted and not ctx.sdk.pending_images and not ctx.sdk.pending_files
     assert not any(frame.type in {"state", "turn_end", "user_msg", "session_focus"} for frame in output.sent)
@@ -96,8 +97,8 @@ async def test_valid_attachment_only_inputs_remain_supported(entry, kind):
     ctx.state = "running" if entry == "steer" else "idle"
     rpc = client.rpc
 
-    async def upload(endpoint, args=None):
-        result = await rpc(endpoint, args)
+    async def upload(endpoint, args=None, *, generation=None):
+        result = await rpc(endpoint, args, generation=generation)
         return {"receiptId": "uploaded-file"} if endpoint == "fileUploads/upload" else result
 
     client.rpc = upload

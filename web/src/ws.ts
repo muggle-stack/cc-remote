@@ -950,7 +950,7 @@ export class RelayWs {
       ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) });
   }
 
-  sendReadDsh(sid: string, kind: DshReadKind, fields: { job_id?: string; query?: string; target_sid?: string; before_seq?: number }): string | null {
+  sendReadDsh(sid: string, kind: DshReadKind, fields: { job_id?: string; query?: string; search_match?: string; target_sid?: string; before_seq?: number }): string | null {
     // Watch opens, keepalives and stops belong to this socket only.
     if (kind === "diagnostics" && fields.query?.startsWith("{")) {
       return this.sendNativeMutationOnce({ type: "read_dsh", sid, kind, ...fields });
@@ -1672,7 +1672,7 @@ export class RelayWs {
                    mode: AutoCompactMode;
                    thresholdTokens?: number | null;
                  },
-                 claudeProfileId?: string | null, dshPreset?: string | null, nativeMode?: string): boolean {
+                 claudeProfileId?: string | null, dshPreset?: string | null, nativeMode?: string, dshWorkspace?: string): boolean {
     const targetEngine = engine ?? "claude";
     if (targetEngine === "claude" && autoCompact?.mode === "custom"
         && !validAutoCompactThreshold(autoCompact.thresholdTokens)) {
@@ -1706,6 +1706,7 @@ export class RelayWs {
     if (effort) obj[targetEngine === "dsh" ? "dsh_effort" : targetEngine === "antigravity" ? "antigravity_effort" : "effort"] = effort;
     if (targetEngine === "dsh" && nativeMode) obj.dsh_permission = nativeMode;
     if (targetEngine === "antigravity" && nativeMode) obj.antigravity_mode = nativeMode;
+    if (targetEngine === "dsh" && dshWorkspace) obj.dsh_workspace_id = dshWorkspace;
     if (targetEngine === "dsh" && dshPreset) obj.dsh_agent_preset = dshPreset;
     if (targetEngine === "claude" && autoCompact) {
       obj.auto_compact_mode = autoCompact.mode;

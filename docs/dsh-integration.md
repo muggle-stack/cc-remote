@@ -4,7 +4,7 @@
 
 DSH integration ships in cc-remote **v5.0.0**. Development started from
 `v4.0.29` (`fb60c7ef9348`) without merging the historical DSH branch.
-Both `@deepseek-ai/dsh@0.2.2-rc.1` and `@deepseek-ai/dsh@0.3.0-rc.4` are supported.
+Supported `@deepseek-ai/dsh` versions are `0.2.2-rc.1`, `0.3.0-rc.4` and `0.4.0-rc.2`.
 The Wrapper checks metadata contract 3 and the exact version on each new API
 Peer. A version change within one connection or an unknown version fails closed.
 
@@ -46,7 +46,17 @@ than emulated by writing native files.
   answers require the current `$events` `clientId` and exact `eventId`.
 - `session/list` takes `_request`. `session/projections` returns an exact
   `asOfSeq` for current-format cold sessions, or `migration-required` hints.
-  `session/page` can read through that exact cursor without creating an Agent.
+  Read through that cursor with `session/events` on 0.4 or `session/page` on older
+  Hosts without creating an Agent.
+- On 0.4 the sidebar requests one expanded page from `session/searchStream`.
+  It filters out private sessions and subagents before showing up to 20 hits.
+  Only a further visible hit triggers the truncation hint. Older Hosts can
+  return a smaller native page, so filtering may leave fewer than 20 hits. A title
+  hit opens the session. For prompts, responses, thinking and tool calls the
+  metadata plugin matches field, snippet and UTF-16 highlight ranges before
+  returning an event sequence. Identical excerpts may be indistinguishable.
+  The Host controls indexing. The two older versions use their original query
+  index and do not require the new `sessionSearch` service.
 - `session/follow` is passive by default. cc-remote does not set
   `activate`. Cold history remains bounded projection/page I/O, and reading
   a prepared session or subscribing to it must not create an Agent or model turn.
@@ -78,7 +88,8 @@ than emulated by writing native files.
 
 ## Official references
 
-- [New release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)
+- [0.4 release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)
+- [0.3 release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)
 - [Previous release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.1)
 - [Connection](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/client/connection)
 - [Gateway](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/api/gateway)
@@ -111,7 +122,7 @@ skip DSH unless explicitly requested. Native sign-in, sessions and Desktop
 remain under the desktop user's control. The official side chat plugin is a
 separate choice.
 
-For a new Web service the installer probes the npm CLI `0.3.0-rc.4`, its required
+For a new Web service the installer probes the matching npm CLI, its required
 modules and Node.js on PATH. If the probe fails (including when `dsh` launches
 Desktop), it prepares a private runtime under `dsh-handoff/`. This uses the
 official Node.js 24.23.0 macOS archive from nodejs.org with a pinned SHA-256
@@ -206,9 +217,31 @@ questions, approvals, goals, jobs, subagents, and plugin toggles use official
 DSH Remote APIs. The extension never performs model requests or mutates native
 session files.
 
-### Desktop sharing
+### Upgrading to 0.4
 
-This optional mode targets [DeepSeek Harness Desktop 0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md)
+The Wrapper can run against either existing Host version. Upgrading cc-remote
+alone does not migrate native data. For automatic handoff, install matching
+Desktop, Web and optional side chat packages. The installer picks the exact
+Desktop version or uses 0.4.0-rc.2 for a fresh Web-only install. It ships
+separate npm locks for 0.3.0-rc.4 and 0.4.0-rc.2. If the existing store cannot
+be identified, confirm its version before setting up another service.
+
+1. Stop writes from all clients and back up the entire native store, profiles,
+   overlays and plugin configuration. Keep the matching binaries.
+2. On a private copy, review old model IDs, model overrides and auxiliary model
+   settings. The installer checks the 0.4 Web layers with
+   `dsh --profile web --dump-config` in an isolated home and discards the output.
+   This tests composition only. Start the target version against a disposable
+   copy to validate plugins and models. Check search, history, scheduled tasks
+   and handoff before moving production data.
+3. Move both Hosts together. If a previous managed overlay differs, restore
+   the previous handoff setup before registering the new pair. Keep the backup
+   until acceptance. To roll back, stop both Hosts and restore the full backup
+   with its original versions. An older binary may not read events written by 0.4.
+
+## Desktop sharing
+
+This optional mode targets DeepSeek Harness Desktop 0.4.0-rc.2 or [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md)
 and a Wrapper running as the same user on macOS. Desktop owns the Host.
 cc-remote opens an independent API Peer on that Host. Both clients see the
 same native turns and can submit prompts, steer, answer questions and stop work.
@@ -267,7 +300,7 @@ resumes. Reconcile uncertain outcomes in the native session before retrying.
 ### Automatic handoff
 
 For the manual equivalent of [installer-managed handoff](#installer-managed-handoff),
-use two local DSH 0.3.0-rc.4 Hosts on macOS and one
+use two local Hosts on the same pin (0.3.0-rc.4 or 0.4.0-rc.2) on macOS and one
 Wrapper running under the same user. Desktop keeps its normal window and quit
 behavior. The Wrapper does not launch, quit, update or patch the Desktop app.
 A separate Web service must already be running to continue work after a quit.
@@ -310,6 +343,11 @@ CC_REMOTE_DSH_HANDOFF_SOCKET="$HOME/.cc-remote/dsh-web/host.sock"
 Only the second socket opts into automatic handoff. The ordinary Web pairing
 file is ignored in both Desktop modes. A missing or refused Desktop socket
 allows takeover. A timeout, invalid credentials or a version mismatch does not.
+The installer records the Host version with the socket pair. Registrations
+created before this field existed refer to 0.3.0-rc.4. For manually configured
+sockets the Wrapper pins the first verified version for its lifetime. If
+the first check sees two different versions, both Hosts must agree before
+handoff can start. Taking one Host offline cannot clear that conflict.
 The Wrapper follows the same stored conversation on Web and resumes its Agent
 on demand. A quit can interrupt an in-flight turn. Check the last result before
 sending a new prompt. The Wrapper never automatically resends that prompt.
@@ -415,7 +453,7 @@ an Electron window or access to an existing profile.
   Ongoing tasks and conversation history remain intact. A conflict or uncertain
   write stops the remaining batch, reports the confirmed deletion count, and
   persists that result without automatically replaying partial cleanup.
-- On 0.3.0-rc.4, Session tools → Presets offers a session-specific switch
+- On 0.3.0-rc.4 and 0.4.0-rc.2, Session tools → Presets offers a session-specific switch
   only while the Host reports `agentPresetSelectable` and the session is idle.
   The Wrapper checks both facts again at submission. Choosing the default
   preset for future sessions remains a separate action.
@@ -427,7 +465,11 @@ an Electron window or access to an existing profile.
   approval can be granted by this route. The default question mode stays intact.
 - Session tools → Workspace reorders registered directories. Adding the
   current directory is explicit. Future sessions in an exact, unique registered
-  directory use its native workspace ID. Existing sessions stay put. Bulk
+  directory use its native workspace ID. On 0.4, choose a workspace explicitly
+  when multiple projects have the same main directory. Schedule edits retain
+  that ID. File lookup and watches stay within the session's working directory.
+  Additional roots, remote execution Hosts and editing environments are outside
+  this integration. Existing sessions stay put. Bulk
   archive revalidates the confirmed idle member set and requests each archive
   with `stopActivity: false`. It skips busy, queued, delegated and private
   sessions. A failure stops the batch and reports confirmed progress. Search
@@ -481,7 +523,7 @@ an Electron window or access to an existing profile.
   share their native input/answer boundary. Consumed `tool-jobs` notices retain
   a compact source receipt, so autonomous replies show “DeepSeek 继续处理” after
   reload without creating a human prompt or a false child-agent link.
-  On 0.3.0-rc.4 the sidebar follows Host reading records. A focused browser
+  On 0.3.0-rc.4 and 0.4.0-rc.2 the sidebar follows Host reading records. A focused browser
   acknowledges only a received turn and preserves explicit reminders while
   the session stays open. The optional session-auto-resume plugin supplies
   startup decisions and progress. Only the Host submits a continuation.
@@ -513,12 +555,12 @@ an Electron window or access to an existing profile.
   On Agent-owned terminals, user input takes control. Passive viewing, resize
   and terminal status reports do not. Hand-back is scoped to the current
   attachment and may require a second confirmation for a foreground program.
-- DSH side chats require the tested 0.3.0-rc.4 Host with the optional
+- DSH side chats require a 0.3.0-rc.4 or 0.4.0-rc.2 Host with the matching
   `@deepseek-ai/dsh-client-ui-sidechat` plugin enabled and active. The
   [official plugin](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/client-ui-sidechat/README.zh.md)
   is opt-in. To enable it for an initialized Web profile, run
   `dsh plugin --profile web add @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4`
-  in that profile's environment. Pair it with an updated Wrapper and web client.
+  for 0.3.0-rc.4, replacing the version with 0.4.0-rc.2 for that Host. Use an updated Wrapper and web client.
   Legacy Hosts and missing plugins leave the entry disabled.
 - The menu opens the side panel. `/side`, `/btw`, Option+Command+S or
   Ctrl+Alt+S and the selection action open a new tab. Text supplied with
@@ -551,19 +593,24 @@ HOME/DSH_HOME, disables network model providers, and supplies a deterministic
 model adapter. It starts and stops only its own temporary native process:
 
 ```sh
-npm install --prefix /path/to/isolated/new @deepseek-ai/dsh@0.3.0-rc.4
+npm install --prefix /path/to/isolated/new @deepseek-ai/dsh@0.4.0-rc.2
+npm install --prefix /path/to/isolated/previous @deepseek-ai/dsh@0.3.0-rc.4
 npm install --prefix /path/to/isolated/old @deepseek-ai/dsh@0.2.2-rc.1
 python -m tests.dsh_native --installation /path/to/isolated/new
+python -m tests.dsh_native --installation /path/to/isolated/previous
 python -m tests.dsh_native --installation /path/to/isolated/old
+for name in old previous new; do
+  python -m tests.dsh_native --installation "/path/to/isolated/$name" --compatibility-only
+done
 python -m tests.dsh_native --installation /path/to/isolated/new --recovery-only
 python -m tests.dsh_native --installation /path/to/isolated/new --controls-only
 python -m tests.dsh_native --installation /path/to/isolated/new --shared-only
 python -m tests.dsh_native_handoff --installation /path/to/isolated/new
-npm install --prefix /path/to/isolated/new @deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4
+npm install --prefix /path/to/isolated/new @deepseek-ai/dsh-client-ui-sidechat@0.4.0-rc.2
 python -m tests.dsh_native --installation /path/to/isolated/new --sidechat-only
 ```
 
-**Known timing issue in 0.3.0-rc.4.** Immediately pausing and clearing a newly
+**Known timing issue in 0.3.0-rc.4 and 0.4.0-rc.2.** Immediately pausing and clearing a newly
 created Goal can leave its next turn blocked when a schedule delivers to the
 same session. This was reproduced with direct Host calls and history reads
 between Goal operations. The normal probe checks Goal lifecycle and schedule

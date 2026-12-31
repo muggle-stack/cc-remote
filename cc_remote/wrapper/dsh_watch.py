@@ -5,12 +5,12 @@ from contextlib import aclosing
 import time
 
 from cc_remote.protocol import DshItem, DshReadResult
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id
+from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS, native_session_id
 from cc_remote.wrapper.dsh_terminal import terminal_items
 
 
 async def current_host(client):
-    if await client.host_version() != TESTED_DSH_VERSION or not client.generation:
+    if await client.host_version() not in MODERN_DSH_VERSIONS or not client.generation:
         raise DshError("unsupported", "此功能需要新版 DSH。")
     return client.generation
 
@@ -189,8 +189,7 @@ class DshWatch:
             return
         if watch == "files":
             from cc_remote.wrapper.dsh_workspace import watch_path
-            path = await watch_path(client, cmd.sid, query)
-            endpoint, args = "workspaceFiles/changes", {"workspaceFileScopeId": native, "path": path}
+            endpoint, args = "workspaceFiles/changes", await watch_path(client, cmd.sid, query)
         elif watch == "terminals":
             endpoint, args = "terminal/watch", {"sessionId": native}
         elif watch == "plugins":

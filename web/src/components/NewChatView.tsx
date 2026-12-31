@@ -1,6 +1,6 @@
 import { isCodeOnlyEngine, type Engine, type AntigravityOption, type NativeCommandInfo } from "../protocol";
 import { dshCommandMatches } from "../dsh-commands";
-import type { DshCommandInfo, DshPreset, DshPermissionOption } from "../protocol";
+import type { DshCommandInfo, DshItem, DshPreset, DshPermissionOption } from "../protocol";
 // Empty-state "new chat" page: a centered composer (a la Claude app / Codex)
 // with a working directory, optional model/effort overrides, and attachments.
 // A null override is intentional: the wrapper/engine keeps its own local default.
@@ -76,6 +76,8 @@ interface Props {
   geminiSetup?: "checking" | "offline" | "unavailable";
   engineSetupError?: string;
   dshPresets?: DshPreset[];
+  dshWorkspaces?: DshItem[];
+  onPickDshDirectory?: (cwd: string) => void;
   dshPermissions?: DshPermissionOption[];
   dshPreset?: string | null;
   dshError?: string | null;
@@ -124,7 +126,7 @@ interface Props {
            permissionMode?: PermissionMode,
            permissionProfile?: string,
            webSearch?: CodexWebSearchMode,
-           serviceTier?: CodexServiceTier, nativeMode?: string) => boolean;
+           serviceTier?: CodexServiceTier, nativeMode?: string, dshWorkspace?: string) => boolean;
 }
 
 interface SelectorOption {
@@ -225,7 +227,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   onPickModel, onPickEffort, onPickAutoCompact, onPickClaudeProfile, onRequestModels,
   onPickCodexProfile, skills, skillsOnline = true, skillsError = false, onRequestSkills,
   permissionProfiles, onGetPermissionProfiles, onOpenExtensions,
-  antigravity, geminiSetup, engineSetupError, dshCommands, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
+  antigravity, geminiSetup, engineSetupError, dshCommands, dshWorkspaces = [], onPickDshDirectory, dshPresets = [], dshPermissions = [], dshPreset, dshError, onPickDshPreset,
   onSend, draftKey, draftStore, voiceEnabled, snowEffect, antigravityQuota, onAntigravityQuotaOpen }: Props) {
   const [quotaOpen, setQuotaOpen] = useState(false);
   useEffect(() => {
@@ -417,7 +419,14 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         : engine === "dsh" ? dshError : antigravity?.error);
   const setupWarning = setupNotice && <p role={geminiSetup === "checking" ? "status" : "alert"}
     className={`newchat-profile-error${geminiSetup === "checking" ? " is-checking" : ""}`}>{setupNotice}</p>;
-  const canSend = !setupBlocked
+  const [chosenWorkspace, setChosenWorkspace] = useState<{ scope: string; id: string }>();
+  const workspaceScope = JSON.stringify([controlScopeKey, cwd]);
+  const workspaceChoices = engine === "dsh"
+    ? dshWorkspaces.filter(w => cwd === "~" ? w.data?.home : w.detail === cwd.replace(/\/+$/, "") || w.detail === cwd) : [];
+  const selectedWorkspace = chosenWorkspace?.scope === workspaceScope
+    ? workspaceChoices.find(w => w.id === chosenWorkspace.id) : undefined;
+  const needsWorkspace = workspaceChoices.length > 1 && !selectedWorkspace;
+  const canSend = !setupBlocked && !needsWorkspace
     && !(engine === "dsh" && (dshError || !dshPresets.some(p => p.id === dshPreset && p.available)))
     && (text.trim().length > 0 || hasAttachments || pastes.length > 0)
     && !creating && !importing && !selectedProfileMissing;
@@ -527,7 +536,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   };
 
   const submitPrompt = (value: string, mode = collaborationMode, permission = permissionMode): boolean => {
-    if (setupBlocked) return false;
+    if (setupBlocked || needsWorkspace) return false;
     const raw = value.trim();
     const composed = composePastePrompt(pastes, raw, isGeminiGoalCommand(engine, raw));
     if (!composed.ok) {
@@ -544,7 +553,8 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       engine === "codex" ? permission ?? "never" : permission ?? undefined,
       engine === "codex" ? permissionProfile ?? undefined : undefined,
       engine === "codex" ? webSearch ?? undefined : undefined,
-      engine === "codex" ? serviceTier : undefined, isCodeOnlyEngine(engine) ? nativeMode || undefined : undefined);
+      engine === "codex" ? serviceTier : undefined, isCodeOnlyEngine(engine) ? nativeMode || undefined : undefined,
+      selectedWorkspace?.id);
     if (!queued) setCreating(false);
     return queued;
   };
@@ -935,6 +945,22 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
           <div className="newchat-context">
             {profileSelector}
             {cwdButton}
+            {engine === "dsh" && dshWorkspaces.length > 0 && <ChoicePicker className="newchat-profile"
+              label="选择 DSH 工作区"
+              value={selectedWorkspace?.id ?? (workspaceChoices.length === 1 ? workspaceChoices[0].id : "")}
+              disabled={creating || importing}
+              options={dshWorkspaces.map(w => ({ value: w.id, label: w.title, description: w.detail + " · " + w.id }))}
+              onChange={id => {
+                const directory = dshWorkspaces.find(w => w.id === id)?.detail;
+                if (!directory) return;
+                setChosenWorkspace({ scope: JSON.stringify([controlScopeKey, directory]), id });
+                onPickDshDirectory?.(directory);
+              }}>
+              <b>{selectedWorkspace?.title ?? (workspaceChoices.length === 1 ? workspaceChoices[0].title : "选择工作区")}</b>
+            </ChoicePicker>}
+            {needsWorkspace && <p className="newchat-profile-error" role="status">
+              此目录对应多个 DSH 工作区，请先选择工作区。
+            </p>}
             {profileWarning}
             {setupWarning}
           </div>

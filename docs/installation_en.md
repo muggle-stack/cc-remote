@@ -143,7 +143,9 @@ App attachment are separate; this installation does not automatically attach the
 
 If Desktop or the CLI is detected during first interactive pairing, press
 Enter to enable sharing or enter `n` to skip it and keep existing settings.
-Desktop is optional and must match DSH `0.3.0-rc.4`. For a new Web service,
+Desktop is optional. Desktop and Web must both run `0.3.0-rc.4` or both run `0.4.0-rc.2`.
+Fresh installs default to 0.4.0-rc.2. Follow the [migration checks](dsh-integration.md#upgrading-to-04)
+before upgrading an existing DSH store. For a new Web service,
 the installer reuses a compatible npm CLI and Node.js when available. Otherwise
 it downloads and verifies a private runtime from nodejs.org and registry.npmjs.org.
 This leaves global commands and user credentials alone. Sign in through DSH

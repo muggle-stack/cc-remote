@@ -10,10 +10,10 @@ import tempfile
 import time
 
 from cc_remote.protocol import DshCommandResult, DshDownloadChunk, DshItem, DshReadResult
-from cc_remote.wrapper.dsh_client import DshError, SUPPORTED_DSH_VERSIONS, TESTED_DSH_VERSION, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, SUPPORTED_DSH_VERSIONS, MODERN_DSH_VERSIONS, native_session_id, wire_session_id
 from cc_remote.wrapper.dsh_stream import text_content
 from cc_remote.wrapper.dsh_card_blocks import card_answer
-from cc_remote.wrapper import dsh_management, dsh_recommendations, dsh_team
+from cc_remote.wrapper import dsh_management, dsh_recommendations, dsh_search, dsh_team
 from cc_remote.wrapper.dsh_terminal import DshTerminals
 from cc_remote.wrapper.dsh_activity import DshActivity
 from cc_remote.wrapper.dsh_watch import DshWatch
@@ -87,14 +87,7 @@ class DshFeatures:
                 response.items = [DshItem(id=cmd.job_id, detail=text[-60000:], state="lossy" if lost or len(text) > 60000 else "output")]
                 response.next_seq = offset
             elif cmd.kind == "search":
-                result = await self.client.rpc("session/search", {"request": {"query": cmd.query}})
-                sessions = {s["sessionId"]: s for s in await self.client.list_sessions()}
-                response.items = [DshItem(id=row["sessionId"], sid=wire_session_id(row["sessionId"]),
-                    title=str(sessions.get(row["sessionId"], {}).get("projections", {}).get("values", {}).get("title") or row["sessionId"])[:2048],
-                    detail=row.get("snippet", "")[:65536]) for row in result.get("items", [])[:20]
-                    if row["sessionId"] in sessions and sessions[row["sessionId"]].get("origin") not in ("side", "subagent")
-                    and wire_session_id(row["sessionId"]) not in self.runtime.sidechats.check()]
-                response.has_more = bool(result.get("hasMore"))
+                response.items = await dsh_search.search(self.runtime, cmd.query, response)
             elif cmd.kind == "references":
                 # Session references are cold reads. File completions use the
                 # session's native resolver and its own cwd boundary.
@@ -130,7 +123,7 @@ class DshFeatures:
                 if parent != cmd.sid:
                     await self.descendant(cmd.sid, parent)
                 result = await self.client.list_subagents(parent)
-                modern = await self.client.host_version() == TESTED_DSH_VERSION
+                modern = await self.client.host_version() in MODERN_DSH_VERSIONS
                 generation = self.client.generation if modern and cmd.query == "team" else None
                 can_address = modern or bool(result.get("parentAvailable"))
                 response.items = [DshItem(id=row["id"], sid=wire_session_id(row["id"]) if row.get("mode") in {"one-shot", "continuable"} else None,
@@ -153,14 +146,19 @@ class DshFeatures:
                     response.items = response.items[offset:offset + 256]
             elif cmd.kind in {"conversation", "deliverables"}:
                 target = cmd.target_sid or cmd.sid
-                if target != cmd.sid:
+                if cmd.search_match and (not cmd.query or cmd.kind != "conversation" or cmd.before_seq is not None):
+                    raise ValueError
+                if target != cmd.sid or cmd.search_match:
                     # Search readers may address ordinary sessions returned by
                     # the device catalog. No read promotes them into Agents.
                     catalog = await self.client.list_sessions()
-                    if native_session_id(target) not in {s["sessionId"] for s in catalog if s.get("origin") != "side"}:
+                    forbidden = {"side", "subagent"} if cmd.query else {"side"}
+                    if (native_session_id(target) not in {s["sessionId"] for s in catalog if s.get("origin") not in forbidden}
+                            or target in self.runtime.sidechats.check()):
                         raise DshError("not_found", "会话不在当前设备的目录中。")
                 snapshot = await self.client.history_snapshot(target, before_seq=cmd.before_seq,
-                    max_messages=40, query=cmd.query or None, deliverables=cmd.kind == "deliverables")
+                    max_messages=40, query=cmd.query or None, deliverables=cmd.kind == "deliverables",
+                    **({"search_match": cmd.search_match} if cmd.search_match else {}))
                 records = snapshot["records"]
                 if cmd.kind == "deliverables":
                     response.items = [DshItem(id=str(index), title=os.path.basename(row["path"]),
@@ -170,11 +168,21 @@ class DshFeatures:
                     for record in records:
                         event = record["event"]
                         data = event.get("data", {})
-                        if event["type"] not in {"user/message", "assistant/message"} or isinstance(event.get("surfaceOp"), dict):
+                        if isinstance(event.get("surfaceOp"), dict):
+                            continue
+                        hit = cmd.search_match and snapshot.get("matchSeq") == event["seq"]
+                        if event["type"] not in {"user/message", "assistant/message"} and not (hit and event["type"] == "tool/call"):
                             continue
                         message = data.get("message", data)
                         if event["type"] == "user/message" and message.get("source", data.get("source", {})).get("kind") != "user":
                             continue
+                        if hit:
+                            excerpt = snapshot.get("excerpt")
+                            highlight = dsh_search.excerpt(excerpt) if excerpt else {}
+                            if highlight.get("match") != cmd.search_match:
+                                raise DshError("search_match_changed", "搜索结果已变化，请重新搜索。")
+                            response.items.append(DshItem(id=f"match-{event['seq']}", title="搜索命中",
+                                detail=excerpt["snippet"], data=highlight, state="match"))
                         blocks = message.get("content", [])
                         if event["type"] == "assistant/message":
                             cards = snapshot.get("projections", {}).get("values", {}).get("actionCards") or {}
@@ -183,6 +191,9 @@ class DshFeatures:
                         if value:
                             response.items.append(DshItem(id=str(event["seq"]), title="你" if event["type"] == "user/message" else "DSH",
                                 detail=value[:65536], state="message"))
+                    if cmd.search_match and not any(item.state == "match" for item in response.items):
+                        response.items = []
+                        raise DshError("search_match_changed", "搜索结果已变化，请重新搜索。")
                     response.has_more = bool(snapshot.get("hasMore"))
                     response.next_seq = records[0]["event"]["seq"] if records and response.has_more else None
             elif cmd.kind == "diagnostics" and cmd.query.startswith("{"):
@@ -214,6 +225,8 @@ class DshFeatures:
             response.error, response.available = str(exc)[:512], False
         except (KeyError, TypeError, AttributeError, RecursionError, ValueError):
             response.error, response.available = "DSH 返回的数据不完整，请重试。", False
+        if cmd.search_match and not response.available:
+            response.items.clear()
         await self.runtime.machine.transport.send(response)
         return response
 
@@ -273,7 +286,7 @@ class DshFeatures:
             child = next((x for x in catalog.get("entries", []) if x["id"] == native_session_id(cmd.target_sid)), None)
             if not child or child.get("mode") != "continuable":
                 raise DshError("not_resumable", "该子代理当前只支持查看。")
-            modern = await self.client.host_version() == TESTED_DSH_VERSION
+            modern = await self.client.host_version() in MODERN_DSH_VERSIONS
             address = {"childSessionId": native_session_id(cmd.target_sid)}
             if modern:
                 # interruptByUser no longer asks the Host to check the parent.

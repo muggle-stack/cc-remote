@@ -91,6 +91,8 @@ _WRAPPER_DEPLOY = (
     "dsh_cli.py",
     "dsh-cli/package.json",
     "dsh-cli/package-lock.json",
+    "dsh-cli-030/package.json",
+    "dsh-cli-030/package-lock.json",
     "dsh_profiles.cjs",
     "claude_service_upgrade.py",
     "prepare_wrapper_stage.py",

@@ -65,7 +65,7 @@ async def exercise(client, root):
         project.mkdir()
         await client.rpc("workspace/create", {"request": {"path": str(project)}})
         await manage("workspace_add")
-        dest = await destination(client, str(root))
+        dest = await destination(runtime, str(root))
         assert "workspaceId" in dest, dest
         member = await client.rpc("session/create", {"request": {**dest, "agentPreset": "standard"}})
         rows = await read("workspaces")

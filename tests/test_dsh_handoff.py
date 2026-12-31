@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from cc_remote.wrapper.dsh_client import DshDesktop, DshError, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DSH_030_VERSION, DshDesktop, DshError, TESTED_DSH_VERSION
 from cc_remote.wrapper.dsh_handoff import DshHandoff
 from cc_remote.wrapper.dsh_runtime import DshHandle
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -25,6 +25,7 @@ def router(monkeypatch, tmp_path):
     assert isinstance(rt, DshHandoff)
     rt.desktop.connection = AsyncMock(return_value=rt.desktop.client)
     rt.web.connection = AsyncMock(return_value=rt.web.client)
+    rt.web.client.host_version = AsyncMock(return_value=TESTED_DSH_VERSION)
     rt.desktop.client.host_version = AsyncMock(return_value=TESTED_DSH_VERSION)
     rt.web.client.ownership = AsyncMock(return_value=set())
     return rt
@@ -278,3 +279,72 @@ def test_history_limits_apply_once_across_web_and_desktop(router):
     sample = router.machine._resource_snapshot()["cache"]
     assert sample["dsh_page_bytes"] == sample["dsh_agent_page_bytes"] == desktop.history_pages.bytes > 0
     assert desktop.history_pages.limit == web.agent_pages.limit == 8 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_version_mismatch_does_not_adopt_web_sessions(router):
+    router.web.client._peer = SimpleNamespace(generation="another")
+    router.web.client.host_version.return_value = DSH_030_VERSION
+    router.web.client.ownership.return_value = {SID}
+    with pytest.raises(DshError, match="版本不同"):
+        await router.reconcile()
+    assert SID not in router.routes and not router.claimed and not router.web_generation
+    router.desktop.client.host_version.side_effect = DshError("desktop_offline", "quit")
+    with pytest.raises(DshError, match="版本"):
+        await router.reconcile()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desktop_first", [True, False])
+async def test_losing_primary_does_not_allow_cross_version_handoff(router, desktop_first):
+    desktop, web = router.desktop.client, router.web.client
+    desktop.host_version.return_value = web.host_version.return_value = DSH_030_VERSION
+    web._peer = SimpleNamespace(generation="web1", version=DSH_030_VERSION)
+    if not desktop_first:
+        desktop.host_version.side_effect = DshError("desktop_offline", "quit")
+    await router.reconcile()
+    previous = router.primary
+    if desktop_first:
+        web._peer = SimpleNamespace(generation="web2", version=TESTED_DSH_VERSION)
+        web.host_version.return_value = TESTED_DSH_VERSION
+    else:
+        desktop.host_version.side_effect = None
+        desktop.host_version.return_value = TESTED_DSH_VERSION
+    with pytest.raises(DshError) as failure:
+        await router.reconcile()
+    assert failure.value.code == "version_mismatch"
+    if desktop_first:
+        desktop.host_version.side_effect = DshError("desktop_offline", "quit")
+    else:
+        web.ownership.side_effect = DshError("desktop_offline", "quit")
+        web._peer = None
+    with pytest.raises(DshError) as failure:
+        await router.reconcile()
+    assert failure.value.code == "version_mismatch" and router.primary is previous
+    (web if desktop_first else desktop).host_version.return_value = DSH_030_VERSION
+    await router.reconcile()
+    assert router.primary is not previous
+
+
+@pytest.mark.asyncio
+async def test_reconnected_primary_must_still_match_when_router_is_initialized(router):
+    await router.reconcile()
+    router.initialized = True
+    router.desktop.client.host_version.return_value = DSH_030_VERSION
+    with pytest.raises(DshError, match="版本不同"):
+        await router.connection()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["disconnected", "handoff_unavailable"])
+async def test_unowned_web_failure_does_not_block_healthy_desktop(router, code):
+    web = router.web.client
+    router.web_generation = "previous"
+    web.ownership.side_effect = DshError(code, "lost")
+    web.host_version.side_effect = DshError("disconnected", "lost")
+    await router.reconcile()
+    assert router.primary is router.desktop and not router.web_generation
+    web.host_version.assert_not_awaited()
+    router.claimed.add(SID)
+    with pytest.raises(DshError, match="lost"):
+        await router.reconcile()

@@ -11,13 +11,13 @@ import tempfile
 import time
 
 from cc_remote.protocol import BtwClosed, BtwOpened, BtwSessionInfo, DshItem, Effort, Model, Perm, Snapshot
-from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION, DshError, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import MODERN_DSH_VERSIONS, DshError, native_session_id, wire_session_id
 
 PLUGIN = "@deepseek-ai/dsh-client-ui-sidechat"
 BLOCKERS = {
     "missing_owner": "无法确认侧聊所属账号，请重新登录。",
-    "missing_parent": f"请先选择主会话。侧聊需要 DSH {TESTED_DSH_VERSION} 和已启用的官方侧聊插件。",
-    "version": f"请先将 DSH 更新到 {TESTED_DSH_VERSION}，再启用官方侧聊插件。",
+    "missing_parent": "请先选择主会话，并启用与 DSH 同版本的官方侧聊插件。",
+    "version": "请使用支持侧聊的 DSH 版本，并启用同版本的官方侧聊插件。",
     "plugin_missing": "请在当前 DSH 的插件管理中添加官方侧聊插件。",
     "plugin_disabled": "请在当前 DSH 的插件管理中启用官方侧聊插件。",
     "plugin_inactive": "官方侧聊插件尚未就绪，请检查 DSH 插件运行状态。",
@@ -137,7 +137,7 @@ class DshSidechats:
 
     async def blocker(self):
         client = self.runtime.client
-        if await client.host_version() != TESTED_DSH_VERSION:
+        if await client.host_version() not in MODERN_DSH_VERSIONS:
             return "version"
         plugins = await client.rpc("pluginManager/listPlugins")
         if not isinstance(plugins, list):

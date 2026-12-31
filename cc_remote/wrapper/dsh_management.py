@@ -4,7 +4,7 @@ import json
 
 from cc_remote.protocol import DshItem
 from cc_remote.wrapper import dsh_plugins, dsh_schedules, dsh_stats, dsh_team
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS, native_session_id, wire_session_id
 from cc_remote.wrapper.dsh_watch import current_host
 from cc_remote.wrapper import dsh_connectors, dsh_workspace
 
@@ -106,7 +106,7 @@ def visible_settings(value):
 
 async def preset_state(runtime, sid):
     client = runtime.client
-    if await client.host_version() != TESTED_DSH_VERSION:
+    if await client.host_version() not in MODERN_DSH_VERSIONS:
         return {}
     baseline = (await client.history_baseline(sid))["values"]
     ctx = runtime.machine.sessions.get(sid)
