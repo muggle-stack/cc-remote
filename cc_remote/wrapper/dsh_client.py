@@ -29,8 +29,12 @@ from cc_remote.local_peer import same_user
 from cc_remote.log import logger
 
 LEGACY_DSH_VERSION = "0.2.2-rc.1"
-TESTED_DSH_VERSION = "0.3.0-rc.4"
-SUPPORTED_DSH_VERSIONS = (LEGACY_DSH_VERSION, TESTED_DSH_VERSION)
+DSH_030_VERSION = "0.3.0-rc.4"
+DSH_040_VERSION = "0.4.0-rc.2"
+TESTED_DSH_VERSION = DSH_040_VERSION
+# Exact Host releases with Desktop sharing, side chats and management APIs.
+MODERN_DSH_VERSIONS = (DSH_030_VERSION, DSH_040_VERSION)
+SUPPORTED_DSH_VERSIONS = (LEGACY_DSH_VERSION, *MODERN_DSH_VERSIONS)
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # A follow snapshot is reconciled through bounded HTTP history reads before
 # consuming its live tail. Reasoning/tool chunks can burst while those complete;
@@ -68,7 +72,7 @@ WRITE_ENDPOINTS = frozenset({
     "pluginManager/setPluginEnabled", "job/kill", "workspace/archiveSession", "workspace/unarchiveSession",
     "terminal/create", "terminal/rename", "terminal/close", "schedule/create", "schedule/edit", "schedule/run", "settings/update", "settings/mutate", "pluginManager/installBundle", "pluginManager/updateBundle", "pluginManager/setBundleEnabled", "pluginManager/removeBundle",
 })
-STREAM_ENDPOINTS = frozenset({"session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events",
+STREAM_ENDPOINTS = frozenset({"session/searchStream", "session/follow", "session/control", "session/observeState", "session/observeEvent", "session/observeProjections", "workspace/follow", "job/list", "job/follow", "terminal/attach", "terminal/retain", "$events",
                               "terminal/watch", "userQuestions/watchTimeout", "userQuestions/attachWait",
                               "pluginEvents/follow", "connectors/watchServers", "mcpManager/watch",
                               "workspaceFiles/changes", "sessionStatus/follow", "sessionAutoResume/watch"})
@@ -252,9 +256,19 @@ class _Peer:
     reader: asyncio.Task | None = None
 
 
+async def write_generation(client):
+    """Pin one verified peer before validating the inputs to a native write."""
+    previous = client.generation
+    await client.host_version()
+    generation = client.generation
+    if not generation or (previous and previous != generation):
+        raise DshError("disconnected", "DSH 连接已变化，请刷新后重试。")
+    return generation
+
+
 async def model_catalog(client):
     version = await client.host_version()
-    return await client.rpc("models/catalog" if version == TESTED_DSH_VERSION else "session/modelCatalog")
+    return await client.rpc("models/catalog" if version in MODERN_DSH_VERSIONS else "session/modelCatalog")
 
 
 class DshClient:
@@ -265,6 +279,13 @@ class DshClient:
         self._lock = asyncio.Lock()
         self._peer: _Peer | None = None
         self._closed = False
+        self.expected_version: str | None = None
+
+    def check_version(self, version):
+        # Handoff pins both local sockets, including reconnects made directly
+        # by an existing session, without changing standalone pairing.
+        if self.expected_version is not None and version != self.expected_version:
+            raise DshError("version_mismatch", "DSH Host 与接管时的版本不同，已暂停交接。")
 
     async def _exchange(self, connection: DshConnection) -> str:
         # AsyncClient's request logging includes query strings. Use only the
@@ -304,6 +325,8 @@ class DshClient:
             if self._closed:
                 raise DshError("closed", "DSH 连接已关闭。")
             if self._peer is not None:
+                if self.expected_version is not None:
+                    self.check_version(self._peer.version)
                 return self._peer
             connection = self.connection
             if isinstance(connection, DshDesktop):
@@ -328,9 +351,10 @@ class DshClient:
                 # pending writes) until its Desktop plugin contract is verified.
                 try:
                     info = await self.read_route("/api/cc-remote.catalog", {"cwd": str(Path.cwd())}, peer=peer)
-                    if not info or info.get("contract") != 3 or info.get("version") != TESTED_DSH_VERSION:
+                    if not info or info.get("contract") != 3 or info.get("version") not in MODERN_DSH_VERSIONS:
                         raise DshError("metadata_required", "DSH 桌面端共享插件或版本不兼容。")
-                    peer.version = TESTED_DSH_VERSION
+                    peer.version = info["version"]
+                    self.check_version(peer.version)
                     peer.local_login = connection
                 except BaseException:
                     await peer.socket.close()
@@ -442,7 +466,7 @@ class DshClient:
         if endpoint not in STREAM_ENDPOINTS:
             raise DshError("unsupported", "此 DSH 订阅尚未适配。")
         peer = await self._connection()
-        core = endpoint == "$events" or endpoint.startswith("session/") or endpoint == "workspace/follow"
+        core = endpoint in {"$events", "workspace/follow"} or (endpoint.startswith("session/") and endpoint != "session/searchStream")
         if len(peer.streams) >= (MAX_STREAMS if core else PANEL_STREAM_LIMIT):
             raise DshError("stream_limit", "DSH 订阅数量已达上限。")
         stream_id = uuid4().hex
@@ -537,11 +561,20 @@ class DshClient:
         return baseline
 
     async def history_snapshot(self, sid: str, *, before_seq=None, through_seq=None, max_messages=12,
-                               query=None, commands=False, deliverables=False,
+                               query=None, search_match=None, commands=False, deliverables=False,
                                baseline=None, first_turn_seq=None) -> dict:
         native = native_session_id(sid)
+        endpoint = "session/events" if await self.host_version() == DSH_040_VERSION else "session/page"
+        generation = self.generation
+        # Locate the hit before taking a fresh upper bound. A supplied snapshot
+        # or through_seq remains authoritative, even on an actively writing Host.
+        metadata = None
+        if query:
+            metadata = await self.metadata(sid, query=query, **({"search_match": search_match} if search_match else {}))
         if baseline is None:
             baseline = await self.history_baseline(sid)
+        if generation != self.generation:
+            raise DshError("history_expired", "DSH 连接已变化，请刷新会话。")
         cursor = baseline["asOfSeq"] if through_seq is None else through_seq
         if type(cursor) is not int or cursor < -1:
             raise DshError("invalid_history", "DSH 历史读取位置无效。")
@@ -549,13 +582,13 @@ class DshClient:
             raise DshError("history_expired", "DSH 历史已更新，请刷新会话。")
         if type(max_messages) is not int or not 1 <= max_messages <= 500:
             raise DshError("invalid_history", "DSH 历史页大小无效。")
-        metadata = None
-        if query or commands or deliverables:
+        if not query and (commands or deliverables):
             metadata = await self.metadata(sid, query=query)
         if query and before_seq is None:
-            if metadata.get("matchSeq") is None:
+            hit = metadata.get("matchSeq")
+            if type(hit) is not int or not 0 <= hit <= cursor:
                 raise DshError("search_match_changed", "搜索结果已变化，请重新搜索。")
-            before_seq = metadata["matchSeq"] + 1
+            before_seq = hit + 1
         address = {"kind": "session", "sessionId": native}
         # V4 delegated histories require a durable parent address. The native
         # page endpoint revalidates the lineage and descriptor before reading.
@@ -570,8 +603,9 @@ class DshClient:
             if type(before_seq) is not int or not 0 <= before_seq <= cursor + 1:
                 raise DshError("invalid_history", "DSH 历史分页边界无效。")
             request["beforeSeq"] = before_seq
+
         async def read_page(fields):
-            page = await self.rpc("session/page", {"request": fields})
+            page = await self.rpc(endpoint, {"request": fields}, generation=generation)
             if not isinstance(page, dict) or not isinstance(page.get("records"), list) or type(page.get("hasMore")) is not bool:
                 raise DshError("invalid_history", "DSH 历史格式不兼容。")
             previous = -1
@@ -638,6 +672,7 @@ class DshClient:
                 page = {**page, "records": records, "hasMore": bool(
                     page["hasMore"] and records and records[0]["event"]["seq"] > boundary + 1)}
         return {**page, "cursor": cursor, "projections": baseline,
+                **({"matchSeq": metadata["matchSeq"], "excerpt": metadata.get("excerpt")} if search_match else {}),
                 **({"delegated_by": address["parentSessionId"]} if address["kind"] == "subagent" else {}),
                 **({"commands": metadata["commands"]} if commands else {}),
                 **({"deliverables": metadata["deliverables"]} if deliverables else {})}
@@ -665,10 +700,12 @@ class DshClient:
         value = await self.read_route("/api/cc-remote.catalog", {"cwd": cwd, **({"preset": preset} if preset else {})})
         return self._accept_metadata(value, peer)
 
-    async def metadata(self, sid: str, *, query=None):
+    async def metadata(self, sid: str, *, query=None, search_match=None):
         params = {"sessionId": native_session_id(sid)}
         if query:
             params["query"] = query
+            if search_match:
+                params["match"] = search_match
         peer = await self._connection()
         value = await self.read_route("/api/cc-remote.metadata", params)
         if not isinstance(value, dict) or value.get("sessionId") != native_session_id(sid):

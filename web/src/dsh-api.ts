@@ -3,7 +3,7 @@ import type { RelayWs } from "./ws";
 
 type Reply = DshReadResult | DshCommandResult | DshDownloadChunk;
 export type DshRead = (sid: string, kind: DshReadKind, options?: {
-  query?: string; job_id?: string; target_sid?: string; before_seq?: number; signal?: AbortSignal;
+  query?: string; job_id?: string; search_match?: string; target_sid?: string; before_seq?: number; signal?: AbortSignal;
 }) => Promise<DshReadResult>;
 
 /** Request identity and session identity both bind every private response. */

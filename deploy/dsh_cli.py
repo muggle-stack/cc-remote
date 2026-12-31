@@ -11,10 +11,10 @@ import subprocess
 import tarfile
 import tempfile
 
-from cc_remote.wrapper.dsh_client import TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DSH_030_VERSION, DSH_040_VERSION, TESTED_DSH_VERSION
 
 DEPLOY = Path(__file__).resolve().parent
-LOCKS = DEPLOY / "dsh-cli"
+LOCKS = {DSH_030_VERSION: DEPLOY / "dsh-cli-030", DSH_040_VERSION: DEPLOY / "dsh-cli"}
 CLI = Path("node_modules/@deepseek-ai/dsh/lib/bin.js")
 NODE = "24.23.0"
 # https://nodejs.org/dist/v24.23.0/SHASUMS256.txt
@@ -28,16 +28,16 @@ class CliError(Exception):
     """Only fixed, operator-facing messages. Never log npm diagnostics."""
 
 
-def compatible(node: Path, cli: Path) -> bool:
+def compatible(node: Path, cli: Path, version: str) -> bool:
     if (not node.is_absolute() or node.name != "node" or not os.access(node, os.X_OK)
             or cli.parts[-4:] != CLI.parts[-4:] or not cli.is_file()):
         return False
     try:
         result = subprocess.run(
             [node, DEPLOY / "dsh_profiles.cjs"], text=True, capture_output=True, timeout=10,
-            input=json.dumps(dict(cli=str(cli), version=TESTED_DSH_VERSION, probe=True)),
+            input=json.dumps(dict(cli=str(cli), version=version, probe=True)),
             env={"PATH": "/usr/bin:/bin"})
-        return result.returncode == 0 and json.loads(result.stdout) == {"version": TESTED_DSH_VERSION}
+        return result.returncode == 0 and json.loads(result.stdout) == {"version": version}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
 
@@ -59,12 +59,12 @@ def download_node(stage: Path, arch: str):
     (stage / name).rename(stage / "node")
 
 
-def install_packages(stage: Path, arch: str):
+def install_packages(stage: Path, arch: str, version: str):
     runtime = stage / "node"
     node = runtime / "bin/node"
     npm = runtime / "lib/node_modules/npm/bin/npm-cli.js"
     for filename in ("package.json", "package-lock.json"):
-        shutil.copyfile(LOCKS / filename, stage / filename)
+        shutil.copyfile(LOCKS[version] / filename, stage / filename)
     # Do not inherit user/global npm credentials, registries, NODE_OPTIONS or
     # lifecycle scripts. The published lock pins tarballs and their integrity.
     with tempfile.TemporaryDirectory(dir=stage) as home:
@@ -84,36 +84,38 @@ def install_packages(stage: Path, arch: str):
     helper.chmod(0o700)
 
 
-def command(base: Path, *, prepare: bool) -> tuple[str, str]:
+def command(base: Path, *, prepare: bool, version: str = TESTED_DSH_VERSION) -> tuple[str, str]:
     """Only the prepare phase (before Wrapper shutdown) may go online."""
+    if version not in LOCKS:
+        raise CliError("不支持此版本的 DSH 自动接管。")
     path = shutil.which("dsh")
     cli = Path(path).resolve() if path else None
     node = shutil.which("node")
-    if cli and node and compatible(Path(node), cli):
+    if cli and node and compatible(Path(node), cli, version):
         return node, str(cli)
 
     arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
     if not arch:
         raise CliError("此架构暂不支持自动补齐 DSH CLI。")
-    digest = hashlib.sha256((LOCKS / "package-lock.json").read_bytes()).hexdigest()[:16]
+    digest = hashlib.sha256((LOCKS[version] / "package-lock.json").read_bytes()).hexdigest()[:16]
     target = base / f"runtime-{arch}-{NODE}-{digest}"
     private_node = target / "node/bin/node"
     if os.path.lexists(target):
         info = target.lstat()
         if (target.resolve() != target or info.st_uid != os.getuid() or info.st_mode & 0o077
-                or not compatible(private_node, target / CLI)):
+                or not compatible(private_node, target / CLI, version)):
             raise CliError("已有的专用 DSH 运行环境校验失败，已保留原文件。")
     elif not prepare:
         raise CliError("缺少兼容的 DSH CLI，请先运行安装器的依赖准备步骤。")
     else:
-        print(f"正在为 cc-remote 单独安装 Node.js {NODE} 和 DSH CLI {TESTED_DSH_VERSION}…", flush=True)
+        print(f"正在为 cc-remote 单独安装 Node.js {NODE} 和 DSH CLI {version}…", flush=True)
         try:
             with tempfile.TemporaryDirectory(dir=base, prefix=".cli-") as staging:
                 stage = Path(staging) / "runtime"
                 stage.mkdir(mode=0o700)
                 download_node(stage, arch)
-                install_packages(stage, arch)
-                if not compatible(stage / "node/bin/node", stage / CLI):
+                install_packages(stage, arch, version)
+                if not compatible(stage / "node/bin/node", stage / CLI, version):
                     raise CliError("专用 DSH CLI 的版本或依赖校验失败。")
                 stage.rename(target)
         except (OSError, tarfile.TarError, subprocess.SubprocessError):

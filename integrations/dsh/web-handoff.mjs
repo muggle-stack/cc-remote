@@ -1,4 +1,4 @@
-/** Opt-in standalone Web Host owner for DSH 0.3.0-rc.4. Only the creator
+/** Opt-in standalone Web Host owner for supported DSH versions. Only the creator
  * receives an AgentHandle. Never try to dispose another plugin's Agent. */
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -17,7 +17,8 @@ function busy(ctx, agent) {
 
 export function apply(ctx, config) {
   const require = createRequire(process.argv[1]);
-  if (require('@deepseek-ai/dsh/package.json').version !== '0.3.0-rc.4') throw new Error('Unsupported DSH Web Host');
+  const version = require('@deepseek-ai/dsh/package.json').version;
+  if (!['0.3.0-rc.4', '0.4.0-rc.2'].includes(version)) throw new Error('Unsupported DSH Web Host');
   const { installModelSelection } = require('@deepseek-ai/dsh-agent');
   const owned = new Map();
   const pending = new Set();
@@ -35,7 +36,9 @@ export function apply(ctx, config) {
         workspace = ctx.workspaceRegistry.get(create.workspaceId);
         if (!workspace || create.cwd !== undefined) return { status: 'invalid' };
       }
-      const path = workspace?.path ?? create.cwd;
+      const path = !workspace ? create.cwd : version === '0.4.0-rc.2'
+        ? ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)
+        : workspace.path;
       if (typeof path !== 'string' || !isAbsolute(path) || !(await stat(path)).isDirectory()) return { status: 'invalid' };
       cwd = await realpath(path);
       preset = create.agentPreset;

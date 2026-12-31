@@ -38,17 +38,18 @@ def save_connection(connection: DshConnection, path: Path) -> None:
             os.unlink(staging)
 
 
-async def verify(connection: DshConnection | DshDesktop) -> None:
+async def verify(connection: DshConnection | DshDesktop) -> str:
     client = DshClient(connection)
     try:
         # Read-only contract validation. Pairing must not create/resume an Agent.
         roster = await client.rpc("agentPresets/list")
-        await client.draft_catalog(str(Path.cwd()))
+        metadata = await client.draft_catalog(str(Path.cwd()))
         catalog = await model_catalog(client)
         await client.list_sessions()
         if (not isinstance(roster, dict) or not isinstance(roster.get("presets"), list)
                 or not isinstance(catalog, dict) or not isinstance(catalog.get("groups"), list)):
             raise DshError("unsupported", "DSH 未提供兼容的模型与 Preset 接口。")
+        return metadata["version"]
     finally:
         await client.close()
 

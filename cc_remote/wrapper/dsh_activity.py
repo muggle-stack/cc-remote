@@ -4,7 +4,7 @@ import hashlib
 from contextlib import suppress
 
 from cc_remote.protocol import DshItem
-from cc_remote.wrapper.dsh_client import DshError, TESTED_DSH_VERSION, native_session_id, wire_session_id
+from cc_remote.wrapper.dsh_client import DshError, MODERN_DSH_VERSIONS, native_session_id, wire_session_id
 
 
 def report_id(run):
@@ -130,7 +130,7 @@ class DshActivity:
 
     async def read(self, cmd, response):
         client = self.runtime.client
-        if await client.host_version() != TESTED_DSH_VERSION:
+        if await client.host_version() not in MODERN_DSH_VERSIONS:
             return []
         generation = await self._start(client)
         visible = await self._visible(client, generation)

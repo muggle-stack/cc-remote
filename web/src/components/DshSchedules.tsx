@@ -29,6 +29,7 @@ function description(item: DshItem) {
 }
 
 export function DshSchedules({ sid, api, onCompose }: { sid: string; api: DshApiClient; onCompose: (prompt: string) => void }) {
+  const [workspaces, setWorkspaces] = useState<DshItem[]>([]);
   const [items, setItems] = useState<DshItem[]>([]), [sessions, setSessions] = useState<DshItem[]>([]);
   const [revision, setRevision] = useState(0), [loading, setLoading] = useState(true), [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -37,8 +38,17 @@ export function DshSchedules({ sid, api, onCompose }: { sid: string; api: DshApi
   const [menu, setMenu] = useState("");
   const [remove, setRemove] = useState("");
   const [history, setHistory] = useState<{ id: string; rows: DshItem[] } | null>(null);
+  useEffect(() => { setWorkspaces([]); }, [sid, api]);
   useEffect(() => {
     const abort = new AbortController(); setLoading(true);
+    // Older Hosts have no workspace target. A failed optional read must not
+    // erase the stored workspaceId or block edits to the title and timing.
+    void api.read(sid, "settings", { query: JSON.stringify({ panel: "workspaces" }), signal: abort.signal })
+      .then(reply => {
+        if (!abort.signal.aborted && !reply.error && reply.available !== false) {
+          setWorkspaces(reply.items.filter(w => w.data?.scheduleTarget === true));
+        }
+      }).catch(() => {});
     Promise.all([api.read(sid, "schedules", { signal: abort.signal }),
       api.read(sid, "schedules", { query: "sessions", signal: abort.signal })]).then(([list, catalog]) => {
       if (abort.signal.aborted) return;
@@ -76,9 +86,11 @@ export function DshSchedules({ sid, api, onCompose }: { sid: string; api: DshApi
   };
   const taskAction = (item: DshItem, action: string) => void mutate({ action, id: item.id, expectedUpdatedAt: item.data?.updatedAt ?? null });
   const targetLabel = (item: DshItem) => {
-    const target = item.data?.target as { kind?: string; create?: { cwd?: string } } | undefined;
-    if (target?.kind === "new") return "每次新建会话" + (target.create?.cwd ? ` · ${target.create.cwd}` : "");
-    if (target?.kind === "new_once") return "首次新建，之后复用" + (target.create?.cwd ? ` · ${target.create.cwd}` : "");
+    const target = item.data?.target as { kind?: string; create?: { cwd?: string; workspaceId?: string } } | undefined;
+    const id = target?.create?.workspaceId;
+    const location = id ? (workspaces.find(w => w.id === id)?.title ?? id) : target?.create?.cwd;
+    if (target?.kind === "new") return "每次新建会话" + (location ? ` · ${location}` : "");
+    if (target?.kind === "new_once") return "首次新建，之后复用" + (location ? ` · ${location}` : "");
     return sessions.find(s => s.id === item.sid)?.title ?? item.sid ?? "目标会话";
   };
   const showHistory = async (item: DshItem) => {
@@ -101,7 +113,7 @@ export function DshSchedules({ sid, api, onCompose }: { sid: string; api: DshApi
       {editing && editing !== "new" && items.some(row => row.id === editing.id && row.data?.updatedAt !== editing.data?.updatedAt) &&
         <p role="status">任务已有新版本。<button type="button" disabled={busy} onClick={() => setEditing(items.find(row => row.id === editing.id) ?? editing)}>读取最新版本，保留草稿</button></p>}
       {editing ? <ScheduleEditor key={typeof editing === "string" ? "new" : editing.id} item={editing === "new" ? undefined : editing}
-        sid={sid} sessions={sessions} busy={busy} onCancel={() => setEditing(null)}
+        sid={sid} sessions={sessions} workspaces={workspaces} busy={busy} onCancel={() => setEditing(null)}
         onSave={body => void mutate(body)} /> : <>
         {loading && !items.length && <p role="status" className="dsh-feature-empty">读取中…</p>}
         {!loading && !items.length && <div className="dsh-schedule-empty"><span><Icon name="clock" size={28} /></span>
@@ -131,12 +143,13 @@ export function DshSchedules({ sid, api, onCompose }: { sid: string; api: DshApi
   </div>;
 }
 
-function ScheduleEditor({ item, sid, sessions, busy, onSave, onCancel }: { item?: DshItem; sid: string; sessions: DshItem[]; busy: boolean; onSave: (body: Record<string, unknown>) => void; onCancel: () => void }) {
+function ScheduleEditor({ item, sid, sessions, workspaces, busy, onSave, onCancel }: { item?: DshItem; sid: string; sessions: DshItem[]; workspaces: DshItem[]; busy: boolean; onSave: (body: Record<string, unknown>) => void; onCancel: () => void }) {
   const [title, setTitle] = useState(item?.title ?? ""), [prompt, setPrompt] = useState(item?.detail ?? "");
-  const originalTarget = item?.data?.target as { kind?: string; sid?: string; create?: { cwd?: string; agentPreset?: string } } | undefined;
+  const originalTarget = item?.data?.target as { kind?: string; sid?: string; create?: { cwd?: string; workspaceId?: string; agentPreset?: string } } | undefined;
   const [targetDirty, setTargetDirty] = useState(false);
   const [targetKind, setTargetKind] = useState(originalTarget?.kind ?? "session");
   const [target, setTarget] = useState(item?.sid ?? sid);
+  const [workspace, setWorkspace] = useState(originalTarget?.create?.workspaceId ?? "");
   const [cwd, setCwd] = useState(originalTarget?.create?.cwd ?? "");
   const [kind, setKind] = useState(item ? "keep" : "daily"), [time, setTime] = useState("09:00");
   const [date, setDate] = useState(""), [minutes, setMinutes] = useState("60"), [cron, setCron] = useState("0 9 * * 1-5");
@@ -151,7 +164,7 @@ function ScheduleEditor({ item, sid, sessions, busy, onSave, onCancel }: { item?
       : kind === "weekly" ? { weekly: { time: time + ":00", time_zone: zone, weekdays: days } }
       : kind === "rrule" ? { rrule } : { cron: { expression: cron, time_zone: zone } };
     const destination = targetKind === "session" ? { kind: targetKind, sid: target }
-      : { kind: targetKind, create: { ...(cwd ? { cwd } : {}), ...(originalTarget?.create?.agentPreset ? { agentPreset: originalTarget.create.agentPreset } : {}) } };
+      : { kind: targetKind, create: { ...(workspace ? { workspaceId: workspace } : cwd ? { cwd } : {}), ...(originalTarget?.create?.agentPreset ? { agentPreset: originalTarget.create.agentPreset } : {}) } };
     const patch = { title, prompt, ...(!item || targetDirty ? { target: destination } : {}), ...(kind === "keep" ? {} : { timing: { kind, ...timing } }) };
     onSave(item ? { action: "schedule_update", id: item.id, expectedUpdatedAt: item.data?.updatedAt ?? null, patch }
       : { action: "schedule_create", request: patch });
@@ -166,9 +179,17 @@ function ScheduleEditor({ item, sid, sessions, busy, onSave, onCancel }: { item?
     {targetKind === "session" ? <div className="dsh-schedule-field"><span>目标会话</span><ChoicePicker label="选择目标会话" value={target}
       options={sessions.map(s => ({ value: s.id, label: s.title, description: s.detail }))} onChange={value => { setTarget(value); setTargetDirty(true); }}>
       {sessions.find(s => s.id === target)?.title ?? target}</ChoicePicker></div>
-      : <label>项目目录<input list="dsh-schedule-projects" value={cwd} placeholder="留空使用 DSH 默认项目" onChange={e => { setCwd(e.target.value); setTargetDirty(true); }} />
+      : <>
+        {(!!workspaces.length || workspace) && <div className="dsh-schedule-field"><span>工作区</span>
+          <ChoicePicker label="选择任务工作区" value={workspace}
+            options={[{ value: "", label: "按项目目录创建" }, ...workspaces.map(w => ({
+              value: w.id, label: w.title, description: [w.detail, w.id].filter(Boolean).join(" · "),
+            }))]} onChange={id => { setWorkspace(id); setTargetDirty(true); }}>
+            {workspace ? workspaces.find(w => w.id === workspace)?.title ?? workspace : "按项目目录创建"}
+          </ChoicePicker></div>}
+        {!workspace && <label>项目目录<input list="dsh-schedule-projects" value={cwd} placeholder="留空使用 DSH 默认项目" onChange={e => { setCwd(e.target.value); setTargetDirty(true); }} />
         <datalist id="dsh-schedule-projects">{[...new Set(sessions.map(s => s.detail).filter(Boolean))].map(path => <option key={path} value={path} />)}</datalist>
-        <small>选择已有项目，或填写这台设备上的绝对路径。</small></label>}
+        <small>选择已有项目，或填写这台设备上的绝对路径。</small></label>}</>}
     <div className="dsh-schedule-field"><span>重复规则</span><ChoicePicker label="选择重复规则" value={kind} options={choices} onChange={setKind}>{choices.find(c => c.value === kind)?.label}</ChoicePicker></div>
     {kind === "at" && <DateTimePicker value={date} onChange={setDate} />}
     {kind === "every" && <label>间隔（分钟）<input type="number" min={1} step={1} required value={minutes} onChange={e => setMinutes(e.target.value)} /></label>}
@@ -177,6 +198,6 @@ function ScheduleEditor({ item, sid, sessions, busy, onSave, onCancel }: { item?
     {kind === "cron" && <label>Cron 表达式<input required value={cron} onChange={e => setCron(e.target.value)} /><small>分钟 · 小时 · 日 · 月 · 星期</small></label>}
     {kind === "rrule" && <label>RRULE 规则<input required value={rrule} onChange={e => setRrule(e.target.value)} /></label>}
     {["at", "daily", "weekly", "cron"].includes(kind) && <label>时区<input required value={zone} placeholder="Asia/Shanghai" onChange={e => setZone(e.target.value)} /></label>}
-    <div className="dsh-schedule-form-actions"><button type="button" disabled={busy} onClick={onCancel}>取消</button><button className="dsh-primary" disabled={busy || (targetKind !== "session" && !!cwd && !cwd.startsWith("/")) || !title.trim() || !prompt.trim() || (kind === "at" && !date) || (kind === "weekly" && !days.length)}>{busy ? "正在保存…" : item ? "保存修改" : "创建任务"}</button></div>
+    <div className="dsh-schedule-form-actions"><button type="button" disabled={busy} onClick={onCancel}>取消</button><button className="dsh-primary" disabled={busy || (targetKind !== "session" && !workspace && !!cwd && !cwd.startsWith("/")) || !title.trim() || !prompt.trim() || (kind === "at" && !date) || (kind === "weekly" && !days.length)}>{busy ? "正在保存…" : item ? "保存修改" : "创建任务"}</button></div>
   </form>;
 }

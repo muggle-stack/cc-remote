@@ -332,6 +332,7 @@ class WrapperConfig:
     # Only this explicit second, private socket enables automatic DSH handoff.
     dsh_handoff_socket: str = field(default_factory=lambda: _env(
         "CC_REMOTE_DSH_HANDOFF_SOCKET", "").strip())
+    dsh_handoff_version: str | None = None
     # Optional proxy inherited only by Codex subprocesses launched by this
     # wrapper.  It deliberately does not mutate the wrapper process or the
     # user's shell/CLI environment.
@@ -656,7 +657,13 @@ def wrapper_config() -> WrapperConfig:
                 if desktop == web or not all(isinstance(p, str) and Path(p).is_absolute()
                                              and len(os.fsencode(p)) <= 103 for p in (desktop, web)):
                     raise ValueError("invalid DSH socket pair")
+                from cc_remote.wrapper.dsh_client import DSH_030_VERSION, MODERN_DSH_VERSIONS
+                # Before versioned registration only 0.3 could install this pair.
+                version = binding.get("host_version", DSH_030_VERSION)
+                if version not in MODERN_DSH_VERSIONS:
+                    raise ValueError("invalid DSH Host version")
                 cfg.dsh_desktop_socket, cfg.dsh_handoff_socket = desktop, web
+                cfg.dsh_handoff_version = version
         except (OSError, ValueError, RecursionError):
             # Keep other engines online without falling through to a different writer.
             cfg.dsh_connection_file = ""

@@ -4,12 +4,14 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from cc_remote.wrapper.dsh_client import (
-    DshClient, DshConnection, DshError, local_origin, native_session_id,
+    DSH_040_VERSION, DshClient, DshConnection, DshDesktop, DshError, local_origin, native_session_id,
 )
 
 ORIGIN = "http://127.0.0.1:3080"
@@ -56,6 +58,8 @@ class Host:
             name = "dsh-auth-" + base64.urlsafe_b64encode(hashlib.sha256(b"127.0.0.1:3080").digest()).decode().rstrip("=")
             return httpx.Response(302, headers={"location": "./api/remote.mux",
                 "set-cookie": f"{name}=v2.peer{self.exchange_count}.signature; Path=/; HttpOnly; SameSite=Strict"})
+        if request.url.path == "/api/cc-remote.catalog":
+            return httpx.Response(200, json={"contract": 3, "version": "0.3.0-rc.4"})
         data = json.loads(request.content)
         assert data["type"] == "client-request"
         self.calls.append((data["method"], data["payload"]["args"]))
@@ -229,6 +233,41 @@ async def test_response_must_match_request_identity():
         await client.rpc("session/prompt")
     assert error.value.outcome_unknown
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_rejects_wrong_handoff_peer_before_dispatch(monkeypatch):
+    host = Host()
+    client = host.client()
+    connection = client.connection
+    monkeypatch.setattr(DshDesktop, "resolve", AsyncMock(return_value=connection))
+    client.connection = DshDesktop(Path("/unopened"))
+    client.expected_version = DSH_040_VERSION
+    with pytest.raises(DshError, match="版本不同"):
+        await client.rpc("session/create", {"request": {}})
+    assert not client.generation and not host.calls and host.sockets[0].closed
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hit", [21, -1, True, 21.5, None])
+async def test_active_search_locates_hit_before_fresh_baseline_and_respects_fixed_cursor(hit):
+    host = Host()
+    client = host.client()
+    host.answers["session/page"] = {"records": [], "hasMore": False}
+    host.answers["session/projections"] = lambda *_: {
+        "kind": "sequenced", "asOfSeq": 21 if client.metadata.await_count else 20, "values": {}}
+    client.metadata = AsyncMock(return_value={"matchSeq": hit})
+    try:
+        if hit == 21:
+            result = await client.history_snapshot("dsh@one", query="live")
+            assert result["cursor"] == 21
+            assert host.calls[-1][1]["request"]["beforeSeq"] == 22
+        with pytest.raises(DshError) as failure:
+            await client.history_snapshot("dsh@one", query="live", through_seq=20)
+        assert failure.value.code == "search_match_changed"
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

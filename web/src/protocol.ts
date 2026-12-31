@@ -369,6 +369,7 @@ export interface NewSession extends Base {
   type: "new_session";
   dsh_permission?: string | null;
   dsh_agent_preset?: string | null;
+  dsh_workspace_id?: string | null;
   dsh_effort?: string | null;
   antigravity_mode?: string | null;
   antigravity_effort?: string | null;
@@ -668,7 +669,7 @@ export interface DshPermissionOption { value: string; name: string; description:
 export interface DshGoal { id: string; revision: number; objective: string; phase: "active" | "paused" | "blocked" | "complete"; rounds: number; max_rounds: number; blocked_reason?: string | null; activation?: "armed" | "disarmed" | null }
 export interface DshCommandResult extends Base { type: "dsh_command_result"; request_id: string; status: "success" | "error" | "unknown"; text: string }
 export type DshReadKind = "search" | "references" | "subagents" | "conversation" | "deliverables" | "diagnostics" | "plugins" | "job_output" | "workflows" | "trajectory" | "schedules" | "schedule_history" | "settings" | "presets" | "bundles" | "terminals" | "terminal_output";
-export interface ReadDsh extends Base { type: "read_dsh"; cmd_id: string; sid: string; kind: DshReadKind; job_id?: string; query?: string; target_sid?: string | null; before_seq?: number | null }
+export interface ReadDsh extends Base { type: "read_dsh"; cmd_id: string; sid: string; kind: DshReadKind; search_match?: string; job_id?: string; query?: string; target_sid?: string | null; before_seq?: number | null }
 export interface ActDshSubagent extends Base { type: "act_dsh_subagent"; cmd_id: string; sid: string; target_sid: string; action: "queue" | "steer" | "stop"; prompt?: string }
 export interface DownloadDsh extends Base { type: "download_dsh"; cmd_id: string; sid: string; export_id?: string | null; offset?: number; cancel?: boolean }
 export interface ActDshGoal extends Base { type: "act_dsh_goal"; cmd_id: string; sid: string; action: "create" | "edit" | "pause" | "resume" | "complete" | "clear"; goal_id?: string | null; revision?: number | null; objective?: string | null; max_rounds?: number | null }
@@ -741,7 +742,7 @@ export interface SetAntigravityOption extends Base {
   category: AntigravityConfigCategory;
   value: string;
 }
-export interface Models extends Base { antigravity_model?: string | null; antigravity_options?: AntigravityOption[]; antigravity_commands?: NativeCommandInfo[]; dsh_permissions?: DshPermissionOption[]; dsh_presets?: DshPreset[]; error?: string | null; type: "models"; engine: string; models: CatalogModel[]; default_model?: string | null; default_effort?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
+export interface Models extends Base { antigravity_model?: string | null; antigravity_options?: AntigravityOption[]; antigravity_commands?: NativeCommandInfo[]; dsh_permissions?: DshPermissionOption[]; dsh_presets?: DshPreset[]; dsh_workspaces?: DshItem[]; error?: string | null; type: "models"; engine: string; models: CatalogModel[]; default_model?: string | null; default_effort?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface GetEngineCapabilities extends Base { dsh_agent_preset?: string | null; type: "get_engine_capabilities"; engine: Engine; space?: Space; client_id?: string | null; cwd?: string | null; skills_only?: boolean; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface ManageEnginePlugin extends Base { type: "manage_engine_plugin"; engine: Engine; action: "install" | "uninstall"; plugin_id: string; space?: Space; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface ManageEngineSkill extends Base { type: "manage_engine_skill"; engine: Engine; action: "create" | "remove" | "enable" | "disable"; skill_id?: string | null; name?: string | null; description?: string | null; instructions?: string | null; scope?: "user" | "project"; space?: Space; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }

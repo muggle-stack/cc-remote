@@ -34,6 +34,7 @@ from cc_remote.wrapper.history_scheduler import HistoryReadBusy, history_rpc
 from cc_remote.wrapper.claude_questions import AskUnavailable
 from cc_remote.wrapper.dsh_client import (
     DshClient, DshConnection, DshDesktop, DshError, model_catalog, native_session_id, native_side_ids, wire_session_id,
+    write_generation,
 )
 from cc_remote.wrapper.dsh_stream import DshProjection, history_events, identity, model_id, model_parts
 from cc_remote.wrapper.history_store import group_history_events, materialize_history_turns
@@ -371,7 +372,8 @@ class DshRuntime:
         if exc.code == "bad_prompt":
             code = ERR_NOT_STEERABLE if cmd.type == "steer" else ERR_BAD_PROMPT
         msg = Error(code=code, message=str(exc), sid=sid,
-                    to=getattr(cmd, "client_id", None), request_id=getattr(cmd, "cmd_id", None),
+                    to=getattr(cmd, "client_id", None),
+                    request_id=getattr(cmd, "request_id", None) or getattr(cmd, "cmd_id", None),
                     msg_id=getattr(cmd, "msg_id", None))
         await self.machine.transport.send(msg)
         if cmd.type == "get_models":
@@ -879,7 +881,14 @@ class DshRuntime:
 
     async def handle_get_models(self, cmd):
         await self.read_catalog()
+        from cc_remote.wrapper.dsh_workspace import choices
+        try:
+            workspaces = await choices(self)
+        except (DshError, KeyError, TypeError, ValueError, TimeoutError):
+            # Model selection must work even when workspace discovery is unavailable.
+            workspaces = []
         result = Models(engine="dsh", models=self.catalog, dsh_presets=self.presets, dsh_permissions=self.permissions,
+                        dsh_workspaces=workspaces,
                         default_model=self.default_model, default_effort=self.default_effort,
                         to=getattr(cmd, "client_id", None))
         await self.machine.transport.send(result)
@@ -1013,6 +1022,7 @@ class DshRuntime:
         return focus
 
     async def create_session(self, cmd, identity):
+        generation = await write_generation(self.client)
         await self.read_catalog()
         preset = getattr(cmd, "dsh_agent_preset", None)
         if preset and not any(p["id"] == preset and p["available"] for p in self.presets):
@@ -1031,14 +1041,20 @@ class DshRuntime:
         # cannot accept its initial prompt.
         await self.ensure_capacity()
         from cc_remote.wrapper.dsh_workspace import destination
-        location = await destination(self.client, cwd)
+        workspace_id = getattr(cmd, "dsh_workspace_id", None)
+        if generation != self.client.generation:
+            raise DshError("disconnected", "DSH 连接已变化，请刷新后重试。")
+        location = await destination(self, cwd, workspace_id)
         value = await self.client.rpc("session/create", {"request": {
-            **location, **({"agentPreset": preset} if preset else {})}})
+            **location, **({"agentPreset": preset} if preset else {})}},
+            generation=generation)
         sid = wire_session_id(value["sessionId"])
         # Persist the known identity before activation or the initial prompt.
         await asyncio.to_thread(self.mutations.created, identity, sid)
         ctx = await self.ctx(sid)
         await self.activate(ctx)
+        if "workspaceId" in location and (not ctx.cwd or Path(ctx.cwd).resolve() != Path(cwd).resolve()):
+            raise DshError("workspace_stale", "创建期间工作区主目录发生变化，未发送首条消息，请刷新后核对会话。")
         # A native default or Agent Preset may still select another model.
         # Always establish the offered model before admitting the first prompt.
         await self.select_model(ctx, selected, effort)

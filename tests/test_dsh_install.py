@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from cc_remote.config import WrapperConfig, wrapper_config
-from cc_remote.wrapper.dsh_client import DshConnection, DshDesktop, DshError, TESTED_DSH_VERSION
+from cc_remote.wrapper.dsh_client import DSH_030_VERSION, DshConnection, DshDesktop, DshError, TESTED_DSH_VERSION
 from cc_remote.wrapper.dsh_pair import save_connection
 from deploy import dsh_cli, install_dsh_handoff as installer
 
@@ -37,7 +37,7 @@ def host(monkeypatch):
         for key in ("DSH_HOME", "CC_REMOTE_DSH_DESKTOP_SOCKET", "CC_REMOTE_DSH_HANDOFF_SOCKET",
                     "CC_REMOTE_DSH_CONNECTION_FILE"):
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setattr(installer, "desktop_installed", lambda _: True)
+        monkeypatch.setattr(installer, "desktop_installed", lambda _: TESTED_DSH_VERSION)
         monkeypatch.setattr(installer, "other_web_running", lambda: False)
         monkeypatch.setattr(installer.dsh_cli, "command", Mock(return_value=("/bin/node", "/bin/dsh")))
         monkeypatch.setattr(installer, "launchctl", Mock(side_effect=AssertionError("unexpected launchctl")))
@@ -53,7 +53,7 @@ def host(monkeypatch):
             active.remove(path)
             calls.append("stop")
 
-        def profiles(argv, desktop, layers, common, plugins, sockets):
+        def profiles(argv, desktop, layers, common, plugins, sockets, version):
             if desktop is not None and not desktop.endswith("# desktop\n"):
                 desktop += "# desktop\n"
             return {"desktop": desktop, "web": "# web\n"}
@@ -91,6 +91,38 @@ def old_service(h):
     return job
 
 
+def test_legacy_binding_remains_pinned_after_restart(host):
+    host.reg.write_text(json.dumps({"socket": str(host.base / "desktop.sock"),
+                                    "handoff_socket": str(host.base / "web.sock")}))
+    host.reg.chmod(0o600)
+    assert wrapper_config().dsh_handoff_version == DSH_030_VERSION
+    with pytest.raises(installer.SetupError, match="版本不同"):
+        install(host, check=True)
+    assert not host.calls
+
+
+@pytest.mark.parametrize("case", ["relative", "other", "missing", "invalid", "name", "valid"])
+def test_web_only_install_validates_cli_before_reading_package(host, monkeypatch, case):
+    monkeypatch.setattr(installer, "desktop_installed", lambda _: None)
+    job = old_service(host)
+    service = plistlib.loads(job.read_bytes())
+    root = host.home / "node_modules/@deepseek-ai/dsh"
+    root.mkdir(parents=True)
+    path = root / "lib/bin.js"
+    service["ProgramArguments"][1] = str(path.relative_to(host.home) if case == "relative"
+                                        else root / "lib/other.js" if case == "other" else path)
+    job.write_bytes(plistlib.dumps(service))
+    if case != "missing":
+        (root / "package.json").write_text("{" if case == "invalid" else json.dumps({
+            "name": "other" if case == "name" else "@deepseek-ai/dsh", "version": TESTED_DSH_VERSION}))
+    if case == "valid":
+        install(host, prepare=True)
+    else:
+        with pytest.raises(installer.SetupError):
+            install(host, prepare=True)
+    assert not host.calls and not host.reg.exists()
+
+
 def test_first_enable_repeated_upgrade_and_restore(host, monkeypatch):
     assert install(host) == (True, False)
     assert host.calls == ["start"]
@@ -100,6 +132,7 @@ def test_first_enable_repeated_upgrade_and_restore(host, monkeypatch):
     assert stat.S_IMODE(host.reg.stat().st_mode) == 0o600
     assert not WrapperConfig().dsh_handoff_socket
     assert wrapper_config().dsh_handoff_socket == str(host.base / "web.sock")
+    assert wrapper_config().dsh_handoff_version == TESTED_DSH_VERSION
     assert wrapper_config().dsh_desktop_socket == str(host.base / "desktop.sock")
     before = {path: path.stat().st_ino for path in (host.reg, host.patch, host.base / "web.patch.yml")}
     assert install(host) == (True, False)
@@ -118,12 +151,12 @@ def test_first_enable_repeated_upgrade_and_restore(host, monkeypatch):
 
 def test_prepare_does_not_change_services_or_desktop(host):
     install(host, prepare=True)
-    dsh_cli.command.assert_called_once_with(host.base, prepare=True)
+    dsh_cli.command.assert_called_once_with(host.base, prepare=True, version=TESTED_DSH_VERSION)
     assert not host.calls and not list(host.agents.iterdir())
     assert host.patch.read_bytes() == host.original and not host.reg.exists()
     assert not host.backup.exists()
     install(host)
-    dsh_cli.command.assert_called_with(host.base, prepare=False)
+    dsh_cli.command.assert_called_with(host.base, prepare=False, version=TESTED_DSH_VERSION)
 
 
 def test_existing_web_skips_cli_install(host):
@@ -133,21 +166,22 @@ def test_existing_web_skips_cli_install(host):
     assert host.calls == [] and not host.reg.exists()
 
 
-def test_lock_only_uses_integrity_pinned_registry_dependencies():
-    manifest = json.loads((dsh_cli.LOCKS / "package.json").read_bytes())
-    packages = json.loads((dsh_cli.LOCKS / "package-lock.json").read_bytes())["packages"]
+@pytest.mark.parametrize("version", [DSH_030_VERSION, TESTED_DSH_VERSION])
+def test_lock_only_uses_integrity_pinned_registry_dependencies(version):
+    manifest = json.loads((dsh_cli.LOCKS[version] / "package.json").read_bytes())
+    packages = json.loads((dsh_cli.LOCKS[version] / "package-lock.json").read_bytes())["packages"]
     assert packages.pop("")["dependencies"] == manifest["dependencies"] == {
-        "@deepseek-ai/dsh": TESTED_DSH_VERSION}
+        "@deepseek-ai/dsh": version}
     for package in packages.values():
         assert package["resolved"].startswith("https://registry.npmjs.org/")
         assert package["integrity"].startswith("sha512-")
     for name in ("dsh", "dsh-agent", "dsh-llm", "dsh-tools", "dsh-web-app"):
-        assert packages["node_modules/@deepseek-ai/" + name]["version"] == TESTED_DSH_VERSION
+        assert packages["node_modules/@deepseek-ai/" + name]["version"] == version
 
 
 def test_reuse_compatible_cli_needs_no_download(tmp_path, monkeypatch):
     monkeypatch.setattr(dsh_cli.shutil, "which", lambda name: f"/opt/tools/{name}")
-    monkeypatch.setattr(dsh_cli, "compatible", lambda node, cli: True)
+    monkeypatch.setattr(dsh_cli, "compatible", lambda node, cli, version: True)
     monkeypatch.setattr(dsh_cli, "download_node", Mock(side_effect=AssertionError))
     assert dsh_cli.command(tmp_path, prepare=True) == ("/opt/tools/node", str(Path("/opt/tools/dsh").resolve()))
     assert not list(tmp_path.iterdir())
@@ -157,8 +191,8 @@ def test_reuse_compatible_cli_needs_no_download(tmp_path, monkeypatch):
 def test_private_cli_is_staged_once_and_never_fetched_while_stopped(tmp_path, monkeypatch, missing):
     monkeypatch.setattr(dsh_cli.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(dsh_cli.shutil, "which", lambda name: None if missing else f"/old/{name}")
-    monkeypatch.setattr(dsh_cli, "compatible", lambda node, cli: cli.is_file())
-    def install_cli(stage, arch):
+    monkeypatch.setattr(dsh_cli, "compatible", lambda node, cli, version: cli.is_file())
+    def install_cli(stage, arch, version):
         assert arch == "arm64"
         (stage / dsh_cli.CLI).parent.mkdir(parents=True)
         (stage / dsh_cli.CLI).touch()
@@ -214,7 +248,7 @@ def test_no_desktop_web_only_then_enable_desktop_without_restarting_web(host, mo
     monkeypatch.setattr(installer, "desktop_installed", lambda _: False)
     assert install(host) == (False, False)
     assert host.patch.read_bytes() == host.original
-    monkeypatch.setattr(installer, "desktop_installed", lambda _: True)
+    monkeypatch.setattr(installer, "desktop_installed", lambda _: TESTED_DSH_VERSION)
     host.backup = host.home / "second"
     assert install(host) == (True, False)
     assert host.calls == ["start"]
@@ -360,3 +394,38 @@ def test_first_pairing_prompt_defaults_to_yes_only_when_interactive(host, answer
     finally:
         os.close(master)
         os.close(terminal)
+
+
+def test_previous_desktop_chooses_its_own_cli_pin(host, monkeypatch):
+    monkeypatch.setattr(installer, "desktop_installed", lambda _: DSH_030_VERSION)
+    install(host, prepare=True)
+    dsh_cli.command.assert_called_once_with(host.base, prepare=True, version=DSH_030_VERSION)
+
+
+def test_unidentified_store_does_not_select_new_cli(host, monkeypatch):
+    monkeypatch.setattr(installer, "desktop_installed", lambda _: None)
+    (host.home / ".dsh/sessions").mkdir()
+    with pytest.raises(installer.SetupError, match="已有 DSH 数据"):
+        install(host, prepare=True)
+    dsh_cli.command.assert_not_called()
+    assert not host.calls and not host.reg.exists()
+
+
+def test_web_dump_does_not_load_an_existing_home_or_disclose_overlay(tmp_path, monkeypatch):
+    secret = "private-fixture-value"
+    monkeypatch.setenv("DSH_HOME", str(tmp_path))
+
+    def run(argv, **opts):
+        home = opts["cwd"]
+        assert home != tmp_path and opts["env"]["DSH_HOME"] == str(home / ".dsh")
+        assert not (home / ".dsh/cordis.patch.yml").exists()
+        assert not (home / ".dsh/profiles/web/cordis.patch.yml").exists()
+        assert argv[-1] == "--dump-config" and secret not in str(argv)
+        assert argv[-2].read_text() == secret
+        assert opts["stdout"] == opts["stderr"] == subprocess.DEVNULL
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    with pytest.raises(installer.SetupError, match="配置合并失败") as failure:
+        installer.check_web_config("node", "cli", [""], "", secret)
+    assert secret not in str(failure.value) and not list(tmp_path.iterdir())

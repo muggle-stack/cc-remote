@@ -196,8 +196,8 @@ export function presentTurnProblem(error: Pick<ErrorMsg, "code" | "message">): s
 
 export const DSH_SIDECHAT_BLOCKERS = new Map([
   ["missing_owner", "无法确认侧聊所属账号，请重新登录。"],
-  ["missing_parent", "请先选择主会话。侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。"],
-  ["version", "请先将 DSH 更新到 0.3.0-rc.4，再启用官方侧聊插件。"],
+  ["missing_parent", "请先选择主会话，并启用与 DSH 同版本的官方侧聊插件。"],
+  ["version", "请使用支持侧聊的 DSH 版本，并启用同版本的官方侧聊插件。"],
   ["plugin_missing", "请在当前 DSH 的插件管理中添加官方侧聊插件。"],
   ["plugin_disabled", "请在当前 DSH 的插件管理中启用官方侧聊插件。"],
   ["plugin_inactive", "官方侧聊插件尚未就绪，请检查 DSH 插件运行状态。"],
@@ -276,6 +276,12 @@ export function presentCommandProblem(
       return STOP_TIMEOUT_FAILURE;
     case "dsh_invalid_session":
       return "DSH 会话尚未选定或已失效，请重新选择会话。";
+    case "dsh_ambiguous_workspace":
+      return "此目录对应多个 DSH 工作区，请先选择工作区。";
+    case "dsh_workspace_stale":
+      return "DSH 工作区或目录已变化，请刷新并重新选择。";
+    case "dsh_version_mismatch":
+      return "DSH 版本不一致，已暂停接管。请核对桌面端、Web Host 和登记的版本。";
     case "dsh_sidechat_limit":
       return error.message === "设备的 DSH 侧聊记录已满。" ? error.message : "打开的侧聊已达上限，请先关闭其他侧聊。";
     case "dsh_session_limit":
@@ -284,7 +290,7 @@ export function presentCommandProblem(
       return "先在主会话发送一条消息，再打开侧聊。";
     case "dsh_sidechat_unavailable":
       return [...DSH_SIDECHAT_BLOCKERS.values()].find(text => text === error.message)
-        ?? "侧聊需要 DSH 0.3.0-rc.4 和已启用的官方侧聊插件。";
+        ?? "请确认 DSH 版本支持侧聊，并启用同版本的官方侧聊插件。";
     case "dsh_sidechat_open":
     case "dsh_sidechat_invalid":
     case "dsh_sidechat_save":
@@ -311,6 +317,7 @@ export function presentCommandProblem(
       return "当前 DSH 版本不支持此操作，请检查版本和插件。";
     case "wrapper_offline":
       return "设备正在重新连接…";
+    case "dsh_invalid_cwd":
     case "invalid_cwd":
       return "所选目录不存在或不可用，请重新选择。";
     case "busy":

@@ -47,7 +47,9 @@ async def test_schedule_private_involvement_hides_catalog_history_and_mutations(
 async def test_schedule_creation_durable_unknown_receipt_prevents_duplicate_after_recovery(target):
     machine, _, runtime, client = setup_runtime()
     calls = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
+        if endpoint in ("schedule/create", "schedule/edit"):
+            assert generation == client.generation
         calls.append((endpoint, args))
         raise DshError("lost", "结果未知", outcome_unknown=True)
     client.rpc = rpc
@@ -70,7 +72,9 @@ async def test_schedule_cas_does_not_replace_revision_and_reserved_session_is_no
     row = {"id": "task", "title": "task", "prompt": "hi", "status": "paused", "updatedAt": "revision-2",
            "target": {"kind": "new_once", "sessionId": "reserved", "create": {"cwd": "/project"}}, "involvedSessionIds": []}
     calls = []
-    async def rpc(endpoint, args=None):
+    async def rpc(endpoint, args=None, *, generation=None):
+        if endpoint in ("schedule/create", "schedule/edit"):
+            assert generation == client.generation
         calls.append((endpoint, args))
         if endpoint == "schedule/catalog":
             return [row]
