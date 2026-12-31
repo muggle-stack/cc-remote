@@ -270,9 +270,15 @@ def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTra
                     "type": "image", "mimeType": media.get("mime_type"), "data": media.get("data"),
                 }})
         elif kind == "PLANNER_RESPONSE" and transcript.turn_id:
+            # A cold projection can suggest a boundary from the native ledger.
+            # The runtime must match it to a real ACP replay before forking.
+            step = row.get("step_index")
+            reply = (f"step-{step}" if type(step) is int and row.get("status") == "DONE"
+                     and row.get("source") == "MODEL" and not row.get("tool_calls") else None)
             for key, channel in (("thinking", "agent_thought_chunk"), ("content", "agent_message_chunk")):
                 if value := text(row.get(key), 512 * 1024):
-                    transcript.load_update({"sessionUpdate": channel, "content": {"type": "text", "text": value}})
+                    transcript.load_update({"sessionUpdate": channel, "messageId": reply,
+                                            "content": {"type": "text", "text": value}})
                     if key == "content":
                         answered_at = _time(row.get("created_at"))
             calls = list(islice(records(row.get("tool_calls")), 32))

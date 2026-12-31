@@ -6694,8 +6694,11 @@ export default function App() {
     pendingSessionForkRef.current = { requestId, parentSessionId, forkPointId, engine };
     setForkingPointId(forkPointId ?? parentSessionId);
   };
+  const canForkFromTurn = focusedEngine !== "antigravity" || (
+    focusedSession?.antigravity_can_fork_turn === true && activeDeviceOnline
+    && rt.state === "idle" && !rt.queue.length && !rt.pendingSend && !rt.acceptancePending);
   const forkFromTurn = (forkPointId: string) => {
-    if (!focusedSid || archivedBrowseRef.current === focusedSid || focusedEngine === "antigravity") return;
+    if (!focusedSid || archivedBrowseRef.current === focusedSid || !canForkFromTurn) return;
     forkSession(focusedSid, focusedEngine, forkPointId);
   };
   const openForkWorktree = (session: SessionInfo) => {
@@ -7957,7 +7960,7 @@ export default function App() {
               onOpenAgent={space === "code"
                 ? openAgentDetail : undefined}
               onFork={!historyView.recovering && !archivedBrowse
-                  && space === "code" && focusedEngine !== "antigravity"
+                  && space === "code" && canForkFromTurn
                 ? forkFromTurn : undefined} /></Suspense></div>
 
             <Suspense fallback={((!archivedBrowse

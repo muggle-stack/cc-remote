@@ -7674,7 +7674,7 @@ function reduceEvent(
             ? undefined
             : e.result.duration_ms;
           if (e.turn_id) {
-            t.forkPointId = e.turn_id;
+            t.forkPointId = e.sid?.startsWith("agy@") ? e.result.antigravity_fork_point : e.turn_id;
             t.liveTaskId = undefined;
           }
           if (e.sid?.startsWith("dsh@")) {

@@ -716,11 +716,11 @@ class AntigravityRuntime:
             times = await asyncio.to_thread(read_native_turn_times, Path(home), handle.native_id)
             apply_native_turn_times(transcript, times)
 
-    async def load_resumed_history(self, handle):
-        """Hydrate ACP's live transcript under setup_lock before sending input."""
+    async def load_resumed_history(self, handle, *, browse=False):
+        """Under setup_lock, stage ACP replay without mounting tools for a read-only check."""
         params = handle.history_params
         if params is None:
-            return
+            return handle.transcript
         params = {**params, "cwd": self.trusted_workspace(params["cwd"])}
         tools = handle.tools
         if not tools or not tools.workspace_matches():
@@ -728,19 +728,23 @@ class AntigravityRuntime:
         staged = self.opening = AntigravityHandle(handle.client, handle.native_id)
         staged.transcript.native_id = handle.native_id
         try:
-            params.update(await self._tool_params(handle.client, tools))
+            params.update(await self._tool_params(handle.client, tools, browse=browse))
             result = await handle.client.call("session/load", params)
             if result.get("sessionId", handle.native_id) != handle.native_id:
                 raise AcpError("identity", "本机 agy 返回了不匹配的会话标识。")
             await self.finish_history_replay(staged)
+            if browse:
+                return staged.transcript
             handle.transcript = staged.transcript
             handle.usage = staged.usage or handle.usage
             handle.history_params = None
+            return handle.transcript
         except BaseException:
             # A failed or cancelled load may still start children, even if
             # none have connected yet. Revoke this mount. The next context()
             # will resume cleanly before admitting a prompt.
-            await tools.close()
+            if not browse:
+                await tools.close()
             raise
         finally:
             self.opening = None
@@ -837,6 +841,11 @@ class AntigravityRuntime:
                 and isinstance(sessions.get("fork"), dict) and "list" in sessions
                 and not self.owner.opted_out() and not self.admission_paused())
 
+    def can_fork_turn(self):
+        # The unversioned fork capability also covers peers which ignore
+        # messageId and silently copy the entire conversation.
+        return self.can_fork() and self.client.version == "1.6.7"
+
     async def _account_sessions(self):
         entries = await self.rows()
         can_fork = self.can_fork()
@@ -852,10 +861,12 @@ class AntigravityRuntime:
                 continue
             ctx = self.machine.sessions.get(sid)
             local = metadata.get(sid, AntigravityMetadata())
+            forkable = sid in persisted and not local.hidden and bool(row.get("cwd"))
             session = SessionInfo(
                 session_id=sid, native_session_id=row["sessionId"], engine=_ENGINE,
                 antigravity_profile_id=self.profile_id if self.owner.labels else None,
-                antigravity_can_fork=True if sid in persisted and not local.hidden and row.get("cwd") else None,
+                antigravity_can_fork=True if forkable else None,
+                antigravity_can_fork_turn=True if forkable and self.can_fork_turn() else None,
                 forked_from_id=local.fork_parent,
                 cwd=text(row.get("cwd"), 4096) or None,
                 summary=local.title or (ctx.sdk.title if ctx else None) or text(row.get("title"), 512) or None,
@@ -1065,7 +1076,8 @@ class AntigravityRuntime:
                     or ctx.sdk.background_processes or ctx.sdk.subagent_steps))):
                 raise AcpError(ERR_BUSY, "请等待 Gemini 会话和排队任务结束后再派生。")
             client = await self.connection()
-            if cmd.last_turn_id is not None or not self.can_fork():
+            point = cmd.last_turn_id
+            if not (self.can_fork_turn() if point else self.can_fork()):
                 raise AcpError("unsupported", "当前 Gemini ACP 不支持此派生操作。")
             entries = await self.rows()
             local = await asyncio.to_thread(self.metadata.get, parent)
@@ -1078,11 +1090,23 @@ class AntigravityRuntime:
             if ctx and (ctx.cwd != cwd or (ctx.sdk.tools and not ctx.sdk.tools.workspace_matches())):
                 raise AcpError("directory", "Gemini 工作目录已变化，请重新打开。")
 
-            identity, fresh, previous = await self.mutation_intent(cmd, "fork", [parent])
+            identity, fresh, previous = await self.mutation_intent(cmd, "fork", [parent, point] if point else [parent])
             if fresh:
+                params = {"sessionId": native, "cwd": cwd, "mcpServers": []}
                 try:
+                    if point:
+                        if not ctx or ctx.sdk.client is not client or not ctx.sdk.accepts_updates:
+                            raise AcpError("fork_point", "请重新打开 Gemini 会话后再派生。")
+                        handle = ctx.sdk
+                        transcript = handle.transcript
+                        if handle.history_params is not None and not handle.fork_replayed:
+                            transcript = await self.load_resumed_history(handle, browse=True)
+                        message = transcript.fork_message(parent, point)
+                        if not message:
+                            raise AcpError("fork_point", "无法确认 Gemini 回复位置，请刷新后重试。")
+                        params["_meta"] = {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message}}}}
                     await self.ensure_capacity()
-                    if client is not self.client or not self.can_fork():
+                    if client is not self.client or not (self.can_fork_turn() if point else self.can_fork()):
                         raise AcpError("unavailable", _DISCONNECTED)
                 except BaseException:
                     await asyncio.to_thread(self.mutations.discard_unsent, identity)
@@ -1090,9 +1114,7 @@ class AntigravityRuntime:
                 # There is no native idempotency key. Once submitted, only
                 # recover a confirmed child; never run session/fork twice.
                 try:
-                    result = await client.call("session/fork", {
-                        "sessionId": native, "cwd": cwd, "mcpServers": [],
-                    })
+                    result = await client.call("session/fork", params)
                 except AcpError as exc:
                     if exc.unknown:
                         raise self.uncertain() from exc
@@ -1118,7 +1140,7 @@ class AntigravityRuntime:
             raise AcpError("fork_open", "Gemini 会话已派生，请刷新侧栏后检查新会话，无需再次派生。") from exc
         return await self.send(SessionForked(
             parent_session_id=parent, session_id=child, cwd=child_ctx.cwd,
-            target="same_cwd", request_id=cmd.request_id, to=cmd.client_id))
+            target="same_cwd", last_turn_id=point, request_id=cmd.request_id, to=cmd.client_id))
 
     async def handle_new_session(self, cmd):
         if cmd.prompt is not None or cmd.images or cmd.files:
@@ -2059,6 +2081,8 @@ class AntigravityRuntime:
             frames = handle.transcript.complete(
                 subtype, duration_ms=int((time.monotonic() - turn.started) * 1000), is_error=failed,
                 keep_background=handle.connected)
+            if frames and self.can_fork_turn():
+                frames[-1].result.antigravity_fork_point = handle.transcript.fork_point(ctx.key, frames[-1].turn_id)
             if len(handle.transcript.background) != active_tasks:
                 await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
             for frame in frames:
@@ -2253,9 +2277,17 @@ class AntigravityRuntime:
             events, include_live_detail=True,
             preserve_steered_tools=True, preserve_block_order=True,
         )) if cmd.detail == "summary" else []
+        can_fork_turn = self.can_fork_turn()
         for row in turns:
-            row.pop("forkPointId", None)
+            turn_id = row.pop("forkPointId", None)
+            if can_fork_turn and (point := handle.transcript.fork_point(cmd.session_id, turn_id)):
+                row["forkPointId"] = point
             row.pop("checkpointId", None)
+        if cmd.detail == "full" and can_fork_turn:
+            for i, event in enumerate(events):
+                if (event["type"] == "turn_end"
+                        and (point := handle.transcript.fork_point(cmd.session_id, event["turn_id"]))):
+                    events[i] = {**event, "result": {**event["result"], "antigravity_fork_point": point}}
         if cmd.before is None:
             self.owner.history_build_seq += 1
         result = History(
