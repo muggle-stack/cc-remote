@@ -2,6 +2,12 @@
 
 [中文](CHANGELOG_zh.md)
 
+## Unreleased
+
+- Use DSH 0.4 alongside supported 0.2 and 0.3 installations. Choose the correct workspace when directories overlap and jump to matching search results.
+
+Wire protocol v109 adds DSH workspace and search selectors. Update Relay and Web together, then upgrade the Wrapper to use these selectors.
+
 ## v6.0.26
 
 - Open up to eight side chats per parent session and manage hidden tabs. Edit a draft during voice input and jump between questions without losing your place.
