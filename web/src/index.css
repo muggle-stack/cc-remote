@@ -1738,8 +1738,9 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .sendbtn:disabled{ background:var(--border-strong); color:var(--faint); cursor:default; }
 .sendbtn svg{ width:19px; height:19px; }
 .sendbtn.interrupt{ background:var(--danger); color:var(--on-danger,#fff); }
-.sendbtn.voice-input{ background:var(--accent-weak); color:var(--accent-ink); touch-action:none;
-  user-select:none; -webkit-touch-callout:none; }
+.sendbtn.voice-input{ background:var(--accent-weak); color:var(--accent-ink); }
+.sendbtn.voice-input,.sendbtn[aria-description],.btw-send[aria-description]{
+  touch-action:none; user-select:none; -webkit-touch-callout:none; }
 .sendbtn.voice-input-held{ transform:scale(1.2); background:var(--danger); color:var(--on-danger,#fff); }
 .sendbtn.voice-input[aria-busy="true"]{ opacity:.65; }
 .voice-input-status{ pointer-events:none; }
