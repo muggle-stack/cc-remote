@@ -188,6 +188,7 @@ from cc_remote.protocol import (
     ERR_QUEUE_FULL,
 )
 from cc_remote.wrapper.ringbuffer import RingBuffer
+from cc_remote.wrapper.antigravity_client import AcpError
 from cc_remote.wrapper.antigravity_runtime import AntigravityRuntime
 from cc_remote.wrapper.dsh_runtime import DshRuntime
 from cc_remote.wrapper.dsh_management import interactive as dsh_interactive
@@ -13027,6 +13028,15 @@ class WrapperMachine:
             and response.target == target
         ), None)
         child = getattr(cached, "session_id", None)
+        if target == "same_cwd" and requested_parent.startswith("agy@"):
+            if child:
+                try:
+                    account = self._antigravity.account(requested_parent)
+                    if child in account.deleted_sessions or self._antigravity.account(child) is not account:
+                        return {"status": "deleted"}
+                except AcpError:
+                    return {"status": "deleted"}
+            return None
         journals = (
             (self._codex_forks,)
             if target == "worktree"

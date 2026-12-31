@@ -16,7 +16,7 @@ export interface PendingWorktreeFork {
 }
 
 export interface PendingSessionFork extends PendingWorktreeFork {
-  forkPointId: string;
+  forkPointId?: string;
   engine: Engine;
 }
 
@@ -36,6 +36,7 @@ export interface ForkFocusLease {
   gitBranch?: string | null;
   claudeProfileId?: string | null;
   codexProfileId?: string | null;
+  antigravityProfileId?: string | null;
   refreshAt: number;
 }
 
@@ -63,6 +64,8 @@ export function forkFocusLeaseSession(
     forked_from_id: lease.parentSessionId,
     ...(lease.claudeProfileId
       ? { claude_profile_id: lease.claudeProfileId } : {}),
+    ...(lease.antigravityProfileId
+      ? { antigravity_profile_id: lease.antigravityProfileId } : {}),
     ...(lease.codexProfileId
       ? { codex_profile_id: lease.codexProfileId } : {}),
     state: "idle",
@@ -184,7 +187,8 @@ export function canForkTurn<T extends { done: boolean; forkPointId?: string; for
   engine: Engine,
   turn: T,
 ): turn is T & { done: true; forkPointId: string } {
-  return (engine === "claude" || engine === "codex" || engine === "dsh" || engine === "antigravity")
+  return (engine === "claude" || engine === "codex" || engine === "dsh"
+      || (engine === "antigravity" && /^agy-point-[0-9a-f]{32}$/.test(turn.forkPointId ?? "")))
     && turn.done && !!turn.forkPointId && turn.forkAvailable !== false;
 }
 

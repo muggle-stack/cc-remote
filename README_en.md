@@ -110,7 +110,7 @@ and extensions still depend on the native installation on the selected device.
 | Goal | Completion condition, check count, latest feedback, token usage and elapsed time | Objective, optional token budget, pause/resume, complete and clear | Objective, round limit, pause/resume, complete and clear | Native `/goal` and goal panel |
 | `/btw` side conversation | Supported | Supported | Requires 0.3.0-rc.4 or 0.4.0-rc.2 with the active side chat plugin | — |
 | Archive and delete | Archive, restore, delete | Archive, restore, delete | Archive and restore; no deletion | Hide and restore visibility. Deletion requires agy ≥ 1.5.19 |
-| Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree | — |
+| Fork sessions | Supported | Supported, including a separate worktree | Persistent native fork; no worktree | Whole conversation, or through a selected reply with agy 1.6.7 |
 | File changes | Project Git diff and per-turn records | Project Git diff and per-turn records | Project Git diff and native per-turn snapshots; released, unsaved snapshots cannot be recovered | Project Git diff and tool diffs exposed by ACP |
 | Engine-specific tools | Hook management, native questions and tool approvals | Review, idle-session directory migration, status and account limits | Subagents, jobs, workflows, trajectory, terminals and schedules | Native questions and approvals, background tasks, context and account usage |
 | Extensions | Skills, plugins, MCP, Hooks and supported management | Skills, plugins, Apps, MCP; read-only Hooks | Skills, MCP, local plugins, bundles and the optional native marketplace | Browse Skills, plugins, MCP servers and Hooks. Optional macOS tools below |

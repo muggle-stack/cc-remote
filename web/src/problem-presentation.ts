@@ -38,6 +38,9 @@ const GEMINI_PROBLEMS: Readonly<Record<string, string>> = {
   gemini_option: "所选 Gemini 设置未生效，请刷新会话查看当前值。",
   gemini_cancel_pending: "已请求停止，正在等待 Gemini 确认当前回合结束。",
   gemini_session: "找不到此 Gemini 会话，请刷新会话列表。",
+  gemini_fork_point: "无法确认 Gemini 的派生位置，请重新打开会话后再试。",
+  gemini_fork_open: "Gemini 会话已派生，请刷新侧栏后检查新会话，无需再次派生。",
+  gemini_fork_upgrade: "请更新设备上的 Wrapper 和 Gemini 服务后再派生会话。",
   gemini_unsupported: "当前 Gemini ACP 不支持此操作。",
 };
 

@@ -96,6 +96,11 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
+  makeForkSessionCommand("agy@backup@parent", undefined, "copy", 123),
+  { v: PROTOCOL_VERSION, type: "fork_session", session_id: "agy@backup@parent", request_id: "copy", ts: 123 },
+);
+
+assert.deepEqual(
   makeForkSessionWorktreeCommand("codex-parent", "fix-login", "request-1", 123),
   {
     v: PROTOCOL_VERSION,
@@ -172,6 +177,12 @@ assert.deepEqual(
   },
   "a transient empty catalog keeps the exact fork child visible",
 );
+const geminiFocus = forkFocusLeaseSession({
+  ...focusLease, parentSessionId: "agy@backup@parent", childSessionId: "agy@backup@child",
+  engine: "antigravity", antigravityProfileId: "backup", codexProfileId: null, gitBranch: null,
+}, [], "machine-1", "antigravity", "code");
+assert.equal(geminiFocus?.antigravity_profile_id, "backup");
+assert.equal(geminiFocus?.forked_from_id, "agy@backup@parent");
 const claudeFocusLease = {
   ...focusLease,
   parentSessionId: "company@claude-parent",
@@ -277,6 +288,9 @@ assert.equal(canForkTurn(
   "claude", { done: true, forkPointId: "assistant-uuid" }), true);
 assert.equal(canForkTurn(
   "claude", { done: true }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "step-3" }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "agy-local-turn-1" }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "agy-point-" + "a".repeat(32) }), true);
 assert.equal(isTerminalWorktreeForkError("wrapper_offline"), false);
 assert.equal(isTerminalWorktreeForkError("fork_reconciling"), false);
 assert.equal(isTerminalWorktreeForkError("internal"), true);

@@ -191,6 +191,10 @@ class ScriptedAcp:
             return self.options(sid)
         if method == "session/list":
             return {"sessions": list(self.rows.values())}
+        if method == "session/fork":
+            self.controls[_KEEP_NATIVE_ID] = dict(self.controls["neon"])
+            add_saved_conversation(self, _KEEP_NATIVE_ID)
+            return self.options(_KEEP_NATIVE_ID)
         assert method == "session/close"
         return {}
 
@@ -515,6 +519,269 @@ def delete_command(sid=f"agy@{_DELETE_NATIVE_ID}", **fields):
                          cmd_id="delete-one", **fields)
 
 
+def fork_command(sid=f"agy@{_DELETE_NATIVE_ID}", request="fork"):
+    return protocol.ForkSession(session_id=sid, request_id=request, cmd_id="copy", client_id="browser")
+
+
+def test_whole_fork_is_exclusive_to_gemini():
+    cmd = fork_command()
+    assert "last_turn_id" not in json.loads(serialize(cmd))
+    assert deserialize(serialize(cmd)) == cmd
+    for parent in ("claude", "dsh@root", "codex@root"):
+        with pytest.raises(ValueError):
+            fork_command(parent)
+    with pytest.raises(ValueError):
+        protocol.ForkSession(session_id="agy@parent", request_id="f", last_turn_id="step-1")
+
+
+def test_gemini_fork_points_follow_only_the_final_native_reply():
+    transcript = antigravity_stream.AntigravityTranscript("native")
+    sid = "agy@native"
+
+    def response(step, value):
+        transcript.load_update({"sessionUpdate": "agent_message_chunk", "messageId": step,
+                                "content": {"type": "text", "text": value}})
+
+    def begin():
+        transcript.load_update({"sessionUpdate": "user_message_chunk", "content": {"text": "same"}})
+        return transcript.turn_id
+
+    first = begin()
+    response("step-1", "prelude")
+    transcript.load_update({"sessionUpdate": "tool_call", "toolCallId": "read", "status": "completed"})
+    response("step-3", "\n\nans")
+    response("step-3", "wer")
+    second = begin()
+    response("step-5", "answer")
+    transcript.complete(replay=True)
+    for turn, mid in ((first, "step-3"), (second, "step-5")):
+        token = transcript.fork_point(sid, turn)
+        assert token and transcript.fork_message(sid, token) == mid
+        assert transcript.fork_message("agy@backup@native", token) is None
+        assert transcript.fork_message("agy@another", token) is None
+    for mid, subtype in (("step-7", "interrupted"), ("step-9", "steered"), ("step-11", "error"),
+                         (None, "success"), ("step-1x", "success")):
+        turn = begin()
+        response(mid, "answer")
+        transcript.complete(subtype, replay=True)
+        assert transcript.fork_point(sid, turn) is None
+    turn = begin()
+    response("step-13", "tool preamble")
+    transcript.load_update({"sessionUpdate": "tool_call", "toolCallId": "pending"})
+    transcript.complete(replay=True)
+    assert transcript.fork_point(sid, turn) is None
+
+
+def test_gemini_fork_references_keep_the_full_reply_and_reject_duplicate_steps():
+    sid = "agy@native"
+
+    def replay(*answers):
+        transcript = antigravity_stream.AntigravityTranscript("native")
+        for answer in answers:
+            transcript.load_update({"sessionUpdate": "user_message_chunk", "content": {"text": "same"}})
+            for part in (answer[:3100], answer[3100:]):
+                transcript.load_update({"sessionUpdate": "agent_message_chunk", "messageId": "step-3",
+                                        "content": {"type": "text", "text": part}})
+        transcript.complete(replay=True)
+        return transcript, transcript.fork_point(sid, next(iter(transcript.groups)))
+
+    full = "A" * 5000
+    clipped = "A" * 2048 + "\n<truncated 904 bytes>\n" + "A" * 2048
+    transcript, live = replay(full)
+    _, cold = replay(clipped)
+    assert live and cold and live != cold
+    assert transcript.fork_message(sid, live) == transcript.fork_message(sid, cold) == "step-3"
+    assert transcript.fork_message("agy@backup@native", cold) is None
+    changed, _ = replay(full[:2200] + "B" + full[2201:])
+    assert changed.fork_message(sid, live) is None
+    duplicate, _ = replay(full, "another")
+    assert duplicate.fork_message(sid, cold) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved,reply,allowed", [
+    ("saved answer", "saved answer", True),
+    ("saved answer", "changed", False),
+    ("saved answer", None, False),
+    pytest.param("中" * 682 + "\n<truncated 9 bytes>\n" + "文" * 682,
+                 "中" * 682 + "长回复" + "文" * 682, True, id="utf8-split"),
+    pytest.param("中" * 682 + "\n<truncated 8 bytes>\n" + "文" * 682,
+                 "中" * 682 + "长回复" + "文" * 682, False, id="wrong-byte-count"),
+    pytest.param(" " + "a" * 2047 + "\n<truncated 1 bytes>\n" + "b" * 2047 + " ",
+                 " " + "a" * 2047 + "X" + "b" * 2047 + " ", True, id="trim-after-cut"),
+    pytest.param("a" * 2048 + "\n<truncated 1 bytes>\n" + "b" * 2048,
+                 "a" * 2048 + "X" + "b" * 2047 + "c", False, id="changed-suffix"),
+    pytest.param("a" * 2048 + "\n<truncated 0 bytes>\n" + "b" * 2048,
+                 "a" * 2048 + "b" * 2048, False, id="no-clipping-at-limit"),
+])
+async def test_gemini_turn_fork_verifies_cold_projection_against_acp_before_mutation(wire, saved, reply, allowed):
+    machine, _, runtime, client = wire
+    client.capabilities["sessionCapabilities"].update(fork={}, resume={})
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.controls[_DELETE_NATIVE_ID] = dict(client.controls["neon"])
+    write_native_history(client, _DELETE_NATIVE_ID,
+                         {"type": "USER_INPUT", "content": "saved question"},
+                         {"type": "PLANNER_RESPONSE", "step_index": 3, "source": "MODEL",
+                          "status": "DONE", "content": saved})
+    await machine._handle(protocol.SwitchSession(session_id=sid, client_id="browser"))
+    handle = machine.sessions[sid].sdk
+    get = protocol.GetHistory(session_id=sid, detail="summary")
+    assert not (await runtime.list_sessions())[0].antigravity_can_fork_turn
+    assert not (await machine._handle(get)).turns[0].forkPointId
+    client.version = "1.6.7"
+    assert (await runtime.list_sessions())[0].antigravity_can_fork_turn
+    point = (await machine._handle(get)).turns[0].forkPointId
+    assert point and point.startswith("agy-point-")
+    cmd = protocol.ForkSession(session_id=sid, request_id="copy-step", last_turn_id=point, client_id="browser")
+    assert deserialize(serialize(cmd)) == cmd
+    original = client.update
+
+    async def update(native, kind, **kwargs):
+        if kind == "agent_message_chunk" and reply:
+            kwargs.update(messageId="step-3", content={"type": "text", "text": reply})
+        await original(native, kind, **kwargs)
+
+    client.update = update
+    result = await machine._handle(cmd)
+    assert handle.history_params and not handle.tools.listeners
+    assert [args["mcpServers"] for method, args in client.calls if method == "session/load"
+            and args["sessionId"] == _DELETE_NATIVE_ID] == [[]]
+    if allowed:
+        assert result.type == "session_forked" and result.last_turn_id == point
+        assert (await machine._handle(cmd)).session_id == result.session_id
+        assert [args["_meta"] for method, args in client.calls if method == "session/fork"] == [
+            {"jetbrains": {"air": {"fork": {"version": 1, "messageId": "step-3"}}}}]
+    else:
+        assert result.code == "gemini_fork_point"
+        assert not any(method == "session/fork" for method, _ in client.calls)
+    client.version = "1.5.25"
+    rejected = await machine._handle(cmd.model_copy(update={"request_id": "legacy"}))
+    assert rejected.code == "gemini_unsupported"
+
+
+@pytest.mark.asyncio
+async def test_whole_fork_follows_attached_wrapper_opt_out_for_every_profile(wire, tmp_path, monkeypatch):
+    worker, _, _, _ = wire
+    _gateway_registry(worker, tmp_path, monkeypatch)
+    runtime = _profile_runtime(worker)
+    service = GeminiService(worker, ServiceTransport())
+    try:
+        for account in runtime.accounts.values():
+            client = account.client = ScriptedAcp(account, tmp_path)
+            client.capabilities["sessionCapabilities"]["fork"] = {}
+            add_saved_conversation(client, _DELETE_NATIVE_ID)
+        # The long-lived service process stays enabled while a new Wrapper
+        # supplies its own environment at attach time.
+        for enabled in (True, False, True):
+            service.environment = {"CC_REMOTE_ANTIGRAVITY": "1" if enabled else "0"}
+            sessions = await runtime.list_sessions()
+            assert {s.antigravity_profile_id: s.antigravity_can_fork for s in sessions} == {
+                "default": True if enabled else None, "backup": True if enabled else None,
+            }
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_whole_fork_keeps_account_and_replays_database_only_child(wire, tmp_path, monkeypatch):
+    machine, _, _, _ = wire
+    _gateway_registry(machine, tmp_path, monkeypatch)
+    runtime = _profile_runtime(machine)
+    backup = runtime.account(requested="backup")
+    try:
+        default = runtime.client = ScriptedAcp(runtime, tmp_path)
+        client = backup.client = ScriptedAcp(backup, tmp_path)
+        client.launch = backup.launch()
+        client.capabilities["sessionCapabilities"].update(fork={}, resume={})
+        for peer in (default, client):
+            add_saved_conversation(peer, _DELETE_NATIVE_ID)
+        add_saved_conversation(default, _KEEP_NATIVE_ID)
+        original = "agy@backup@" + _DELETE_NATIVE_ID
+        copied = "agy@backup@" + _KEEP_NATIVE_ID
+        listing = await runtime.list_sessions()
+        assert [row.session_id for row in listing if row.antigravity_can_fork] == [original]
+        default.calls.clear()
+        cmd = fork_command(original)
+        result = await machine._handle(cmd)
+        assert (result.type, result.target, result.session_id) == ("session_forked", "same_cwd", copied)
+        assert (result.parent_session_id, result.request_id, result.to) == (original, "fork", "browser")
+        assert result.cwd == str(tmp_path) and result.last_turn_id is None
+        assert not default.calls
+        assert [(method, args["sessionId"]) for method, args in client.calls if method in {
+            "session/fork", "session/load", "session/resume"}] == [
+                ("session/fork", _DELETE_NATIVE_ID), ("session/load", _KEEP_NATIVE_ID)]
+        assert all(not args.get("mcpServers") for _, args in client.calls)
+        assert (await machine._handle(cmd)).session_id == copied
+        ctx = machine.sessions.pop(copied)
+        await ctx.sdk.disconnect()
+        assert backup.metadata.get(copied).fork_parent == original
+        await machine._handle(SwitchSession(session_id=copied))
+        history = await machine._handle(GetHistory(session_id=copied, detail="summary"))
+        assert history.turns[0].prompt == "saved question"
+        await machine._handle(delete_command(copied))
+        assert not backup.metadata.get(copied).fork_parent
+        assert (await machine._handle(cmd)).code == "gemini_session"
+        assert sum(method == "session/fork" for method, _ in client.calls) == 1
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_whole_fork_retry_after_wrong_child_directory_never_copies_twice(wire):
+    machine, _, _, client = wire
+    add_saved_conversation(client, _DELETE_NATIVE_ID)
+    client.capabilities["sessionCapabilities"].update(fork={})
+    call = client.call
+
+    async def different_cwd(method, args, **kwargs):
+        result = await call(method, args, **kwargs)
+        if method == "session/fork":
+            client.rows[_KEEP_NATIVE_ID]["cwd"] = str(Path(client.cwd) / "elsewhere")
+        return result
+
+    client.call = different_cwd
+    result = await machine._handle(fork_command())
+    assert result.code == "gemini_fork_open" and result.request_id == "fork"
+    assert not any(method == "session/load" for method, _ in client.calls)
+    client.rows[_KEEP_NATIVE_ID]["cwd"] = client.cwd
+    assert (await machine._handle(fork_command())).session_id == f"agy@{_KEEP_NATIVE_ID}"
+    assert sum(method == "session/fork" for method, _ in client.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unsupported", "hidden", "busy", "untrusted", "unknown", "same_id"])
+async def test_whole_fork_never_repeats_uncertain_writes_or_closes_parent(wire, reason):
+    machine, _, runtime, client = wire
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    if reason != "unsupported":
+        client.capabilities["sessionCapabilities"]["fork"] = {}
+    if reason == "hidden":
+        runtime.metadata.set_hidden(sid, True)
+    if reason == "busy":
+        ctx = runtime.add_context(antigravity_runtime.AntigravityHandle(client, _DELETE_NATIVE_ID), client.cwd)
+        ctx.state = "running"
+    if reason == "untrusted":
+        machine.cfg.antigravity_trusted_workspaces = "[]"
+    original = client.call
+
+    async def call(method, args, **kwargs):
+        if method == "session/fork":
+            client.calls.append((method, args))
+            if reason == "unknown":
+                raise AcpError("timeout", "lost reply", unknown=True)
+            return {"sessionId": _DELETE_NATIVE_ID}
+        return await original(method, args, **kwargs)
+
+    client.call = call
+    for _ in range(2):
+        reply = await machine._handle(fork_command())
+        assert reply.type == "error" and reply.request_id == "fork"
+        if reason in ("same_id", "unknown"):
+            assert reply.code == "gemini_outcome_unknown"
+    assert [kind for kind, _ in client.calls if kind != "session/list"] == (
+        ["session/fork"] if reason in ("unknown", "same_id") else [])
+
+
 @pytest.mark.asyncio
 async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wire, monkeypatch):
     machine, transport, runtime, client = wire
@@ -573,6 +840,37 @@ async def test_delete_gemini_releases_only_target_and_filters_stale_acp_list(wir
                for frame in transport.sent)
     reopened = await machine._handle(SwitchSession(session_id=sid, engine="antigravity"))
     assert reopened.type == "error" and not any(method == "session/load" for method, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_managed_whole_fork_deduplicates_and_does_not_replay_deleted_child(managed_gemini):
+    wrapper, transport, worker, _, client = managed_gemini
+    trust_workspaces(wrapper, Path(client.cwd))
+    client.capabilities["sessionCapabilities"]["fork"] = {}
+    sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
+    child = "agy@" + _KEEP_NATIVE_ID
+    cmd = fork_command(sid)
+    await wrapper._process_command(cmd)
+    assert child in worker.sessions and child not in wrapper.sessions
+    await wrapper._process_command(cmd)
+    assert [m.session_id for m in transport.sent if m.type == "session_forked"] == [child, child]
+    await wrapper._process_command(delete_command(child))
+    assert child not in worker.sessions
+    transport.sent.clear()
+    await wrapper._process_command(cmd)
+    assert not any(m.type == "session_forked" for m in transport.sent)
+    assert any(m.type == "command_ack" and m.cmd_id == "copy" for m in transport.sent)
+    assert sum(m == "session/fork" for m, _ in client.calls) == 1
+    assert wrapper._gemini_controller.turn_fork_supported
+    wrapper._gemini_controller.turn_fork_supported = False
+    await wrapper._process_command(protocol.ForkSession(session_id=sid, request_id="point", cmd_id="point",
+                                                       client_id="browser", last_turn_id="agy-point-" + "f" * 32))
+    assert any(m.type == "error" and m.code == "gemini_fork_upgrade" and m.request_id == "point"
+               for m in transport.sent)
+    wrapper._gemini_controller.fork_supported = False
+    await wrapper._process_command(fork_command(sid, "new").model_copy(update={"cmd_id": "new"}))
+    assert any(m.type == "error" and m.code == "gemini_fork_upgrade" and m.request_id == "new"
+               for m in transport.sent)
 
 
 @pytest.mark.asyncio

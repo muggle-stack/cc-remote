@@ -173,7 +173,7 @@ export interface ForkSession extends Base {
   type: "fork_session";
   session_id: string;
   request_id: string;
-  last_turn_id: string;
+  last_turn_id?: string;
 }
 export interface ForkSessionWorktree extends Base {
   type: "fork_session_worktree";
@@ -312,7 +312,7 @@ export interface TurnFileChangesPage extends Base { type: "turn_file_changes_pag
 export interface GetTurnFileChanges extends Base { type: "get_turn_file_changes"; sid: string; engine: Engine; turn_id: string; revision: string; offset?: number; limit?: number }
 export type TurnContinuation = "subagent";
 export interface TurnBinding extends Base { type: "turn_binding"; msg_id: string; turn_id: string; autonomous?: boolean; continuation?: TurnContinuation | null }
-export interface TurnResult { subtype: string; dsh_turn?: number; duration_ms: number; is_error: boolean; total_cost_usd?: number | null; num_turns?: number | null; background_tool_ids?: string[] | null }
+export interface TurnResult { subtype: string; antigravity_fork_point?: string; dsh_turn?: number; duration_ms: number; is_error: boolean; total_cost_usd?: number | null; num_turns?: number | null; background_tool_ids?: string[] | null }
 export interface TurnNotificationContext { engine: Engine; space: Space; display_name?: string | null; parent_session_id?: string | null }
 export interface TurnEnd extends Base { type: "turn_end"; result: TurnResult; turn_id?: string | null; checkpoint_id?: string | null; notification_context?: TurnNotificationContext | null }
 export interface ErrorMsg extends Base {
@@ -359,6 +359,8 @@ export interface SessionInfo {
   work_id?: string | null;
   native_session_id?: string | null;
   antigravity_profile_id?: string | null;
+  antigravity_can_fork?: boolean;
+  antigravity_can_fork_turn?: boolean;
   claude_profile_id?: string | null;
   claude_profile_label?: string | null;
   codex_profile_id?: string | null;
@@ -1039,18 +1041,18 @@ export function normalizeDiffTheme(value: string | null): DiffTheme {
   return value === "dark" ? "dark" : "light";
 }
 
-/** Build the correlated message-level fork command for either engine.
+/** Omit the fork point only for a whole Gemini session.
  * `last_turn_id` is the protocol-v5 legacy wire name; for Claude its value is
  * the selected reply's transcript UUID rather than a Codex turn id. */
 export function makeForkSessionCommand(
-  sessionId: string, forkPointId: string, requestId: string, ts: number,
+  sessionId: string, forkPointId: string | undefined, requestId: string, ts: number,
 ): ForkSession {
   return {
     v: PROTOCOL_VERSION,
     type: "fork_session",
     session_id: sessionId,
     request_id: requestId,
-    last_turn_id: forkPointId,
+    ...(forkPointId === undefined ? {} : { last_turn_id: forkPointId }),
     ts,
   };
 }

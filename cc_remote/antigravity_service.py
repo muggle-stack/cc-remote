@@ -228,7 +228,8 @@ class GeminiService:
             self.transport.writer = writer
             self.view_epoch = None
             self.machine._antigravity_idle.last_sample = None
-            await self.transport.write(writer, {"attached": True, "idle_sample": _IDLE_SAMPLE})
+            await self.transport.write(writer, {"attached": True, "idle_sample": _IDLE_SAMPLE,
+                                                "whole_fork": True, "turn_fork": True})
         return True
 
     async def connection(self, reader, writer):
@@ -407,6 +408,8 @@ class GeminiController:
         self.pending = {}
         self._login_guards: dict[tuple[str | None, str | None], ExitStack] = {}
         self.idle_supported = False
+        self.fork_supported = False
+        self.turn_fork_supported = False
         self.views = {}
         self.view_revision = 0
         self.reset_views()
@@ -504,6 +507,8 @@ class GeminiController:
                     await writer.wait_closed()
                     await asyncio.sleep(0.1)
             self.idle_supported = reply.get("idle_sample") == _IDLE_SAMPLE
+            self.fork_supported = reply.get("whole_fork") is True
+            self.turn_fork_supported = reply.get("turn_fork") is True
             self.writer = writer
             self.reader_task = asyncio.create_task(self._read(reader, writer))
         except _DISCONNECT:
@@ -580,6 +585,11 @@ class GeminiController:
                     await self._connect()
                 elif not self.writer or self.writer.is_closing() or not self.idle_supported:
                     raise AcpError("service", "Gemini 空闲观察暂不可用。")
+                command = fields.get("command", {})
+                if command.get("type") == "fork_session" and (
+                        not self.fork_supported or
+                        (command.get("last_turn_id") is not None and not self.turn_fork_supported)):
+                    raise AcpError("fork_upgrade", "请先升级这台设备的 Gemini 服务，再派生会话。")
                 writer = self.writer
                 self.pending[key] = future
                 async with asyncio.timeout(0.1 if passive else 5):

@@ -17,6 +17,7 @@ class AntigravityMetadata:
     pinned: bool = False
     hidden: bool = False
     title: str | None = None
+    fork_parent: str | None = None
 
 
 class AntigravityMetadataStore:
@@ -39,6 +40,7 @@ class AntigravityMetadataStore:
                     hidden INTEGER NOT NULL DEFAULT 0, title TEXT
                 )""")
                 db.execute("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)")
+                db.execute("CREATE TABLE IF NOT EXISTS forks (sid TEXT PRIMARY KEY, parent TEXT NOT NULL)")
                 migrated = db.execute("SELECT 1 FROM migrations WHERE name='wrapper'").fetchone()
                 if not migrated:
                     db.execute("BEGIN IMMEDIATE")
@@ -64,16 +66,26 @@ class AntigravityMetadataStore:
 
     def all(self) -> dict[str, AntigravityMetadata]:
         with self.connection() as db:
-            return {sid: AntigravityMetadata(bool(pinned), bool(hidden), title)
-                    for sid, pinned, hidden, title in db.execute("SELECT sid, pinned, hidden, title FROM sessions")}
+            return {sid: AntigravityMetadata(bool(pinned), bool(hidden), title, parent)
+                    for sid, pinned, hidden, title, parent in db.execute(
+                        "SELECT sid, pinned, hidden, title, parent FROM sessions LEFT JOIN forks USING(sid)")}
 
     def get(self, sid: str) -> AntigravityMetadata:
         with self.connection() as db:
-            row = db.execute("SELECT pinned, hidden, title FROM sessions WHERE sid=?", (sid,)).fetchone()
-        return AntigravityMetadata(bool(row[0]), bool(row[1]), row[2]) if row else AntigravityMetadata()
+            row = db.execute("SELECT pinned, hidden, title, parent FROM sessions LEFT JOIN forks USING(sid) "
+                             "WHERE sid=?", (sid,)).fetchone()
+        return AntigravityMetadata(bool(row[0]), bool(row[1]), row[2], row[3]) if row else AntigravityMetadata()
+
+    def remember_fork(self, sid: str, parent: str) -> None:
+        with self.connection() as db:
+            db.execute("INSERT OR IGNORE INTO sessions (sid) VALUES (?)", (sid,))
+            db.execute("INSERT OR IGNORE INTO forks (sid, parent) VALUES (?, ?)", (sid, parent))
+            if db.execute("SELECT parent FROM forks WHERE sid=?", (sid,)).fetchone()[0] != parent:
+                raise ValueError("Gemini fork parent mismatch")
 
     def delete(self, sid: str) -> None:
         with self.connection() as db:
+            db.execute("DELETE FROM forks WHERE sid=?", (sid,))
             db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
 
     def set_pinned(self, sid: str, pinned: bool) -> None:

@@ -25,7 +25,7 @@ from cc_remote.protocol import (
     AskQuestion, BackgroundProcessItem, ContextReport, Effort,
     EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm,
     ProcessEvent, ProcessStatus, Query, SessionActivity,
-    SessionFocus, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
+    SessionFocus, SessionForked, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
     TurnBinding, TurnDetail, TurnNavigation, TurnSteered, TurnUsage, UserMsg, antigravity_catalog_error,
 )
 from cc_remote.session_messages import reference
@@ -75,7 +75,7 @@ _FOLLOWUP_NOTICE_AFTER = 15.0
 _FOLLOWUP_STOP_SETTLE = .2
 _SUBAGENT_REFRESH_INTERVAL = 1.5
 _SUBAGENT_DISPATCH_TIMEOUT = 30
-_NEW_WORK = frozenset({"new_session", "query", "steer", "get_models", "antigravity_auth"})
+_NEW_WORK = frozenset({"new_session", "fork_session", "query", "steer", "get_models", "antigravity_auth"})
 _COMMON = frozenset({
     "get_turn_navigation",
     "hello", "ping", "list_dir", "answer_question",
@@ -181,6 +181,7 @@ class AntigravityHandle:
     saved_controls: dict[str, str] = field(default_factory=dict)
     unrestored_controls: dict[str, str] = field(default_factory=dict)
     history_params: dict | None = None
+    fork_replayed: bool = False
 
     def __post_init__(self):
         self.input_ready.set()
@@ -658,16 +659,21 @@ class AntigravityRuntime:
                 tools = AntigravityTools(self, cwd)
             params = {"cwd": cwd}
             method = "session/new"
+            fork = False
             if sid:
                 if not client.capabilities.get("loadSession"):
                     raise AcpError("version", "本机 agy 缺少 ACP 历史加载支持。")
                 params["sessionId"] = handle.native_id
-                method = ("session/resume" if interactive and
+                # agy can persist a fork in its database without ever creating
+                # a standalone transcript. Explicit opens need ACP replay even
+                # on a peer with resume. Keep tools cold until the first input.
+                fork = (await asyncio.to_thread(self.metadata.get, sid)).fork_parent is not None
+                method = ("session/resume" if interactive and not fork and
                           "resume" in (client.capabilities.get("sessionCapabilities") or {})
                           else "session/load")
             # Browsing only needs native controls. agy eagerly spawns every
             # advertised MCP, so mount them once, on the first prompt's load.
-            tool_params = await self._tool_params(client, tools, browse=method == "session/resume")
+            tool_params = await self._tool_params(client, tools, browse=fork or method == "session/resume")
             result = await client.call(method, {**params, **tool_params})
             native_id = result.get("sessionId", handle.native_id)
             if self.wire_id(native_id) is None or (handle.native_id and handle.native_id != native_id):
@@ -677,7 +683,8 @@ class AntigravityRuntime:
             handle = self.opening = self.early_controls.get(native_id, handle)
             handle.native_id = handle.transcript.native_id = native_id
             handle.tools = tools
-            if method == "session/resume":
+            handle.fork_replayed = fork
+            if method == "session/resume" or (fork and interactive):
                 handle.history_params = params
             identified = True
             await self.finish_history_replay(handle)
@@ -709,11 +716,11 @@ class AntigravityRuntime:
             times = await asyncio.to_thread(read_native_turn_times, Path(home), handle.native_id)
             apply_native_turn_times(transcript, times)
 
-    async def load_resumed_history(self, handle):
-        """Hydrate ACP's live transcript under setup_lock before sending input."""
+    async def load_resumed_history(self, handle, *, browse=False):
+        """Under setup_lock, stage ACP replay without mounting tools for a read-only check."""
         params = handle.history_params
         if params is None:
-            return
+            return handle.transcript
         params = {**params, "cwd": self.trusted_workspace(params["cwd"])}
         tools = handle.tools
         if not tools or not tools.workspace_matches():
@@ -721,24 +728,28 @@ class AntigravityRuntime:
         staged = self.opening = AntigravityHandle(handle.client, handle.native_id)
         staged.transcript.native_id = handle.native_id
         try:
-            params.update(await self._tool_params(handle.client, tools))
+            params.update(await self._tool_params(handle.client, tools, browse=browse))
             result = await handle.client.call("session/load", params)
             if result.get("sessionId", handle.native_id) != handle.native_id:
                 raise AcpError("identity", "本机 agy 返回了不匹配的会话标识。")
             await self.finish_history_replay(staged)
+            if browse:
+                return staged.transcript
             handle.transcript = staged.transcript
             handle.usage = staged.usage or handle.usage
             handle.history_params = None
+            return handle.transcript
         except BaseException:
             # A failed or cancelled load may still start children, even if
             # none have connected yet. Revoke this mount. The next context()
             # will resume cleanly before admitting a prompt.
-            await tools.close()
+            if not browse:
+                await tools.close()
             raise
         finally:
             self.opening = None
 
-    async def context(self, sid):
+    async def context(self, sid, *, expected_cwd=None):
         if sid is None:
             focused = self.machine._focused_ctx()
             if focused is None or focused.engine != _ENGINE:
@@ -746,9 +757,15 @@ class AntigravityRuntime:
             sid = focused.key
         account = self.account(sid)
         if account is not self:
-            return await account.context(sid)
+            return await account.context(sid, expected_cwd=expected_cwd)
+
+        def check_directory(cwd):
+            if expected_cwd is not None and cwd != expected_cwd:
+                raise AcpError("directory", "Gemini 派生会话的工作目录不匹配。")
+
         ctx = self.machine.sessions.get(sid)
         if self.reusable(ctx):
+            check_directory(ctx.cwd)
             self.trusted_workspace(ctx.cwd)
             if ctx.state == "idle":
                 await self.sync_directory_control(ctx)
@@ -756,6 +773,7 @@ class AntigravityRuntime:
         async with self.setup_lock:
             ctx = self.machine.sessions.get(sid)
             if self.reusable(ctx):
+                check_directory(ctx.cwd)
                 self.trusted_workspace(ctx.cwd)
                 if ctx.state == "idle":
                     await self.sync_directory_control(ctx)
@@ -763,6 +781,7 @@ class AntigravityRuntime:
             if ctx and ctx.engine != _ENGINE:
                 raise AcpError("scope", "会话与 Gemini 引擎不匹配。")
             cwd = await self.session_cwd(sid)
+            check_directory(cwd)
             if not ctx:
                 await self.ensure_capacity()
             else:
@@ -815,8 +834,22 @@ class AntigravityRuntime:
             handle.tools.bind(ctx)
         return ctx
 
+    def can_fork(self):
+        caps = self.client.capabilities if self.client and self.client.running else {}
+        sessions = caps.get("sessionCapabilities")
+        return (caps.get("loadSession") is True and isinstance(sessions, dict)
+                and isinstance(sessions.get("fork"), dict) and "list" in sessions
+                and not self.owner.opted_out() and not self.admission_paused())
+
+    def can_fork_turn(self):
+        # The unversioned fork capability also covers peers which ignore
+        # messageId and silently copy the entire conversation.
+        return self.can_fork() and self.client.version == "1.6.7"
+
     async def _account_sessions(self):
         entries = await self.rows()
+        can_fork = self.can_fork()
+        persisted = set(entries) if can_fork else set()
         for sid, ctx in self.machine.sessions.items():
             if (ctx.engine == _ENGINE and sid not in entries and ctx.sdk.connected
                     and self.wire_id(ctx.sdk.native_id) == sid):
@@ -828,9 +861,13 @@ class AntigravityRuntime:
                 continue
             ctx = self.machine.sessions.get(sid)
             local = metadata.get(sid, AntigravityMetadata())
+            forkable = sid in persisted and not local.hidden and bool(row.get("cwd"))
             session = SessionInfo(
                 session_id=sid, native_session_id=row["sessionId"], engine=_ENGINE,
                 antigravity_profile_id=self.profile_id if self.owner.labels else None,
+                antigravity_can_fork=True if forkable else None,
+                antigravity_can_fork_turn=True if forkable and self.can_fork_turn() else None,
+                forked_from_id=local.fork_parent,
                 cwd=text(row.get("cwd"), 4096) or None,
                 summary=local.title or (ctx.sdk.title if ctx else None) or text(row.get("title"), 512) or None,
                 last_modified=text(row.get("updatedAt"), 128) or None,
@@ -1024,6 +1061,86 @@ class AntigravityRuntime:
         return await self.send(report.model_copy(update={
             "request_id": cmd.cmd_id, "to": cmd.client_id,
         }))
+
+    async def handle_fork_session(self, cmd):
+        parent = cmd.session_id
+        native = self.native_id(parent)
+        ctx = self.machine.sessions.get(parent)
+        async with AsyncExitStack() as locks:
+            if ctx is not None:
+                await locks.enter_async_context(ctx.query_lock)
+            await locks.enter_async_context(self.setup_lock)
+            if (ctx is not self.machine.sessions.get(parent) or (ctx is not None and (
+                    ctx.engine != _ENGINE or ctx.sdk.native_id != native or ctx.sdk.handoff
+                    or self.machine._session_delete_busy(ctx) or ctx.pending_asks or ctx.queued_queries
+                    or ctx.sdk.background_processes or ctx.sdk.subagent_steps))):
+                raise AcpError(ERR_BUSY, "请等待 Gemini 会话和排队任务结束后再派生。")
+            client = await self.connection()
+            point = cmd.last_turn_id
+            if not (self.can_fork_turn() if point else self.can_fork()):
+                raise AcpError("unsupported", "当前 Gemini ACP 不支持此派生操作。")
+            entries = await self.rows()
+            local = await asyncio.to_thread(self.metadata.get, parent)
+            if parent not in entries or local.hidden:
+                raise AcpError("session", "请从可见的 Gemini 会话派生。")
+            directory = entries[parent].get("cwd")
+            if not isinstance(directory, str) or not os.path.isabs(directory) or len(directory) > 4096:
+                raise AcpError("directory", "Gemini 工作目录无效。")
+            cwd = self.trusted_workspace(_cwd(directory))
+            if ctx and (ctx.cwd != cwd or (ctx.sdk.tools and not ctx.sdk.tools.workspace_matches())):
+                raise AcpError("directory", "Gemini 工作目录已变化，请重新打开。")
+
+            identity, fresh, previous = await self.mutation_intent(cmd, "fork", [parent, point] if point else [parent])
+            if fresh:
+                params = {"sessionId": native, "cwd": cwd, "mcpServers": []}
+                try:
+                    if point:
+                        if not ctx or ctx.sdk.client is not client or not ctx.sdk.accepts_updates:
+                            raise AcpError("fork_point", "请重新打开 Gemini 会话后再派生。")
+                        handle = ctx.sdk
+                        transcript = handle.transcript
+                        if handle.history_params is not None and not handle.fork_replayed:
+                            transcript = await self.load_resumed_history(handle, browse=True)
+                        message = transcript.fork_message(parent, point)
+                        if not message:
+                            raise AcpError("fork_point", "无法确认 Gemini 回复位置，请刷新后重试。")
+                        params["_meta"] = {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message}}}}
+                    await self.ensure_capacity()
+                    if client is not self.client or not (self.can_fork_turn() if point else self.can_fork()):
+                        raise AcpError("unavailable", _DISCONNECTED)
+                except BaseException:
+                    await asyncio.to_thread(self.mutations.discard_unsent, identity)
+                    raise
+                # There is no native idempotency key. Once submitted, only
+                # recover a confirmed child; never run session/fork twice.
+                try:
+                    result = await client.call("session/fork", params)
+                except AcpError as exc:
+                    if exc.unknown:
+                        raise self.uncertain() from exc
+                    raise
+                child = self.wire_id(result.get("sessionId"))
+                if (not child or child in entries or child in self.machine.sessions
+                        or child in self.deleted_sessions):
+                    raise self.uncertain()
+                await asyncio.to_thread(self.mutations.created, identity, child)
+            else:
+                child = previous["sid"]
+                if not child:
+                    raise self.uncertain()
+                if child not in entries or (await asyncio.to_thread(self.metadata.get, child)).hidden:
+                    raise AcpError("session", "找不到已派生的 Gemini 会话。")
+            await asyncio.to_thread(self.metadata.remember_fork, child, parent)
+            if fresh or previous["result"] is None:
+                await asyncio.to_thread(self.mutations.finish, identity, {"status": "created"})
+        await self.send(SessionListInvalidated(engine=_ENGINE))
+        try:
+            child_ctx = await self.context(child, expected_cwd=cwd)
+        except AcpError as exc:
+            raise AcpError("fork_open", "Gemini 会话已派生，请刷新侧栏后检查新会话，无需再次派生。") from exc
+        return await self.send(SessionForked(
+            parent_session_id=parent, session_id=child, cwd=child_ctx.cwd,
+            target="same_cwd", last_turn_id=point, request_id=cmd.request_id, to=cmd.client_id))
 
     async def handle_new_session(self, cmd):
         if cmd.prompt is not None or cmd.images or cmd.files:
@@ -1964,6 +2081,8 @@ class AntigravityRuntime:
             frames = handle.transcript.complete(
                 subtype, duration_ms=int((time.monotonic() - turn.started) * 1000), is_error=failed,
                 keep_background=handle.connected)
+            if frames and self.can_fork_turn():
+                frames[-1].result.antigravity_fork_point = handle.transcript.fork_point(ctx.key, frames[-1].turn_id)
             if len(handle.transcript.background) != active_tasks:
                 await self.machine._emit(ctx, self.machine._background_process_sync(ctx))
             for frame in frames:
@@ -2105,7 +2224,7 @@ class AntigravityRuntime:
         native_id = self.native_id(sid)
         local_revision = (revision or "").startswith(NATIVE_HISTORY_REVISION + "-")
         ctx = self.machine.sessions.get(sid)
-        if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
+        if ctx and ctx.engine == _ENGINE and (ctx.sdk.history_params is None or ctx.sdk.fork_replayed) and not local_revision:
             return ctx.sdk, ctx
 
         # The shared scheduler preserves the one-native-reader limit. Recheck
@@ -2114,7 +2233,7 @@ class AntigravityRuntime:
             ctx = self.machine.sessions.get(sid)
             if ctx and ctx.engine != _ENGINE:
                 raise AcpError("scope", "此操作需要 Gemini 会话。")
-            if ctx and ctx.sdk.history_params is None and not local_revision:
+            if ctx and (ctx.sdk.history_params is None or ctx.sdk.fork_replayed) and not local_revision:
                 return ctx.sdk, ctx
             history = None
             previous = self.cached_history.get(sid)
@@ -2123,7 +2242,7 @@ class AntigravityRuntime:
                     read_native_history, self.history_home(ctx), native_id, previous)
             # A prompt or deletion can finish independently of the disk read.
             ctx = self.machine.sessions.get(sid)
-            if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
+            if ctx and ctx.engine == _ENGINE and (ctx.sdk.history_params is None or ctx.sdk.fork_replayed) and not local_revision:
                 return ctx.sdk, ctx
             if history is None or sid in self.deleted_sessions:
                 self.cached_history.pop(sid, None)
@@ -2158,9 +2277,17 @@ class AntigravityRuntime:
             events, include_live_detail=True,
             preserve_steered_tools=True, preserve_block_order=True,
         )) if cmd.detail == "summary" else []
+        can_fork_turn = self.can_fork_turn()
         for row in turns:
-            row.pop("forkPointId", None)
+            turn_id = row.pop("forkPointId", None)
+            if can_fork_turn and (point := handle.transcript.fork_point(cmd.session_id, turn_id)):
+                row["forkPointId"] = point
             row.pop("checkpointId", None)
+        if cmd.detail == "full" and can_fork_turn:
+            for i, event in enumerate(events):
+                if (event["type"] == "turn_end"
+                        and (point := handle.transcript.fork_point(cmd.session_id, event["turn_id"]))):
+                    events[i] = {**event, "result": {**event["result"], "antigravity_fork_point": point}}
         if cmd.before is None:
             self.owner.history_build_seq += 1
         result = History(

@@ -72,6 +72,8 @@ interface Props {
   onPin: (session: SessionInfo, pinned: boolean) => void;
   onDelete: (id: string) => void;
   onForkWorktree: (session: SessionInfo) => void;
+  onForkGemini?: (session: SessionInfo) => void;
+  forkPending?: boolean;
   onMigrate: (session: SessionInfo) => void;
 }
 
@@ -168,7 +170,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates, backgroundCounts, runningSideChats,
   completionBadges, activeSessionId, onSelect, onNew, onNewInDir, onClose, onOpenChange,
-  onRename, onArchive, onPin, onDelete, onForkWorktree, onMigrate, onDirectoryAction }: Props) {
+  onRename, onArchive, onPin, onDelete, onForkWorktree, onForkGemini, forkPending, onMigrate, onDirectoryAction }: Props) {
   const sidebarRef = useMobileSidebar(open, onOpenChange);
   const comfortable = sessionLayout === "comfortable";
   const manualUnread = useManualUnread();
@@ -513,6 +515,13 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
               else manualUnread.update(unreadScope, s.session_id, true);
               setMenuCardId(null); setLifting(false);
             }}><Icon name="message" size={15} />{unread ? "标记为已读" : "标记为未读"}</button>}
+            {space === "code" && engine === "antigravity" && !isArchived && s.antigravity_can_fork && onForkGemini && (
+              <button disabled={archiveBlocked || sessionBusy || forkPending} onClick={() => {
+                setMenuCardId(null); setLifting(false); onForkGemini(s);
+              }} title="在同一账号和目录下复制完整对话">
+                <Icon name="branch" size={15} />派生新会话
+              </button>
+            )}
             {space === "code" && capabilities.forkWorktree && (
               <button onClick={() => doForkWorktree(s)} disabled={maintenance || forkBlocked}
                 title={maintenance ? "设备正在更新" : forkBlocked ? "请等待当前任务结束" : "从当前 Git HEAD 创建新工作树"}>

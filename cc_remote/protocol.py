@@ -12,6 +12,7 @@ Discriminated by `type`. `extra="forbid"` so unknown fields fail fast.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -1241,6 +1242,7 @@ class TurnResult(BaseModel):
     subtype: str
     duration_ms: int
     is_error: bool
+    antigravity_fork_point: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
     total_cost_usd: Optional[float] = None
     num_turns: Optional[int] = None
     background_tool_ids: Optional[list[WireId]] = Field(default=None, max_length=MAX_BACKGROUND_PROCESS_ITEMS)
@@ -1355,6 +1357,8 @@ class SessionInfo(BaseModel):
     # copy/resume surfaces should use the native id below.
     native_session_id: Optional[WireId] = None
     antigravity_profile_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
+    antigravity_can_fork: Optional[bool] = Field(default=None, exclude_if=lambda v: v is None)
+    antigravity_can_fork_turn: Optional[bool] = Field(default=None, exclude_if=lambda v: v is None)
     claude_profile_id: Optional[WireId] = None
     claude_profile_label: Optional[str] = Field(default=None, max_length=48)
     codex_profile_id: Optional[WireId] = None
@@ -1910,17 +1914,25 @@ class PinSession(_Command):
 
 
 class ForkSession(_Command):
-    """client -> wrapper: persistently fork a session at one completed turn.
+    """Fork at a completed turn, or copy a whole Gemini conversation.
 
     The child inherits the source working directory. ``last_turn_id`` is the
-    selected message's engine-specific ``TurnEnd.turn_id``: Codex turn id or
-    Claude assistant transcript UUID. The field name remains unchanged on the
-    v5 wire for backward compatibility.
+    selected engine boundary. Gemini uses an opaque, session-scoped reply
+    reference because its visible turn IDs can change across replays.
     """
     type: Literal["fork_session"] = "fork_session"
     session_id: WireId
     request_id: WireId
-    last_turn_id: WireId
+    last_turn_id: Optional[WireId] = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_fork_scope(self):
+        if self.session_id.startswith("agy@"):
+            if self.last_turn_id is not None and not re.fullmatch(r"agy-point-[0-9a-f]{32}", self.last_turn_id):
+                raise ValueError("Expected a Gemini reply reference")
+        elif self.last_turn_id is None:
+            raise ValueError("Only Gemini accepts a whole-session fork")
+        return self
 
 
 class ForkSessionWorktree(_Command):

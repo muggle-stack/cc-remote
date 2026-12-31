@@ -762,7 +762,7 @@ export class RelayWs {
     return queued ? requestId : null;
   }
 
-  sendForkSession(parentSessionId: string, forkPointId: string,
+  sendForkSession(parentSessionId: string, forkPointId: string | undefined,
                   requestId = uuid()): string | null {
     const engine = this.engineBySession[parentSessionId] ?? this.activeEngine;
     const queued = this.sendListRefreshingCommand({
