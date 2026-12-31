@@ -772,20 +772,6 @@ export default function App() {
     dispatch({ type: "begin_context_request", sid, requestId, refresh });
     return requestId;
   }, []);
-  const resumeListedSession = useCallback((
-    session: SessionInfo,
-    targetEngine: Engine,
-    targetSpace: Space,
-    transport: RelayWs | null = wsRef.current,
-  ) => {
-    if (session.tag === "archived") {
-      archivedBrowseRef.current = session.session_id;
-      return;
-    }
-    archivedBrowseRef.current = null;
-    transport?.sendSwitchSession(
-      session.session_id, targetEngine, targetSpace);
-  }, []);
   const skillCatalogsRef =
     useRef<Record<string, SkillCatalogCacheEntry>>({});
   const skillCatalogRequestsRef =
@@ -1027,6 +1013,9 @@ export default function App() {
       window.clearTimeout(forkFocusLeaseTimerRef.current);
     }
   }, []);
+  // A cold agy fork can have a native database but no transcript. Wait for
+  // switch_session to replay it before any read, including paint and retry.
+  const forkHistoryAfterFocus = useRef<{ sid: string; generation?: string | null } | null>(null);
   const requestHistory = useCallback((
     sid: string,
     before: string | null | undefined,
@@ -1037,7 +1026,7 @@ export default function App() {
     options?: HistoryRequestOptions,
   ) => {
     const ws = wsRef.current;
-    if (!ws) return false;
+    if (!ws || forkHistoryAfterFocus.current?.sid === sid) return false;
     const current = stateRef.current;
     const completion = newestCompletionProjection(
       current.runtimes[sid]?.completion,
@@ -1062,6 +1051,20 @@ export default function App() {
       resolveHistoryCwdHint(historySessionListsRef.current, sid),
     ), settleCancelledHistoryBrowse, requestOptions);
   }, [settleCancelledHistoryBrowse]);
+  const resumeListedSession = useCallback((
+    session: SessionInfo,
+    targetEngine: Engine,
+    targetSpace: Space,
+    transport: RelayWs | null = wsRef.current,
+  ) => {
+    const archived = session.tag === "archived";
+    archivedBrowseRef.current = archived ? session.session_id : null;
+    forkHistoryAfterFocus.current = !archived && targetEngine === "antigravity" && session.forked_from_id
+      ? { sid: session.session_id } : null;
+    if (!forkHistoryAfterFocus.current) requestHistory(session.session_id, undefined, HISTORY_INITIAL_PAGE);
+    if (archived) return;
+    transport?.sendSwitchSession(session.session_id, targetEngine, targetSpace);
+  }, [requestHistory]);
   const requestTurnNavigation = useCallback((
     source: TurnNavigationSource, before: string, limit?: number, archive?: boolean,
   ): Promise<{ index: TurnNavigationResult; history: History | null; archive?: Turn[] }> => {
@@ -1264,6 +1267,7 @@ export default function App() {
     planProgressCacheRef.current.reset();
     sessionListsBySurfaceRef.current = deviceViewsRef.current.sessionLists(machineId);
     historySessionListsRef.current = { ...sessionListsBySurfaceRef.current };
+    forkHistoryAfterFocus.current = null;
     preferredSurfaceFocusRef.current = sid ? {
       key: scope, sid, resumeRequired: !!restored,
     } : null;
@@ -1710,16 +1714,21 @@ export default function App() {
     const focusedSpace = focusedSession?.space === "work" ? "work" : space;
     if (focusedSession?.tag === "archived") {
       archivedBrowseRef.current = focusedSid;
+      if (forkHistoryAfterFocus.current?.sid === focusedSid) forkHistoryAfterFocus.current = null;
       return;
     }
     const archivedBrowse = archivedBrowseRef.current;
     if (archivedBrowse !== focusedSid) return;
     if (state.connState !== "connected" || !state.wrapperOnline) return;
     archivedBrowseRef.current = null;
+    if (focusedEngine === "antigravity" && focusedSession?.forked_from_id) {
+      forkHistoryAfterFocus.current = { sid: focusedSid };
+    }
     wsRef.current?.sendSwitchSession(
       focusedSid, focusedEngine, focusedSpace);
   }, [
     focusedEngine,
+    focusedSession?.forked_from_id,
     focusedSession?.space,
     focusedSession?.tag,
     focusedSid,
@@ -2716,8 +2725,6 @@ export default function App() {
       dispatch({ type: "exit_new_chat" });
       dispatch({ type: "focus_session", sid: immediate.session_id });
       ws?.setFocusedSid(immediate.session_id, nextEngine, nextSpace);
-      requestHistory(
-        immediate.session_id, undefined, HISTORY_INITIAL_PAGE);
       resumeListedSession(immediate, nextEngine, nextSpace, ws);
       if (nextSpace === "work") {
         ws?.sendGetWorkArtifacts(nextEngine, immediate.session_id);
@@ -2741,7 +2748,6 @@ export default function App() {
     rightView,
     fileBrowser,
     sessionArtifacts,
-    requestHistory,
     resumeListedSession,
     space,
   ]);
@@ -2774,13 +2780,12 @@ export default function App() {
     dispatch({ type: "focus_session", sid: id });
     setRestoringSurfaceScope(null);
     wsRef.current?.setFocusedSid(id, selectedEngine, selectedSpace);
-    requestHistory(id, undefined, HISTORY_INITIAL_PAGE);
     resumeListedSession(selected, selectedEngine, selectedSpace);
     if (selectedSpace === "work") {
       wsRef.current?.sendGetWorkArtifacts(selectedEngine, id);
     }
     if (isMobile()) setSidebarOpen(false);
-  }, [clearForkFocusLease, machineId, requestHistory, resumeListedSession, setSidebarOpen]);
+  }, [clearForkFocusLease, machineId, resumeListedSession, setSidebarOpen]);
 
   const notifiedBtwSid = pendingNotificationTarget?.btw_sid;
   const revealNotifiedBtw = useEffectEvent((sid: string) => {
@@ -3026,6 +3031,18 @@ export default function App() {
       (callback, delayMs) => window.setTimeout(callback, delayMs),
       (timer) => window.clearTimeout(timer),
     );
+    // RelayWs restores focus itself on both socket and Wrapper reconnects.
+    // A previously warm fork may now have to replay on a fresh service.
+    function deferRecoveredForkHistory(generation?: string | null) {
+      const current = stateRef.current;
+      const sid = current.focusedSid;
+      const session = current.sessions.find(row => row.session_id === sid);
+      const fork = session?.engine === "antigravity" && session.forked_from_id;
+      // Keep the generation so an unanswered read on the old Wrapper can't
+      // suppress the first read on the new one.
+      forkHistoryAfterFocus.current = sid && session?.tag !== "archived"
+        && (fork || forkHistoryAfterFocus.current?.sid === sid) ? { sid, generation } : null;
+    }
     // A snapshot announces a session (cc_session_id/state/cwd). We do NOT reset
     // the cursor here anymore — cursors are seeded from the IndexedDB cache before
     // connecting, so hello asks the wrapper only for the DELTA instead of a full
@@ -4192,6 +4209,9 @@ export default function App() {
               gitBranch: msg.git_branch,
               claudeProfileId: parentClaudeProfileId,
               codexProfileId: parentCodexProfileId,
+              antigravityProfileId: targetEngine === "antigravity"
+                ? geminiProfileIdForSession(msg.session_id)
+                : undefined,
               refreshAt: Date.now() + FORK_FOCUS_REFRESH_MS,
             });
             ws.setSessionEngines([{
@@ -4595,6 +4615,11 @@ export default function App() {
                 })).catch(() => undefined);
             }
           }
+          if (msg.type === "session_focus" && msg.session_id === forkHistoryAfterFocus.current?.sid) {
+            const { generation } = forkHistoryAfterFocus.current;
+            forkHistoryAfterFocus.current = null;
+            requestHistory(msg.session_id, undefined, HISTORY_INITIAL_PAGE, generation);
+          }
           if (msg.type === "session_focus" && spaceRef.current === "work"
               && !msg.session_id.startsWith("tmp-")) {
             ws.sendGetWorkArtifacts(engineRef.current, msg.session_id);
@@ -4738,6 +4763,7 @@ export default function App() {
             }
           }
           if (msg.type === "wrapper_reconnected") {
+            deferRecoveredForkHistory(msg.generation);
             resetGeminiQuota();
             skillCatalogsRef.current = {};
             setSkillCatalogs({});
@@ -4807,6 +4833,7 @@ export default function App() {
             clearForkFocusLease(false);
           }
           if (s === "connected") {
+            deferRecoveredForkHistory();
             setSkillCatalogErrors({});
             goalRecoveryRequestsRef.current.clear();
             goalRequestScopeByIdRef.current.clear();
@@ -4848,6 +4875,7 @@ export default function App() {
           pendingSessionDeletes.current.clear();
           pendingBtwByParentRef.current.clear();
           pendingSessionForkRef.current = null;
+          forkHistoryAfterFocus.current = null;
           pendingWorktreeForkRef.current = null;
           pendingSessionMigrationRef.current = null;
           clearForkFocusLease(false);
@@ -5084,8 +5112,6 @@ export default function App() {
       dispatch({ type: "focus_session", sid: latest.session_id });
       const latestEngine = (latest.engine as Engine) || engineRef.current;
       wsRef.current.setFocusedSid(latest.session_id, latestEngine, spaceRef.current);
-      requestHistory(
-        latest.session_id, undefined, HISTORY_INITIAL_PAGE);
       resumeListedSession(
         latest, latestEngine, spaceRef.current, wsRef.current);
     }
@@ -5099,7 +5125,6 @@ export default function App() {
     state.newChat,
     state.sessions,
     state.focusedSid,
-    requestHistory,
     resumeListedSession,
   ]);
 
@@ -6657,24 +6682,21 @@ export default function App() {
     contextDeferredRetryAttemptsRef.current.delete(focusedSid);
     sendContextRequestTo(focusedSid, true);
   };
-  const forkFromTurn = (forkPointId: string) => {
-    if (!focusedSid
-        || archivedBrowseRef.current === focusedSid
-        || pendingSessionForkRef.current || pendingWorktreeForkRef.current) return;
+  const forkSession = (parentSessionId: string, engine: Engine, forkPointId?: string) => {
+    if (pendingSessionForkRef.current || pendingWorktreeForkRef.current) return;
     const requestId = wsRef.current?.sendForkSession(
-      focusedSid, forkPointId) ?? null;
+      parentSessionId, forkPointId) ?? null;
     if (!requestId) {
       dispatch({ type: "command_error",
         detail: "派生请求未发送，请等待连接恢复后重试。" });
       return;
     }
-    pendingSessionForkRef.current = {
-      requestId,
-      parentSessionId: focusedSid,
-      forkPointId,
-      engine: focusedEngine,
-    };
-    setForkingPointId(forkPointId);
+    pendingSessionForkRef.current = { requestId, parentSessionId, forkPointId, engine };
+    setForkingPointId(forkPointId ?? parentSessionId);
+  };
+  const forkFromTurn = (forkPointId: string) => {
+    if (!focusedSid || archivedBrowseRef.current === focusedSid || focusedEngine === "antigravity") return;
+    forkSession(focusedSid, focusedEngine, forkPointId);
   };
   const openForkWorktree = (session: SessionInfo) => {
     if (pendingSessionForkRef.current || pendingWorktreeForkRef.current) return;
@@ -7503,6 +7525,10 @@ export default function App() {
             cwd: deleted.cwd ?? "", scope: activeScopeKey, ...target });
         }}
         onForkWorktree={openForkWorktree}
+        forkPending={!!forkingPointId || forkWorktreeCreating}
+        onForkGemini={session => {
+          if (confirmArtifactDiscard()) forkSession(session.session_id, "antigravity");
+        }}
         onMigrate={openSessionMigration}
       /></Suspense>}</SidebarState>
       {deleteSession?.scope === activeScopeKey && <Suspense fallback={null}>

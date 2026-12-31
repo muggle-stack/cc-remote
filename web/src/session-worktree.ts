@@ -16,7 +16,7 @@ export interface PendingWorktreeFork {
 }
 
 export interface PendingSessionFork extends PendingWorktreeFork {
-  forkPointId: string;
+  forkPointId?: string;
   engine: Engine;
 }
 
@@ -36,6 +36,7 @@ export interface ForkFocusLease {
   gitBranch?: string | null;
   claudeProfileId?: string | null;
   codexProfileId?: string | null;
+  antigravityProfileId?: string | null;
   refreshAt: number;
 }
 
@@ -63,6 +64,8 @@ export function forkFocusLeaseSession(
     forked_from_id: lease.parentSessionId,
     ...(lease.claudeProfileId
       ? { claude_profile_id: lease.claudeProfileId } : {}),
+    ...(lease.antigravityProfileId
+      ? { antigravity_profile_id: lease.antigravityProfileId } : {}),
     ...(lease.codexProfileId
       ? { codex_profile_id: lease.codexProfileId } : {}),
     state: "idle",

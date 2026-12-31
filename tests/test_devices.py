@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    GetAgentSettings, GetEngineCapabilities, GetModels, GetResourceProfile, NewSession, SetResourceProfile,
+    ForkSession, GetAgentSettings, GetEngineCapabilities, GetModels, GetResourceProfile, NewSession, SetResourceProfile,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
     deserialize, serialize,
@@ -226,6 +226,11 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                 rejected = browser.receive_json()
                 assert rejected["code"] == "gemini_profile" and rejected["request_id"] == "new"
                 assert browser.receive_json()["cmd_id"] == "create"
+                browser.send_text(serialize(ForkSession(
+                    session_id="agy@old", cmd_id="fork", request_id="copy")))
+                rejected = browser.receive_json()
+                assert rejected["code"] == "gemini_fork_upgrade" and rejected["request_id"] == "copy"
+                assert browser.receive_json()["cmd_id"] == "fork"
                 for read in (
                     GetModels(engine="antigravity", antigravity_model="neon", cmd_id="models",
                               antigravity_profile_id="backup", cwd="/demo"),

@@ -96,6 +96,11 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
+  makeForkSessionCommand("agy@backup@parent", undefined, "copy", 123),
+  { v: PROTOCOL_VERSION, type: "fork_session", session_id: "agy@backup@parent", request_id: "copy", ts: 123 },
+);
+
+assert.deepEqual(
   makeForkSessionWorktreeCommand("codex-parent", "fix-login", "request-1", 123),
   {
     v: PROTOCOL_VERSION,
@@ -172,6 +177,12 @@ assert.deepEqual(
   },
   "a transient empty catalog keeps the exact fork child visible",
 );
+const geminiFocus = forkFocusLeaseSession({
+  ...focusLease, parentSessionId: "agy@backup@parent", childSessionId: "agy@backup@child",
+  engine: "antigravity", antigravityProfileId: "backup", codexProfileId: null, gitBranch: null,
+}, [], "machine-1", "antigravity", "code");
+assert.equal(geminiFocus?.antigravity_profile_id, "backup");
+assert.equal(geminiFocus?.forked_from_id, "agy@backup@parent");
 const claudeFocusLease = {
   ...focusLease,
   parentSessionId: "company@claude-parent",

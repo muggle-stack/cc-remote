@@ -40,6 +40,11 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   let created = withSessionMessage || emptyGeminiHistory;
   let workspaceTrusted = true;
   let hidden = false;
+  let forked = false;
+  const childSid = "agy@backup@child";
+  let holdForkFocus = false;
+  let childPrompt: string | null = "子会话中的历史";
+  let closeSocket: () => Promise<void>;
   let title = "Gemini session";
   let pendingDelete: Record<string, unknown> | undefined;
   let state = "idle";
@@ -72,8 +77,10 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   await page.route("**/api/devices", route => route.fulfill({ json: {
     devices: [{ machine_id: "gemini-machine", label: "Development", online: true }],
   } }));
+  // A socket reconnect alone does not replace the Wrapper.
+  let wrapperAnnounced = false;
   await page.routeWebSocket(/\/ws(?:\?|$)/, socket => {
-    let connected = false;
+    closeSocket = () => socket.close({ code: 1012 });
     emit = event => socket.send(JSON.stringify({ v: PROTOCOL_VERSION, ts: Date.now() / 1000, ...event }));
     const controls = () => {
       emit({ type: "antigravity_state", sid, connected: true, options: options(model, mode, effort), commands, seq: ++seq });
@@ -89,8 +96,8 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
       const cmd = JSON.parse(String(raw)) as Record<string, unknown>;
       seen.push(cmd);
       if (cmd.type === "hello") {
-        if (!connected) {
-          connected = true;
+        if (!wrapperAnnounced) {
+          wrapperAnnounced = true;
           emit({ type: "wrapper_reconnected", generation: "current-wrapper" });
         }
         if (cmd.discover_engines && enabled !== undefined) emit({ type: "antigravity_availability", enabled, antigravity_profiles: profiles });
@@ -101,7 +108,10 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
           antigravity_profiles: cmd.engine === "antigravity" ? profiles : undefined,
           request_id: cmd.cmd_id, sessions: cmd.engine === "antigravity" && created
             ? [{ session_id: sid, engine: "antigravity", space: "code", state: "idle", cwd: "/tmp",
-              summary: title, tag: hidden ? "archived" : null },
+              summary: title, tag: hidden ? "archived" : null,
+              antigravity_can_fork: multi || undefined, antigravity_profile_id: multi ? "backup" : undefined },
+              ...(forked ? [{ session_id: childSid, summary: "Gemini child", engine: "antigravity",
+                antigravity_profile_id: "backup", state: "idle", cwd: "/tmp", forked_from_id: sid }] : []),
               ...(multi ? [{ session_id: "agy@native-session", engine: "antigravity", state: "idle",
                 cwd: "/tmp", summary: "Original Gemini" }] : [])]
             : withSessionMessage && cmd.engine === "codex"
@@ -174,8 +184,19 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
         controls();
         emit({ type: "session_list_invalidated", engine: "antigravity", space: "code" });
       }
+      if (cmd.type === "fork_session") {
+        forked = true;
+        emit({ type: "session_forked", parent_session_id: sid, session_id: childSid,
+          cwd: "/tmp", target: "same_cwd", last_turn_id: null, request_id: cmd.request_id });
+      }
+      if (cmd.type === "get_history" && cmd.session_id === childSid && childPrompt) {
+        emit({ type: "history", session_id: childSid, sid: childSid, detail: "summary", revision: "copy-" + childPrompt,
+          has_more: false, events: [], turns: [{ id: "child-replay", prompt: childPrompt, done: true, blocks: [] }] });
+      }
       if (cmd.type === "switch_session") {
-        emit({ type: "session_focus", session_id: cmd.session_id, cwd: "/tmp" });
+        if (!(holdForkFocus && cmd.session_id === childSid)) {
+          emit({ type: "session_focus", session_id: cmd.session_id, cwd: "/tmp" });
+        }
         if (cmd.session_id === sid) controls();
       }
       if (cmd.type === "get_history" && cmd.session_id === messageReceiver) {
@@ -275,6 +296,15 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
   });
   return {
     seen,
+    reconnectSocket: () => closeSocket(),
+    holdForkFocus() {
+      holdForkFocus = true;
+      return (prompt: string | null) => {
+        childPrompt = prompt;
+        holdForkFocus = false;
+        emit({ type: "session_focus", session_id: childSid, cwd: "/tmp" });
+      };
+    },
     setLocalCliMissing: (engine: "codex" | "claude") => { missingLocalCli.add(engine); },
     restoreLocalCli: (engine: "codex" | "claude") => {
       missingLocalCli.delete(engine);
@@ -486,6 +516,70 @@ test("Gemini accounts keep drafts and gateway requests separate", async ({ page,
   }
 });
 
+test("Gemini whole fork opens the selected gateway conversation in the same account", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, false, true, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换新会话引擎" }).click();
+  await page.getByRole("menuitemradio", { name: "Gemini" }).click();
+  const openSidebar = async () => {
+    const toggle = page.getByLabel("显示会话侧栏");
+    if (await toggle.getAttribute("role") === "switch") {
+      if (!await toggle.isChecked()) await toggle.locator("..").tap();
+    } else if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+  };
+  await openSidebar();
+  const card = page.locator(".scard", { hasText: "Gemini session" });
+  const menu = card.getByRole("button", { name: "更多操作" });
+  if (info.project.use.hasTouch) await menu.tap();
+  else await menu.click();
+  const fork = page.getByRole("button", { name: "派生新会话", exact: true });
+  await expect(fork).toBeEnabled();
+  await page.screenshot({ path: info.outputPath("gemini-fork.png"), animations: "disabled" });
+  await fork.click();
+  await expect.poll(() => relay.seen.filter(m => m.type === "fork_session")).toMatchObject([
+    { session_id: "agy@backup@native-session", request_id: expect.any(String) },
+  ]);
+  expect(relay.seen.find(m => m.type === "fork_session")).not.toHaveProperty("last_turn_id");
+  await expect.poll(() => relay.seen.filter(m => m.type === "switch_session").at(-1)?.session_id)
+    .toBe("agy@backup@child");
+  await expect(page.getByText("子会话中的历史", { exact: true })).toBeVisible();
+  await expect(page.getByText("网关", { exact: true })).toBeVisible();
+
+  await openSidebar();
+  // Empty snapshots can request an additional confirmation page after switching.
+  const firstRequests = (start: number, id: string) => relay.seen.slice(start)
+    .filter(m => m.session_id === id && (m.type === "switch_session" || m.type === "get_history"))
+    .slice(0, 2).map(m => m.type);
+  const parentStart = relay.seen.length;
+  await card.click();
+  await expect.poll(() => firstRequests(parentStart, "agy@backup@native-session"))
+    .toEqual(["get_history", "switch_session"]);
+  await openSidebar();
+  for (const stage of ["select", "wrapper reconnect", "socket reconnect"]) {
+    const start = relay.seen.length;
+    const release = relay.holdForkFocus();
+    if (stage === "select") await page.locator(".scard", { hasText: "Gemini child" }).click();
+    else if (stage === "wrapper reconnect") relay.reconnectWrapper();
+    else await relay.reconnectSocket();
+    const requests = () => firstRequests(start, "agy@backup@child");
+    await expect.poll(requests).toContain("switch_session");
+    // Leave the native load pending through the next-paint history effect.
+    await page.evaluate(() => new Promise<void>(resolve => {
+      const start = performance.now();
+      const paint = () => performance.now() - start >= 100 ? resolve() : requestAnimationFrame(paint);
+      requestAnimationFrame(paint);
+    }));
+    expect.soft(requests(), stage).toEqual(["switch_session"]);
+    // Drop the first response. The replacement Wrapper must not coalesce its
+    // replay with the old generation's pending read.
+    const prompt = stage === "select" ? null : "派生会话恢复 " + stage;
+    release(prompt);
+    await expect.poll(requests, { message: stage }).toEqual(["switch_session", "get_history"]);
+    if (prompt) await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+  }
+  expect(relay.seen.filter(m => m.type === "fork_session")).toHaveLength(1);
+});
+
 test("Gemini deletes a conversation after the wrapper confirms the updated list", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const relay = await mockRelay(page, true, true);
@@ -494,6 +588,7 @@ test("Gemini deletes a conversation after the wrapper confirms the updated list"
   await page.getByRole("button", { name: "显示会话侧栏" }).click();
   const card = page.locator(".scard").filter({ hasText: "Gemini session" });
   await card.getByRole("button", { name: "更多操作" }).click();
+  await expect(page.getByRole("button", { name: "派生新会话", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "删除会话", exact: true }).click();
   const confirmation = page.getByRole("dialog", { name: "删除这条会话？" });
   await expect(confirmation).toContainText("Gemini session");

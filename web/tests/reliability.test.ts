@@ -1187,14 +1187,21 @@ assert.equal(HISTORY_INITIAL_PAGE, 4,
   "the newest history page must stay small enough for an immediate first paint");
 assert.equal(HISTORY_MORE_PAGE, 12,
   "older history must be delivered in bounded follow-up pages");
-const historyBeforeResume = historyAppSource.match(
-  /requestHistory\([\s\S]{0,160}?HISTORY_INITIAL_PAGE\);[\s\S]{0,160}?(?:resumeListedSession|sendSwitchSession)/g,
-) ?? [];
-assert.equal(historyBeforeResume.length, 4,
-  "every existing-session activation, including unarchive, must paint before resume");
+assert.deepEqual(Array.from(historyAppSource.matchAll(/resumeListedSession\(\s*(\w+),/g), m => m[1]),
+  ["immediate", "selected", "latest"],
+  "switching surfaces, selecting a row and restoring the latest session share one activation path");
+const activation = historyAppSource.split("const resumeListedSession = ")[1].split("}, [requestHistory]")[0];
+assert.match(activation, /const archived = session\.tag === "archived"/);
+assert.match(activation, /!archived && targetEngine === "antigravity" && session\.forked_from_id/);
+assert.match(activation,
+  /if \(!forkHistoryAfterFocus\.current\) requestHistory\(session\.session_id, undefined, HISTORY_INITIAL_PAGE\);\s*if \(archived\) return;\s*transport\?\.sendSwitchSession/,
+  "paint before resume except for native Gemini forks, and never resume when archived");
 assert.match(historyAppSource,
-  /const resumeListedSession[\s\S]{0,420}session\.tag === "archived"[\s\S]{0,220}return;[\s\S]{0,180}sendSwitchSession/,
-  "opening archived history must not resume its native writer");
+  /msg.type === "session_focus" && msg.session_id === forkHistoryAfterFocus.current\?\.sid[\s\S]{0,200}requestHistory\(msg.session_id, undefined, HISTORY_INITIAL_PAGE, generation\)/,
+  "read a cold Gemini fork after native replay, retaining the replacement Wrapper generation");
+assert.match(historyAppSource,
+  /requestHistory\(\s*msg\.session_id, undefined, HISTORY_INITIAL_PAGE\);\s*ws.sendSwitchSession\(msg\.session_id, targetEngine, "code"\)/,
+  "a newly created resident fork can paint before resume");
 assert.match(historyAppSource,
   /const archivedBrowse = archivedBrowseRef\.current;[\s\S]{0,700}sendSwitchSession/,
   "an authoritative unarchive must resume a focused read-only session");
