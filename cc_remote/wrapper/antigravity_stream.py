@@ -179,6 +179,8 @@ class AntigravityTranscript:
         self.total_bytes = 0
         self.turn_id: str | None = None
         self.message_id: str | None = None
+        self.native_reply: str | None = None
+        self.fork_points: dict[str, tuple[str, str]] = {}
         self.channel: str | None = None
         self.segment = 0
         self.replay_turns = 0
@@ -237,10 +239,13 @@ class AntigravityTranscript:
             if oldest == self.turn_id:
                 break
             self.groups.pop(oldest)
+            self.fork_points.pop(oldest, None)
             self.total_bytes -= self.sizes.pop(oldest)
 
     def _start(self, turn_id: str) -> None:
         self.turn_id = turn_id
+        self.native_reply = None
+        self.fork_points.pop(turn_id, None)
         self.segment = 0
         self.groups[turn_id] = []
         self.sizes[turn_id] = 0
@@ -267,6 +272,7 @@ class AntigravityTranscript:
         return bool(self.tools.keys() - self.tool_results - self.background.keys() - self.detachable.keys())
 
     def close_message(self):
+        self.native_reply = None
         if self.message_id is None:
             return []
         frame = AssistantMsgEnd(message_id=self.message_id, turn_id=self.turn_id, channel=self.channel)
@@ -285,11 +291,30 @@ class AntigravityTranscript:
         self.background.clear()
         return frames
 
+    def fork_point(self, sid, turn_id):
+        point = self.fork_points.get(turn_id)
+        return event_id("agy-point", sid, point[1]) if point else None
+
+    def fork_message(self, sid, point):
+        matches = [mid for turn, (mid, _) in self.fork_points.items() if self.fork_point(sid, turn) == point]
+        if len(matches) == 1 and sum(mid == matches[0] for mid, _ in self.fork_points.values()) == 1:
+            return matches[0]
+        return None
+
     def complete(self, subtype="success", *, duration_ms=0, is_error=False, replay=False, keep_background=True):
         if self.turn_id is None:
             return []
         if replay and (group := self.groups.get(self.turn_id)):
             self.annotate_session_message(group[0])
+        # A planner preamble before a tool is itself a valid native step. Only
+        # offer the final answer, bound to the text visible in this projection.
+        if (subtype == "success" and not is_error and self.native_reply
+                and self.tools.keys() <= self.tool_results):
+            group = self.groups[self.turn_id]
+            answer = "".join(e["text"] for e in group if e["type"] == "delta"
+                             and e["message_id"] == self.message_id).strip()
+            if answer and group[0]["type"] == "user_msg":
+                self.fork_points[self.turn_id] = self.native_reply, event_id("reply", self.native_reply, answer)
         frames = self.close_message()
         if subtype != "steered":
             for native, (owner, tool) in self.tools.items():
@@ -389,9 +414,13 @@ class AntigravityTranscript:
                 self.channel = channel
                 frames.append(AssistantMsgStart(
                     message_id=self.message_id, turn_id=self.turn_id, channel=channel))
+            native = update.get("messageId")
+            self.native_reply = (native if kind == "agent_message_chunk" and isinstance(native, str)
+                                 and re.fullmatch(r"step-(?:0|[1-9][0-9]{0,14})", native) else None)
             frames.append(Delta(message_id=self.message_id, turn_id=self.turn_id, text=value, channel=channel))
             return frames
         if kind == "plan":
+            self.native_reply = None
             plan = [{"step": text(item.get("content"), 16 * 1024),
                      "status": {"in_progress": "inProgress", "completed": "completed"}.get(
                          text(item.get("status"), 32), "pending")}

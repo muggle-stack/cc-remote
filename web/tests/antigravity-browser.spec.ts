@@ -109,7 +109,8 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
           request_id: cmd.cmd_id, sessions: cmd.engine === "antigravity" && created
             ? [{ session_id: sid, engine: "antigravity", space: "code", state: "idle", cwd: "/tmp",
               summary: title, tag: hidden ? "archived" : null,
-              antigravity_can_fork: multi || undefined, antigravity_profile_id: multi ? "backup" : undefined },
+              antigravity_can_fork: multi || undefined, antigravity_can_fork_turn: multi || undefined,
+              antigravity_profile_id: multi ? "backup" : undefined },
               ...(forked ? [{ session_id: childSid, summary: "Gemini child", engine: "antigravity",
                 antigravity_profile_id: "backup", state: "idle", cwd: "/tmp", forked_from_id: sid }] : []),
               ...(multi ? [{ session_id: "agy@native-session", engine: "antigravity", state: "idle",
@@ -187,7 +188,7 @@ async function mockRelay(page: Page, enabled: boolean | undefined, withSessionMe
       if (cmd.type === "fork_session") {
         forked = true;
         emit({ type: "session_forked", parent_session_id: sid, session_id: childSid,
-          cwd: "/tmp", target: "same_cwd", last_turn_id: null, request_id: cmd.request_id });
+          cwd: "/tmp", target: "same_cwd", last_turn_id: cmd.last_turn_id ?? null, request_id: cmd.request_id });
       }
       if (cmd.type === "get_history" && cmd.session_id === childSid && childPrompt) {
         emit({ type: "history", session_id: childSid, sid: childSid, detail: "summary", revision: "copy-" + childPrompt,
@@ -516,8 +517,7 @@ test("Gemini accounts keep drafts and gateway requests separate", async ({ page,
   }
 });
 
-test("Gemini whole fork opens the selected gateway conversation in the same account", async ({ page }, info) => {
-  const relay = await mockRelay(page, true, false, true, true);
+async function openGatewaySidebar(page: Page) {
   await page.goto("/");
   await page.getByRole("button", { name: "切换新会话引擎" }).click();
   await page.getByRole("menuitemradio", { name: "Gemini" }).click();
@@ -528,6 +528,34 @@ test("Gemini whole fork opens the selected gateway conversation in the same acco
     } else if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
   };
   await openSidebar();
+  return openSidebar;
+}
+
+test("Gemini turn fork sends only the selected reply reference in its own account", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, false, true, true);
+  const point = "agy-point-" + "e".repeat(32);
+  relay.useOrderedHistory([point, "agy-local-turn-unconfirmed"].map((forkPointId, index) => ({
+    id: "q-" + index, prompt: "再次检查", done: true, forkPointId,
+    blocks: [{ kind: "text", channel: "final", done: true, message_id: "answer-" + index,
+      text: index ? "旧记录没有可验证的派生位置。" : "第一轮核查完成。" }],
+  })), {});
+  await openGatewaySidebar(page);
+  await page.locator(".scard", { hasText: "Gemini session" }).click();
+  await expect(page.getByText("旧记录没有可验证的派生位置。")).toBeVisible();
+  const fork = page.getByRole("button", { name: "派生", exact: true });
+  await expect(fork).toHaveCount(1);
+  await expect(fork).toBeEnabled();
+  await page.screenshot({ path: info.outputPath("gemini-turn-fork.png"), animations: "disabled" });
+  await fork.click();
+  await expect(page.getByText("子会话中的历史", { exact: true })).toBeVisible();
+  expect(relay.seen.filter(m => m.type === "fork_session")).toMatchObject([
+    { session_id: "agy@backup@native-session", last_turn_id: point, request_id: expect.any(String) },
+  ]);
+});
+
+test("Gemini whole fork opens the selected gateway conversation in the same account", async ({ page }, info) => {
+  const relay = await mockRelay(page, true, false, true, true);
+  const openSidebar = await openGatewaySidebar(page);
   const card = page.locator(".scard", { hasText: "Gemini session" });
   const menu = card.getByRole("button", { name: "更多操作" });
   if (info.project.use.hasTouch) await menu.tap();

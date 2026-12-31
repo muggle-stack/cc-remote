@@ -288,6 +288,9 @@ assert.equal(canForkTurn(
   "claude", { done: true, forkPointId: "assistant-uuid" }), true);
 assert.equal(canForkTurn(
   "claude", { done: true }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "step-3" }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "agy-local-turn-1" }), false);
+assert.equal(canForkTurn("antigravity", { done: true, forkPointId: "agy-point-" + "a".repeat(32) }), true);
 assert.equal(isTerminalWorktreeForkError("wrapper_offline"), false);
 assert.equal(isTerminalWorktreeForkError("fork_reconciling"), false);
 assert.equal(isTerminalWorktreeForkError("internal"), true);

@@ -187,7 +187,8 @@ export function canForkTurn<T extends { done: boolean; forkPointId?: string; for
   engine: Engine,
   turn: T,
 ): turn is T & { done: true; forkPointId: string } {
-  return (engine === "claude" || engine === "codex" || engine === "dsh" || engine === "antigravity")
+  return (engine === "claude" || engine === "codex" || engine === "dsh"
+      || (engine === "antigravity" && /^agy-point-[0-9a-f]{32}$/.test(turn.forkPointId ?? "")))
     && turn.done && !!turn.forkPointId && turn.forkAvailable !== false;
 }
 
