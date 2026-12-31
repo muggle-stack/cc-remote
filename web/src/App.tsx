@@ -46,7 +46,10 @@ import { forgetQuery, QueryRecovery, saveQuery, type SavedQuery } from "./query-
 import { RemoteViewerContext, useRemoteViewerLinks } from "./remote-viewer-context";
 import { supportsQuestionHistory } from "./appearance";
 import { compactProcess, ProcessAppearance } from "./process-appearance";
-import { ClaudeQuestionHistory } from "./components/ClaudeQuestionHistory";
+// Header layout is shared by all engines. Only load the question browser when enabled.
+import "./components/ClaudeQuestionHistory.css";
+const ClaudeQuestionHistory = lazy(() => import("./components/ClaudeQuestionHistory").then(
+  m => ({ default: m.ClaudeQuestionHistory })));
 import { ViewerPagesProvider } from "./components/ViewerPagesProvider";
 import { MANUAL_UNREAD_STORAGE } from "./manual-unread-storage";
 import type { ViewerPage } from "./remote-viewer";
@@ -7364,6 +7367,7 @@ export default function App() {
       && !engineSetupError && (connectionSyncing || activeDeviceOnline))
   );
   const reserveQuestionSlot = awaitingSessionFocus && questionHeaderEnabled;
+  const questionPlaceholder = <span className="qa-open" aria-hidden="true" style={{ visibility: "hidden" }} />;
   const canLoadTurnDetail = activeDeviceOnline && !!rt.historyRevision
     && !rt.historyInvalidated && !historyView.recovering;
   // A native client can advance the transcript without a wrapper-owned turn.
@@ -7591,21 +7595,23 @@ export default function App() {
             }} />
           </div>
           {/* Apply the same responsive header layout before the session ID is known. */}
-          {reserveQuestionSlot && <span className="qa-open" aria-hidden="true" style={{ visibility: "hidden" }} />}
-          {questionScope && <ClaudeQuestionHistory key={questionScope} turns={chatTurns}
-            codex={focusedEngine === "codex"} pendingReplyId={rt.acceptancePending}
-            blocked={!!rightPanelKey}
-            pending={readingQuestions && !completeTurns && !!turnNavigationSource && archiveSupported
-              && state.connState === "connected" && state.wrapperOnline && !!archiveAnchor && rt.historyHeadKnown}
-            partial={historyView.hasMore || historyView.hasNewer}
-            failed={navigationArchive.failed}
-            onLayoutChange={() => pinnedChatRef.current?.prepareLayoutChange()}
-            onRead={() => {
-              if (historyView.hasMore || historyView.hasNewer || !rt.historyHeadKnown) requestQuestionArchive(questionScope);
-              if (navigationArchive.failed) navigationArchive.retry();
-            }}
-            onJump={entry => pinnedChatRef.current?.revealTurn(entry.turnId, entry.key) ?? false}
-          />}
+          {reserveQuestionSlot && questionPlaceholder}
+          {questionScope && <Suspense fallback={questionPlaceholder}>
+            <ClaudeQuestionHistory key={questionScope} turns={chatTurns}
+              codex={focusedEngine === "codex"} pendingReplyId={rt.acceptancePending}
+              blocked={!!rightPanelKey}
+              pending={readingQuestions && !completeTurns && !!turnNavigationSource && archiveSupported
+                && state.connState === "connected" && state.wrapperOnline && !!archiveAnchor && rt.historyHeadKnown}
+              partial={historyView.hasMore || historyView.hasNewer}
+              failed={navigationArchive.failed}
+              onLayoutChange={() => pinnedChatRef.current?.prepareLayoutChange()}
+              onRead={() => {
+                if (historyView.hasMore || historyView.hasNewer || !rt.historyHeadKnown) requestQuestionArchive(questionScope);
+                if (navigationArchive.failed) navigationArchive.retry();
+              }}
+              onJump={entry => pinnedChatRef.current?.revealTurn(entry.turnId, entry.key) ?? false}
+            />
+          </Suspense>}
           <SessionStatus state={sessionOpenError ? "resume-failed"
             : otherCodexWriter && !mirroringCodex ? "read-only"
             : dshConnectionError ? "reconnecting" : effectiveState}

@@ -5,7 +5,6 @@ import { questionTime, sessionQuestions, type QuestionLink } from "../claude-que
 import type { Turn } from "../domain/conversation";
 import { Icon } from "../icons";
 import { QuestionIcon } from "./ClaudeQuestion";
-import "./ClaudeQuestionHistory.css";
 
 function Match({ text, query }: { text: string; query: string }) {
   const where = query ? text.toLowerCase().indexOf(query) : -1;
