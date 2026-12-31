@@ -104,11 +104,18 @@ assert.equal(readAppearancePreferences(storage).codex?.sessionLayout, "comfortab
 assert.deepEqual(current.claude?.light, beforeLayout.claude?.light, "layout changes preserve existing colors and fonts");
 assert.equal(readAppearancePreferences(storage).turnNavigation ?? false, false, "navigation is disabled for existing profiles");
 const beforeNavigation = current;
+assert.equal(appearance.usesDragPreview(current), true, "new and existing profiles start with drag previews");
+assert.equal(readAppearancePreferences({ getItem: () => '{"turnNavigationDrag":"false"}' }).turnNavigationDrag,
+  undefined, "malformed storage must not change touch behavior");
 current = saveAppearanceChange(storage, current, "codex", { turnNavigation: true });
+current = saveAppearanceChange(storage, current, "codex", { turnNavigationDrag: false });
 current = saveAppearanceChange(storage, beforeNavigation, "claude", { target: "dark", replace: {} });
 assert.equal(readAppearancePreferences(storage).turnNavigation, true, "engine and appearance edits keep the global switch");
 current = saveAppearanceChange(storage, current, "dsh", { turnNavigation: false });
 assert.equal(readAppearancePreferences(storage).turnNavigation, false, "the switch can be disabled from a different engine");
+assert.equal(appearance.usesDragPreview(readAppearancePreferences(storage)), false, "switching engines and toggling the rail keep tap mode");
+current = saveAppearanceChange(storage, current, "claude", { turnNavigationDrag: true });
+assert.equal(readAppearancePreferences(storage).turnNavigationDrag, true);
 const priorHeight = current;
 for (const name of ["codex", "claude", "antigravity", "dsh"] as const) {
   assert.deepEqual(resolveProcessLayout(fresh[name]), defaultLayout);

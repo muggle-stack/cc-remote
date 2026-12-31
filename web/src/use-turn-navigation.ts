@@ -1,5 +1,5 @@
 import { startTransition } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { TextBlock, Turn } from "./domain/conversation";
 import { canonicalTurnId, type HistoryBrowsePage } from "./history-browse";
 import type { HistoryPageCache, HistoryPageCacheScope } from "./history-page-cache";
@@ -11,6 +11,16 @@ import {
   turnNavigationPageCursor, turnNavigationPageKey, TurnNavigationIndex,
   type TurnIdentity, type TurnNavigationMark,
 } from "./turn-navigation";
+
+export const TOUCH_RAIL = "(hover: none), (pointer: coarse)";
+const touchMedia = typeof window === "undefined" ? undefined : window.matchMedia(TOUCH_RAIL);
+function subscribeTouchRail(update: () => void) {
+  touchMedia?.addEventListener("change", update);
+  return () => touchMedia?.removeEventListener("change", update);
+}
+export function useTouchRail() {
+  return useSyncExternalStore(subscribeTouchRail, () => touchMedia?.matches ?? false, () => false);
+}
 
 /** A live delta replaces just its turn. Reuse excerpts for the unchanged rows. */
 export function useTurnNavigationMarks(turns: readonly Turn[] | null | undefined) {

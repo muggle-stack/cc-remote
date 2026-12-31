@@ -5,6 +5,7 @@ import type { NotificationMode } from "../notification-mode";
 import type { PushBindingState } from "../push";
 import { APPEARANCE_FONTS, supportsProcessStyle, supportsQuestionHistory } from "../appearance";
 import { THEME_PALETTES } from "../themes";
+import { useTouchRail } from "../use-turn-navigation";
 import { CenteredSheet } from "./CenteredSheet";
 import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
 import ThemePicker, { type ThemePickerProps, type AppearanceTab } from "./ThemePicker";
@@ -124,7 +125,7 @@ type Page = keyof typeof categories;
 type Entry = { page: Page; tab?: AppearanceTab; title?: string; keywords?: string; summary?: string };
 const PHONE = "(max-width: 699px)";
 
-function appearanceResults(engine: Engine): Entry[] {
+function appearanceResults(engine: Engine, touchRail: boolean): Entry[] {
   return [
     { page: "appearance", tab: "colors", title: "配色与字体",
       keywords: ["主题 外观 模式 深色 浅色 跟随系统 配色方案 背景色 强调色 文字色 自定义 HEX 恢复默认",
@@ -133,6 +134,7 @@ function appearanceResults(engine: Engine): Entry[] {
       (supportsProcessStyle(engine) ? " 处理过程样式 经典 简洁" : "") +
       (supportsQuestionHistory(engine) ? " 顶栏 提问记录" : "") },
     { page: "appearance", tab: "reading", title: "阅读与输入", keywords: "加粗字体 会话导航 历史刻度 输入框 雪景" +
+      (touchRail ? " 点按预览 拖动预览 手机导航手势" : "") +
       (engine === "dsh" ? " 完成后保留全部回复" : "") },
   ];
 }
@@ -140,6 +142,7 @@ function appearanceResults(engine: Engine): Entry[] {
 export default function SettingsCenter(props: Props) {
   const { engine, appearance, onClose, onOpenDevices, onOpenUpdates, currentVersion } = props;
   const [narrow, setNarrow] = useState(() => window.matchMedia(PHONE).matches);
+  const touchRail = useTouchRail();
   const [page, setPage] = useState<Page | null>(null);
   const [tab, setTab] = useState<AppearanceTab>("colors");
   const [query, setQuery] = useState("");
@@ -160,7 +163,7 @@ export default function SettingsCenter(props: Props) {
   if (onOpenDevices) entries.push({ page: "devices", keywords: "设备中心 主机 连接", summary: props.deviceLabel });
   if (onOpenUpdates || currentVersion) entries.push({ page: "about", keywords: "版本 检查更新 cc-remote", summary: currentVersion });
   const term = query.trim().toLowerCase();
-  const visible = term ? [...appearanceResults(engine), ...entries.slice(1)].filter(entry =>
+  const visible = term ? [...appearanceResults(engine, touchRail), ...entries.slice(1)].filter(entry =>
     [categories[entry.page].name, entry.title, entry.keywords, entry.summary].join(" ").toLowerCase().includes(term)) : entries;
 
   function open(entry: Entry) {
@@ -234,7 +237,7 @@ export default function SettingsCenter(props: Props) {
         <h2 tabIndex={-1} ref={heading}>{categories[active].name}</h2>
         <Close onClose={onClose} />
       </header>
-      {active === "appearance" && <ThemePicker {...props} tab={tab} onTab={setTab} />}
+      {active === "appearance" && <ThemePicker {...props} touchRail={touchRail} tab={tab} onTab={setTab} />}
       {active !== "appearance" && <div className="settings-page" key={active}>
         {active === "resources" && <ResourceSettings device={props.resourceDevice} name={props.deviceLabel} />}
         {active === "notifications" && <Notifications {...props} />}

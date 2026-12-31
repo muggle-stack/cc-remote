@@ -112,6 +112,23 @@
     mask-image: linear-gradient(var(--rail-fade-start, #000), #000 24px,
       #000 calc(100% - 22px), var(--rail-fade-end, #000));
   }
+  .turn-navigation[data-drag-preview] :is(.turn-navigation-track, .turn-navigation-tick) {
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .turn-navigation[data-drag-preview] .turn-navigation-tick[aria-expanded="true"] span {
+    box-shadow: 0 0 0 3px var(--accent-weak);
+    opacity: 1;
+  }
+  .turn-navigation[data-drag-preview]:has(.turn-navigation-card) .turn-navigation-track { mask-image: none; }
+  .turn-navigation-copy small {
+    display: flex; align-items: center; gap: 12px; padding-right: 28px;
+    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dim);
+  }
+  .turn-navigation-copy small b { color: var(--accent-ink); font-weight: 500; }
+  .turn-navigation-copy small + strong { padding-right: 0; }
   .turn-navigation-tick { padding-inline-start: 4px; }
   .turn-navigation-tick span { width: 7px; }
   .turn-navigation-tick[data-major="true"] span { width: 10px; }

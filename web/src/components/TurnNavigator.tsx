@@ -1,15 +1,19 @@
 import {
-  useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState,
+  useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type MouseEvent, type Ref, type UIEvent,
 } from "react";
 import { Icon } from "../icons";
+import { usesDragPreview } from "../appearance";
 import { canonicalTurnId } from "../history-browse";
+import { ProcessAppearance } from "../process-appearance";
+import { PanelVisible } from "../right-panel-presentation";
 import type { TurnNavigationMark } from "../turn-navigation";
+import { ROW_HEIGHT, startTurnDrag } from "../turn-navigation-drag";
+import { useTouchRail } from "../use-turn-navigation";
 import "./TurnNavigator.css";
 
-const ROW_HEIGHT = 12;
+export { TOUCH_RAIL } from "../use-turn-navigation";
 const MAX_VISIBLE = 50;
-export const TOUCH_RAIL = "(hover: none), (pointer: coarse)";
 const SCROLL_HINT_IDLE_MS = 720;
 const TRACK_IDLE_MS = 1400;
 type TouchPhase = "hidden" | "hint" | "active";
@@ -41,13 +45,18 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
   const touchLease = useRef<{ phase: TouchPhase; expiresAt: number; timer: number | null }>({
     phase: "hidden", expiresAt: 0, timer: null,
   });
-  const [touchInput, setTouchInput] = useState(() => typeof window !== "undefined"
-    && window.matchMedia(TOUCH_RAIL).matches);
+  const touchInput = useTouchRail();
+  const visible = useContext(PanelVisible);
+  // A swipe can reveal the rail before the archive arrives. Loading its
+  // first marks must not look like a gesture change and clear that hint.
+  const dragEnabled = usesDragPreview(useContext(ProcessAppearance).preferences) && touchInput && visible;
+  const drag = useRef<ReturnType<typeof startTurnDrag>>(null);
   const [touchPhase, setTouchPhase] = useState<TouchPhase>("hidden");
   const [position, setPosition] = useState({ top: 0, height: 0 });
   const [peekId, setPeekId] = useState<string | null>(null);
   const [pinning, setPinning] = useState<string | null>(null);
-  const peekIndex = peekId === null ? -1 : marks.findIndex(mark => canonicalTurnId(mark) === peekId);
+  const peekIndex = useMemo(() => peekId === null ? -1 : marks.findIndex(mark => canonicalTurnId(mark) === peekId),
+    [marks, peekId]);
   const peek = peekIndex < 0 ? undefined : marks[peekIndex];
   const touchVisibility = touchInput ? (peek ? "active" : touchPhase) : undefined;
   const touchHidden = touchVisibility === "hidden";
@@ -61,12 +70,18 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
     touchLease.current.phase = phase;
     setTouchPhase(phase);
   }, []);
+  const stopDrag = useCallback(() => {
+    const current = drag.current;
+    drag.current = null;
+    current?.stop();
+  }, []);
   const hideTouch = useCallback(() => {
+    stopDrag();
     const lease = touchLease.current;
     if (lease.timer !== null) window.clearTimeout(lease.timer);
     lease.timer = null;
     changeTouchPhase("hidden");
-  }, [changeTouchPhase]);
+  }, [changeTouchPhase, stopDrag]);
   const showTouch = (phase: Exclude<TouchPhase, "hidden">, duration: number) => {
     changeTouchPhase(phase);
     const lease = touchLease.current;
@@ -90,16 +105,23 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
     },
   }));
 
-  useEffect(() => {
-    const media = window.matchMedia(TOUCH_RAIL);
-    const update = () => {
+  useLayoutEffect(() => {
+    hideTouch();
+    setPeekId(null);
+    if (!dragEnabled) return;
+    const cancel = () => {
+      if (!drag.current) return;
       hideTouch();
       setPeekId(null);
-      setTouchInput(media.matches);
     };
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, [hideTouch]);
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      stopDrag();
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, [touchInput, dragEnabled, hideTouch, stopDrag]);
 
   const measure = useCallback((track: HTMLDivElement) => {
     const next = { top: track.scrollTop, height: track.clientHeight };
@@ -109,10 +131,13 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
 
   useLayoutEffect(() => {
     const track = trackRef.current;
-    if (!track) return;
+    if (!track) {
+      if (drag.current) { hideTouch(); setPeekId(null); }
+      return;
+    }
     const prior = previous.current;
     if (!prior || prior.marks !== marks) {
-      if (!prior || prior.height === 0 || prior.marks.length * ROW_HEIGHT - prior.height - prior.top <= 1) {
+      if (!prior || prior.height === 0 || (!drag.current && prior.marks.length * ROW_HEIGHT - prior.height - prior.top <= 1)) {
         track.scrollTop = track.scrollHeight;
       } else {
         const first = Math.floor(prior.top / ROW_HEIGHT);
@@ -122,13 +147,14 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
       }
     }
     measure(track);
+    drag.current?.sample();
     const observer = new ResizeObserver(() => {
       if (track.clientHeight && !previous.current?.height) track.scrollTop = track.scrollHeight;
       measure(track);
     });
     observer.observe(track);
     return () => observer.disconnect();
-  }, [marks, measure]);
+  }, [marks, measure, hideTouch]);
 
   useLayoutEffect(() => {
     const card = cardRef.current;
@@ -137,8 +163,8 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
     if (!card || !nav || !track || !position.height) return;
     // Prepending older ticks can move the track in the layout effect above,
     // before the new position state commits. Use the live rail geometry here.
-    const y = (peekIndex + 0.5) * ROW_HEIGHT - track.scrollTop;
-    if (y < 0 || y > track.clientHeight) {
+    const y = drag.current?.y ?? (peekIndex + 0.5) * ROW_HEIGHT - track.scrollTop;
+    if (!drag.current && (y < 0 || y > track.clientHeight)) {
       setPeekId(null);
       return;
     }
@@ -192,6 +218,7 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
   const pinLabel = pinned ? "取消置顶这轮问答" : "置顶这轮问答";
   return <nav ref={navRef} className="turn-navigation" aria-label={label}
     data-touch-phase={touchVisibility}
+    data-drag-preview={dragEnabled || undefined}
     aria-hidden={touchHidden || undefined} inert={touchHidden} data-lock-horizontal-swipe
     onPointerEnter={() => {
       if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
@@ -203,7 +230,7 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
     }}
     onKeyDown={event => {
       if (event.key !== "Escape") return;
-      if (peek) setPeekId(null);
+      if (peek) { stopDrag(); setPeekId(null); }
       else if (touchInput && !touchHidden) hideTouch();
       else return;
       event.preventDefault();
@@ -213,14 +240,40 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
       style={{ height: Math.min(MAX_VISIBLE, marks.length) * ROW_HEIGHT - 1 }}>
       <div className="turn-navigation-track" ref={trackRef} onScroll={scroll}
         onPointerDown={event => {
+          if (drag.current || (dragEnabled && !event.isPrimary)) return;
           gesture.current = { y: event.clientY, touch: event.pointerType === "touch", moved: false };
           if (touchInput) showTouch("active", TRACK_IDLE_MS);
+          if (!dragEnabled || !gesture.current.touch) return;
+          event.preventDefault();
+          drag.current = startTurnDrag(event.currentTarget, event.pointerId, event.clientY, index => {
+            const mark = previous.current?.marks[index];
+            if (mark) setPeekId(canonicalTurnId(mark));
+          });
+          // Ignore the compatibility click only if capture succeeded.
+          gesture.current.moved = !!drag.current;
         }}
-        onPointerCancel={() => {
+        onPointerMove={event => {
+          if (event.pointerId === drag.current?.pointerId) drag.current.move(event.clientY);
+        }}
+        onPointerUp={event => {
+          if (event.pointerId !== drag.current?.pointerId) return;
+          drag.current.move(event.clientY);
+          stopDrag();
+        }}
+        onLostPointerCapture={event => {
+          if (event.pointerId === drag.current?.pointerId && !event.currentTarget.hasPointerCapture(event.pointerId)) {
+            hideTouch();
+            setPeekId(null);
+          }
+        }}
+        onPointerCancel={event => {
+          if (drag.current && event.pointerId !== drag.current.pointerId) return;
+          if (drag.current) hideTouch();
           if (gesture.current) gesture.current.moved = true;
           setPeekId(null);
         }}
         onTouchMove={event => {
+          if (dragEnabled) return;
           const point = event.touches[0];
           if (!point || !gesture.current) return;
           const delta = point.clientY - gesture.current.y;
@@ -248,6 +301,7 @@ export function TurnNavigator({ marks, onJump, onPin, label = "会话导航",
     {peek && <div className="turn-navigation-card" ref={cardRef}>
       <button type="button" className="turn-navigation-copy" onClick={() => jump(peek)}
         aria-label={`跳到 ${peek.question}`}>
+        {dragEnabled && <small>第 {peekIndex + 1} 轮 / {marks.length} <b>查看原文</b></small>}
         <strong>{peek.question}</strong><span>{peek.answer}</span>
       </button>
       {onPin && <button type="button" className="turn-navigation-pin" aria-label={pinLabel}

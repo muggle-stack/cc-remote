@@ -179,6 +179,10 @@
 .appearance-reading-section h3 { display:flex; justify-content:space-between; align-items:center; gap:10px; }
 .appearance-navigation-status { display:flex; align-items:center; gap:8px; padding:0 10px; font-size:12px; color:var(--dim); }
 .appearance-navigation-status button { color:var(--accent-ink); font-weight:600; min-height:40px; min-width:44px; }
+.appearance-navigation-gesture { padding:12px 0; font-size:14px; }
+.appearance-navigation-gesture .proc-choice { flex-wrap:wrap; }
+.appearance-navigation-gesture .proc-tabs button { min-height:36px; }
+.appearance-navigation-gesture .proc-note { font-size:12px; margin-bottom:0; }
 .appearance-reading-section h3 small { font-size:11px; color:var(--dim); font-weight:var(--font-weight-400); }
 @media (max-width:699px) {
   .theme-picker-intro { gap:16px; }

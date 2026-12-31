@@ -33,6 +33,7 @@ import {
   turnNavigationPageCursor,
   turnNavigationPageKey,
 } from "../src/turn-navigation.ts";
+import { turnDragSpeed } from "../src/turn-navigation-drag.ts";
 import type { ProcessEvent, ServerEvent } from "../src/protocol.ts";
 import type { Turn } from "../src/reducer.ts";
 
@@ -1072,6 +1073,19 @@ assert.equal(cachedLatestRequiresLiveRuntime(
 assert.equal(markBrowseLatestDirty(dirty, {
   expectedScopeKey: scopeKey,
 }), dirty);
+
+for (const height of [48, 320, 599]) {
+  assert.equal(turnDragSpeed(height * .25, height), 0);
+  assert.equal(turnDragSpeed(height * .75, height), 0);
+  const speeds = [.19, .15, .10, .05, 0].map(fraction => -turnDragSpeed(fraction * height, height));
+  assert.ok(speeds.every((speed, i) => speed > (speeds[i - 1] ?? 0)), "closer to the edge must always be faster");
+  assert.ok(speeds.at(-1)! > speeds[0] * 8);
+  for (let y = 0; y < height / 2; y++) {
+    assert.equal(turnDragSpeed(y, height) + turnDragSpeed(height - y, height), 0);
+  }
+  assert.equal(turnDragSpeed(-99, height), turnDragSpeed(0, height), "captured drags have a speed limit");
+}
+assert.equal(turnDragSpeed(0, 0), 0);
 
 const navigationIndex = new TurnNavigationIndex();
 const entry = (id: string) => ({ id, question: `prompt-${id}`, answer: `answer-${id}` });
