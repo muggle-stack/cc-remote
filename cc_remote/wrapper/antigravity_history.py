@@ -19,7 +19,9 @@ from cc_remote.protocol import (
     MAX_SAFE_WIRE_INTEGER, AssistantMsgEnd, Delta, ProcessEvent, ProcessStatus, ToolResult, ToolUse, UserMsg,
 )
 from cc_remote.session_messages import parse_message
-from cc_remote.wrapper.antigravity_stream import AntigravityTranscript, event_id, records, text, wire_session_id
+from cc_remote.wrapper.antigravity_stream import (
+    AntigravityTranscript, event_id, records, reply_variants, text, wire_session_id,
+)
 from cc_remote.wrapper.sanitize import bounded_tool_input
 
 _MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
@@ -460,19 +462,7 @@ def _replay_keys(group: list[dict]) -> list[tuple[bytes, bytes | None]]:
         return [(prompt, None)]
     final_id = visible[-1]["message_id"]
     answer = "".join(entry["text"] for entry in visible if entry["message_id"] == final_id)
-    keys = [(prompt, _fingerprint(answer))]
-    # agy 1.6.7 logs the first and last 2 KiB of long responses. Recreate
-    # the exact log entry (including its byte count) from ACP's full answer.
-    # Whole UTF-8 characters crossing either cut belong to the omitted span.
-    raw = answer.encode("utf-8", errors="replace")
-    if len(raw) > 4096:
-        head = raw[:2048].decode("utf-8", errors="ignore")
-        tail = raw[-2048:].decode("utf-8", errors="ignore")
-        missing = len(raw) - len(head.encode()) - len(tail.encode())
-        clipped = _fingerprint(f"{head}\n<truncated {missing} bytes>\n{tail}")
-        if clipped != keys[0][1]:
-            keys.append((prompt, clipped))
-    return keys
+    return [(prompt, _fingerprint(value)) for value in reply_variants(answer)]
 
 
 def apply_native_turn_times(transcript: AntigravityTranscript, native: list[NativeTurnTime]) -> None:

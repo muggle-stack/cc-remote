@@ -64,6 +64,21 @@ def event_id(prefix, owner, native_id):
     return prefix + "-" + hashlib.sha256(f"{owner}\0{native_id}".encode()).hexdigest()[:32]
 
 
+def reply_variants(answer: str) -> tuple[str, ...]:
+    """ACP's final text first, then the exact excerpt written by agy 1.6.7."""
+    full = answer.strip()
+    raw = answer.encode("utf-8", errors="replace")
+    if len(raw) <= 4096:
+        return (full,)
+    # Apply the byte cuts before trimming. UTF-8 characters crossing either
+    # cut are omitted in their entirety and count towards the missing bytes.
+    head = raw[:2048].decode("utf-8", errors="ignore")
+    tail = raw[-2048:].decode("utf-8", errors="ignore")
+    missing = len(raw) - len(head.encode()) - len(tail.encode())
+    excerpt = f"{head}\n<truncated {missing} bytes>\n{tail}".strip()
+    return (full, excerpt) if full != excerpt else (full,)
+
+
 def config_options(value) -> dict[str, tuple[str, AntigravityOption]]:
     result = {}
     for option in records(value):
@@ -180,7 +195,7 @@ class AntigravityTranscript:
         self.turn_id: str | None = None
         self.message_id: str | None = None
         self.native_reply: str | None = None
-        self.fork_points: dict[str, tuple[str, str]] = {}
+        self.fork_points: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.channel: str | None = None
         self.segment = 0
         self.replay_turns = 0
@@ -293,10 +308,16 @@ class AntigravityTranscript:
 
     def fork_point(self, sid, turn_id):
         point = self.fork_points.get(turn_id)
-        return event_id("agy-point", sid, point[1]) if point else None
+        if not point:
+            return None
+        # Advertise only the text actually shown. The alternate representation
+        # is for verifying a cold reference against ACP, never for display.
+        _, keys = point
+        return event_id("agy-point", sid, keys[0])
 
     def fork_message(self, sid, point):
-        matches = [mid for turn, (mid, _) in self.fork_points.items() if self.fork_point(sid, turn) == point]
+        matches = [mid for mid, keys in self.fork_points.values()
+                   if any(event_id("agy-point", sid, key) == point for key in keys)]
         if len(matches) == 1 and sum(mid == matches[0] for mid, _ in self.fork_points.values()) == 1:
             return matches[0]
         return None
@@ -312,9 +333,10 @@ class AntigravityTranscript:
                 and self.tools.keys() <= self.tool_results):
             group = self.groups[self.turn_id]
             answer = "".join(e["text"] for e in group if e["type"] == "delta"
-                             and e["message_id"] == self.message_id).strip()
-            if answer and group[0]["type"] == "user_msg":
-                self.fork_points[self.turn_id] = self.native_reply, event_id("reply", self.native_reply, answer)
+                             and e["message_id"] == self.message_id)
+            if answer.strip() and group[0]["type"] == "user_msg":
+                keys = tuple(event_id("reply", self.native_reply, value) for value in reply_variants(answer))
+                self.fork_points[self.turn_id] = self.native_reply, keys
         frames = self.close_message()
         if subtype != "steered":
             for native, (owner, tool) in self.tools.items():

@@ -572,9 +572,49 @@ def test_gemini_fork_points_follow_only_the_final_native_reply():
     assert transcript.fork_point(sid, turn) is None
 
 
+def test_gemini_fork_references_keep_the_full_reply_and_reject_duplicate_steps():
+    sid = "agy@native"
+
+    def replay(*answers):
+        transcript = antigravity_stream.AntigravityTranscript("native")
+        for answer in answers:
+            transcript.load_update({"sessionUpdate": "user_message_chunk", "content": {"text": "same"}})
+            for part in (answer[:3100], answer[3100:]):
+                transcript.load_update({"sessionUpdate": "agent_message_chunk", "messageId": "step-3",
+                                        "content": {"type": "text", "text": part}})
+        transcript.complete(replay=True)
+        return transcript, transcript.fork_point(sid, next(iter(transcript.groups)))
+
+    full = "A" * 5000
+    clipped = "A" * 2048 + "\n<truncated 904 bytes>\n" + "A" * 2048
+    transcript, live = replay(full)
+    _, cold = replay(clipped)
+    assert live and cold and live != cold
+    assert transcript.fork_message(sid, live) == transcript.fork_message(sid, cold) == "step-3"
+    assert transcript.fork_message("agy@backup@native", cold) is None
+    changed, _ = replay(full[:2200] + "B" + full[2201:])
+    assert changed.fork_message(sid, live) is None
+    duplicate, _ = replay(full, "another")
+    assert duplicate.fork_message(sid, cold) is None
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["saved answer", "changed", None])
-async def test_gemini_turn_fork_verifies_cold_projection_against_acp_before_mutation(wire, reply):
+@pytest.mark.parametrize("saved,reply,allowed", [
+    ("saved answer", "saved answer", True),
+    ("saved answer", "changed", False),
+    ("saved answer", None, False),
+    pytest.param("中" * 682 + "\n<truncated 9 bytes>\n" + "文" * 682,
+                 "中" * 682 + "长回复" + "文" * 682, True, id="utf8-split"),
+    pytest.param("中" * 682 + "\n<truncated 8 bytes>\n" + "文" * 682,
+                 "中" * 682 + "长回复" + "文" * 682, False, id="wrong-byte-count"),
+    pytest.param(" " + "a" * 2047 + "\n<truncated 1 bytes>\n" + "b" * 2047 + " ",
+                 " " + "a" * 2047 + "X" + "b" * 2047 + " ", True, id="trim-after-cut"),
+    pytest.param("a" * 2048 + "\n<truncated 1 bytes>\n" + "b" * 2048,
+                 "a" * 2048 + "X" + "b" * 2047 + "c", False, id="changed-suffix"),
+    pytest.param("a" * 2048 + "\n<truncated 0 bytes>\n" + "b" * 2048,
+                 "a" * 2048 + "b" * 2048, False, id="no-clipping-at-limit"),
+])
+async def test_gemini_turn_fork_verifies_cold_projection_against_acp_before_mutation(wire, saved, reply, allowed):
     machine, _, runtime, client = wire
     client.capabilities["sessionCapabilities"].update(fork={}, resume={})
     sid = add_saved_conversation(client, _DELETE_NATIVE_ID)
@@ -582,7 +622,7 @@ async def test_gemini_turn_fork_verifies_cold_projection_against_acp_before_muta
     write_native_history(client, _DELETE_NATIVE_ID,
                          {"type": "USER_INPUT", "content": "saved question"},
                          {"type": "PLANNER_RESPONSE", "step_index": 3, "source": "MODEL",
-                          "status": "DONE", "content": "saved answer"})
+                          "status": "DONE", "content": saved})
     await machine._handle(protocol.SwitchSession(session_id=sid, client_id="browser"))
     handle = machine.sessions[sid].sdk
     get = protocol.GetHistory(session_id=sid, detail="summary")
@@ -606,7 +646,7 @@ async def test_gemini_turn_fork_verifies_cold_projection_against_acp_before_muta
     assert handle.history_params and not handle.tools.listeners
     assert [args["mcpServers"] for method, args in client.calls if method == "session/load"
             and args["sessionId"] == _DELETE_NATIVE_ID] == [[]]
-    if reply == "saved answer":
+    if allowed:
         assert result.type == "session_forked" and result.last_turn_id == point
         assert (await machine._handle(cmd)).session_id == result.session_id
         assert [args["_meta"] for method, args in client.calls if method == "session/fork"] == [
