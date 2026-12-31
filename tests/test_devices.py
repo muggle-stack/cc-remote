@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from cc_remote.config import RelayConfig, WrapperConfig
 from cc_remote import device as device_cli
 from cc_remote.protocol import (
-    GetAgentSettings, GetResourceProfile, SetResourceProfile,
+    GetAgentSettings, GetEngineCapabilities, GetModels, GetResourceProfile, SetResourceProfile,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
     NewSession, ReadDsh, deserialize, serialize,
@@ -224,6 +224,33 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                         break
                 assert (received[0].type, received[0].sid, received[0].text) == ("delta", "session", "working")
                 assert received[1] == question.model_copy(update={"v": PROTOCOL_VERSION})
+
+                browser.send_text(serialize(NewSession(
+                    engine="antigravity", antigravity_profile_id="backup", cmd_id="create", request_id="new")))
+                rejected = browser.receive_json()
+                assert rejected["code"] == "gemini_profile" and rejected["request_id"] == "new"
+                assert browser.receive_json()["cmd_id"] == "create"
+                for read in (
+                    GetModels(engine="antigravity", antigravity_model="neon", cmd_id="models",
+                              antigravity_profile_id="backup", cwd="/demo"),
+                    GetEngineCapabilities(engine="antigravity", cmd_id="skills", skills_only=True,
+                                          antigravity_profile_id="backup", cwd="/demo"),
+                    GetEngineCapabilities(engine="antigravity", cmd_id="all", antigravity_profile_id="backup"),
+                ):
+                    browser.send_text(serialize(read))
+                    reply = deserialize(browser.receive_text())
+                    assert reply.antigravity_profile_id == "backup" and reply.engine == "antigravity"
+                    assert reply.cwd == (read.cwd or "")
+                    if read.type == "get_models":
+                        assert reply.type == "models" and reply.antigravity_model == "neon"
+                        assert not reply.models and "Wrapper" in reply.error
+                    else:
+                        assert reply.type == "engine_capabilities" and reply.skills_only == read.skills_only
+                        assert reply.request_id == read.cmd_id and not reply.items and "Wrapper" in reply.errors[0]
+                    assert browser.receive_json()["cmd_id"] == read.cmd_id
+                browser.send_text(serialize(NewSession(engine="antigravity", request_id="regular")))
+                single = wrapper.receive_json()
+                assert single["request_id"] == "regular" and "antigravity_profile_id" not in single
 
                 for request in (GetResourceProfile(request_id="get"),
                                 SetResourceProfile(request_id="set", mode="balanced", cmd_id="change"),

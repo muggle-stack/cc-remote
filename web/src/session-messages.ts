@@ -17,11 +17,11 @@ export interface SessionMessageToolContext extends SessionMessageNavigation {
 
 const NATIVE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const LOCAL_REF = /^ccr:(claude|codex):([A-Za-z0-9][A-Za-z0-9._@-]{0,110})$/;
-const GEMINI_REF = /^ccr:antigravity:([A-Za-z0-9][A-Za-z0-9._-]{0,110})$/;
+const GEMINI_REF = /^ccr:antigravity:((?:(?!(?:default|all)@)[a-z][a-z0-9_-]{0,30}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,110})$/;
 
 export function localSessionReference(value: string): { engine: string; sid: string } | null {
   const gemini = GEMINI_REF.exec(value);
-  if (gemini) return { engine: "antigravity", sid: `agy@${gemini[1]}` };
+  if (gemini && value.length <= 128) return { engine: "antigravity", sid: `agy@${gemini[1]}` };
   const match = LOCAL_REF.exec(value);
   return match && value.length <= 128 ? { engine: match[1], sid: match[2] } : null;
 }

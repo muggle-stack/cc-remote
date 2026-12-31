@@ -120,7 +120,8 @@ and extensions still depend on the native installation on the selected device.
 Install and sign in to Antigravity CLI (`agy`) on the Wrapper device. Enable Gemini,
 authorize the project directory, then select **Gemini** in the upper-right menu to
 open Code. Resume the same native session from another client, inspect tool
-activity, answer questions, or steer or queue a message. See the
+activity, answer questions, or steer or queue a message. If you add gateway
+accounts, you can select one for each new chat and filter the sidebar by account. See the
 [Gemini integration guide](docs/antigravity-integration.md).
 
 New or reopened Gemini sessions can use the optional

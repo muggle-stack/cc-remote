@@ -331,6 +331,11 @@ export interface CodexProfileInfo {
   label: string;
   error?: string | null;
 }
+export interface AntigravityProfileInfo {
+  id: string;
+  label: string;
+  error?: string | null;
+}
 export interface ClaudeProfileInfo {
   id: string;
   label: string;
@@ -353,6 +358,7 @@ export interface SessionInfo {
   space?: Space | null;
   work_id?: string | null;
   native_session_id?: string | null;
+  antigravity_profile_id?: string | null;
   claude_profile_id?: string | null;
   claude_profile_label?: string | null;
   codex_profile_id?: string | null;
@@ -376,6 +382,7 @@ export interface NewSession extends Base {
   request_id?: string | null;
   cwd?: string | null;
   engine?: Engine;
+  antigravity_profile_id?: string | null;
   claude_profile_id?: string | null;
   codex_profile_id?: string | null;
   space?: Space;
@@ -394,7 +401,7 @@ export interface NewSession extends Base {
   images?: QueryImg[] | null;
   files?: QueryFile[] | null;
 }
-export interface SessionList extends Base { type: "session_list"; engine: Engine; space?: Space; request_id?: string | null; sessions: SessionInfo[]; claude_profiles?: ClaudeProfileInfo[]; default_claude_profile_id?: string | null; codex_profiles?: CodexProfileInfo[]; default_codex_profile_id?: string | null }
+export interface SessionList extends Base { type: "session_list"; engine: Engine; space?: Space; request_id?: string | null; sessions: SessionInfo[]; claude_profiles?: ClaudeProfileInfo[]; default_claude_profile_id?: string | null; codex_profiles?: CodexProfileInfo[]; default_codex_profile_id?: string | null; antigravity_profiles?: AntigravityProfileInfo[] }
 export interface SessionListInvalidated extends Base { type: "session_list_invalidated"; engine: Engine; space?: Space }
 export interface SessionActivity extends Base { type: "session_activity"; engine: Engine; session_id: string; state: State }
 export interface SessionFocus extends Base { type: "session_focus"; session_id: string; cwd?: string | null; request_id?: string | null }
@@ -646,7 +653,7 @@ export interface ArtifactInvalidated extends Base { type: "artifact_invalidated"
 // which reasoning levels it accepts — and `turn/start` does NOT validate the level
 // (it accepts `bogus-zzz`), so one we invent client-side only fails later inside the
 // model API. Codex choices and descriptions come from this native catalog.
-export interface GetModels extends Base { type: "get_models"; antigravity_model?: string; engine?: string | null; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
+export interface GetModels extends Base { antigravity_profile_id?: string | null; type: "get_models"; antigravity_model?: string; engine?: string | null; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface CatalogModel {
   id: string;
   display_name: string;
@@ -696,6 +703,8 @@ export interface AntigravityState extends Base {
 }
 export interface AntigravityAvailability extends Base {
   type: "antigravity_availability";
+  profile_warning?: string | null;
+  antigravity_profiles?: AntigravityProfileInfo[];
   enabled: boolean;
 }
 export type AntigravityAuthMethod = "oauth-personal" | "oauth-business";
@@ -742,15 +751,15 @@ export interface SetAntigravityOption extends Base {
   category: AntigravityConfigCategory;
   value: string;
 }
-export interface Models extends Base { antigravity_model?: string | null; antigravity_options?: AntigravityOption[]; antigravity_commands?: NativeCommandInfo[]; dsh_permissions?: DshPermissionOption[]; dsh_presets?: DshPreset[]; dsh_workspaces?: DshItem[]; error?: string | null; type: "models"; engine: string; models: CatalogModel[]; default_model?: string | null; default_effort?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
-export interface GetEngineCapabilities extends Base { dsh_agent_preset?: string | null; type: "get_engine_capabilities"; engine: Engine; space?: Space; client_id?: string | null; cwd?: string | null; skills_only?: boolean; claude_profile_id?: string | null; codex_profile_id?: string | null }
+export interface Models extends Base { antigravity_profile_id?: string | null; antigravity_model?: string | null; antigravity_options?: AntigravityOption[]; antigravity_commands?: NativeCommandInfo[]; dsh_permissions?: DshPermissionOption[]; dsh_presets?: DshPreset[]; dsh_workspaces?: DshItem[]; error?: string | null; type: "models"; engine: string; models: CatalogModel[]; default_model?: string | null; default_effort?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
+export interface GetEngineCapabilities extends Base { antigravity_profile_id?: string | null; dsh_agent_preset?: string | null; type: "get_engine_capabilities"; engine: Engine; space?: Space; client_id?: string | null; cwd?: string | null; skills_only?: boolean; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface ManageEnginePlugin extends Base { type: "manage_engine_plugin"; engine: Engine; action: "install" | "uninstall"; plugin_id: string; space?: Space; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface ManageEngineSkill extends Base { type: "manage_engine_skill"; engine: Engine; action: "create" | "remove" | "enable" | "disable"; skill_id?: string | null; name?: string | null; description?: string | null; instructions?: string | null; scope?: "user" | "project"; space?: Space; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface ManageEngineHook extends Base { type: "manage_engine_hook"; engine: Engine; action: "create" | "remove"; hook_id?: string | null; event?: string | null; matcher?: string | null; command?: string | null; timeout?: number | null; scope?: "user" | "project"; space?: Space; client_id?: string | null; cwd?: string | null; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export type EngineCapabilityKind = "skill" | "plugin" | "app" | "mcp" | "hook";
 export type EngineCapabilityAction = "install" | "uninstall" | "enable" | "disable" | "remove";
 export interface EngineCapabilityItem { kind: EngineCapabilityKind; id: string; name: string; description?: string | null; enabled?: boolean | null; installed?: boolean | null; status?: string | null; scope?: string | null; source?: string | null; tool_count?: number | null; resource_count?: number | null; install_url?: string | null; actions?: EngineCapabilityAction[]; event?: string | null; matcher?: string | null; handler_type?: string | null; detail?: string | null }
-export interface EngineCapabilities extends Base { dsh_commands?: DshCommandInfo[]; type: "engine_capabilities"; engine: Engine; space: Space; request_id?: string | null; cwd: string; items: EngineCapabilityItem[]; errors?: string[]; notes?: string[]; skills_only: boolean; claude_profile_id?: string | null; codex_profile_id?: string | null }
+export interface EngineCapabilities extends Base { antigravity_profile_id?: string | null; dsh_commands?: DshCommandInfo[]; type: "engine_capabilities"; engine: Engine; space: Space; request_id?: string | null; cwd: string; items: EngineCapabilityItem[]; errors?: string[]; notes?: string[]; skills_only: boolean; claude_profile_id?: string | null; codex_profile_id?: string | null }
 export interface AskOption { label: string; ds?: string }
 export interface AskQuestion { plan_document?: string | null; header?: string | null; question: string; options: AskOption[]; allow_text?: boolean; secret?: boolean; multi_select?: boolean }
 export interface ModelFallbackPrompt { original_model: string; fallback_model: string; turn_id?: string | null; original_prompt?: string | null }

@@ -4210,6 +4210,36 @@ try {
     "stack-model",
     "late model catalogs must remain in their own CODEX_HOME lane",
   );
+  function checkGeminiProfileRouting() {
+    let gemini = reduce(initialState, { type: "event", event: event({
+      type: "session_list", engine: "antigravity", space: "code",
+      antigravity_profiles: [{ id: "default", label: "default" }, { id: "backup", label: "Backup" }],
+      sessions: ["agy@same", "agy@backup@same"].map(session_id => ({
+        session_id, engine: "antigravity", space: "code", state: "idle", cwd: "/project",
+      })),
+    }) });
+    gemini = reduce(gemini, { type: "enter_new_chat", cwd: "/project", model: "primary-model", effort: "high" });
+    gemini = reduce(gemini, { type: "set_new_chat_antigravity_profile", profileId: "backup" });
+    assert.equal(gemini.newChat?.model, null);
+    assert.equal(gemini.newChat?.effort, null);
+    gemini = reduce(gemini, { type: "event", event: event({
+      type: "models", engine: "antigravity", antigravity_profile_id: "backup", cwd: "/project",
+      models: [{ id: "gateway-model", display_name: "Gateway", description: "", efforts: [] }],
+    }) });
+    const late = reduce(gemini, { type: "event", event: event({
+      type: "models", engine: "antigravity", cwd: "/project", error: "late", models: [],
+    }) });
+    assert.equal(late.antigravityCatalog?.profileId, "backup");
+    assert.equal(late.catalog[modelCatalogScopeKey("antigravity", "backup", "/project")][0].id, "gateway-model");
+    const partial = reduce(late, { type: "event", event: event({
+      type: "session_list", engine: "antigravity", space: "code", sessions: [],
+      antigravity_profiles: [{ id: "default", label: "default" }, { id: "backup", label: "Backup", error: "offline" }],
+    }) });
+    assert.deepEqual(partial.sessions.map((item: { session_id: string }) => item.session_id),
+      ["agy@backup@same"], "a failed account keeps its own previous rows only");
+  }
+  checkGeminiProfileRouting();
+
   const workProfileState = reduce(profileState, {
     type: "event",
     ownership: {

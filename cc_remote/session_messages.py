@@ -17,7 +17,8 @@ import stat
 MAX_PROMPT = 32_000
 MAX_FRAME = 256 * 1024
 _REF = re.compile(r"^ccr:(claude|codex):([A-Za-z0-9][A-Za-z0-9._@-]{0,110})$")
-_AGY_REF = re.compile(r"^ccr:antigravity:([A-Za-z0-9][A-Za-z0-9._-]{0,110})$")
+_AGY_REF = re.compile(
+    r"^ccr:antigravity:((?:(?!(?:default|all)@)[a-z][a-z0-9_-]{0,30}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,110})$")
 _REQUEST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _OPEN, _CLOSE = "<cc_remote_message>", "</cc_remote_message>"
 
@@ -32,7 +33,7 @@ def reference(engine: str, sid: str) -> str:
 
 def split_reference(value: object) -> tuple[str, str]:
     if isinstance(value, str):
-        if match := _AGY_REF.fullmatch(value):
+        if len(value) <= 128 and (match := _AGY_REF.fullmatch(value)):
             return "antigravity", "agy@" + match[1]
         if len(value) <= 128 and (match := _REF.fullmatch(value)):
             return match[1], match[2]

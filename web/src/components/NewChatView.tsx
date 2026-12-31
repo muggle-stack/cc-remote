@@ -1,4 +1,4 @@
-import { isCodeOnlyEngine, type Engine, type AntigravityOption, type NativeCommandInfo } from "../protocol";
+import { ENGINE_LABELS, isCodeOnlyEngine, type Engine, type AntigravityOption, type NativeCommandInfo } from "../protocol";
 import { dshCommandMatches } from "../dsh-commands";
 import type { DshCommandInfo, DshItem, DshPreset, DshPermissionOption } from "../protocol";
 // Empty-state "new chat" page: a centered composer (a la Claude app / Codex)
@@ -22,7 +22,7 @@ import {
   readClipboardImport, resolveClipboardImport, insertClipboardText,
   type ClipboardImport,
 } from "../clipboard-import";
-import type { ClaudeProfileInfo, PermissionMode, CodexProfileInfo, CodexServiceTier, CodexWebSearchMode, CollaborationModeName, EngineCapabilityItem, EngineCapabilityKind, PermissionProfileInfo, QueryImg, QueryFile, Space, WorkDashboard } from "../protocol";
+import type { AntigravityProfileInfo, ClaudeProfileInfo, PermissionMode, CodexProfileInfo, CodexServiceTier, CodexWebSearchMode, CollaborationModeName, EngineCapabilityItem, EngineCapabilityKind, PermissionProfileInfo, QueryImg, QueryFile, Space, WorkDashboard } from "../protocol";
 import { ImeSubmitGuard } from "../ime-submit";
 import { useClipboardPasteGuard } from "../use-clipboard-paste-guard";
 import type { PasteReceipt } from "../clipboard-paste-guard";
@@ -101,6 +101,8 @@ interface Props {
   autoCompact?: AutoCompactSelection;
   defaultModel?: string | null;
   defaultEffort?: string | null;
+  antigravityProfiles?: AntigravityProfileInfo[];
+  antigravityProfileWarning?: string | null;
   claudeProfiles?: ClaudeProfileInfo[];
   defaultClaudeProfileId?: string | null;
   claudeProfileId?: string | null;
@@ -117,6 +119,8 @@ interface Props {
   onPickModel?: (model: string | null, source?: "command") => void;
   onPickEffort?: (effort: string | null) => void;
   onPickAutoCompact?: (selection: AutoCompactSelection) => void;
+  antigravityProfileId?: string | null;
+  onPickAntigravityProfile?: (id: string) => void;
   onPickClaudeProfile?: (profileId: string) => void;
   onPickCodexProfile?: (profileId: string) => void;
   permissionProfiles?: PermissionProfileInfo[] | null;
@@ -221,6 +225,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   catalog = {}, model = null, effort = null,
   autoCompact = { mode: "inherit", thresholdTokens: null },
   defaultModel = null, defaultEffort = null, autoFocus = true, createError,
+  antigravityProfiles = [], antigravityProfileId, onPickAntigravityProfile, antigravityProfileWarning,
   claudeProfiles = [], defaultClaudeProfileId = null, claudeProfileId = null,
   codexProfiles = [], defaultCodexProfileId = null, codexProfileId = null,
   workDashboard, selectedProjectId, onSelectProject, onManageWork, onPickCwd,
@@ -397,11 +402,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       ...patch,
     }));
   };
-  const accountProfiles = engine === "codex" ? codexProfiles
+  const accountProfiles = engine === "antigravity" ? antigravityProfiles : engine === "codex" ? codexProfiles
     : engine === "claude" ? claudeProfiles : [];
-  const defaultAccountProfileId = engine === "codex" ? defaultCodexProfileId
+  const defaultAccountProfileId = engine === "antigravity" ? "default" : engine === "codex" ? defaultCodexProfileId
     : engine === "claude" ? defaultClaudeProfileId : null;
-  const accountProfileId = engine === "codex" ? codexProfileId
+  const accountProfileId = engine === "antigravity" ? antigravityProfileId ?? (accountProfiles.length ? "default" : null)
+    : engine === "codex" ? codexProfileId
     : engine === "claude" ? claudeProfileId : null;
   const selectedAccountProfile = accountProfiles.find(
     (profile) => profile.id === accountProfileId) ?? null;
@@ -410,12 +416,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   // A catalog read can fail while direct app-server startup still succeeds.
   // Warn without treating that transient read as an authentication verdict.
   const selectedProfileWarning = selectedProfileMissing
-    ? `所选 ${engine === "codex" ? "Codex" : "Claude"} 账号已移除，请重新选择。`
-    : selectedAccountProfile?.error ?? null;
+    ? `所选 ${ENGINE_LABELS[engine]} 账号已移除，请重新选择。`
+    : selectedAccountProfile?.error ?? (engine === "antigravity" && !geminiSetup ? antigravityProfileWarning : null);
   const setupNotice = geminiSetup === "checking" ? "正在检查此设备的 Gemini 状态…"
     : geminiSetup === "offline" ? "设备连接中断，连接恢复后可使用 Gemini。"
       : engineSetupError ?? (geminiSetup === "unavailable"
-        ? "此设备的 Gemini 尚未就绪。请检查是否安装了 Antigravity CLI（agy），并确认 Wrapper 已启用 Gemini。"
+        ? antigravityProfileWarning || "此设备的 Gemini 尚未就绪。请检查是否安装了 Antigravity CLI（agy），并确认 Wrapper 已启用 Gemini。"
         : engine === "dsh" ? dshError : antigravity?.error);
   const setupWarning = setupNotice && <p role={geminiSetup === "checking" ? "status" : "alert"}
     className={`newchat-profile-error${geminiSetup === "checking" ? " is-checking" : ""}`}>{setupNotice}</p>;
@@ -764,7 +770,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   );
   const showProfileSelector = accountProfiles.length > 1
     || selectedProfileMissing;
-  const pickAccountProfile = engine === "codex"
+  const pickAccountProfile = engine === "antigravity" ? onPickAntigravityProfile : engine === "codex"
     ? onPickCodexProfile : onPickClaudeProfile;
   const profileSelector = engine === "dsh" ? (
     <Suspense fallback={null}><DshPresetPicker presets={dshPresets} value={dshPreset}
@@ -772,20 +778,22 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
   ) : showProfileSelector ? (
     <ChoicePicker key={`${controlScopeKey}:account`} className="newchat-profile"
       showChevron={space === "work"}
-      label={`选择 ${engine === "codex" ? "Codex" : "Claude"} 账号`}
+      label={`选择 ${ENGINE_LABELS[engine]} 账号`}
       value={accountProfileId ?? ""} onChange={value => pickAccountProfile?.(value)}
       disabled={creating || importing || !pickAccountProfile}
       options={[
         ...(selectedProfileMissing && accountProfileId
           ? [{ value: accountProfileId, label: "已移除账号", disabled: true }] : []),
+        ...(engine === "antigravity" && !accountProfiles.length
+          ? [{ value: "default", label: "default", icon: "user" as const }] : []),
         ...accountProfiles.map(profile => ({ value: profile.id,
-          label: codexProfilePresentation(accountProfiles, defaultAccountProfileId, profile.id)?.fullLabel ?? profile.label,
+          label: codexProfilePresentation(accountProfiles, defaultAccountProfileId, profile.id, engine === "antigravity")?.fullLabel ?? profile.label,
           description: profile.error ? "目录暂不可用" : undefined, icon: "user",
         })),
       ]}>
       <Icon name="user" size={14} />{space === "work" && <span>账号</span>}
       <b>{selectedProfileMissing ? "已移除账号" : codexProfilePresentation(
-        accountProfiles, defaultAccountProfileId, accountProfileId,
+        accountProfiles, defaultAccountProfileId, accountProfileId, engine === "antigravity",
       )?.fullLabel ?? "选择账号"}</b>
     </ChoicePicker>
   ) : null;

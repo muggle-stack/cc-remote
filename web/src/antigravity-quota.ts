@@ -5,6 +5,7 @@ import type { RelayWs } from "./ws";
 export type AntigravityQuotaReading = Pick<AntigravityQuota, "groups" | "plan" | "observed_at" | "error">;
 
 export interface AntigravityQuotaView {
+  gateway?: string;
   reading: AntigravityQuotaReading | null;
   loading: boolean;
 }

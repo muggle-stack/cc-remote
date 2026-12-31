@@ -5,8 +5,9 @@
 ## Unreleased
 
 - Use DSH 0.4 alongside supported 0.2 and 0.3 installations. Choose the correct workspace when directories overlap and jump to matching search results.
+- Select a Gemini gateway account when starting a Code session, and filter sessions by account. Existing Gemini sessions stay with the default account.
 
-Wire protocol v109 adds DSH workspace and search selectors. Update Relay and Web together, then upgrade the Wrapper to use these selectors.
+Wire protocol v109 adds DSH workspace and search selectors and Gemini account selection. Update Relay and Web together, then upgrade the Wrapper and any separate Gemini service before enabling additional accounts.
 
 ## v6.0.26
 

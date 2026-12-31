@@ -20,6 +20,7 @@ export interface SkillCatalogRequest {
   space: Space;
   cwd: string;
   skillsOnly: boolean;
+  antigravityProfileId?: string | null;
   claudeProfileId?: string | null;
   codexProfileId?: string | null;
   sid?: string | null;
@@ -82,6 +83,8 @@ export const skillCatalogResponseMatches = (
   && (!read.cwd || response.cwd === read.cwd)
   && response.skills_only === read.skillsOnly
   && (read.engine !== "dsh" || (response.sid ?? null) === (read.sid ?? null))
+  && (read.engine !== "antigravity"
+    || (response.antigravity_profile_id ?? null) === (read.antigravityProfileId ?? null))
   && (read.engine !== "codex"
     || (response.codex_profile_id ?? null)
       === (read.codexProfileId ?? null))

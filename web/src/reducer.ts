@@ -26,7 +26,7 @@ import type {
   QueryImg, QueryFile, QueuedQueryWaitReason, DirEntry, AssistantChannel, ProcessStatus,
   CollaborationModeName, Notice, RateLimitUpdate,
   StatusRateLimit, StatusRateWindow, SessionControl, PermissionProfileInfo,
-  PreviewAuthorizationOperation, ClaudeProfileInfo, CodexProfileInfo,
+  PreviewAuthorizationOperation, AntigravityProfileInfo, ClaudeProfileInfo, CodexProfileInfo,
   CodexTerminalFence, AutoCompact, AutoCompactMode,
   BackgroundProcessItem, CodexContext,
 } from "./protocol";
@@ -148,7 +148,7 @@ export function modelCatalogScopeKey(
   cwd?: string | null,
   sessionId?: string | null,
 ): string {
-  const account = (engine === "codex" || engine === "claude") && profileId
+  const account = (engine === "codex" || engine === "claude" || engine === "antigravity") && profileId
     ? `${engine}\u0000${profileId}`
     : engine;
   if ((engine === "codex" || engine === "antigravity") && sessionId) return `${account}\u0000session:${sessionId}`;
@@ -156,7 +156,7 @@ export function modelCatalogScopeKey(
 }
 
 export function nativeProfileSessionId(sessionId: string): string {
-  const separator = sessionId.indexOf("@");
+  const separator = sessionId.startsWith("agy@") ? sessionId.lastIndexOf("@") : sessionId.indexOf("@");
   return separator >= 0 ? sessionId.slice(separator + 1) : sessionId;
 }
 
@@ -439,8 +439,11 @@ export interface SessionRuntime {
 
 export interface AppState {
   antigravityAvailable?: boolean;
+  antigravityProfileWarning?: string | null;
+  antigravityProfiles?: AntigravityProfileInfo[];
   engineSetupErrors?: Partial<Record<Engine, string>>;
   antigravityCatalog?: {
+    profileId?: string | null;
     cwd?: string | null;
     model?: string | null;
     options: AntigravityOption[];
@@ -481,6 +484,7 @@ export interface AppState {
     autoCompactThresholdTokens: number | null;
     claudeProfileId: string | null;
     codexProfileId: string | null;
+    antigravityProfileId?: string | null;
   } | null;
   // Public labels/errors only; CLAUDE_CONFIG_DIR never crosses the wire.
   claudeProfiles: ClaudeProfileInfo[];
@@ -658,8 +662,9 @@ export type Action =
   | { type: "prune_runtimes"; protectedSids: string[]; budget?: { runtimes: number; previews: number } }
   | { type: "answer_question"; sid: string; ask_id: string }
   | { type: "dismiss_notice"; sid: string; noticeId: string }
-  | { type: "enter_new_chat"; cwd: string; cwdSource?: "default" | "inherited" | "explicit"; model?: string | null; effort?: string | null; autoCompactMode?: AutoCompactMode; autoCompactThresholdTokens?: number | null; claudeProfileId?: string | null; codexProfileId?: string | null }
+  | { type: "enter_new_chat"; cwd: string; cwdSource?: "default" | "inherited" | "explicit"; model?: string | null; effort?: string | null; autoCompactMode?: AutoCompactMode; autoCompactThresholdTokens?: number | null; claudeProfileId?: string | null; codexProfileId?: string | null; antigravityProfileId?: string | null }
   | { type: "set_new_chat_cwd"; cwd: string; cwdSource?: "default" | "inherited" | "explicit" }
+  | { type: "set_new_chat_antigravity_profile"; profileId: string }
   | { type: "set_new_chat_codex_profile"; scopeKey: string; profileId: string }
   | { type: "set_new_chat_claude_profile"; scopeKey: string; profileId: string }
   | { type: "clear_scope_cwd"; scopeKey: string }
@@ -2735,6 +2740,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         wrapperOnline: action.connState === "connected" ? state.wrapperOnline : false,
         btwCatalogReady: action.connState === "connected" && state.btwCatalogReady,
         antigravityAvailable: action.connState === "connected" ? state.antigravityAvailable : undefined,
+        antigravityProfileWarning: action.connState === "connected" ? state.antigravityProfileWarning : undefined,
         engineSetupErrors: action.connState === "connected" ? state.engineSetupErrors : undefined,
         wrapperConnection: action.connState === "connected" ? "syncing" : undefined,
         // Pagination waiters are frozen to one underlying socket generation.
@@ -3732,6 +3738,7 @@ function reduceCurrent(state: AppState, action: Action): AppState {
               : null,
           claudeProfileId: action.claudeProfileId ?? null,
           codexProfileId: action.codexProfileId ?? null,
+          ...(action.antigravityProfileId ? { antigravityProfileId: action.antigravityProfileId } : {}),
         },
       };
     case "set_new_chat_cwd":
@@ -3740,6 +3747,14 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         cwd: action.cwd,
         cwdSource: action.cwdSource ?? "explicit",
       } } : state;
+    case "set_new_chat_antigravity_profile": {
+      if (!state.newChat || (action.profileId !== "default"
+          && !state.antigravityProfiles?.some(profile => profile.id === action.profileId))) return state;
+      return { ...state, antigravityCatalog: undefined, newChat: {
+        ...state.newChat, antigravityProfileId: action.profileId === "default" ? null : action.profileId,
+        model: null, modelSource: undefined, effort: null,
+      } };
+    }
     case "set_new_chat_codex_profile": {
       if (!state.newChat
           || !state.codexProfiles.some((profile) => profile.id === action.profileId)) {
@@ -4476,6 +4491,7 @@ function reduceEvent(
         sessions,
         runtimes,
         cwdByScope,
+        antigravityProfiles: e.engine === "antigravity" ? e.antigravity_profiles ?? [] : state.antigravityProfiles,
         claudeProfiles,
         defaultClaudeProfileId,
         claudeProfileByScope,
@@ -5612,7 +5628,8 @@ function reduceEvent(
     case "antigravity_quota":
       return state;
     case "antigravity_availability":
-      return { ...state, antigravityAvailable: e.enabled, wrapperOnline: true,
+      return { ...state, antigravityAvailable: e.enabled, antigravityProfileWarning: e.profile_warning,
+        antigravityProfiles: e.antigravity_profiles ?? [], wrapperOnline: true,
         engineSetupErrors: e.enabled && state.engineSetupErrors?.antigravity
           ? { ...state.engineSetupErrors, antigravity: undefined } : state.engineSetupErrors };
     case "antigravity_state":
@@ -5631,12 +5648,13 @@ function reduceEvent(
           ? (e.codex_profile_id ?? state.defaultCodexProfileId)
           : e.engine === "claude"
             ? (e.claude_profile_id ?? state.defaultClaudeProfileId)
-            : null,
+            : e.engine === "antigravity" && !e.sid ? e.antigravity_profile_id : null,
         null,
         e.engine === "codex" || e.engine === "antigravity" ? e.sid : null,
       );
       if (e.engine === "antigravity" && !e.sid && (
-        e.cwd !== state.newChat?.cwd || (e.antigravity_model ?? null) !== (state.newChat?.model ?? null)
+        (e.antigravity_profile_id ?? null) !== (state.newChat?.antigravityProfileId ?? null)
+        || e.cwd !== state.newChat?.cwd || (e.antigravity_model ?? null) !== (state.newChat?.model ?? null)
       )) return state;
       const catalogKey = (e.engine === "claude" || e.engine === "antigravity") && e.cwd ? `${cacheKey}\u0000${e.cwd}` : cacheKey;
       const catalog = e.models.length || e.engine === "dsh"
@@ -5685,7 +5703,7 @@ function reduceEvent(
       return {
         ...state, catalog, catalogDefault, catalogDefaultEffort,
         ...(e.engine === "antigravity" ? { antigravityCatalog: {
-          cwd: e.cwd, model: e.antigravity_model,
+          cwd: e.cwd, model: e.antigravity_model, profileId: e.antigravity_profile_id,
           options: e.antigravity_options ?? [], commands: e.antigravity_commands ?? [], error: e.error,
         } } : {}),
         ...(e.engine === "dsh" ? { dshPresets: e.dsh_presets ?? [], dshWorkspaces: e.dsh_workspaces ?? [], dshPermissions: e.dsh_permissions ?? [], dshError: e.error ?? null } : {}),
@@ -5702,7 +5720,7 @@ function reduceEvent(
         runtimes: resetRuntimeSync(state.runtimes),
         btwCatalogReady: false,
         wrapperOnline: false,
-        antigravityAvailable: undefined,
+        antigravityAvailable: undefined, antigravityProfileWarning: undefined,
         engineSetupErrors: undefined,
         banner: "machine offline — waiting for reconnect",
         wrapperConnection: "offline",
@@ -5715,7 +5733,8 @@ function reduceEvent(
       // client's Hello replay/snapshot before draining any queued turns.
       return { ...state, runtimes: resetRuntimeSync(state.runtimes),
         wrapperOnline: false, wrapperConnection: "syncing", btwCatalogReady: false,
-        antigravityAvailable: undefined, engineSetupErrors: undefined,
+        antigravityAvailable: undefined, antigravityProfileWarning: undefined,
+        engineSetupErrors: undefined,
         banner: "machine reconnected — syncing…" };
     case "diff_report":
       if (!state.artifact || state.artifact.file !== e.file
@@ -6556,7 +6575,7 @@ function reduceEvent(
           runtimes: resetRuntimeSync(state.runtimes),
           btwCatalogReady: false,
           wrapperOnline: false,
-          antigravityAvailable: undefined,
+          antigravityAvailable: undefined, antigravityProfileWarning: undefined,
           engineSetupErrors: undefined,
           banner: "设备离线，正在等待重新连接…",
           wrapperConnection: "offline",
