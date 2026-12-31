@@ -161,7 +161,7 @@ assert.match(appSource,
   /restoringSurfaceScope === activeScopeKey \? \([\s\S]{0,220}正在恢复会话/,
   "only the exact active machine/engine/space restore scope may show the loading gate");
 assert.match(appSource,
-  /!state\.newChat \|\| newChatCodexProfileMissing\s*\|\| newChatClaudeProfileMissing\s*\|\| restoringSurfaceScope === activeScopeKey/,
+  /!state\.newChat \|\| newChatProfileMissing\s*\|\| restoringSurfaceScope === activeScopeKey/,
   "the first-message path must fail closed even if a stale composer invokes it");
 assert.match(appSource,
   /if \(!current\.newChat\) \{[\s\S]{0,500}cwd: inheritedCwd \|\| "~"[\s\S]{0,500}scope === focusScopeKey \? null : scope/,
@@ -212,6 +212,39 @@ try {
           blocks: [{ kind: "text", message_id: "answer", done: true, text: machine }] }],
       } },
     });
+    const gateway = "agy@backup@native";
+    const profiles = [{ id: "default", label: "default" }, { id: "backup", label: "Gateway" }];
+    cache.remember("mac", "antigravity", "code", {
+      ...stateFor("Mac answer"), focusedSid: gateway,
+      sessions: [{ session_id: gateway, engine: "antigravity", space: "code" }],
+      runtimes: { [gateway]: stateFor("Mac answer").runtimes[sid] },
+      antigravityProfiles: profiles, antigravityAvailable: true,
+    });
+    const gatewayView = cache.get("mac", "antigravity", "code");
+    const returned = reduce(stateFor("VPS answer"), { type: "restore_device_view", view: gatewayView });
+    assert.deepEqual(returned.antigravityProfiles, profiles);
+    assert.equal(returned.focusedSid, gateway);
+    assert.equal(returned.antigravityAvailable, undefined);
+    assert.equal(returned.wrapperOnline, false);
+    assert.equal(cache.get("vps", "antigravity", "code"), undefined);
+
+    const warned = reduce(returned, { type: "event", event: {
+      type: "antigravity_availability", enabled: true, profile_warning: "检查账号配置",
+      antigravity_profiles: profiles,
+    } });
+    assert.equal(reduce(warned, { type: "conn", connState: "connected" }).antigravityProfileWarning, "检查账号配置");
+    for (const action of [
+      { type: "conn", connState: "reconnecting" },
+      { type: "event", event: { type: "wrapper_disconnected" } },
+      { type: "event", event: { type: "wrapper_reconnected" } },
+      { type: "event", event: { type: "error", code: "wrapper_offline", message: "offline" } },
+    ]) {
+      const reset = reduce(warned, action);
+      assert.equal(reset.antigravityAvailable, undefined);
+      assert.equal(reset.antigravityProfileWarning, undefined);
+      assert.deepEqual(reset.antigravityProfiles, profiles);
+    }
+
     cache.remember("mac", "codex", "code", stateFor("Mac answer"));
     cache.remember("vps", "codex", "code", stateFor("VPS answer"));
     const view = cache.get("mac", "codex", "code");

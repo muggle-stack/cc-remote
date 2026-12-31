@@ -21,12 +21,12 @@ from cc_remote.update import UpdateError
 from cc_remote.update_jobs import read_json, write_json
 from cc_remote.protocol import (
     ASK_OPTION_MAX_COUNT, ASK_QUESTION_MAX_CHARS, ASK_QUESTION_MAX_COUNT, ERR_BAD_PROMPT, ERR_BUSY, ERR_NOT_STEERABLE,
-    MAX_BACKGROUND_PROCESS_ITEMS, AgentDetail, AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityState,
+    MAX_BACKGROUND_PROCESS_ITEMS, AgentDetail, AntigravityAuthResult, AntigravityAvailability, AntigravityOption, AntigravityProfileInfo, AntigravityState,
     AskQuestion, BackgroundProcessItem, ContextReport, Effort,
     EngineCapabilities, Error, History, HistoryImage, Model, Models, NativeCommandInfo, Notice, Perm,
     ProcessEvent, ProcessStatus, Query, SessionActivity,
     SessionFocus, SessionInfo, SessionList, SessionListInvalidated, StateEvent,
-    TurnBinding, TurnDetail, TurnNavigation, TurnSteered, TurnUsage, UserMsg,
+    TurnBinding, TurnDetail, TurnNavigation, TurnSteered, TurnUsage, UserMsg, antigravity_catalog_error,
 )
 from cc_remote.session_messages import reference
 from cc_remote.wrapper.antigravity_client import (
@@ -39,6 +39,7 @@ from cc_remote.wrapper.antigravity_history import (
     read_native_subagent_statuses, read_native_turn_times, read_recent_checkpoint,
 )
 from cc_remote.wrapper.antigravity_metadata import AntigravityMetadata, AntigravityMetadataStore
+from cc_remote.wrapper.antigravity_profiles import gateway_home, gateway_launch, read_profiles, session_account
 from cc_remote.wrapper.antigravity_quota import AntigravityQuotaReader
 from cc_remote.wrapper.antigravity_stream import (
     MCP_SEND_MESSAGE, AntigravityTranscript, config_options, context_usage, event_id, native_diff, prompt_usage, records, slash_commands,
@@ -290,16 +291,21 @@ class AntigravityHandle:
 
 
 class AntigravityRuntime:
-    def __init__(self, machine, *, launch_factory=AntigravityLaunch.require_local, args=()):
+    def __init__(self, machine, *, launch_factory=AntigravityLaunch.require_local, args=(),
+                 owner=None, profile_id="default"):
+        # One ACP client, event stream and catalog per native home. Keep the
+        # device-wide session pool, mutation ledger and history budget shared.
+        self.owner = owner or self
+        self.profile_id = profile_id
         self.machine = machine
         self.launch_factory = launch_factory
         self.opted_out = antigravity_opted_out
         self.args = args
         self.client: AcpClient | None = None
         self.connect_lock = asyncio.Lock()
-        self.setup_lock = asyncio.Lock()
-        self.controls_lock = asyncio.Lock()
-        self.auth_lock = asyncio.Lock()
+        self.setup_lock = owner.setup_lock if owner else asyncio.Lock()
+        self.controls_lock = owner.controls_lock if owner else asyncio.Lock()
+        self.auth_lock = owner.auth_lock if owner else asyncio.Lock()
         self.quota = AntigravityQuotaReader()
         self.draining = False
         self.install_fence: Path | None = None
@@ -307,14 +313,15 @@ class AntigravityRuntime:
         self.early_controls: OrderedDict[str, AntigravityHandle] = OrderedDict()
         self.early_subagents: OrderedDict[str, tuple[ProcessStatus, float]] = OrderedDict()
         owner_state = Path(machine.cfg.antigravity_owner_state_dir or machine.cfg.state_dir)
-        self.mutations = DshMutationJournal(owner_state, engine=_ENGINE, label="Gemini", error_type=AcpError)
+        self.mutations = owner.mutations if owner else DshMutationJournal(owner_state, engine=_ENGINE, label="Gemini", error_type=AcpError)
         self.control_store = AntigravityControlStore(owner_state)
         self.metadata = AntigravityMetadataStore(owner_state)
         # Earlier catalogs may point at sessions created in a project.
-        self.catalog_path = owner_state / "antigravity-control-catalog.json"
+        suffix = "" if not owner else "-" + profile_id
+        self.catalog_path = owner_state / f"antigravity-control-catalog{suffix}.json"
         self.catalog: OrderedDict[str | None, tuple[float, AntigravityHandle, str | None]] = OrderedDict()
         self.catalog_refresh_client: AcpClient | None = None
-        self.cached_history = HistoryPayloadCache[str, NativeHistory](
+        self.cached_history = owner.cached_history if owner else HistoryPayloadCache[str, NativeHistory](
             2, machine._resource_budget.gemini_history_bytes, lambda entry: entry.transcript.total_bytes)
         self.history_cache_hits = 0
         self.history_projections = 0
@@ -322,11 +329,49 @@ class AntigravityRuntime:
         # The running ACP process can continue listing records deleted by the CLI.
         self.deleted_sessions: set[str] = set()
 
+        if not owner:
+            self.accounts = {"default": self}
+            self.profile_warning = None
+            try:
+                self.labels = read_profiles(owner_state)
+            except (OSError, UpdateError, ValueError, RecursionError):
+                log.warning("Invalid antigravity-profiles.json; additional Gemini accounts disabled")
+                self.profile_warning = "Gemini 多账号配置读取失败，目前仅可使用默认账号。请检查 antigravity-profiles.json 的格式和权限。"
+                self.labels = {}
+            for key in self.labels:
+                self.accounts[key] = AntigravityRuntime(machine, owner=self, profile_id=key, args=args)
+
+    def account(self, sid=None, requested=None):
+        key = session_account(sid) if sid else (requested or "default")
+        if key not in self.owner.accounts or (requested and requested != key):
+            raise AcpError("profile", "Gemini 账号不可用或与会话不匹配，请重新选择账号。")
+        return self.owner.accounts[key]
+
+    def wire_id(self, native):
+        return wire_session_id(native, self.profile_id)
+
+    def native_id(self, sid):
+        if self.account(sid) is not self:
+            raise AcpError("scope", "Gemini 会话与账号不匹配。")
+        return sid.rsplit("@", 1)[-1]
+
+    def profile_info(self, errors=None):
+        if not self.owner.labels:
+            return []
+        return [AntigravityProfileInfo(id=key, label=label, error=(errors or {}).get(key))
+                for key, label in ({"default": "default", **self.owner.labels}).items()]
+
+    def launch(self):
+        base = self.owner.launch_factory()
+        if self is not self.owner and base is not None:
+            return gateway_launch(base, self.profile_id)
+        return base
+
     def _available_launch(self):
-        if self.opted_out():
+        if self.owner.opted_out():
             return None
         try:
-            return self.launch_factory()
+            return self.launch()
         except AcpError:
             return None
 
@@ -335,12 +380,13 @@ class AntigravityRuntime:
 
     def availability(self, cmd):
         return AntigravityAvailability(
-            enabled=self.available(), to=cmd.client_id,
+            enabled=self.available(), to=cmd.client_id, antigravity_profiles=self.profile_info(),
+            profile_warning=self.owner.profile_warning,
             route_id=getattr(cmd, "route_id", None),
         )
 
     def admission_paused(self):
-        return self.draining or (self.install_fence is not None and self.install_fence.exists())
+        return self.owner.draining or (self.owner.install_fence is not None and self.owner.install_fence.exists())
 
     def targets(self, cmd):
         engine = getattr(cmd, "engine", None)
@@ -366,12 +412,23 @@ class AntigravityRuntime:
             # and wrapper-owned queues continue on the resident ACP process.
             if cmd.type in _NEW_WORK and self.opted_out():
                 raise AcpError("unavailable", "此设备已关闭 Gemini 新会话和消息。")
-            if cmd.type == "query":
-                await self.context(cmd.sid)
-                return UNHANDLED_COMMAND
             if cmd.type in _COMMON:
                 return UNHANDLED_COMMAND
-            handler = getattr(self, "handle_" + cmd.type, None)
+            sid = self.sid(cmd)
+            if not sid and cmd.type in {"query", "interrupt", "get_context", "set_model", "set_effort", "set_perm"}:
+                focused = self.machine._focused_ctx()
+                if focused and focused.engine == _ENGINE:
+                    sid = focused.key
+            requested = getattr(cmd, "antigravity_profile_id", None)
+            # Only the new-chat picker can select a gateway for a fresh session.
+            # A stale view SID must not silently change its destination.
+            if cmd.type == "new_session":
+                requested = requested or "default"
+            account = self.account(sid, requested)
+            if cmd.type == "query":
+                await account.context(cmd.sid)
+                return UNHANDLED_COMMAND
+            handler = getattr(account, "handle_" + cmd.type, None)
             if handler is None:
                 raise AcpError("unsupported", "当前 Gemini ACP 不支持此操作。")
             return await handler(cmd)
@@ -381,8 +438,9 @@ class AntigravityRuntime:
     async def error(self, cmd, exc):
         sid = self.sid(cmd)
         target = {"sid": sid, "to": getattr(cmd, "client_id", None)}
-        if cmd.type == "get_models":
-            return await self.send(Models(engine=_ENGINE, cwd=cmd.cwd, antigravity_model=cmd.antigravity_model, error=str(exc), **target))
+        if cmd.type in {"get_models", "get_engine_capabilities"}:
+            return await self.send(antigravity_catalog_error(
+                cmd, str(exc), to=cmd.client_id, default_cwd=self.machine.cfg.cc_cwd))
         if cmd.type == "antigravity_auth":
             client = self.client
             return await self.send(AntigravityAuthResult(
@@ -449,7 +507,7 @@ class AntigravityRuntime:
                     return self.client
                 await self.client.close()
                 await self.close_tools(self.client)
-            launch = self.launch_factory()
+            launch = self.launch()
             if launch is None:
                 raise AcpError("unavailable", "此设备未启用 Gemini 或没有安装 agy。")
             client = AcpClient(launch, self.on_update,
@@ -461,6 +519,8 @@ class AntigravityRuntime:
             return client
 
     async def close(self):
+        if self is self.owner:
+            await asyncio.gather(*(account.close() for account in self.accounts.values() if account is not self))
         self.quota.invalidate()
         if self.client:
             client = self.client
@@ -526,7 +586,7 @@ class AntigravityRuntime:
         for _ in range(100):
             result = await client.call("session/list", params)
             for row in records(result.get("sessions")):
-                sid = wire_session_id(row.get("sessionId"))
+                sid = self.wire_id(row.get("sessionId"))
                 if sid and sid not in self.deleted_sessions:
                     rows[sid] = row
                     if sid == wanted:
@@ -539,6 +599,9 @@ class AntigravityRuntime:
         return rows
 
     async def session_cwd(self, sid):
+        account = self.account(sid)
+        if account is not self:
+            return await account.session_cwd(sid)
         ctx = self.machine.sessions.get(sid)
         if ctx and ctx.engine == _ENGINE:
             return ctx.cwd
@@ -581,7 +644,7 @@ class AntigravityRuntime:
         cwd = cwd or client.cwd
         if cwd is None:
             raise AcpError("startup", "无法创建 Gemini 私有控制目录。")
-        handle = AntigravityHandle(client, sid[4:] if sid else "")
+        handle = AntigravityHandle(client, self.native_id(sid) if sid else "")
         handle.transcript.native_id = handle.native_id
         self.opening = handle
         tools = None
@@ -607,7 +670,7 @@ class AntigravityRuntime:
             tool_params = await self._tool_params(client, tools, browse=method == "session/resume")
             result = await client.call(method, {**params, **tool_params})
             native_id = result.get("sessionId", handle.native_id)
-            if wire_session_id(native_id) is None or (handle.native_id and handle.native_id != native_id):
+            if self.wire_id(native_id) is None or (handle.native_id and handle.native_id != native_id):
                 raise AcpError("identity", "本机 agy 返回了不匹配的会话标识。")
             # The session ID is established by the RPC reply. A late update
             # from an earlier catalog probe cannot claim a new session.
@@ -681,6 +744,9 @@ class AntigravityRuntime:
             if focused is None or focused.engine != _ENGINE:
                 raise AcpError("session", "请选择 Gemini 会话。")
             sid = focused.key
+        account = self.account(sid)
+        if account is not self:
+            return await account.context(sid)
         ctx = self.machine.sessions.get(sid)
         if self.reusable(ctx):
             self.trusted_workspace(ctx.cwd)
@@ -739,7 +805,7 @@ class AntigravityRuntime:
             raise AcpError("capacity", "会话驻留已满，请先结束一个运行中的会话。")
 
     def add_context(self, handle, cwd):
-        sid = wire_session_id(handle.native_id)
+        sid = self.wire_id(handle.native_id)
         ctx = SessionContext(
             session_id=sid, key=sid, engine=_ENGINE, sdk=handle, cwd=cwd,
             buffer=RingBuffer(self.machine.cfg.ring_max_events, self.machine.cfg.ring_max_bytes),
@@ -749,10 +815,11 @@ class AntigravityRuntime:
             handle.tools.bind(ctx)
         return ctx
 
-    async def list_sessions(self):
+    async def _account_sessions(self):
         entries = await self.rows()
         for sid, ctx in self.machine.sessions.items():
-            if ctx.engine == _ENGINE and sid not in entries and ctx.sdk.connected:
+            if (ctx.engine == _ENGINE and sid not in entries and ctx.sdk.connected
+                    and self.wire_id(ctx.sdk.native_id) == sid):
                 entries[sid] = {"sessionId": ctx.sdk.native_id, "cwd": ctx.cwd, "updatedAt": ctx.sdk.opened_at}
         metadata = await asyncio.to_thread(self.metadata.all)
         sessions = []
@@ -763,6 +830,7 @@ class AntigravityRuntime:
             local = metadata.get(sid, AntigravityMetadata())
             session = SessionInfo(
                 session_id=sid, native_session_id=row["sessionId"], engine=_ENGINE,
+                antigravity_profile_id=self.profile_id if self.owner.labels else None,
                 cwd=text(row.get("cwd"), 4096) or None,
                 summary=local.title or (ctx.sdk.title if ctx else None) or text(row.get("title"), 512) or None,
                 last_modified=text(row.get("updatedAt"), 128) or None,
@@ -775,13 +843,33 @@ class AntigravityRuntime:
                 session.completion_unread = presentation.completion_unread
                 session.completion_revision = presentation.completion_revision
             sessions.append(session)
+        return sessions
+
+    async def list_sessions(self, *, errors=None):
+        accounts = self.owner.accounts
+        if len(accounts) == 1:
+            sessions = await self._account_sessions()
+        else:
+            sessions = []
+
+            async def collect(key, account):
+                try:
+                    sessions.extend(await account._account_sessions())
+                except AcpError as exc:
+                    log.warning("Gemini account catalog unavailable", profile=key, code=exc.code)
+                    if errors is not None:
+                        errors[key] = "此账号的会话列表暂不可用，请检查本机 Gemini 配置。"
+
+            await asyncio.gather(*(collect(key, account) for key, account in accounts.items()))
         sessions.sort(key=lambda row: row.last_modified or "", reverse=True)
         return sessions
 
     async def handle_list_sessions(self, cmd):
-        sessions = await self.list_sessions()
+        errors = {}
+        sessions = await self.list_sessions(errors=errors)
         return await self.send(SessionList(
-            engine=_ENGINE, sessions=sessions, request_id=cmd.cmd_id, to=cmd.client_id))
+            engine=_ENGINE, sessions=sessions, request_id=cmd.cmd_id, to=cmd.client_id,
+            antigravity_profiles=self.profile_info(errors)))
 
     async def handle_switch_session(self, cmd):
         ctx = await self.context(cmd.session_id)
@@ -810,7 +898,7 @@ class AntigravityRuntime:
 
     async def handle_delete_session(self, cmd):
         sid = cmd.session_id
-        native_id = sid.removeprefix("agy@")
+        native_id = self.native_id(sid)
         if not sid.startswith("agy@") or not is_full_conversation_id(native_id):
             raise AcpError("identity", "删除 Gemini 会话需要完整的原生会话 ID。")
 
@@ -880,6 +968,8 @@ class AntigravityRuntime:
         return AcpError("outcome_unknown", "上次 Gemini 请求结果待核实，请查看原生会话后再发送。", unknown=True)
 
     async def handle_antigravity_auth(self, cmd):
+        if self is not self.owner:
+            raise AcpError("profile", "请在设备上配置 Gemini 网关账号。")
         client = await self.connection()
         fields = {"request_id": cmd.cmd_id, "to": cmd.client_id, "methods": client.auth_methods}
         if cmd.method is None:
@@ -940,6 +1030,9 @@ class AntigravityRuntime:
             self.validate_input(cmd)
         cwd = self.trusted_workspace(_cwd(cmd.cwd or self.machine.cfg.cc_cwd))
         fields = cmd.model_dump(exclude={"v", "ts", "cmd_id", "client_id", "owner_id", "to", "route_id"})
+        if self is self.owner:
+            # Keep the digest of legacy requests stable across the protocol upgrade.
+            fields.pop("antigravity_profile_id", None)
         identity, fresh, previous = await self.mutation_intent(cmd, "create", fields)
         if not fresh:
             sid = previous["sid"]
@@ -954,10 +1047,10 @@ class AntigravityRuntime:
             try:
                 handle = await self.open_native(cwd, interactive=True)
             except AcpError as exc:
-                if exc.code in {"workspace_untrusted", "workspace_config", "directory"}:
+                if exc.code in {"workspace_untrusted", "workspace_config", "directory", "profile"}:
                     await asyncio.to_thread(self.mutations.discard_unsent, identity)
                 raise
-            sid = wire_session_id(handle.native_id)
+            sid = self.wire_id(handle.native_id)
             try:
                 await asyncio.to_thread(self.mutations.created, identity, sid)
                 configured = handle.client.launch.default_model
@@ -1089,7 +1182,7 @@ class AntigravityRuntime:
         except (OSError, ValueError, UpdateError):
             raise AcpError("catalog_state", "无法读取本机 Gemini 模型目录状态。") from None
         native_id = saved.get("session_id")
-        sid = wire_session_id(native_id)
+        sid = self.wire_id(native_id)
         if sid:
             try:
                 handle = await self.open_native(None, sid)
@@ -1187,18 +1280,20 @@ class AntigravityRuntime:
         return await self.send(Models(
             engine=_ENGINE, sid=cmd.sid, cwd=cwd, to=cmd.client_id, models=models,
             default_model=handle.model if cmd.sid else native_default, default_effort=effort,
+            antigravity_profile_id=cmd.antigravity_profile_id,
             antigravity_model=cmd.antigravity_model, antigravity_options=options,
             antigravity_commands=handle.commands,
         ))
 
     async def handle_get_engine_capabilities(self, cmd):
         cwd = _cwd(cmd.cwd or self.machine.cfg.cc_cwd)
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = (Path.home() if self is self.owner else gateway_home(self.profile_id)) / ".gemini"
         items = await asyncio.to_thread(antigravity_capabilities, cwd, gemini_dir,
                                         skills_only=cmd.skills_only)
         return await self.send(EngineCapabilities(
             engine=_ENGINE, space="code", request_id=cmd.cmd_id, cwd=cmd.cwd or self.machine.cfg.cc_cwd,
             items=items, to=cmd.client_id, skills_only=cmd.skills_only,
+            antigravity_profile_id=cmd.antigravity_profile_id,
             notes=["配置由 Antigravity CLI 管理。原生命令随会话加载。"],
         ))
 
@@ -1238,7 +1333,7 @@ class AntigravityRuntime:
 
     async def on_update(self, params):
         native_id, update = params.get("sessionId"), params.get("update")
-        sid = wire_session_id(native_id)
+        sid = self.wire_id(native_id)
         if sid is None or not isinstance(update, dict):
             return
         try:
@@ -1477,7 +1572,7 @@ class AntigravityRuntime:
     async def on_native_lifecycle(self, client, native, kind, reason, *, step=None, title=None, recipient=None):
         if client is not self.client or not client.running:
             return
-        ctx = self.machine.sessions.get(wire_session_id(native))
+        ctx = self.machine.sessions.get(self.wire_id(native))
         is_subagent = ctx is None
         if is_subagent:
             if kind not in {"invoke", "stop"} or wire_session_id(native) is None:
@@ -1618,6 +1713,10 @@ class AntigravityRuntime:
             return await self.query(ctx, cmd, steer=True)
 
     async def query(self, ctx, cmd, *, steer=False, launch_receipt=None):
+        account = self.account(ctx.key)
+        if account is not self:
+            return await account.query(ctx, cmd, steer=steer, launch_receipt=launch_receipt)
+
         def check_steer():
             if (not turn or handle.turn is not turn or handle.handoff or ctx.state != "running"
                     or turn.stopping or ctx.pending_asks or len(turn.responses) >= 32 or turn.responses_done):
@@ -1994,13 +2093,16 @@ class AntigravityRuntime:
                 self.client = None
 
     def history_home(self, ctx):
+        if self is not self.owner:
+            return gateway_home(self.profile_id)
         client = ctx.sdk.client if ctx is not None else self.client
         return (_native_home(client.launch) if client is not None else None) or Path.home()
 
     async def history_source(self, sid, *, revision=None, background=False):
-        native_id = sid.removeprefix("agy@")
-        if wire_session_id(native_id) != sid:
-            raise AcpError("scope", "此操作需要 Gemini 会话。")
+        account = self.account(sid)
+        if account is not self:
+            return await account.history_source(sid, revision=revision, background=background)
+        native_id = self.native_id(sid)
         local_revision = (revision or "").startswith(NATIVE_HISTORY_REVISION + "-")
         ctx = self.machine.sessions.get(sid)
         if ctx and ctx.engine == _ENGINE and ctx.sdk.history_params is None and not local_revision:
@@ -2028,9 +2130,9 @@ class AntigravityRuntime:
                 raise AcpError("history_unavailable", "本机没有此 Gemini 会话可读取的历史转录。")
             # Only the native reader can validate the source and the catalog.
             if previous is history:
-                self.history_cache_hits += 1
+                self.owner.history_cache_hits += 1
             else:
-                self.history_projections += 1
+                self.owner.history_projections += 1
             self.cached_history[sid] = history
             return history, ctx
 
@@ -2060,11 +2162,11 @@ class AntigravityRuntime:
             row.pop("forkPointId", None)
             row.pop("checkpointId", None)
         if cmd.before is None:
-            self.history_build_seq += 1
+            self.owner.history_build_seq += 1
         result = History(
             sid=cmd.session_id, session_id=cmd.session_id, to=cmd.client_id,
             revision=handle.revision, generation=self.machine.instance_id,
-            build_seq=self.history_build_seq, live_seq=ctx.seq if ctx else 0,
+            build_seq=self.owner.history_build_seq, live_seq=ctx.seq if ctx else 0,
             in_progress=bool(ctx and ctx.state != "idle"),
             before=cmd.before, detail=cmd.detail, has_more=start > 0,
             oldest_id=selected[0] if selected else None, newest_id=selected[-1] if selected else None,
@@ -2097,7 +2199,7 @@ class AntigravityRuntime:
         from cc_remote.wrapper.machine import _turn_detail_page
 
         sid = cmd.session_id
-        parent = sid.removeprefix("agy@")
+        parent = self.native_id(sid)
         if (not cmd.client_id or not sid.startswith("agy@") or not is_full_conversation_id(parent)
                 or not cmd.run_id.startswith("agy-subagent-")):
             raise AcpError("agent_unavailable", "Gemini 子代理详情暂不可用。")
@@ -2187,7 +2289,7 @@ class AntigravityRuntime:
             request = self.elicitation
         else:
             return None
-        sid = wire_session_id(params.get("sessionId"))
+        sid = self.wire_id(params.get("sessionId"))
         ctx = self.machine.sessions.get(sid)
         if ctx is None or ctx.engine != _ENGINE:
             return cancel

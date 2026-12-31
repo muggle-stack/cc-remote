@@ -369,7 +369,7 @@ class SessionMessages:
                     sid = session.session_id
                     ref = reference("antigravity", sid)
                     rows[ref] = {
-                        "session_ref": ref, "engine": "antigravity", "account": None,
+                        "session_ref": ref, "engine": "antigravity", "account": session.antigravity_profile_id,
                         "title": (session.summary or session.native_session_id)[:200],
                         "cwd": session.cwd, "state": session.state if controller or sid in machine.sessions else "not_loaded",
                     }

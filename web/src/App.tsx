@@ -112,6 +112,7 @@ const DeviceSheet = lazy(() => import("./components/DeviceSheet").then(m => ({ d
 import { deviceProtocolBlocked, deviceVersionNotice } from "./device-version";
 import { EngineSelector } from "./components/EngineSelector";
 import {
+  geminiProfileIdForSession,
   claudeProfileIdForSession,
   codexProfileIdForSession,
 } from "./codex-profile-presentation";
@@ -798,7 +799,7 @@ export default function App() {
         request.skillsOnly,
         request.codexProfileId,
         request.claudeProfileId,
-        request.sid, request.dshPreset,
+        request.sid, request.dshPreset, request.antigravityProfileId,
       ) ?? null,
     );
   }
@@ -1494,45 +1495,25 @@ export default function App() {
     : null;
   const currentCwd = state.cwdByScope[activeScopeKey] ?? "";
   const newChatCwd = state.newChat?.cwd ?? null;
-  const knownClaudeProfileIds = new Set(
-    state.claudeProfiles.map((profile) => profile.id));
-  const knownCodexProfileIds = new Set(
-    state.codexProfiles.map((profile) => profile.id));
-  const requestedNewChatClaudeProfileId = engine === "claude"
-    ? state.newChat?.claudeProfileId
-      ?? state.claudeProfileByScope[activeScopeKey]
-      ?? state.defaultClaudeProfileId
-    : null;
-  const requestedNewChatCodexProfileId = engine === "codex"
-    ? state.newChat?.codexProfileId
-      ?? state.codexProfileByScope[activeScopeKey]
-      ?? state.defaultCodexProfileId
-    : null;
-  // Preserve an explicitly selected id even if a later registry refresh drops
-  // it. Silently replacing a drafted Work turn with the default account would
-  // cross the user's billing and conversation boundary.
+  // An explicitly chosen account remains selected even if it disappears from
+  // a later registry. Never send its draft using a fallback identity.
   const newChatClaudeProfileId = engine === "claude"
-    ? requestedNewChatClaudeProfileId
-      ?? state.claudeProfiles.find(
-        (profile) => profile.id === state.defaultClaudeProfileId)?.id
-      ?? state.claudeProfiles[0]?.id
-      ?? null
+    ? state.newChat?.claudeProfileId ?? state.claudeProfileByScope[activeScopeKey]
+      ?? state.defaultClaudeProfileId ?? state.claudeProfiles[0]?.id ?? null
     : null;
   const newChatCodexProfileId = engine === "codex"
-    ? requestedNewChatCodexProfileId
-      ?? state.codexProfiles.find(
-        (profile) => profile.id === state.defaultCodexProfileId)?.id
-      ?? state.codexProfiles[0]?.id
-      ?? null
+    ? state.newChat?.codexProfileId ?? state.codexProfileByScope[activeScopeKey]
+      ?? state.defaultCodexProfileId ?? state.codexProfiles[0]?.id ?? null
     : null;
-  const newChatCodexProfileMissing = engine === "codex"
-    && !!newChatCodexProfileId
-    && !knownCodexProfileIds.has(newChatCodexProfileId);
-  const newChatClaudeProfileMissing = engine === "claude"
-    && !!newChatClaudeProfileId
-    && !knownClaudeProfileIds.has(newChatClaudeProfileId);
-  const newChatProfileId = engine === "codex"
-    ? newChatCodexProfileId : newChatClaudeProfileId;
+  const newChatGeminiProfileId = engine === "antigravity" ? state.newChat?.antigravityProfileId ?? null : null;
+  const newChatProfileId = newChatGeminiProfileId ?? newChatCodexProfileId ?? newChatClaudeProfileId;
+  const newChatProfiles = engine === "antigravity" ? state.antigravityProfiles
+    : engine === "codex" ? state.codexProfiles : state.claudeProfiles;
+  const newChatProfileMissing = !!newChatProfileId && !newChatProfiles?.some(profile => profile.id === newChatProfileId);
+  const geminiAccount = state.newChat ? newChatGeminiProfileId : geminiProfileIdForSession(focusedSid);
+  const gatewayAccount = geminiAccount && geminiAccount !== "default" ? geminiAccount : null;
+  const accountQuota = gatewayAccount ? { gateway: gatewayAccount, reading: null, loading: false } : geminiQuota;
+  const newDraftKey = composerDraftKey(machineId, space, engine, newChatGeminiProfileId ? "new:" + newChatGeminiProfileId : "new");
   const engineSetupError = ownsDeviceState ? state.engineSetupErrors?.[engine] : undefined;
   const geminiReady = ownsDeviceState && state.connState === "connected"
     && state.wrapperOnline && state.antigravityAvailable === true && !state.engineSetupErrors?.antigravity;
@@ -1543,6 +1524,7 @@ export default function App() {
       : ownsDeviceState && (state.antigravityAvailable === false || engineSetupError) ? "unavailable" : "checking";
   const newChatAntigravityModel = engine === "antigravity" ? state.newChat?.model : undefined;
   const antigravityCatalog = engine === "antigravity" && geminiReady && state.antigravityCatalog?.cwd === newChatCwd
+    && (state.antigravityCatalog?.profileId ?? null) === newChatGeminiProfileId
     && (state.antigravityCatalog?.model ?? null) === (newChatAntigravityModel ?? null)
     ? state.antigravityCatalog : undefined;
   const newChatCatalogScopeKey = modelCatalogScopeKey(
@@ -1704,8 +1686,8 @@ export default function App() {
     navigationReveal.current = null;
   }, [turnNavigationKey, appearance.turnNavigation]);
   useEffect(() => {
-    if (authed && engine === "antigravity" && geminiReady) requestGeminiQuota();
-  }, [authed, engine, geminiReady, requestGeminiQuota]);
+    if (authed && engine === "antigravity" && geminiReady && !gatewayAccount) requestGeminiQuota();
+  }, [authed, engine, geminiReady, gatewayAccount, requestGeminiQuota]);
   useEffect(() => {
     if (space !== "code" || state.connState !== "connected" || !state.wrapperOnline) return;
     if (!historyView.turns.some((turn) => turn.sourceThreadId?.startsWith("ccr:")
@@ -1854,11 +1836,11 @@ export default function App() {
   const focusedSkillCatalogKey = skillCatalogKey(
     machineId, focusedEngine, space, capabilityCwd,
     focusedCodexProfileId, focusedClaudeProfileId,
-    focusedEngine === "dsh" ? focusedSid : undefined);
+    focusedEngine === "dsh" || focusedEngine === "antigravity" ? focusedSid : undefined);
   const newChatSkillCatalogKey = skillCatalogKey(
     machineId, engine, space, state.newChat?.cwd ?? currentCwd,
     newChatCodexProfileId, newChatClaudeProfileId,
-    engine === "dsh" ? `preset:${newChatDshPreset ?? ""}` : undefined);
+    engine === "dsh" ? `preset:${newChatDshPreset ?? ""}` : newChatGeminiProfileId);
   focusedSkillScopeRef.current = {
     key: focusedSkillCatalogKey,
     engine: focusedEngine,
@@ -1873,15 +1855,15 @@ export default function App() {
   // session. Work has no private cwd until creation, so cannot read a catalog.
   const capabilitiesScope = useMemo<SkillCatalogRequest | null>(() => {
     if (newChatCwd !== null) {
-      if (space === "work" || newChatClaudeProfileMissing || newChatCodexProfileMissing) return null;
+      if (space === "work" || newChatProfileMissing) return null;
       return { key: newChatSkillCatalogKey, engine, space, cwd: newChatCwd,
         skillsOnly: false, claudeProfileId: newChatClaudeProfileId,
-        codexProfileId: newChatCodexProfileId, dshPreset: newChatDshPreset };
+        codexProfileId: newChatCodexProfileId, antigravityProfileId: newChatGeminiProfileId, dshPreset: newChatDshPreset };
     }
     return { key: focusedSkillCatalogKey, engine: focusedEngine, space,
       cwd: capabilityCwd, skillsOnly: false,
       claudeProfileId: focusedClaudeProfileId, codexProfileId: focusedCodexProfileId, sid: focusedSid };
-  }, [newChatCwd, space, newChatClaudeProfileMissing, newChatCodexProfileMissing,
+  }, [newChatCwd, space, newChatProfileMissing, newChatGeminiProfileId,
     newChatSkillCatalogKey, engine, newChatClaudeProfileId, newChatCodexProfileId,
     focusedSkillCatalogKey, focusedEngine, capabilityCwd,
     focusedClaudeProfileId, focusedCodexProfileId, focusedSid, newChatDshPreset]);
@@ -2609,24 +2591,23 @@ export default function App() {
   }, [engine, space]);
   useEffect(() => {
     if (newChatCwd === null || state.connState !== "connected"
-        || !state.wrapperOnline || newChatCodexProfileMissing
-        || newChatClaudeProfileMissing || geminiSetup) return;
+        || !state.wrapperOnline || newChatProfileMissing || geminiSetup) return;
     const request = newChatCatalogRequest(
       engine, space, newChatCwd,
       newChatCodexProfileId, newChatClaudeProfileId);
     if (!request) return;
     wsRef.current?.sendGetModels(
       request.engine, request.cwd,
-      request.codexProfileId, request.claudeProfileId, undefined, newChatAntigravityModel);
+      request.codexProfileId, request.claudeProfileId, undefined, newChatAntigravityModel, newChatGeminiProfileId);
   }, [
     engine,
     geminiSetup,
     newChatAntigravityModel,
+    newChatGeminiProfileId,
+    newChatProfileMissing,
     newChatCwd,
     newChatClaudeProfileId,
-    newChatClaudeProfileMissing,
     newChatCodexProfileId,
-    newChatCodexProfileMissing,
     space,
     state.connState,
     state.wrapperOnline,
@@ -3107,7 +3088,7 @@ export default function App() {
                 requestGeminiQuota(ws);
                 const { newChat, focusedSid } = stateRef.current;
                 if (newChat) {
-                  ws.sendGetModels("antigravity", newChat.cwd, undefined, undefined, undefined, newChat.model);
+                  ws.sendGetModels("antigravity", newChat.cwd, undefined, undefined, undefined, newChat.model, newChat.antigravityProfileId);
                 } else if (focusedSid?.startsWith("agy@")) {
                   ws.sendGetModels("antigravity", undefined, undefined, undefined, focusedSid);
                 }
@@ -4780,7 +4761,8 @@ export default function App() {
           // Use the Wrapper's cached totals. It can confirm Claude's window
           // with one local summary after the first successful reply.
           if (msg.type === "turn_end" && msg.sid) {
-            if (engineRef.current === "antigravity" && msg.sid.startsWith("agy@")) requestGeminiQuota(ws);
+            if (engineRef.current === "antigravity" && msg.sid.startsWith("agy@")
+                && geminiProfileIdForSession(msg.sid) === "default") requestGeminiQuota(ws);
             const runtime = stateRef.current.runtimes[msg.sid];
             if (!runtime?.contextRefreshDeferred) {
               if (!runtime?.contextRequestId && !contextRequestLaunches.has(msg.sid)) {
@@ -5595,7 +5577,7 @@ export default function App() {
   ]);
 
   const refreshStatus = useCallback(() => {
-    if (!focusedSid || focusedEngine === "dsh") return;
+    if (!focusedSid || isCodeOnlyEngine(focusedEngine)) return;
     const current = stateRef.current;
     if (current.sessions.find(
       (session) => session.session_id === focusedSid)?.tag === "archived") return;
@@ -6458,8 +6440,7 @@ export default function App() {
                             permissionProfile?: string,
                             webSearch?: CodexWebSearchMode,
                             serviceTier?: CodexServiceTier, nativeMode?: string, dshWorkspace?: string): boolean => {
-    if (geminiSetup || engineSetupError || !wsRef.current || !state.newChat || newChatCodexProfileMissing
-        || newChatClaudeProfileMissing
+    if (geminiSetup || engineSetupError || !wsRef.current || !state.newChat || newChatProfileMissing
         || restoringSurfaceScope === activeScopeKey) {
       return false;
     }
@@ -6487,15 +6468,15 @@ export default function App() {
       } : undefined,
       engine === "claude" ? newChatClaudeProfileId : undefined,
       engine === "dsh" ? newChatDshPreset ?? undefined : undefined,
-      isCodeOnlyEngine(engine) ? nativeMode : undefined, dshWorkspace);
+      isCodeOnlyEngine(engine) ? nativeMode : undefined, dshWorkspace, newChatGeminiProfileId);
     if (queued) {
       pendingCreateRef.current = msg_id;
       createRequestsRef.current.set(msg_id, {
         scopeKey: sessionScopeKey(machineId, engine, space),
         cwdSource,
-        draftKey: composerDraftKey(machineId, space, engine, "new"),
+        draftKey: newDraftKey,
         draft: JSON.stringify(composerDraftsRef.current.get(
-          composerDraftKey(machineId, space, engine, "new"))),
+          newDraftKey)),
       });
       while (createRequestsRef.current.size > 64) {
         const oldest = createRequestsRef.current.keys().next().value;
@@ -7423,6 +7404,25 @@ export default function App() {
       ? queuedEditorRuntime?.pendingSend
       : queuedEditorRuntime?.queue.find(item => item.msg_id === queuedQueryEditor.msgId));
 
+  function openSidebarDraft(profileId?: string, cwd?: string) {
+    if (!confirmArtifactDiscard()) return;
+    clearForkFocusLease(false);
+    cancelPendingNotificationTarget();
+    pendingCreateRef.current = null;
+    setCreateError(null);
+    setStatusOpenSid(null);
+    setNewChatAutoFocus(true);
+    setRestoringSurfaceScope(null);
+    wsRef.current?.setFocusedSid(null);
+    dispatch({
+      type: "enter_new_chat", cwd: cwd ?? "~", cwdSource: cwd === undefined ? "default" : "explicit",
+      claudeProfileId: engine === "claude" ? profileId ?? newChatClaudeProfileId : null,
+      codexProfileId: engine === "codex" ? profileId ?? newChatCodexProfileId : null,
+      antigravityProfileId: engine === "antigravity" && profileId !== "default" ? profileId : null,
+    });
+    if (isMobile()) setSidebarOpen(false);
+  }
+
   return (
     <ViewerPagesProvider scope={visibleParentSid && authed
       ? { machineId, sid: visibleParentSid, space, engine } : null} onOpen={openViewerPage}>
@@ -7441,6 +7441,7 @@ export default function App() {
         engine={engine}
         space={space}
         profileScopeKey={activeScopeKey}
+        antigravityProfiles={state.antigravityProfiles}
         claudeProfiles={state.claudeProfiles}
         defaultClaudeProfileId={state.defaultClaudeProfileId}
         codexProfiles={state.codexProfiles}
@@ -7472,8 +7473,8 @@ export default function App() {
           focusListedSession(selected);
           return true;
         }}
-        onNew={(profileId) => { if (!confirmArtifactDiscard()) return; clearForkFocusLease(false); cancelPendingNotificationTarget(); pendingCreateRef.current = null; setCreateError(null); setStatusOpenSid(null); setNewChatAutoFocus(true); setRestoringSurfaceScope(null); wsRef.current?.setFocusedSid(null); dispatch({ type: "enter_new_chat", cwd: "~", cwdSource: "default", claudeProfileId: engine === "claude" ? profileId ?? newChatClaudeProfileId : null, codexProfileId: engine === "codex" ? profileId ?? newChatCodexProfileId : null }); if (isMobile()) setSidebarOpen(false); }}
-        onNewInDir={(cwd, profileId) => { if (!confirmArtifactDiscard()) return; clearForkFocusLease(false); cancelPendingNotificationTarget(); pendingCreateRef.current = null; setCreateError(null); setStatusOpenSid(null); setNewChatAutoFocus(true); setRestoringSurfaceScope(null); wsRef.current?.setFocusedSid(null); dispatch({ type: "enter_new_chat", cwd, cwdSource: "explicit", claudeProfileId: engine === "claude" ? profileId ?? newChatClaudeProfileId : null, codexProfileId: engine === "codex" ? profileId ?? newChatCodexProfileId : null }); if (isMobile()) setSidebarOpen(false); }}
+        onNew={openSidebarDraft}
+        onNewInDir={(cwd, profileId) => openSidebarDraft(profileId, cwd)}
         onDirectoryAction={(cwd, action, profileId) => {
           if (engine !== "claude" && engine !== "codex") return;
           setDirectoryScope({ cwd, action, profile_id: profileId, engine, machineId });
@@ -7661,7 +7662,7 @@ export default function App() {
               if (pinsShowing) hidePinnedTurns();
               setDshPanel({ sid: focusedSid, scope: activeScopeKey, selection: { kind: "subagents" } });
             } : undefined}
-            onOpenGeminiAuth={engine === "antigravity" && geminiReady ? () => {
+            onOpenGeminiAuth={engine === "antigravity" && geminiReady && !gatewayAccount ? () => {
               const request = wsRef.current?.sendAntigravityAuth() ?? null;
               setGeminiLogin({ device: machineId, request, starting: false, methods: [],
                 error: request ? null : "暂时无法连接 Gemini 运行设备。" });
@@ -7718,7 +7719,7 @@ export default function App() {
           <Suspense fallback={null}><NewChatView cwd={state.newChat.cwd}
             snowEffect={appearance.snowEffect}
             voiceEnabled={voiceConfig?.transcription && state.wrapperOnline && !appUpdates.maintenance}
-            draftKey={composerDraftKey(machineId, space, engine, "new")}
+            draftKey={newDraftKey}
             draftStore={composerDraftsRef.current}
             editPrompt={editPrompt} onEditConsumed={() => setEditPrompt(null)}
             dshPresets={state.dshPresets} dshWorkspaces={state.dshWorkspaces} dshPermissions={state.dshPermissions}
@@ -7726,8 +7727,9 @@ export default function App() {
             dshError={state.dshError}
             antigravity={antigravityCatalog}
             geminiSetup={geminiSetup}
+            antigravityProfileWarning={state.antigravityProfileWarning}
             engineSetupError={engineSetupError}
-            antigravityQuota={geminiQuota} onAntigravityQuotaOpen={requestGeminiQuota}
+            antigravityQuota={accountQuota} onAntigravityQuotaOpen={gatewayAccount ? undefined : requestGeminiQuota}
             dshPreset={newChatDshPreset}
             onPickDshPreset={value => setDshPresetSelection({ scope: activeScopeKey, value })}
             controlScopeKey={`${activeScopeKey}\u0000${newChatProfileId ?? "__default__"}`}
@@ -7750,6 +7752,7 @@ export default function App() {
                 engine, space, cwd: state.newChat.cwd, skillsOnly: true,
                 claudeProfileId: newChatClaudeProfileId,
                 codexProfileId: newChatCodexProfileId,
+                antigravityProfileId: newChatGeminiProfileId,
               }, true);
               if (requested || skillCatalogRequestsRef.current?.hasPendingRead(newChatSkillCatalogKey, true)) {
                 clearSkillCatalogError(newChatSkillCatalogKey);
@@ -7759,7 +7762,7 @@ export default function App() {
             }}
             onRequestModels={geminiSetup ? undefined : () => wsRef.current?.sendGetModels(
               engine, (engine === "claude" || engine === "antigravity") && space === "code" ? state.newChat?.cwd : undefined,
-              newChatCodexProfileId, newChatClaudeProfileId, undefined, newChatAntigravityModel)}
+              newChatCodexProfileId, newChatClaudeProfileId, undefined, newChatAntigravityModel, newChatGeminiProfileId)}
             model={state.newChat.model}
             effort={state.newChat.effort}
             autoCompact={{
@@ -7768,6 +7771,12 @@ export default function App() {
             }}
             defaultModel={newChatDefaults.model}
             defaultEffort={newChatDefaults.effort}
+            antigravityProfiles={state.antigravityProfiles}
+            antigravityProfileId={newChatGeminiProfileId}
+            onPickAntigravityProfile={profileId => {
+              setCreateError(null);
+              dispatch({ type: "set_new_chat_antigravity_profile", profileId });
+            }}
             claudeProfiles={state.claudeProfiles}
             defaultClaudeProfileId={state.defaultClaudeProfileId}
             claudeProfileId={newChatClaudeProfileId}
@@ -7833,7 +7842,7 @@ export default function App() {
               sessionLink={(nativeId) => {
                 const session = findMessageSession(nativeId);
                 return { title: relatedSessionTitle(session, nativeId), available: !!session,
-                  account: session?.claude_profile_id ?? session?.codex_profile_id
+                  account: session?.antigravity_profile_id ?? session?.claude_profile_id ?? session?.codex_profile_id
                     ?? (session?.engine !== "antigravity" && session?.session_id.includes("@")
                       ? session.session_id.split("@")[0] : undefined) };
               }}
@@ -8175,6 +8184,7 @@ export default function App() {
             cwdSource: space === "work" || !currentCwd ? "default" : "inherited",
             claudeProfileId: focusedClaudeProfileId ?? newChatClaudeProfileId,
             codexProfileId: focusedCodexProfileId ?? newChatCodexProfileId,
+            antigravityProfileId: gatewayAccount,
           })}
           onContext={requestContext}
           onOpenBtw={btwPanelKey && !archivedBrowse ? input => openBtw(false, engine === "dsh", input) : undefined}
@@ -8187,8 +8197,8 @@ export default function App() {
             ? (maxTokens) => wsRef.current?.sendCodexContext(focusedSid, maxTokens) ?? false : undefined}
           onGoal={runGoal}
           onStatus={openStatus}
-          onRefreshUsage={focusedEngine === "antigravity" ? requestGeminiQuota : refreshStatus}
-          antigravityQuota={geminiQuota}
+          onRefreshUsage={focusedEngine === "antigravity" ? (gatewayAccount ? undefined : requestGeminiQuota) : refreshStatus}
+          antigravityQuota={accountQuota}
           onReview={(target, value) => {
             if (focusedSid) wsRef.current?.sendStartReview(focusedSid, target, value);
           }}

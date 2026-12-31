@@ -54,7 +54,10 @@ service's own restart until native work and pending callbacks have finished.
 For Gemini Code, use the [optional service installer](../docs/antigravity-integration.md#独立-gemini-服务)
 from the immutable Wrapper release. A regular Wrapper update keeps the worker's
 registered release. Upgrade the Gemini worker explicitly once its work has
-finished. The installed service definition is a runtime dependency for retention.
+finished. For [Gemini gateway accounts](../docs/antigravity-integration.md#多个-gemini-账号),
+use the v109 stack and a Gemini worker supporting attach v5. Reload both the
+Wrapper and Gemini service with the same profile registry while idle.
+The installed service definition is a runtime dependency for retention.
 
 On macOS, [DSH Desktop sharing and Web handoff](../docs/dsh-integration.md#installer-managed-handoff)
 are recommended when DSH is detected at first interactive pairing (`Y/n`).

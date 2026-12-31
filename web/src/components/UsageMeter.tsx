@@ -174,12 +174,12 @@ function GeminiUsageMeter({ open, disabled, onToggle, onRefresh, antigravityQuot
   const minimum = current.length ? Math.min(...current.map(bucket => bucket.remaining_fraction * 100)) : null;
   const summary = current.length
     ? current.map(bucket => `${GEMINI_WINDOWS[bucket.window]?.label ?? bucket.name}剩余${compactPercent(bucket.remaining_fraction * 100)}`).join("，")
-    : "Gemini 额度尚未同步";
+    : antigravityQuota?.gateway ? `Gemini 网关 · ${antigravityQuota.gateway}` : "Gemini 额度尚未同步";
   return <MeterFrame engine="antigravity" provider="Gemini" open={open} disabled={disabled}
     onToggle={onToggle} summary={summary} tone={quotaTone(minimum)}
     trigger={current.length ? current.slice(0, 3).map(bucket => <MiniQuota key={bucket.id}
       label={GEMINI_WINDOWS[bucket.window]?.short ?? "限"} value={bucket.remaining_fraction * 100} />)
-      : UNSYNCED_QUOTA}>
+      : antigravityQuota?.gateway ? "网关" : UNSYNCED_QUOTA}>
     <div className="usage-pop-head">
       <span><b>Gemini 账户额度</b></span>
       {plan && <em className="usage-pop-plan" title={nativePlan ?? undefined}>{plan}</em>}
@@ -193,7 +193,8 @@ function GeminiUsageMeter({ open, disabled, onToggle, onRefresh, antigravityQuot
         window={geminiQuotaWindow(bucket)} />)}
     </section>)}
     {!groups.length && <div className="ctx-pop-loading" role="status">
-      {antigravityQuota?.loading ? "正在读取账户额度…"
+      {antigravityQuota?.gateway ? `当前使用 ${antigravityQuota.gateway}，额度请在网关服务商处查看。`
+        : antigravityQuota?.loading ? "正在读取账户额度…"
         : reading?.error === "refresh_failed" ? "额度读取失败，稍后自动更新。"
           : "当前账户暂无可显示的额度。"}
     </div>}

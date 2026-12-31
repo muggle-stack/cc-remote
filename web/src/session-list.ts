@@ -1,3 +1,4 @@
+import { geminiProfileIdForSession } from "./codex-profile-presentation.ts";
 import type {
   ClaudeProfileInfo,
   CodexProfileInfo,
@@ -39,7 +40,10 @@ export function normalizeSessionList(
   const claudeProfiles = event.engine === "claude" && event.claude_profiles?.length
     ? [...event.claude_profiles]
     : [...previousClaudeProfiles];
-  const activeProfiles = event.engine === "codex"
+  const account = (s: SessionInfo) => event.engine === "antigravity"
+    ? geminiProfileIdForSession(s.session_id)
+    : (event.engine === "codex" ? s.codex_profile_id : s.claude_profile_id) ?? "";
+  const activeProfiles = event.engine === "antigravity" ? event.antigravity_profiles ?? [] : event.engine === "codex"
     ? codexProfiles : claudeProfiles;
   const configuredProfileIds = new Set(
     activeProfiles.map((profile) => profile.id),
@@ -59,12 +63,8 @@ export function normalizeSessionList(
       !session.provisional_fork
       && session.engine === event.engine
       && (session.space ?? "code") === listedSpace
-      && !!(event.engine === "codex"
-        ? session.codex_profile_id : session.claude_profile_id)
-      && configuredProfileIds.has(event.engine === "codex"
-        ? session.codex_profile_id! : session.claude_profile_id!)
-      && unavailableProfileIds.has(event.engine === "codex"
-        ? session.codex_profile_id! : session.claude_profile_id!)
+      && configuredProfileIds.has(account(session))
+      && unavailableProfileIds.has(account(session))
       && !incomingIds.has(session.session_id));
   return {
     sessions: [...event.sessions, ...retained],

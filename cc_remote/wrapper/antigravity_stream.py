@@ -49,10 +49,15 @@ def records(value):
     return (item for item in value if isinstance(item, dict)) if isinstance(value, list) else ()
 
 
-def wire_session_id(native_id):
+def wire_session_id(native_id, profile_id="default"):
     if not isinstance(native_id, str) or not _WIRE_COMPONENT.fullmatch(native_id):
         return None
-    return "agy@" + native_id
+    if profile_id == "default":
+        return "agy@" + native_id
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", profile_id) or profile_id == "all":
+        return None
+    component = f"{profile_id}@{native_id}"
+    return "agy@" + component if len(component) <= 111 else None
 
 
 def event_id(prefix, owner, native_id):
