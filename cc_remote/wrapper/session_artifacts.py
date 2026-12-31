@@ -366,6 +366,10 @@ class SessionArtifactStore:
                 if entry.name in database_files:
                     continue
                 info = entry.stat(follow_symlinks=False)
+                # Managed uploads are flat. Local report directories may share
+                # the root. Never descend into them or follow directory links.
+                if stat.S_ISDIR(info.st_mode) and entry.name not in reservations:
+                    continue
                 if not stat.S_ISREG(info.st_mode):
                     raise OSError("unsafe artifact storage entry")
                 total_count += 1

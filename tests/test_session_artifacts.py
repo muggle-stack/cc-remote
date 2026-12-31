@@ -453,6 +453,32 @@ def test_orphan_and_legacy_copies_count_towards_global_budget(tmp_path, monkeypa
     assert not list(store.root.glob("*-new.txt"))
 
 
+@pytest.mark.parametrize("entry", ["directory", "symlink", "fifo"])
+def test_upload_budget_skips_only_real_subdirectories(tmp_path, monkeypatch, entry):
+    import os
+
+    store = SessionArtifactStore(tmp_path)
+    monkeypatch.setattr(session_artifacts, "MAX_TOTAL_UPLOAD_FILES", 1)
+    path = store.root / "report"
+    if entry == "directory":
+        path.mkdir()
+        (path / "private").symlink_to(tmp_path, target_is_directory=True)
+    elif entry == "symlink":
+        path.symlink_to(tmp_path, target_is_directory=True)
+    else:
+        os.mkfifo(path)
+    files = [{"filename": "note.txt", "data": "YQ=="}]
+    if entry == "directory":
+        saved, = store.uploads("session", "one", files, native=True)
+        assert Path(saved).read_bytes() == b"a"
+        with pytest.raises(ArtifactStorageFull):
+            store.uploads("session", "two", files, native=True)
+    else:
+        with pytest.raises(OSError, match="unsafe artifact storage entry"):
+            store.uploads("session", "one", files, native=True)
+        assert not list(store.root.glob("*-note.txt"))
+
+
 def test_upload_reserves_free_disk_before_creating_copy(tmp_path, monkeypatch):
     store = SessionArtifactStore(tmp_path)
     monkeypatch.setattr(session_artifacts.shutil, "disk_usage", lambda _: SimpleNamespace(

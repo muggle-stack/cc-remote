@@ -527,6 +527,10 @@ def test_accepted_codex_steer_keeps_session_files_and_cleans_only_temporary_fall
 
     async def run():
         machine, _transport = _mk_machine()
+        # Local reports can live alongside the flat, managed upload files.
+        reports = machine._artifacts.store.root / "checks"
+        reports.mkdir()
+        (reports / "report.md").write_text("keep")
         created = tmp_path / "cc-remote-turn-lifetime"
 
         def make_temp_dir(*, prefix):
@@ -556,6 +560,8 @@ def test_accepted_codex_steer_keeps_session_files_and_cleans_only_temporary_fall
         assert isinstance(event, TurnSteered)
         assert event.files == [{"filename": "note.txt"}]
         assert event.images and event.images[0]["data"] == _png()
+        assert any(getattr(msg, "notice_id", None) == "temporary-attachments"
+                   for msg in _transport.sent) is storage_full
         assert created.is_dir() is storage_full
         assert os.path.isfile(sdk.file_path)
         assert os.path.isfile(sdk.image_path)
@@ -566,6 +572,7 @@ def test_accepted_codex_steer_keeps_session_files_and_cleans_only_temporary_fall
         assert not created.exists()
         assert ctx.codex_steer_attachment_dirs == []
         assert ctx.state == "idle"
+        assert (reports / "report.md").read_text() == "keep"
         if not storage_full:
             assert Path(sdk.file_path).read_bytes() == b"x" * 8
             assert Path(sdk.image_path).read_bytes() == base64.b64decode(_png())
