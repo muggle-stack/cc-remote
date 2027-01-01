@@ -246,6 +246,104 @@ async def test_compressed_codex_read_limits_decode_and_uses_uncompressed_cursor(
 
 
 @pytest.mark.asyncio
+async def test_large_cold_codex_search_uses_aligned_projection_without_expanding_rollout(tmp_path, monkeypatch):
+    machine, tr = _mk_machine()
+    raw = b'{"type":"session_meta","payload":{"id":"native"}}\n' + b" " * (9 * 1024**2)
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(raw)
+    _write_native_history(source, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "needle"}]},
+        {"id": "answer-b", "type": "agentMessage", "text": "saved", "phase": "final_answer"},
+    ])
+    compressed = tmp_path / "sessions/test.jsonl.zst"
+    compressed.parent.mkdir()
+    frame = rollout_io.zstd.compress(raw, options={rollout_io.zstd.CompressionParameter.checksum_flag: 1})
+    compressed.write_bytes(frame)
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path), "native"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda sid: str(compressed))
+    cmd = _command(engine="codex", session_ids=["codex-native"])
+    _list(machine, cmd)
+    decode = search_sources.bounded_rollout_size
+    monkeypatch.setattr(search_sources, "bounded_rollout_size", lambda *a, **kw: pytest.fail("unexpected decode"))
+    hits = await _run(machine, tr, cmd)
+    assert [hit.answer for hit in hits] == ["saved"] and not tr.sent[-1].incomplete
+    monkeypatch.setattr(search_sources, "bounded_rollout_size", decode)
+    # Do not use the first frame's length to approve a stale SQLite cursor.
+    for changed in (frame[:-1], frame + rollout_io.zstd.compress(b"{}\n"),
+                    rollout_io.zstd.compress(raw + b"\n")):
+        compressed.write_bytes(changed)
+        assert not await _run(machine, tr, cmd)
+        assert tr.sent[-1].incomplete == 1
+    await machine._session_search.close()
+
+
+@pytest.mark.parametrize("raw", [b"x", b"abc" * 128, bytes(range(256)) * 1024])
+def test_zstd_search_length_needs_a_single_known_frame(tmp_path, raw):
+    path = tmp_path / "sample.jsonl.zst"
+    path.write_bytes(rollout_io.zstd.compress(raw))
+    assert rollout_io.single_frame_rollout_size(path, check=lambda: None) == len(raw)
+    path.write_bytes(rollout_io.zstd.compress(raw, options={rollout_io.zstd.CompressionParameter.content_size_flag: 0}))
+    assert rollout_io.single_frame_rollout_size(path, check=lambda: None) is None
+
+
+@pytest.mark.asyncio
+async def test_preview_cap_is_not_a_source_failure_and_compact_cache_rechecks_source(tmp_path, monkeypatch):
+    machine, tr = _mk_machine()
+    path = tmp_path / "source.jsonl"
+    path.write_bytes(b"{}\n")
+    rollout = tmp_path / "sessions/source.jsonl"
+    rollout.parent.mkdir()
+    rollout.write_bytes(path.read_bytes())
+    items = []
+    for i in range(12):
+        items.extend([
+            {"id": f"user-{i}", "clientId": f"c-{i}", "type": "userMessage",
+             "content": [{"type": "text", "text": f"needle {i} Cafe\u0301"}]},
+            {"id": f"noise-{i}", "type": "agentMessage", "phase": "commentary", "text": "hidden"},
+            {"id": f"final-{i}", "type": "agentMessage", "phase": "final_answer", "text": "答" * 7000},
+        ])
+    _write_native_history(path, items)
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path), "native"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda sid: str(rollout))
+    cmd = _command(engine="codex", session_ids=["codex-native"])
+    _list(machine, cmd)
+    hits = await _run(machine, tr, cmd)
+    assert [hit.client_msg_id for hit in hits] == [f"c-{i}" for i in range(11, 3, -1)]
+    assert tr.sent[-1].incomplete == 0
+    cached = next(iter(machine._session_search.cache.values()))
+    assert cached.packed and cached.size < 128 * 1024 and len(cached.rows()) == 12
+    assert await _run(machine, tr, cmd.model_copy(update={"query": "café"})) == hits
+    assert not await _run(machine, tr, cmd.model_copy(update={"query": "hidden"}))
+    rollout.write_bytes(b"{}\n{}\n")
+    assert not await _run(machine, tr, cmd)
+    await machine._session_search.close()
+
+
+@pytest.mark.parametrize("special", [
+    {"phase": "final_answer"}, {"phase": "thinking"}, {"phase": "commentary"},
+    {"phase": "final_answer", "delivery": "async"}, {}, {"phase": "final_answer", "id": "reply"},
+])
+def test_codex_search_matches_the_history_translator(special, tmp_path, monkeypatch):
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(b"{}\n")
+    _write_native_history(source, [
+        {"id": "user", "type": "userMessage", "content": [{"type": "text", "text": "prompt"}]},
+        {"id": "prior", "type": "agentMessage", "text": "earlier", **special},
+        {"id": "reply", "type": "agentMessage", "phase": "final_answer", "text": "answer"},
+    ])
+
+    def project():
+        out = search_sources._Projection(Event())
+        assert search_sources._official_codex(tmp_path / "thread_history_1.sqlite", "codex-native",
+                                             "native", source.stat().st_size, out, None, None)
+        return out.turns
+
+    actual = project()
+    monkeypatch.setattr(search_sources, "_plain_codex_segment", lambda *_: False)
+    assert actual == project()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("removed", [False, True])
 async def test_recheck_visibility_while_background_read_is_running(monkeypatch, removed):
     machine, tr = _mk_machine()
@@ -426,6 +524,29 @@ async def test_gemini_service_failure_during_recheck_keeps_cursor(monkeypatch, t
     assert tr.sent[0].session_id == cmd.session_ids[0]
     assert (tr.sent[-1].scanned, tr.sent[-1].incomplete) == (1, 0)
     assert len(machine._session_search.cache) == 1
+    await machine._session_search.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_delivery_does_not_double_count_a_partial_source(monkeypatch):
+    machine, tr = _mk_machine()
+    cmd = _command()
+    _list(machine, cmd)
+    doc = session_search.Document((), (("id", None, "needle", ""),), True, 100)
+    monkeypatch.setattr(session_search, "read_document", lambda *_: doc)
+    original = tr.send
+
+    async def fail_match(frame):
+        if frame.status == "match":
+            raise TimeoutError
+        await original(frame)
+
+    monkeypatch.setattr(tr, "send", fail_match)
+    assert not await _run(machine, tr, cmd, status="busy")
+    assert (tr.sent[-1].scanned, tr.sent[-1].incomplete) == (0, 0)
+    monkeypatch.setattr(tr, "send", original)
+    assert await _run(machine, tr, cmd)
+    assert (tr.sent[-1].scanned, tr.sent[-1].incomplete) == (1, 1)
     await machine._session_search.close()
 
 

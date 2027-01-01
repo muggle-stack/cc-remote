@@ -118,7 +118,9 @@ export default function SessionSearch(props: Props) {
       (!f.project || s.project === f.project) &&
       (!f.profile || s.profile === f.profile),
   );
-  const ids = eligible.map((r) => r.id);
+  // Temporary drafts can match local titles, but aren't in the Wrapper's
+  // searchable catalog. Sending one would stop automatic paging as stale.
+  const ids = eligible.map((r) => r.id).filter((sid) => !sid.startsWith("tmp-") && !sid.startsWith("btw-"));
   // After expiry, put the previously opened session in the first fresh batch.
   const resume = prior && prior.term === term && prior.tab === tab && prior.filters === f;
   if (resume && !prior.snapshot) {
@@ -293,9 +295,8 @@ export default function SessionSearch(props: Props) {
     requestAnimationFrame(ensure);
   };
   const status = scan.loading
-    ? "搜索消息中…"
-    : [scan.note, scan.incomplete ? scan.incomplete + " 个会话未完整显示" : ""].filter(Boolean).join(" · ")
-      || (scan.more ? "已查最近 " + scan.next + " 个会话" : "");
+    ? scan.next ? `正在搜索消息… 已查 ${scan.next} / ${ids.length} 个会话` : "正在搜索消息…"
+    : [scan.note, scan.incomplete ? `${scan.incomplete} 个会话的历史未能完整读取` : ""].filter(Boolean).join(" · ");
   return createPortal(
     <div className="cc-find search-host" data-lock-horizontal-swipe="">
       <div
@@ -435,7 +436,10 @@ export default function SessionSearch(props: Props) {
                 </span>
                 <span>{term ? matches.length + " 个会话" : "最近会话"}</span>
               </div>
-              <div id="results" ref={rows} className="scroll">
+              <div id="results" ref={rows} className="scroll" onScroll={({ currentTarget: box }) => {
+                if (limit < matches.length && box.scrollHeight - box.scrollTop - box.clientHeight < 400)
+                  setLimit(limit + 60);
+              }}>
                 {!matches.length && !scan.loading && (
                   <div className="empty">
                     <Icon name="search" />
@@ -507,25 +511,19 @@ export default function SessionSearch(props: Props) {
                             {ENGINE_LABELS[engine]} · {r.p}
                             {r.profile !== "default" ? " · " + r.profile : ""}
                           </span>
-                          <span>{r.archived ? "已归档" : num ? num + " 处" : term ? "会话匹配" : ""}</span>
+                          <span>{r.archived ? "已归档" : num === 8 && engine !== "dsh" ? "预览 8 处"
+                            : num ? num + " 处" : term ? "会话匹配" : ""}</span>
                         </span>
                       </span>
                     </button>
                   );
                 })}
-                {matches.length > limit && (
-                  <button className="textlink" onClick={() => setLimit(limit + 60)}>
-                    显示更多会话
-                  </button>
-                )}
               </div>
               {status && (
                 <div className="h spread search-progress tiny" role="status">
                   <span>{status}</span>
-                  {!scan.loading && (scan.more || scan.retry) && (
-                    <button className="textlink" onClick={scan.advance}>
-                      {scan.retry ? "重试" : "继续搜索"}
-                    </button>
+                  {!scan.loading && scan.retry && (
+                    <button className="textlink" onClick={scan.retrySearch}>重试</button>
                   )}
                 </div>
               )}

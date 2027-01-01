@@ -1034,11 +1034,14 @@ test("harness search keeps Gemini results retryable on disconnect and explains l
   const base = { type: "session_search_result" as const, engine: "antigravity" as const, space: "code" as const,
     hits: [], scanned: 0, incomplete: 0 };
   relay.emit({ ...base, request_id: String(searches()[0].request_id), status: "busy" });
-  await expect(modal).toContainText("设备繁忙");
-  await modal.getByRole("button", { name: "重试", exact: true }).click();
   await expect.poll(() => searches().length).toBe(2);
   expect(searches()[1].session_ids).toEqual(["agy@parent"]);
-  relay.emit({ ...base, request_id: String(searches()[1].request_id), status: "unsupported" });
+  relay.emit({ ...base, request_id: String(searches()[1].request_id), status: "busy" });
+  await expect(modal).toContainText("设备繁忙");
+  await modal.getByRole("button", { name: "重试", exact: true }).click();
+  await expect.poll(() => searches().length).toBe(3);
+  expect(searches()[2].session_ids).toEqual(["agy@parent"]);
+  relay.emit({ ...base, request_id: String(searches()[2].request_id), status: "unsupported" });
   await expect(modal).toContainText("Gemini 服务版本过旧");
   await expect(modal).not.toContainText("未完整显示");
   await expect(modal.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
@@ -1069,15 +1072,15 @@ test("harness search refreshes a stale catalog without silently widening the sea
   expect(searches()[1].session_ids).toEqual(searches()[0].session_ids);
 });
 
-test("harness search reads another batch only on request and resets the cursor after name-only mode", async ({ page }) => {
-  const ids = Array.from({ length: 27 }, (_, i) => i ? "chat-" + i : "layout-parent");
+test("harness search automatically finishes partial and full batches and resets after name-only mode", async ({ page }) => {
+  const ids = Array.from({ length: 51 }, (_, i) => i ? "chat-" + i : "layout-parent");
   const relay = await mockRightPanelRelay(page, {
     engine: "claude", retained: false,
     seedTurns: [{ id: "seed", prompt: "原来的内容", done: true, blocks: [] }],
     listReply: command => command.space === "code" && command.engine === "claude" ? {
       type: "session_list", engine: "claude", space: "code", request_id: String(command.cmd_id),
       sessions: ids.map((session_id, i) => ({ session_id, engine: "claude", space: "code", summary: "会话 " + i,
-        state: "idle", last_modified: String(100 - i), ...(i === 26 ? { tag: "archived" as const } : {}) })),
+        state: "idle", last_modified: String(100 - i), ...(i === 50 ? { tag: "archived" as const } : {}) })),
     } : undefined,
   });
   const calls = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
@@ -1091,31 +1094,80 @@ test("harness search reads another batch only on request and resets the cursor a
   await expect.poll(() => calls().length).toBe(1);
   expect(calls()[0].session_ids).toEqual(ids.slice(0, 24));
   relay.emit({ ...reply(0), status: "busy", scanned: 18, incomplete: 1 });
-  await expect(modal).toContainText("设备繁忙，已查 18 个会话");
-  await expect(modal).toContainText("1 个会话未完整显示");
-  await expect(modal.getByText("继续搜索")).toBeVisible();
-  expect(calls()).toHaveLength(1);
-  await modal.getByText("继续搜索").click();
   await expect.poll(() => calls().length).toBe(2);
-  expect(calls()[1].session_ids).toEqual(ids.slice(18, 26));
+  await expect(modal).toContainText("已查 18 / 50 个会话");
+  await expect(modal.getByText("继续搜索")).toHaveCount(0);
+  expect(calls()[1].session_ids).toEqual(ids.slice(18, 42));
   relay.emit({ ...reply(1), status: "match", session_id: ids[25],
-    hits: [{ turn_id: "prior", question: "过期附件", answer: "旧记录" }] });
-  relay.emit({ ...reply(1), status: "match", session_id: ids[24],
+    hits: [{ turn_id: "prior", question: "较早的附件", answer: "旧记录" }] });
+  relay.emit({ ...reply(1), status: "complete", scanned: 24 });
+  await expect.poll(() => calls().length).toBe(3);
+  expect(calls()[2].session_ids).toEqual(ids.slice(42, 50));
+  await expect(modal).toContainText("较早的附件");
+  await expect(modal).toContainText("已查 42 / 50 个会话");
+  relay.emit({ ...reply(2), status: "match", session_id: ids[49],
     hits: [{ turn_id: "other", question: "另一份附件", answer: "同时保留" }] });
-  relay.emit({ ...reply(1), status: "complete", scanned: 8 });
+  relay.emit({ ...reply(2), status: "complete", scanned: 8 });
   await expect(modal.locator(".result")).toHaveCount(2);
+  await expect(modal).toContainText("1 个会话的历史未能完整读取");
+  await expect(modal.locator(".search-progress button")).toHaveCount(0);
   await modal.locator("#q").press("Enter");
   await page.locator("#location").getByText("搜索结果").click();
   await expect(modal.locator(".result")).toHaveCount(2);
   await expect(modal).toContainText("另一份附件");
-  expect(calls()).toHaveLength(2);
+  expect(calls()).toHaveLength(3);
   await modal.locator("[data-tab=name]").click();
   await modal.locator("[data-tab=all]").click();
-  await expect.poll(() => calls().length).toBe(3);
-  expect(calls()[2].session_ids).toEqual(ids.slice(0, 24));
-  relay.emit({ ...reply(2), status: "unsupported" });
+  await expect.poll(() => calls().length).toBe(4);
+  expect(calls()[3].session_ids).toEqual(ids.slice(0, 24));
+  relay.emit({ ...reply(3), status: "unsupported" });
   await expect(modal).toContainText("当前设备需升级");
   await expect(modal.locator(".result")).toHaveCount(0);
+});
+
+test("harness search streams results, cancels automatic batches and scrolls past 60 without a button", async ({ page }) => {
+  const ids = Array.from({ length: 65 }, (_, i) => i ? "chat-" + i : "layout-parent");
+  const relay = await mockRightPanelRelay(page, {
+    engine: "codex", retained: false,
+    seedTurns: [{ id: "seed", prompt: "一条记录", done: true, blocks: [] }],
+    listReply: cmd => cmd.space === "code" && cmd.engine === "codex" ? {
+      type: "session_list", engine: "codex", space: "code", request_id: String(cmd.cmd_id),
+      sessions: ["tmp-draft", ...ids].map((session_id, i) => ({ session_id, engine: "codex", space: "code",
+        summary: i ? "项目 " + i : "尚未落盘", state: "idle", last_modified: String(100 - i) })),
+    } : undefined,
+  });
+  const calls = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  const reply = (i: number) => ({ type: "session_search_result" as const, request_id: String(calls()[i].request_id),
+    engine: "codex" as const, space: "code" as const, hits: [], scanned: 0, incomplete: 0 });
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("aurig");
+  await expect.poll(() => calls().length).toBe(1);
+  relay.emit({ ...reply(0), status: "match", session_id: ids[1],
+    hits: Array.from({ length: 8 }, (_, i) => ({ turn_id: "hit-" + i, question: "Auriga", answer: "预览" })) });
+  await expect(modal.locator(".result")).toContainText("预览 8 处");
+  relay.emit({ ...reply(0), status: "complete", scanned: 24 });
+  await expect.poll(() => calls().length).toBe(2);
+  expect(calls()[1].session_ids).toEqual(ids.slice(24, 48));
+  await modal.locator("#q").fill("项目");
+  await expect.poll(() => calls().length).toBe(3);
+  expect(relay.commands.some(c => c.type === "search_sessions" && !c.query &&
+    c.request_id === calls()[1].request_id)).toBe(true);
+  relay.emit({ ...reply(1), status: "complete", scanned: 24, incomplete: 21 });
+  for (const i of [2, 3, 4]) {
+    await expect.poll(() => calls().length).toBe(i + 1);
+    const part = ids.slice((i - 2) * 24, (i - 1) * 24);
+    expect(calls()[i].session_ids).toEqual(part);
+    relay.emit({ ...reply(i), status: "complete", scanned: part.length });
+  }
+  await expect(modal.locator(".search-progress")).toHaveCount(0);
+  await expect(modal).not.toContainText("显示更多会话");
+  await expect(modal.locator(".result")).toHaveCount(60);
+  await modal.locator("#results").evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(modal.locator(".result")).toHaveCount(65);
+  expect(calls()).toHaveLength(5);
 });
 
 test("harness search opens from the sidebar and stores the chosen default in settings", async ({ page, isMobile }, info) => {

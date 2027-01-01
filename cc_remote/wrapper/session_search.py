@@ -28,7 +28,7 @@ def _excerpt(value: str, match) -> str:
 def _matches(document: Document, pattern: re.Pattern, cancelled: Event):
     hits = []
     seen = set()
-    for tid, client, prompt, answer in document.turns:
+    for tid, client, prompt, answer in document.rows():
         if cancelled.is_set():
             return [], True
         if tid in seen:
@@ -36,12 +36,13 @@ def _matches(document: Document, pattern: re.Pattern, cancelled: Event):
         question_match, answer_match = pattern.search(prompt), pattern.search(answer)
         if not question_match and not answer_match:
             continue
-        if len(hits) == 8:
-            return hits, True
         hits.append(SessionSearchHit(
             turn_id=tid, client_msg_id=client, question=_excerpt(prompt, question_match),
             answer=_excerpt(answer, answer_match)))
         seen.add(tid)
+        if len(hits) == 8:
+            # Preview capacity is separate from whether the source was readable.
+            break
     return hits, document.incomplete
 
 
@@ -60,7 +61,7 @@ class SessionSearch:
         self.machine = machine
         self.catalogs = OrderedDict()
         self.reads = {}
-        self.cache = HistoryPayloadCache(96, 12 * 1024 * 1024, lambda doc: doc.size)
+        self.cache = HistoryPayloadCache(256, 12 * 1024 * 1024, lambda doc: doc.size + 512)
         self.expiry = None
         self.gate = asyncio.Lock()
 
@@ -157,7 +158,10 @@ class SessionSearch:
             loop.call_soon_threadsafe(started)
             options = {"service_home": home} if home is not None else {}
             doc = read_document(self.machine, engine, sid, cached, cancelled, **options)
-            return doc, *_matches(doc, pattern, cancelled)
+            hits, partial = _matches(doc, pattern, cancelled)
+            if not cancelled.is_set():
+                doc = doc.for_cache()
+            return doc, hits, partial
 
         try:
             async with asyncio.timeout(_READ_SECONDS) as budget:
@@ -213,7 +217,6 @@ class SessionSearch:
                             if self.expiry:
                                 self.expiry.cancel()
                             self.expiry = asyncio.get_running_loop().call_later(90, self.cache.clear)
-                        incomplete += int(partial)
                     except (HistoryReadBusy, TimeoutError, AcpError):
                         raise
                     except Exception:
@@ -224,6 +227,8 @@ class SessionSearch:
                         continue
                     if hits:
                         await self._reply(cmd, "match", session_id=sid, hits=hits)
+                    # A deadline during delivery will retry this session.
+                    incomplete += int(partial)
                 scanned = len(sessions)
         except AcpError as exc:
             # Unlike an explicit denial (no HOME), a broken connection or an

@@ -11,15 +11,18 @@ import stat
 import sys
 from time import monotonic
 from unicodedata import normalize
+import zlib
 
 from cc_remote.media_upload import chat_media_title
 from cc_remote.wrapper import antigravity_history as gemini
-from cc_remote.wrapper.codex_history import _segments, _translate_segment
-from cc_remote.wrapper.codex_stream import _history_boundary_records, codex_translate_history
+from cc_remote.wrapper.codex_history import _segments, _translate_segment, _user_message
+from cc_remote.wrapper.codex_stream import (
+    _MAX_LIVE_ITEMS, _assistant_channel, _history_boundary_records, _live_id, codex_translate_history,
+)
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends, materialize_history_turns,
 )
-from cc_remote.wrapper.rollout_io import bounded_rollout_size, is_compressed_rollout
+from cc_remote.wrapper.rollout_io import bounded_rollout_size, is_compressed_rollout, single_frame_rollout_size
 from cc_remote.wrapper.stream import transcript_compact_history_page, translate_history
 
 _MIB = 1024 * 1024
@@ -34,6 +37,21 @@ class Document:
     size: int
     # Only an aligned official projection can establish a reusable prefix.
     prefix: HistorySourceFingerprint | None = None
+    packed: bytes | None = None
+
+    def for_cache(self):
+        # A sequential scan larger than the LRU would evict every previous
+        # result before its next use. Compact only complete, large projections
+        # on the disk worker. No persisted text, paths or keyword index.
+        if self.incomplete or self.packed is not None or self.size < 128 * 1024:
+            return self
+        blob = zlib.compress(json.dumps(self.turns, ensure_ascii=False, separators=(",", ":")).encode(), 1)
+        if len(blob) >= self.size:
+            return self
+        return Document(self.source, (), False, sys.getsizeof(blob), self.prefix, blob)
+
+    def rows(self):
+        return self.turns if self.packed is None else json.loads(zlib.decompress(self.packed))
 
 
 class _Projection:
@@ -63,22 +81,25 @@ class _Projection:
             reasons = row.get("detailReasons", ())
             if "prompt_truncated" in reasons or "answer_truncated" in reasons:
                 self.incomplete = True
-            prompt = chat_media_title(row.get("prompt")) or ""
             answer = "\n".join(
                 block["text"] for block in row.get("blocks", ())
                 if block.get("kind") == "text" and isinstance(block.get("text"), str)
                 and block.get("channel") not in ("thinking", "commentary")
                 and not block.get("background") and block.get("delivery") != "async"
             )
-            if not prompt and not answer:
-                continue
-            entry = (row["id"], row.get("clientMsgId"), normalize("NFC", prompt), normalize("NFC", answer))
-            weight = 96 + sum(map(sys.getsizeof, entry))
-            if weight > 8 * _MIB - self.size:
-                self.incomplete = True
-                continue
-            self.turns.append(entry)
-            self.size += weight
+            self.add_text(row["id"], row.get("clientMsgId"), row.get("prompt"), answer)
+
+    def add_text(self, turn_id, client, prompt, answer):
+        prompt = chat_media_title(prompt) or ""
+        if not prompt and not answer:
+            return
+        entry = (turn_id, client, normalize("NFC", prompt), normalize("NFC", answer))
+        weight = 96 + sum(map(sys.getsizeof, entry))
+        if weight > 8 * _MIB - self.size:
+            self.incomplete = True
+            return
+        self.turns.append(entry)
+        self.size += weight
 
 
 def _translated(events):
@@ -171,6 +192,34 @@ def _projection_prefix(conn, native, cut, source, cached, out):
             and task["payload"].get("turn_id") == last[0])
 
 
+def _plain_codex_segment(items, out):
+    """Project ordinary completed exchanges without constructing live events.
+
+    Leave continuations, unphased legacy messages, async delivery and item
+    replacement to the history translator. Reuse its prompt and wire IDs.
+    """
+    if items[0]["type"] != "userMessage" or len(items) > _MAX_LIVE_ITEMS:
+        return False
+    seen = set()
+    answers = []
+    for item in items[1:]:
+        channel = _assistant_channel(item.get("phase"))
+        if channel == "unknown" or item.get("delivery") == "async":
+            return False
+        text = item.get("text")
+        if not isinstance(text, str) or not text:
+            continue
+        key = _live_id(item.get("id") or text, "agent-message")
+        if key in seen:
+            return False
+        seen.add(key)
+        if channel == "final":
+            answers.append(text)
+    user = _user_message(items[0], ts=None)
+    out.add_text(user.msg_id, user.client_msg_id, user.prompt, "\n".join(answers))
+    return True
+
+
 def _official_codex(db, sid, native, size, out, source, cached):
     # Consume one turn at a time, excluding tool bodies and reasoning in SQL.
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as conn:
@@ -216,6 +265,10 @@ def _official_codex(db, sid, native, size, out, source, cached):
                 continue
             parts = _segments(items)
             for i in reversed(range(len(parts))):
+                if out.stopped():
+                    break
+                if status == "completed" and _plain_codex_segment(parts[i], out):
+                    continue
                 events = _translate_segment(sid, turn, parts[i], segment_index=i,
                                             segment_count=len(parts), tool_result_max=1024)
                 out.add(materialize_history_turns(events, complete_text=True, include_codex_questions=True))
@@ -223,15 +276,18 @@ def _official_codex(db, sid, native, size, out, source, cached):
 
 
 def _codex(profile, path, sid, native, size, out, source, cached):
-    if is_compressed_rollout(path):
-        # Projection byte offsets refer to uncompressed JSONL. Never expand a
-        # multi-gigabyte cold archive just to check its size for a search.
-        size = bounded_rollout_size(path, decode_limit=8 * _MIB, check=out.check)
+    compressed = is_compressed_rollout(path)
     db = profile.home / "thread_history_1.sqlite"
     try:
-        if db.is_file() and not db.is_symlink() and _official_codex(
-                db, sid, native, size, out, source, cached):
-            return True
+        if db.is_file() and not db.is_symlink():
+            # The catalog already verified this native session's metadata.
+            # Only use decoded coordinates for an aligned native projection.
+            if compressed:
+                size = single_frame_rollout_size(path, check=out.check)
+                if size is None:
+                    size = bounded_rollout_size(path, decode_limit=8 * _MIB, check=out.check)
+            if _official_codex(db, sid, native, size, out, source, cached):
+                return True
     except (sqlite3.Error, ValueError, TypeError, KeyError):
         if out.turns or out.stopped():
             out.incomplete = True
@@ -241,6 +297,8 @@ def _codex(profile, path, sid, native, size, out, source, cached):
     # This read cannot use the ordinary pager's unbounded backwards seek for
     # a previous turn. Even a single tool record can span many megabytes.
     budget = 8 * _MIB
+    if compressed:
+        size = bounded_rollout_size(path, decode_limit=budget, check=out.check)
     start = 0
     for tasks in (True, False):
         boundaries = _history_boundary_records(

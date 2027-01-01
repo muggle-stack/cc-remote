@@ -24,10 +24,12 @@ type Results = {
 };
 
 const BATCH = 24;
+const INPUT_DELAY = 150;
+const BUSY_BACKOFF = 500;
 const blank: Results = { bySession: new Map(), next: 0, incomplete: 0, loading: false };
 
-// One page per explicit user request. Changing the catalog or term cancels
-// outstanding work, including an IME composition that starts mid-search.
+// Run one bounded request at a time. A query or scope change cancels both
+// the current read and any scheduled continuation (including IME edits).
 export function useSessionSearch(
   { machineId, space, engine, readSearch, readDsh, dshSid }: SearchScope & SearchReaders,
   ids: string[],
@@ -40,12 +42,12 @@ export function useSessionSearch(
   const key = JSON.stringify([machineId, space, engine, term, archive, textOnly, catalog]);
   // Restore only an exact match of the request scope and the ordered catalog.
   const restored = prior?.key === key ? prior : undefined;
-  const [page, setPage] = useState({ key, start: 0, attempt: restored ? -1 : 0 });
+  const [page, setPage] = useState({ key, start: restored?.next ?? 0, attempt: 0, stalls: 0 });
   const [snapshot, set] = useState(restored ?? { ...blank, key: "" });
   // Even a temporary empty query (IME, name-only tab) ends the old scan.
   // A later repeat must start with fresh results and a fresh page cursor.
   if (page.key !== key) {
-    setPage({ key, start: 0, attempt: 0 });
+    setPage({ key, start: 0, attempt: 0, stalls: 0 });
     set({ ...blank, key });
   }
   const { start } = page;
@@ -53,7 +55,7 @@ export function useSessionSearch(
   const dsh = engine === "dsh";
   useEffect(() => {
     const sessions: string[] = JSON.parse(catalog);
-    if (!term || !sessions.length || page.attempt < 0) return;
+    if (!term || start >= sessions.length) return;
     const abort = new AbortController();
     const batch = sessions.slice(start, start + BATCH);
     const state = (prev: typeof snapshot) => (prev.key === key ? prev : { ...blank, key });
@@ -71,6 +73,8 @@ export function useSessionSearch(
       if (!abort.signal.aborted) set((prev) => ({ ...state(prev), loading: false, ...patch }));
     };
     const unavailable = () => finish({ note: "暂时无法搜索消息", retry: true });
+    const debounce = dsh ? 300 : INPUT_DELAY;
+    const delay = page.stalls ? BUSY_BACKOFF : (start || page.attempt ? 0 : debounce);
     const timer = window.setTimeout(
       () => {
         if (engine === "dsh") {
@@ -107,19 +111,24 @@ export function useSessionSearch(
               next: 0,
               note: engine === "antigravity" ? "当前设备或 Gemini 服务版本过旧，升级后即可搜索消息" : "当前设备需升级后才能搜索消息",
             });
-            if (frame.status === "busy" && !frame.scanned)
-              return finish({ note: "设备繁忙，搜索未完成", retry: true });
             if (frame.status === "complete" || frame.status === "busy") {
               clearTimeout(timeout);
+              if (frame.catalog_stale)
+                return finish({ note: "会话列表已变化，刷新后请重试", retry: true });
+              // A partial batch can end at the Wrapper's deadline. Advance
+              // only by its confirmed prefix. Never loop on a disconnected peer.
+              const count = frame.status === "complete" ? batch.length : Math.min(batch.length, frame.scanned);
+              if (!count && page.stalls)
+                return finish({ note: "设备繁忙，搜索未完成", retry: true });
+              const next = start + count;
               set((prev) => ({
                 ...state(prev),
-                loading: false,
-                note: frame.catalog_stale ? "会话列表已变化，刷新后请重试"
-                  : frame.status === "busy" ? "设备繁忙，已查 " + (start + frame.scanned) + " 个会话" : undefined,
-                retry: frame.catalog_stale,
-                next: start + (frame.status === "busy" ? Math.min(batch.length, frame.scanned) : batch.length),
-                incomplete: state(prev).incomplete + (frame.catalog_stale ? 0 : frame.incomplete),
+                loading: next < sessions.length,
+                next,
+                incomplete: state(prev).incomplete + frame.incomplete,
               }));
+              if (next < sessions.length)
+                setPage({ key, start: next, attempt: page.attempt, stalls: count ? 0 : 1 });
             } else if (frame.session_id && batch.includes(frame.session_id) && frame.hits.length) {
               const sid = frame.session_id;
               set((prev) => ({ ...state(prev), bySession: new Map(state(prev).bySession).set(sid, frame.hits) }));
@@ -128,7 +137,7 @@ export function useSessionSearch(
         );
         if (!cancel) unavailable();
       },
-      start ? 0 : 300,
+      delay,
     );
     return () => {
       abort.abort();
@@ -147,16 +156,17 @@ export function useSessionSearch(
     machineId,
     start,
     page.attempt,
+    page.stalls,
+    dsh,
     readSearch,
     readDsh,
     dshSid,
   ]);
 
-  const more = !dsh && results.next > 0 && results.next < ids.length;
-  const advance = () => setPage({ key, start: results.retry ? start : results.next, attempt: page.attempt + 1 });
-  const resume = !dsh && snapshot.key === key && !snapshot.loading && !snapshot.retry && snapshot.next
+  const retrySearch = () => setPage({ key, start, attempt: page.attempt + 1, stalls: 0 });
+  const resume = !dsh && snapshot.key === key && !snapshot.retry && snapshot.next
     ? snapshot : undefined;
-  return { ...results, more, advance, resume };
+  return { ...results, retrySearch, resume };
 }
 
 export const labels = { split: "分栏预览", compact: "快捷小窗" };
