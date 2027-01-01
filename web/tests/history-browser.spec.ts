@@ -3063,8 +3063,20 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
   await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
   await openAppearanceFromMenu(page, "阅读与输入");
   const toggle = page.getByRole("switch", { name: "会话导航", exact: true });
+  const gestures = page.getByRole("group", { name: "导航手势" });
+  const effects = page.getByRole("group", { name: "刻度效果" });
+  await expect(gestures).toHaveCount(0);
+  await expect(effects).toHaveCount(0);
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await toggle.click();
+  if (isMobile) {
+    await expect(gestures.getByText("拖动预览")).toHaveAttribute("aria-pressed", "true");
+    await expect(effects.getByRole("button")).toHaveText(["原样", "轻柔", "舒展"]);
+    await expect(effects.getByText("轻柔")).toHaveAttribute("aria-pressed", "true");
+  } else {
+    await expect(gestures).toHaveCount(0);
+    await expect(effects).toHaveCount(0);
+  }
   const status = page.locator(".appearance-navigation-status").getByRole("status");
   await expect.poll(relay.archiveAcks).toEqual([40]);
   await expect(status).toHaveText("正在读取完整历史索引");
@@ -3088,7 +3100,7 @@ test("turn navigation desktop leaves text clear and jumps from a complete archiv
   await page.setViewportSize({ width: 1568, height: 940 });
   await page.emulateMedia({ colorScheme: "dark" });
   await page.addInitScript((key) => {
-    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true, turnNavigationDrag: true }));
   }, APPEARANCE_STORAGE_KEY);
   // A failed IndexedDB open must still allow in-memory navigation.
   await page.addInitScript(() => {
@@ -3111,6 +3123,7 @@ test("turn navigation desktop leaves text clear and jumps from a complete archiv
   await expect.poll(relay.archiveAcks).toEqual([40]);
   relay.completeArchive();
   await expect(latestTick).toBeInViewport();
+  await expect(rail).not.toHaveAttribute("data-drag-preview", "true");
   const olderRequests = relay.olderRequests();
   if (!await shell.evaluate(el => el.classList.contains("sidebar-open"))) {
     await page.locator(".surface-head-title").click();
@@ -3124,6 +3137,8 @@ test("turn navigation desktop leaves text clear and jumps from a complete archiv
   await page.setViewportSize({ width: 1568, height: 940 });
   const beforeScroll = await scrollTop();
   await latestTick.hover();
+  await expect(latestTick.locator("span")).toHaveCSS("width", "21px");
+  await expect(latestTick.locator("span")).toHaveCSS("height", "2px");
   await expect(rail.getByRole("status")).toHaveCount(0);
   await expect(rail.locator('.turn-navigation-strip[data-older="true"]')).toBeVisible();
   const card = rail.locator(".turn-navigation-card");
@@ -3175,7 +3190,7 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   test.skip(!isMobile, "Touch layout and touch actions");
   await page.emulateMedia({ colorScheme: "dark" });
   await page.addInitScript((key) => {
-    localStorage.setItem(key, JSON.stringify({ turnNavigation: true }));
+    localStorage.setItem(key, JSON.stringify({ turnNavigation: true, turnNavigationDrag: false }));
   }, APPEARANCE_STORAGE_KEY);
   const relay = await mockTurnNavigationRelay(page);
   const pins = await mockPinnedTurnsApi(page);
@@ -3259,6 +3274,170 @@ test("turn navigation mobile keeps the transcript full width and separates previ
   await expect(target).toHaveClass(/pinned-turn-highlight/);
   expect(relay.olderRequests()).toHaveLength(requestCount);
 });
+
+test("turn navigation mobile mark effects work with tap previews and reduced motion", async ({ page, isMobile }, info) => {
+  test.skip(!isMobile, "Touch styles");
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  const relay = await mockTurnNavigationRelay(page);
+  await page.goto("/");
+  const rail = page.locator(".turn-navigation");
+  const thread = page.locator(".thread-in").first();
+  await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+  for (const [name, width] of [["原样", 15], ["舒展", 20]] as const) {
+    await page.getByRole("button", { name: "更多设置", exact: true }).tap();
+    const settings = await openAppearanceFromMenu(page, "阅读与输入");
+    if (name === "原样") {
+      await settings.getByRole("switch", { name: "会话导航", exact: true }).tap();
+      await expect.poll(relay.archiveAcks).toEqual([40]);
+      relay.completeArchive();
+      await settings.getByRole("button", { name: "点按预览" }).tap();
+    }
+    const choices = settings.getByRole("group", { name: "刻度效果" });
+    await choices.getByRole("button", { name }).tap();
+    await expect(choices.locator('[aria-pressed="true"]')).toHaveText(name);
+    await expect(settings.getByRole("button", { name: "点按预览" })).toHaveAttribute("aria-pressed", "true");
+    await settings.getByRole("button", { name: "关闭设置" }).tap();
+    await swipeForTurnNavigation(page);
+    await rail.getByRole("button", { name: "定位问题 52", exact: true }).tap();
+    const centre = rail.locator('[aria-expanded="true"] span');
+    await expect(centre).toHaveCSS("width", width + "px");
+    await expect(centre).toHaveCSS("transition-duration", "0s");
+    const next = rail.locator('[aria-expanded="true"] + button span');
+    const adjacent = await next.evaluate(el => parseFloat(getComputedStyle(el).width));
+    if (name === "原样") expect(adjacent).toBe(7);
+    else expect(adjacent).toBeGreaterThan(15);
+    const line = (await centre.boundingBox())!;
+    const left = await thread.evaluate(el => el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
+    expect(line.x + line.width).toBeLessThan(left);
+    await page.screenshot({ path: info.outputPath(`navigation-${width}.png`), scale: "css" });
+  }
+  await page.reload();
+  await expect(rail).toHaveAttribute("data-tick-effect", "wide");
+  await expect(rail.locator(".turn-navigation-track")).toHaveCSS("touch-action", "pan-y");
+});
+
+test("turn navigation mobile drags the preview, scrolls only at the ends and jumps on a separate tap",
+  async ({ page, isMobile, browserName }, info) => {
+    test.skip(!isMobile, "Touch gesture");
+    const relay = await mockTurnNavigationRelay(page);
+    await mockPinnedTurnsApi(page);
+    await page.goto("/");
+    const rail = page.locator(".turn-navigation");
+    const track = rail.locator(".turn-navigation-track");
+    const card = rail.locator(".turn-navigation-copy");
+    const thread = page.getByRole("region", { name: "对话记录", exact: true }).first();
+    const top = () => track.evaluate(el => el.scrollTop);
+    const reading = () => thread.evaluate(el => el.scrollTop);
+    await expect(thread.locator('[data-turn-id="nav-84"]')).toBeInViewport();
+    const open = async () => {
+      await page.getByRole("button", { name: "更多设置", exact: true }).tap();
+      return openAppearanceFromMenu(page, "阅读与输入");
+    };
+    const settings = await open();
+    await settings.getByRole("switch", { name: "会话导航", exact: true }).tap();
+    const drag = settings.getByRole("button", { name: "拖动预览" });
+    await expect(drag).toHaveAttribute("aria-pressed", "true");
+    await expect.poll(relay.archiveAcks).toEqual([40]);
+    relay.completeArchive();
+    await page.screenshot({ path: info.outputPath("navigation-gesture-settings.png"), animations: "disabled", scale: "css" });
+    await settings.getByRole("button", { name: "关闭设置" }).tap();
+    await expect(rail).toHaveAttribute("data-drag-preview", "true");
+    await swipeForTurnNavigation(page);
+    await expect(track).toHaveCSS("touch-action", "none");
+    await rail.getByRole("button", { name: "定位问题 52", exact: true }).tap();
+    await expect(card).toContainText("答复 52。");
+    await expect(card.locator("small")).toContainText("第 52 轮");
+    const centre = rail.locator('[aria-expanded="true"] span');
+    await expect(centre).toHaveCSS("width", "17px");
+    await expect(centre).toHaveCSS("height", "1.5px");
+    await expect(centre).toHaveCSS("box-shadow", "none");
+    const neighbor = rail.locator('[aria-expanded="true"] + button span');
+    const neighborWidth = await neighbor.evaluate(el => parseFloat(getComputedStyle(el).width));
+    expect(neighborWidth).toBeGreaterThan(10);
+    expect(neighborWidth).toBeLessThan(17);
+    expect(await centre.evaluate(el => getComputedStyle(el).backgroundColor))
+      .not.toBe(await neighbor.evaluate(el => getComputedStyle(el).backgroundColor));
+    const before = await reading(), original = await top(), requests = relay.olderRequests();
+    const box = (await track.boundingBox())!;
+    // Playwright only exposes touch drags through Chromium CDP. Use WebKit's
+    // real pointer capture and movement with a touch-typed press after the tap.
+    const cdp = browserName === "chromium" ? await page.context().newCDPSession(page) : null;
+    if (!cdp) await track.evaluate(el => el.addEventListener("pointerdown", e => {
+      Object.defineProperty(e, "pointerType", { value: "touch" });
+    }, true));
+    const point = async (type: "touchStart" | "touchMove" | "touchEnd", y = .5, x = 15) => {
+      const pos = { x: box.x + x, y: box.y + box.height * y };
+      if (cdp) await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [pos] });
+      else if (type === "touchEnd") await page.mouse.up();
+      else {
+        await page.mouse.move(pos.x, pos.y);
+        if (type === "touchStart") await page.mouse.down();
+      }
+    };
+    await point("touchStart", .42);
+    await expect(card).toBeVisible();
+    await expect(rail).toHaveAttribute("data-dragging", "true");
+    const first = await card.locator("strong").innerText();
+    // Stop four pixels past a tick's centre. The next tick should already
+    // be growing before the preview changes to it.
+    const y = Math.floor((original + box.height * .64) / 12) * 12 + 10 - original;
+    await point("touchMove", y / box.height, 54);
+    await expect(card.locator("strong")).not.toHaveText(first);
+    await expect.poll(() => rail.locator('[aria-expanded="true"]').evaluate(el => {
+      const width = (node: Element) => parseFloat(getComputedStyle(node.querySelector("span")!).width);
+      return width(el.nextElementSibling!) - width(el.previousElementSibling!);
+    })).toBeGreaterThan(1);
+    expect(await top()).toBe(original);
+    if (cdp) await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+    else {
+      await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await point("touchEnd");
+    }
+    await expect(card).toHaveCount(0);
+    await expect(rail).not.toHaveAttribute("data-dragging");
+    expect(await reading()).toBe(before);
+    await swipeForTurnNavigation(page);
+    const resumed = await reading();
+    await point("touchStart", .5);
+    await point("touchMove", .02);
+    await expect.poll(top).toBeLessThan(original - 72);
+    await point("touchMove", .46);
+    // CDP may return before the next composited pointer move reaches React.
+    // Wait for the card itself to be under the finger before measuring rest.
+    await expect.poll(async () => {
+      const rect = (await card.boundingBox())!;
+      return Math.abs(rect.y + rect.height / 2 - (box.y + box.height * .46));
+    }).toBeLessThan(8);
+    const paused = await top();
+    await page.screenshot({ path: info.outputPath("navigation-gesture-preview.png"), animations: "disabled", scale: "css" });
+    expect(await top()).toBe(paused);
+    await point("touchMove", .98);
+    await expect.poll(top).toBeGreaterThan(paused + 24);
+    await point("touchEnd");
+    const settled = await top();
+    const selected = await card.locator("strong").innerText();
+    await expect(centre).toHaveCSS("width", "17px");
+    await expect(rail.locator('[aria-expanded="true"]')).toHaveAttribute("aria-label", selected);
+    await rail.getByRole("button", { name: "置顶这轮问答", exact: true }).tap();
+    await expect(rail.locator(".turn-navigation-pin")).toHaveAttribute("aria-pressed", "true");
+    expect(await reading()).toBe(resumed);
+    expect(relay.olderRequests()).toEqual(requests);
+    expect(await top()).toBe(settled);
+    await card.tap();
+    await expect(rail).toHaveAttribute("data-touch-phase", "hidden");
+    await expect(thread.locator('[data-turn-id="nav-' + selected.split(" ").at(-1) + '"]')).toBeInViewport();
+    await cdp?.detach();
+    await open();
+    await settings.getByRole("button", { name: "点按预览" }).tap();
+    await expect(track).toHaveCSS("touch-action", "pan-y");
+    await expect(drag).toHaveAttribute("aria-pressed", "false");
+    await page.reload();
+    await expect(track).toHaveCSS("touch-action", "pan-y");
+    await open();
+    await expect(drag).toHaveAttribute("aria-pressed", "false");
+    await drag.tap();
+    await expect(track).toHaveCSS("touch-action", "none");
+  });
 
 test("turn navigation mobile defaults off and reveals only during reader scrolling", async ({ page, isMobile, browserName }, testInfo) => {
   test.skip(!isMobile, "Touch layout and touch actions");
@@ -5442,7 +5621,7 @@ function sideChatReplay(emit: (event: PanelRelayEvent) => void, sid: string) {
 }
 
 test("side chat scope turn navigation previews, jumps and restores each tab independently",
-  async ({ page, isMobile }, info) => {
+  async ({ page, isMobile, browserName }, info) => {
     if (!isMobile) await page.setViewportSize({ width: 1460, height: 860 });
     await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ turnNavigation: true })),
       APPEARANCE_STORAGE_KEY);
@@ -5500,19 +5679,34 @@ test("side chat scope turn navigation previews, jumps and restores each tab inde
     await expect(question).toHaveCount(0);
     if (isMobile) {
       await expect(rail).toHaveAttribute("data-touch-phase", "hidden");
+      await expect(rail).toHaveAttribute("data-drag-preview", "true");
       await swipeForTurnNavigation(page, panel);
     }
     const before = await top();
     const tick = rail.getByRole("button", { name: prompt, exact: true });
-    if (isMobile) await tick.tap();
+    if (isMobile && browserName === "chromium") {
+      const cdp = await page.context().newCDPSession(page);
+      const rect = (await tick.boundingBox())!;
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: y + 96 }] });
+      await expect(rail.locator(".turn-navigation-copy")).toContainText("设计问题 11");
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await cdp.detach();
+    } else if (isMobile) await tick.tap();
     else await tick.hover();
     const card = rail.locator(".turn-navigation-card");
     await expect(card).toContainText("轻点左侧刻度");
+    if (isMobile) await expect(card.locator("small")).toContainText("第 3 轮 / 20");
     await expect(card.locator(".turn-navigation-pin")).toHaveCount(0);
     const box = (await card.boundingBox())!;
     const view = (await thread.boundingBox())!;
     expect(box.x + box.width).toBeLessThanOrEqual(view.x + view.width);
     const line = (await tick.locator("span").boundingBox())!;
+    if (isMobile) {
+      await expect(tick.locator("span")).toHaveCSS("width", "17px");
+      await expect(rail).toHaveAttribute("data-tick-effect", "gentle");
+    }
     const textLeft = await thread.locator(".thread-in").evaluate(el =>
       el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
     expect(line.x + line.width).toBeLessThan(textLeft);

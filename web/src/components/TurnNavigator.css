@@ -112,14 +112,38 @@
     mask-image: linear-gradient(var(--rail-fade-start, #000), #000 24px,
       #000 calc(100% - 22px), var(--rail-fade-end, #000));
   }
-  .turn-navigation-tick { padding-inline-start: 4px; }
-  .turn-navigation-tick span { width: 7px; }
+  .turn-navigation[data-drag-preview] :is(.turn-navigation-track, .turn-navigation-tick) {
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .turn-navigation:has(.turn-navigation-card) .turn-navigation-strip { opacity: 1; }
+  .turn-navigation:has(.turn-navigation-card) .turn-navigation-track { mask-image: none; }
+  .turn-navigation-copy small {
+    display: flex; align-items: center; gap: 12px; padding-right: 28px;
+    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dim);
+  }
+  .turn-navigation-copy small b { color: var(--accent-ink); font-weight: 500; }
+  .turn-navigation-copy small + strong { padding-right: 0; }
+  /* The widest profile must stay inside the 16px text inset. Only scale
+     the stroke, leaving the full touch target and row spacing intact. */
+  .turn-navigation-tick { padding-inline-start: 1px; }
+  .turn-navigation-tick span {
+    width: 7px; height: 1.5px; transform-origin: left; transform: scaleX(.68);
+  }
+  .turn-navigation:is([data-tick-effect="gentle"],[data-tick-effect="wide"]) .turn-navigation-tick span {
+    transition: width 105ms cubic-bezier(.2,.6,.25,1), opacity 105ms ease, background-color 95ms ease;
+  }
+  .turn-navigation[data-dragging] .turn-navigation-tick span { transition-duration: 74ms; }
   .turn-navigation-tick[data-major="true"] span { width: 10px; }
   .turn-navigation-tick:is([aria-current="true"],[aria-expanded="true"]) span { width: 15px; }
-  /* Keep the full touch target, but fit the ticks inside the side chat's text inset. */
-  .btw-panel .turn-navigation-tick { padding-inline-start: 0; }
-  .btw-panel .turn-navigation-tick span { max-width: 13px; }
+  @container (min-width: 840px) {
+    .turn-navigation-tick { padding-inline-start: 4px; }
+    .turn-navigation-tick span { transform: none; }
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .turn-navigation[data-touch-phase] .turn-navigation-strip { transition: none; }
+  .turn-navigation[data-touch-phase] .turn-navigation-strip,
+  .turn-navigation[data-touch-phase] .turn-navigation-tick span { transition: none; }
 }

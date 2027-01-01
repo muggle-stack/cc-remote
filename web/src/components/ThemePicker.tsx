@@ -4,6 +4,7 @@ import type { ThemeEngine } from "../themes";
 import { APPEARANCE_FONTS, appearanceColors, colorContrast, isCustomPalette, supportsProcessStyle,
   type AppearanceColors } from "../appearance";
 import type { AppearanceController } from "../use-theme";
+import { turnTickStyle } from "../turn-navigation-effect";
 import { AppearanceColor } from "./AppearanceColor";
 import { AppearanceFont } from "./AppearanceFont";
 import { AppearancePalette } from "./AppearancePalette";
@@ -22,7 +23,9 @@ export interface ThemePickerProps {
 }
 
 export default function ThemePicker({ engine, appearance, boldText, onBoldText, turnNavigationStatus,
-  onRetryTurnNavigation, tab, onTab }: ThemePickerProps & { tab: AppearanceTab; onTab: (tab: AppearanceTab) => void }) {
+  onRetryTurnNavigation, touchRail, tab, onTab }: ThemePickerProps & {
+    touchRail: boolean; tab: AppearanceTab; onTab: (tab: AppearanceTab) => void;
+  }) {
   const { choice, mode, look, colors, sessionLayout, selectTheme, updateLook, replaceLook, selectSessionLayout } = appearance;
   const custom = isCustomPalette(engine, mode, look);
   const baseColors = appearanceColors(engine, mode, { preset: look.preset });
@@ -111,6 +114,33 @@ export default function ThemePicker({ engine, appearance, boldText, onBoldText, 
               {onRetryTurnNavigation && <button type="button" aria-label="重试会话导航" onClick={onRetryTurnNavigation}>重试</button>}
             </div>
           )}
+          {touchRail && appearance.turnNavigation && <div className="appearance-navigation-gesture">
+            <div className="proc-choice">
+              <b>导航手势</b>
+              <div className="proc-tabs" role="group" aria-label="导航手势">
+                <button type="button" aria-pressed={!appearance.turnNavigationDrag}
+                  onClick={() => appearance.setTurnNavigationDrag(false)}>点按预览</button>
+                <button type="button" aria-pressed={appearance.turnNavigationDrag}
+                  onClick={() => appearance.setTurnNavigationDrag(true)}>拖动预览</button>
+              </div>
+            </div>
+            <p className="proc-note">{appearance.turnNavigationDrag
+              ? "按住刻度上下拖动，越靠近两端翻得越快。松手后点卡片跳转。"
+              : "上下滑动刻度条，轻点刻度预览，再点卡片跳转。"}</p>
+            <h3>刻度效果</h3>
+            <div className="appearance-tick-choices" role="group" aria-label="刻度效果">
+              {([["plain", "原样"], ["gentle", "轻柔"], ["wide", "舒展"]] as const).map(([id, label]) =>
+                <button key={id} type="button" className="appearance-layout-option"
+                  aria-pressed={appearance.turnNavigationEffect === id}
+                  onClick={() => appearance.setTurnNavigationEffect(id)}>
+                  <span aria-hidden="true">
+                    {[-4, -3, -2, -1, 0, 1, 2, 3, 4].map(row =>
+                      <i key={row} style={turnTickStyle(id, Math.abs(row))} />)}
+                  </span>
+                  {label}
+                </button>)}
+            </div>
+          </div>}
         </section>
       </>}
     </div>
