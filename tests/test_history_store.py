@@ -906,13 +906,17 @@ def test_turn_detail_recovers_from_retained_page_after_detail_lru_eviction(
         "session-1", "codex", source, "message-1") == events
 
 
-def test_summary_cache_read_skips_full_events_without_losing_detail(tmp_path):
+@pytest.mark.parametrize("controls", [
+    (),
+    ({"type": "model", "model": "claude-test"},),
+    ({"type": "model", "model": "claude-test"}, {"type": "effort", "effort": "high"}),
+], ids=["empty", "model", "model-and-effort"])
+def test_summary_cache_read_skips_full_events_without_losing_detail(tmp_path, controls):
     source_path = tmp_path / "transcript.jsonl"
     source_path.write_text('{"type":"first"}\n')
     source = HistorySourceFingerprint.capture(source_path)
     store = HistoryIndexStore(tmp_path / "state")
-    events = (
-        {"type": "model", "model": "claude-test"},
+    detail = (
         {"type": "user_msg", "msg_id": "message-1", "prompt": "inspect"},
         {"type": "tool_use", "tool_use_id": "tool-1", "tool": "Read",
          "input": {"file_path": "/tmp/example"}},
@@ -922,6 +926,7 @@ def test_summary_cache_read_skips_full_events_without_losing_detail(tmp_path):
          "result": {"subtype": "success", "duration_ms": 1,
                     "is_error": False}},
     )
+    events = controls + detail
     page = MaterializedHistoryPage(
         events=events,
         has_more=False,
@@ -939,7 +944,7 @@ def test_summary_cache_read_skips_full_events_without_losing_detail(tmp_path):
         before=None, limit=4, summary_only=True,
     )
     assert summary is not None
-    assert summary.events == ({"type": "model", "model": "claude-test"},)
+    assert summary.events == controls
     assert summary.turns == page.turns
 
     # The source-complete page remains available to compatibility full-history
@@ -955,7 +960,7 @@ def test_summary_cache_read_skips_full_events_without_losing_detail(tmp_path):
         )
     assert store.get_turn_detail(
         "session-1", "claude", source, "message-1",
-    ) == events[1:]
+    ) == detail
 
 
 @pytest.mark.parametrize("summary_only", [False, True])
