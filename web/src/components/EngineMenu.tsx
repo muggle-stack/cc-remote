@@ -4,10 +4,10 @@ import { ENGINE_LABELS, type Engine } from "../protocol";
 import { ENGINE_SHORTCUTS } from "../engine-shortcuts";
 import { EngineIcon, Icon } from "../icons";
 
-export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onClose, onSelect }: {
+export default function EngineMenu({ engine, anchor, mode, altShortcuts, onClose, onSelect }: {
   engine: Engine;
   anchor: RefObject<HTMLButtonElement | null>;
-  keyboard: boolean;
+  mode: "hover" | "click" | "keyboard";
   altShortcuts: boolean;
   onClose: (restoreFocus: boolean) => void;
   onSelect: (engine: Engine, keyboard: boolean) => void;
@@ -15,8 +15,8 @@ export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onC
   const menu = useRef<HTMLDivElement>(null);
   const rect = anchor.current?.getBoundingClientRect();
   useLayoutEffect(() => {
-    if (keyboard) menu.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
-  }, [keyboard]);
+    if (mode === "keyboard") menu.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+  }, [mode]);
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       if (!menu.current?.contains(event.target as Node) && !anchor.current?.contains(event.target as Node)) onClose(false);
@@ -38,6 +38,7 @@ export default function EngineMenu({ engine, anchor, keyboard, altShortcuts, onC
     };
   }, [anchor, onClose]);
   return createPortal(<div ref={menu} className="engine-menu" role="menu" aria-label="会话引擎"
+    data-header-preview={mode === "hover" || undefined}
     style={{ top: (rect?.bottom ?? 0) + 8, right: Math.max(8, window.innerWidth - (rect?.right ?? 0)) }}
     onKeyDown={event => {
       if (event.key === "Tab") {

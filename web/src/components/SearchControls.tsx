@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
+import { useHeaderMenu } from "../use-header-menu";
 import { Icon } from "../icons";
 import type { Space } from "../protocol";
 import { label, labels, useSearchStyle } from "../use-session-search";
@@ -47,46 +48,38 @@ export function SearchToolbar({
   disabled: boolean;
   onSearch: () => void;
 }) {
-  const [pop, set] = useState(""),
-    box = useRef<HTMLDivElement>(null),
-    timer = useRef(0),
-    trigger = useRef<HTMLButtonElement>(null);
-  const menu = pop === "hover" || pop === "click";
-  const cancel = () => clearTimeout(timer.current);
-  const close = () => {
-    cancel();
-    set("");
-  };
+  const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { mode, setMode, hover } = useHeaderMenu<"menu">(trigger);
+  const menu = mode !== null;
   useEffect(() => {
-    if (!open) close();
-  }, [open]);
+    if (!open) setMode(null);
+  }, [open, setMode]);
   useEffect(() => {
-    if (!pop) return;
+    if (!menu) return;
     const outside = (e: Event) => {
-      if (!box.current?.contains(e.target as Node)) close();
+      if (!box.current?.contains(e.target as Node)) setMode(null);
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        close();
-        if (menu) trigger.current?.focus();
+        setMode(null);
+        trigger.current?.focus();
       }
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("focusin", outside);
     document.addEventListener("keydown", key);
     return () => {
-      cancel();
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("focusin", outside);
       document.removeEventListener("keydown", key);
     };
-  }, [pop, menu]);
+  }, [menu, setMode]);
   const keys = (e: React.KeyboardEvent) => {
     if (!["ArrowUp", "ArrowDown"].includes(e.key)) return;
     e.preventDefault();
-    cancel();
-    set("click");
+    setMode("menu");
     requestAnimationFrame(() => {
       if (!box.current) return;
       const opts = [...box.current.querySelectorAll<HTMLButtonElement>("[data-space]:not(:disabled)")],
@@ -96,31 +89,16 @@ export function SearchToolbar({
   };
   return (
     <div className="cc-find mode-row" data-lock-horizontal-swipe="" ref={box}>
-      <div
-        className="space-control"
-        onKeyDown={keys}
-        // Opening the drawer beneath a stationary pointer fires pointerenter.
-        // Only a real hover movement should open the menu over session cards.
-        onPointerMove={(e) => {
-          if (e.pointerType === "mouse" && !e.buttons && matchMedia("(any-hover: hover)").matches) {
-            cancel();
-            if (!pop) set("hover");
-          }
-        }}
-        onPointerLeave={(e) => {
-          if (e.pointerType === "mouse" && pop === "hover") timer.current = setTimeout(close, 150);
-        }}
-      >
+      <div className="space-control" onKeyDown={keys} {...hover}>
         <button
           id="spaceButton"
           ref={trigger}
           aria-haspopup="menu"
           aria-expanded={menu}
           onClick={(e) => {
-            cancel();
-            if (pop === "click") close();
+            if (mode === "menu") setMode(null);
             else {
-              set("click");
+              setMode("menu");
               if (e.detail === 0)
                 requestAnimationFrame(() =>
                   box.current?.querySelector<HTMLButtonElement>("[aria-checked=true]")?.focus(),
@@ -132,7 +110,7 @@ export function SearchToolbar({
           <SmallIcon name="down" />
         </button>
         {menu && (
-          <div className="popup" id="spaces" role="menu" aria-label="切换空间">
+          <div className="popup" id="spaces" role="menu" aria-label="切换空间" data-header-preview={mode === "hover" || undefined}>
             {(["work", "code"] as const).map((id) => (
               <button
                 className="choice"
@@ -142,7 +120,7 @@ export function SearchToolbar({
                 data-space={label(id)}
                 disabled={id === "work" && disabled}
                 onClick={() => {
-                  close();
+                  setMode(null);
                   onSpaceChange(id);
                   trigger.current?.focus({ preventScroll: true });
                 }}
@@ -174,7 +152,7 @@ export function SearchToolbar({
         aria-keyshortcuts="Meta+F Control+F"
         title={"搜索会话与消息  " + shortcut}
         onClick={() => {
-          close();
+          setMode(null);
           onSearch();
         }}
       >
@@ -187,7 +165,7 @@ export function SearchToolbar({
         aria-label="收起"
         title="收起侧栏"
         onClick={() => {
-          close();
+          setMode(null);
           onClose();
         }}
       >

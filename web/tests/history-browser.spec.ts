@@ -6707,6 +6707,97 @@ async function expectHarnessMenuReady(trigger: Locator) {
   expect(await menu.getByRole("menuitemradio").count()).toBe(4);
 }
 
+test("session workspace harness menu and adjacent previews open on the first mouse move", async ({ page, hasTouch }) => {
+  test.skip(!!hasTouch, "Mouse previews only");
+  await page.clock.install();
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await mockRightPanelRelay(page, { retained: false });
+  await page.goto("/");
+  await expect(page.locator(".composer textarea")).toBeVisible();
+  if (!await page.locator("#find").isVisible()) await page.locator(".surface-head-title").click();
+  await expect(page.locator("#spaceButton")).toBeInViewport();
+  // Leave the clock paused while crossing the header. An opening timeout
+  // must never be necessary, even to replace another pending preview.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  const mouse = { pointerType: "mouse", buttons: 0 };
+  const previews = page.locator("[data-header-preview], .header-menu-scrim[data-hover]");
+  const menus = [
+    ["#spaceButton", "#spaces"],
+    [".device-trigger", ".device-quick-menu"],
+    [".engine-toggle", ".engine-menu"],
+    [".header-menu-trigger", ".header-menu-card"],
+  ];
+  for (const [button, card] of menus) {
+    const trigger = page.locator(button);
+    await trigger.dispatchEvent("pointerover", mouse);
+    await trigger.dispatchEvent("pointermove", { ...mouse, buttons: 1 });
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await trigger.dispatchEvent("pointermove", mouse);
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect(previews).toHaveCount(1);
+    await expect(page.locator(card)).toHaveCSS("animation-duration", "0.13s");
+    await trigger.dispatchEvent("pointerout", mouse);
+  }
+  await page.clock.runFor(159);
+  await expect(previews).toHaveCount(1);
+  await page.clock.runFor(1);
+  await expect(previews).toHaveCount(0);
+
+  // Cross all four triggers within a single frame, before React commits.
+  await page.evaluate(selectors => {
+    for (const selector of selectors) {
+      const target = document.querySelector(selector)!;
+      for (const type of ["pointerover", "pointermove", "pointerout"]) {
+        target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "mouse" }));
+      }
+    }
+  }, menus.map(([button]) => button));
+  await expect(page.locator(".header-menu-trigger")).toHaveAttribute("aria-expanded", "true");
+  await expect(previews).toHaveCount(1);
+  await page.clock.runFor(160);
+  await expect(previews).toHaveCount(0);
+});
+
+test("session workspace harness menu and adjacent previews stay dismissed until mouse exit", async ({ page, hasTouch }) => {
+  test.skip(!!hasTouch, "Mouse previews only");
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await mockRightPanelRelay(page, { retained: false });
+  await page.goto("/");
+  const input = page.locator(".composer textarea");
+  await expect(input).toBeVisible();
+  if (!await page.locator("#find").isVisible()) await page.locator(".surface-head-title").click();
+  await expect(page.locator("#spaceButton")).toBeInViewport();
+  for (const selector of ["#spaceButton", ".device-trigger", ".engine-toggle", ".header-menu-trigger"]) {
+    const button = page.locator(selector);
+    await input.hover();
+    await button.hover();
+    await expect(button).toHaveAttribute("aria-expanded", "true");
+    const box = (await button.boundingBox())!;
+    const x = Math.floor(box.x + box.width / 2), y = Math.floor(box.y + box.height / 2);
+    const checkDismissed = async () => {
+      await expect(button).toHaveAttribute("aria-expanded", "false");
+      await page.mouse.move(x + 1, y);
+      // Allow a pointermove-triggered render before asserting that it stayed closed.
+      await page.evaluate(() => new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await expect(button).toHaveAttribute("aria-expanded", "false");
+    };
+    await page.keyboard.press("Escape");
+    await checkDismissed();
+    await input.hover();
+    await page.mouse.move(x, y);
+    await expect(button).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("/");
+    await checkDismissed();
+    if (selector === ".device-trigger") continue; // A click opens the device center.
+    // Explicit clicks still work. The second gear click lands on its scrim.
+    await page.mouse.click(x, y);
+    await expect(button).toHaveAttribute("aria-expanded", "true");
+    await page.mouse.click(x, y);
+    await checkDismissed();
+  }
+});
+
 test("session workspace harness menu follows the mouse without changing the draft or engine", async ({ page, hasTouch }) => {
   await mockRightPanelRelay(page, { retained: false, seedTurns: [
     { id: "ready", prompt: "当前会话", done: true, blocks: [
@@ -6762,6 +6853,160 @@ test("session workspace harness menu follows the mouse without changing the draf
   }
   await expect(menu).toHaveCount(0);
   await expect(trigger).toContainText("Claude");
+});
+
+test("session workspace device and settings previews switch with the harness menu without taking focus", async ({ page, hasTouch }, info) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, devices: [
+    { machine_id: "layout-machine", label: "Layout", online: true },
+    { machine_id: "office", label: "Office", online: true },
+    { machine_id: "away", label: "Remote", online: false },
+  ] });
+  await page.goto("/");
+  const device = page.getByRole("button", { name: "设备中心", exact: true });
+  const gear = page.getByRole("button", { name: "更多设置" });
+  const devices = page.getByRole("group", { name: "切换设备" });
+  const menu = page.getByRole("group", { name: "应用设置" });
+  const dialog = page.getByRole("dialog", { name: "应用设置" });
+  const center = page.getByRole("dialog", { name: "设备中心" });
+  const engine = page.getByRole("button", { name: "切换新会话引擎" });
+  await expect(device).toContainText("Layout");
+  await expect(gear).toBeVisible();
+  if (hasTouch) {
+    await device.tap();
+    await expect(center).toBeVisible();
+    await expect(devices).toHaveCount(0);
+    await page.getByRole("button", { name: "关闭设备中心" }).tap();
+    await gear.tap();
+    await expect(dialog).toHaveAttribute("aria-modal", "true");
+    await dialog.getByRole("button", { name: "设置", exact: true }).tap();
+    await expect(page.getByRole("dialog", { name: "设置", exact: true })).toBeVisible();
+    return;
+  }
+  const input = page.locator(".composer textarea");
+  await input.fill("继续写草稿");
+  for (const [trigger, popover] of [[device, devices], [gear, menu]]) {
+    await trigger.dispatchEvent("pointerover", { pointerType: "mouse" });
+    await trigger.dispatchEvent("pointerout", { pointerType: "mouse" });
+    await page.waitForTimeout(200);
+    await expect(popover).toHaveCount(0);
+    await trigger.hover();
+    await expect(popover).toBeVisible();
+    const rect = (await trigger.boundingBox())!;
+    await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height + 4);
+    await page.waitForTimeout(250);
+    await expect(popover).toBeVisible();
+    await popover.getByRole("button").first().hover();
+    await page.waitForTimeout(250);
+    await expect(input).toBeFocused();
+    await page.screenshot({ path: info.outputPath(trigger === device ? "devices.png" : "gear.png"), animations: "disabled" });
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await expect(input).toBeFocused();
+  }
+  await device.hover();
+  await expect(devices.locator('[aria-current="true"]')).toContainText("Layout");
+  await expect(devices.getByRole("button", { name: /Remote/ })).toContainText("离线");
+  await engine.hover();
+  await expectHarnessMenuReady(engine);
+  await expect(devices).toHaveCount(0);
+  await gear.hover();
+  await expect(menu).toBeVisible();
+  await expect(menu).not.toHaveAttribute("aria-modal");
+  await expect(engine).toHaveAttribute("aria-expanded", "false");
+  await input.hover();
+  await expect(menu).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("继续写草稿");
+  const machines = () => relay.connections.map(url => new URL(url).searchParams.get("machine"));
+  expect(machines()).toEqual(["layout-machine"]);
+  await engine.press("ArrowDown");
+  await gear.hover();
+  await page.waitForTimeout(250);
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByRole("menuitemradio", { name: "Codex", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await input.hover();
+  await gear.hover();
+  await menu.getByRole("button", { name: "设置", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
+  await expect(settings).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(settings).toHaveCount(0);
+  await gear.hover();
+  await expect(menu).toBeVisible();
+  await gear.click();
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  await page.keyboard.press("Control+f");
+  await expect(dialog).toBeVisible();
+  await expect(page.locator("#searchWindow")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(gear).toBeFocused();
+  await device.hover();
+  await expect(devices).toBeVisible();
+  await device.click();
+  await expect(center).toBeVisible();
+  await expect(devices).toHaveCount(0);
+  await page.getByRole("button", { name: "关闭设备中心" }).click();
+  await device.hover();
+  await devices.getByRole("button", { name: /Office/ }).click();
+  await expect(device).toContainText("Office");
+  await expect(devices).toHaveCount(0);
+  await expect.poll(machines).toContain("office");
+});
+
+test("session workspace harness menu and header previews yield to shortcuts", async ({ page, hasTouch }) => {
+  test.skip(!!hasTouch, "Pointer previews only");
+  await mockRightPanelRelay(page, { retained: false,
+    seedTurns: [{ id: "ready", prompt: "已加载", done: true, blocks: [] }] });
+  await page.goto("/");
+  await expect(page.locator('.chat-viewport [data-turn-id="ready"]')).toBeVisible();
+  const input = page.locator("textarea[data-chat-composer]");
+  const gear = page.getByRole("button", { name: "更多设置" });
+  const preview = page.getByRole("group", { name: "应用设置" });
+  const search = page.locator("#searchWindow #q");
+  await input.fill("继续写草稿");
+  await expect(input).toHaveValue("继续写草稿");
+  for (const shortcut of ["Control+f", "Meta+f"]) {
+    await gear.hover();
+    await expect(preview).toBeVisible();
+    await page.keyboard.press(shortcut);
+    await expect(search).toBeFocused();
+    await expect(preview).toHaveCount(0);
+    await page.mouse.move(450, 320);
+    await page.keyboard.press("Escape");
+    await expect(search).toHaveCount(0);
+  }
+  await gear.focus();
+  await gear.hover();
+  await expect(preview).toBeVisible();
+  await page.keyboard.press("/");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("继续写草稿");
+  await expect(preview).toHaveCount(0);
+  await input.hover();
+  await gear.hover();
+  await expect(preview).toBeVisible();
+  const pins = page.getByRole("region", { name: "置顶问答" });
+  const shortcut = await page.evaluate(() => /^Mac/.test(navigator.platform) ? "Meta+Shift+l" : "Alt+Shift+l");
+  await page.keyboard.press(shortcut);
+  await expect(pins).toBeVisible();
+  await expect(preview).toHaveCount(0);
+  await page.keyboard.press(shortcut);
+  await expect(pins).toHaveCount(0);
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
+  for (const trigger of [page.locator(".device-trigger"), page.locator(".engine-toggle")]) {
+    // Hold the modifier first so dismissal and the shortcut share one event.
+    await page.keyboard.down("Meta");
+    await trigger.hover();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press(",");
+    await page.keyboard.up("Meta");
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect(settings).toBeVisible();
+    await page.mouse.move(450, 320);
+    await page.keyboard.press("Escape");
+    await expect(settings).toHaveCount(0);
+  }
 });
 
 test("session workspace harness menu clears pointer focus and preserves keyboard navigation", async ({ page, hasTouch }) => {

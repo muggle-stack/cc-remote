@@ -249,6 +249,8 @@ body{
 
 /* Authenticated header actions share the settings menu. The portal escapes
    c-head's overflow clipping and stays anchored to its trigger on every size. */
+@keyframes popover-in{ from{ opacity:0; transform:translateY(-3px) scale(.988) } to{ opacity:1; transform:translateY(0) scale(1) } }
+:root{ --menu-entrance:popover-in .13s ease-out; }
 .header-menu-scrim{ position:fixed; inset:0; z-index:70; background:transparent; }
 .header-menu-card{ position:fixed; z-index:71; top:var(--header-menu-top);
   right:max(var(--header-menu-right),env(safe-area-inset-right));
@@ -258,6 +260,17 @@ body{
   color:var(--text); background:var(--surface); box-shadow:var(--shadow-lg);
   animation:panel-in .16s var(--ease); }
 .header-menu-card.compact{ width:min(228px,calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right))); padding:6px 9px; }
+/* Hover previews only intercept the menu and the 8px path from the button. */
+.header-menu-scrim[data-hover]{ inset:calc(var(--header-menu-top) - 8px) auto auto;
+  right:clamp(8px,var(--header-menu-right),100vw - 228px - 8px); padding-top:8px; }
+.header-menu-scrim[data-hover]>.header-menu-card{ position:relative; inset:auto; }
+@media (any-hover:hover){
+  /* Keep the same animation when a click turns the settings preview into a dialog. */
+  .header-menu-card,.engine-menu[data-header-preview]{ animation:var(--menu-entrance); transform-origin:top right; }
+}
+.device-quick-menu .header-menu-item[aria-current]{ background:var(--accent-weak); color:var(--accent-ink); }
+.device-quick-menu .header-menu-item[aria-current] b{ color:inherit; }
+.device-quick-menu .header-menu-item>.device-presence{ flex:none; flex-direction:row; }
 .header-menu-items{ padding-top:5px; }
 .header-menu-card.compact .header-menu-items{ padding-top:0; }
 .header-menu-item{ width:100%; min-height:54px; display:flex; align-items:center;
