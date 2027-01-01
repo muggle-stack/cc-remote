@@ -7798,9 +7798,9 @@ export default function App() {
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={chatTurns}
               completeArchive={!!completeTurns && !navigationArchive.restoring}
+              reserveNavigationGutter={appearance.turnNavigation && archiveSupported}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationSource?.viewKey ?? turnNavigationKey,
-                loadingArchive: archiveSupported && !navigationArchive.failed && !navigationTurns,
                 retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {

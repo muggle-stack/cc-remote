@@ -1514,7 +1514,7 @@ function mergeTurn(
   const liveOwnsLifecycle = preserveLiveOpen
     && history.interrupted !== true
     && history.error == null;
-  const blocks = mergeBlocks(
+  const mergedBlocks = mergeBlocks(
     anchorClaudeReturnReceipts(history.blocks),
     live.blocks,
     preserveLiveOpen,
@@ -1523,6 +1523,10 @@ function mergeTurn(
     completedTextAuthority,
     settledCanonicalText,
   );
+  // A compact head may omit an intermediate receipt. Keep it before the
+  // matching answer so a closed turn never paints a phantom continuation.
+  const blocks = history.done && live.done
+    ? orderCodexTaskReceipts(history.blocks, live.blocks, mergedBlocks) : mergedBlocks;
   const processDetailState = mergedProcessDetailState(
     history, live, blocks, repairEmptySteer);
   const processMetadata = mergedProcessMetadata(

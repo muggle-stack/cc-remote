@@ -513,7 +513,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   ambiguousActiveTurnIds: incomingAmbiguousActiveTurnIds = NO_AMBIGUOUS_TURN_IDS,
   sessionRunning: incomingSessionRunning = false,
   initialReadingState, onReadingStateSave,
-  surface = "code", voiceSpeech, turnNavigator }: {
+  surface = "code", voiceSpeech, turnNavigator, reserveNavigationGutter }: {
   ref?: Ref<ChatViewHandle>;
   sessionLink?: SessionMessageNavigation["sessionLink"];
   onOpenSession?: (nativeId: string) => void;
@@ -523,7 +523,8 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   machineId?: string;
   turns: Turn[];
   completeArchive?: boolean;
-  turnNavigator?: TurnNavigatorProps & { retained?: boolean; loadingArchive?: boolean };
+  turnNavigator?: TurnNavigatorProps & { retained?: boolean };
+  reserveNavigationGutter?: boolean;
   voiceSpeech?: boolean;
   initialReadingState?: ChatReadingState;
   onReadingStateSave?: (position: ChatReadingState | null) => void;
@@ -4296,8 +4297,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
   const hasNavigation = !!presentedNavigator?.marks.length;
   // A narrow desktop needs the gutter from the first page. Otherwise
   // mounting the rail can rewrap the very paragraph being read.
-  const navigationGutter = !!turnNavigator?.marks.length
-    || (turnNavigator?.loadingArchive && (hasMore || turns.length > 1));
+  const navigationGutter = reserveNavigationGutter || !!turnNavigator?.marks.length;
   const navigationTurn = !hasNavigation ? undefined
     : pinnedTurnHighlight?.scope === scrollScope
       ? turns.find(turn => turn.id === pinnedTurnHighlight.id)

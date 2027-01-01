@@ -214,6 +214,14 @@ try {
   assert.doesNotMatch(renderChat([thinking, ...batch, after]), /background-followup/);
   assert.equal(renderChat([thinking, ...batch, after]).split("turn-process-head").length - 1, 1);
 
+  const inTurn = [1, 2, 3].map(n => ({ ...receipt("in-turn-" + n), turn_id: "one",
+    input: { task_origin: "in_turn" } }));
+  const complete = { id: "one", prompt: "Review", done: true, blocks: [...inTurn, after] };
+  const smaller = { ...complete, blocks: complete.blocks.slice(1) };
+  const refreshed = mergeInitialHistory([smaller], [complete])[0]!;
+  assert.deepEqual(refreshed.blocks.map(b => b.kind === "process" ? b.item_id : b.kind),
+    ["in-turn-1", "in-turn-2", "in-turn-3", "text"]);
+  assert.doesNotMatch(renderChat(refreshed.blocks), /Codex 收到后台消息/);
   const restored = renderChat([before, receipt("callback-1"), after]);
   assert.match(restored, /Before callback\.[\s\S]*Codex 收到后台消息，继续处理[\s\S]*After callback\./,
     "compact history shows the source label before process details load");
