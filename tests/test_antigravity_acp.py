@@ -1379,6 +1379,54 @@ async def test_gemini_usage_drop_needs_a_current_native_checkpoint_and_cannot_re
         await ctx.turn_task
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["C12", "1C2", "12C"])
+async def test_gemini_checkpoint_never_splits_the_reply_or_loses_its_fork_point(wire, order):
+    machine, transport, _, client = wire
+    client.version = "1.6.7"
+    client.capabilities["sessionCapabilities"]["fork"] = {}
+    ctx = await new_session(machine)
+    await machine._handle(Query(sid=ctx.key, msg_id="test-turn", prompt="saved question"))
+    native = ctx.sdk.native_id
+    try:
+        await client.update(native, "usage_update", used=516916, size=1048576)
+        write_native_history(client, native, *checkpoint_rows(datetime.now(timezone.utc).isoformat()))
+        for part in order:
+            if part == "C":
+                await client.update(native, "usage_update", used=38313, size=1048576)
+            else:
+                await client.update(native, "agent_message_chunk", messageId="step-13",
+                                    content={"type": "text", "text": "saved " if part == "1" else "answer"})
+    finally:
+        client.prompts[0][1].set_result({"stopReason": "end_turn"})
+        await ctx.turn_task
+
+    frames = [e for e in transport.sent if getattr(e, "turn_id", None) == "test-turn"]
+    assert [e.type for e in frames if e.type.startswith("assistant_msg_")] == [
+        "assistant_msg_start", "assistant_msg_end"]
+    assert len({e.message_id for e in frames if e.type == "delta"}) == 1
+    assert sum(e.type == "process" and e.kind == "compaction" for e in frames) == 1
+    point = event_id("agy-point", ctx.key, event_id("reply", "step-13", "saved answer"))
+    end, = [e for e in frames if e.type == "turn_end"]
+    assert end.result.antigravity_fork_point == point
+    assert ctx.sdk.transcript.fork_message(ctx.key, point) == "step-13"
+    turn, = (await machine._handle(GetHistory(session_id=ctx.key, detail="summary"))).turns
+    assert turn.forkPointId == point
+    assert [b["text"] for b in turn.blocks if b["kind"] == "text"] == ["saved answer"]
+    assert sum(b.get("processKind") == "compaction" for b in turn.blocks) == 1
+
+
+def test_gemini_cold_history_keeps_reply_before_trailing_checkpoint():
+    prompt, checkpoint, planner = checkpoint_rows("2026-01-01T00:00:01Z")
+    rows = [prompt, {**planner, "step_index": 11}, checkpoint]
+    body = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+    transcript = antigravity_history._project_history("native", 0, body)
+    (turn, events), = transcript.groups.items()
+    assert [e["text"] for e in events if e["type"] == "delta"] == ["saved answer"]
+    assert sum(e.get("kind") == "compaction" for e in events) == 1
+    assert transcript.fork_message("agy@native", transcript.fork_point("agy@native", turn)) == "step-11"
+
+
 def test_gemini_checkpoint_rejects_wrong_owner_error_and_nonadjacent_usage():
     prompt, checkpoint, planner = checkpoint_rows("2026-01-01T00:00:00Z")
     rows = [prompt, {**checkpoint, "source": "MODEL"}, {**checkpoint, "status": "ERROR"},

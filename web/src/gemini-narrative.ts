@@ -28,34 +28,74 @@ function orderedBlocks(blocks: readonly Block[]): readonly Block[] {
   return [...ranked.flatMap(({ block, before }) => [...before, block]), ...pending];
 }
 
+function joinFragments(parts: TextBlock[]): TextBlock {
+  return { ...parts[0], text: parts.map(part => part.text).join(""), done: parts[parts.length - 1].done };
+}
+
 /** ACP coalesces successive message chunks until a thought or new tool starts.
  * A summary may retain all those messages as "final" but omit the intervening
  * steps. Only change their presentation, never the shared replay blocks. */
-export function compactGeminiNarrative(
-  blocks: Block[], answers: TextBlock[], hasDeferredProcess = false,
+export function geminiReplyLayout(
+  blocks: Block[], answers: TextBlock[], compact: boolean, hasDeferredProcess = false,
 ): { blocks: Block[]; answers: TextBlock[] } {
+  if (!compact && (answers.length < 2 || !blocks.some(isCheckpoint))) return { blocks, answers };
   const ordered = orderedBlocks(blocks);
-  const ids = new Set(answers.map(answer => answer.message_id));
+  const byId = new Map(answers.map(answer => [answer.message_id, answer]));
   let hasProcess = hasDeferredProcess;
-  let candidate: string | undefined;
+  const reply: TextBlock[] = [];
+  // Classic mode displays every reply. Keep its first ID in place for both
+  // the timeline and copy, even when a tool starts before the next reply.
+  const finishReply = () => {
+    if (!compact && reply.length > 1) {
+      byId.set(reply[0].message_id, joinFragments(reply));
+      for (let i = 1; i < reply.length; i++) byId.delete(reply[i].message_id);
+    }
+    reply.length = 0;
+  };
+  let checkpoints: number | undefined;
   for (const block of ordered) {
-    if (block.kind === "text" && ids.has(block.message_id)) {
-      candidate = block.message_id;
+    // A usage notification may trail the answer. Older Wrappers also
+    // assigned a fresh message ID to the text immediately after it.
+    if (isCheckpoint(block)) {
+      hasProcess = true;
+      if (checkpoints != null) checkpoints++;
+      continue;
+    }
+    const answer = block.kind === "text" && byId.get(block.message_id);
+    if (answer) {
+      // A gap in a history summary can hide a real tool or thought.
+      const prior = reply.at(-1);
+      const joins = prior && checkpoints && !prior.background && !answer.background
+        && !prior.delivery && !answer.delivery && (prior.sourceOrder == null
+          ? answer.sourceOrder == null
+          : answer.sourceOrder === prior.sourceOrder + checkpoints + 1);
+      if (!joins) finishReply();
+      reply.push(answer);
     } else if (block.kind === "tool"
         || (block.kind === "text" && block.text && (block.channel === "thinking" || block.channel === "commentary"))
         || (block.kind === "process" && !block.background && block.processKind !== "plan")) {
       // Tools retain their original position even if a result later marks
       // them as background. An independent background receipt isn't a step.
       hasProcess = true;
-      candidate = undefined;
+      finishReply();
     }
+    checkpoints = answer ? 0 : undefined;
   }
   if (!hasProcess) return { blocks, answers };
+  if (!compact) {
+    finishReply();
+    return { blocks, answers: byId.size === answers.length ? answers : [...byId.values()] };
+  }
+  for (const part of reply) byId.delete(part.message_id);
   return {
-    blocks: ordered.map(block => block.kind === "text" && ids.has(block.message_id)
-      && block.message_id !== candidate ? { ...block, channel: "commentary" } : block),
-    answers: answers.filter(answer => answer.message_id === candidate),
+    blocks: ordered.map(block => block.kind === "text" && byId.has(block.message_id)
+      ? { ...block, channel: "commentary" } : block),
+    answers: reply.length < 2 ? reply : [joinFragments(reply)],
   };
+}
+
+function isCheckpoint(block: Block) {
+  return block.kind === "process" && block.processKind === "compaction" && !block.background;
 }
 
 /** In classic mode Gemini's ACP message chunks are user-facing. A new process belongs after

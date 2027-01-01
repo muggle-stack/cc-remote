@@ -1749,6 +1749,111 @@ for (const style of ["classic", "compact"]) test(`returning to a running engine 
   expect(Math.max(...frames.map(frame => frame.gap))).toBeLessThan(2);
 });
 
+async function mockAnswerClipboard(page: Page) {
+  await page.addInitScript(() => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async (text: string) => { copied = text; }, readText: async () => copied,
+    } });
+  });
+}
+
+for (const style of ["compact", "classic"]) test(`Gemini ${style} compaction keeps the answer and its actions at every arrival position`, async ({ page }) => {
+  if (style === "classic") await useClassicProcess(page);
+  await mockAnswerClipboard(page);
+  const relay = await mockRelay(page, true, true, false, true);
+  await openGatewaySidebar(page);
+  await page.locator(".scard", { hasText: "Gemini session" }).click();
+  await expect(page.getByText("Gemini 已就绪。")).toBeVisible();
+  for (const position of ["before", "between", "after", "legacy"]) {
+    const id = "checkpoint-" + position;
+    const turn = page.locator('[data-turn-id="' + id + '"]');
+    const replay = (...events: Record<string, unknown>[]) =>
+      relay.replayNarrative(...events.map(event => ({ turn_id: id, ...event })));
+    const checkpoint = { type: "process", item_id: id + "-compact", kind: "compaction",
+      phase: "end", status: "succeeded", title: "压缩上下文", summary: "请求输入 258,428 → 23,869 tokens" };
+    const message = { message_id: id + "-answer", channel: "unknown" };
+    const answer = turn.locator(".assistant-answer-segment");
+    replay({ type: "user_msg", msg_id: id, prompt: "再审查一下修复" },
+      { type: "turn_binding", msg_id: id }, { type: "state", state: "running", msg_id: id },
+      { type: "tool_use", tool_use_id: id + "-read", message_id: id + "-read", tool: "read",
+        category: "file", title: "Read example.ts", input: {} },
+      { type: "tool_result", tool_use_id: id + "-read", status: "succeeded", is_error: false, content: "ok" });
+    if (position === "before") replay(checkpoint);
+    replay({ type: "assistant_msg_start", ...message }, { type: "delta", ...message, text: "两项修复" });
+    await expect(answer).toHaveText("两项修复");
+    if (position === "legacy") {
+      // Older Wrappers closed the message as soon as they found a checkpoint.
+      replay({ type: "assistant_msg_end", ...message }, checkpoint);
+      message.message_id += "-suffix";
+      replay({ type: "assistant_msg_start", ...message });
+    } else if (position === "between") replay(checkpoint);
+    replay({ type: "delta", ...message, text: "均通过。" });
+    await expect(answer).toHaveText("两项修复均通过。");
+    if (position === "after") replay(checkpoint);
+    replay({ type: "assistant_msg_end", ...message },
+      { type: "turn_end", result: { subtype: "success", duration_ms: 79000, is_error: false,
+        antigravity_fork_point: position === "legacy" ? undefined : "agy-point-" + "e".repeat(32) } },
+      { type: "state", state: "idle" });
+    const head = turn.locator(".turn-process-head").last();
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expect(answer).toHaveText("两项修复均通过。");
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+    await turn.locator(".ai-meta").getByRole("button", { name: "复制" }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("两项修复均通过。");
+    await expect(turn.locator(".ai-meta").getByRole("button", { name: "派生" })).toHaveCount(position === "legacy" ? 0 : 1);
+    await head.click();
+    await expect(turn.locator(".turn-process").getByText("压缩上下文", { exact: true })).toHaveCount(1);
+    await expect(turn.locator(".turn-process").getByText(/两项修复/)).toHaveCount(0);
+  }
+});
+
+test("Gemini classic compaction joins legacy fragments on both sides of a tool without crossing gaps", async ({ page }) => {
+  await useClassicProcess(page);
+  await mockAnswerClipboard(page);
+  const relay = await mockRelay(page, true, true);
+  const text = (message_id: string, text: string, sourceOrder: number) =>
+    ({ kind: "text", channel: "final", done: true, message_id, text, sourceOrder });
+  const checkpoint = (item_id: string, sourceOrder: number) => ({ kind: "process", processKind: "compaction",
+    phase: "end", status: "succeeded", done: true, title: "压缩上下文", item_id, sourceOrder });
+  relay.useOrderedHistory([{ id: "legacy-classic", prompt: "检查配置", done: true, blocks: [
+    text("intro", "先确认目录。", 0), checkpoint("gap", 1), // Omitted step at position 2.
+    text("a", "我先检", 3), checkpoint("before", 4), text("b", "查配置。", 5),
+    { kind: "tool", message_id: "read", tool_use_id: "read", tool: "read",
+      category: "file", title: "读取配置", input: {}, sourceOrder: 6, done: true },
+    text("c", "检查", 7), checkpoint("after", 8), text("d", "完毕。", 9),
+  ] }], {});
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  const turn = page.locator('[data-turn-id="legacy-classic"]');
+  const expected = ["先确认目录。", "我先检查配置。", "检查完毕。"];
+  const replies = turn.locator(".assistant-answer-segment");
+  await expect(replies).toHaveText(expected);
+  await expect(replies.nth(1)).toHaveAttribute("data-message-id", "a");
+  await turn.locator(".ai-meta").getByRole("button", { name: "复制" }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(expected.join("\n\n"));
+});
+
+test("Gemini compaction joins only adjacent fragments when replaying a history summary", async ({ page }) => {
+  const relay = await mockRelay(page, true, true);
+  const text = (message_id: string, text: string, sourceOrder: number) =>
+    ({ kind: "text", channel: "final", done: true, message_id, text, sourceOrder });
+  const checkpoint = (item_id: string, sourceOrder: number) => ({ kind: "process", processKind: "compaction",
+    phase: "end", status: "succeeded", done: true, title: "压缩上下文", item_id, sourceOrder });
+  relay.useOrderedHistory([{ id: "legacy-summary", prompt: "检查一下", done: true, processDetailState: "present",
+    blocks: [
+      text("intro", "先检查文件。", 0), // Omitted tool at position 1.
+      checkpoint("before", 2), text("part1", "检查", 3), checkpoint("between", 4),
+      text("part2", "完毕。", 5), checkpoint("after", 6),
+    ] }], {});
+  await page.goto("/");
+  await page.getByRole("button", { name: /来自会话.*Gemini session/ }).click();
+  const turn = page.locator('[data-turn-id="legacy-summary"]');
+  await expect(turn.locator(".turn-process-head")).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".assistant-answer-segment")).toHaveText("检查完毕。");
+  await expect(turn.getByText("先检查文件。")).toBeHidden();
+});
+
 test("Gemini compact activity keeps replies in order, collapses thinking and shows ACP actions", async ({ page }, info) => {
   const relay = await mockRelay(page, true, true);
   await page.goto("/");

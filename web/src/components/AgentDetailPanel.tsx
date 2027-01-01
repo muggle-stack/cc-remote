@@ -4,7 +4,7 @@ import type { AgentDetailRun } from "../agent-detail";
 import type { ProcessBlock } from "../domain/conversation";
 import type { Engine } from "../protocol";
 import { finalTextBlocks, presentableProcessBlocks } from "../process-blocks";
-import { compactGeminiNarrative } from "../gemini-narrative";
+import { geminiReplyLayout } from "../gemini-narrative";
 import { useProcessAppearance } from "../process-appearance";
 import { EngineDone, EngineWorking, Icon } from "../icons";
 import { MessageBlock } from "./MessageBlock";
@@ -56,8 +56,8 @@ export function AgentDetailPanel({ run, engine = "claude", canGoBack, onBack, on
   const { grouped } = useProcessAppearance(engine);
   const source = quota ? run.blocks.filter(block => block !== quota) : run.blocks;
   const answers = finalTextBlocks(source);
-  const { blocks, answers: final } = engine === "antigravity" && grouped
-    ? compactGeminiNarrative(source, answers) : { blocks: source, answers };
+  const { blocks, answers: final } = engine === "antigravity"
+    ? geminiReplyLayout(source, answers, grouped) : { blocks: source, answers };
   const process = presentableProcessBlocks(blocks, engine);
   const done = !["running", "pending"].includes(run.status);
   const initialRead = run.loading && !run.pages?.length && !run.events.length;

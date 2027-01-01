@@ -254,8 +254,7 @@ def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTra
         previous_tool, pending_tool = pending_tool, None
         if isinstance(row, _Checkpoint):
             if turn := transcript.turn_id:
-                for frame in transcript.close_message():
-                    transcript.remember(frame, replay=True)
+                # Match ACP replay: a checkpoint only annotates the turn.
                 transcript.remember(row.frame(native_id, turn), replay=True)
             continue
         kind = row.get("type")

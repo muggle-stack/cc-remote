@@ -1552,8 +1552,8 @@ class AntigravityRuntime:
                 or handle.transcript.turn_id != owner or ctx.sdk is not handle):
             return
         turn.checkpoint_step = checkpoint.step
-        for frame in handle.transcript.close_message():
-            await self.emit(ctx, frame)
+        # Usage can arrive between reply chunks or after the last one. The
+        # checkpoint must not end the message or clear its native fork point.
         await self.emit(ctx, checkpoint.frame(handle.native_id, owner))
 
     async def start_followup(self, ctx, handle):

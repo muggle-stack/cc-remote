@@ -44,7 +44,7 @@ import {
 import { assistantContinuations, ContinuationRenderKeys, continuationTerminalOwner, type AssistantContinuation } from "../assistant-continuations";
 import { asyncQuestionRows, questionsByResponse } from "../claude-question-history";
 import { claudeProcessPages } from "../claude-process-pages";
-import { compactGeminiNarrative, geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
+import { geminiReplyLayout, geminiNarrative, type GeminiProcessGroup } from "../gemini-narrative";
 import { isReturnReceipt, returnRunId, returnedAgents } from "../agent-returns";
 import { TimedMessageTag } from "./TimedMessageTag";
 import { Icon, ClaudeMark, EngineIcon, EngineWorking, EngineDone } from "../icons";
@@ -4392,11 +4392,11 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
               completedDetail,
             );
             const rawAnswers = finalTextBlocks(t.blocks);
-            const compactGemini = engine === "antigravity" && grouped
-              ? compactGeminiNarrative(mergedBlocks, rawAnswers, t.processDetailState === "present")
+            const gemini = engine === "antigravity"
+              ? geminiReplyLayout(mergedBlocks, rawAnswers, grouped, t.processDetailState === "present")
               : undefined;
-            const timelineBlocks = compactGemini?.blocks ?? mergedBlocks;
-            const answers = compactGemini?.answers ?? rawAnswers;
+            const timelineBlocks = gemini?.blocks ?? mergedBlocks;
+            const answers = gemini?.answers ?? rawAnswers;
             const aiText = () => answers.map(block => block.text).join("\n\n");
             const processItems = presentableProcessBlocks(
               timelineBlocks, engine);
@@ -4743,7 +4743,7 @@ export function ChatView({ ref, sid, machineId, turns: incomingTurns, engine = "
                     && t.detailRestoreOpen ? true : undefined)
                   // A native wait pauses the same compact timeline. Don't save
                   // the temporary fold as a user choice when work resumes.
-                  ?? (compactGemini && !processDone ? !foregroundWaiting : undefined)
+                  ?? (gemini && grouped && !processDone ? !foregroundWaiting : undefined)
                 }
                 onOpenChange={(open) => rememberProcessDisclosure(outerKey, open)}
                 itemOpen={(key) =>
