@@ -1588,6 +1588,11 @@ _BTW_PERMISSION_UNVERIFIED = "无法确认主会话的执行权限，请检查�
 _BTW_RESUME_FAILED = "主会话恢复失败，请重新打开主会话后重试。"
 
 
+def _unidentified_claude_btw(ctx: SessionContext) -> bool:
+    # Other engines keep their own side-chat identities and privacy records.
+    return ctx.engine == "claude" and ctx.btw and not ctx.btw_real_id and not ctx.btw_reserved_id
+
+
 class _BtwSpawnFailure(Exception):
     """Expected /btw rejection that must be correlated and ACKed."""
 
@@ -30701,11 +30706,7 @@ class WrapperMachine:
         # New Claude BTW forks reserve a durably hidden native id before startup.
         # Only a legacy/unidentified fork needs this guard: waiting for the first
         # user message on a correctly reserved empty fork must not block catalogs.
-        if any(
-            ctx.btw and ctx.engine != "codex" and not ctx.btw_real_id
-            and not ctx.btw_reserved_id
-            for ctx in self.sessions.values()
-        ):
+        if any(_unidentified_claude_btw(ctx) for ctx in self.sessions.values()):
             client_id = getattr(cmd, "client_id", None)
             if client_id:
                 error = Error(
@@ -42223,11 +42224,7 @@ class WrapperMachine:
         streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
         discarded on close. Its turns reuse the normal _run_turn path."""
         self._check_btw_owner_limit(owner_client_id, parent.key or parent.session_id)
-        pending_private_forks = sum(
-            1 for resident in self.sessions.values()
-            if resident.btw and resident.engine != "codex"
-            and not resident.btw_real_id and not resident.btw_reserved_id
-        )
+        pending_private_forks = sum(_unidentified_claude_btw(ctx) for ctx in self.sessions.values())
         pending_private_ids = sum(
             entry.get("retired") is not True
             for entry in self._private_btw_sessions.values()

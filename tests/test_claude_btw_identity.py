@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from cc_remote.protocol import CloseBtw, ListSessions, OpenBtw, SessionList
+from cc_remote.protocol import CloseBtw, ListSessions, OpenBtw, RenameSession, SessionList
 from cc_remote.wrapper import machine as machine_module
 from cc_remote.wrapper.sdk import SdkHandle
 from tests.test_multisession import _mk_ctx, _mk_machine
@@ -57,6 +57,56 @@ def setup(monkeypatch):
     machine.sessions[parent.key] = parent
     machine.focused_sid = parent.key
     return machine, transport, parent, handles, deleted
+
+
+def _resident_dsh_sidechat(machine, *, closed=False):
+    ctx = _mk_ctx("dsh@side", "dsh@side")
+    ctx.engine = "dsh"
+    sidechats = machine._dsh.sidechats
+    sidechats.rows[ctx.key] = dict(parent="dsh@main", owner="owner", created=1, cut=1, native=True, closed=closed)
+    sidechats.bind(ctx)
+    machine.sessions[ctx.key] = ctx
+    assert ctx.btw and ctx.btw_announced is not closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_claude_rename_refreshes_catalog_with_resident_dsh_sidechat(setup, monkeypatch, closed):
+    machine, transport, parent, _, _ = setup
+    _resident_dsh_sidechat(machine, closed=closed)
+    info = SimpleNamespace(session_id=parent.key, summary="old", cwd=parent.cwd, first_prompt="old",
+                           last_modified=1, git_branch=None, tag=None)
+
+    def rename(_profile, sid, title, **kwargs):
+        assert sid == info.session_id
+        info.custom_title = title
+
+    monkeypatch.setattr(machine, "_claude_catalog_rename_session", rename)
+    monkeypatch.setattr(machine, "_claude_catalog_list_sessions", lambda *_a, **_kw: [info])
+    listed = await machine._handle_rename_session(RenameSession(
+        session_id=parent.key, title="renamed", engine="claude", client_id="owner", cmd_id="rename"))
+    assert info.custom_title == "renamed"
+    assert isinstance(listed, SessionList)
+    assert [(row.session_id, row.summary) for row in listed.sessions] == [(parent.key, "renamed")]
+    assert not any(event.type == "error" for event in transport.sent)
+
+
+@pytest.mark.asyncio
+async def test_only_unidentified_claude_forks_block_catalog_and_consume_private_slots(setup, monkeypatch):
+    machine, _, parent, _, _ = setup
+    monkeypatch.setattr(machine, "PRIVATE_BTW_CAP", 1)
+    _resident_dsh_sidechat(machine)
+    legacy = _mk_ctx("btw-legacy")
+    legacy.btw = True
+    machine.sessions[legacy.key] = legacy
+    error = await machine._handle_list_sessions(ListSessions(client_id="owner", cmd_id="list"))
+    assert error.code == "busy"
+    with pytest.raises(machine_module._BtwSpawnFailure) as rejected:
+        await machine._spawn_btw(parent, owner_client_id="owner")
+    assert rejected.value.reason == "private_limit"
+    del machine.sessions[legacy.key]
+    fork = await machine._spawn_btw(parent, owner_client_id="owner")
+    assert fork.btw_reserved_id
 
 
 def test_empty_btw_is_private_without_blocking_owner_or_other_client(setup):
