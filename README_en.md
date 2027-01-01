@@ -48,8 +48,10 @@ paging and the dark-theme snow effect.
   remembers its reading position. Hover over a mark to preview and click to jump.
   On phones, scroll to reveal the marks. Hold and slide along the rail to preview turns.
   The rail scrolls faster as you approach either end. Release and tap the card to jump.
-  Switch to tap previews in the same settings panel if preferred. Main and side chats
-  share the gesture preference in this browser.
+  The same panel lets you switch to tap previews and choose how marks respond.
+  Gentle (default) lengthens the selected mark and its neighbors. Wide extends
+  the effect farther. Original highlights only the selected mark.
+  Main and side chats share both preferences in this browser.
 - **Read files directly.** File and directory links in messages connect to
   `/open` and the preview panel: source, Markdown, images, HTML, PDF, audio and XLSX.
 - **Connect machines and accounts.** Pair, switch and revoke devices in Device

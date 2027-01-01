@@ -134,7 +134,7 @@ function appearanceResults(engine: Engine, touchRail: boolean): Entry[] {
       (supportsProcessStyle(engine) ? " 处理过程样式 经典 简洁" : "") +
       (supportsQuestionHistory(engine) ? " 顶栏 提问记录" : "") },
     { page: "appearance", tab: "reading", title: "阅读与输入", keywords: "加粗字体 会话导航 历史刻度 输入框 雪景" +
-      (touchRail ? " 点按预览 拖动预览 手机导航手势" : "") +
+      (touchRail ? " 点按预览 拖动预览 手机导航手势 刻度效果 高亮 放大 原样 轻柔 舒展" : "") +
       (engine === "dsh" ? " 完成后保留全部回复" : "") },
   ];
 }

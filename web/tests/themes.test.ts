@@ -105,10 +105,18 @@ assert.deepEqual(current.claude?.light, beforeLayout.claude?.light, "layout chan
 assert.equal(readAppearancePreferences(storage).turnNavigation ?? false, false, "navigation is disabled for existing profiles");
 const beforeNavigation = current;
 assert.equal(appearance.usesDragPreview(current), true, "new and existing profiles start with drag previews");
+assert.equal(appearance.navigationEffect(), "gentle");
+assert.equal(appearance.navigationEffect(current), "gentle", "existing profiles get gentle marks without opting into navigation");
+assert.equal(appearance.navigationEffect(readAppearancePreferences({ getItem: () => '{"turnNavigationEffect":"unknown"}' })),
+  "gentle", "unknown effects fall back to gentle");
 assert.equal(readAppearancePreferences({ getItem: () => '{"turnNavigationDrag":"false"}' }).turnNavigationDrag,
   undefined, "malformed storage must not change touch behavior");
 current = saveAppearanceChange(storage, current, "codex", { turnNavigation: true });
 current = saveAppearanceChange(storage, current, "codex", { turnNavigationDrag: false });
+for (const effect of ["plain", "gentle", "wide"] as const) {
+  current = saveAppearanceChange(storage, current, "codex", { turnNavigationEffect: effect });
+  assert.equal(appearance.navigationEffect(readAppearancePreferences(storage)), effect);
+}
 current = saveAppearanceChange(storage, beforeNavigation, "claude", { target: "dark", replace: {} });
 assert.equal(readAppearancePreferences(storage).turnNavigation, true, "engine and appearance edits keep the global switch");
 current = saveAppearanceChange(storage, current, "dsh", { turnNavigation: false });
@@ -116,6 +124,8 @@ assert.equal(readAppearancePreferences(storage).turnNavigation, false, "the swit
 assert.equal(appearance.usesDragPreview(readAppearancePreferences(storage)), false, "switching engines and toggling the rail keep tap mode");
 current = saveAppearanceChange(storage, current, "claude", { turnNavigationDrag: true });
 assert.equal(readAppearancePreferences(storage).turnNavigationDrag, true);
+assert.equal(appearance.navigationEffect(readAppearancePreferences(storage)), "wide",
+  "stale theme edits, rail toggles and gesture changes keep the shared mark style");
 const priorHeight = current;
 for (const name of ["codex", "claude", "antigravity", "dsh"] as const) {
   assert.deepEqual(resolveProcessLayout(fresh[name]), defaultLayout);

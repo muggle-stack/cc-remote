@@ -34,6 +34,7 @@ import {
   turnNavigationPageKey,
 } from "../src/turn-navigation.ts";
 import { turnDragSpeed } from "../src/turn-navigation-drag.ts";
+import { turnTickStyle } from "../src/turn-navigation-effect.ts";
 import type { ProcessEvent, ServerEvent } from "../src/protocol.ts";
 import type { Turn } from "../src/reducer.ts";
 
@@ -1086,6 +1087,17 @@ for (const height of [48, 320, 599]) {
   assert.equal(turnDragSpeed(-99, height), turnDragSpeed(0, height), "captured drags have a speed limit");
 }
 assert.equal(turnDragSpeed(0, 0), 0);
+
+assert.equal(turnTickStyle("plain", 0).width, 15);
+assert.equal(turnTickStyle("plain", 1).width, 7);
+for (const effect of ["gentle", "wide"] as const) {
+  const ticks = [0, .5, 1, 2, 3, 4, 5, 6].map(d => turnTickStyle(effect, d));
+  assert.equal(ticks[0].width, effect === "gentle" ? 17 : 20);
+  assert.ok(ticks.slice(1).every((tick, i) => tick.width < ticks[i].width && tick.opacity < ticks[i].opacity));
+  assert.deepEqual(turnTickStyle(effect, 1, true), ticks[2], "a major mark must not spike beside the centre");
+  assert.equal(turnTickStyle(effect, 6, true).width, 10, "restore the regular five-turn rhythm at the edges");
+  assert.notEqual(ticks[0].backgroundColor, ticks[2].backgroundColor);
+}
 
 const navigationIndex = new TurnNavigationIndex();
 const entry = (id: string) => ({ id, question: `prompt-${id}`, answer: `answer-${id}` });

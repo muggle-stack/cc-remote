@@ -183,6 +183,12 @@
 .appearance-navigation-gesture .proc-choice { flex-wrap:wrap; }
 .appearance-navigation-gesture .proc-tabs button { min-height:36px; }
 .appearance-navigation-gesture .proc-note { font-size:12px; margin-bottom:0; }
+.appearance-navigation-gesture h3 { margin:18px 0 10px; font-size:14px; }
+.appearance-tick-choices { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.appearance-tick-choices button { align-items:center; gap:9px; font-size:13px; color:var(--dim); }
+.appearance-tick-choices button[aria-pressed=true] { color:var(--accent-ink); font-weight:600; background:var(--accent-weak); }
+.appearance-tick-choices span { display:grid; gap:4.5px; width:20px; margin-top:4px; transform:scaleX(1.6); }
+.appearance-tick-choices i { height:1.5px; border-radius:2px; }
 .appearance-reading-section h3 small { font-size:11px; color:var(--dim); font-weight:var(--font-weight-400); }
 @media (max-width:699px) {
   .theme-picker-intro { gap:16px; }

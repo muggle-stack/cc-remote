@@ -11,6 +11,7 @@ export function supportsProcessStyle(engine?: string): engine is "claude" | "cod
 export type ProcessStyle = "classic" | "grouped";
 export type ProcessHeight = "limited" | "full";
 export type SessionLayout = "comfortable" | "compact";
+export type TurnNavigationEffect = "plain" | "gentle" | "wide";
 export interface AppearanceColors { accent: string; background: string; foreground: string }
 export interface AppearanceLook extends Partial<AppearanceColors> {
   preset?: PaletteId;
@@ -37,9 +38,13 @@ export type AppearancePreferences = Partial<Record<ThemeEngine, EngineAppearance
   snowEffect?: boolean;
   turnNavigation?: boolean;
   turnNavigationDrag?: boolean;
+  turnNavigationEffect?: TurnNavigationEffect;
 };
 export function usesDragPreview(preferences?: AppearancePreferences) {
   return preferences?.turnNavigationDrag ?? true;
+}
+export function navigationEffect(preferences?: AppearancePreferences): TurnNavigationEffect {
+  return preferences?.turnNavigationEffect ?? "gentle";
 }
 export type AppearanceChange = { mode: AppearanceMode }
   | { keepReplies: boolean }
@@ -51,6 +56,7 @@ export type AppearanceChange = { mode: AppearanceMode }
   | { snowEffect: boolean }
   | { turnNavigation: boolean }
   | { turnNavigationDrag: boolean }
+  | { turnNavigationEffect: TurnNavigationEffect }
   | { target: ThemeMode; patch: AppearanceLook }
   | { target: ThemeMode; replace: AppearanceLook };
 export const APPEARANCE_STORAGE_KEY = "cc_remote_appearance_v2";
@@ -119,6 +125,8 @@ export function readAppearancePreferences(storage?: Pick<Storage, "getItem">): A
   if (typeof saved.snowEffect === "boolean") next.snowEffect = saved.snowEffect;
   if (typeof saved.turnNavigation === "boolean") next.turnNavigation = saved.turnNavigation;
   if (typeof saved.turnNavigationDrag === "boolean") next.turnNavigationDrag = saved.turnNavigationDrag;
+  const effect = saved.turnNavigationEffect;
+  if (effect === "plain" || effect === "gentle" || effect === "wide") next.turnNavigationEffect = effect;
   for (const engine of ENGINES) {
     const choice = legacy[engine] ?? "system", palette = themePalette(choice);
     const fallback: EngineAppearance = { mode: palette?.mode ?? (validMode(choice) ? choice : "system"), light: {}, dark: {} };
@@ -151,6 +159,7 @@ export function saveAppearanceChange(storage: Pick<Storage, "getItem" | "setItem
     if ("snowEffect" in change) return { ...source, snowEffect: change.snowEffect };
     if ("turnNavigation" in change) return { ...source, turnNavigation: change.turnNavigation };
     if ("turnNavigationDrag" in change) return { ...source, turnNavigationDrag: change.turnNavigationDrag };
+    if ("turnNavigationEffect" in change) return { ...source, turnNavigationEffect: change.turnNavigationEffect };
     const previous = source[engine] ?? { mode: "system", light: {}, dark: {} };
     const edited: EngineAppearance = "mode" in change ? { ...previous, mode: change.mode }
       : "questionHeader" in change ? { ...previous, questionHeader: change.questionHeader }

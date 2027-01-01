@@ -12,7 +12,7 @@ export function turnDragSpeed(y: number, height: number): number {
 
 /** Capture on the track: individual ticks are recycled as the window moves. */
 export function startTurnDrag(track: HTMLDivElement, pointerId: number, initialY: number,
-  preview: (index: number) => void) {
+  preview: (index: number, offset: number) => void) {
   let frame: number | null = null;
   let y = 0, speed = 0, remainder = 0, last = 0;
   // A quick tap on the first or last visible tick still selects that tick.
@@ -22,7 +22,9 @@ export function startTurnDrag(track: HTMLDivElement, pointerId: number, initialY
   function sample() {
     const inset = Math.min(ROW_HEIGHT / 2, track.clientHeight / 2);
     const point = Math.max(inset, Math.min(track.clientHeight - inset, y));
-    preview(Math.floor((track.scrollTop + point) / ROW_HEIGHT));
+    const row = (track.scrollTop + point) / ROW_HEIGHT;
+    const index = Math.floor(row);
+    preview(index, row - index - .5);
   }
 
   function canScroll() {

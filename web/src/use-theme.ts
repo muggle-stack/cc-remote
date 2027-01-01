@@ -4,7 +4,8 @@ import {
   type ThemeChoice, type ThemeEngine,
 } from "./themes";
 import { APPEARANCE_STORAGE_KEY, appearanceColors, appearanceVariables, readAppearancePreferences, resolveProcessLayout,
-  saveAppearanceChange, usesDragPreview, type AppearanceChange, type AppearanceLook, type ProcessHeight, type ProcessStyle, type SessionLayout } from "./appearance";
+  navigationEffect, saveAppearanceChange, usesDragPreview, type AppearanceChange, type AppearanceLook,
+  type ProcessHeight, type ProcessStyle, type SessionLayout, type TurnNavigationEffect } from "./appearance";
 
 function browserStorage(): Storage | undefined {
   try { return typeof window === "undefined" ? undefined : window.localStorage; }
@@ -72,6 +73,8 @@ export function useTheme(engine: ThemeEngine) {
   const setSnowEffect = useCallback((snowEffect: boolean) => changeAppearance({ snowEffect }), [changeAppearance]);
   const setTurnNavigation = useCallback((turnNavigation: boolean) => changeAppearance({ turnNavigation }), [changeAppearance]);
   const setTurnNavigationDrag = useCallback((turnNavigationDrag: boolean) => changeAppearance({ turnNavigationDrag }), [changeAppearance]);
+  const setTurnNavigationEffect = useCallback((turnNavigationEffect: TurnNavigationEffect) =>
+    changeAppearance({ turnNavigationEffect }), [changeAppearance]);
   const selectProcessStyle = useCallback((processStyle: ProcessStyle) => changeAppearance({ processStyle }), [changeAppearance]);
   const selectProcessHeight = useCallback((processHeight: ProcessHeight) => changeAppearance({ processHeight }), [changeAppearance]);
   const setProcessSticky = useCallback((processSticky: boolean) => changeAppearance({ processSticky }), [changeAppearance]);
@@ -89,7 +92,8 @@ export function useTheme(engine: ThemeEngine) {
     ...resolveProcessLayout(preference), selectProcessHeight, setProcessSticky,
     selectSessionLayout, snowEffect: preferences.snowEffect ?? false, setSnowEffect,
     turnNavigation: preferences.turnNavigation ?? false, setTurnNavigation,
-    turnNavigationDrag: usesDragPreview(preferences), setTurnNavigationDrag };
+    turnNavigationDrag: usesDragPreview(preferences), setTurnNavigationDrag,
+    turnNavigationEffect: navigationEffect(preferences), setTurnNavigationEffect };
 }
 
 export type AppearanceController = ReturnType<typeof useTheme>;
