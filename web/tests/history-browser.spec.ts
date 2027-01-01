@@ -25845,6 +25845,97 @@ test("live append follows mixed tool statuses without bobbing", async ({ page },
   await assertCodexBurstNeverPaintsAboveTail(page, testInfo.project.name, "&mixed-tools=1");
 });
 
+
+async function checkPinyinWrap(input: Locator) {
+  await expect(input).toBeVisible();
+  await expect(input).toBeEnabled();
+  const samples = await input.evaluate(async node => {
+    const el = node as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    const frame = () => new Promise<void>(done => requestAnimationFrame(() => done()));
+    el.focus();
+    const type = async (text: string, composing: boolean) => {
+      set.call(el, text);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: composing,
+        inputType: composing ? "insertCompositionText" : "insertText", data: text }));
+      await frame();
+      await frame();
+      return el.getBoundingClientRect().height;
+    };
+    const style = getComputedStyle(el);
+    const ctx = document.createElement("canvas").getContext("2d")!;
+    ctx.font = style.font || `${style.fontSize} ${style.fontFamily}`;
+    const width = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const base = "测".repeat(Math.max(1, Math.floor((width - 22) / ctx.measureText("测").width)));
+    const before = await type(base, false);
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const heights = [];
+    for (const value of ["zhongguoren", "z", "zhongguoren", "z", "zhongguoren", "中"]) {
+      el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: value }));
+      heights.push(await type(base + value, true));
+    }
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中" }));
+    return { before, heights, expected: base + "中" };
+  });
+  expect(samples.heights[0]).toBeGreaterThan(samples.before);
+  expect(Math.max(...samples.heights) - Math.min(...samples.heights)).toBeLessThan(1);
+  await expect(input).toHaveValue(samples.expected);
+  await expect.poll(() => input.evaluate(el => el.getBoundingClientRect().height)).toBe(samples.before);
+}
+
+test("multi-line IME growth keeps a stable height when pinyin crosses the wrap point", async ({ page }) => {
+  await page.goto("/tests/history-browser.html?codex-live-burst=1&composer-live=1");
+  await checkPinyinWrap(page.locator('[data-testid="live-composer-shell"] textarea'));
+});
+
+test("multi-line IME growth also holds in the side chat", async ({ page }) => {
+  await mockRightPanelRelay(page, { visible: true, engine: "codex" });
+  await page.goto("/");
+  await checkPinyinWrap(page.locator(".btw-panel:visible [data-btw-composer]"));
+});
+
+test("multi-line IME growth also holds in a new session", async ({ page }) => {
+  await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.goto("/");
+  await page.getByLabel("显示会话侧栏", { exact: true }).click();
+  await page.getByRole("button", { name: "新会话", exact: true }).click();
+  await checkPinyinWrap(page.locator(".newchat-input"));
+});
+
+test("multi-line IME growth resets immediately when clearing a new session", async ({ page }) => {
+  await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.goto("/");
+  await page.getByLabel("显示会话侧栏", { exact: true }).click();
+  await page.getByRole("button", { name: "新会话", exact: true }).click();
+  const input = page.locator(".newchat-input");
+  await expect(input).toBeEnabled();
+  const sample = await input.evaluate(async node => {
+    const field = node as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    const tick = () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const write = (value: string) => {
+      set.call(field, value);
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, inputType: "insertCompositionText" }));
+    };
+    field.focus();
+    await tick();
+    const initial = field.offsetHeight;
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    write("/clear " + "pinyin".repeat(30));
+    await tick();
+    const grown = field.offsetHeight;
+    write("/clear ");
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await tick();
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+    await tick();
+    return { initial, grown, value: field.value, cleared: field.offsetHeight };
+  });
+  expect(sample.grown).toBeGreaterThan(sample.initial);
+  expect(sample.value).toBe("");
+  expect(sample.cleared).toBe(sample.initial);
+});
+
 test("multi-line IME growth stays pinned during a Codex tool burst", async ({
   page,
 }) => {

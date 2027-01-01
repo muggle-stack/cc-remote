@@ -24,6 +24,7 @@ import {
 } from "../clipboard-import";
 import type { ClaudeProfileInfo, PermissionMode, CodexProfileInfo, CodexServiceTier, CodexWebSearchMode, CollaborationModeName, EngineCapabilityItem, EngineCapabilityKind, PermissionProfileInfo, QueryImg, QueryFile, Space, WorkDashboard } from "../protocol";
 import { ImeSubmitGuard } from "../ime-submit";
+import { useComposerHeight } from "../use-composer-height";
 import { useClipboardPasteGuard } from "../use-clipboard-paste-guard";
 import type { PasteReceipt } from "../clipboard-paste-guard";
 import { PendingImageAttachments } from "./PendingImageAttachments";
@@ -318,20 +319,6 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     onRequestSkills?.();
   }, [currentSkillToken, skills, skillsOnline, skillsError, onRequestSkills]);
 
-  useLayoutEffect(() => {
-    const textarea = taRef.current;
-    if (!textarea || space !== "code") return;
-    const grow = () => {
-      textarea.style.height = "auto";
-      textarea.style.height = `${Math.min(textarea.scrollHeight, 132)}px`;
-    };
-    grow();
-    // Rotation, desktop resizing and the phone keyboard can change wrapping
-    // without changing the draft.
-    window.addEventListener("resize", grow);
-    return () => window.removeEventListener("resize", grow);
-  }, [text, space]);
-
   useEffect(() => {
     if (createError) setCreating(false);
   }, [createError]);
@@ -370,6 +357,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     && !text.trim() && !hasAttachments && !pastes.length && voiceInputAvailable();
   const voice = useVoiceInput(canTalk, `${key}\u0000${cwd}`, setText, setVoiceError);
   const voiceActive = voice.stage !== "idle";
+  const { reset: resetHeight } = useComposerHeight(
+    taRef, key, voiceActive ? voice.transcript : text, 132, false, space === "code");
+  const clearText = () => {
+    if (space === "code") resetHeight();
+    setText("");
+  };
   useEffect(() => { setVoiceError(null); }, [key, cwd]);
   // Effects run after paint. Derive the fail-closed defaults synchronously too,
   // so a send in the first frame after a device/surface switch cannot reuse
@@ -556,7 +549,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         return;
       }
       setGeminiGoalOpen(true);
-      setText("");
+      clearText();
       setAutoCompactNotice(null);
       return;
     }
@@ -570,7 +563,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         setAutoCompactNotice("Work 会在创建后分配独立目录，请开始对话后查看扩展。");
       } else if (onOpenExtensions) {
         onOpenExtensions(extensionKind);
-        setText("");
+        clearText();
         setAutoCompactNotice(null);
       } else setAutoCompactNotice("扩展目录当前不可用。");
       return;
@@ -607,17 +600,17 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         onRequestModels?.();
         setSheetKind("models");
       }
-      setText("");
+      clearText();
       return;
     }
     if (slash === "open") {
       onPickCwd();
       setAutoCompactNotice(args ? "请在目录选择器中选择工作目录。" : null);
-      setText("");
+      clearText();
       return;
     }
     if (slash === "clear") {
-      setText(""); setImages([]); setFiles([]); setPastes([]);
+      clearText(); setImages([]); setFiles([]); setPastes([]);
       setAutoCompactNotice(null);
       return;
     }
@@ -636,7 +629,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         setPermissionsOpen(true);
         if (engine === "codex") onGetPermissionProfiles?.(cwd);
       }
-      setText("");
+      clearText();
       return;
     }
     if ((slash === "plan" || slash === "normal") && engine === "claude") {
@@ -644,7 +637,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       updateExecutionControls({ permissionMode: permission });
       if (args) submitPrompt(args, collaborationMode, permission);
       else {
-        setText("");
+        clearText();
         setAutoCompactNotice(slash === "plan" ? "新会话将使用计划模式。" : "已切换为 Bypass Permissions。");
       }
       return;
@@ -654,7 +647,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       updateExecutionControls({ collaborationMode: nextMode });
       if (args) submitPrompt(args, nextMode);
       else {
-        setText("");
+        clearText();
         setAutoCompactNotice(nextMode === "plan" ? "新会话将使用计划模式。" : "已切换为普通模式。");
       }
       return;
@@ -673,20 +666,20 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       }
       const nextTier = serviceTier === fastTier ? "default" : fastTier;
       updateExecutionControls({ serviceTier: nextTier, serviceTierScope: speedScope });
-      setText("");
+      clearText();
       setAutoCompactNotice(nextTier === fastTier ? "已切换为快速模式。" : "已切换为标准速度。");
       return;
     }
     if (slash === "autocompact") {
       if (engine !== "claude") {
         setAutoCompactNotice("创建 Codex 会话后，可单独设置压缩阈值。");
-        setText("");
+        clearText();
         return;
       }
       if (!args) {
         setAutoCompactOpen(true);
         setAutoCompactNotice(null);
-        setText("");
+        clearText();
         return;
       }
       const parsed = parseAutoCompactArgument(args);
@@ -702,7 +695,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       setAutoCompactNotice(
         `已设置自动压缩：${autoCompactSelectionLabel(parsed.selection)}`,
       );
-      setText("");
+      clearText();
       return;
     }
     // These act on a native session. Keep the draft (including any arguments)
@@ -827,7 +820,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
           return;
         }
         if (e.key === "Escape" && suggestionOpen) {
-          e.preventDefault(); setText(""); return;
+          e.preventDefault(); clearText(); return;
         }
         if (!imeSubmitRef.current.shouldSubmitKey({
           key: e.key, shiftKey: e.shiftKey,
