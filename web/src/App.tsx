@@ -9,6 +9,7 @@ import { appUpdateFeedback, newerVersion, UPDATE_TERMINAL } from "./app-updates"
 const AppUpdateSheet = lazy(() => import("./components/AppUpdateSheet"));
 import { useDshSidechats } from "./use-dsh-sidechats";
 import { useBtwActivity } from "./use-btw-activity";
+import { hasOtherOverlay } from "./use-header-menu";
 import { lazyDshApi } from "./lazy-dsh-api";
 import type { DshPanelSelection } from "./components/DshPanel";
 import {
@@ -112,6 +113,7 @@ import type { PairingState, RemoteDevice } from "./components/DeviceSheet";
 const DeviceSheet = lazy(() => import("./components/DeviceSheet").then(m => ({ default: m.DeviceSheet })));
 import { deviceProtocolBlocked, deviceVersionNotice } from "./device-version";
 import { EngineSelector } from "./components/EngineSelector";
+import { DeviceSelector } from "./components/DeviceSelector";
 import {
   geminiProfileIdForSession,
   claudeProfileIdForSession,
@@ -5322,9 +5324,6 @@ export default function App() {
   // Cmd/Ctrl+B => toggle sidebar; Cmd/Ctrl+Shift+B => open latest turn's diff.
   useEffect(() => {
     if (!authed) return;
-    const hasOtherOverlay = (owner: Element | null) => [...document.querySelectorAll<HTMLElement>(
-      '[role="dialog"], [aria-modal="true"], dialog[open], [role="menu"]',
-    )].some(node => node !== owner && !node.closest("[inert]") && node.getClientRects().length);
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
       if (pinnedTurnsShortcut(e, navigator.platform)) {
@@ -7452,6 +7451,12 @@ export default function App() {
   };
   const activeDevice = remoteDevices.find(
     (device) => device.machine_id === machineId);
+  const selectDevice = (nextMachineId: string) => {
+    if (nextMachineId !== machineId && !confirmArtifactDiscard()) return;
+    cancelPendingNotificationTarget();
+    if (nextMachineId !== machineId) openRememberedDevice(nextMachineId);
+    if (deviceSheetOpen) setDeviceSheetOpen(false);
+  };
   const versionNotice = deviceVersionNotice(activeDevice?.compatibility);
   const versionBlocked = deviceProtocolBlocked(activeDevice?.compatibility);
   const connectionPhase = ownsDeviceState
@@ -7767,12 +7772,8 @@ export default function App() {
             ) : <TerminalControlPlaceholder reason={archivedBrowse ? "归档会话不提供终端状态"
               : state.newChat ? "会话创建后可查看终端状态" : "选择会话后查看终端状态"} />
           )}
-          <button className={`device-trigger${activeDeviceOnline ? " online" : ""}`}
-            onClick={() => setDeviceSheetOpen(true)} aria-label="设备中心"
-            title={`${activeDevice?.label ?? machineId} · ${activeDeviceOnline ? "在线" : "离线"}`}>
-            <Icon name="devices" size={18} />
-            <span>{activeDevice?.label ?? machineId}</span><i />
-          </button>
+          <DeviceSelector currentId={machineId} devices={remoteDevices} online={activeDeviceOnline}
+            onOpen={() => setDeviceSheetOpen(true)} onSelect={selectDevice} />
           <EngineSelector engine={engine} onChange={toggleEngine} />
           <Suspense fallback={<span className="iconbtn" aria-hidden="true"><Icon name="settings" /></span>}><HeaderMenu
             engine={engine}
@@ -8836,12 +8837,7 @@ export default function App() {
           setRemoteDevices(nextDevices);
           setDevicePairing(nextPairing);
         }}
-        onSelect={(nextMachineId) => {
-          if (nextMachineId !== machineId && !confirmArtifactDiscard()) return;
-          cancelPendingNotificationTarget();
-          if (nextMachineId !== machineId) openRememberedDevice(nextMachineId);
-          setDeviceSheetOpen(false);
-        }}
+        onSelect={selectDevice}
         onClose={() => setDeviceSheetOpen(false)} /></Suspense>}
     </SidebarShell>
     </ProcessAppearance>

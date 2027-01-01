@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../icons";
 import { SideChatIcon } from "./SideChatIcon";
 import { DSH_SIDECHAT_UNAVAILABLE } from "../data";
+import { hasOtherOverlay, useHeaderMenu } from "../use-header-menu";
 import type { NotificationMode } from "../notification-mode";
 import type { SettingsProps } from "./SettingsCenter";
 
@@ -48,18 +49,20 @@ export function HeaderMenu({
 }: Props) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cardRef = useRef<HTMLElement>(null);
-  const [panel, setPanel] = useState<"menu" | "settings" | "search" | null>(null);
-  const open = panel === "menu";
+  const { mode: panel, setMode: setPanel, hover, cancelHover } = useHeaderMenu<"menu" | "settings" | "search">(triggerRef);
+  const modal = panel === "menu";
+  const open = modal || panel === "hover";
   const [changingMode, setChangingMode] = useState(false);
   const [notificationFailed, setNotificationFailed] = useState(false);
   const [position, setPosition] = useState<Position>({ top: 58, right: 8 });
 
-  const close = () => setPanel(null);
-  const openSettings = () => {
+  const close = useCallback(() => setPanel(null), [setPanel]);
+  const openSettings = useCallback(() => {
     setNotificationFailed(false);
     setPanel("settings");
-  };
-  const show = () => {
+  }, [setPanel]);
+  useLayoutEffect(() => {
+    if (!open) return;
     const rect = triggerRef.current?.getBoundingClientRect();
     if (rect) {
       setPosition({
@@ -67,11 +70,10 @@ export function HeaderMenu({
         right: Math.max(8, window.innerWidth - rect.right),
       });
     }
-    setPanel("menu");
-  };
+  }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!modal) return;
     const trigger = triggerRef.current;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -106,22 +108,21 @@ export function HeaderMenu({
       window.removeEventListener("resize", close);
       if (trigger && document.contains(trigger)) trigger.focus();
     };
-  }, [open]);
+  }, [modal, close]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!modal) return;
     const focusFrame = window.requestAnimationFrame(() =>
       cardRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus());
     return () => window.cancelAnimationFrame(focusFrame);
-  }, [open]);
+  }, [modal]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "," || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey
           || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
       if (!triggerRef.current?.getClientRects().length) return;
-      const overlays = document.querySelectorAll('[role="dialog"], [aria-modal="true"], [role="menu"], dialog[open]');
-      if ([...overlays].some(node => node !== cardRef.current && !node.closest("[inert]") && node.getClientRects().length)) return;
+      if (hasOtherOverlay(cardRef.current)) return;
       event.preventDefault();
       openSettings();
     };
@@ -132,7 +133,7 @@ export function HeaderMenu({
       window.removeEventListener("cc-search-settings", search);
       window.removeEventListener("keydown", onKey);
     };
-  }, []);
+  }, [openSettings, setPanel]);
 
   const selectMode = async (mode: NotificationMode) => {
     if (changingMode || mode === settings.notificationMode) return false;
@@ -157,17 +158,19 @@ export function HeaderMenu({
   return (
     <>
       <button ref={triggerRef} type="button" className="iconbtn header-menu-trigger"
-        data-lock-horizontal-swipe onClick={() => open ? close() : show()}
-        title="设置" aria-label="更多设置" aria-haspopup="dialog" aria-expanded={open}>
+        data-lock-horizontal-swipe {...hover} onPointerDown={cancelHover}
+        onClick={() => modal ? close() : setPanel("menu")}
+        title={open ? undefined : "设置"} aria-label="更多设置" aria-haspopup="dialog" aria-expanded={open}>
         <Icon name="settings" />
       </button>
       {open && typeof document !== "undefined" && createPortal(
-        <div className="header-menu-scrim" data-lock-horizontal-swipe
+        <div className="header-menu-scrim" data-lock-horizontal-swipe style={style}
+          data-hover={panel === "hover" || undefined} {...hover}
           onClick={(event) => {
             if (event.target === event.currentTarget) close();
           }}>
-          <section ref={cardRef} className="header-menu-card compact" style={style}
-            role="dialog" aria-modal="true" aria-label="应用设置" tabIndex={-1}
+          <section ref={cardRef} className="header-menu-card compact"
+            role={modal ? "dialog" : "group"} aria-modal={modal || undefined} aria-label="应用设置" tabIndex={-1}
             onPointerDown={(event) => event.stopPropagation()}>
             <div className="header-menu-items">
               {engine === "dsh" && !onOpenBtw && <button type="button" className="header-menu-item"
