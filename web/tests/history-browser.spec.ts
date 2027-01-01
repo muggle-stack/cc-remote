@@ -3055,7 +3055,7 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   await expect(page.locator(".appearance-navigation-status")).toHaveText("请更新此设备的 Wrapper");
 });
 
-test("turn navigation keeps the switch, index status and retry in appearance only", async ({ page, isMobile }) => {
+test("turn navigation loads silently in appearance and offers retry on failure", async ({ page, isMobile }) => {
   const relay = await mockTurnNavigationRelay(page);
   await mockPinnedTurnsApi(page);
   await page.goto("/");
@@ -3079,14 +3079,14 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
     await expect(gestures).toHaveCount(0);
     await expect(effects).toHaveCount(0);
   }
-  const status = page.locator(".appearance-navigation-status").getByRole("status");
+  const status = page.locator(".appearance-navigation-status");
   await expect.poll(relay.archiveAcks).toEqual([40]);
-  await expect(status).toHaveText("正在读取完整历史索引");
+  await expect(status).toHaveCount(0);
   relay.failArchive();
-  await expect(status).toHaveText("历史索引读取失败");
+  await expect(status.getByRole("status")).toHaveText("历史索引读取失败");
   await page.getByRole("button", { name: "重试会话导航", exact: true }).click();
   await expect.poll(relay.archiveAcks).toEqual([40, 40]);
-  await expect(status).toHaveText("正在读取完整历史索引");
+  await expect(status).toHaveCount(0);
   relay.completeArchive();
   await expect(status).toHaveCount(0);
   await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "关闭设置" }).click();
