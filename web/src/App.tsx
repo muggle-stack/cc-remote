@@ -1445,12 +1445,14 @@ export default function App() {
       btwHydrationKeyRef.current = "";
       return;
     }
-    if (btwHydrationKeyRef.current === visibleBtwSid) return;
+    const key = activeBtw?.readOnly ? `record:${visibleBtwSid}` : visibleBtwSid;
+    if (btwHydrationKeyRef.current === key) return;
     if (wsRef.current?.sendSyncBtw(visibleBtwSid)) {
-      btwHydrationKeyRef.current = visibleBtwSid;
+      btwHydrationKeyRef.current = key;
     }
   }, [
     visibleBtwSid,
+    activeBtw?.readOnly,
     state.connState,
     state.wrapperOnline,
   ]);
@@ -4957,7 +4959,7 @@ export default function App() {
           btwCompletionsRef.current.clear(machineId);
           btwDraftsRef.current.clear();
           questionDraftsRef.current.clear();
-          setCenteredBtwScopes([]);
+          btwHydrationKeyRef.current = "";
           if (Object.keys(stateRef.current.btwByParentSid).length > 0
               || stateRef.current.btwRevision > 0
               || pendingBtwByParentRef.current.size > 0
@@ -4968,8 +4970,6 @@ export default function App() {
             btwRequestParentsRef.current.clear();
             setBtwOpeningByParentSid({});
             dispatch({ type: "clear_all_btw" });
-            dispatch({ type: "command_error",
-              detail: "服务已重新连接，临时 /btw 会话已关闭，请重新打开。" });
           }
         },
       }, machineId);
@@ -5894,6 +5894,8 @@ export default function App() {
   }
 
   const runtimeIsReadOnly = (sid: string): boolean => {
+    if (sid.startsWith("btw-") && Object.values(stateRef.current.btwByParentSid)
+      .some(group => group.chats.some(chat => chat.sid === sid && chat.readOnly))) return true;
     const runtime = stateRef.current.runtimes[sid];
     return runtime?.control
       ? sessionControlLocksInput(runtime.control) : !!runtime?.external;
@@ -7215,20 +7217,9 @@ export default function App() {
     );
     if (!hidden && chat.engine !== "dsh" && hasActiveWork && !window.confirm(
       "这个侧边对话仍在工作或有排队消息，确定关闭并丢弃吗？")) return;
-    if (!wsRef.current?.sendCloseBtw(btwSid)) return;
-    // The visible space cannot identify a hidden draft, and native DSH may
-    // reject archiveUnused. Wait for the close receipt or catalog sync.
-    if (hidden || chat.engine === "dsh") return;
-    const tracked = activeBtwByParentRef.current.get(parentSid);
-    if (tracked?.sid === btwSid) activeBtwByParentRef.current.delete(parentSid);
-    btwDraftsRef.current.delete(composerDraftKey(
-      machineId, space,
-      chat.engine,
-      `btw:${btwSid}`,
-    ));
-    setCompletionReceipts((receipts) => acknowledgeCompletion(
-      receipts, parentSid, { btwSid }));
-    dispatch({ type: "clear_btw", parentSid, btwSid });
+    // A durable deletion or a native DSH release can fail. Only the close
+    // receipt or an authoritative catalog may remove the tab and its draft.
+    wsRef.current?.sendCloseBtw(btwSid);
   };
   // Header tab switch between the two right-slot views (opening the target lazily).
   const switchRight = (v: RightPanelView) => {
@@ -8431,7 +8422,8 @@ export default function App() {
             chatViewRef={btwChatViewRef}
             artifactKind={state.artifact?.kind}
             onTab={switchRight}
-            onOpenArtifacts={activeBtwSid ? () => openSessionArtifacts(activeBtwSid) : undefined}
+            onOpenArtifacts={activeBtwSid && !activeBtw?.readOnly
+              ? () => openSessionArtifacts(activeBtwSid) : undefined}
             onNew={() => createBtw()}
             dshApi={dshSides ? dshApi : undefined}
             saved={dshSides?.saved}
@@ -8501,13 +8493,13 @@ export default function App() {
             onContext={() => {
               if (activeBtwSid) sendContextRequestTo(activeBtwSid, true);
             }}
-            onOpenFile={previewBtwFile} onCollapse={collapseBtw}
+            onOpenFile={activeBtw?.readOnly ? undefined : previewBtwFile} onCollapse={collapseBtw}
             onRequestTaskParameters={activeBtwSid && activeBtw?.engine === "codex"
               ? (itemId, receive) => requestBackgroundTaskParameters(activeBtwSid, itemId, receive)
               : undefined}
             imageAssets={btwInlineImageAssets}
-            onLoadImage={loadBtwMessageImage}
-            onAuthorizeImage={authorizeMessageImage}
+            onLoadImage={activeBtw?.readOnly ? undefined : loadBtwMessageImage}
+            onAuthorizeImage={activeBtw?.readOnly ? undefined : authorizeMessageImage}
             onAnswerQuestion={(askId, answer, answers) => {
               if (!activeBtwSid) return false;
               if (!wsRef.current?.sendAnswerQuestion(

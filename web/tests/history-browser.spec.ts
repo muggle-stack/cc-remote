@@ -773,7 +773,7 @@ async function mockRightPanelRelay(
   { visible = false, retained = true, btwRevision = 1, engine = "codex", seedTurns = [], parentSid = "layout-parent",
     secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
     imageAssets = false, imageData, externalPreview, historyReply, navigationReply, listReply, capabilityReply,
-    holdSnapshot,
+    holdSnapshot, recordSid,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
@@ -788,6 +788,7 @@ async function mockRightPanelRelay(
     parentState?: "idle" | "running";
     deferParentState?: boolean;
     btwReadOnly?: boolean;
+    recordSid?: string;
     imageAssets?: boolean;
     imageData?: { data: string; width: number; height: number };
     externalPreview?: "allow" | "replace";
@@ -855,8 +856,12 @@ async function mockRightPanelRelay(
       if (command.type === "hello") {
         if (engine === "antigravity") emit({ type: "antigravity_availability", enabled: true });
         emit({ type: "btw_sync", generation: "layout-generation", revision: btwRevision,
-          sessions: retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
-            engine, created_at: 1, state: "running" }] : [] });
+          sessions: [
+            ...(retained ? [{ btw_sid: btwSid, parent_sid: parentSid,
+              engine, created_at: 1, state: "running" as const }] : []),
+            ...(recordSid ? [{ btw_sid: recordSid, parent_sid: parentSid,
+              engine, created_at: 2, state: "idle" as const, read_only: true }] : []),
+          ] });
         snapshot(deferParentState ? "layout-other" : machineParentSid);
       } else if (command.type === "list_sessions") {
         const response = listReply?.(command, machineId);
@@ -932,6 +937,7 @@ async function mockRightPanelRelay(
         emit({ type: "dsh_read_result", sid: String(command.sid), request_id: String(command.cmd_id),
           kind: "plugins", available: true, items: [{ id: "sidechat", state: "available", data: { native: true } }] });
       } else if (command.type === "sync_btw") {
+        if (recordSid && command.sid === recordSid) return; // Test releases the reading copy.
         if (btwReadOnly) {
           emit({ type: "user_msg", sid: String(command.sid),
             msg_id: "retained-user", prompt: "以前的侧边提问" });
@@ -955,7 +961,7 @@ async function mockRightPanelRelay(
         client_id: String(command.client_id), cmd_id: String(command.cmd_id) });
     });
   });
-  return { commands, connections, emit: (message: PanelRelayEvent) => emit(message),
+  return { commands, connections, btwSid, emit: (message: PanelRelayEvent) => emit(message),
     disconnect: (code: number) => closeSocket(code) };
 }
 
@@ -8139,6 +8145,92 @@ test("side chat scope reports a rejected fast tier and keeps both speeds until c
   await expect(page.locator(".composer .fast-chip")).toHaveText("标准");
 });
 
+test("side chat scope keeps an expired reading copy across reload and a live sibling writable", async ({ page }, info) => {
+  const sid = "btw-saved";
+  const relay = await mockRightPanelRelay(page, { visible: true, recordSid: sid });
+  const panel = page.locator(".btw-panel:visible");
+  const input = panel.locator("[data-btw-composer]");
+  const reads = () => relay.commands.filter(c => c.type === "sync_btw" && c.sid === sid);
+  await page.goto("/");
+  for (let n = 1; n <= 2; n++) {
+    if (n === 2) await page.reload();
+    await expect(panel.getByRole("tab")).toHaveCount(2);
+    await expect(input).toBeEnabled();
+    expect(reads()).toHaveLength(n - 1);
+    await panel.getByRole("tab", { name: /只读/ }).click();
+    await expect.poll(reads).toHaveLength(n);
+    await expect(input).toHaveCount(0);
+    await expect(panel.locator(".btw-record-footer")).toContainText("仅供查看");
+    await expect(panel.getByRole("button", { name: "新建侧边对话" })).toBeEnabled();
+    relay.emit({ type: "replay_start", sid, generation: "layout-generation",
+      from_seq: 0, to_seq: 0, rebuild: true, truncated: false });
+    relay.emit({ type: "user_msg", sid, msg_id: "q", prompt: "部署之前的提问" });
+    relay.emit({ type: "assistant_msg_start", sid, message_id: "a", channel: "final" });
+    relay.emit({ type: "delta", sid, message_id: "a", channel: "final", text: "原设备保存的回答" });
+    relay.emit({ type: "assistant_msg_end", sid, message_id: "a", channel: "final" });
+    relay.emit({ type: "turn_end", sid, result: { subtype: "success", duration_ms: 333, is_error: false } });
+    relay.emit({ type: "state", sid, state: "idle" });
+    relay.emit({ type: "replay_end", sid, to_seq: 0, truncated: false });
+    relay.emit({ type: "snapshot", sid, state: "idle", cc_session_id: null,
+      tail_text: "", generation: "layout-generation", control: {
+        v: PROTOCOL_VERSION, ts: 1, type: "session_control", control_mode: "remote",
+        write_state: "read_only", terminal_attached: false, can_takeover: false, revision: 1,
+        generation: "layout-generation", reason: "仅供查看",
+      } });
+    await expect(panel.locator(".btw-body")).toContainText("原设备保存的回答");
+    await expect(panel.locator(".btw-body")).toContainText("部署之前的提问");
+    await expect(panel.locator(".btw-send, .btw-controls")).toHaveCount(0);
+  }
+  await panel.screenshot({ path: info.outputPath("reading-copy.png") });
+  await panel.locator(".btw-chat-tab-wrap.active .btw-chat-close").click();
+  await expect.poll(() => relay.commands.filter(c => c.type === "close_btw" && c.sid === sid)).toHaveLength(1);
+  await expect(panel.getByRole("tab")).toHaveCount(2);
+  relay.emit({ type: "btw_closed", sid, btw_sid: sid, parent_sid: "layout-parent", revision: 2 });
+  await expect(panel.getByRole("tab")).toHaveCount(1);
+  await expect(input).toBeEnabled();
+  await input.fill("继续聊");
+  await input.press("Enter");
+  await expect.poll(() => relay.commands.filter(c => c.type === "query" || c.type === "steer")
+    .map(c => c.sid)).toEqual(["btw-layout-child"]);
+  expect(relay.commands.some(c => c.type === "open_btw")).toBe(false);
+});
+
+test("side chat scope replacement Wrapper restores the same tab without waking it", async ({ page }) => {
+  let hold = false;
+  const relay = await mockRightPanelRelay(page, { engine: "claude", visible: true, holdSnapshot: () => hold });
+  const sid = "btw-layout-child";
+  const panel = page.locator(".btw-panel:visible");
+  const reads = () => relay.commands.filter(c => c.type === "sync_btw" && c.sid === sid);
+  await page.goto("/");
+  await expect.poll(reads).toHaveLength(1);
+  await expect(panel.locator("[data-btw-composer]")).toBeEnabled();
+  hold = true;
+  relay.emit({ type: "btw_sync", generation: "replacement", revision: 0,
+    sessions: [{ btw_sid: sid, parent_sid: "layout-parent", engine: "claude",
+      created_at: 1, state: "idle", read_only: true }] });
+  await expect.poll(reads).toHaveLength(2);
+  await expect(panel.getByRole("tab", { name: /只读/ })).toBeVisible();
+  await expect(panel.locator("[data-btw-composer]")).toHaveCount(0);
+  relay.emit({ type: "error", code: "btw_record_unavailable", message: "error", sid });
+  await expect(panel).toContainText("请重新打开");
+  await panel.getByRole("button", { name: "收起侧边对话" }).click();
+  await expect(panel).toHaveCount(0);
+  await page.keyboard.press("Control+Shift+k");
+  await expect.poll(reads).toHaveLength(3);
+  relay.emit({ type: "replay_start", sid, generation: "replacement",
+    from_seq: 0, to_seq: 0, rebuild: true, truncated: true });
+  relay.emit({ type: "user_msg", sid, msg_id: "q", prompt: "只读提问" });
+  relay.emit({ type: "delta", sid, message_id: "a", channel: "final", text: "未完成的答复" });
+  relay.emit({ type: "assistant_msg_end", sid, message_id: "a", channel: "final" });
+  relay.emit({ type: "state", sid, state: "idle" });
+  relay.emit({ type: "replay_end", sid, to_seq: 0, truncated: true });
+  await expect(panel).toContainText("未完成的答复");
+  await expect(panel).toContainText("已超出临时对话保留范围");
+  await expect(panel.locator("[data-btw-composer]")).toHaveCount(0);
+  await expect(panel).not.toContainText("正在处理");
+  expect(relay.commands.some(c => ["open_btw", "close_btw", "query", "steer"].includes(String(c.type)))).toBe(false);
+});
+
 test("destroyed BTW stays readable after refresh with disabled input and a working new-chat button", async ({ page }, testInfo) => {
   const relay = await mockRightPanelRelay(page, { visible: true, btwReadOnly: true });
   await page.goto("/");
@@ -15287,7 +15379,7 @@ for (const engine of ["claude", "codex", "dsh"] as const) {
     await expect(badge).toHaveCount(0);
     relay.emit({ type: "state", sid: "layout-parent", state: "idle", seq: 2 });
     await expect(badge).toBeVisible();
-    const sid = "btw-layout-child";
+    const sid = relay.btwSid;
     relay.emit({ type: "snapshot", sid, generation: "layout-generation", state: "idle", tail_text: "" });
     await expect(badge).toHaveCount(0);
     relay.emit({ type: "background_process_sync", sid, generation: "layout-generation",
@@ -15339,7 +15431,7 @@ for (const btwRevision of [1, 0]) {
     const relay = await mockRightPanelRelay(page, { engine: "dsh", btwRevision });
     await page.goto("/");
     const badge = page.locator(".scard").filter({ hasText: "Layout parent" }).first().locator(".btw-running");
-    const sid = "btw-layout-child";
+    const sid = relay.btwSid;
     await expect(badge).toBeVisible();
     relay.emit({ type: "state", sid, state: "idle", seq: 1 });
     await expect(badge).toHaveCount(0);

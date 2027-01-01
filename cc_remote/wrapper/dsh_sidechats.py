@@ -237,7 +237,7 @@ class DshSidechats:
                 event = BtwOpened(request_id=cmd.request_id, btw_sid=sid, parent_sid=parent, engine="dsh",
                     created_at=child.btw_created_at, revision=machine._btw_revision, sid=sid, to=cmd.client_id, owner_id=owner)
                 await machine.transport.send(event)
-                await machine._publish_btw_sync(owner)
+                await machine._publish_btw_sync(owner, include_records=bool(cmd.owner_id))
             snap = Snapshot(sid=sid, to=cmd.client_id, owner_id=owner, cc_session_id=None, state=child.state,
                 cwd=child.cwd, generation=machine.instance_id, control=machine._session_control(child))
             await machine.transport.send(snap)

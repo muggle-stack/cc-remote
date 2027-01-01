@@ -261,19 +261,22 @@ class SessionContext:
     claude_autonomous_interrupt_task: Optional[asyncio.Task] = None
     claude_autonomous_interrupt_wakeup: asyncio.Event = field(
         default_factory=asyncio.Event)
-    # /btw ephemeral fork: a throwaway side-session forked from `parent_sid` that
-    # inherits its context. Never persisted, excluded from the session list, and
-    # discarded on close. Its turns reuse the normal _run_turn path.
+    # A temporary /btw fork never enters the regular session list. Only an
+    # authenticated owner can retain a reading copy of its visible dialogue.
     btw: bool = False
     btw_history: BtwHistory | None = None
+    btw_record_enabled: bool = False
+    btw_saved_at: float = 0.0
+    btw_save_pending: bool = False
+    btw_save_task: asyncio.Task[None] | None = None
+    btw_save_failed: bool = False
     claude_service_background_replay: object | None = None
     parent_sid: Optional[str] = None
     # Relay-authenticated account identity for a private side chat. The legacy
     # attribute name is retained for state/test compatibility; this is not a
     # page-lifetime WebSocket client id.
     owner_client_id: Optional[str] = None
-    # Stable wall-clock ordering for the owner-scoped side-chat catalog. This
-    # is process-local just like the ephemeral native fork itself.
+    # Stable wall-clock ordering across live and read-only side chat tabs.
     btw_created_at: float = 0.0
     # The native fork is inserted before its one-shot open response is sent.
     # Hello must not catalog/replay it until that response has established the

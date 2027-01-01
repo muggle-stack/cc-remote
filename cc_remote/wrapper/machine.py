@@ -67,7 +67,7 @@ import time
 import unicodedata
 import weakref
 from collections import Counter, OrderedDict
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field as dataclass_field, replace
 from pathlib import Path
 from uuid import uuid4
@@ -401,6 +401,7 @@ from cc_remote.wrapper.codex_detail_pages import (
 from cc_remote.wrapper.codex_navigation import CodexArchiveLocation, find_codex_archive_location
 from cc_remote.wrapper.codex_rollout_index import CodexRolloutIndex
 from cc_remote.wrapper.btw_history import BtwHistory
+from cc_remote.wrapper.btw_records import BtwRecords, READ_ONLY_REASON
 from cc_remote.wrapper.codex_sessions import (
     catalog_index_only, codex_catalog_read_mode,
     CODEX_EXACT_CATALOG_MAX_IDS,
@@ -2531,6 +2532,7 @@ class WrapperMachine:
         # Hello can never publish a half-open or already-closed fork.
         self._btw_lock = asyncio.Lock()
         self._btw_revision = 0
+        self._btw_records = BtwRecords(cfg.state_dir, cfg.machine_id)
         self.transport.on_connected = self._on_transport_connected
         # Transcript mirror: sessions a client has opened (registered on GetHistory),
         # sid -> {"path", "size", "engine"}. The watcher polls each file's SIZE and,
@@ -9446,7 +9448,12 @@ class WrapperMachine:
                   else getattr(cmd, "session_id", None)
                   if cmd.type in self.BTW_SESSION_COMMANDS else None)
         tombstoned = bool(target and target in self._private_btw_sessions)
-        if ctx is None and not tombstoned:
+        # An expired fork only accepts the two owner-checked record operations.
+        # Never fall through to a cold resume or the focused parent, even after
+        # a stale tab has retried a queued command across a Wrapper restart.
+        expired = (ctx is None and isinstance(target, str) and target.startswith("btw-")
+                   and cmd.type not in {"sync_btw", "close_btw"})
+        if ctx is None and not tombstoned and not expired:
             return None
         client_id = getattr(cmd, "client_id", None)
         owner_id = (getattr(cmd, "owner_id", None)
@@ -9466,6 +9473,7 @@ class WrapperMachine:
             or (ctx is not None and target == ctx.btw_real_id)
         )
         if (not invalid_private_target and client_id and owner_id
+                and (not ctx or not ctx.btw_record_enabled or getattr(cmd, "owner_id", None))
                 and owner_id == owner):
             return None
         # Relay-bound commands always carry a connection id. An owner id is not
@@ -9473,8 +9481,9 @@ class WrapperMachine:
         # response rather than a broadcast or a misrouted private error.
         recipient = client_id
         error = Error(
-            code=ERR_AUTH,
-            message="btw session belongs to another client",
+            code=ERR_NOT_RUNNING if expired else ERR_AUTH,
+            message=("这个侧边对话已经结束，请新建侧聊。"
+                     if expired else "btw session belongs to another client"),
             request_id=getattr(cmd, "request_id", None),
             msg_id=getattr(cmd, "msg_id", None),
             sid=(ctx.key if ctx is not None else target),
@@ -10310,6 +10319,7 @@ class WrapperMachine:
                 finally:
                     await self._cleanup_codex_steer_attachments(c)
                 if c.btw:
+                    await self._flush_btw_record(c)
                     await self._delete_claude_btw_transcripts(
                         c, retire=disconnected)
             terminal_tasks = list(self._codex_terminal_persist_tasks)
@@ -11568,6 +11578,9 @@ class WrapperMachine:
             if isinstance(msg, QueryQueueState):
                 ctx.announced_queue_wait_reason = msg.wait_reason
         self._observe_active_turn_binding(ctx, msg)
+        if ctx.btw and (isinstance(msg, (UserMsg, TurnSteered, TurnEnd, AssistantMsgEnd))
+                        or isinstance(msg, Delta) and time.monotonic() - ctx.btw_saved_at >= 10):
+            self._queue_btw_record(ctx)
         # Keep the real parent terminal in history and free the composer. Only
         # the final response after the children finish can announce success.
         # Decide once before transport I/O for both push and shared receipts.
@@ -13353,6 +13366,66 @@ class WrapperMachine:
         sessions.sort(key=lambda item: (item.created_at, item.btw_sid))
         return sessions
 
+    def _queue_btw_record(self, ctx: SessionContext) -> asyncio.Task[None] | None:
+        # Never wait for the catalog or disk under emit_lock. Coalesce further
+        # checkpoints into one fresh snapshot when the current write finishes.
+        if (not ctx.btw_announced or not ctx.btw_record_enabled
+                or ctx.engine not in {"claude", "codex"}
+                or not ctx.owner_client_id or not ctx.parent_sid or not ctx.key
+                or self.sessions.get(ctx.key) is not ctx):
+            return None
+        ctx.btw_saved_at = time.monotonic()
+        ctx.btw_save_pending = True
+        if ctx.btw_save_task is None or ctx.btw_save_task.done():
+            ctx.btw_save_task = asyncio.create_task(self._drain_btw_record(ctx))
+        return ctx.btw_save_task
+
+    async def _flush_btw_record(self, ctx: SessionContext) -> None:
+        # Include the last partial reply even if the periodic checkpoint isn't due.
+        task = self._queue_btw_record(ctx)
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _write_btw_record_locked(self, ctx: SessionContext) -> None:
+        ctx.btw_save_pending = False
+        try:
+            await self._btw_records.save(ctx)
+            ctx.btw_save_failed = False
+        except Exception as exc:
+            ctx.btw_save_failed = True
+            log.warning("side chat record not saved", error_type=type(exc).__name__)
+
+    async def _drain_btw_record(self, ctx: SessionContext) -> None:
+        while ctx.btw_save_pending:
+            async with self._btw_lock:
+                # Close and parent rekey use the same lock. Never write an old
+                # snapshot after a tab was closed or under its previous parent.
+                if self.sessions.get(ctx.key) is not ctx:
+                    return
+                failed = ctx.btw_save_failed
+                await self._write_btw_record_locked(ctx)
+            if failed or not ctx.btw_save_failed:
+                continue
+            with suppress(Exception):
+                await self.transport.send(Notice(
+                    owner_id=ctx.owner_client_id, sid=ctx.key, notice_id="btw-record",
+                    category="runtime", severity="warning", title="侧聊记录未保存",
+                    message="重启后可能看不到最新内容。请检查设备存储或关闭不用的只读侧聊。",
+                ))
+
+    async def _btw_catalog(self, owner_id: str, include_records: bool) -> list[BtwSessionInfo]:
+        live = self._owned_btw_sessions(owner_id)
+        if not include_records:
+            return live
+        try:
+            records = await self._btw_records.catalog(owner_id)
+        except Exception as exc:
+            log.warning("side chat records unavailable", error_type=type(exc).__name__)
+            return live
+        # Resident forks always win. Saved rows are never installed as session
+        # contexts and therefore consume neither a process nor a live tab slot.
+        return live + [row for row in records if row.btw_sid not in self.sessions]
+
     async def _send_btw_sync(self, cmd) -> None:
         """Send one authoritative owner catalog before per-session replay."""
         client_id = getattr(cmd, "client_id", None)
@@ -13364,23 +13437,23 @@ class WrapperMachine:
             await self.transport.send(BtwSync(
                 generation=self.instance_id,
                 revision=self._btw_revision,
-                sessions=self._owned_btw_sessions(owner_id),
+                sessions=await self._btw_catalog(owner_id, bool(getattr(cmd, "owner_id", None))),
                 to=client_id,
                 owner_id=owner_id,
                 route_id=getattr(cmd, "route_id", None),
             ))
 
-    async def _publish_btw_sync(self, owner_id: str) -> None:
+    async def _publish_btw_sync(self, owner_id: str, *, include_records: bool) -> None:
         """Publish a catalog mutation to every tab for one authenticated owner."""
         await self.transport.send(BtwSync(
             generation=self.instance_id,
             revision=self._btw_revision,
-            sessions=self._owned_btw_sessions(owner_id),
+            sessions=await self._btw_catalog(owner_id, include_records),
             owner_id=owner_id,
         ))
 
     async def _detach_btw_catalog(
-        self, ctx: SessionContext,
+        self, ctx: SessionContext, *, discard_record: bool = False,
     ) -> tuple[bool, BtwClosed | None]:
         """Atomically remove a resident BTW and publish its catalog revision.
 
@@ -13392,6 +13465,12 @@ class WrapperMachine:
             if (not ctx.btw or not ctx.key
                     or self.sessions.get(ctx.key) is not ctx):
                 return False, None
+            if discard_record and ctx.btw_record_enabled:
+                await self._btw_records.delete(ctx.owner_client_id, ctx.key)
+            elif ctx.btw_save_pending:
+                # A passive detach may have won the lock ahead of the writer.
+                await self._write_btw_record_locked(ctx)
+            ctx.btw_save_pending = False
             self.sessions.pop(ctx.key, None)
             self._btw_revision += 1
             if not ctx.parent_sid or not ctx.owner_client_id:
@@ -24056,7 +24135,10 @@ class WrapperMachine:
             # The open response is the creation boundary for browser state.
             # A concurrent Hello cannot include this fork before that boundary.
             btw.btw_announced = True
-            await self._publish_btw_sync(owner_id)
+            # Legacy direct clients can use live forks, but a page id is not
+            # proof of account ownership for durable reads or writes.
+            btw.btw_record_enabled = bool(getattr(cmd, "owner_id", None))
+            await self._publish_btw_sync(owner_id, include_records=btw.btw_record_enabled)
         # a fresh Snapshot so the requester builds a runtime for the fork's key.
         snap = Snapshot(
             cc_session_id=None, state="idle", tail_text="", cwd=btw.cwd,
@@ -24117,12 +24199,40 @@ class WrapperMachine:
         # lost response. Reliable-command retries replay them without re-forking.
         return tuple(responses)
 
+    async def _btw_record_error(self, cmd):
+        error = Error(code="btw_record_unavailable", message="侧聊记录暂时无法读取或更新，请重试。",
+                      request_id=getattr(cmd, "cmd_id", None), sid=cmd.sid,
+                      to=cmd.client_id, owner_id=getattr(cmd, "owner_id", None) or cmd.client_id,
+                      route_id=getattr(cmd, "route_id", None))
+        if error.to:
+            await self.transport.send(error)
+        return error
+
     async def _handle_close_btw(self, cmd):
         sid = getattr(cmd, "sid", None)
         ctx = self.sessions.get(sid) if sid else None
-        if ctx is None or not ctx.btw:
-            return None
-        detached, close_event = await self._detach_btw_catalog(ctx)
+        try:
+            if ctx is None:
+                owner = getattr(cmd, "owner_id", None)
+                if not (sid and sid.startswith("btw-") and owner and cmd.client_id):
+                    return None
+                async with self._btw_lock:
+                    if sid in self.sessions:
+                        return None
+                    parent = await self._btw_records.delete(owner, sid)
+                    if not parent:
+                        return None
+                    self._btw_revision += 1
+                    close_event = BtwClosed(btw_sid=sid, parent_sid=parent, sid=sid,
+                                            owner_id=owner, revision=self._btw_revision)
+                await self.transport.send(close_event)
+                return close_event
+            if not ctx.btw:
+                return None
+            detached, close_event = await self._detach_btw_catalog(ctx, discard_record=True)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("side chat record removal failed", error_type=type(exc).__name__)
+            return await self._btw_record_error(cmd)
         if not detached:
             return None
         await self._discard_query_queue(ctx)
@@ -24221,12 +24331,38 @@ class WrapperMachine:
             ))
         return frames
 
+    async def _replay_btw_record(self, cmd: SyncBtw, owner: str, record) -> None:
+        frames, truncated = record
+        route = dict(sid=cmd.sid, to=cmd.client_id, owner_id=owner, route_id=getattr(cmd, "route_id", None))
+        control = SessionControl(
+            control_mode="remote", write_state="read_only", terminal_attached=False,
+            reason=READ_ONLY_REASON, generation=self.instance_id, revision=1, can_takeover=False,
+        )
+        # No new sequence numbers, notifications or SDK activity on a read.
+        for event in (
+            ReplayStart(from_seq=0, to_seq=0, truncated=truncated, rebuild=True,
+                        generation=self.instance_id),
+            *frames, StateEvent(state="idle"), ReplayEnd(to_seq=0, truncated=truncated),
+            Snapshot(state="idle", generation=self.instance_id, control=control), control,
+        ):
+            await self.transport.send(event.model_copy(update=route))
+
     async def _handle_sync_btw(self, cmd: SyncBtw):
         """Hydrate one selected side chat without replaying every BTW on Hello."""
         client_id = getattr(cmd, "client_id", None)
         owner_id = (getattr(cmd, "owner_id", None)
                     or getattr(cmd, "client_id", None))
         ctx = self.sessions.get(cmd.sid) if cmd.sid else None
+        if (ctx is None and cmd.sid and cmd.sid.startswith("btw-")
+                and client_id and getattr(cmd, "owner_id", None)):
+            try:
+                async with self._btw_lock:
+                    record = await self._btw_records.read(owner_id, cmd.sid)
+            except Exception as exc:
+                log.warning("side chat record unreadable", error_type=type(exc).__name__)
+                return await self._btw_record_error(cmd)
+            if record:
+                return await self._replay_btw_record(cmd, owner_id, record)
         if (ctx is None or not ctx.btw or not ctx.btw_announced
                 or not client_id or not owner_id
                 or ctx.owner_client_id != owner_id):
@@ -32715,6 +32851,10 @@ class WrapperMachine:
             # old-parent BtwSync after already applying SessionRekey.
             async with self._btw_lock:
                 reparented = False
+                try:
+                    await self._btw_records.reparent(old_key, route_sid)
+                except Exception as exc:
+                    log.warning("side chat record reparent failed", error_type=type(exc).__name__)
                 for resident in self.sessions.values():
                     if resident.btw and resident.parent_sid == old_key:
                         resident.parent_sid = route_sid
@@ -42220,8 +42360,8 @@ class WrapperMachine:
     ) -> SessionContext:
         """Spawn an ephemeral /btw fork of `parent`: a throwaway side-session that
         inherits the parent's context (codex thread/fork · cc fork_session) and
-        streams under a stable `btw-<uuid>` key. Never persisted / listed / focused;
-        discarded on close. Its turns reuse the normal _run_turn path."""
+        streams under a stable `btw-<uuid>` key. Only its owner's reading copy
+        survives restart. Its turns reuse the normal _run_turn path."""
         self._check_btw_owner_limit(owner_client_id, parent.key or parent.session_id)
         pending_private_forks = sum(
             1 for resident in self.sessions.values()
