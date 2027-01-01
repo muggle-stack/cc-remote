@@ -4891,6 +4891,8 @@ def test_distinct_history_commands_share_one_page_build_and_route_per_client():
 def test_history_content_does_not_wait_for_external_ownership_scan():
     async def go():
         machine, _ = _mk_machine()
+        # This synthetic session has no rollout. Avoid walking the developer's real history.
+        machine._codex_rollout_for_wire = lambda _sid: None
         machine._watch_session = AsyncMock(side_effect=lambda sid: machine._watch.setdefault(
             sid, {"engine": "codex"}))
         prime_called = False

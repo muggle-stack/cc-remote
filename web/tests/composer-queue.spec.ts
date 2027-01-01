@@ -612,7 +612,7 @@ for (const engine of ["claude", "codex"] as const) {
     await expect(page.locator("textarea")).toHaveValue("keep this draft");
     await page.getByText("工作设置", { exact: true }).click();
     await page.getByRole("button", { name: engine === "codex" ? /权限与执行环境/ : /权限模式/ }).click();
-    const reset = engine === "codex" ? "Work 私有工作区" : "Accept Edits";
+    const reset = engine === "codex" ? "Chat 私有工作区" : "Accept Edits";
     await page.getByRole("dialog").getByRole("button", { name: new RegExp(`^${reset}`) }).click();
     if (engine === "codex") await page.keyboard.press("Escape");
     await expect(page.locator(".work-settings-pop")).toContainText(reset);

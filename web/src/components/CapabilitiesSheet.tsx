@@ -117,7 +117,7 @@ export function CapabilitiesSheet({
       <div className="capabilities-body">
         {readOnly && <div className="capabilities-note">{engine === "antigravity"
           ? "Gemini 扩展目录为只读。"
-          : "Work 仅展示有效目录，不允许修改 Code 扩展。"}</div>}
+          : "Chat 仅展示有效目录，不允许修改 Code 扩展。"}</div>}
         {loading && !report && <div className="capabilities-empty">正在读取扩展目录…</div>}
         {report?.notes?.map((note) => <div className="capabilities-note" key={note}>{note}</div>)}
         {report?.errors?.length ? <div className="capabilities-errors">

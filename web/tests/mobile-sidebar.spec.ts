@@ -87,10 +87,16 @@ test.beforeEach(async ({ page, liveSidebar }) => {
   }
   await page.goto("/tests/history-browser.html?mobile-sidebar=1");
   await expect(page.locator(".thread")).toBeVisible();
-  // ChatView first restores its latest-page position after font/layout frames.
-  await page.waitForTimeout(500);
-  await page.locator(".thread").dispatchEvent("wheel", { deltaY: -240 });
-  await page.locator(".thread").evaluate(node => { node.scrollTop = 240; });
+  // Wait for the actual initial bottom after fonts and virtual rows mount.
+  // Otherwise WebKit can restore its initial position after our wheel input.
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await expect.poll(() => page.locator(".thread").evaluate(node =>
+    node.scrollTop > 240 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1,
+  )).toBe(true);
+  await page.locator(".thread").evaluate(node => {
+    node.dispatchEvent(new WheelEvent("wheel", { deltaY: -240, bubbles: true, cancelable: true }));
+    node.scrollTop = 240;
+  });
   await expect.poll(() => page.locator(".thread").evaluate(node => node.scrollTop)).toBe(240);
 });
 
@@ -986,14 +992,14 @@ test("mobile sidebar long press enlarges the card and keeps the menu still durin
       await card.dispatchEvent("click", { bubbles: true, cancelable: true, detail: 1 });
       await expect(page.locator(".card-menu")).toBeVisible();
       await expect(page.locator(".shell")).toHaveAttribute("data-selected", "sidebar-0");
-      await page.locator(".search").click();
+      await page.locator("#find").click();
       await expect(page.locator(".card-menu")).toHaveCount(0);
       await expect(card).not.toHaveClass(/lifting/);
     }
     await page.locator(".scard.active").getByRole("button", { name: "更多操作" }).click();
     await expect(page.locator(".card-menu")).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.locator(".search input").focus();
+    await page.locator("#find").focus();
     await expect.poll(visibleActions).toBe(1);
   }
 });
@@ -1004,7 +1010,7 @@ for (const layout of ["compact", "comfortable"]) {
     await page.getByTestId("sidebar-toggle").click();
     await settled(page, true);
     for (const entry of ["long-press", "dots"]) {
-      for (const outside of ["chat", "brand", "other-card", "footer"]) {
+      for (const outside of ["chat", "search", "other-card", "footer"]) {
         const card = page.locator(".scard.active");
         if (entry === "long-press") {
           await touch(page, "touchstart", 160, 250, 1000, ".scard.active");
@@ -1021,7 +1027,7 @@ for (const layout of ["compact", "comfortable"]) {
         await menu.getByRole("button", { name: /复制 session ID|已复制/ }).click();
         await expect(menu.getByRole("button", { name: "已复制", exact: true })).toBeVisible();
         const target = outside === "chat" ? page.locator(".scrim-side")
-          : outside === "brand" ? page.locator(".brand")
+          : outside === "search" ? page.locator("#find")
           : outside === "footer" ? page.locator(".newbtn") : page.locator(".scard").nth(2);
         // The long-press veil may cover a card; hit-test the real coordinates.
         const box = (await target.boundingBox())!;

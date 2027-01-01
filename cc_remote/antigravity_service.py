@@ -25,6 +25,7 @@ from cc_remote.wrapper.antigravity_client import (
     AcpError, AntigravityLaunch, WRAPPER_ENV_KEYS, antigravity_opted_out, parse_trusted_workspaces,
 )
 from cc_remote.wrapper.media_preview import MediaRegistration
+from cc_remote.wrapper.session_search import remember_catalog
 from cc_remote.wrapper.idle_observation import _VIEW_SECONDS
 from cc_remote.wrapper.session_presentation import SessionPresentationStore, SessionPresentationStoreError
 
@@ -229,7 +230,7 @@ class GeminiService:
             self.view_epoch = None
             self.machine._antigravity_idle.last_sample = None
             await self.transport.write(writer, {"attached": True, "idle_sample": _IDLE_SAMPLE,
-                                                "whole_fork": True, "turn_fork": True})
+                                                "whole_fork": True, "turn_fork": True, "search_home": True})
         return True
 
     async def connection(self, reader, writer):
@@ -297,6 +298,18 @@ class GeminiService:
             elif request.get("op") == "check_media":
                 await asyncio.to_thread(self._check_media, request.get("media_id"), request.get("owner_id"))
                 result = True
+            elif request.get("op") == "search_home":
+                # Local socket only. The service owns the launched HOME and
+                # deletion fences, including deletes initiated by other tabs.
+                sid = request.get("sid")
+                if self.transport.writer is not writer or not isinstance(sid, str) or not sid.startswith("agy@"):
+                    raise ValueError("invalid search scope")
+                account = self.machine._antigravity.account(sid)
+                ctx = self.machine.sessions.get(sid)
+                result = None
+                if (sid not in account.deleted_sessions and not account.owner.opted_out()
+                        and (not ctx or (ctx.engine == "antigravity" and not ctx.btw))):
+                    result = str(account.history_home(ctx))
             elif request.get("op") == "session_cwd":
                 sid = request.get("sid")
                 if not isinstance(sid, str) or not sid.startswith("agy@"):
@@ -410,6 +423,7 @@ class GeminiController:
         self.idle_supported = False
         self.fork_supported = False
         self.turn_fork_supported = False
+        self.search_supported = False
         self.views = {}
         self.view_revision = 0
         self.reset_views()
@@ -509,6 +523,7 @@ class GeminiController:
             self.idle_supported = reply.get("idle_sample") == _IDLE_SAMPLE
             self.fork_supported = reply.get("whole_fork") is True
             self.turn_fork_supported = reply.get("turn_fork") is True
+            self.search_supported = reply.get("search_home") is True
             self.writer = writer
             self.reader_task = asyncio.create_task(self._read(reader, writer))
         except _DISCONNECT:
@@ -524,7 +539,9 @@ class GeminiController:
                 frame = await read_frame(reader)
                 if "event" in frame:
                     event = local_message(frame["event"])
-                    if isinstance(event, AntigravityAvailability) and self.machine._antigravity.profile_warning:
+                    if isinstance(event, protocol.SessionList):
+                        remember_catalog(self.machine, event)
+                    elif isinstance(event, AntigravityAvailability) and self.machine._antigravity.profile_warning:
                         event.profile_warning = self.machine._antigravity.profile_warning
                     elif isinstance(event, FilePreview) and event.media_id:
                         event = self._register_media(event, frame.get("media_registration"))
@@ -575,6 +592,14 @@ class GeminiController:
             pass
         raise FileNotFoundError("video unavailable")
 
+    async def search_home(self, sid):
+        home = await self.request({"op": "search_home", "sid": sid}, timeout=1, passive=True)
+        if home is None:
+            return None
+        if not isinstance(home, str) or not Path(home).is_absolute():
+            raise AcpError("service_protocol", "本机 Gemini 服务返回了无效的会话目录。")
+        return Path(home)
+
     async def request(self, fields, *, timeout=90, passive=False):
         key = uuid4().hex
         future = asyncio.get_running_loop().create_future()
@@ -583,7 +608,14 @@ class GeminiController:
             async with self.lock:
                 if not passive:
                     await self._connect()
-                elif not self.writer or self.writer.is_closing() or not self.idle_supported:
+                elif not self.writer or self.writer.is_closing():
+                    raise AcpError("service", "本机 Gemini 服务暂未连接。")
+                elif fields.get("op") == "search_home":
+                    # Check the capabilities of this exact connection, without
+                    # starting or reconnecting the service for a search.
+                    if not self.search_supported:
+                        raise AcpError("search_upgrade", "请升级本机 Gemini 服务后再搜索消息。")
+                elif not self.idle_supported:
                     raise AcpError("service", "Gemini 空闲观察暂不可用。")
                 command = fields.get("command", {})
                 if command.get("type") == "fork_session" and (

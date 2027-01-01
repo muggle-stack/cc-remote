@@ -2827,6 +2827,7 @@ def _load_compact_chain_messages(
     deferred_images: set[str] | None = None,
     projected_results: set[str] | None = None,
     preview_budget: int = 0,
+    check=None,
     tool_result_max: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
 ) -> tuple[
@@ -2842,6 +2843,8 @@ def _load_compact_chain_messages(
     try:
         with open(source_path, "rb") as source:
             for uid in chain_ids:
+                if check:
+                    check()
                 metadata = rows.get(uid)
                 if metadata is None or not isinstance(metadata[5], int):
                     return None
@@ -3043,9 +3046,11 @@ def transcript_compact_snapshot(
     return _read_window(source_path, index_store, snapshot_size, max_record_bytes, snapshot)
 
 
-def _read_window(path, index_store, snapshot_size, max_record_bytes, reader):
+def _read_window(path, index_store, snapshot_size, max_record_bytes, reader, *, check=None):
     def read(store):
         def select(*args):
+            if check:
+                check()
             window = ClaudeWindow(*args)
             if not window.linear:
                 _order_manual_commands(window)
@@ -3055,7 +3060,7 @@ def _read_window(path, index_store, snapshot_size, max_record_bytes, reader):
         return store.read_claude_window(
             path, snapshot_size=snapshot_size, max_record_bytes=max_record_bytes,
             max_entries=_MAX_TRANSCRIPT_CHAIN_ENTRIES, visible_user=_compact_user_cursor,
-            select=select,
+            select=select, check=check,
         )
 
     try:
@@ -3276,7 +3281,7 @@ def _order_delayed_retries(window, max_record_bytes):
 
 
 def _window_page(session_id, path, window, before, limit, budget, max_record_bytes,
-                 include_uncompacted, soft, lazy_images, tool_result_max, detail_part):
+                 include_uncompacted, soft, lazy_images, tool_result_max, detail_part, check=None):
     if not include_uncompacted and (window.gap or not window.has_boundary()):
         return None
     records, more, cursor = window.page(
@@ -3299,7 +3304,7 @@ def _window_page(session_id, path, window, before, limit, budget, max_record_byt
     loaded = _load_compact_chain_messages(
         session_id, path, list(rows), rows, window, max_record_bytes=max_record_bytes,
         deferred_images=deferred, projected_results=results, preview_budget=preview_budget,
-        tool_result_max=tool_result_max)
+        tool_result_max=tool_result_max, check=check)
     if loaded is None:
         return None
     return CompactTranscriptPage(*loaded, has_more=more, oldest_cursor=cursor,
@@ -3336,6 +3341,7 @@ def transcript_compact_history_page(
     snapshot_size: int | None = None,
     max_record_bytes: int = _MAX_TRANSCRIPT_RECORD_CHARS,
     include_uncompacted: bool = False,
+    check=None,
 ) -> CompactTranscriptPage | None:
     """Load one visible Claude turn page within the configured payload budget.
 
@@ -3354,7 +3360,7 @@ def transcript_compact_history_page(
         lambda window: _window_page(
             session_id, source_path, window, window.next_cursor(detail_turn) if detail_turn else before,
             limit, budget, max_record_bytes, include_uncompacted, soft_payload_bytes,
-            lazy_images, tool_result_max, detail_part),
+            lazy_images, tool_result_max, detail_part, check), check=check,
     )
 
 

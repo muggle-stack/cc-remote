@@ -77,9 +77,10 @@ def _discard(path: str) -> None:
         Path(entry[1]).unlink(missing_ok=True)
 
 
-def _decoded_path(path: str, *, follow_symlinks=True) -> str:
+def _decoded_path(path: str, *, follow_symlinks=True, max_bytes: int | None = None, check=None) -> str:
     """Called under _lock; returned path must be opened before releasing it."""
     global _directory
+    limit = _MAX_DECODED_BYTES if max_bytes is None else min(max_bytes, _MAX_DECODED_BYTES)
     before = os.stat(path, follow_symlinks=follow_symlinks)
     if not stat.S_ISREG(before.st_mode):
         raise OSError("Codex rollout is not a regular file")
@@ -99,8 +100,10 @@ def _decoded_path(path: str, *, follow_symlinks=True) -> str:
                 raise OSError("Codex rollout changed before decompression")
             with zstd.ZstdFile(raw, "rb", options=_OPTIONS) as source:
                 while chunk := source.read(_CHUNK_BYTES):
+                    if check:
+                        check()
                     size += len(chunk)
-                    if size > _MAX_DECODED_BYTES:
+                    if size > limit:
                         raise OSError("Decoded Codex rollout exceeds the read limit")
                     output.write(chunk)
             if (_identity(os.fstat(raw.fileno())) != identity
@@ -164,6 +167,57 @@ def rollout_stat(path, *, follow_symlinks=True):
 
 def rollout_size(path) -> int:
     return rollout_stat(path).st_size
+
+
+def bounded_rollout_size(path, *, decode_limit: int, check=None) -> int:
+    """Use a known JSONL length or cap *new* decompression for background reads."""
+    if not is_compressed_rollout(path):
+        return rollout_size(path)
+    native = os.path.abspath(path)
+    with _lock:
+        _decoded_path(native, follow_symlinks=False, max_bytes=decode_limit, check=check)
+        return _cache[native][2]
+
+
+def single_frame_rollout_size(path, *, check) -> int | None:
+    """Check a native Zstd frame's declared JSONL length without expanding it.
+
+    Only a hint for matching an official SQLite projection. The library reports
+    the *first* frame's size, so verify framing through EOF (RFC 8878 §3.1.1).
+    A concatenated, unknown-size or truncated file needs the bounded decoder.
+    """
+    with _native_open(path, "rb", follow_symlinks=False) as raw:
+        info = os.fstat(raw.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a rollout")
+        header = raw.read(18)
+        if not header.startswith(b"\x28\xb5\x2f\xfd") or len(header) < 6:
+            return None
+        try:
+            size = zstd.get_frame_info(header).decompressed_size
+        except zstd.ZstdError:
+            return None
+        flags = header[4]
+        if not size or flags & 3:  # No external dictionaries.
+            return None
+        window = 0 if flags & 32 else 1
+        raw.seek(5 + window + (1, 2, 4, 8)[flags >> 6])
+        # Bound seeks even for a stream of empty nonterminal blocks.
+        for i in range(65536):
+            if i % 128 == 0:
+                check()
+            block = raw.read(3)
+            if len(block) != 3:
+                return None
+            bits = int.from_bytes(block, "little")
+            kind, length = (bits >> 1) & 3, bits >> 3
+            if kind == 3 or length > 128 * 1024:
+                return None
+            raw.seek(1 if kind == 1 else length, os.SEEK_CUR)
+            if bits & 1:
+                end = raw.tell() + (4 if flags & 4 else 0)
+                return size if end == info.st_size else None
+    return None
 
 
 def rollout_first_line(path, limit: int, *, source=None) -> bytes:

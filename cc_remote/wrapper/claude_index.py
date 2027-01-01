@@ -193,11 +193,13 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
     return bytes(out)
 
 
-def prefix_digest(source: BinaryIO, size: int):
+def prefix_digest(source: BinaryIO, size: int, *, check=None):
     """Verify even a rewrite in the middle followed by a same-inode append."""
     digest = hashlib.sha256()
     source.seek(0)
     while size:
+        if check:
+            check()
         chunk = source.read(min(size, 512 * 1024))
         if not chunk:
             raise OSError("Claude transcript shortened during index verification")

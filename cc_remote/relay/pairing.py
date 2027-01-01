@@ -28,6 +28,7 @@ from cc_remote.config import RelayConfig
 from cc_remote.log import logger
 from cc_remote.protocol import (
     AgentSettings, ResourceProfile, CommandAck, Error, ProtocolError, WrapperDisconnected, WrapperReconnected,
+    SESSION_SEARCH_HEADER, SearchSessions, SessionSearchResult,
     DshReadResult, GetTurnNavigation, HISTORY_ARCHIVE_HEADER, TurnNavigation, TURN_NAVIGATION_HEADER,
     PROTOCOL_VERSION, antigravity_catalog_error, deserialize, is_client_message, serialize,
     ERR_BUSY, ERR_WRAPPER_OFFLINE, ERR_WRAPPER_ALREADY_CONNECTED, ERR_PROTOCOL,
@@ -582,6 +583,7 @@ class RelayHub:
                 msg.owner_id = conn.owner_id
                 connection_bound = (
                     msg.type in {"hello", "get_agent_settings", "get_resource_profile", "set_resource_profile"}
+                    or isinstance(msg, SearchSessions)
                     or isinstance(msg, GetTurnNavigation) and msg.archive
                 )
                 msg.route_id = conn.route_id if connection_bound else None
@@ -682,6 +684,16 @@ class RelayHub:
                 try:
                     await conn.send(AgentSettings(
                         session_id=msg.session_id, request_id=msg.request_id, unsupported=True))
+                except (SlowClientError, ConnectionError):
+                    return False
+                return True
+            if isinstance(msg, SearchSessions) and (
+                getattr(wrapper, "headers", {}).get(SESSION_SEARCH_HEADER.lower()) != "1"
+            ):
+                try:
+                    await conn.send(SessionSearchResult(
+                        request_id=msg.request_id, engine=msg.engine, space=msg.space, status="unsupported",
+                    ))
                 except (SlowClientError, ConnectionError):
                     return False
                 return True

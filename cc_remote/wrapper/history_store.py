@@ -2292,7 +2292,7 @@ class HistoryIndexStore:
         return index
 
     def read_claude_window(
-        self, source_path, *, snapshot_size, max_record_bytes, max_entries, visible_user, select,
+        self, source_path, *, snapshot_size, max_record_bytes, max_entries, visible_user, select, check=None,
     ):
         """Project a bounded result within the same WAL snapshot as the offsets."""
         lock = _CLAUDE_PATH_LOCKS[hash(os.path.realpath(source_path)) % len(_CLAUDE_PATH_LOCKS)]
@@ -2302,7 +2302,7 @@ class HistoryIndexStore:
                     return self._read_claude_compact_index(
                         source_path, snapshot_size=snapshot_size,
                         max_record_bytes=max_record_bytes, max_entries=max_entries,
-                        visible_user=visible_user, select=select,
+                        visible_user=visible_user, select=select, check=check,
                     )
                 except _CompactIndexChanged:
                     continue
@@ -2316,7 +2316,7 @@ class HistoryIndexStore:
         max_record_bytes: int,
         max_entries: int,
         visible_user: Callable[[dict[str, Any]], bool | str | None],
-        select=None,
+        select=None, check=None,
     ):
         """Incrementally index compact ancestry without retaining row payloads.
 
@@ -2324,6 +2324,8 @@ class HistoryIndexStore:
         previously indexed prefix, parses only new complete JSONL records, and
         lets every history page seek directly to its selected payload offsets.
         """
+        if check:
+            check()
         resolved = os.path.realpath(source_path)
         bounded_record = max(1024, int(max_record_bytes))
         bounded_entries = max(1, int(max_entries))
@@ -2391,9 +2393,11 @@ class HistoryIndexStore:
                         digest = saved.digest.copy()
                 if digest is None:
                     profile = history_profile.get()
-                    if (indexed_size >= VERIFY_MIN_BYTES and profile and profile.parallel_claude_verify
+                    if (not check and indexed_size >= VERIFY_MIN_BYTES and profile and profile.parallel_claude_verify
                             and hasattr(os, "pread") and (os.process_cpu_count() or 1) >= 4):
                         digest, checkpoint = verify_large_prefix(source, indexed_size, checkpoint)
+                    elif check:
+                        digest = prefix_digest(source, indexed_size, check=check)
                     else:
                         digest = prefix_digest(source, indexed_size)
                     if profile is not None:
@@ -2426,6 +2430,8 @@ class HistoryIndexStore:
             if scan_needed:
                 source.seek(indexed_size)
                 while source.tell() < target_size:
+                    if check:
+                        check()
                     offset = source.tell()
                     remaining = target_size - offset
                     next_digest = digest.copy()

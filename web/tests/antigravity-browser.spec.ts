@@ -1595,8 +1595,8 @@ test("Gemini uses native model, effort, permission and slash options on desktop 
   await expect(page.locator("html")).toHaveAttribute("data-engine", "antigravity");
   await expect(page.locator(".engine-toggle")).toContainText("Gemini");
   await expect(page.locator(".engine-toggle img.antigravity")).toBeVisible();
-  await expect(page.locator(".brand-mark img.antigravity")).toHaveCount(1);
-  await expect(page.locator(".space-switch [role=tab]").first()).toBeDisabled();
+  await expect(page.locator(".brand-mark")).toHaveCount(0);
+  await expect(page.locator("#spaceButton")).toHaveText("Code");
   const newComposer = page.locator(".newchat-input");
   if (!(await newComposer.isVisible())) {
     const newButton = page.getByRole("button", { name: "新会话", exact: true });
@@ -1654,7 +1654,9 @@ test("Gemini uses native model, effort, permission and slash options on desktop 
     await page.setViewportSize({ width, height: 800 });
     if (width === 1280) {
       await page.getByRole("button", { name: "显示会话侧栏" }).click();
-      await expect(page.locator(".brand-mark img.antigravity")).toBeVisible();
+      await page.locator("#spaceButton").click();
+      await expect(page.getByRole("menuitemradio", { name: /Chat/ })).toBeDisabled();
+      await page.keyboard.press("Escape");
       const card = page.locator(".scard").filter({ hasText: "Gemini session" });
       const menuButton = card.getByRole("button", { name: "更多操作" });
       if (hasTouch) await menuButton.tap();
@@ -1675,7 +1677,7 @@ test("Gemini uses native model, effort, permission and slash options on desktop 
       await rename.press("Enter");
       await expect(page.locator(".scard").filter({ hasText: "Gemini renamed" })).toBeVisible();
     } else {
-      await page.getByRole("button", { name: "cc-remote，收起会话列表" }).click();
+      await page.locator("#collapseSidebar").click();
     }
     await expect(page.locator(".engine-toggle")).toBeVisible();
     expect(await page.locator(".composer").evaluate(node => node.scrollWidth <= innerWidth)).toBe(true);

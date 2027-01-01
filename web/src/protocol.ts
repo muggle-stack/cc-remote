@@ -587,6 +587,33 @@ export interface ClaudeQuestionSummary {
 export interface ConversationTurn { claudeLastCommentary?: string | null; claudeQuestions?: ClaudeQuestionSummary[] | null; dshTurn?: number; tokenUsage?: TokenUsage | null; responseProcesses?: ResponseProcessSummary[] | null; continuation?: TurnContinuation | null; sessionMessages?: SessionMessageReceipt[] | null; id: string; sourceThreadId?: string | null; timedTask?: TimedMessage | null; clientMsgId?: string | null; prompt: string; blocks: unknown[]; done: boolean; forkPointId?: string | null; checkpointId?: string | null; interrupted?: boolean | null; error?: string | null; images?: QueryImg[] | null; imageRefs?: ConversationImageRef[] | null; files?: QueryFile[] | null; ts?: number | null; doneTs?: number | null; durationMs?: number | null; processDetailState?: ProcessDetailState; detailReasons?: TurnDetailReason[]; processStartedTs?: number | null; processDoneTs?: number | null; detailEventCount: number; detailLoaded: boolean; fileChanges?: TurnChangeSummary | null }
 export interface CodexTerminalFence { turn_id: string; status: "completed" | "interrupted" | "failed"; duration_ms?: number | null; completed_at?: number | null }
 export interface History extends Base { type: "history"; session_id: string; revision: string; generation?: string | null; continuity_revision?: string | null; build_seq?: number; live_seq?: number | null; authoritative?: boolean; error?: string | null; events: ServerEvent[]; turns?: ConversationTurn[]; detail?: "summary" | "full"; has_more: boolean; oldest_id?: string | null; newest_id?: string | null; before?: string | null; control?: SessionControl | null; external?: boolean; takeover_pending?: boolean; in_progress?: boolean; compaction_continuation_turn_ids?: string[]; terminal_fences?: CodexTerminalFence[]; reset?: boolean }
+export interface SearchSessions extends Base {
+  type: "search_sessions";
+  engine: Exclude<Engine, "dsh">;
+  space: Space;
+  request_id: string;
+  query: string;
+  session_ids: string[];
+  include_archived?: boolean;
+}
+export interface SessionSearchHit {
+  turn_id: string;
+  client_msg_id?: string | null;
+  question: string;
+  answer: string;
+}
+export interface SessionSearchResult extends Base {
+  type: "session_search_result";
+  engine: Engine;
+  space: Space;
+  request_id: string;
+  status: "match" | "complete" | "unsupported" | "busy";
+  session_id?: string | null;
+  hits: SessionSearchHit[];
+  scanned: number;
+  incomplete: number;
+  catalog_stale?: boolean;
+}
 export interface GetTurnNavigation extends Base {
   type: "get_turn_navigation";
   session_id: string;
@@ -957,7 +984,7 @@ export interface CodexContext extends Base {
 
 export type ServerEvent = ResourceProfile | AgentSettings | SessionArtifacts | FilesListed | CodexContext | AntigravityQuota
   | DirectoryActionPlan | DirectoryActionProgress
-  | TurnFileChangesPage | TurnNavigation
+  | TurnFileChangesPage | TurnNavigation | SessionSearchResult
   | Pong | CommandAck | ReplayStart | ReplayEnd | Snapshot | StateEvent | QueryQueueState | QueuedQueryDetail | QueuedQueryUpdated | Model | Effort | AutoCompact | Fast | CollaborationMode | BtwOpened | BtwSync | BtwClosed | Perm | PermissionProfiles | PermissionProfile | WebSearch | ContextReport | DiffReport | FilePreview | FileSaveResult | PreviewAsset | PreviewAuthorizationRequired | PreviewAuthorizationResult | History | TurnDetail | AgentDetail | HistoryImage | HistoryInvalidated | ArtifactInvalidated | Models | AntigravityState | AntigravityAvailability | AntigravityAuthResult | DshState | DshCommandResult | DshReadResult | DshDownloadChunk | EngineCapabilities | TakeoverState | SessionControl
   | AskUser | AskUserSync | AskUserClosed | ClaudePlanState | GoalState | CompletionState | StatusReport | RateLimitResetResult | Notice | RateLimitUpdate | RollbackResult | RewindPreview
   | SessionList | SessionListInvalidated | SessionActivity | SessionFocus | SessionRekey | SessionForked | SessionMigrated | WorkDashboard | WorkArtifacts

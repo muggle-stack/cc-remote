@@ -399,7 +399,10 @@ export function useTurnNavigation(
   }, [index]);
 
   return {
-    loading: !!sourceKey && indexStatus === "loading" && !index.isComplete(sourceKey),
+    // Include the render which schedules the read, before startIndex's
+    // effect can set state. Otherwise a competing read can page backwards.
+    loading: !!sourceKey && !!before && !index.isComplete(sourceKey, before)
+      && (indexStatus === "loading" || (readyToRequest && !indexStatus)),
     resolve,
     readIndexedPage,
     find: (predicate: (turn: TurnIdentity) => boolean) => sourceKey ? index.find(sourceKey, predicate) : undefined,

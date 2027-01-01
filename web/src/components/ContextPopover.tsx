@@ -27,7 +27,7 @@ export default function ContextPopover(p: Props) {
 
   return (
     <div className={"ctx-pop" + (workMode ? " work-ctx-pop" : "")}
-      role="dialog" aria-label={workMode ? "Work 上下文占用" : "上下文占用"}>
+      role="dialog" aria-label={workMode ? "Chat 上下文占用" : "上下文占用"}>
       {p.report && (workMode ? work : true) ? workMode ? (
         <>
           <div className="ctx-pop-row">
@@ -49,7 +49,7 @@ export default function ContextPopover(p: Props) {
                   {usage(work!.totalTokens, work!.totalPercentage)}
                 </span>
               </div>
-              <div className="ctx-pop-row"><span>Work 启动基线</span>
+              <div className="ctx-pop-row"><span>Chat 启动基线</span>
                 <span className="ctx-pop-nums">
                   {work!.fixedTokens.toLocaleString()}
                 </span>
