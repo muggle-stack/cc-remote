@@ -107,7 +107,12 @@ def _translated(events):
         [event.model_dump(mode="json") for event in events], complete_text=True)
 
 
-def _claude(machine, path, native, size, out):
+def _claude_in_progress(machine, sid):
+    ctx = machine.sessions.get(sid)
+    return ctx is not None and ctx.state != "idle" and ctx.claude_write_active
+
+
+def _claude(machine, path, native, size, out, *, active):
     # An unindexed giant transcript must not trigger an unbounded graph walk.
     if size > min(128 * _MIB, machine.cfg.history_source_max_bytes):
         raise ValueError("transcript exceeds search budget")
@@ -123,7 +128,9 @@ def _claude(machine, path, native, size, out):
             out.incomplete = True
             break
         out.incomplete |= page.detail_parts > 1
-        out.add(_translated(translate_history(page.messages, 1024, page.timestamps, page.internal_events)))
+        out.add(_translated(translate_history(
+            page.messages, 1024, page.timestamps, page.internal_events,
+            snapshot_in_progress=active and page.at_head)))
         if not page.has_more:
             return
         if not page.oldest_cursor or before == page.oldest_cursor:
@@ -361,10 +368,15 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
         if not path:
             raise ValueError("missing transcript")
         source = _stamp(path)
+        if engine == "claude":
+            # Claude's terminal SDK result does not change the JSONL. The
+            # same bytes can describe an open turn or a completed exchange.
+            active = _claude_in_progress(machine, sid)
+            source = (*source, active)
         if cached and cached.source == source:
             return cached
         if engine == "claude":
-            _claude(machine, path, native, source[3], out)
+            _claude(machine, path, native, source[3], out, active=active)
         else:
             if not is_compressed_rollout(path):
                 prefix = HistorySourceFingerprint.capture(path)
@@ -372,6 +384,8 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
                     raise ValueError("changed transcript")
             aligned = _codex(profile, path, sid, native, source[3], out, prefix, cached)
         current = _stamp(path)
+        if engine == "claude":
+            current = (*current, _claude_in_progress(machine, sid))
         if source != current:
             # A live Codex turn may append while the SQLite transaction reads
             # previously completed turns. Never cache that partial snapshot or

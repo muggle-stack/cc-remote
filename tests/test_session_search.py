@@ -1,10 +1,12 @@
 """Exercise the actual disk readers and disposable, connection-bound requests."""
 import asyncio
 from contextlib import closing
+import json
 import sqlite3
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -23,7 +25,7 @@ from tests.test_antigravity_acp import managed_gemini, wire  # noqa: F401
 from tests.test_claude_profiles import _profiles, _StubTransport, _write_transcript, NATIVE_ID
 from tests.test_codex_detail_pages import _long_rollout
 from tests.test_history_navigation_archive import _write_native_history
-from tests.test_multisession import _mk_machine
+from tests.test_multisession import _mk_ctx, _mk_machine
 from tests.test_relay_forward import ScriptedWs
 
 
@@ -94,6 +96,48 @@ async def test_search_claude_public_text_cache_and_source_change(monkeypatch, tm
     assert machine._session_search.cache.bytes > 0
     machine._invalidate_history_pages(NATIVE_ID)
     assert not machine._session_search.cache
+    await machine._session_search.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_reply", [False, True])
+async def test_search_claude_only_hides_the_active_head_turn(tmp_path, monkeypatch, partial_reply):
+    machine, tr = _mk_machine()
+    ctx = machine.sessions[NATIVE_ID] = _mk_ctx(NATIVE_ID, NATIVE_ID)
+    ctx.state, ctx.claude_write_active = "running", True
+    source = tmp_path / f"{NATIVE_ID}.jsonl"
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *a: str(source))
+    # The newest page holds 48 turns. Its predecessor also ends at a page
+    # boundary, but the turn there is complete even while Claude is writing.
+    parent = None
+    with source.open("w") as stream:
+        for i in range(49):
+            question = {0: "old needle", 47: "recent needle", 48: "pending needle"}.get(i, "other")
+            messages = [{"role": "user", "content": question}]
+            if i < 48 or partial_reply:
+                messages.append({"role": "assistant", "model": "claude-test",
+                                 "stop_reason": "end_turn" if i < 48 else None,
+                                 "content": [{"type": "text", "text": "settled" if i < 48 else "provisional"}]})
+            for msg in messages:
+                uid = str(uuid4())
+                print(json.dumps({"type": msg["role"], "message": msg, "uuid": uid,
+                                  "parentUuid": parent, "sessionId": NATIVE_ID}), file=stream)
+                parent = uid
+    cmd = _command()
+    _list(machine, cmd)
+    settled = ["recent needle", "old needle"]
+    assert [hit.question for hit in await _run(machine, tr, cmd)] == settled
+    assert tr.sent[-1].incomplete == 0 and machine._session_search.cache
+    assert not await _run(machine, tr, _command("provisional"))
+
+    # SDK ResultMessage is not written to JSONL. Both transitions must
+    # invalidate the cached interpretation without a file change.
+    ctx.state, ctx.claude_write_active = "idle", False
+    hits = await _run(machine, tr, cmd)
+    assert [hit.question for hit in hits] == ["pending needle", *settled]
+    assert hits[0].answer == ("provisional" if partial_reply else "")
+    ctx.state, ctx.claude_write_active = "draining", True
+    assert [hit.question for hit in await _run(machine, tr, cmd)] == settled
     await machine._session_search.close()
 
 
