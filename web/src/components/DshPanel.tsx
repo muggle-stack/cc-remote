@@ -29,9 +29,10 @@ function focusMatch(node: HTMLElement | null) {
 export type DshPanelSelection = { kind: "subagents" | "jobs" | "deliverables" | "diagnostics" | "conversation" | "plugins" | "workflows" | "trajectory" | "stats" | "schedules" | "settings" | "presets" | "bundles" | "terminals" | "workspace" | "mcp"; target?: string; query?: string; match?: string };
 const states: Record<string, string> = { error: "运行异常", enabled: "已启用", disabled: "已停用", running: "运行中", inactive: "未运行", stopping: "停止中", completed: "已结束", killed: "已停止", failed: "失败", active: "正常", unknown: "未知", unavailable: "暂不可用", corrupt: "记录异常" };
 
-export default function DshPanel({ sid, selection, api, state, models = [], onClose, onOpenFile, onOpenSession, onOpenAgent, onCompose }: {
+export default function DshPanel({ sid, selection, api, state, models = [], onClose, onBackToSearch, onOpenFile, onOpenSession, onOpenAgent, onCompose }: {
   onOpenAgent: (run: string, title?: string) => void; onCompose: (prompt: string, preset?: string) => void;
   models?: CatalogModel[]; sid: string; selection: DshPanelSelection; api: DshApiClient; state?: DshState | null;
+  onBackToSearch?: () => void;
   onClose: () => void; onOpenFile: (path: string, sid?: string, line?: number) => void; onOpenSession: (sid: string) => void;
 }) {
   const [jobId, setJobId] = useState<string | null>(null);
@@ -182,7 +183,9 @@ export default function DshPanel({ sid, selection, api, state, models = [], onCl
           : <DshConnectors sid={sid} api={api} />}
       </Suspense> : tab === "stats" ? <DshStats key={sid} sid={sid} api={api} onTrajectory={() => setTab("trajectory")} /> : tab === "terminals" ? <Suspense fallback={<p role="status">加载终端…</p>}><DshTerminal sid={sid} api={api} /></Suspense> : tab === "settings" ? <DshSettings sid={sid} api={api} /> : ["presets", "bundles", "schedules"].includes(tab) ? <DshManagement key={`${tab}:${selection.query ?? ""}`} initialSearch={selection.query} sid={sid} kind={tab as "presets" | "bundles" | "schedules"} api={api} onCompose={onCompose} /> : <>
       <div className="dsh-panel-actions">
-        {(child || trail.length > 0) && <button onClick={() => {
+        {onBackToSearch && tab === "conversation" && child?.sid === selection.target
+          ? <button onClick={onBackToSearch}>‹ 搜索结果</button>
+          : (child || trail.length > 0) && <button onClick={() => {
           if (child) { setChild(null); if (tab === "conversation") setTab("subagents"); }
           else { setParent(trail.at(-1)!); setTrail(x => x.slice(0, -1)); }
           setPrompt(""); setNotice("");

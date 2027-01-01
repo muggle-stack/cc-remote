@@ -72,6 +72,7 @@ import {
 } from "./reducer";
 import type { Turn } from "./domain/conversation";
 import { matchesPinnedTurn, pinnedTurnsShortcut, samePinSource, usePinnedTurns, type PinnedTurn, type PinSource } from "./turn-pins";
+import type { SearchRead, SearchTarget } from "./use-session-search";
 import { matchesNavigationTurn, TURN_NAVIGATION_LATEST, type TurnNavigationMark } from "./turn-navigation";
 import { mergeNavigationArchive, useNavigationArchive, useTurnNavigation, useTurnNavigationMarks,
   type TurnNavigationResult, type TurnNavigationSource } from "./use-turn-navigation";
@@ -258,7 +259,7 @@ import {
   openHistoryBrowsePage,
   prependOlderPage,
   type HistoryBrowsePage,
-  type HistoryBrowseProjection,
+  type CreateHistoryBrowseInput,
 } from "./history-browse";
 import {
   HistoryPageCache,
@@ -391,6 +392,7 @@ const AgentDetailController = lazy(() => import("./components/AgentDetailControl
 ));
 const DshPanel = lazy(() => import("./components/DshPanel"));
 const SessionDeleteSheet = lazy(() => import("./components/SessionDeleteSheet"));
+const SearchLocation = lazy(() => import("./components/SearchLocation"));
 const SessionsSidebar = lazy(() => import("./components/SessionsSidebar").then(
   ({ SessionsSidebar: Sidebar }) => ({ default: Sidebar }),
 ));
@@ -495,6 +497,9 @@ export default function App() {
   const [pinJump, setPinJump] = useState<{
     pin: PinnedTurn; navigating?: boolean; fromLatest?: boolean; before?: string; revealing?: boolean;
   } | null>(null);
+  const [searchJump, setSearchJump] = useState<(SearchTarget & {
+    scope: string; sid: string; before?: string; located?: string; resolving?: boolean; indexedId?: string; failed?: boolean;
+  }) | null>(null);
   const [pinNotice, setPinNotice] = useState("");
   const pinnedChatRef = useRef<ChatViewHandle>(null);
   const [agentPanel, setAgentPanel] = useState<AgentDetailSelection | null>(null);
@@ -685,6 +690,7 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const wsRef = useRef<RelayWs | null>(null);
+  const readSearch = useCallback<SearchRead>((...args) => wsRef.current?.searchSessions(...args), []);
   const { view: geminiQuota, request: requestGeminiQuota, reset: resetGeminiQuota,
     accept: acceptGeminiQuota } = useAntigravityQuota(machineId, wsRef);
   const webUpdate = useWebUpdate(authed, state.connState, () => {
@@ -730,7 +736,11 @@ export default function App() {
     return goalApiRef.current ??= new GoalApi(() => wsRef.current);
   }, []);
   const [dshApi] = useState(() => lazyDshApi(() => wsRef.current));
-  const [dshPanel, setDshPanel] = useState<{ sid: string; scope: string; selection: DshPanelSelection } | null>(null);
+  const sidebarSelect = useRef<((session: SessionInfo, target?: SearchTarget) => boolean) | null>(null);
+  const [dshPanel, setDshPanel] = useState<{
+    sid: string; scope: string; selection: DshPanelSelection;
+    search?: { parent: string | null; term: string };
+  } | null>(null);
   const [permissionProfileRequests, setPermissionProfileRequests] =
     useState<Record<string, string>>({});
   const archivedBrowseRef = useRef<string | null>(null);
@@ -1393,8 +1403,13 @@ export default function App() {
   const artifactsShowing = sessionArtifacts?.parentSid === visibleParentSid
     && sessionArtifacts?.machineId === machineId && sessionArtifacts?.engine === engine
     && sessionArtifacts?.space === space;
+  const showDshPanel = dshPanel?.scope === sessionScopeKey(machineId, engine, space)
+    && (dshPanel.search ? dshPanel.search.parent === visibleParentSid : dshPanel.sid === visibleParentSid);
+  useEffect(() => {
+    if (dshPanel?.search && !showDshPanel) setDshPanel(null);
+  }, [dshPanel, showDshPanel]);
   const visibleRightPanel = pinsShowing ? "pins"
-    : dshPanel?.scope === sessionScopeKey(machineId, engine, space) && dshPanel.sid === visibleParentSid ? "dsh" : viewerShowing ? "viewer" : agentPanel ? "agent"
+    : showDshPanel ? "dsh" : viewerShowing ? "viewer" : agentPanel ? "agent"
     : artifactsShowing ? "artifacts" : filesShowing ? "files"
     : rightView === "btw" && btwShowing ? "btw"
       : state.artifact ? "diff" : btwShowing ? "btw" : null;
@@ -1664,10 +1679,15 @@ export default function App() {
   const retainNavigation = navigationArchive.retained && historyView.turns === archiveTurns;
   const navigationTurns = retainNavigation ? archiveTurns : completeTurns;
   const archiveMarks = useTurnNavigationMarks(navigationTurns);
+  const searchTarget = searchJump?.scope === activeScopeKey && searchJump.sid === visibleParentSid
+    ? searchJump : null;
+  const pendingHit = searchTarget && !searchTarget.failed && !searchTarget.located ? searchTarget.hit : null;
+  const pendingHitRef = useRef(pendingHit);
+  pendingHitRef.current = pendingHit;
   const turnNavigation = useTurnNavigation(turnNavigationSource,
     rt.historyHeadKnown && rt.hasMore ? rt.oldestId ?? null : null, historyPageCacheRef.current,
     readTurnNavigationPage, readTurnNavigationIndex,
-    !completeTurns && !!pinJump && !pinJump.navigating && samePinSource(pinSource, pinJump.pin.source)
+    !completeTurns && (!!pendingHit || (!!pinJump && !pinJump.navigating && samePinSource(pinSource, pinJump.pin.source)))
       && state.connState === "connected" && state.wrapperOnline && !historyView.recovering);
   const clearTurnNavigation = turnNavigation.clear;
   const turnNavigationKey = turnNavigationSource?.key;
@@ -2507,15 +2527,22 @@ export default function App() {
       }
     }
   }, [machineId]);
+  // The first page can arrive before React commits begin_history_browse.
+  // Keep its base only across that gap, for both warm and wire responses.
+  const openingBrowse = useRef<CreateHistoryBrowseInput | null>(null);
+  useLayoutEffect(() => {
+    openingBrowse.current = null;
+  }, [state.historyBrowse, state.focusedSid, activeScopeKey]);
   const installBrowseHistoryPage = useCallback((
     history: History,
     waiters: readonly HistoryBrowseRequestContext[],
-    initialBrowse?: HistoryBrowseProjection,
   ) => {
     const turns = summaryHistoryTurns(history);
     if (!history.before || !turns) return;
     for (const waiter of waiters) {
-      const browse = initialBrowse ?? stateRef.current.historyBrowse;
+      const opening = openingBrowse.current;
+      const browse = stateRef.current.historyBrowse ?? (opening?.viewId === waiter.viewId
+        ? createHistoryBrowse(opening).projection : null);
       if (!browse
           || stateRef.current.focusedSid !== history.session_id
           || browse.sid !== history.session_id
@@ -5743,7 +5770,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [state.artifact]);
 
-  const revealIndexedTurn = async (mark: TurnNavigationMark) => {
+  const revealIndexedTurn = async (mark: TurnNavigationMark, hit?: SearchTarget["hit"]) => {
     if (!turnNavigationSource) return;
     const { key, cacheScope, scopeKey, generation } = turnNavigationSource;
     const { sid, revision } = cacheScope;
@@ -5751,26 +5778,28 @@ export default function App() {
     turnNavigationJump.current = jump;
     navigationReveal.current = null;
     const visible = historyView.turns.find(turn => matchesNavigationTurn(mark, turn));
-    if (visible && pinnedChatRef.current?.revealTurn(visible.id)) return;
+    if (visible && pinnedChatRef.current?.revealTurn(visible.id)) return visible.id;
 
     const latest = rt.turns.find(turn => matchesNavigationTurn(mark, turn));
     if (latest && historyView.browsing) {
       navigationReveal.current = { key, viewId: null, id: latest.id };
       dispatch({ type: "return_to_latest", sid });
-      return;
+      return latest.id;
     }
 
     const target = await turnNavigation.resolve(mark);
-    if (turnNavigationJump.current !== jump || turnNavigationKeyRef.current !== key) return;
+    if (turnNavigationJump.current !== jump || turnNavigationKeyRef.current !== key
+        || (hit && pendingHitRef.current !== hit)) return;
     if (!target) {
       dispatch({ type: "command_error", detail: "暂时无法定位这轮问答，请重试。" });
       return;
     }
     const viewId = uuid();
     historyPageScopesRef.current.set(scopeKey, cacheScope);
-    navigationReveal.current = { key, viewId, id: target.turn.id };
+    if (!hit) navigationReveal.current = { key, viewId, id: target.turn.id };
     dispatch({ type: "restore_history_browse",
       projection: openHistoryBrowsePage({ sid, revision, generation, scopeKey, viewId }, target.page) });
+    return target.turn.id;
   };
   useLayoutEffect(() => {
     const target = navigationReveal.current;
@@ -5798,6 +5827,75 @@ export default function App() {
     return true;
   });
   const loadPageForPin = useEffectEvent(() => loadOlderHistoryPage());
+  const revealSearchHit = useEffectEvent((hit: NonNullable<SearchTarget["hit"]>) => {
+    const identity = { id: hit.turn_id, clientMsgId: hit.client_msg_id ?? undefined };
+    const mark = turnNavigation.find(turn => matchesNavigationTurn(identity, turn));
+    if (!mark) return false;
+    const finish = (located?: string) => {
+      setSearchJump(current => current?.hit === hit && !current.failed
+        ? { ...current, resolving: false, indexedId: located, failed: !located } : current);
+    };
+    void revealIndexedTurn(mark, hit).then(finish, () => finish());
+    return true;
+  });
+  useEffect(() => {
+    if (!searchTarget || !authed) {
+      setSearchJump(null);
+      return;
+    }
+    if (!pendingHit || searchTarget.resolving) return;
+    const identity = { id: pendingHit.turn_id, clientMsgId: pendingHit.client_msg_id ?? undefined };
+    const target = historyView.turns.find(turn =>
+      turn.id === searchTarget.indexedId || matchesNavigationTurn(identity, turn));
+    if (target) {
+      // Restoring a page can commit before the lazy chat and its virtual rows.
+      // Only confirm the jump after the current view accepts the scroll.
+      let frame: number;
+      const reveal = () => {
+        if (pendingHitRef.current !== pendingHit) return;
+        if (pinnedChatRef.current?.revealTurn(target.id)) {
+          setSearchJump(current => current === searchTarget ? { ...current, located: target.id } : current);
+        } else frame = requestAnimationFrame(reveal);
+      };
+      frame = requestAnimationFrame(reveal);
+      return () => cancelAnimationFrame(frame);
+    }
+    // The resolved page can land a render later. Do not issue a second seek.
+    if (searchTarget.indexedId || !historyView.pagingReady || rt.loading || !rt.historyHeadKnown || historyView.recovering) return;
+    if (historyView.hasNewer && rt.turns.some(turn => matchesNavigationTurn(identity, turn))) {
+      returnToLatestHistory();
+      return;
+    }
+    if (revealSearchHit(pendingHit)) {
+      setSearchJump({ ...searchTarget, resolving: true });
+      return;
+    }
+    if (turnNavigation.loading) return;
+    // A retained window may predate the hit. Start the fallback at the
+    // head once, never restart when paging itself evicts newer rows.
+    if (!searchTarget.before && historyView.hasNewer) {
+      returnToLatestHistory();
+      return;
+    }
+    const before = historyView.oldestId;
+    if (historyView.hasMore && before) {
+      if (before === searchTarget.before) return;
+      if (loadPageForPin()) {
+        setSearchJump({ ...searchTarget, before });
+        return;
+      }
+    }
+    setSearchJump({ ...searchTarget, failed: true });
+  }, [authed, searchTarget, pendingHit, historyView.turns, historyView.pagingReady, historyView.recovering,
+    historyView.oldestId, historyView.hasMore, historyView.hasNewer, rt.turns, rt.loading, rt.historyHeadKnown,
+    turnNavigation.loading]);
+  useEffect(() => {
+    if (!pendingHit) return;
+    const timer = window.setTimeout(() => {
+      setSearchJump(current => current?.hit === pendingHit && !current.located ? { ...current, failed: true } : current);
+    }, turnNavigation.loading ? 66_000 : HISTORY_REQUEST_TIMEOUT_MS + 1000);
+    return () => clearTimeout(timer);
+  }, [pendingHit, turnNavigation.loading, searchTarget?.before, searchTarget?.resolving]);
   const pinJumpBlockReason = (pin: PinnedTurn): string | null => {
     const source = pin.source;
     if (source.engine !== engine) return `切到 ${ENGINE_LABELS[source.engine]} 后可跳转`;
@@ -6341,16 +6439,12 @@ export default function App() {
     const identity = {
       sid, scopeKey, revision, generation: browseGeneration, viewId, basePageKey,
     };
+    openingBrowse.current = {
+      ...identity, baseTurns: runtime.turns,
+      hasOlder: true, olderCursor: runtime.oldestId ?? null,
+    };
     dispatch({ type: "begin_history_browse", ...identity });
-    if (warmed) {
-      // Both actions reduce in order. Preparing the base here also lets us
-      // persist any evicted pages without waiting a render/network round trip.
-      const initial = createHistoryBrowse({
-        ...identity, baseTurns: runtime.turns,
-        hasOlder: true, olderCursor: runtime.oldestId ?? null,
-      }).projection;
-      installBrowseHistoryPage(warmed, [context], initial);
-    }
+    if (warmed) installBrowseHistoryPage(warmed, [context]);
     const accepted = warmed ? true : send();
     return accepted ? {
       accepted: true,
@@ -7479,22 +7573,32 @@ export default function App() {
         completionBadges={completionBadges}
         activeSessionId={focusedSid}
         machineId={machineId}
+        readSearch={readSearch}
         readDsh={engine === "dsh" ? dshApi.read : undefined}
         dshApi={engine === "dsh" && activeDeviceOnline && !appUpdates.maintenance ? dshApi : undefined}
         dshTurns={engine === "dsh" && visibleParentSid === focusedSid && rt.syncReady && !rt.loading
           && !rt.replaying && !rt.awaitingFocusState && !historyView.browsing && !historyView.recovering
           && !pinsShowing ? rt.turns : undefined}
-        onDshSearch={(sid, query, match) => {
-          if (!focusedSid && !state.sessions.length) return;
-          setDshPanel({ sid: focusedSid ?? state.sessions[0].session_id, scope: activeScopeKey,
+        selectRef={sidebarSelect}
+        onDshSearch={(sid, term, query, match) => {
+          if (!confirmArtifactDiscard()) return false;
+          cancelPendingNotificationTarget();
+          setPinnedPanel(null);
+          setPinJump(null);
+          setSearchJump(null);
+          // Preview is read-only. A new draft has no parent to anchor the panel.
+          setDshPanel({ sid: visibleParentSid ?? sid, scope: activeScopeKey,
+            search: { parent: visibleParentSid, term },
             selection: { kind: "conversation", target: sid, query, match } });
           if (isMobile()) setSidebarOpen(false);
+          return true;
         }}
-        onSelect={(id) => {
+        onSelect={(id, target) => {
           if (!confirmArtifactDiscard()) return false;
           cancelPendingNotificationTarget();
           const selected = state.sessions.find((s) => s.session_id === id);
           if (!selected) return false;
+          setSearchJump(target ? { ...target, scope: activeScopeKey, sid: id } : null);
           focusListedSession(selected);
           return true;
         }}
@@ -7599,7 +7703,7 @@ export default function App() {
             <div className="ttl">
               <SidebarState controller={sidebar}>{sidebarOpen => <SidebarToggle className="surface-head-title" open={sidebarOpen} onOpenChange={setSidebarOpen}>
                 <span className="surface-head-mark"><Icon name={space === "work" ? "work" : "code"} size={18} /></span>
-                <span>{space === "work" ? "Work" : "Code"}</span>
+                <span>{space === "work" ? "Chat" : "Code"}</span>
               </SidebarToggle>}</SidebarState>
               {focusedDshPresetName && <span className="dsh-session-mode"
                 title={focusedDshPresetName} aria-label={`当前会话模式：${focusedDshPresetName}`}>
@@ -7837,6 +7941,10 @@ export default function App() {
             onSend={sendFirstMessage} /></Suspense>
         ) : (
           <>
+            {searchTarget && <Suspense fallback={null}>
+              <SearchLocation term={searchTarget.term} turnId={searchTarget.located}
+                failed={searchTarget.failed} loading={!!pendingHit} close={() => setSearchJump(null)} />
+            </Suspense>}
             {/* Keep the flex slot mounted while React replaces the keyed chat. */}
             <div className="chat-viewport"><Suspense fallback={null}><ChatView key={`${activeScopeKey}\u0000${focusedSid ?? ""}`}
               ref={pinnedChatRef}
@@ -8296,12 +8404,18 @@ export default function App() {
             setEditPrompt(prompt); setDshPanel(null);
           }}
           sid={dshPanel.sid} selection={dshPanel.selection} api={dshApi}
+          onBackToSearch={dshPanel.search && (() => {
+            setDshPanel(null);
+            window.dispatchEvent(new Event("cc-return-search"));
+          })}
           state={state.runtimes[dshPanel.sid]?.dsh} onClose={() => setDshPanel(null)}
           onOpenFile={(path, sid, line) => {
             if (previewFileForSid(sid ?? dshPanel.sid, path, line)) setDshPanel(null);
           }} onOpenSession={sid => {
             const selected = state.sessions.find(session => session.session_id === sid);
-            if (selected && confirmArtifactDiscard()) { focusListedSession(selected); setDshPanel(null); }
+            if (selected && sidebarSelect.current?.(selected, dshPanel.search && { term: dshPanel.search.term })) {
+              setDshPanel(null);
+            }
           }} />
       </Suspense>}
       {pinsShowing && <Suspense fallback={null}>

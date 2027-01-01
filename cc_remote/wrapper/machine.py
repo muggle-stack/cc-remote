@@ -116,6 +116,7 @@ from cc_remote.wrapper.history_navigation import (
     HistoryNavigation, HistoryNavigationUnavailable, archive_chunks, read_navigation_archive,
 )
 from cc_remote.wrapper.history_page_cache import HistoryPageCache
+from cc_remote.wrapper.session_search import SessionSearch
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy, HistoryReadDeferred, HistoryScheduler
 from cc_remote.wrapper.resource_metrics import host_snapshot, session_snapshot
 from cc_remote.wrapper.claude_idle import ClaudeIdleObserver, is_prewarm, recovered_prewarm
@@ -2641,6 +2642,7 @@ class WrapperMachine:
         self._history_refresh_dirty: set[tuple[str, str, int, str]] = set()
         self._finished_history_pages = HistoryPageCache()
         self._history_navigation = HistoryNavigation()
+        self._session_search = SessionSearch(self)
         self._history_page_prefetch: tuple[tuple, asyncio.Task] | None = None
         try:
             self._turn_change_archive = TurnChangeArchive(cfg.state_dir)
@@ -4259,6 +4261,7 @@ class WrapperMachine:
         if plan_refresh is not None:
             plan_refresh.cancel()
         self._history_navigation.invalidate(sid)
+        self._session_search.invalidate(sid)
         pending = self._history_page_prefetch
         if pending is not None and pending[0][0] == sid and not pending[1].done():
             try:
@@ -10201,6 +10204,7 @@ class WrapperMachine:
             self._claude_plan_refreshes.clear()
             self._history_refresh_tasks.clear()
             self._history_refresh_dirty.clear()
+            await self._session_search.close()
             await self._history_scheduler.close()
             self._codex_agent_indexes.close()
             close_history = getattr(self._codex_history, "close", None)
@@ -12790,6 +12794,9 @@ class WrapperMachine:
 
     async def _dispatch_incoming_command(self, cmd) -> None:
         """Admit commands without waiting for SDK I/O on the receive loop."""
+        if cmd.type == "search_sessions":
+            await self._session_search.submit(cmd)
+            return
         for observer in self._idle_observers:
             observer.observe_command(self, cmd)
         if self._gemini_controller:
@@ -30892,8 +30899,9 @@ class WrapperMachine:
                     ),
                 } for profile in self._claude_profiles],
                 default_claude_profile_id=self._claude_profiles.default.id,
-                to=getattr(cmd, "client_id", None),
+                to=getattr(cmd, "client_id", None), owner_id=getattr(cmd, "owner_id", None),
             )
+            self._session_search.remember(event)
             await self.transport.send(event)
             log.info("listed sessions", count=len(sessions), resident=len(resident_ids),
                      client_id=getattr(cmd, "client_id", None))
@@ -32241,8 +32249,9 @@ class WrapperMachine:
                     ),
                 } for profile in self._codex_profiles],
                 default_codex_profile_id=self._codex_profiles.default.id,
-                to=getattr(cmd, "client_id", None),
+                to=getattr(cmd, "client_id", None), owner_id=getattr(cmd, "owner_id", None),
             )
+            self._session_search.remember(event)
             await self.transport.send(event)
             log.info("listed codex sessions", count=len(sessions),
                      client_id=getattr(cmd, "client_id", None))

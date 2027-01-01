@@ -124,9 +124,9 @@ export function WorkDashboardSheet(props: Props) {
   return (
     <>
       <div className="scrim show work-manager-scrim" onClick={onClose} />
-      <div className="work-manager" role="dialog" aria-modal="true" aria-label="Work 工作台">
+      <div className="work-manager" role="dialog" aria-modal="true" aria-label="Chat 工作台">
         <header>
-          <div><span>Work 工作台</span><small>项目资料会在创建工作时复制进私有空间</small></div>
+          <div><span>Chat 工作台</span><small>项目资料会在创建工作时复制进私有空间</small></div>
           <button className="iconbtn" onClick={onClose} aria-label="关闭"><Icon name="close" /></button>
         </header>
         <nav>
@@ -137,7 +137,7 @@ export function WorkDashboardSheet(props: Props) {
           ))}
         </nav>
         <div className="work-manager-body">
-          {!dashboard && <div className="work-empty">正在读取 Work 数据…</div>}
+          {!dashboard && <div className="work-empty">正在读取 Chat 数据…</div>}
           {error && <div className="work-form-error">{error}</div>}
 
           {dashboard && tab === "projects" && <>

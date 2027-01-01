@@ -48,7 +48,7 @@ export function HeaderMenu({
 }: Props) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cardRef = useRef<HTMLElement>(null);
-  const [panel, setPanel] = useState<"menu" | "settings" | null>(null);
+  const [panel, setPanel] = useState<"menu" | "settings" | "search" | null>(null);
   const open = panel === "menu";
   const [changingMode, setChangingMode] = useState(false);
   const [notificationFailed, setNotificationFailed] = useState(false);
@@ -125,8 +125,13 @@ export function HeaderMenu({
       event.preventDefault();
       openSettings();
     };
+    const search = () => setPanel("search");
+    window.addEventListener("cc-search-settings", search);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("cc-search-settings", search);
+      window.removeEventListener("keydown", onKey);
+    };
   }, []);
 
   const selectMode = async (mode: NotificationMode) => {
@@ -257,8 +262,8 @@ export function HeaderMenu({
         </div>,
         document.body,
       )}
-      {panel === "settings" && <Suspense fallback={null}>
-        <SettingsCenter {...settings} engine={engine} currentVersion={currentVersion}
+      {(panel === "settings" || panel === "search") && <Suspense fallback={null}>
+        <SettingsCenter {...settings} initialPage={panel === "search" ? "search" : undefined} engine={engine} currentVersion={currentVersion}
           updateAvailable={updateAvailable} onOpenUpdates={onOpenUpdates}
           hasPins={!!onOpenPins} hasBtw={!!onOpenBtw}
           changingMode={changingMode} notificationFailed={notificationFailed}

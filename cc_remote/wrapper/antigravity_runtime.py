@@ -29,6 +29,7 @@ from cc_remote.protocol import (
     TurnBinding, TurnDetail, TurnNavigation, TurnSteered, TurnUsage, UserMsg, antigravity_catalog_error,
 )
 from cc_remote.session_messages import reference
+from cc_remote.wrapper.session_search import remember_catalog
 from cc_remote.wrapper.antigravity_client import (
     AcpClient, AcpError, AntigravityLaunch, antigravity_opted_out, is_full_conversation_id, parse_trusted_workspaces,
 )
@@ -904,9 +905,11 @@ class AntigravityRuntime:
     async def handle_list_sessions(self, cmd):
         errors = {}
         sessions = await self.list_sessions(errors=errors)
-        return await self.send(SessionList(
+        event = SessionList(
             engine=_ENGINE, sessions=sessions, request_id=cmd.cmd_id, to=cmd.client_id,
-            antigravity_profiles=self.profile_info(errors)))
+            owner_id=getattr(cmd, "owner_id", None), antigravity_profiles=self.profile_info(errors))
+        remember_catalog(self.machine, event)
+        return await self.send(event)
 
     async def handle_switch_session(self, cmd):
         ctx = await self.context(cmd.session_id)

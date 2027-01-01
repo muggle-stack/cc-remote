@@ -69,11 +69,13 @@ def _request_input(row: dict) -> int | None:
     return None
 
 
-def _native_steps(lines):
+def _native_steps(lines, check=None):
     """Look ahead just one step. Never pass through a checkpoint's private text."""
     pending = None
     position = 0
     for raw in lines:
+        if check:
+            check()
         try:
             row = json.loads(raw)
         except (ValueError, RecursionError):
@@ -159,11 +161,23 @@ def _open_transcript(home: Path, native_id: str):
         yield stream, info
 
 
-def _transcript_tail(stream, size: int, limit: int) -> tuple[int, bytes]:
+def _transcript_tail(stream, size: int, limit: int, check=None) -> tuple[int, bytes]:
     offset = max(0, size - limit)
     stream.seek(max(0, offset - 1))
     at_boundary = not offset or stream.read(1) == b"\n"
-    body = stream.read(min(size, limit))
+    if check:
+        chunks = []
+        remaining = min(size, limit)
+        while remaining:
+            check()
+            chunk = stream.read(min(remaining, 512 * 1024))
+            if not chunk:
+                raise OSError("short Gemini transcript")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        body = b"".join(chunks)
+    else:
+        body = stream.read(min(size, limit))
     if not at_boundary:
         prefix, newline, body = body.partition(b"\n")
         offset += len(prefix) + len(newline)
@@ -199,7 +213,7 @@ def _source(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def read_native_history(home: Path, native_id: str, cached: NativeHistory | None) -> NativeHistory | None:
+def read_native_history(home: Path, native_id: str, cached: NativeHistory | None, *, check=None) -> NativeHistory | None:
     """Project one saved conversation without a workspace, ACP, or an agent."""
     empty = False
     source = None
@@ -222,10 +236,10 @@ def read_native_history(home: Path, native_id: str, cached: NativeHistory | None
                 source = _source(info)
                 if cached and cached.source == source:
                     return cached
-                offset, body = _transcript_tail(stream, info.st_size, _MAX_TRANSCRIPT_BYTES)
+                offset, body = _transcript_tail(stream, info.st_size, _MAX_TRANSCRIPT_BYTES, check)
                 if _source(os.fstat(stream.fileno())) != source:
                     return None
-            transcript = _project_history(native_id, offset, body)
+            transcript = _project_history(native_id, offset, body, check)
         except FileNotFoundError:
             if not empty:
                 return None
@@ -238,7 +252,7 @@ def read_native_history(home: Path, native_id: str, cached: NativeHistory | None
     return NativeHistory(source, revision, transcript)
 
 
-def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTranscript:
+def _project_history(native_id: str, offset: int, body: bytes, check=None) -> AntigravityTranscript:
     transcript = AntigravityTranscript(native_id)
     stream = BytesIO(body)
     answered_at = None
@@ -250,7 +264,7 @@ def _project_history(native_id: str, offset: int, body: bytes) -> AntigravityTra
         if turn and answered_at is not None:
             transcript.groups[turn][-1]["ts"] = answered_at
 
-    for end, _, row in _native_steps(stream):
+    for end, _, row in _native_steps(stream, check):
         previous_tool, pending_tool = pending_tool, None
         if isinstance(row, _Checkpoint):
             if turn := transcript.turn_id:

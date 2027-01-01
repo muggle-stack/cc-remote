@@ -1369,6 +1369,7 @@ def _history_boundary_records(
             max_scan_bytes=max_scan_bytes,
             end_offset=end_offset,
             with_previous=True,
+            capture=capture,
         ):
             cursor = _history_user_cursor(path, offset, line, previous_line=previous)
             if cursor is not None:
@@ -4698,6 +4699,7 @@ def codex_translate_history(
     client_message_ids: dict[str, str] | None = None,
     segment_client_message_ids: dict[tuple[str, int], str] | None = None,
     agent_sink=None,
+    check=None,
 ) -> tuple[list, str | None]:
     """Translate a Codex rollout .jsonl into wire events (same vocabulary as the
     live stream) + the model used. Codex analog of stream.translate_history.
@@ -5199,6 +5201,8 @@ def codex_translate_history(
         if start_offset > 0:
             f.seek(start_offset)
         for line_no, line in _bounded_jsonl_records(f, end_offset=end_offset):
+            if check:
+                check()
             try:
                 d = json.loads(line)
             except Exception:

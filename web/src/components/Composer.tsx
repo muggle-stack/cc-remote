@@ -1236,7 +1236,7 @@ export function Composer(p: Props) {
                   )}
                   {p.engine === "claude" && autoCompactOpen && (
                     <div className="ctx-pop work-ctx-pop auto-compact-pop"
-                      role="dialog" aria-label="Work 自动压缩">
+                      role="dialog" aria-label="Chat 自动压缩">
                       {autoCompactControl}
                     </div>
                   )}

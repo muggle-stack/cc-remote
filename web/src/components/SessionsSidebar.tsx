@@ -1,5 +1,5 @@
 import { ENGINE_LABELS, isCodeOnlyEngine } from "../protocol";
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useImperativeHandle, type Ref, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent } from "react";
 import type { AntigravityProfileInfo, ClaudeProfileInfo, CodexProfileInfo, Engine, SessionInfo, Space, State } from "../protocol";
 import type { CompletionBadgeKind } from "../completion-badges";
 import type { SessionLayout } from "../appearance";
@@ -7,8 +7,10 @@ import type { DshApiClient, DshRead } from "../dsh-api";
 import type { Turn } from "../domain/conversation";
 import { useDshActivity } from "../use-dsh-activity";
 const DshRecovery = lazy(() => import("./DshRecovery"));
-const DshSearch = lazy(() => import("./DshSearch"));
-import { Icon, EngineIcon } from "../icons";
+import type { Bookmark, SearchRead, SearchTarget } from "../use-session-search";
+import { SearchToolbar } from "./SearchControls";
+const SessionSearch = lazy(() => import("./SessionSearch"));
+import { Icon } from "../icons";
 const NO_ACCOUNT_PROFILES: never[] = [];
 import {
   compareSessionsByActivity,
@@ -38,9 +40,11 @@ const TimedTaskIndicator = lazy(() => import("./TimedTaskIndicator").then(module
 interface Props {
   maintenance?: boolean;
   readDsh?: DshRead;
+  readSearch?: SearchRead;
   dshApi?: DshApiClient;
   dshTurns?: Turn[];
-  onDshSearch?: (sid: string, query: string, match?: string) => void;
+  onDshSearch?: (sid: string, term: string, query: string, match?: string) => boolean;
+  selectRef?: Ref<(session: SessionInfo, target?: SearchTarget) => boolean>;
   open: boolean;
   engine: Engine;
   space: Space;
@@ -61,7 +65,7 @@ interface Props {
   runningSideChats?: ReadonlySet<string>;
   completionBadges?: Record<string, CompletionBadgeKind>;
   activeSessionId: string | null;
-  onSelect: (id: string) => void | boolean;
+  onSelect: (id: string, target?: SearchTarget) => void | boolean;
   onNew: (profileId?: string) => void;
   onNewInDir: (cwd: string, profileId?: string) => void;
   onDirectoryAction?: (cwd: string, action: "archive" | "delete", profileId?: string) => void;
@@ -165,7 +169,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
   </>;
 }
 
-export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, dshApi, dshTurns, onDshSearch,
+export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, readSearch, dshApi, dshTurns, onDshSearch, selectRef,
   profileScopeKey, machineId, antigravityProfiles = NO_ACCOUNT_PROFILES, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates, backgroundCounts, runningSideChats,
@@ -175,7 +179,9 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
   const comfortable = sessionLayout === "comfortable";
   const manualUnread = useManualUnread();
   const activity = useDshActivity(dshApi, profileScopeKey, sessions, activeSessionId, dshTurns);
-  const [q, setQ] = useState("");
+  const [search, setSearch] = useState<{ scope: string; prior?: Bookmark } | null>(null);
+  const bookmark = useRef<Bookmark | undefined>(undefined);
+  const bookmarkTimer = useRef<number | undefined>(undefined);
   const [menuCardId, setMenuCardId] = useState<string | null>(null);
   const menuAnchor = useRef<HTMLButtonElement>(null);
   const directoryAnchor = useRef<HTMLButtonElement>(null);
@@ -220,20 +226,38 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
       defaultAccountProfileId,
       accountOf(session), engine === "antigravity",
     ), [accountProfiles, defaultAccountProfileId, accountOf, engine]);
-  const filter = q.toLowerCase();
-  const filtered = useMemo(() => sessions.filter((s) => (
-    (!showProfileManagement
-      || profileFilter === "all"
-      || accountOf(s) === profileFilter)
-    && (!filter
-      || (s.summary || "").toLowerCase().includes(filter)
-      || (s.first_prompt || "").toLowerCase().includes(filter)
-      || (s.cwd || "").toLowerCase().includes(filter)
-      || (s.claude_profile_label || "").toLowerCase().includes(filter)
-      || (s.codex_profile_label || "").toLowerCase().includes(filter)
-      || (profilePresentationFor(s)?.fullLabel ?? "").toLowerCase().includes(filter)
-      || (s.native_session_id || s.session_id).toLowerCase().includes(filter))
-  )), [sessions, showProfileManagement, accountOf, profileFilter, filter, profilePresentationFor]);
+  const searchScope = JSON.stringify([machineId, profileScopeKey, engine, space, profileFilter]);
+  const filtered = useMemo(() => sessions.filter(s =>
+    !showProfileManagement || profileFilter === "all" || accountOf(s) === profileFilter
+  ), [sessions, showProfileManagement, accountOf, profileFilter]);
+  const accountName = useCallback((s: SessionInfo) =>
+    profilePresentationFor(s)?.fullLabel ?? s.claude_profile_label ?? s.codex_profile_label
+      ?? accountOf(s) ?? "default", [accountOf, profilePresentationFor]);
+  useEffect(() => {
+    bookmark.current = undefined;
+    setSearch(null);
+    const show = (event: Event) => setSearch({ scope: searchScope,
+      prior: event.type === "cc-return-search" ? bookmark.current : undefined });
+    const key = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "f" || !(event.ctrlKey || event.metaKey) || event.altKey
+          || event.shiftKey || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const input = document.querySelector<HTMLInputElement>("#searchWindow #q");
+      if (!input && [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')]
+          .some(el => !el.closest("[inert]") && el.getClientRects().length)) return;
+      event.preventDefault();
+      if (input) { input.focus(); input.select(); }
+      else if (!event.repeat) show(event);
+    };
+    window.addEventListener("keydown", key);
+    window.addEventListener("cc-open-search", show);
+    window.addEventListener("cc-return-search", show);
+    return () => {
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("cc-open-search", show);
+      window.clearTimeout(bookmarkTimer.current);
+      window.removeEventListener("cc-return-search", show);
+    };
+  }, [searchScope]);
   const archived = filtered.filter((s) => s.tag === "archived");
   const active = filtered.filter((s) => s.tag !== "archived");
   const pinned = active.filter((s) => s.pinned).sort(compareSessionsByActivity);
@@ -359,11 +383,15 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     if (dx > 10 || dy > 10) cancelPress();
   };
 
-  const selectSession = (session: SessionInfo) => {
-    if (onSelect(session.session_id) !== false && machineId) {
+  const selectSession = (session: SessionInfo, target?: SearchTarget) => {
+    if (onSelect(session.session_id, target) === false) return false;
+    if (machineId) {
       manualUnread.update({ machineId, engine: session.engine ?? engine, space: session.space ?? space }, session.session_id, false);
     }
+    return true;
   };
+
+  useImperativeHandle(selectRef, () => selectSession);
 
   const renderCard = (s: SessionInfo) => {
     const isActive = s.session_id === activeSessionId;
@@ -561,8 +589,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
   };
 
   const renderGroup = (key: string, items: SessionInfo[], label?: string) => {
-    // While searching, expand every group so matches in collapsed/archived groups are visible.
-    const isCollapsed = filter ? false : collapsed[key];
+    const isCollapsed = collapsed[key];
     const title = label || (space === "work"
       ? ({ today: "今天", yesterday: "昨天", week: "最近 7 天", older: "更早" }[key] ?? "更早")
       : basename(key));
@@ -571,7 +598,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     const showDirectoryPath = isCodeDirectoryGroup && !!key;
     const directoryExpanded = !!expandedDirectories[key];
     const visibleItems = isCodeDirectoryGroup
-      ? visibleDirectorySessions(items, directoryExpanded, !!filter)
+      ? visibleDirectorySessions(items, directoryExpanded, false)
       : items;
     const hiddenCount = items.length - visibleItems.length;
     return (
@@ -617,7 +644,7 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
         </div>
         {!isCollapsed && <div className="sgroup-items">
           {visibleItems.map(renderCard)}
-          {isCodeDirectoryGroup && !filter && items.length > 5 && (
+          {isCodeDirectoryGroup && items.length > 5 && (
             <button className="sgroup-more" onClick={(event) => {
               event.stopPropagation();
               setExpandedDirectories((current) => ({
@@ -640,27 +667,9 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
         <div className="s-fade" aria-hidden="true" />
         {/* Keep the contents stable while the shell animates both surfaces. */}
         <div className="s-inner">
-          <div className="s-head">
-            <button type="button" className="brand" onClick={onClose} aria-label="cc-remote，收起会话列表">
-              <span className="brand-mark"><EngineIcon engine={engine} size={20} /></span>
-              <span className="name"><b>cc</b><span>·remote</span></span>
-            </button>
-            <button className="iconbtn" onClick={onClose} aria-label="收起"><Icon name="chevrons-left" /></button>
-          </div>
-          <div className="space-switch" role="tablist" aria-label="切换工作空间">
-            <button role="tab" aria-selected={space === "work"}
-              className={space === "work" ? "active" : ""}
-              onClick={() => onSpaceChange("work")} disabled={isCodeOnlyEngine(engine)}
-              title={isCodeOnlyEngine(engine) ? `${ENGINE_LABELS[engine]} 支持 Code` : undefined}>
-              <Icon name="work" size={17} />Work
-              {isCodeOnlyEngine(engine) && <span className="space-lock" aria-hidden="true"><Icon name="lock" size={13} /></span>}
-            </button>
-            <button role="tab" aria-selected={space === "code"}
-              className={space === "code" ? "active" : ""}
-              onClick={() => onSpaceChange("code")}>
-              <Icon name="code" size={18} />Code
-            </button>
-          </div>
+          <SearchToolbar onClose={onClose} space={space} onSpaceChange={onSpaceChange}
+            open={open && !search} disabled={isCodeOnlyEngine(engine)}
+            onSearch={() => { closeMenu(); setSearch({ scope: searchScope }); }} />
           {showProfileManagement && (
             <div className="codex-profile-filter" role="group"
               aria-label={`筛选 ${ENGINE_LABELS[engine]} 账号`}>
@@ -685,26 +694,19 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
               ))}
             </div>
           )}
-          <div className="search">
-            <Icon name="search" size={17} />
-            <input value={q} onChange={(e) => setQ(e.target.value)}
-              placeholder={space === "work" ? "搜索工作…" : "搜索会话、路径…"}
-              aria-label={space === "work" ? "搜索工作" : "搜索会话"} />
-          </div>
           <div className="s-lists">
             <div className="s-scroll" onClick={closeMenu} onScrollCapture={cancelPress}>
               {!!activity.current?.recovery.length && <Suspense fallback={null}>
                 <DshRecovery key={profileScopeKey + activity.current.generation} activity={activity} sessions={sessions} />
               </Suspense>}
               {activity.error && <p role="alert" className="s-group">{activity.error}</p>}
-              {engine === "dsh" && q.trim() && readDsh && onDshSearch && (activeSessionId || sessions.length > 0) && <Suspense fallback={null}><DshSearch key={profileScopeKey} query={q} sid={activeSessionId ?? sessions[0].session_id} read={readDsh} onSelect={onDshSearch} /></Suspense>}
               {filtered.length === 0 && <div className="s-group">{sessions.length === 0 ? "暂无会话" : "无匹配"}</div>}
               {pinned.length > 0 && renderGroup("__pinned__", pinned, "置顶")}
               {groupKeys.map((k) => renderGroup(k, groups[k]))}
               {archived.length > 0 && renderGroup("archived", archived, engine === "antigravity" ? "已隐藏" : "已归档")}
               <div className={"s-lift-scrim" + (lifting ? " show" : "")} onClick={closeMenu} />
             </div>
-            <RecentSessions sidebarOpen={open} scopeKey={JSON.stringify([profileScopeKey, profileFilter, filter])}
+            <RecentSessions sidebarOpen={open} scopeKey={JSON.stringify([profileScopeKey, profileFilter])}
               sessions={filtered} activeSessionId={activeSessionId} onSelect={selectSession} />
           </div>
           <div className="s-foot">
@@ -712,11 +714,28 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
               engine === "antigravity" && profileFilter !== "all" ? profileFilter : newWorkProfileForSidebarFilter(
                 engine, space, profileFilter,
               ),
-            )}><Icon name="plus" size={19} />{space === "work" ? "新工作" : "新会话"}</button>
+            )}><Icon name="plus" size={19} />{space === "work" ? "新对话" : "新会话"}</button>
           </div>
         </div>
         {open && <PanelResizer side="sidebar" ariaLabel="调整会话栏宽度" />}
       </aside>
+      {search?.scope === searchScope && <Suspense fallback={null}>
+        <SessionSearch engine={engine} space={space} machineId={machineId ?? "default"}
+          prior={search.prior} sessions={filtered} account={accountName} title={sessionTitle}
+          readSearch={readSearch} readDsh={readDsh} dshSid={activeSessionId ?? sessions[0]?.session_id}
+          onSelect={selectSession} onDshSearch={onDshSearch}
+          close={next => {
+            if (next) {
+              window.clearTimeout(bookmarkTimer.current);
+              bookmark.current = next;
+              // The back link keeps a single short-lived result, never persisted.
+              bookmarkTimer.current = window.setTimeout(() => {
+                if (bookmark.current === next) bookmark.current = { ...next, snapshot: undefined };
+              }, 60_000);
+            }
+            setSearch(null);
+          }} />
+      </Suspense>}
     </>
   );
 }

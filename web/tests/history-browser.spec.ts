@@ -959,13 +959,200 @@ async function mockRightPanelRelay(
     disconnect: (code: number) => closeSocket(code) };
 }
 
+test("harness search limits text reads to the active surface, cancels stale requests and returns to the hit", async ({ page, isMobile }, info) => {
+  if (!isMobile) await page.setViewportSize({ width: 1360, height: 900 });
+  const relay = await mockRightPanelRelay(page, {
+    engine: "codex", secondParent: true, retained: false,
+    seedTurns: [{ id: "found", prompt: "录音后如何处理？", done: true, detailEventCount: 0, detailLoaded: true,
+      blocks: [{ kind: "text", channel: "final", message_id: "answer", text: "保留语音草稿，可以继续编辑。", done: true }] }],
+  });
+  const calls = () => relay.commands.filter(msg => msg.type === "search_sessions");
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.getByRole("dialog", { name: "搜索会话与消息" });
+  const input = modal.getByRole("textbox", { name: "关键词" });
+  await expect(input).toBeFocused();
+  await expect(modal).toHaveAttribute("data-style", "split");
+  await modal.locator("[data-tab=name]").click();
+  await input.fill("/tmp/other");
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await expect(modal.locator(".result")).toContainText("Second parent");
+  await page.waitForTimeout(380);
+  expect(calls()).toHaveLength(0);
+  await input.fill("旧搜索");
+  await modal.locator("[data-tab=text]").click();
+  await expect.poll(() => calls().length).toBe(1);
+  await input.fill("语音");
+  await expect.poll(() => calls().length).toBe(3);
+  const [previous, cancel, request] = calls();
+  expect(cancel).toMatchObject({ request_id: previous.request_id, query: "", session_ids: [] });
+  expect(request).toMatchObject({ query: "语音", session_ids: ["layout-parent", "layout-other"],
+    engine: "codex", space: "code", include_archived: false });
+  expect(request.cmd_id).toBeUndefined();
+  const hit = { turn_id: "found", question: "录音后如何处理？", answer: "保留语音草稿，可以继续编辑。" };
+  const base = { type: "session_search_result" as const, request_id: String(request.request_id),
+    engine: "codex" as const, space: "code" as const, scanned: 2, incomplete: 0 };
+  relay.emit({ ...base, status: "match", session_id: "layout-parent",
+    request_id: String(previous.request_id), hits: [{ ...hit, answer: "过期结果" }] });
+  relay.emit({ ...base, status: "match", session_id: "layout-other", hits: [hit] });
+  relay.emit({ ...base, status: "complete", hits: [] });
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await expect(modal.locator(".result")).toContainText("Second parent");
+  await expect(modal.locator(".result mark")).toHaveText("语音");
+  await expect(modal).not.toContainText("过期结果");
+  await page.screenshot({ path: info.outputPath("search.png") });
+  await modal.locator(".result").click();
+  await expect(modal.locator(".previewbody")).toContainText("保留语音草稿");
+  await page.screenshot({ path: info.outputPath("search-detail.png") });
+  if (isMobile) {
+    await modal.locator("#peekBack").click();
+    await modal.locator(".result").click();
+  }
+  await modal.locator("[data-enter]").click();
+  await expect(modal).toHaveCount(0);
+  await expect(page.locator("#location")).toContainText("语音");
+  await expect(page.locator("#location")).not.toContainText("定位中");
+  await expect.poll(() => relay.commands.some(c => c.type === "switch_session" && c.session_id === "layout-other")).toBe(true);
+  await page.locator("#location button").first().click();
+  await expect(input).toHaveValue("语音");
+  await input.press("Escape");
+  await expect(modal).toHaveCount(0);
+});
+
+test("harness search keeps Gemini results retryable on disconnect and explains legacy services", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "antigravity", parentSid: "agy@parent", retained: false,
+    seedTurns: [{ id: "seed", prompt: "第一问", done: true, blocks: [] }],
+  });
+  const searches = () => relay.commands.filter(cmd => cmd.type === "search_sessions" && cmd.query);
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("查找资料");
+  await expect.poll(() => searches().length).toBe(1);
+  const base = { type: "session_search_result" as const, engine: "antigravity" as const, space: "code" as const,
+    hits: [], scanned: 0, incomplete: 0 };
+  relay.emit({ ...base, request_id: String(searches()[0].request_id), status: "busy" });
+  await expect(modal).toContainText("设备繁忙");
+  await modal.getByRole("button", { name: "重试", exact: true }).click();
+  await expect.poll(() => searches().length).toBe(2);
+  expect(searches()[1].session_ids).toEqual(["agy@parent"]);
+  relay.emit({ ...base, request_id: String(searches()[1].request_id), status: "unsupported" });
+  await expect(modal).toContainText("Gemini 服务版本过旧");
+  await expect(modal).not.toContainText("未完整显示");
+  await expect(modal.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
+});
+
+test("harness search refreshes a stale catalog without silently widening the search", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { engine: "codex", retained: false,
+    seedTurns: [{ id: "seed", prompt: "原来的内容", done: true, blocks: [] }],
+  });
+  const searches = () => relay.commands.filter(cmd => cmd.type === "search_sessions" && cmd.query);
+  const lists = () => relay.commands.filter(cmd => cmd.type === "list_sessions" && cmd.engine === "codex");
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("目录刚变化");
+  await expect.poll(() => searches().length).toBe(1);
+  const count = lists().length;
+  relay.emit({ type: "session_search_result", engine: "codex", space: "code",
+    request_id: String(searches()[0].request_id), status: "complete", hits: [],
+    scanned: 1, incomplete: 1, catalog_stale: true });
+  await expect(modal).toContainText("会话列表已变化");
+  await expect(modal).not.toContainText("未完整显示");
+  await expect.poll(() => lists().length).toBe(count + 1);
+  expect(searches()).toHaveLength(1);
+  await modal.getByRole("button", { name: "重试", exact: true }).click();
+  await expect.poll(() => searches().length).toBe(2);
+  expect(searches()[1].session_ids).toEqual(searches()[0].session_ids);
+});
+
+test("harness search reads another batch only on request and resets the cursor after name-only mode", async ({ page }) => {
+  const ids = Array.from({ length: 27 }, (_, i) => i ? "chat-" + i : "layout-parent");
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false,
+    seedTurns: [{ id: "seed", prompt: "原来的内容", done: true, blocks: [] }],
+    listReply: command => command.space === "code" && command.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code", request_id: String(command.cmd_id),
+      sessions: ids.map((session_id, i) => ({ session_id, engine: "claude", space: "code", summary: "会话 " + i,
+        state: "idle", last_modified: String(100 - i), ...(i === 26 ? { tag: "archived" as const } : {}) })),
+    } : undefined,
+  });
+  const calls = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  const reply = (i: number) => ({ type: "session_search_result" as const, request_id: String(calls()[i].request_id),
+    engine: "claude" as const, space: "code" as const, hits: [], scanned: 0, incomplete: 0 });
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("附件");
+  await expect.poll(() => calls().length).toBe(1);
+  expect(calls()[0].session_ids).toEqual(ids.slice(0, 24));
+  relay.emit({ ...reply(0), status: "busy", scanned: 18, incomplete: 1 });
+  await expect(modal).toContainText("设备繁忙，已查 18 个会话");
+  await expect(modal).toContainText("1 个会话未完整显示");
+  await expect(modal.getByText("继续搜索")).toBeVisible();
+  expect(calls()).toHaveLength(1);
+  await modal.getByText("继续搜索").click();
+  await expect.poll(() => calls().length).toBe(2);
+  expect(calls()[1].session_ids).toEqual(ids.slice(18, 26));
+  relay.emit({ ...reply(1), status: "match", session_id: ids[25],
+    hits: [{ turn_id: "prior", question: "过期附件", answer: "旧记录" }] });
+  relay.emit({ ...reply(1), status: "match", session_id: ids[24],
+    hits: [{ turn_id: "other", question: "另一份附件", answer: "同时保留" }] });
+  relay.emit({ ...reply(1), status: "complete", scanned: 8 });
+  await expect(modal.locator(".result")).toHaveCount(2);
+  await modal.locator("#q").press("Enter");
+  await page.locator("#location").getByText("搜索结果").click();
+  await expect(modal.locator(".result")).toHaveCount(2);
+  await expect(modal).toContainText("另一份附件");
+  expect(calls()).toHaveLength(2);
+  await modal.locator("[data-tab=name]").click();
+  await modal.locator("[data-tab=all]").click();
+  await expect.poll(() => calls().length).toBe(3);
+  expect(calls()[2].session_ids).toEqual(ids.slice(0, 24));
+  relay.emit({ ...reply(2), status: "unsupported" });
+  await expect(modal).toContainText("当前设备需升级");
+  await expect(modal.locator(".result")).toHaveCount(0);
+});
+
+test("harness search opens from the sidebar and stores the chosen default in settings", async ({ page, isMobile }, info) => {
+  if (!isMobile) await page.setViewportSize({ width: 1360, height: 900 });
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false });
+  await page.goto("/");
+  await expect(page.locator(".composer textarea")).toBeVisible();
+  if (!await page.locator("#find").isVisible()) await page.locator(".surface-head-title").click();
+  await expect(page.locator(".sessions .brand")).toHaveCount(0);
+  if (isMobile) await page.locator("#spaceButton").tap();
+  else await page.locator("#spaceButton").hover();
+  await expect(page.getByRole("menuitemradio", { name: /Chat/ })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("spaces.png") });
+  await page.locator("#find").click();
+  await page.locator("[data-open-settings]").click();
+  await expect(page.getByText("搜索窗口样式", { exact: true })).toBeVisible();
+  await page.locator("[data-kind=compact]").click();
+  await page.screenshot({ path: info.outputPath("settings.png") });
+  await page.locator("#defaultStyle").click();
+  await expect(page.locator("#searchWindow")).toHaveAttribute("data-style", "compact");
+  await expect(page.locator("#q")).toBeFocused();
+  await page.screenshot({ path: info.outputPath("compact.png") });
+  await page.locator("#results .result").first().click();
+  await expect(page.locator("#searchWindow")).toHaveCount(0);
+  await page.keyboard.press("Meta+f");
+  await expect(page.locator("#searchWindow")).toHaveAttribute("data-style", "compact");
+  expect(relay.commands.some(c => c.type === "search_sessions")).toBe(false);
+});
+
 async function mockTurnNavigationRelay(
   page: import("@playwright/test").Page,
-  { archive = true, count = 84, head = "normal", holdOlder = false, work = false,
+  { archive = true, count = 84, head = "normal", holdOlder = false, work = false, holdIndex = false,
     engine = "codex" }: {
     archive?: boolean; count?: number; head?: "normal" | "tall" | "short" | "scrollable"; holdOlder?: boolean;
     engine?: "codex" | "claude" | "dsh" | "antigravity";
     work?: boolean;
+    holdIndex?: boolean;
   } = {},
 ) {
   const sid = "layout-parent";
@@ -978,7 +1165,7 @@ async function mockTurnNavigationRelay(
       message_id: `nav-answer-${index + 1}`,
       text: head === "short" ? "短回复"
         : `答复 ${index + 1}。\n\n${"阅读历史时，正文应保留当前位置。".repeat(index >= count - 4 ? headRepeats : 11)}` },
-    ...(index === 0 && head !== "short" ? [{
+    ...(index === 0 && head !== "short" && !holdIndex ? [{
       kind: "text" as const, channel: "final" as const, done: true, delivery: "async" as const,
       message_id: "nav-old-question", text: "历史上的未答问题",
       questions: [{ title: "历史上的未答问题" }],
@@ -992,6 +1179,7 @@ async function mockTurnNavigationRelay(
       events: [], before, turns: turns.slice(start, end), oldest_id: turns[start].id, has_more: start > 0 };
   }
   let pendingArchive: PanelRelayEvent[] = [];
+  const pendingIndex: PanelRelayEvent[] = [];
   if (work) await page.addInitScript(() => localStorage.setItem("cc_remote_space", "work"));
   const relay = await mockRightPanelRelay(page, { retained: false, engine,
     devices: [{ machine_id: "layout-machine", label: "Layout", online: true, history_archive: archive }],
@@ -1012,10 +1200,22 @@ async function mockTurnNavigationRelay(
         ];
         return [{ ...envelope, status: "archive", archive_turns: turns.slice(0, 40), archive_wait: true }];
       }
+      if (holdIndex) {
+        if (command.limit) return [{ ...envelope, status: "history", history: reply(String(command.before), Number(command.limit)) }];
+        for (let j = count - 4; j > 0; j -= 12) {
+          pendingIndex.push({ ...envelope, status: "page", page: { before: turns[j].id, limit: 12,
+            entries: turns.slice(Math.max(0, j - 12), j).map(t => ({ id: t.id, question: t.prompt, answer: "答复" })) } });
+        }
+        pendingIndex.push({ ...envelope, status: "complete" });
+        return [];
+      }
       return [{ ...envelope, status: "unsupported" }];
     },
   });
   return {
+    deliverIndex: () => { pendingIndex.splice(0).forEach(relay.emit); },
+    searchRelay: relay,
+    reply,
     indexRequests: () => relay.commands.filter(command => command.type === "get_turn_navigation"
       && !command.limit && command.archive_ack == null),
     archiveAcks: () => relay.commands.flatMap(command =>
@@ -1043,6 +1243,125 @@ async function mockTurnNavigationRelay(
     },
   };
 }
+
+test("harness search locates a turn outside the latest history page without enabling the navigation rail", async ({ page }) => {
+  const { searchRelay } = await mockTurnNavigationRelay(page, { archive: false, count: 28 });
+  await page.goto("/");
+  await expect(page.locator('.chat-viewport [data-turn-id="nav-28"]')).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("定位问题 3");
+  const request = () => searchRelay.commands.find(c => c.type === "search_sessions");
+  await expect.poll(request).toBeTruthy();
+  const base = { type: "session_search_result" as const, engine: "codex" as const, space: "code" as const,
+    request_id: String(request()!.request_id), scanned: 1, incomplete: 0 };
+  searchRelay.emit({ ...base, status: "match", session_id: "layout-parent",
+    hits: [{ turn_id: "nav-3", question: "定位问题 3", answer: "答复 3" }] });
+  searchRelay.emit({ ...base, status: "complete", hits: [] });
+  await expect(modal.locator(".result mark")).toHaveText("定位问题 3");
+  await modal.locator("#q").press("Enter");
+  await expect(page.locator('.chat-viewport [data-turn-id="nav-3"]')).toBeInViewport();
+  await expect(page.locator("#location")).not.toContainText("未能定位");
+});
+
+async function openHistoryHit(page: Page, nav: Awaited<ReturnType<typeof mockTurnNavigationRelay>>, n: number) {
+  const relay = nav.searchRelay;
+  const start = relay.commands.length;
+  await page.keyboard.press("Control+f");
+  const field = page.locator("#searchWindow #q");
+  const query = "定位问题 " + n;
+  await field.fill(query);
+  const request = () => relay.commands.slice(start).find(c => c.type === "search_sessions" && c.query);
+  await expect.poll(request).toBeTruthy();
+  const base = { type: "session_search_result" as const, engine: "codex" as const, space: "code" as const,
+    request_id: String(request()!.request_id), scanned: 1, incomplete: 0 };
+  relay.emit({ ...base, status: "match", session_id: "layout-parent",
+    hits: [{ turn_id: "nav-" + n, question: query, answer: "答复" }] });
+  relay.emit({ ...base, status: "complete", hits: [] });
+  await expect(page.locator("#results mark")).toHaveText(query);
+  await field.press("Enter");
+}
+
+test("harness search waits for the index before paging and can return from an older page", async ({ page }) => {
+  // Disable speculative warming so an older request here can only come
+  // from the search fallback racing its own index read.
+  await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
+  const nav = await mockTurnNavigationRelay(page, { archive: false, count: 64, holdOlder: true, holdIndex: true });
+  await page.goto("/");
+  const row = (n: number) => page.locator(`.chat-viewport [data-turn-id="nav-${n}"]`);
+  await expect(row(64)).toBeInViewport();
+  await openHistoryHit(page, nav, 3);
+  await expect.poll(nav.indexRequests).toHaveLength(1);
+  await expect(page.locator("#location")).toContainText("定位中");
+  expect(nav.olderRequests()).toEqual([]);
+  nav.deliverIndex();
+  await expect(row(3)).toBeInViewport();
+  await expect(page.locator("#location")).not.toContainText("定位中");
+  await openHistoryHit(page, nav, 64);
+  await expect(row(64)).toBeInViewport();
+  await expect(page.locator("#location")).not.toContainText("未能定位");
+});
+
+test("harness search accepts fast history replies and reopens a middle page without an index", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
+  const nav = await mockTurnNavigationRelay(page, { archive: false, count: 64, head: "short", holdOlder: true });
+  await page.goto("/");
+  const row = (n: number) => page.locator(`.chat-viewport [data-turn-id="nav-${n}"]`);
+  await expect(row(64)).toBeInViewport();
+  // Deliver each page at the next microtask, before React necessarily commits
+  // the opening browse view. Keep requests on the wire to verify the cursors.
+  const cursors = ["nav-61", "nav-49", "nav-37", "nav-25", "nav-13"];
+  await page.evaluate(pages => {
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function(data) {
+      send.call(this, data);
+      if (typeof data !== "string") return;
+      const command = JSON.parse(data);
+      const reply = command.type === "get_history" && command.before && pages[command.before];
+      if (reply) queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data: reply })));
+    };
+  }, Object.fromEntries(cursors.map(before => [before, JSON.stringify({ v: PROTOCOL_VERSION, ts: 1, ...nav.reply(before) })])));
+  await openHistoryHit(page, nav, 3);
+  await expect(row(3)).toBeInViewport();
+  await expect(page.locator("#location [role=status]")).toHaveCount(0);
+  expect(nav.olderRequests()).toEqual(cursors);
+
+  await openHistoryHit(page, nav, 32);
+  await expect(row(32)).toBeInViewport();
+  await expect(page.locator("#location [role=status]")).toHaveCount(0);
+  expect(nav.olderRequests().slice(cursors.length)).toEqual(cursors.slice(0, 3));
+});
+
+test("harness search highlights decomposed paths and original message offsets", async ({ page }) => {
+  const original = "Cafe\u0301İ";
+  const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false,
+    seedTurns: [{ id: "seed", prompt: "原来的内容", done: true, blocks: [
+      { kind: "text", channel: "final", message_id: "m", text: "开头 " + original, done: true },
+    ] }],
+    listReply: c => c.space === "code" && c.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code", request_id: String(c.cmd_id),
+      sessions: [{ session_id: "layout-parent", engine: "claude", space: "code", summary: "目录",
+        cwd: "/tmp/" + original, state: "idle", last_modified: "200" }],
+    } : undefined,
+  });
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  await page.locator("#q").fill("Caféİ");
+  await expect(page.locator("#results mark")).toHaveText("Caféİ");
+  const request = () => relay.commands.find(c => c.type === "search_sessions" && c.query);
+  await expect.poll(request).toBeTruthy();
+  const base = { type: "session_search_result" as const, engine: "claude" as const, space: "code" as const,
+    request_id: String(request()!.request_id), scanned: 1, incomplete: 0 };
+  relay.emit({ ...base, status: "match", session_id: "layout-parent",
+    hits: [{ turn_id: "seed", question: "原来的内容", answer: original }] });
+  relay.emit({ ...base, status: "complete", hits: [] });
+  await expect(page.locator("#results")).toContainText("Caféİ");
+  await page.locator("#q").press("Enter");
+  if (await page.evaluate(() => !!CSS.highlights)) {
+    await expect.poll(() => page.evaluate(() => Array.from(CSS.highlights.get("resultall") ?? [], String))).toContain(original);
+  }
+});
 
 test("returning to latest keeps an idle archive pinned through late tail measurements", async ({ page, isMobile }) => {
   await page.addInitScript(key => {
@@ -4323,7 +4642,7 @@ test("device return restores the remembered harness, workspace and cached sessio
   await expect(macReply).toBeVisible();
   await expect(root).toHaveAttribute("data-space", "work");
   await deviceButton.click();
-  await expect(deviceRow("Mac")).toContainText("macOS · Work");
+  await expect(deviceRow("Mac")).toContainText("macOS · Chat");
   await expect(deviceRow("VPS").locator(".device-engine-label")).toHaveCount(0);
   await deviceRow("VPS").click();
   await expect(deviceButton).toHaveAttribute("title", /^VPS ·/);
@@ -4337,7 +4656,7 @@ test("device return restores the remembered harness, workspace and cached sessio
   await expect(deviceRow("VPS")).toContainText("Linux · Code");
   await expect(deviceRow("VPS").locator(".device-engine-label")).toContainText("Codex");
   await expect(deviceRow("Mac").locator(".device-engine-label")).toContainText("Claude");
-  await expect(deviceRow("Mac")).toContainText("macOS · Work");
+  await expect(deviceRow("Mac")).toContainText("macOS · Chat");
 
   holdMac = true;
   await page.evaluate(() => {
@@ -4874,7 +5193,10 @@ for (const [engine, space] of [["claude", "code"], ["codex", "code"], ["claude",
     page.on("dialog", async dialog => { nativeDialogs.push(dialog.type()); await dialog.dismiss(); });
     await page.goto("/");
     await page.getByLabel("显示会话侧栏", { exact: true }).click();
-    if (space === "work") await page.getByRole("tab", { name: "Work", exact: true }).click();
+    if (space === "work") {
+      await page.locator("#spaceButton").click();
+      await page.getByRole("menuitemradio", { name: /Chat/ }).click();
+    }
     const card = page.locator(".scard").filter({ hasText: "待删除的测试会话" }).first();
     const noun = space === "work" ? "工作" : "会话";
     const open = async () => {
@@ -26880,6 +27202,9 @@ test("new-chat controls omit Code-directory skills in a new Work session", async
   const skills = page.getByRole("listbox", { name: "Skills" });
   const requests = page.getByTestId("newchat-skill-requests");
   await page.getByTestId("switch-newchat-space").click();
+  await expect(page.locator(".work-newchat .newchat-greet")).toHaveText("开始新对话");
+  await expect(page.locator(".work-private-note")).toContainText("这段对话的私有目录");
+  await expect(page.locator(".work-starters")).toHaveAccessibleName("常用任务");
   await input.fill("$");
   await expect(page.locator(".work-newchat")).toBeVisible();
   await expect(skills).toHaveCount(0);
@@ -26894,7 +27219,7 @@ test("new-chat controls omit Code-directory skills in a new Work session", async
   await expect(requests).toHaveText("1");
   await input.fill("/extensions");
   await input.press("Enter");
-  await expect(page.locator(".newchat-hint")).toContainText("Work 会在创建后分配独立目录");
+  await expect(page.locator(".newchat-hint")).toContainText("Chat 会在创建后分配独立目录");
   await expect(input).toHaveValue("/extensions");
   await expect(page.getByTestId("newchat-submission")).toHaveText("null");
   await input.fill("$rev");
@@ -27680,14 +28005,16 @@ test("Work multi-account controls filter labels and seed a new immutable owner",
   await page.getByRole("button", { name: "nyx · Stack" }).click();
   await expect(page.locator(".scard")).toHaveCount(1);
   await expect(page.locator(".scard-profile-dot")).toHaveAttribute("aria-label", "Codex 账号：nyx · Stack");
-  await page.getByRole("button", { name: "新工作" }).click();
+  await page.getByRole("button", { name: "新对话" }).click();
   await expect(page.getByTestId("new-work-profile")).toHaveText("stack");
 
-  await page.getByRole("tab", { name: "Code" }).click();
+  await page.locator("#spaceButton").click();
+  await page.getByRole("menuitemradio", { name: /Code/ }).click();
   await expect(page.getByRole("button", { name: "全部" })).toHaveClass(/active/);
   await expect(page.locator(".scard")).toHaveCount(2);
 
-  await page.getByRole("tab", { name: "Work" }).click();
+  await page.locator("#spaceButton").click();
+  await page.getByRole("menuitemradio", { name: /Chat/ }).click();
   await expect(page.getByRole("button", { name: "nyx · Stack" })).toHaveClass(/active/);
   await expect(page.locator(".scard")).toHaveCount(1);
 
@@ -27702,7 +28029,7 @@ for (const [engine, space] of [["codex", "code"], ["claude", "work"], ["dsh", "c
     const recent = page.getByRole("button", { name: "Recent，12 个会话", exact: true });
     const list = page.getByRole("list", { name: "最近 7 天的会话" });
     const projects = page.locator(".s-scroll");
-    const newSession = page.getByRole("button", { name: space === "work" ? "新工作" : "新会话", exact: true });
+    const newSession = page.getByRole("button", { name: space === "work" ? "新对话" : "新会话", exact: true });
     await expect(recent).toHaveAttribute("aria-expanded", "false");
     await expect(list).toHaveCount(0);
     const footer = await newSession.boundingBox();
@@ -27749,11 +28076,13 @@ test("Recent session shortcuts respect account and search filters and expire whi
   await page.getByRole("button", { name: /Recent/ }).click();
   await page.getByRole("button", { name: "nyx · Stack" }).click();
   await expect(list.getByRole("button")).toHaveCount(6);
-  const search = page.getByRole("textbox", { name: "搜索会话" });
+  await page.locator("#find").click();
+  const search = page.getByRole("textbox", { name: "关键词" });
   await search.fill("最近会话 03");
-  await expect(list.getByRole("button")).toHaveCount(1);
-  await expect(list).toContainText("最近会话 03");
-  await search.clear();
+  await expect(page.locator("#results .result")).toHaveCount(1);
+  await expect(page.locator("#results")).toContainText("最近会话 03");
+  await search.press("Escape");
+  await expect(list.getByRole("button")).toHaveCount(6);
   await page.clock.fastForward(7 * 86_400_000 + 60_000);
   await expect(page.getByRole("button", { name: "Recent，0 个会话" })).toHaveAttribute("aria-expanded", "true");
   await expect(list).toHaveText("最近 7 天暂无会话");
@@ -27792,18 +28121,18 @@ test("directory action menu dismisses outside and switches cleanly to session ac
     isMobile ? locator.tap({ position }) : locator.click({ position });
   const trigger = page.getByRole("button", { name: "cc-remote 目录操作", exact: true });
   const menu = page.locator(".card-menu");
-  const work = page.getByRole("tab", { name: "Work", exact: true });
+  const work = page.locator("#find");
   await activate(trigger);
   await expect(menu).toHaveCount(1);
   await activate(menu.locator(".card-menu-account"));
   await expect(menu).toBeVisible();
-  await activate(page.locator(".s-head"), { x: 4, y: 4 });
+  await activate(page.locator(".mode-row"), { x: 4, y: 4 });
   await expect(menu).toHaveCount(0);
   await activate(trigger);
   // Dismissal consumes the click instead of activating the surface underneath.
   await activate(work);
   await expect(menu).toHaveCount(0);
-  await expect(work).toHaveAttribute("aria-selected", "false");
+  await expect(page.locator("#searchWindow")).toHaveCount(0);
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
   await activate(trigger);
   await activate(trigger);

@@ -10943,7 +10943,7 @@ try {
   assert.match(multiProfileNewChatMarkup, /aria-label="选择 Codex 账号"/);
   assert.match(multiProfileNewChatMarkup, />nyx · Stack</);
   assert.match(multiProfileWorkMarkup, /class="newchat-access"/);
-  assert.match(multiProfileWorkMarkup, />Work 私有工作区</);
+  assert.match(multiProfileWorkMarkup, />Chat 私有工作区</);
   const claudeWorkMarkup = renderToStaticMarkup(createElement(NewChatView, {
     cwd: "~", engine: "claude", space: "work",
     controlScopeKey: "machine-a:work:claude", onPickCwd: () => {}, onSend: () => true,
@@ -18983,7 +18983,7 @@ assert.match(appSource, /surface=\{space\}/);
 assert.match(appSource, /draftKey=\{focusedComposerDraftKey\}/);
 assert.match(appSource, /composerDraftsRef\.current\.rekey/,
   "temp session id capture must retain the focused composer draft");
-assert.match(appSource, /\{space === "work" \? "Work" : "Code"\}/);
+assert.match(appSource, /\{space === "work" \? "Chat" : "Code"\}/);
 assert.match(appSource, /setNewChatAutoFocus\(false\)/,
   "switching engines must not summon the new-chat keyboard");
 assert.match(appSource, /prepareSurfaceSwitch\(nextEngine, nextSpace\)/,

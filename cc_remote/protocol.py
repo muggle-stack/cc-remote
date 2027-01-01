@@ -3057,6 +3057,41 @@ class GetHistory(_Command):
     detail: Literal["summary", "full"] = "full"
 
 
+SESSION_SEARCH_HEADER = "X-CC-Remote-Session-Search"
+
+
+class SearchSessions(_Command):
+    """One bounded read of a single sidebar catalog. Empty query cancels this read."""
+    type: Literal["search_sessions"] = "search_sessions"
+    engine: Literal["claude", "codex", "antigravity"]
+    space: Space
+    request_id: WireId
+    query: str = Field(max_length=128)
+    session_ids: list[WireId] = Field(max_length=24)
+    include_archived: bool = False
+
+
+class SessionSearchHit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turn_id: str = Field(min_length=1, max_length=512)
+    client_msg_id: Optional[str] = Field(default=None, max_length=512)
+    question: str = Field(max_length=512)
+    answer: str = Field(max_length=512)
+
+
+class SessionSearchResult(_Base):
+    type: Literal["session_search_result"] = "session_search_result"
+    request_id: WireId
+    engine: Engine
+    space: Space
+    status: Literal["match", "complete", "unsupported", "busy"]
+    session_id: Optional[WireId] = None
+    hits: list[SessionSearchHit] = Field(default_factory=list, max_length=8)
+    scanned: int = Field(default=0, ge=0, le=24)
+    incomplete: int = Field(default=0, ge=0, le=24)
+    catalog_stale: bool = Field(default=False, exclude_if=lambda v: not v)
+
+
 TURN_NAVIGATION_HEADER = "X-CC-Remote-Turn-Navigation"
 HISTORY_ARCHIVE_HEADER = "X-CC-Remote-History-Archive"
 
@@ -3758,6 +3793,8 @@ _TYPE_MAP: dict[str, type[BaseModel]] = {
     "get_preview_asset": GetPreviewAsset,
     "authorize_preview": AuthorizePreview,
     "get_history": GetHistory,
+    "search_sessions": SearchSessions,
+    "session_search_result": SessionSearchResult,
     "get_turn_navigation": GetTurnNavigation,
     "turn_navigation": TurnNavigation,
     "get_turn_detail": GetTurnDetail,

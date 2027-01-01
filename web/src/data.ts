@@ -64,12 +64,12 @@ export const WORK_COMMANDS: Command[] = [
   { slash: "permissions", name: "权限配置", ds: "选择本次工作的权限模式与执行环境", ic: "shield" },
   { slash: "model", name: "切换模型", ds: "选择本次工作的模型与思考强度", ic: "cpu" },
   { g: "扩展" },
-  { slash: "extensions", name: "扩展目录", ds: "只读查看当前 Work 可用扩展", ic: "spark" },
-  { slash: "skills", name: "Skills", ds: "只读查看当前 Work Skills", ic: "read" },
-  { slash: "plugins", name: "Plugins", ds: "只读查看当前 Work Plugins", ic: "spark" },
-  { slash: "apps", name: "Apps", ds: "只读查看当前 Work Apps", ic: "run" },
-  { slash: "mcp", name: "MCP", ds: "只读查看当前 Work MCP Servers", ic: "cpu" },
-  { slash: "hooks", name: "Hooks", ds: "只读查看当前 Work Hooks", ic: "shield" },
+  { slash: "extensions", name: "扩展目录", ds: "只读查看当前 Chat 可用扩展", ic: "spark" },
+  { slash: "skills", name: "Skills", ds: "只读查看当前 Chat Skills", ic: "read" },
+  { slash: "plugins", name: "Plugins", ds: "只读查看当前 Chat Plugins", ic: "spark" },
+  { slash: "apps", name: "Apps", ds: "只读查看当前 Chat Apps", ic: "run" },
+  { slash: "mcp", name: "MCP", ds: "只读查看当前 Chat MCP Servers", ic: "cpu" },
+  { slash: "hooks", name: "Hooks", ds: "只读查看当前 Chat Hooks", ic: "shield" },
   { g: "工作" },
   { slash: "goal", name: "工作目标", ds: "/goal 查看 · /goal <目标> 设置 · /goal resume 恢复 Codex · /goal clear 清除", ic: "verify" },
   { slash: "btw", name: "侧边对话 (btw)", ds: "临时侧聊，不影响当前工作主线", ic: "spark" },
@@ -134,7 +134,7 @@ const CODEX_PROFILE_LOOKS: Record<string, {
   name: string; short: string; ds: string; ic: string; danger?: boolean;
 }> = {
   "cc_remote_work": {
-    name: "Work 私有工作区", short: "Work 私有工作区",
+    name: "Chat 私有工作区", short: "Chat 私有工作区",
     ds: "默认 · 仅工作目录可写，网络受限", ic: "lock",
   },
   ":read-only": {

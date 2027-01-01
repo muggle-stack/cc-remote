@@ -48,7 +48,7 @@ const nativeState: Omit<DshState, "v" | "ts"> = { type: "dsh_state", sid, connec
     rounds: 3, max_rounds: 32, activation: "disarmed" },
 };
 
-async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, product = false, modern = false, dsh040 = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false, sidechatBlocker = "" } = {}) {
+async function mockDshRelay(page: Page, { running = false, commandSuccess = false, controls = false, features = false, writableMarkdown = false, product = false, modern = false, dsh040 = false, sidebarCards = false, failSettingsNamespace = "", terminalDetail = "/tmp", unpaired = false, dualProviders = false, sidechat = false, rejectSidechat = false, sidechatBlocker = "" } = {}) {
   const commands: Record<string, unknown>[] = [];
   const models = dualProviders ? ["deepseek-official", "deepseek-account"].flatMap(provider => [
     { id: `dsh:${provider}:deepseek-flash`, display_name: "DeepSeek-V4.1-Flash", efforts: ["off", "low"] },
@@ -400,7 +400,7 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
             { name: "进展", cells: [{ r: 1, c: 1, v: "<script>bad()</script>" }], truncated: false }], truncated: false }),
           data: "UEsDBA==", size: 4, mtime_ns: "1", truncated: false });
         else emit({ type: "file_preview", sid: cmd.sid, request_id: cmd.request_id, path: cmd.path,
-          format: "text", content: "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh", size: 42, mtime_ns: "1", truncated: false });
+          ...(writableMarkdown ? {format: "markdown", revision: "a".repeat(64), writable: true} : {format: "text"}), content: "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh", size: 42, mtime_ns: "1", truncated: false });
       }
       if (features && cmd.type === "browse_files") emit({ type: "files_listed", sid: cmd.sid, request_id: cmd.request_id,
         root: "/tmp/dsh-test", path: cmd.path, parent: "/tmp/dsh-test", kind: "directory", revision: "dir-1", next_offset: null,
@@ -684,11 +684,11 @@ test("DSH harness switch fits its label and Work is visibly locked", async ({ pa
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   }
   await page.locator(".surface-head-title").click();
-  const work = page.getByRole("tab", { name: "Work", exact: true });
+  await page.locator("#spaceButton").click();
+  const work = page.getByRole("menuitemradio", { name: /Chat/ });
   await expect(work).toBeDisabled();
-  await expect(work.locator(".space-lock")).toBeVisible();
-  await expect(work).toHaveAttribute("title", "DSH 支持 Code");
-  await page.locator(".s-head").getByRole("button", { name: "收起", exact: true }).click();
+  await expect(work).toContainText("切到 Claude 或 Codex 后可用");
+  await page.locator(".mode-row").getByRole("button", { name: "收起", exact: true }).click();
   await expect(menu).toHaveCount(0);
   await chooseEngine(page, "claude");
   await expect(page.locator(".engine-label")).toHaveText("Claude");
@@ -696,7 +696,7 @@ test("DSH harness switch fits its label and Work is visibly locked", async ({ pa
   await chooseEngine(page, "dsh");
   await expect(page.locator(".engine-label")).toHaveText("DSH");
   await page.locator(".surface-head-title").click();
-  await expect(page.getByRole("tab", { name: "Code", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#spaceButton")).toHaveText("Code");
 });
 
 test("DSH Skills reads carry the selected session and show completion without a focus error", async ({ page }) => {
@@ -1774,19 +1774,24 @@ test("DSH 0.4 opens an exact tool hit and reads a title without an event cursor"
   const relay = await openDsh(page, { features: true, dsh040: true });
   const openResults = async () => {
     if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
-    await page.getByRole("textbox", { name: "搜索会话", exact: true }).fill("needle");
-    return page.getByRole("region", { name: "全文搜索结果" });
+    await page.locator("#find").click();
+    await page.locator("#q").fill("needle");
+    return page.locator("#searchWindow");
   };
-  const result = (await openResults()).getByRole("button", { name: /工具命中/ });
+  const result = (await openResults()).locator("#results .result").filter({ hasText: "工具调用" });
   await expect(result.locator("mark")).toHaveText("needle");
-  await expect(page.getByRole("region", { name: "全文搜索结果" })).toContainText("索引暂不完整");
+  await expect(page.locator("#searchWindow")).toContainText("索引暂不完整");
   await expect(page.getByText(/显示前 20 条/)).toBeVisible();
   await result.click();
+  await page.locator("[data-enter]").click();
   await expect(page.locator(".dsh-reader-match mark")).toHaveText("needle");
   await expect(page.locator(".dsh-reader-match small")).toHaveCSS("display", "inline");
   expect(relay.commands.find(c => c.kind === "conversation")?.search_match).toBe("tool-call:" + "a".repeat(64));
   await page.getByRole("button", { name: "关闭会话工具", exact: true }).click();
-  await (await openResults()).getByRole("button", { name: /标题命中/ }).click();
+  await (await openResults()).locator("#results .result").filter({ hasText: "工具调用" }).click();
+  await page.getByRole("button", { name: "下一处" }).click();
+  await expect(page.locator("#peek .ask")).toContainText("标题");
+  await page.locator("[data-enter]").click();
   await expect.poll(() => relay.commands.filter(c => c.kind === "conversation").length).toBe(2);
   const last = relay.commands.filter(c => c.kind === "conversation").at(-1);
   expect(last?.query).toBe("");
@@ -1864,13 +1869,52 @@ for (const success of [true, false]) test(`DSH 0.4 schedules select workspace ID
   }
 });
 
+for (const source of ["editor", "new chat"]) test("DSH full text search preserves " + source, async ({ page, isMobile }) => {
+  test.skip(!!isMobile, "Desktop panel and editor");
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const relay = await openDsh(page, { features: true, writableMarkdown: true });
+  const dialogMessages: string[] = [];
+  page.on("dialog", async dialog => { dialogMessages.push(dialog.message()); await dialog.dismiss(); });
+  const editor = source === "editor";
+  if (editor) {
+    await page.getByRole("button", { name: "在 Remote 中打开 /tmp/dsh-test/dir", exact: true }).click();
+    await page.getByRole("button", { name: "README.md", exact: true }).click();
+    await page.locator(".artifact-panel:visible").getByRole("button", { name: "源码", exact: true }).click();
+  } else {
+    if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
+    await page.getByRole("button", { name: "新会话", exact: true }).click();
+  }
+  const input = editor ? page.getByRole("textbox", { name: "Markdown 源码编辑器" }) : page.locator(".newchat textarea");
+  await input.fill("未保存的草稿");
+  await page.keyboard.press("Control+f");
+  await page.locator("#q").fill("needle");
+  await expect(page.locator("#results")).toContainText("匹配 needle");
+  await page.locator("#results").getByRole("button", { name: /DSH 原生会话/ }).click();
+  await page.locator("[data-enter]").click();
+  const panel = page.getByLabel("DSH 会话工具", { exact: true });
+  if (editor) {
+    expect(dialogMessages[0]).toContain("Markdown");
+    await expect(page.locator("#q")).toHaveValue("needle");
+    await expect(panel).toHaveCount(0);
+  } else {
+    await expect(panel).toContainText("已经检查构建 needle");
+    await panel.getByRole("button", { name: /搜索结果/ }).click();
+    await expect(page.locator("#q")).toHaveValue("needle");
+  }
+  await page.keyboard.press("Escape");
+  await expect(input).toHaveValue("未保存的草稿");
+  expect(relay.commands.some(c => ["query", "steer", "new_session"].includes(String(c.type)))).toBe(false);
+});
+
 test("DSH full text search opens matching context without sending a prompt", async ({ page }) => {
   const relay = await openDsh(page, { features: true });
   if (!await page.locator(".shell.sidebar-open").count()) await page.locator(".surface-head-title").click();
-  await page.getByRole("textbox", { name: "搜索会话", exact: true }).fill("needle");
-  const results = page.getByRole("region", { name: "全文搜索结果" });
+  await page.locator("#find").click();
+  await page.locator("#q").fill("needle");
+  const results = page.locator("#results");
   await expect(results).toContainText("匹配 needle");
   await results.getByRole("button", { name: /DSH 原生会话/ }).click();
+  await page.locator("[data-enter]").click();
   await expect(page.getByLabel("DSH 会话工具", { exact: true })).toContainText("已经检查构建 needle");
   expect(relay.commands.some(c => c.type === "query" || c.type === "steer")).toBe(false);
 });

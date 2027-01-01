@@ -584,7 +584,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
     const extensionKind = extensionKinds[slash];
     if (extensionKind) {
       if (space === "work") {
-        setAutoCompactNotice("Work 会在创建后分配独立目录，请开始对话后查看扩展。");
+        setAutoCompactNotice("Chat 会在创建后分配独立目录，请开始对话后查看扩展。");
       } else if (onOpenExtensions) {
         onOpenExtensions(extensionKind);
         setText("");
@@ -904,7 +904,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       disabled={creating || importing}
       title={`执行环境：${permissionProfileLabel(permissionProfile) ?? "默认"}；审批：${permissionMode ?? "never"}；网页搜索：${webSearch ?? "默认"}`}>
       <Icon name="shield" size={14} />
-      <span>{permissionProfileLabel(permissionProfile) ?? (space === "work" ? "Work 私有工作区" : "默认环境")}</span>
+      <span>{permissionProfileLabel(permissionProfile) ?? (space === "work" ? "Chat 私有工作区" : "默认环境")}</span>
     </button>
   ) : (
     <button type="button" className="newchat-access" title="选择权限模式"
@@ -920,12 +920,12 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
       <div className="newchat-card">
         <div className="newchat-greet">
           <EngineIcon engine={engine} size={30} />
-          <span>{space === "work" ? "开始一项工作" : "开始新对话"}</span>
+          <span>开始新对话</span>
         </div>
         {space === "work" ? (
           <>
             <div className="work-private-note"><Icon name="lock" size={14} />
-              默认只访问这项工作的私有目录；需要其他资料时直接上传。
+              默认只访问这段对话的私有目录。需要其他资料时可以直接上传。
             </div>
             {(profileSelector || profileWarning || setupWarning) && (
               <div className="newchat-context work-profile-context">
@@ -982,7 +982,7 @@ export function NewChatView({ cwd, controlScopeKey, editPrompt, onEditConsumed,
         )}
 
         {space === "work" && !text && !hasAttachments && pastes.length === 0 && (
-          <div className="work-starters" aria-label="常用工作类型">
+          <div className="work-starters" role="group" aria-label="常用任务">
             {[
               ["read", "整理文档", "帮我整理这份资料，输出一份结构清晰的文档。"],
               ["plan", "分析表格", "分析我上传的表格，找出关键结论并生成图表。"],

@@ -291,7 +291,7 @@ export function DeviceSheet({
             const surface = surfaceFor(device.machine_id);
             const platform = device.platform === "darwin" ? "macOS"
               : device.platform === "linux" ? "Linux" : device.platform || "手工配置";
-            const workspace = surface && (surface.space === "work" ? "Work" : "Code");
+            const workspace = surface && (surface.space === "work" ? "Chat" : "Code");
             const detail = [platform, workspace, device.hostname].filter(Boolean).join(" · ");
             return <article key={device.machine_id}
               className={device.machine_id === currentId ? "current" : ""}>

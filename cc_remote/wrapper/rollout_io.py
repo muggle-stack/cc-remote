@@ -77,9 +77,10 @@ def _discard(path: str) -> None:
         Path(entry[1]).unlink(missing_ok=True)
 
 
-def _decoded_path(path: str, *, follow_symlinks=True) -> str:
+def _decoded_path(path: str, *, follow_symlinks=True, max_bytes: int | None = None, check=None) -> str:
     """Called under _lock; returned path must be opened before releasing it."""
     global _directory
+    limit = _MAX_DECODED_BYTES if max_bytes is None else min(max_bytes, _MAX_DECODED_BYTES)
     before = os.stat(path, follow_symlinks=follow_symlinks)
     if not stat.S_ISREG(before.st_mode):
         raise OSError("Codex rollout is not a regular file")
@@ -99,8 +100,10 @@ def _decoded_path(path: str, *, follow_symlinks=True) -> str:
                 raise OSError("Codex rollout changed before decompression")
             with zstd.ZstdFile(raw, "rb", options=_OPTIONS) as source:
                 while chunk := source.read(_CHUNK_BYTES):
+                    if check:
+                        check()
                     size += len(chunk)
-                    if size > _MAX_DECODED_BYTES:
+                    if size > limit:
                         raise OSError("Decoded Codex rollout exceeds the read limit")
                     output.write(chunk)
             if (_identity(os.fstat(raw.fileno())) != identity
@@ -164,6 +167,16 @@ def rollout_stat(path, *, follow_symlinks=True):
 
 def rollout_size(path) -> int:
     return rollout_stat(path).st_size
+
+
+def bounded_rollout_size(path, *, decode_limit: int, check=None) -> int:
+    """Use a known JSONL length or cap *new* decompression for background reads."""
+    if not is_compressed_rollout(path):
+        return rollout_size(path)
+    native = os.path.abspath(path)
+    with _lock:
+        _decoded_path(native, follow_symlinks=False, max_bytes=decode_limit, check=check)
+        return _cache[native][2]
 
 
 def rollout_first_line(path, limit: int, *, source=None) -> bytes:

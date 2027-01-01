@@ -9,6 +9,7 @@ import { CenteredSheet } from "./CenteredSheet";
 import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
 import ThemePicker, { type ThemePickerProps, type AppearanceTab } from "./ThemePicker";
 import { ResourceSettings, type ResourceDevice } from "./ResourceSettings";
+import { SearchSettings } from "./SearchControls";
 import "./SettingsCenter.css";
 
 interface NotificationProps {
@@ -30,6 +31,7 @@ export interface SettingsProps extends ThemePickerProps, NotificationProps {
 }
 
 interface Props extends SettingsProps {
+  initialPage?: Page;
   hasPins: boolean;
   hasBtw: boolean;
   changingMode: boolean;
@@ -88,6 +90,7 @@ function shortcuts({ engine, hasPins, hasBtw }: Props): [string, string, string]
     ["输入", "换行", "Shift Enter"],
     ["输入", "运行时将草稿排队", "Tab"],
     ["输入", mode, "Shift Tab"],
+    ["会话", "搜索会话与消息", mod + " F"],
     ["会话", "展开或收起会话栏", mod + " B"],
     ["会话", "查看最近的文件改动", mod + " Shift B"],
   ];
@@ -113,6 +116,7 @@ function ShortcutList({ rows }: { rows: ReturnType<typeof shortcuts> }) {
 }
 
 const categories = {
+  search: { name: "搜索", icon: "search" },
   appearance: { name: "外观", icon: "palette" },
   notifications: { name: "通知", icon: "notify" },
   shortcuts: { name: "快捷键", icon: "keyboard" },
@@ -140,7 +144,7 @@ function appearanceResults(engine: Engine): Entry[] {
 export default function SettingsCenter(props: Props) {
   const { engine, appearance, onClose, onOpenDevices, onOpenUpdates, currentVersion } = props;
   const [narrow, setNarrow] = useState(() => window.matchMedia(PHONE).matches);
-  const [page, setPage] = useState<Page | null>(null);
+  const [page, setPage] = useState<Page | null>(props.initialPage ?? null);
   const [tab, setTab] = useState<AppearanceTab>("colors");
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
@@ -152,6 +156,7 @@ export default function SettingsCenter(props: Props) {
   const rows = shortcuts(props);
   const entries: Entry[] = [
     { page: "appearance", summary: appearance.choice === "system" ? "跟随系统" : appearance.mode === "dark" ? "深色" : "浅色" },
+    { page: "search", keywords: "搜索窗口 快捷小窗 分栏预览 搜索样式" },
     { page: "notifications", summary: MODES[props.notificationMode],
       keywords: "会话通知 推送 消息 隐私 " + Object.values(MODES).join(" ") },
     { page: "shortcuts", keywords: rows.map(row => row.join(" ")).join(" ") },
@@ -236,6 +241,7 @@ export default function SettingsCenter(props: Props) {
       </header>
       {active === "appearance" && <ThemePicker {...props} tab={tab} onTab={setTab} />}
       {active !== "appearance" && <div className="settings-page" key={active}>
+        {active === "search" && <SearchSettings dismiss={onClose} />}
         {active === "resources" && <ResourceSettings device={props.resourceDevice} name={props.deviceLabel} />}
         {active === "notifications" && <Notifications {...props} />}
         {active === "shortcuts" && <ShortcutList rows={rows} />}

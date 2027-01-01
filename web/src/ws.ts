@@ -10,7 +10,7 @@ import { allowedDuringUpdate, isUpdateMaintenance } from "./update-maintenance.t
 // commands that target a session stamp `sid: focusedSid`.
 import type {
   AntigravityAuth, AntigravityAuthMethod, AntigravityConfigCategory, AskDismissAction, AutoCompactMode, DiffTheme, DshGoalAction, DshReadKind,
-  GetResourceProfile, ResourceMode, SetResourceProfile,
+  GetResourceProfile, ResourceMode, SetResourceProfile, SearchSessions, SessionSearchResult,
   Engine, GetAgentSettings, GetAntigravityQuota, GetTurnNavigation, GoalStatus, PermissionMode, QueryFile, QueryImg, ServerEvent, SessionControl, SetAntigravityOption, Space,
 } from "./protocol.ts";
 import {
@@ -301,6 +301,7 @@ export class RelayWs {
 
   stop(): void {
     this.stopped = true;
+    this.endSearch();
     document.removeEventListener("visibilitychange", this.onPageActivity);
     window.removeEventListener("pageshow", this.onPageActivity);
     window.removeEventListener("focus", this.onPageActivity);
@@ -1228,6 +1229,33 @@ export class RelayWs {
     return this.send(frame);
   }
 
+  private pendingSearch?: { id: string; receive: (result: SessionSearchResult | null) => void };
+
+  private endSearch() {
+    const active = this.pendingSearch;
+    this.pendingSearch = undefined;
+    active?.receive(null);
+  }
+
+  searchSessions(
+    machine: string,
+    request: Pick<SearchSessions, "engine" | "space" | "query" | "session_ids" | "include_archived">,
+    receive: (result: SessionSearchResult | null) => void,
+  ): (() => void) | undefined {
+    if (this.machineId !== machine || this.maintenance || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.endSearch();
+    const id = uuid();
+    const frame: SearchSessions = { v: PROTOCOL_VERSION, ts: nowTs(), type: "search_sessions", request_id: id, ...request };
+    this.pendingSearch = { id, receive };
+    // Never put terms in the reliable outbox or replay them across reconnects.
+    this.sendUntracked({ ...frame });
+    return () => {
+      if (this.pendingSearch?.id !== id) return;
+      this.pendingSearch = undefined;
+      this.sendUntracked({ ...frame, query: "", session_ids: [] });
+    };
+  }
+
   sendGetTurnNavigation(
     sessionId: string, revision: string, before: string, requestId: string,
     cwd?: string, limit?: number, archive?: boolean, archiveAck?: number,
@@ -2068,6 +2096,22 @@ export class RelayWs {
     const deliver = (decoded: ServerEvent) => {
       if (socketGeneration !== this.connectionGeneration || this.ws !== ws) return;
       try {
+        if (decoded.type === "session_search_result") {
+          const read = this.pendingSearch;
+          if (read && read.id === decoded.request_id) {
+            if (decoded.status !== "match") this.pendingSearch = undefined;
+            if (decoded.catalog_stale) {
+              this.refreshInvalidatedSessionList(decoded.engine, decoded.space, this.connectionGeneration);
+            }
+            read.receive(decoded);
+          }
+          return;
+        }
+        if (decoded.type === "wrapper_disconnected") this.endSearch();
+        if (decoded.type === "error" && decoded.request_id && decoded.request_id === this.pendingSearch?.id) {
+          this.endSearch();
+          return;
+        }
         const msg = this.filterControl(decoded);
         if (!msg) return;
         if (msg.type === "error" && isUpdateMaintenance(msg)) {
@@ -2480,6 +2524,7 @@ export class RelayWs {
 
   private handleSocketClose(ws: WebSocket, code?: number): void {
     if (this.ws !== ws) return;
+    this.endSearch();
     this.catchup.reset();
     this.ws = null;
     this.stopHeartbeat();
