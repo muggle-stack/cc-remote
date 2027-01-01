@@ -84,6 +84,21 @@
       calc(var(--turn-navigation-inset) + var(--turn-navigation-width) + 8px
         - (100% - min(100%, var(--thread-content-width))) / 2));
   }
+  /* The docked side chat already has a 16px content inset. Keep that
+     space available to the rail without narrowing the conversation. */
+  .btw-panel:not(.panel-expanded) .thread-frame[data-navigation-gutter] {
+    --turn-navigation-inset: 0px;
+    --turn-navigation-width: 16px;
+  }
+  .btw-panel:not(.panel-expanded) .thread-frame[data-navigation-gutter] > .thread > .thread-in {
+    padding-inline-start: var(--thread-content-inset);
+  }
+  .btw-panel:not(.panel-expanded) .turn-navigation-tick { padding-inline: 3px 0; }
+  .btw-panel:not(.panel-expanded) .turn-navigation-tick span { width: 5px; }
+  .btw-panel:not(.panel-expanded) .turn-navigation-tick[data-major="true"] span { width: 7px; }
+  .btw-panel:not(.panel-expanded) .turn-navigation-tick:is([aria-current="true"], [aria-expanded="true"]) span {
+    width: 11px;
+  }
   @container (min-width: 1200px) {
     .turn-navigation-card {
       width: min(312px, calc((100cqw - var(--thread-content-width)) / 2 + var(--thread-content-inset) - 56px));

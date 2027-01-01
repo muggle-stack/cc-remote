@@ -1687,12 +1687,11 @@ export default function App() {
   const navigationReady = !!archiveMarks && archiveMarks.length > 1;
   const turnNavigationStatus = appearance.turnNavigation && visibleParentSid && !visibleParentSid.startsWith("tmp-")
     ? navigationArchive.failed ? "历史索引读取失败"
-      : retainNavigation ? "正在补全历史索引"
-      : navigationReady ? undefined
+      : retainNavigation || navigationReady ? undefined
       : navigationDevice && !archiveSupported ? "请更新此设备的 Wrapper"
       : archiveMarks || (rt.historyHeadKnown && !rt.turns.length) ? "此会话的可导航问答不足两轮"
       : !navigationDevice || state.connState !== "connected" || !state.wrapperOnline ? "等待设备连接"
-      : "正在读取完整历史索引"
+      : undefined
     : undefined;
   const turnNavigationJump = useRef<object | null>(null);
   const navigationReveal = useRef<{ key: string; viewId: string | null; id: string } | null>(null);
@@ -7798,9 +7797,9 @@ export default function App() {
               {...chatReadingMemory}
               sid={focusedSid} machineId={machineId} turns={chatTurns}
               completeArchive={!!completeTurns && !navigationArchive.restoring}
+              reserveNavigationGutter={appearance.turnNavigation && archiveSupported}
               turnNavigator={appearance.turnNavigation && turnNavigationKey ? {
                 scopeKey: turnNavigationSource?.viewKey ?? turnNavigationKey,
-                loadingArchive: archiveSupported && !navigationArchive.failed && !navigationTurns,
                 retained: retainNavigation,
                 marks: navigationReady ? archiveMarks : [],
                 onJump: mark => {

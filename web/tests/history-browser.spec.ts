@@ -963,7 +963,7 @@ async function mockTurnNavigationRelay(
   page: import("@playwright/test").Page,
   { archive = true, count = 84, head = "normal", holdOlder = false, work = false,
     engine = "codex" }: {
-    archive?: boolean; count?: number; head?: "normal" | "tall" | "short" | "scrollable"; holdOlder?: boolean;
+    archive?: boolean; count?: number; head?: "normal" | "tall" | "single-tall" | "short" | "scrollable"; holdOlder?: boolean;
     engine?: "codex" | "claude" | "dsh" | "antigravity";
     work?: boolean;
   } = {},
@@ -971,7 +971,8 @@ async function mockTurnNavigationRelay(
   const sid = "layout-parent";
   // On a tablet four phone-sized samples cannot pan 250px or put the first
   // turn above the viewport. Keep that precondition for momentum fixtures.
-  const headRepeats = head === "tall" ? 130 : head === "scrollable" && (page.viewportSize()?.width ?? 0) > 700 ? 39 : 11;
+  const singleHead = head === "single-tall";
+  const headRepeats = head === "tall" || singleHead ? 130 : head === "scrollable" && (page.viewportSize()?.width ?? 0) > 700 ? 39 : 11;
   const turns = Array.from({ length: count }, (_, index) => ({
     id: `nav-${index + 1}`, prompt: `定位问题 ${index + 1}`, done: true,
     blocks: [{ kind: "text" as const, channel: "final" as const, done: true,
@@ -1000,7 +1001,8 @@ async function mockTurnNavigationRelay(
       sessions: [{ session_id: sid, summary: "Work", engine, space: "work",
         cwd: "/tmp/layout", state: "idle", last_modified: "100" }],
     } : undefined,
-    historyReply: command => holdOlder && command.before ? null : reply(command.before as string | undefined),
+    historyReply: command => singleHead && !command.before ? { ...reply(undefined, 1), has_more: false }
+      : holdOlder && command.before ? null : reply(command.before as string | undefined),
     navigationReply: command => {
       const envelope = { type: "turn_navigation" as const, session_id: sid,
         request_id: String(command.request_id), revision: "layout-history", generation: "layout-generation" };
@@ -3053,7 +3055,7 @@ test("turn navigation stays hidden on a wrapper without the complete archive cap
   await expect(page.locator(".appearance-navigation-status")).toHaveText("请更新此设备的 Wrapper");
 });
 
-test("turn navigation keeps the switch, index status and retry in appearance only", async ({ page, isMobile }) => {
+test("turn navigation loads silently in appearance and offers retry on failure", async ({ page, isMobile }) => {
   const relay = await mockTurnNavigationRelay(page);
   await mockPinnedTurnsApi(page);
   await page.goto("/");
@@ -3077,14 +3079,14 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
     await expect(gestures).toHaveCount(0);
     await expect(effects).toHaveCount(0);
   }
-  const status = page.locator(".appearance-navigation-status").getByRole("status");
+  const status = page.locator(".appearance-navigation-status");
   await expect.poll(relay.archiveAcks).toEqual([40]);
-  await expect(status).toHaveText("正在读取完整历史索引");
+  await expect(status).toHaveCount(0);
   relay.failArchive();
-  await expect(status).toHaveText("历史索引读取失败");
+  await expect(status.getByRole("status")).toHaveText("历史索引读取失败");
   await page.getByRole("button", { name: "重试会话导航", exact: true }).click();
   await expect.poll(relay.archiveAcks).toEqual([40, 40]);
-  await expect(status).toHaveText("正在读取完整历史索引");
+  await expect(status).toHaveCount(0);
   relay.completeArchive();
   await expect(status).toHaveCount(0);
   await page.getByRole("dialog", { name: "设置" }).getByRole("button", { name: "关闭设置" }).click();
@@ -3093,6 +3095,32 @@ test("turn navigation keeps the switch, index status and retry in appearance onl
   else await expect(nav).toBeVisible();
   await menu.click();
   await expect(page.getByRole("button", { name: /会话导航/ })).toHaveCount(0);
+});
+
+test("turn navigation reserves desktop space even for a single initial answer", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Touch navigation overlays the existing margin");
+  await page.setViewportSize({ width: 740, height: 827 });
+  await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ turnNavigation: true })),
+    APPEARANCE_STORAGE_KEY);
+  const relay = await mockTurnNavigationRelay(page, { head: "single-tall" });
+  await page.goto("/");
+  const thread = page.locator(".pane .thread").first();
+  const paragraph = thread.locator('[data-turn-id="nav-84"] .prose p').last();
+  await expect.poll(relay.archiveAcks).toEqual([40]);
+  await expect(paragraph).toBeVisible();
+  await waitForScrollIdle(page, thread);
+  const position = () => paragraph.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return { left: rect.left, width: rect.width, top: rect.top };
+  });
+  const before = await position();
+  relay.completeArchive();
+  await expect(page.locator(".pane .turn-navigation-tick").last()).toBeVisible();
+  await waitForScrollIdle(page, thread);
+  const after = await position();
+  expect(after.left).toBe(before.left);
+  expect(after.width).toBe(before.width);
+  expect(Math.abs(after.top - before.top)).toBeLessThan(2);
 });
 
 test("turn navigation desktop leaves text clear and jumps from a complete archive without IndexedDB", async ({ page, isMobile }, testInfo) => {
@@ -5710,6 +5738,14 @@ test("side chat scope turn navigation previews, jumps and restores each tab inde
     const textLeft = await thread.locator(".thread-in").evaluate(el =>
       el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft));
     expect(line.x + line.width).toBeLessThan(textLeft);
+    if (!isMobile) {
+      const insets = await thread.locator(".thread-in").evaluate(el => {
+        const style = getComputedStyle(el);
+        return [parseFloat(style.paddingLeft), parseFloat(style.paddingRight)];
+      });
+      expect(insets[0]).toEqual(insets[1]);
+      expect(line.width).toBe(11);
+    }
     expect(await top()).toBeCloseTo(before, 0);
     await panel.screenshot({ path: info.outputPath("side-navigation.png"), animations: "disabled" });
     if (isMobile) await card.getByRole("button", { name: `跳到 ${prompt}` }).tap();

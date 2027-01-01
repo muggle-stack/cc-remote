@@ -141,8 +141,8 @@ function appearanceResults(engine: Engine, touchRail: boolean): Entry[] {
 
 export default function SettingsCenter(props: Props) {
   const { engine, appearance, onClose, onOpenDevices, onOpenUpdates, currentVersion } = props;
-  const [narrow, setNarrow] = useState(() => window.matchMedia(PHONE).matches);
   const touchRail = useTouchRail();
+  const [narrow, setNarrow] = useState(() => window.matchMedia(PHONE).matches);
   const [page, setPage] = useState<Page | null>(null);
   const [tab, setTab] = useState<AppearanceTab>("colors");
   const [query, setQuery] = useState("");
