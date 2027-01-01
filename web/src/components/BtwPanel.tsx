@@ -38,6 +38,7 @@ import type {
 import { QuoteCard } from "./QuoteCard";
 import { useDraftQuote } from "../use-draft-quote";
 import type { ComposerDraft, ComposerDraftStore } from "../composer-drafts";
+import { useComposerHeight } from "../use-composer-height";
 import { ImeSubmitGuard } from "../ime-submit";
 import {
   classifyBusySubmit,
@@ -421,16 +422,7 @@ export function BtwPanel(props: Props) {
     } else if (paste.acceptText && text) insertClipboardText(event.currentTarget, text, setInput);
     if (attachments) void onPickFiles(null, clipboard, paste);
   };
-  const resetTaHeight = () => {
-    if (taRef.current) taRef.current.style.height = "auto";
-  };
-  const grow = (element: HTMLTextAreaElement) => {
-    element.style.height = "auto";
-    element.style.height = Math.min(element.scrollHeight, 120) + "px";
-  };
-  useLayoutEffect(() => {
-    if (visible && taRef.current) grow(taRef.current);
-  }, [input, p.draftKey, lockReason, expanded, visible]);
+  const { reset: resetTaHeight } = useComposerHeight(taRef, p.draftKey, input, 120, false, visible);
 
   const submit = (value = taRef.current?.value ?? input, mode: SendMode = "steer") => {
     if (voice.active || awaitingFirstChat || !p.sid || inputLockedRef.current) return;
@@ -865,10 +857,7 @@ export function BtwPanel(props: Props) {
                   : isDsh ? "在侧聊中提问" : "问点什么")}
               rows={1}
               disabled={composerDisabled && !drafting}
-              onChange={(event) => {
-                setInput(event.target.value);
-                grow(event.target);
-              }}
+              onChange={(event) => setInput(event.target.value)}
               onCompositionStart={() => {
                 imeSubmitRef.current.startComposition();
                 voice.setComposing(true);

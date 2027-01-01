@@ -49,6 +49,7 @@ import {
 } from "../clipboard-import";
 import type { PendingQuery } from "../reducer";
 import { canEnqueueQuery, type QueueCapacity } from "../runtime-drain";
+import { useComposerHeight } from "../use-composer-height";
 import { ImeSubmitGuard } from "../ime-submit";
 import {
   classifyBusySubmit,
@@ -393,21 +394,6 @@ export function Composer(p: Props) {
 
   const nativeTextareaSizing = typeof CSS !== "undefined"
     && CSS.supports?.("field-sizing", "content");
-  const resetTaHeight = () => {
-    if (!taRef.current) return;
-    if (nativeTextareaSizing) taRef.current.style.removeProperty("height");
-    else taRef.current.style.height = "auto";
-  };
-  const growTa = useCallback(() => {
-    const textarea = taRef.current;
-    if (!textarea) return;
-    if (nativeTextareaSizing) {
-      if (textarea.style.height) textarea.style.removeProperty("height");
-      return;
-    }
-    textarea.style.height = "auto";
-    textarea.style.height = Math.min(textarea.scrollHeight, 132) + "px";
-  }, [nativeTextareaSizing]);
   const focusTa = () => setTimeout(() => taRef.current?.focus(), 0);
   const flash = (msg: string, duration = 2200) => {
     setNotice(msg);
@@ -420,9 +406,8 @@ export function Composer(p: Props) {
     text => setInput(previous => previous + text), flash);
   const voiceActive = voice.stage !== "idle";
   const displayedInput = voiceActive ? input + voice.transcript : input;
-  useLayoutEffect(() => {
-    growTa();
-  }, [growTa, displayedInput, p.draftKey]);
+  const { grow: growTa, reset: resetTaHeight } = useComposerHeight(
+    taRef, p.draftKey, displayedInput, 132, nativeTextareaSizing);
 
   const onInput = (v: string) => setInput(v);
 
