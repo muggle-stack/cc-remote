@@ -107,6 +107,7 @@ interface Props {
     sid: string;
     engine: Engine;
     title: string;
+    readOnly?: boolean;
     state: "idle" | "running" | "interrupting" | "draining";
     needsAnswer: boolean;
   }>;
@@ -208,6 +209,7 @@ export function BtwPanel(props: Props) {
   const input = draft.input;
   const { images, files, pastes } = draft;
   const chats = p.chats;
+  const record = chats.some(chat => chat.sid === p.sid && chat.readOnly);
   const tabsRef = useRef<HTMLDivElement>(null);
   const selectedTabRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -231,8 +233,8 @@ export function BtwPanel(props: Props) {
   const turns = historyView?.turns ?? [];
   const marks = useTurnNavigationMarks(p.navigation ? historyView?.turns : undefined);
   const runtimeState = p.rt?.state ?? "idle";
-  const inputLocked = p.rt?.control
-    ? sessionControlLocksInput(p.rt.control) : !!p.rt?.external;
+  const inputLocked = record || (p.rt?.control
+    ? sessionControlLocksInput(p.rt.control) : !!p.rt?.external);
   const lockReason = inputLocked
     ? p.rt?.control?.reason ?? "当前侧边对话仅供查看，暂时不能发送消息"
     : null;
@@ -630,6 +632,7 @@ export function BtwPanel(props: Props) {
               };
               return <div className="btw-directory-row" key={chat.sid}>
                 <span title={title}>{title}</span>
+                {chat.readOnly && <small>只读</small>}
                 {active && <small>运行中</small>}
                 <button className="iconbtn" disabled={!directory.btwCatalogReady}
                   aria-label={`关闭 ${name} 的 ${title}`} onClick={close}><Icon name="close" size={14} /></button>
@@ -658,6 +661,7 @@ export function BtwPanel(props: Props) {
                 <span className={"btw-chat-state " + chat.state}
                   aria-hidden="true" />
                 <span className="btw-chat-label">{chat.title}</span>
+                {chat.readOnly && <small className="btw-record-badge">只读</small>}
                 {chat.needsAnswer && (
                   <span className="btw-chat-question" title="等待回答">
                     待回答
@@ -667,7 +671,8 @@ export function BtwPanel(props: Props) {
               <button className={"btw-chat-close" + (chat.engine === "dsh" ? " btw-chat-release" : "")}
                 aria-label={`关闭 ${chat.title}`}
                 disabled={drafting}
-                title={chat.engine === "dsh" ? "关闭侧聊，聊过的内容可在此重新打开" : "关闭并丢弃这个侧边对话"}
+                title={chat.readOnly ? "从原设备删除这份侧聊记录"
+                  : chat.engine === "dsh" ? "关闭侧聊，聊过的内容可在此重新打开" : "关闭并丢弃这个侧边对话"}
                 onClick={() => p.onCloseChat(chat.sid)}>
                 <Icon name="close" size={12} />
               </button>
@@ -704,7 +709,7 @@ export function BtwPanel(props: Props) {
               </div>
           : turns.length === 0
             ? <div className="btw-empty">
-                {isDsh ? <div className="dsh-side-intro">
+                {record ? "暂时无法显示侧聊记录，请重新打开。" : isDsh ? <div className="dsh-side-intro">
                   <DshWhale size={28} playing={false} />
                   <strong>{p.sid ? "这里可以接着问" : "新建侧边对话"}</strong>
                   <span>{p.sid ? "已带入主对话的上下文，回复只留在这里。" : "点击上方的加号，沿用主对话的上下文。"}</span>
@@ -774,7 +779,7 @@ export function BtwPanel(props: Props) {
           }}
         />
       )}
-      {p.engine === "codex" && p.sid && <AsyncQuestionHost key={p.draftKey}
+      {!record && p.engine === "codex" && p.sid && <AsyncQuestionHost key={p.draftKey}
         scope={p.draftKey} source={p.asyncQuestionSource} store={questionStore} turns={turns}
         pendingReplyId={p.rt?.acceptancePending}
         enabled={visible && !p.rt?.loading && !p.rt?.pendingQuestion && !awaitingFirstChat}
@@ -782,7 +787,9 @@ export function BtwPanel(props: Props) {
           || (p.rt?.control ? sessionControlLocksInput(p.rt.control) : p.rt?.external)
           || (runtimeState !== "idle" && runtimeState !== "running")
           ? undefined : p.onReplyAsyncQuestion} />}
-      <div className="btw-composer" hidden={isDsh && (!p.sid || awaitingFirstChat)}>
+      {record ? <div className="btw-composer btw-record-footer" role="status">
+        侧聊已结束，仅供查看。点标签上的 × 可删除记录。
+      </div> : <div className="btw-composer" hidden={isDsh && (!p.sid || awaitingFirstChat)}>
         {lockReason && <div className="btw-readonly-notice" role="status">{lockReason}</div>}
         {notice && <div className="btw-composer-notice">{notice}</div>}
         {!!p.rt?.backgroundProcesses.length && (
@@ -924,7 +931,7 @@ export function BtwPanel(props: Props) {
               if (!p.onSetServiceTier(tier)) flash("速度设置暂未发送，请稍后重试。");
             }} />}
         </div>
-      </div>
+      </div>}
       {dragOver && <div className="drop-overlay drop-overlay-btw" aria-hidden="true">
         <div className="drop-card">
           <span className="dc-ic"><Icon name="paperclip" size={32} /></span>

@@ -166,7 +166,7 @@ export interface OpenBtw extends Base { type: "open_btw"; request_id: string; cl
 export interface CloseBtw extends Base { type: "close_btw" }
 export interface SyncBtw extends Base { type: "sync_btw"; cursor?: number | null; generation?: string | null }
 export interface BtwOpened extends Base { type: "btw_opened"; request_id: string; btw_sid: string; parent_sid: string; engine: Engine; created_at: number; revision: number }
-export interface BtwSessionInfo { btw_sid: string; parent_sid: string; engine: Engine; created_at: number; state?: State }
+export interface BtwSessionInfo { btw_sid: string; parent_sid: string; engine: Engine; created_at: number; state?: State; read_only?: boolean }
 export interface BtwSync extends Base { type: "btw_sync"; generation: string; revision: number; sessions: BtwSessionInfo[] }
 export interface BtwClosed extends Base { type: "btw_closed"; btw_sid: string; parent_sid: string; revision: number }
 export interface ForkSession extends Base {

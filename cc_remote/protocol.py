@@ -685,13 +685,13 @@ class OpenBtw(_Command):
 
 
 class CloseBtw(_Command):
-    """client -> wrapper: discard the /btw fork `sid` (tear down, never persisted)."""
+    """Discard the /btw fork and its owner's saved reading copy."""
     type: Literal["close_btw"] = "close_btw"
     # `sid` (inherited) = the btw fork to close.
 
 
 class SyncBtw(_Command):
-    """Hydrate one visible resident BTW from its bounded replay ring."""
+    """Hydrate one visible side chat or its saved reading copy."""
 
     type: Literal["sync_btw"] = "sync_btw"
     cursor: Optional[int] = Field(default=None, ge=0)
@@ -877,7 +877,7 @@ class BtwOpened(_Base):
 
 
 class BtwSessionInfo(BaseModel):
-    """One owner-scoped resident side chat in an authoritative BTW catalog."""
+    """One owner-scoped live tab or read-only record."""
 
     model_config = ConfigDict(extra="forbid")
     btw_sid: WireId
@@ -885,13 +885,15 @@ class BtwSessionInfo(BaseModel):
     engine: Engine
     created_at: float = Field(ge=0)
     state: State = "idle"
+    read_only: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 BTW_CATALOG_LIMIT = 64
+BTW_RECORD_LIMIT = 128
 
 
 class BtwSync(_Base):
-    """Wrapper -> client: complete resident BTW catalog for this client.
+    """Wrapper -> client: owner catalog of live side chats and saved records.
 
     This reconnect baseline is intentionally independent of the narrative ring:
     an idle fork still exists even when no recent event mentions it.
@@ -900,11 +902,18 @@ class BtwSync(_Base):
     type: Literal["btw_sync"] = "btw_sync"
     generation: WireId
     revision: int = Field(ge=0, le=9_007_199_254_740_991)
-    sessions: list[BtwSessionInfo] = Field(max_length=BTW_CATALOG_LIMIT)
+    sessions: list[BtwSessionInfo] = Field(max_length=BTW_CATALOG_LIMIT + BTW_RECORD_LIMIT)
+
+    @model_validator(mode="after")
+    def check_catalog_capacity(self):
+        saved = sum(row.read_only for row in self.sessions)
+        if saved > BTW_RECORD_LIMIT or len(self.sessions) - saved > BTW_CATALOG_LIMIT:
+            raise ValueError("side chat catalog capacity exceeded")
+        return self
 
 
 class BtwClosed(_Base):
-    """Wrapper -> owner: one resident side chat was explicitly discarded."""
+    """Wrapper -> owner: a side chat or saved record was closed."""
 
     type: Literal["btw_closed"] = "btw_closed"
     btw_sid: WireId

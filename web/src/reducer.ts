@@ -537,6 +537,7 @@ export interface BtwChat {
   sid: string;
   engine: Engine;
   createdAt: number;
+  readOnly?: boolean;
   state: "idle" | "running" | "interrupting" | "draining";
 }
 
@@ -3855,8 +3856,8 @@ function reduceEvent(
   switch (e.type) {
     case "btw_sync": {
       if (e.revision < state.btwRevision) return state;
-      const oldChats = new Set(Object.values(state.btwByParentSid).flatMap(
-        (group) => group.chats.map((chat) => chat.sid)));
+      const oldChats = new Map(Object.values(state.btwByParentSid).flatMap(
+        (group) => group.chats.map((chat) => [chat.sid, chat] as const)));
       const grouped: Record<string, BtwChat[]> = {};
       for (const item of e.sessions) {
         const chats = grouped[item.parent_sid] ?? [];
@@ -3866,6 +3867,7 @@ function reduceEvent(
             engine: item.engine,
             createdAt: item.created_at,
             state: item.state ?? "idle",
+            ...(item.read_only ? { readOnly: true } : {}),
           });
         }
         grouped[item.parent_sid] = chats;
@@ -3878,6 +3880,12 @@ function reduceEvent(
           a.createdAt - b.createdAt || a.sid.localeCompare(b.sid));
         for (const chat of chats) {
           retained.add(chat.sid);
+          // A reading copy has no live queue, controls or unanswered prompts.
+          // Never expose the old input while waiting for its first replay.
+          if (chat.readOnly && !oldChats.get(chat.sid)?.readOnly) {
+            runtimes[chat.sid] = { ...createRuntime(), loading: true };
+            continue;
+          }
           const runtime = runtimes[chat.sid];
           // A sequenced live State is newer than a catalog snapshot that can
           // race it on an already-synced socket. After disconnect every runtime
@@ -3890,10 +3898,11 @@ function reduceEvent(
         const previous = state.btwByParentSid[parentSid];
         const activeSid = previous
           && chats.some((chat) => chat.sid === previous.activeSid)
-          ? previous.activeSid : chats[chats.length - 1].sid;
+          ? previous.activeSid
+          : ([...chats].reverse().find(chat => !chat.readOnly) ?? chats[chats.length - 1]).sid;
         btwByParentSid[parentSid] = { chats, activeSid };
       }
-      for (const oldSid of oldChats) {
+      for (const oldSid of oldChats.keys()) {
         if (!retained.has(oldSid)) delete runtimes[oldSid];
       }
       return {
@@ -6536,6 +6545,10 @@ function reduceEvent(
         rt.loading = rt.historyInvalidated;
       }, true), wrapperOnline: true };
     case "error": {
+      if (e.code === "btw_record_unavailable" && e.sid?.startsWith("btw-")) {
+        const next = patch(state, e.sid, rt => { rt.loading = false; });
+        return { ...next, ...commandBanner(state, "侧聊记录暂时无法读取或更新，请重试。") };
+      }
       if (e.code === "dsh_not_configured" && ownership?.engine === "dsh") {
         return { ...state, dshError: e.message };
       }

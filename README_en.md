@@ -43,6 +43,15 @@ paging and the dark-theme snow effect.
 - **Manage longer tasks.** `/goal` exposes each engine's native progress, budget
   and controls. Use `/btw` in Claude, Codex or DSH (0.3.0-rc.4 or 0.4.0-rc.2) with the side chat
   plugin enabled to ask a separate question while the main task continues.
+  A refresh or reconnect keeps working side chats interactive. If a temporary Claude or Codex
+  chat expires, sign in with the same account on a phone or computer and connect to the original
+  device to read it. Click × on its tab to delete the copy across devices. Read-only copies do
+  not count against the live chat limit. DSH uses its own recovery mechanism.
+  The Wrapper saves questions, visible answers, timestamps, filenames and image counts in
+  `btw-records/history.sqlite3` under its state directory. It does not copy attachments.
+  Each copy includes up to 64 recent turns within the replay limits. The panel indicates truncation.
+  Saving is limited to 128 copies per account and 32 MiB of compressed content per device.
+  A warning appears when saving fails. Existing chats are never evicted to make room.
   Enable conversation navigation in Settings → Appearance → Reading and input.
   Each side chat with at least two questions gets its own navigation rail and
   remembers its reading position. Hover over a mark to preview and click to jump.
