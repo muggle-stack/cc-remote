@@ -140,18 +140,20 @@ _SUMMARY_LIVE_FIELD_MAX_CHARS = 4 * 1024
 _SUMMARY_LIVE_BLOCK_MAX = 24
 _SUMMARY_BLOCK_MAX = 32
 _VOLATILE_EVENT_FIELDS = frozenset({"ts", "seq", "to", "route_id"})
+# A scalar subquery can lose SQLite's JSON subtype (observed on 3.55).
+# Restore it at the json_set boundary so events stays an array, even when empty.
 _SUMMARY_PAGE_PAYLOAD_SQL = """
 json_set(
     payload_json,
     '$.events',
-    COALESCE(
+    json(COALESCE(
         (
             SELECT json_group_array(json(event.value))
             FROM json_each(payload_json, '$.events') AS event
             WHERE json_extract(event.value, '$.type') IN ('model', 'effort')
         ),
-        json('[]')
-    )
+        '[]'
+    ))
 )
 """.strip()
 _PRUNED_TABLES = (
