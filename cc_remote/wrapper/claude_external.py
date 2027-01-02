@@ -309,6 +309,19 @@ def classify_claude_growth(
 
 
 _NODE_BINARY = re.compile(r"node(?:js)?(?:[-.]?[0-9]+(?:\.[0-9]+)*)?")
+_NODE_FLAGS = frozenset({
+    b"--preserve-symlinks", b"--preserve-symlinks-main", b"--no-warnings",
+    b"--enable-source-maps", b"--no-deprecation", b"--throw-deprecation",
+    b"--trace-deprecation", b"--trace-warnings", b"--trace-uncaught",
+    b"--inspect", b"--inspect-brk", b"--expose-gc",
+})
+_NODE_VALUE_OPTIONS = frozenset({
+    b"-r", b"--require", b"--import", b"--loader", b"--experimental-loader",
+    b"-C", b"--conditions", b"--env-file", b"--env-file-if-exists",
+})
+_NODE_NON_SCRIPT = frozenset({
+    b"-", b"-e", b"--eval", b"-p", b"--print", b"-c", b"--check", b"--test", b"--run",
+})
 
 
 def _command_path(path: str) -> str:
@@ -321,7 +334,13 @@ def _native_claude(path: str) -> bool:
             or re.search(r"/claude/versions/\d+\.\d+\.\d+[\w.+-]*\Z", path) is not None)
 
 
-def _claude_entrypoint(args: tuple[bytes, ...] | None) -> int | None:
+def _node_claude_script(arg: bytes) -> bool:
+    script = _command_path(os.fsdecode(arg).replace("\\", "/"))
+    return (script.endswith("/bin/claude")
+            or re.search(r"(?:^|/)claude-code/(?:cli|index)\.m?js\Z", script) is not None)
+
+
+def _claude_entrypoint(args: tuple[bytes, ...] | None) -> int | Literal["uncertain"] | None:
     if not args:
         return None
     # Filenames, editor arguments and prompts are not entry points. Only Node
@@ -330,17 +349,30 @@ def _claude_entrypoint(args: tuple[bytes, ...] | None) -> int | None:
     index = 0
     if _NODE_BINARY.fullmatch(os.path.basename(command)):
         index = 1
-        while index < len(args) and args[index] in {
-            b"--preserve-symlinks", b"--preserve-symlinks-main", b"--no-warnings",
-            b"--enable-source-maps",
-        }:
+        uncertain = False
+        while index < len(args) and args[index].startswith(b"-"):
+            option, equals, _ = args[index].partition(b"=")
             index += 1
-        if index == len(args):
+            if option == b"--" and not equals:
+                break
+            if option in _NODE_NON_SCRIPT:
+                return None
+            if option in _NODE_VALUE_OPTIONS:
+                if not equals:
+                    index += 1
+            elif equals and option in {b"--max-old-space-size", b"--max_old_space_size"}:
+                continue
+            elif option not in _NODE_FLAGS:
+                # An unknown switch may consume a value. A plausible CLI
+                # makes this profile uncertain, never a target for takeover.
+                uncertain = True
+                if (not equals and index < len(args) and not args[index].startswith(b"-")
+                        and not _node_claude_script(args[index])):
+                    index += 1
+        if index >= len(args) or not _node_claude_script(args[index]):
             return None
-        script = _command_path(os.fsdecode(args[index]).replace("\\", "/"))
-        if (not script.endswith("/bin/claude")
-                and not re.search(r"(?:^|/)claude-code/(?:cli|index)\.m?js\Z", script)):
-            return None
+        if uncertain:
+            return "uncertain"
     elif not _native_claude(command):
         return None
     if len(args) > index + 1 and args[index + 1] in _BACKGROUND_ROLES:
@@ -356,7 +388,7 @@ def can_terminate_claude(identity: ProcessIdentity) -> bool:
     """A process can exec a different program without changing PID/start time."""
     args = process_command(identity)
     index = _claude_entrypoint(args)
-    if not args or index is None:
+    if not args or not isinstance(index, int):
         return False
     if sys.platform == "darwin":
         executable = darwin_process_executable(identity)
@@ -520,6 +552,12 @@ def _darwin_claude_session_holders(
             continue
         if not account_sids:
             continue
+        entry = _claude_entrypoint(args)
+        if not isinstance(entry, int):
+            incomplete.update(account_sids)
+            continue
+        # Node's -r preloads a module. Only Claude's own -r selects a session.
+        args = args[entry:]
         sid_by_arg = _scoped_sid_by_arg(
             account_sids, native_session_ids)
         registered, native_sid = registered_session(identity, config_root)
@@ -704,6 +742,11 @@ def claude_session_holders(
                 continue
             if not account_sids:
                 continue
+            entry = _claude_entrypoint(args)
+            if not isinstance(entry, int):
+                incomplete.update(account_sids)
+                continue
+            args = args[entry:]
             sid_by_arg = _scoped_sid_by_arg(
                 account_sids, native_session_ids)
             registered, native_sid = registered_session(

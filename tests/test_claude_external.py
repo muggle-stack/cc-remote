@@ -591,12 +591,53 @@ def test_claude_scan_only_accepts_actual_entrypoints(tmp_path):
         ("vim", script), ("node", "-e", "claude"), ("node", "app.js", "claude"),
         ("node", script, "daemon"), ("node", "--no-warnings", script),
         ("node", "claude"), ("node", "./claude"),
+        ("node", "--eval", "code", script), ("node", "--print=true", script),
+        ("node", "--require", script, "app.js"), ("node", "--no-deprecation", "app.js", script),
+        ("node", "--no-deprecation", script, "daemon"), ("node", "-r"),
     ], 300):
         _fake_process(proc, pid, pid + 1, cwd=tmp_path, cmdline=cmd)
     scan = claude_session_holders(
         {"sid": "transcript"}, {"sid": str(tmp_path)}, wrapper_pid=900, proc_root=str(proc))
     assert scan.complete
     assert scan.holders["sid"] == {ProcessIdentity(306, 307)}
+
+
+@pytest.mark.parametrize("flags", [
+    ("--no-deprecation",), ("--trace-warnings", "--max-old-space-size=4096", "--"),
+    ("-r", "preload", "--import=node:path"), ("--require=preload", "--conditions", "dev"),
+])
+def test_node_flags_before_claude_are_not_session_arguments(tmp_path, monkeypatch, flags):
+    proc = tmp_path / "proc"
+    script = "/opt/node_modules/@anthropic-ai/claude-code/cli.js"
+    cmd = ("node", *flags, script, "-r", "actual")
+    _fake_process(proc, 309, 310, cwd=tmp_path, cmdline=cmd)
+    paths = {"actual": "a.jsonl", "preload": "b.jsonl"}
+    scan = claude_session_holders(paths, {}, wrapper_pid=900, proc_root=str(proc))
+    assert scan.complete
+    assert scan.holders == {"actual": {ProcessIdentity(309, 310)}, "preload": set()}
+    module = claude_external_module
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module, "process_command", lambda _: tuple(map(os.fsencode, cmd)))
+    monkeypatch.setattr(module.os, "readlink", lambda _: "/usr/bin/node")
+    assert module.can_terminate_claude(ProcessIdentity(309, 310))
+
+
+def test_unknown_node_option_limits_uncertainty_to_its_profile(tmp_path, monkeypatch):
+    module = claude_external_module
+    proc = tmp_path / "proc"
+    config = tmp_path / "work"
+    cmd = ("node", "--future-option", "value", "/opt/@anthropic-ai/claude-code/cli.js")
+    _fake_process(proc, 310, 311, cwd=tmp_path, cmdline=cmd,
+                  environ=(f"CLAUDE_CONFIG_DIR={config}",))
+    scan = claude_session_holders(
+        {"personal": "a.jsonl", "work": "b.jsonl"}, {}, wrapper_pid=900, proc_root=str(proc),
+        config_dirs={"personal": str(tmp_path / "personal"), "work": str(config)})
+    assert not scan.complete and scan.incomplete_sids == {"work"}
+    assert not any(scan.holders.values())
+    monkeypatch.setattr(module, "process_command", lambda _: tuple(map(os.fsencode, cmd)))
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/usr/bin/node"))
+    monkeypatch.setattr(module.os, "readlink", lambda _: "/usr/bin/node")
+    assert not module.can_terminate_claude(ProcessIdentity(310, 311))
 
 
 def test_claude_takeover_revalidates_image_before_signalling(monkeypatch):
@@ -709,6 +750,19 @@ def _darwin_scan(monkeypatch, processes, cwds, identities=None,
         claude_external_module, "process_identity",
         lambda pid: stable.get(pid),
     )
+
+
+def test_darwin_node_flags_respect_the_script_boundary(monkeypatch):
+    identity = ProcessIdentity(205, 2005)
+    script = b"/opt/@anthropic-ai/claude-code/cli.js"
+    paths = {"preload": "a", "actual": "b"}
+    args = (b"node", b"--no-deprecation", b"-r", b"preload", script, b"--resume", b"actual")
+    _darwin_scan(monkeypatch, [(identity, 1, 1, args)], {})
+    scan = claude_session_holders(paths, {}, wrapper_pid=900)
+    assert scan.complete and scan.holders == {"actual": {identity}, "preload": set()}
+    _darwin_scan(monkeypatch, [(identity, 1, 1, (b"node", b"--future-flag", script))], {})
+    scan = claude_session_holders(paths, {}, wrapper_pid=900)
+    assert not scan.complete and not any(scan.holders.values())
 
 
 def test_claude_scan_on_darwin_binds_explicit_session_before_growth(
