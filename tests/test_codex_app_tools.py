@@ -293,6 +293,10 @@ def test_runtime_update_changes_generation_without_app_or_pipe_restart(monkeypat
 
 def test_runtime_replaced_during_signature_validation_stays_unavailable(monkeypatch, tmp_path):
     node = _ready_app(monkeypatch, tmp_path)
+    # Model an already installed macOS app. On Linux the fixture creation
+    # and both equal-size writes in the mock can land in one ext4 tick.
+    info = node.stat()
+    os.utime(node, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
     monkeypatch.setattr(tools, "_signed", lambda _path: node.write_text("replacement"))
     assert tools.discover(tmp_path, tmp_path)["state"] == "unavailable"
 
