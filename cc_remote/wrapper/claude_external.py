@@ -25,6 +25,7 @@ from cc_remote.wrapper.process_scan import (
     _process_start_ticks,
     _process_stat,
     darwin_process_cwd,
+    darwin_process_executable,
     darwin_process_snapshot,
     process_command_environment_value,
     process_command,
@@ -307,27 +308,120 @@ def classify_claude_growth(
     return "unknown", ()
 
 
-def _is_claude_cli(args: tuple[bytes, ...] | None) -> bool:
+_NODE_BINARY = re.compile(r"node(?:js)?(?:[-.]?[0-9]+(?:\.[0-9]+)*)?")
+_NODE_FLAGS = frozenset({
+    b"--preserve-symlinks", b"--preserve-symlinks-main", b"--no-warnings",
+    b"--enable-source-maps", b"--no-deprecation", b"--throw-deprecation",
+    b"--trace-deprecation", b"--trace-warnings", b"--trace-uncaught",
+    b"--inspect", b"--inspect-brk", b"--expose-gc",
+})
+_NODE_VALUE_OPTIONS = frozenset({
+    b"-r", b"--require", b"--import", b"--loader", b"--experimental-loader",
+    b"-C", b"--conditions", b"--env-file", b"--env-file-if-exists",
+})
+_NODE_NON_SCRIPT = frozenset({
+    b"-", b"-e", b"--eval", b"-p", b"--print", b"-c", b"--check", b"--test", b"--run",
+})
+
+
+def _command_path(path: str) -> str:
+    # Use the same name rules for argv and the independently observed image.
+    return path.lower() if sys.platform == "darwin" else path
+
+
+def _native_claude(path: str) -> bool:
+    return (os.path.basename(path) in _CLAUDE_COMMANDS
+            or re.search(r"/claude/versions/\d+\.\d+\.\d+[\w.+-]*\Z", path) is not None)
+
+
+def _installed_node_cli(script: str) -> bool:
+    return (os.path.isabs(script)
+            and re.search(r"/@anthropic-ai/claude-code/(?:cli|index)\.m?js\Z",
+                          os.path.realpath(script)) is not None)
+
+
+def _node_claude_script(arg: bytes) -> bool:
+    raw = os.fsdecode(arg)
+    script = _command_path(raw.replace("\\", "/"))
+    # npm may keep the project's launcher in argv. Never resolve relative
+    # scripts against the Wrapper's cwd or use them to authorize takeover.
+    return (script.endswith("/bin/claude")
+            or (script.endswith("/claude") and _installed_node_cli(raw))
+            or (not os.path.isabs(raw)
+                and re.search(r"(?:^|/)node_modules/\.bin/claude\Z", script) is not None)
+            or re.search(r"(?:^|/)claude-code/(?:cli|index)\.m?js\Z", script) is not None)
+
+
+def _claude_entrypoint(args: tuple[bytes, ...] | None) -> int | Literal["uncertain"] | None:
     if not args:
+        return None
+    # Filenames, editor arguments and prompts are not entry points. Only Node
+    # may name the CLI in a separate script argument.
+    command = _command_path(os.fsdecode(args[0]).replace("\\", "/"))
+    index = 0
+    if _NODE_BINARY.fullmatch(os.path.basename(command)):
+        index = 1
+        uncertain = False
+        while index < len(args) and args[index].startswith(b"-"):
+            option, equals, _ = args[index].partition(b"=")
+            index += 1
+            if option == b"--" and not equals:
+                break
+            if option in _NODE_NON_SCRIPT:
+                return None
+            if option in _NODE_VALUE_OPTIONS:
+                if not equals:
+                    index += 1
+            elif equals and option in {b"--max-old-space-size", b"--max_old_space_size"}:
+                continue
+            elif option not in _NODE_FLAGS:
+                # An unknown switch may consume a value. A plausible CLI
+                # makes this profile uncertain, never a target for takeover.
+                uncertain = True
+                if (not equals and index < len(args) and not args[index].startswith(b"-")
+                        and not _node_claude_script(args[index])):
+                    index += 1
+        if index >= len(args) or not _node_claude_script(args[index]):
+            return None
+        if uncertain:
+            return "uncertain"
+    elif not _native_claude(command):
+        return None
+    if len(args) > index + 1 and args[index + 1] in _BACKGROUND_ROLES:
+        return None
+    return index
+
+
+def _is_claude_cli(args: tuple[bytes, ...] | None) -> bool:
+    return _claude_entrypoint(args) is not None
+
+
+def can_terminate_claude(identity: ProcessIdentity) -> bool:
+    """A process can exec a different program without changing PID/start time."""
+    args = process_command(identity)
+    index = _claude_entrypoint(args)
+    if not args or not isinstance(index, int):
         return False
-    # Recent native installers leave a daemon and pre-warmed background PTYs
-    # alive after the interactive terminal exits. They do not own a transcript
-    # and must not manufacture a permanent read-only session.
-    if len(args) > 1 and args[1] in _BACKGROUND_ROLES:
+    if sys.platform == "darwin":
+        executable = darwin_process_executable(identity)
+        if executable is None:
+            return False
+        image = str(executable)
+    elif sys.platform == "linux":
+        try:
+            image = os.readlink(f"/proc/{identity.pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return False
+    else:
         return False
-    for raw in args[:3]:
-        value = os.fsdecode(raw)
-        name = os.path.basename(value).lower()
-        if name in _CLAUDE_COMMANDS:
-            return True
-        normalized = value.replace("\\", "/").lower()
-        if "/claude/versions/" in normalized:
-            return True
-        if "claude-code" in normalized and name in {
-            "cli.js", "cli.mjs", "index.js", "index.mjs",
-        }:
-            return True
-    return False
+    image = _command_path(image)
+    if index:
+        # A script named "claude" is weak evidence. Only an installation
+        # resolving to the actual npm package permits signalling Node.
+        script = os.fsdecode(args[index])
+        return (_NODE_BINARY.fullmatch(os.path.basename(image)) is not None
+                and _installed_node_cli(script))
+    return _native_claude(image)
 
 
 def _explicit_session_ids(
@@ -469,6 +563,12 @@ def _darwin_claude_session_holders(
             continue
         if not account_sids:
             continue
+        entry = _claude_entrypoint(args)
+        if not isinstance(entry, int):
+            incomplete.update(account_sids)
+            continue
+        # Node's -r preloads a module. Only Claude's own -r selects a session.
+        args = args[entry:]
         sid_by_arg = _scoped_sid_by_arg(
             account_sids, native_session_ids)
         registered, native_sid = registered_session(identity, config_root)
@@ -653,6 +753,11 @@ def claude_session_holders(
                 continue
             if not account_sids:
                 continue
+            entry = _claude_entrypoint(args)
+            if not isinstance(entry, int):
+                incomplete.update(account_sids)
+                continue
+            args = args[entry:]
             sid_by_arg = _scoped_sid_by_arg(
                 account_sids, native_session_ids)
             registered, native_sid = registered_session(
