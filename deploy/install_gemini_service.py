@@ -21,6 +21,7 @@ from cc_remote.antigravity_service import GEMINI_SWITCH_FENCE, service_control
 from cc_remote.claude_service.wire import private_directory
 from cc_remote.config import valid_machine_id
 from cc_remote.update_jobs import read_json, write_json
+from deploy.user_units import user_unit
 
 LABEL = "com.muggle.cc-remote.gemini-service"
 UNIT = "cc-remote-gemini-service.service"
@@ -58,7 +59,7 @@ def unit_destination(wrapper_state):
     if sys.platform == "darwin":
         return Path.home() / "Library/LaunchAgents" / f"{LABEL}.{suffix}.plist"
     if sys.platform == "linux":
-        return Path.home() / ".config/systemd/user" / f"{UNIT.removesuffix('.service')}-{suffix}.service"
+        return user_unit(f"{UNIT.removesuffix('.service')}-{suffix}.service")
     raise ValueError("Gemini service requires macOS or Linux")
 
 

@@ -331,6 +331,71 @@ def service_roots(row: dict) -> list[Path]:
     raise AssertionError('service discovery did not finish')
 
 
+def user_unit_roots(row: dict) -> tuple[Path, ...]:
+    """Keep the default and the bound service's config roots even while logged out.
+
+    Never substitute the cleanup operator's environment for the service user's.
+    """
+    home = Path(row["home"])
+    roots = [home / ".config/systemd/user"]
+    if sys.platform != "linux":
+        return tuple(roots)
+
+    def add(value: str) -> None:
+        if not value:
+            return
+        require(not re.search(r'[\\%$\x00-\x1f]', value) and '..' not in Path(value).parts,
+                'ambiguous XDG_CONFIG_HOME requires explicit retention inventory')
+        if Path(value).is_absolute():
+            roots.append(Path(value) / "systemd/user")
+
+    if profile := row.get("linux_service"):
+        from deploy.linux_service import environment, validate
+        add(environment(validate(profile)).get("XDG_CONFIG_HOME", ""))
+    elif row.get("service_file") and Path(row["service_file"]).suffix == ".service":
+        from deploy.retention_services import environment_files, observe
+        # Take a superset, including overridden assignments. No shell execution.
+        unit = Path(row["service_file"])
+        definitions = [unit]
+        try:
+            with os.scandir(unit.with_suffix(".service.d")) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".conf"):
+                        definitions.append(Path(entry.path))
+                        require(len(definitions) <= 256, 'too many bound service drop-ins')
+        except FileNotFoundError:
+            pass
+        files = set()
+        total = 0
+        for definition in definitions:
+            _, raw, _ = observe(definition, MAX_SERVICE_FILE)
+            total += len(raw)
+            require(total <= MAX_SERVICE_INPUTS, 'bound service files exceed scan bound')
+            for line in service_lines(raw):
+                key, _, value = line.partition(b'=')
+                if key.strip() == b'Environment' and b'XDG_CONFIG_HOME' in value:
+                    for field in shlex.split(value.decode()):
+                        if field.startswith('XDG_CONFIG_HOME='):
+                            add(field.partition('=')[2])
+            files.update(environment_files(definition, raw))
+            require(len(files) <= 8192, 'too many bound service environment files')
+        for path, optional in files:
+            record, data, _ = observe(path, MAX_SERVICE_FILE)
+            total += len(data)
+            require(total <= MAX_SERVICE_INPUTS, 'bound service files exceed scan bound')
+            require(optional or record['kind'] != 'missing', 'service environment file unavailable')
+            for line in service_lines(data):
+                key, _, value = line.partition(b'=')
+                if key.strip() == b'XDG_CONFIG_HOME':
+                    value = value.strip().decode()
+                    if value.startswith(("'", '"')):
+                        fields = shlex.split(value)
+                        require(len(fields) == 1, 'ambiguous XDG_CONFIG_HOME')
+                        value = fields[0]
+                    add(value)
+    return tuple(dict.fromkeys(roots))
+
+
 def _service_roots_once(row: dict) -> list[Path]:
     home = Path(row["home"])
     if sys.platform == "darwin":
@@ -380,8 +445,9 @@ def _service_roots_once(row: dict) -> list[Path]:
             active_users.remove(account.pw_uid)
     require(not active_users, "an active user manager has no discoverable service account")
     # A bound service can deliberately use a different HOME from passwd.
-    roots.extend([home / '.config/systemd/user', home / '.config/systemd/user.control',
-                  home / '.local/share/systemd/user'])
+    for directory in user_unit_roots(row):
+        roots.extend((directory, directory.with_name('user.control')))
+    roots.append(home / '.local/share/systemd/user')
     return list(dict.fromkeys(roots))
 
 
@@ -404,7 +470,7 @@ def service_lines(raw: bytes) -> list[bytes]:
     return lines
 
 
-def service_environment_files(raw: bytes) -> list[tuple[Path, bool]]:
+def service_environment_files(raw: bytes, *, home: Path | None = None) -> list[tuple[Path, bool]]:
     """Find literal systemd EnvironmentFile paths without interpreting shell syntax.
 
     Keep a superset across sections, repeated assignments and resets: retaining
@@ -415,6 +481,8 @@ def service_environment_files(raw: bytes) -> list[tuple[Path, bool]]:
         key, separator, value = line.partition(b'=')
         if not separator or key.strip() != b'EnvironmentFile':
             continue
+        if home is not None:
+            value = value.replace(b'%h', os.fsencode(home))
         name = value.strip().decode('utf-8')
         if not name:  # reset: do not discard dependencies already discovered
             continue
@@ -693,6 +761,7 @@ def native_configuration_dependencies(row: dict, candidates: list[Path]) -> list
 
 
 def inspect_service_files(files: set[Path], candidates: list[Path], *,
+                          user_home: Path | None = None, user_roots: tuple[Path, ...] = (),
                           observed_inputs: dict[Path, bytes] | None = None,
                           approved_inputs: frozenset[Path] = frozenset(),
                           environment_inputs: frozenset[Path] = frozenset(),
@@ -947,7 +1016,10 @@ def inspect_service_files(files: set[Path], candidates: list[Path], *,
     for path in sorted(files):
         try:
             raw = inspect(path, environment=path in environment_inputs)
-            for env, optional in service_environment_files(raw) if observed_inputs is None else []:
+            if observed_inputs is not None:
+                continue
+            home = user_home if any(path.is_relative_to(root) for root in user_roots) else None
+            for env, optional in service_environment_files(raw, home=home):
                 if optional and not env.exists() and not env.is_symlink():
                     continue
                 inspect(env, environment=True)

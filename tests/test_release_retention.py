@@ -252,6 +252,46 @@ def systemd_paths(tmp_path, monkeypatch):
     return home, paths, calls
 
 
+@pytest.mark.parametrize("setting", ["unit", "env", "drop-in"])
+def test_dormant_user_service_uses_bound_xdg_not_callers(systemd_paths, monkeypatch, setting):
+    from deploy import retention_services
+    home, paths, _ = systemd_paths
+    command = retention.command
+    monkeypatch.setattr(retention, "command", lambda argv: "" if "list-units" in argv else command(argv))
+    config = home / "custom config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "unrelated"))
+    wrapper = paths["system"][0] / "wrapper.service"
+    wrapper.parent.mkdir(parents=True)
+    if setting == "unit":
+        wrapper.write_text(f'[Service]\nEnvironment="XDG_CONFIG_HOME={config}"\n')
+    else:
+        env = home / "wrapper.env"
+        env.write_text(f'XDG_CONFIG_HOME="{config}"\n')
+        target = wrapper
+        if setting == "drop-in":
+            wrapper.write_text("[Service]\n")
+            target = wrapper.with_suffix(".service.d") / "user.conf"
+            target.parent.mkdir()
+        target.write_text(f'[Service]\nEnvironmentFile={env}\n')
+    context = {"home": str(home), "service_file": str(wrapper)}
+    units = config / "systemd/user"
+    units.mkdir(parents=True)
+    old = home / "old"
+    old.mkdir()
+    worker_env = home / "worker.env"
+    worker_env.write_text(f"ENGINE_HOME={old}\n")
+    unit = units / "worker.service"
+    unit.write_text("[Service]\nEnvironmentFile=%h/worker.env\n")
+    roots = retention.service_roots(context)
+    assert units in roots and units.with_name("user.control") in roots
+    assert home / ".config/systemd/user" in roots
+    assert home / "unrelated/systemd/user" not in roots
+    assert retention.service_dependencies(context, [old]) == [str(old)]
+    observed = retention_services.observe_inputs(context, set(), [old])
+    assert observed.unit_environment[unit] == {worker_env}
+    assert old in observed.references
+
+
 @pytest.mark.parametrize('scope,index', [
     ('system', 0), ('system', 1), ('system', 2), ('system', 3),
     ('system', 4), ('system', 5), ('global', 0), ('global', 1),

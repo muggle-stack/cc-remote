@@ -40,6 +40,19 @@ stopasgroup=true
     return root, profile
 
 
+def test_retention_reads_bound_supervisor_xdg_home(binding, monkeypatch):
+    from deploy.release_retention import user_unit_roots
+
+    root, profile = binding
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/unrelated")
+    config = root / "config"
+    with Path(profile["env_file"]).open("a") as stream:
+        stream.write(f'XDG_CONFIG_HOME={config}\n')
+    assert user_unit_roots({"home": profile["home"], "linux_service": profile}) == (
+        Path(profile["home"]) / ".config/systemd/user", config / "systemd/user")
+
+
 def test_named_program_rewrite_preserves_other_sections_and_policy(binding):
     root, profile = binding
     path = Path(profile['service_file'])
@@ -344,3 +357,14 @@ def test_snapshot_uses_bound_private_state_directory(binding):
                          '--destination', str(destination)]) == 0
     manifest = json.loads((destination / 'manifest.json').read_text())
     assert manifest['wrapper_state']['directory'] == str(Path(profile['home']) / 'private')
+
+
+def test_codex_only_preflight_needs_no_default_claude(fresh_binding, monkeypatch):
+    root, profile = fresh_binding
+    monkeypatch.setattr(service, "rpc", lambda _: SimpleNamespace(
+        getProcessInfo=lambda _: {"statename": "STOPPED", "pid": 0, "start": 0}))
+    service.preflight(root, profile)
+    with Path(profile["env_file"]).open("a") as f:
+        f.write(f"CLAUDE_BIN={root}/missing\n")
+    with pytest.raises(ValueError, match="Claude CLI"):
+        service.preflight(root, profile)
