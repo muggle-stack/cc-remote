@@ -25,6 +25,7 @@ from cc_remote.wrapper.process_scan import (
     _process_start_ticks,
     _process_stat,
     darwin_process_cwd,
+    darwin_process_executable,
     darwin_process_snapshot,
     process_command_environment_value,
     process_command,
@@ -307,27 +308,77 @@ def classify_claude_growth(
     return "unknown", ()
 
 
-def _is_claude_cli(args: tuple[bytes, ...] | None) -> bool:
+_NODE_BINARY = re.compile(r"node(?:js)?(?:[-.]?[0-9]+(?:\.[0-9]+)*)?")
+
+
+def _command_path(path: str) -> str:
+    # Use the same name rules for argv and the independently observed image.
+    return path.lower() if sys.platform == "darwin" else path
+
+
+def _native_claude(path: str) -> bool:
+    return (os.path.basename(path) in _CLAUDE_COMMANDS
+            or re.search(r"/claude/versions/\d+\.\d+\.\d+[\w.+-]*\Z", path) is not None)
+
+
+def _claude_entrypoint(args: tuple[bytes, ...] | None) -> int | None:
     if not args:
-        return False
-    # Recent native installers leave a daemon and pre-warmed background PTYs
-    # alive after the interactive terminal exits. They do not own a transcript
-    # and must not manufacture a permanent read-only session.
-    if len(args) > 1 and args[1] in _BACKGROUND_ROLES:
-        return False
-    for raw in args[:3]:
-        value = os.fsdecode(raw)
-        name = os.path.basename(value).lower()
-        if name in _CLAUDE_COMMANDS:
-            return True
-        normalized = value.replace("\\", "/").lower()
-        if "/claude/versions/" in normalized:
-            return True
-        if "claude-code" in normalized and name in {
-            "cli.js", "cli.mjs", "index.js", "index.mjs",
+        return None
+    # Filenames, editor arguments and prompts are not entry points. Only Node
+    # may name the CLI in a separate script argument.
+    command = _command_path(os.fsdecode(args[0]).replace("\\", "/"))
+    index = 0
+    if _NODE_BINARY.fullmatch(os.path.basename(command)):
+        index = 1
+        while index < len(args) and args[index] in {
+            b"--preserve-symlinks", b"--preserve-symlinks-main", b"--no-warnings",
+            b"--enable-source-maps",
         }:
-            return True
-    return False
+            index += 1
+        if index == len(args):
+            return None
+        script = _command_path(os.fsdecode(args[index]).replace("\\", "/"))
+        if (not script.endswith("/bin/claude")
+                and not re.search(r"(?:^|/)claude-code/(?:cli|index)\.m?js\Z", script)):
+            return None
+    elif not _native_claude(command):
+        return None
+    if len(args) > index + 1 and args[index + 1] in _BACKGROUND_ROLES:
+        return None
+    return index
+
+
+def _is_claude_cli(args: tuple[bytes, ...] | None) -> bool:
+    return _claude_entrypoint(args) is not None
+
+
+def can_terminate_claude(identity: ProcessIdentity) -> bool:
+    """A process can exec a different program without changing PID/start time."""
+    args = process_command(identity)
+    index = _claude_entrypoint(args)
+    if not args or index is None:
+        return False
+    if sys.platform == "darwin":
+        executable = darwin_process_executable(identity)
+        if executable is None:
+            return False
+        image = str(executable)
+    elif sys.platform == "linux":
+        try:
+            image = os.readlink(f"/proc/{identity.pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return False
+    else:
+        return False
+    image = _command_path(image)
+    if index:
+        # A script named "claude" is weak evidence. Only an installation
+        # resolving to the actual npm package permits signalling Node.
+        script = os.fsdecode(args[index])
+        return (_NODE_BINARY.fullmatch(os.path.basename(image)) is not None and os.path.isabs(script)
+                and re.search(r"/@anthropic-ai/claude-code/(?:cli|index)\.m?js\Z",
+                              os.path.realpath(script)) is not None)
+    return _native_claude(image)
 
 
 def _explicit_session_ids(

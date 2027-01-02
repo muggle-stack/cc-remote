@@ -466,6 +466,7 @@ from cc_remote.wrapper.claude_forks import (
     find_claude_fork,
 )
 from cc_remote.wrapper.claude_external import (
+    can_terminate_claude,
     claude_session_holders,
     classify_claude_growth,
 )
@@ -13912,6 +13913,9 @@ class WrapperMachine:
                     "refusing to migrate Claude process owned by another uid",
                     pid=identity.pid,
                 )
+                remaining.add(identity)
+                continue
+            if not can_terminate_claude(identity):
                 remaining.add(identity)
                 continue
             if process_identity(identity.pid) != identity:

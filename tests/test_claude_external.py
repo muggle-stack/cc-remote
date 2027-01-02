@@ -583,6 +583,79 @@ def test_prime_claude_ownership_resolves_against_all_watched_sessions(
     asyncio.run(go())
 
 
+def test_claude_scan_only_accepts_actual_entrypoints(tmp_path):
+    proc = tmp_path / "proc"
+    script = "/opt/node_modules/@anthropic-ai/claude-code/cli.js"
+    for pid, cmd in enumerate([
+        ("tail", "-f", "claude"), ("cat", "/home/me/claude/versions/2.1.311"),
+        ("vim", script), ("node", "-e", "claude"), ("node", "app.js", "claude"),
+        ("node", script, "daemon"), ("node", "--no-warnings", script),
+        ("node", "claude"), ("node", "./claude"),
+    ], 300):
+        _fake_process(proc, pid, pid + 1, cwd=tmp_path, cmdline=cmd)
+    scan = claude_session_holders(
+        {"sid": "transcript"}, {"sid": str(tmp_path)}, wrapper_pid=900, proc_root=str(proc))
+    assert scan.complete
+    assert scan.holders["sid"] == {ProcessIdentity(306, 307)}
+
+
+def test_claude_takeover_revalidates_image_before_signalling(monkeypatch):
+    identity = ProcessIdentity(240, 2040)
+    module = claude_external_module
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module, "process_command", lambda _: (b"claude",))
+    monkeypatch.setattr(module.os, "readlink", lambda _: "/usr/bin/tail")
+    assert not module.can_terminate_claude(identity)
+    monkeypatch.setattr(module.os, "readlink", lambda _: "/home/me/.local/share/claude/versions/2.1.311")
+    assert module.can_terminate_claude(identity)
+    monkeypatch.setattr(module, "process_command", lambda _: (b"tail", b"-f", b"claude"))
+    assert not module.can_terminate_claude(identity)
+
+
+@pytest.mark.parametrize("argv0,image,allowed", [
+    ("node", "node22", True), ("node-20", "node-20", True), ("nodejs", "nodejs.20.1", True),
+    ("node22", "node", True), ("node", "node22-helper", False),
+    ("node-wrapper", "node", False), ("node", "tail", False), ("node", "node..22", False),
+])
+def test_linux_claude_node_binary_names(tmp_path, monkeypatch, argv0, image, allowed):
+    identity = ProcessIdentity(240, 2040)
+    module = claude_external_module
+    script = tmp_path / "@anthropic-ai/claude-code/cli.js"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module, "process_command", lambda _: (argv0.encode(), os.fsencode(script)))
+    monkeypatch.setattr(module.os, "readlink", lambda _: "/usr/bin/" + image)
+    assert module.can_terminate_claude(identity) is allowed
+    monkeypatch.setattr(module, "process_command", lambda _: (argv0.encode(), os.fsencode(script), b"daemon"))
+    assert not module.can_terminate_claude(identity)
+
+
+def test_node_takeover_requires_an_installed_claude_entrypoint(tmp_path, monkeypatch):
+    identity = ProcessIdentity(240, 2040)
+    module = claude_external_module
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/usr/bin/node"))
+    shim = tmp_path / "bin/claude"
+    shim.parent.mkdir()
+    shim.write_text("// unrelated")
+    monkeypatch.setattr(module, "process_command", lambda _: (b"node", os.fsencode(shim)))
+    assert not module.can_terminate_claude(identity)
+    script = tmp_path / "node_modules/@anthropic-ai/claude-code/cli.js"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    shim.unlink()
+    shim.symlink_to(script)
+    assert module.can_terminate_claude(identity)
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/usr/bin/Node"))
+    assert module.can_terminate_claude(identity)
+    monkeypatch.setattr(module, "process_command", lambda _: (b"Claude",))
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/opt/bin/Claude"))
+    assert module.can_terminate_claude(identity)
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: None)
+    assert not module.can_terminate_claude(identity)
+
+
 def test_claude_process_scan_recognizes_native_installer_and_ignores_daemon(
     tmp_path,
 ):
@@ -780,6 +853,7 @@ def test_claude_takeover_signals_only_same_identity_and_uid(monkeypatch):
 
         signals = []
         monkeypatch.setattr(machine_module, "process_identity", current)
+        monkeypatch.setattr(machine_module, "can_terminate_claude", lambda item: item == identity)
         monkeypatch.setattr(
             machine_module, "process_owner_uid", lambda _pid: machine_module.os.getuid())
         monkeypatch.setattr(
