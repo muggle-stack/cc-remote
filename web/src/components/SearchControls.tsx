@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../icons";
 import type { Space } from "../protocol";
-import { label, labels, useSearchStyle } from "../use-session-search";
+import { label, labels } from "../use-session-search";
 import "./SessionSearch.css";
 
 const shortcut = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? "⌘ F" : "Ctrl + F";
@@ -196,8 +196,11 @@ export function SearchToolbar({
     </div>
   );
 }
-export function SearchSettings({ dismiss }: { dismiss: () => void }) {
-  const [style, setStyle] = useSearchStyle();
+export function SearchSettings({ style, setStyle, dismiss }: {
+  style: keyof typeof labels;
+  setStyle: (value: keyof typeof labels) => void;
+  dismiss: () => void;
+}) {
   return (
     <div className="cc-find search-setup">
       <div className="h spread">

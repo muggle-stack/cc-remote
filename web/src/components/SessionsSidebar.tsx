@@ -234,6 +234,10 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
     profilePresentationFor(s)?.fullLabel ?? s.claude_profile_label ?? s.codex_profile_label
       ?? accountOf(s) ?? "default", [accountOf, profilePresentationFor]);
   useEffect(() => {
+    if (search && open && window.matchMedia("(max-width:699px)").matches) onClose();
+  }, [search, open, onClose]);
+
+  useEffect(() => {
     bookmark.current = undefined;
     setSearch(null);
     const show = (event: Event) => setSearch({ scope: searchScope,

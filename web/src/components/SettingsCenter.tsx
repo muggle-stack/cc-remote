@@ -10,6 +10,7 @@ import { ENGINE_SHORTCUTS, usesAltEngineShortcuts } from "../engine-shortcuts";
 import ThemePicker, { type ThemePickerProps, type AppearanceTab } from "./ThemePicker";
 import { ResourceSettings, type ResourceDevice } from "./ResourceSettings";
 import { SearchSettings } from "./SearchControls";
+import { labels, useSearchStyle } from "../use-session-search";
 import "./SettingsCenter.css";
 
 interface NotificationProps {
@@ -148,6 +149,7 @@ export default function SettingsCenter(props: Props) {
   const [tab, setTab] = useState<AppearanceTab>("colors");
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
+  const [searchStyle, setSearchStyle] = useSearchStyle();
   const heading = useRef<HTMLHeadingElement>(null);
   const nav = useRef<HTMLElement>(null);
   const active = page ?? "appearance";
@@ -156,7 +158,7 @@ export default function SettingsCenter(props: Props) {
   const rows = shortcuts(props);
   const entries: Entry[] = [
     { page: "appearance", summary: appearance.choice === "system" ? "跟随系统" : appearance.mode === "dark" ? "深色" : "浅色" },
-    { page: "search", keywords: "搜索窗口 快捷小窗 分栏预览 搜索样式" },
+    { page: "search", keywords: "搜索窗口 快捷小窗 分栏预览 搜索样式", summary: labels[searchStyle] },
     { page: "notifications", summary: MODES[props.notificationMode],
       keywords: "会话通知 推送 消息 隐私 " + Object.values(MODES).join(" ") },
     { page: "shortcuts", keywords: rows.map(row => row.join(" ")).join(" ") },
@@ -241,7 +243,7 @@ export default function SettingsCenter(props: Props) {
       </header>
       {active === "appearance" && <ThemePicker {...props} tab={tab} onTab={setTab} />}
       {active !== "appearance" && <div className="settings-page" key={active}>
-        {active === "search" && <SearchSettings dismiss={onClose} />}
+        {active === "search" && <SearchSettings style={searchStyle} setStyle={setSearchStyle} dismiss={onClose} />}
         {active === "resources" && <ResourceSettings device={props.resourceDevice} name={props.deviceLabel} />}
         {active === "notifications" && <Notifications {...props} />}
         {active === "shortcuts" && <ShortcutList rows={rows} />}
