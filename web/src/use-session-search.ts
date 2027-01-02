@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import type { DshRead } from "./dsh-api";
-import type { DshItem, Engine, SessionSearchHit, Space } from "./protocol";
+import type { DshItem, Engine, ResourceMode, SessionSearchHit, Space } from "./protocol";
 import type { RelayWs } from "./ws";
 
 export type SearchRead = RelayWs["searchSessions"];
 export type SearchTarget = { term: string; hit?: SessionSearchHit };
 export type SearchScope = { machineId: string; engine: Engine; space: Space };
-export type SearchReaders = { readSearch?: SearchRead; readDsh?: DshRead; dshSid?: string };
+export type SearchReaders = { readSearch?: SearchRead; readDsh?: DshRead; dshSid?: string; searchMode?: ResourceMode | null };
 export type Hit = SessionSearchHit | DshItem;
 export type SearchTab = "all" | "name" | "text";
 export const clean = { project: "", profile: "", archive: false };
@@ -31,7 +31,7 @@ const blank: Results = { bySession: new Map(), next: 0, incomplete: 0, loading: 
 // Run one bounded request at a time. A query or scope change cancels both
 // the current read and any scheduled continuation (including IME edits).
 export function useSessionSearch(
-  { machineId, space, engine, readSearch, readDsh, dshSid }: SearchScope & SearchReaders,
+  { machineId, space, engine, readSearch, readDsh, dshSid, searchMode }: SearchScope & SearchReaders,
   ids: string[],
   term: string,
   archive: boolean,
@@ -39,7 +39,7 @@ export function useSessionSearch(
   prior?: Bookmark["snapshot"],
 ) {
   const catalog = JSON.stringify(ids);
-  const key = JSON.stringify([machineId, space, engine, term, archive, textOnly, catalog]);
+  const key = JSON.stringify([machineId, space, engine, term, archive, textOnly, catalog, searchMode]);
   // Restore only an exact match of the request scope and the ordered catalog.
   const restored = prior?.key === key ? prior : undefined;
   const [page, setPage] = useState({ key, start: restored?.next ?? 0, attempt: 0, stalls: 0 });
@@ -55,9 +55,10 @@ export function useSessionSearch(
   const dsh = engine === "dsh";
   useEffect(() => {
     const sessions: string[] = JSON.parse(catalog);
-    if (!term || start >= sessions.length) return;
+    if (!term || !searchMode || searchMode === "low_memory" || start >= sessions.length) return;
     const abort = new AbortController();
-    const batch = sessions.slice(start, start + BATCH);
+    const balanced = searchMode === "balanced";
+    const batch = sessions.slice(start, start + (balanced ? 8 : BATCH));
     const state = (prev: typeof snapshot) => (prev.key === key ? prev : { ...blank, key });
     set((prev) => {
       const base = start ? state(prev) : { ...blank, key };
@@ -73,8 +74,9 @@ export function useSessionSearch(
       if (!abort.signal.aborted) set((prev) => ({ ...state(prev), loading: false, ...patch }));
     };
     const unavailable = () => finish({ note: "暂时无法搜索消息", retry: true });
-    const debounce = dsh ? 300 : INPUT_DELAY;
-    const delay = page.stalls ? BUSY_BACKOFF : (start || page.attempt ? 0 : debounce);
+    const debounce = dsh || balanced ? 300 : INPUT_DELAY;
+    const continuationDelay = balanced ? 80 : 0;
+    const delay = page.stalls ? BUSY_BACKOFF : (start || page.attempt ? continuationDelay : debounce);
     const timer = window.setTimeout(
       () => {
         if (engine === "dsh") {
@@ -165,6 +167,7 @@ export function useSessionSearch(
     archive,
     term,
     textOnly,
+    searchMode,
     machineId,
     start,
     page.attempt,

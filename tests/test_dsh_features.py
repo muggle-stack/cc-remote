@@ -11,7 +11,36 @@ from cc_remote.protocol import (
 )
 from cc_remote.wrapper.dsh_client import DshError
 from cc_remote.wrapper.dsh_features import CHUNK_SIZE, path_mention
+from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from tests.test_dsh_runtime import setup_runtime
+
+
+@pytest.mark.asyncio
+async def test_switching_to_low_memory_stops_native_search_and_blocks_cold_reads(monkeypatch):
+    machine, _, runtime, client = setup_runtime()
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def rpc(endpoint, args=None):
+        assert endpoint == "session/search"
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    client.rpc = rpc
+    cmd = ReadDsh(sid="dsh@root", kind="search", query="needle", cmd_id="live", client_id="browser")
+    machine._apply_resource_budget(RESOURCE_PROFILES["balanced"])
+    task = asyncio.create_task(machine._handle(cmd))
+    await asyncio.wait_for(started.wait(), 2)
+    machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+    reply = await asyncio.wait_for(task, 2)
+    assert stopped.is_set() and not reply.available and "节省内存" in reply.error
+    assert not machine._session_search.native_searches
+    monkeypatch.setattr(runtime, "connection", lambda: pytest.fail("must not attach to Host"))
+    reply = await machine._handle(cmd.model_copy(update={"cmd_id": "cold"}))
+    assert not reply.available and not reply.items and reply.request_id == "cold"
+    await runtime.close()
 
 
 @pytest.mark.asyncio

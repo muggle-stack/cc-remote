@@ -39,6 +39,7 @@ type Props = SearchScope &
     sessions: SessionInfo[];
     account: (s: SessionInfo) => string;
     title: (s: SessionInfo) => string;
+    requestSearchMode?: () => void;
     prior?: Bookmark;
     onSelect: (s: SessionInfo, target?: SearchTarget) => boolean;
     onDshSearch?: (sid: string, term: string, query: string, match?: string) => boolean;
@@ -71,7 +72,12 @@ export default function SessionSearch(props: Props) {
   const { space, engine, sessions, account, title, onSelect, onDshSearch, prior, close } = props;
   const [style, setStyle] = useSearchStyle();
   const [query, setQuery] = useState(prior?.term ?? ""),
-    [tab, setTab] = useState<SearchTab>(prior?.tab ?? "all");
+    [requestedTab, setTab] = useState<SearchTab>(prior?.tab ?? "all");
+  const checkingMode = props.searchMode === undefined && !!props.requestSearchMode;
+  const modeFailed = props.searchMode === null;
+  const canReadMessages = props.searchMode === "performance" || props.searchMode === "balanced";
+  const metadataOnly = !checkingMode && !canReadMessages;
+  const tab = metadataOnly ? "name" : requestedTab;
   const [id, setId] = useState<string | null>(prior?.id ?? null),
     [at, index] = useState(prior?.at ?? 0),
     [f, filter] = useState(prior?.filters ?? clean);
@@ -105,12 +111,12 @@ export default function SessionSearch(props: Props) {
             d: Number.isFinite(time)
               ? shortDate.format(time)
               : "",
-            fields: [name, s.first_prompt, path, profile, s.native_session_id, s.session_id].filter(
+            fields: [name, canReadMessages && s.first_prompt, path, profile, s.native_session_id, s.session_id].filter(
               (v): v is string => !!v,
             ),
           };
         }),
-    [sessions, engine, space, account, title],
+    [sessions, engine, space, account, title, canReadMessages],
   );
   const eligible = available.filter(
     (s) =>
@@ -294,7 +300,7 @@ export default function SessionSearch(props: Props) {
     if (detail) back();
     requestAnimationFrame(ensure);
   };
-  const status = scan.loading
+  const status = modeFailed ? "未能读取设备设置" : checkingMode && term ? "正在读取设备设置…" : scan.loading
     ? scan.next ? `正在搜索消息… 已查 ${scan.next} / ${ids.length} 个会话` : "正在搜索消息…"
     : [scan.note, scan.incomplete ? `${scan.incomplete} 个会话的历史未能完整读取` : ""].filter(Boolean).join(" · ");
   return createPortal(
@@ -312,7 +318,7 @@ export default function SessionSearch(props: Props) {
           id="searchWindow"
           role="dialog"
           aria-modal="true"
-          aria-label="搜索会话与消息"
+          aria-label={metadataOnly ? "搜索会话" : "搜索会话与消息"}
           data-style={style}
           data-detail={detail ? "" : undefined}
         >
@@ -336,7 +342,7 @@ export default function SessionSearch(props: Props) {
               autoComplete="off"
               spellCheck={false}
               enterKeyHint="search"
-              placeholder={"搜索 " + ENGINE_LABELS[engine] + " 会话与消息"}
+              placeholder={metadataOnly ? "搜索会话名、路径、账号或 ID" : "搜索 " + ENGINE_LABELS[engine] + " 会话与消息"}
             />
             {query && (
               <button
@@ -370,7 +376,10 @@ export default function SessionSearch(props: Props) {
             <div className="resultsPane">
               <div className="strip h spread">
                 <div className="sections h" role="group" aria-label="匹配范围">
-                  {Object.entries({ all: "全部", name: "会话", text: "消息" }).map(([key, label]) => (
+                  {metadataOnly ? (
+                    <span className="scope-note" role="status">{props.searchMode === "low_memory"
+                      ? "节省内存模式 · 仅搜索会话信息" : "当前仅搜索会话信息"}</span>
+                  ) : Object.entries({ all: "全部", name: "会话", text: "消息" }).map(([key, label]) => (
                     <button
                       key={key}
                       data-tab={key}
@@ -440,12 +449,12 @@ export default function SessionSearch(props: Props) {
                 if (limit < matches.length && box.scrollHeight - box.scrollTop - box.clientHeight < 400)
                   setLimit(limit + 60);
               }}>
-                {!matches.length && !scan.loading && (
+                {!matches.length && !scan.loading && !checkingMode && (
                   <div className="empty">
                     <Icon name="search" />
                     <strong>{status ? "当前范围暂无匹配" : "没有找到匹配的会话"}</strong>
                     {!status && <span>试试更短的关键词</span>}
-                    {(constrained || tab !== "all") && (
+                    {(constrained || (!metadataOnly && tab !== "all")) && (
                       <button
                         className="textlink"
                         onClick={() => {
@@ -522,8 +531,8 @@ export default function SessionSearch(props: Props) {
               {status && (
                 <div className="h spread search-progress tiny" role="status">
                   <span>{status}</span>
-                  {!scan.loading && scan.retry && (
-                    <button className="textlink" onClick={scan.retrySearch}>重试</button>
+                  {!scan.loading && (modeFailed || scan.retry) && (
+                    <button className="textlink" onClick={modeFailed ? props.requestSearchMode : scan.retrySearch}>重试</button>
                   )}
                 </div>
               )}

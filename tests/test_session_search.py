@@ -17,6 +17,7 @@ from cc_remote.config import WrapperConfig
 from cc_remote.relay.pairing import RelayHub
 from cc_remote.wrapper.antigravity_client import AcpError
 from cc_remote.wrapper.machine import WrapperMachine
+from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES
 from cc_remote.wrapper import rollout_io, search_sources, session_search
 from tests.test_antigravity_acp import (
     _DELETE_NATIVE_ID, _KEEP_NATIVE_ID, add_saved_conversation, delete_command, write_native_history,
@@ -98,6 +99,67 @@ async def test_search_claude_public_text_cache_and_source_change(monkeypatch, tm
     machine._invalidate_history_pages(NATIVE_ID)
     assert not machine._session_search.cache
     await machine._session_search.close()
+
+
+@pytest.mark.asyncio
+async def test_device_search_budget_cancels_reads_discards_cache_and_keeps_catalog(monkeypatch):
+    machine, tr = _mk_machine()
+    search = machine._session_search
+    cmd = _command()
+    _list(machine, cmd)
+    started, exited = Event(), Event()
+
+    def read(machine, engine, sid, cached, stop):
+        started.set()
+        if stop.wait(3):
+            exited.set()
+        return search_sources.Document((), (("a", None, "needle", ""),), False, 10)
+
+    monkeypatch.setattr(session_search, "read_document", read)
+    for i in range(3):
+        search.cache[("claude", "code", str(i))] = search_sources.Document((), (), False, 3 << 20)
+    assert 6 << 20 < search.cache.bytes < 12 << 20
+    machine._apply_resource_budget(RESOURCE_PROFILES["balanced"])
+    assert 0 < search.cache.bytes <= search.cache.limit == 6 << 20
+    assert search.expiry.when() <= asyncio.get_running_loop().time() + 45
+    await search.submit(cmd)
+    assert await asyncio.to_thread(started.wait, 2)
+    machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+    assert await asyncio.to_thread(exited.wait, 2)
+    assert search.cache.limit == search.cache.bytes == 0 and search.expiry is None
+    assert not tr.sent
+    monkeypatch.setattr(session_search, "read_document", lambda *a, **kw: pytest.fail("body read"))
+    for engine in ("claude", "codex", "antigravity"):
+        tr.sent.clear()
+        await search.submit(_command(engine=engine))
+        [refusal] = tr.sent
+        reply = p.deserialize(p.serialize(refusal))
+        assert isinstance(reply, p.Error) and reply.code == "search_disabled"
+        assert (reply.request_id, reply.to, reply.owner_id, reply.route_id) == ("req", "tab", "owner", "socket")
+        assert not search.reads
+    machine._apply_resource_budget(RESOURCE_PROFILES["performance"])
+    assert search.cache.limit == 12 << 20
+    monkeypatch.setattr(session_search, "read_document", lambda *a: search_sources.Document(
+        (), (("a", None, "needle", ""),), False, 10))
+    assert len(await _run(machine, tr, cmd)) == 1
+    await search.close()
+
+
+def test_repeating_a_scan_beyond_capacity_preserves_hot_search_documents():
+    cache = session_search._SearchCache(16 * 1024)
+    doc = search_sources.Document((), (), False, 512)
+    for key in range(20):
+        cache[key] = doc
+    for key in range(20):
+        cache[key] = cache.lookup(key) or doc
+    assert cache.hits >= 12 and cache.bytes == cache.limit
+    before = list(cache)
+    cache["huge"] = search_sources.Document((), (), False, cache.limit)
+    assert list(cache) == before and cache.oversized == 1
+    # A new project can take over even during a continuous scan.
+    for key in range(20, 420):
+        cache[key] = doc
+    assert not set(before).intersection(cache)
 
 
 def test_claude_search_reuses_one_branch_and_joins_projected_parts(tmp_path, monkeypatch):

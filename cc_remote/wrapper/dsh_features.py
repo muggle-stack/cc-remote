@@ -87,7 +87,11 @@ class DshFeatures:
                 response.items = [DshItem(id=cmd.job_id, detail=text[-60000:], state="lossy" if lost or len(text) > 60000 else "output")]
                 response.next_seq = offset
             elif cmd.kind == "search":
-                response.items = await dsh_search.search(self.runtime, cmd.query, response)
+                rows = await self.runtime.machine._session_search.native(
+                    lambda: dsh_search.search(self.runtime, cmd.query, response))
+                if rows is None:
+                    raise DshError("search_disabled", "设备处于节省内存模式，仅可搜索会话信息。")
+                response.items = rows
             elif cmd.kind == "references":
                 # Session references are cold reads. File completions use the
                 # session's native resolver and its own cwd boundary.

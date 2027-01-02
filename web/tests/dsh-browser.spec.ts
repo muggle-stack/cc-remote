@@ -108,6 +108,9 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
       const pairingError = () => emit({ type: "error", code: "dsh_not_configured",
         message: pairingRequired, request_id: cmd.cmd_id });
       commands.push(cmd);
+      if (cmd.type === "get_resource_profile") {
+        emit({ type: "resource_profile", request_id: String(cmd.request_id), mode: "performance" });
+      }
       if (cmd.type === "hello") {
         if (unpaired) emit({ type: "antigravity_availability", enabled: false });
         else snapshot();
@@ -1792,6 +1795,11 @@ test("DSH harness search keeps partial hits and checks the index just once per q
   await expect(modal).toContainText("索引暂不完整");
   await expect(modal.getByRole("button", { name: "重试" })).toBeVisible();
   expect(requests("discard")).toHaveLength(1);
+  relay.emit({ type: "resource_profile", mode: "low_memory" });
+  await expect(modal).toContainText("仅搜索会话信息");
+  await input.fill("blocked");
+  await page.waitForTimeout(350);
+  expect(requests("blocked")).toHaveLength(0);
 });
 
 test("DSH 0.4 opens an exact tool hit and reads a title without an event cursor", async ({ page }) => {

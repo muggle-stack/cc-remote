@@ -38,7 +38,7 @@ function BrowserSettings() {
   const [saved, setSaved] = useState(true);
   return <section>
     <h3><Icon name="globe" size={18} />本浏览器</h3>
-    <p>仅影响当前浏览器，同一站点的标签页会同步更新。</p>
+    <p>仅影响当前浏览器，同一站点的标签页会同步更新。全局搜索范围由运行设备决定。</p>
     <ModePicker label="本浏览器" value={selected} onChange={mode => setSaved(setBrowserResourceMode(mode))} />
     <div className="resource-summary" aria-live="polite">
       <span>图片缓存 <b>{budget.historyImages + budget.inlineImages} 张</b></span>
@@ -113,6 +113,8 @@ function DeviceSettings({ machineId, ws, listener, online, maintenance, name }: 
       <span>每会话回放 <b>{mib(profile.replay_bytes)}</b></span>
       <span>Codex 详情 <b>{mib(profile.detail_bytes)}</b></span>
       <span>历史预取 <b>{profile.prefetch ? "开" : "关"}</b></span>
+      <span>全局搜索 <b>{profile.mode === "low_memory" ? "仅会话信息" :
+        profile.mode === "balanced" ? "自动查正文，减少缓存" : "自动查正文"}</b></span>
     </div>}
     {profile?.mode && (profile.claude_idle_reclaim == null
       ? <p>升级这台设备的 Wrapper 后，可开启 Claude 空闲回收。</p>
