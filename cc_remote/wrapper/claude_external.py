@@ -334,9 +334,21 @@ def _native_claude(path: str) -> bool:
             or re.search(r"/claude/versions/\d+\.\d+\.\d+[\w.+-]*\Z", path) is not None)
 
 
+def _installed_node_cli(script: str) -> bool:
+    return (os.path.isabs(script)
+            and re.search(r"/@anthropic-ai/claude-code/(?:cli|index)\.m?js\Z",
+                          os.path.realpath(script)) is not None)
+
+
 def _node_claude_script(arg: bytes) -> bool:
-    script = _command_path(os.fsdecode(arg).replace("\\", "/"))
+    raw = os.fsdecode(arg)
+    script = _command_path(raw.replace("\\", "/"))
+    # npm may keep the project's launcher in argv. Never resolve relative
+    # scripts against the Wrapper's cwd or use them to authorize takeover.
     return (script.endswith("/bin/claude")
+            or (script.endswith("/claude") and _installed_node_cli(raw))
+            or (not os.path.isabs(raw)
+                and re.search(r"(?:^|/)node_modules/\.bin/claude\Z", script) is not None)
             or re.search(r"(?:^|/)claude-code/(?:cli|index)\.m?js\Z", script) is not None)
 
 
@@ -407,9 +419,8 @@ def can_terminate_claude(identity: ProcessIdentity) -> bool:
         # A script named "claude" is weak evidence. Only an installation
         # resolving to the actual npm package permits signalling Node.
         script = os.fsdecode(args[index])
-        return (_NODE_BINARY.fullmatch(os.path.basename(image)) is not None and os.path.isabs(script)
-                and re.search(r"/@anthropic-ai/claude-code/(?:cli|index)\.m?js\Z",
-                              os.path.realpath(script)) is not None)
+        return (_NODE_BINARY.fullmatch(os.path.basename(image)) is not None
+                and _installed_node_cli(script))
     return _native_claude(image)
 
 

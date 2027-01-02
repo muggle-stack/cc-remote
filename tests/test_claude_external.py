@@ -672,6 +672,44 @@ def test_linux_claude_node_binary_names(tmp_path, monkeypatch, argv0, image, all
     assert not module.can_terminate_claude(identity)
 
 
+@pytest.mark.parametrize("launcher", ["node_modules/.bin/claude", "local/claude"])
+def test_node_claude_launcher_ownership_and_takeover(tmp_path, monkeypatch, launcher):
+    module = claude_external_module
+    proc = tmp_path / "proc"
+    script = tmp_path / "node_modules/@anthropic-ai/claude-code/cli.js"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    shim = tmp_path / launcher
+    shim.parent.mkdir()
+    shim.symlink_to(os.path.relpath(script, shim.parent))
+    cmd = ("node", "--no-deprecation", str(shim), "--resume", "target")
+    _fake_process(proc, 405, 406, cwd=tmp_path, cmdline=cmd)
+    scan = claude_session_holders(
+        {"target": "a.jsonl"}, {}, wrapper_pid=900, proc_root=str(proc))
+    identity = ProcessIdentity(405, 406)
+    assert scan.complete and scan.holders["target"] == {identity}
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/usr/bin/node"))
+    monkeypatch.setattr(module, "process_command", lambda _: tuple(map(os.fsencode, cmd)))
+    assert module.can_terminate_claude(identity)
+    shim.unlink()
+    other = tmp_path / "app.js"
+    other.touch()
+    shim.symlink_to(other)
+    assert not module.can_terminate_claude(identity)
+    assert not module._is_claude_cli(tuple(map(os.fsencode, cmd)))
+
+
+def test_relative_npm_launcher_cannot_authorize_takeover(monkeypatch):
+    module = claude_external_module
+    args = (b"node", b"node_modules/.bin/claude", b"--resume", b"target")
+    assert module._is_claude_cli(args)
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module, "darwin_process_executable", lambda _: Path("/usr/bin/node"))
+    monkeypatch.setattr(module, "process_command", lambda _: args)
+    assert not module.can_terminate_claude(ProcessIdentity(405, 406))
+
+
 def test_node_takeover_requires_an_installed_claude_entrypoint(tmp_path, monkeypatch):
     identity = ProcessIdentity(240, 2040)
     module = claude_external_module
