@@ -168,7 +168,9 @@ while True:
             sys.stdout.buffer.flush()
 """)
     binary.chmod(0o700)
-    monkeypatch.setattr(readiness, "_TIMEOUT", 0.2 if mode == "hang" else 3)
+    # The deadline includes interpreter startup and the WebSocket handshake.
+    # Under xdist 200 ms can expire before the fake proxy even receives initialize.
+    monkeypatch.setattr(readiness, "_TIMEOUT", 3)
     async def handler(ws):
         request = json.loads(await ws.recv())
         messages.append(request["method"])
@@ -197,7 +199,8 @@ while True:
                 if mode == "success":
                     await readiness.probe_proxy(str(binary), dict(os.environ), path)
                 else:
-                    with pytest.raises((RuntimeError, ValueError, TimeoutError)):
+                    expected = TimeoutError if mode == "hang" else (RuntimeError, ValueError)
+                    with pytest.raises(expected):
                         await readiness.probe_proxy(str(binary), dict(os.environ), path)
     asyncio.run(check())
     assert messages == (

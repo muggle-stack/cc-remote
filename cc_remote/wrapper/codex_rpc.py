@@ -15,6 +15,7 @@ from cc_remote.wrapper.history_metrics import history_timed
 from cc_remote.wrapper.codex_errors import model_provider_mismatch
 from cc_remote.wrapper.codex_runtime import (
     codex_env as _codex_env,
+    codex_startup,
     resolve_codex_bin as _resolve_codex_bin,
 )
 
@@ -169,6 +170,14 @@ async def codex_history_rpc_scope():
 
 @asynccontextmanager
 async def _rpc_connection(cwd, codex_home, nofile_soft_limit=None):
+    async with codex_startup(codex_home, _RPC_TIMEOUT) as ready:
+        async with _open_rpc_connection(cwd, codex_home, nofile_soft_limit) as request:
+            ready()
+            yield request
+
+
+@asynccontextmanager
+async def _open_rpc_connection(cwd, codex_home, nofile_soft_limit):
     bin_path = await asyncio.to_thread(_resolve_codex_bin)
     workdir = os.path.realpath(os.path.expanduser(cwd or "~"))
     app_server_argv = (bin_path, "app-server", "--stdio")
@@ -291,6 +300,11 @@ async def codex_rpc_batch(
 
     deadline = asyncio.get_running_loop().time() + timeout
 
+    async with codex_startup(codex_home, timeout) as ready:
+        return await _run_batch(requests, cwd, codex_home, deadline, ready)
+
+
+async def _run_batch(requests, cwd, codex_home, deadline, ready):
     def remaining() -> float:
         return max(0.0, deadline - asyncio.get_running_loop().time())
 
@@ -352,6 +366,7 @@ async def codex_rpc_batch(
         await asyncio.wait_for(response_for(1), timeout=remaining())
         await send({"jsonrpc": "2.0", "method": "initialized"})
 
+        ready()
         pending: dict[int, int] = {}
         values: list[Any | Exception] = [None] * len(requests)
         completed: set[int] = set()

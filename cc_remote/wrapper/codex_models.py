@@ -18,6 +18,7 @@ from cc_remote import __version__
 from cc_remote.log import logger
 from cc_remote.wrapper.codex_runtime import (
     codex_env as _codex_env,
+    codex_startup,
     resolve_codex_bin as _resolve_codex_bin,
 )
 from cc_remote.wrapper.codex_sessions import codex_current_provider
@@ -106,7 +107,15 @@ async def _rpc_model_list(
 ) -> list[dict]:
     """One-shot `codex app-server --stdio` -> initialize -> model/list -> die.
     No thread, no turn, no tokens."""
-    binp = await asyncio.to_thread(_resolve_codex_bin)
+    async with codex_startup(codex_home, _RPC_TIMEOUT) as ready:
+        return await _read_models(codex_home, model_provider, ready)
+
+
+async def _read_models(codex_home, model_provider, ready) -> list[dict]:
+    try:
+        binp = await asyncio.to_thread(_resolve_codex_bin)
+    except FileNotFoundError as exc:
+        raise CodexCliNotFound("Codex CLI not found") from exc
     argv = [binp, "app-server", "--stdio"]
     if model_provider:
         # The process-only override also scopes discovery on older app-servers
@@ -153,6 +162,7 @@ async def _rpc_model_list(
                     }}})
         await asyncio.wait_for(await_result(1), _RPC_TIMEOUT)
         await send({"jsonrpc": "2.0", "method": "initialized"})
+        ready()
         result: list[dict] = []
         cursor = None
         seen: set[str] = set()
