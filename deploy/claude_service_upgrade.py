@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cc_remote.claude_service.client import upgrade_inventory, worker_busy_for_upgrade
 from deploy.install_claude_service import LABEL, UNIT, launch_agent, unit_text
 from deploy.install_cli import _atomic_file
+from deploy.user_units import user_unit
 
 
 class MigrationError(ValueError):
@@ -55,7 +56,11 @@ class Service:
             self.label = f"{self.domain}/{LABEL}"
             self.path = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
         else:
-            self.path = Path.home() / ".config/systemd/user" / UNIT
+            self.path = user_unit(UNIT)
+            self.resolve_fragment = not Path(os.environ.get("XDG_CONFIG_HOME") or "").is_absolute()
+            # Pin the directory, not the leaf. Replacing a symlink at the unit
+            # itself is never an admissible upgrade.
+            self.path = self.path.parent.resolve() / UNIT
 
     def definition(self, source: Path) -> bytes:
         python = source / ".venv/bin/python"
@@ -90,8 +95,20 @@ class Service:
         values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         if values.get("LoadState") == "not-found":
             return 0
-        if (values.get("LoadState") != "loaded" or values.get("FragmentPath") != str(self.path)
-                or values.get("DropInPaths")):
+        # Activation intentionally supplies just HOME and PATH. Bind once to
+        # the manager's actual XDG unit, then verify owner and exact contents
+        # in matches() before taking any action.
+        fragment = Path(values.get("FragmentPath", ""))
+        if (values.get("LoadState") != "loaded" or values.get("DropInPaths")
+                or not fragment.is_absolute() or fragment.name != UNIT
+                or ".." in fragment.parts or fragment.is_symlink()):
+            raise MigrationError("Claude systemd user unit does not match the registered definition")
+        resolved = fragment.parent.resolve() / UNIT
+        if (self.resolve_fragment and not os.path.lexists(self.path)
+                and fragment.parts[-3:] == ("systemd", "user", UNIT)):
+            self.path = resolved
+        self.resolve_fragment = False
+        if resolved != self.path:
             raise MigrationError("Claude systemd user unit does not match the registered definition")
         return int(values["MainPID"])
 

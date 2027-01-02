@@ -23,7 +23,7 @@ import xmlrpc.client
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-ENV_KEYS = frozenset({"HOME", "CLAUDE_BIN", "CLAUDE_WORK_ROOT", "CODEX_WORK_ROOT",
+ENV_KEYS = frozenset({"HOME", "XDG_CONFIG_HOME", "CLAUDE_BIN", "CLAUDE_WORK_ROOT", "CODEX_WORK_ROOT",
                       "CC_REMOTE_STATE_DIR", "RELAY_URL", "WRAPPER_TOKEN", "CC_REMOTE_MACHINE_ID",
                       "CC_REMOTE_DEVICE_CONFIG", "CC_REMOTE_CLAUDE_SERVICE_SOCKET", "CC_REMOTE_SUPERVISOR_UNSET_ENV"})
 UNSET_KEYS = frozenset({"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
@@ -316,8 +316,12 @@ def preflight(root: Path, profile: dict, *, adopt: bool = False) -> None:
     program = supervisor_program(profile, optional=True)
     server = rpc(profile)
     env = environment(profile)
-    cli = Path(env.get('CLAUDE_BIN') or str(Path(profile['home']) / '.local/bin/claude'))
-    require(cli.is_file() and cli.stat().st_mode & 0o111, 'daily Claude CLI is missing')
+    # The Wrapper checks the default CLI when Claude is first used. Other
+    # engines do not require it, but an explicit override must be usable.
+    if env.get('CLAUDE_BIN'):
+        cli = Path(env['CLAUDE_BIN'])
+        require(cli.is_absolute() and cli.is_file() and cli.stat().st_mode & 0o111,
+                'configured Claude CLI is missing or not executable')
     require(env.get('HOME', account.pw_dir) == profile['home'], 'service HOME differs from the installation binding')
 
     if program is None:

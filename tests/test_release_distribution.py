@@ -224,6 +224,7 @@ def test_release_bundles_are_deterministic_and_role_scoped(
         assert f"{prefix}/deploy/local_preview.py" in members
         assert f"{prefix}/deploy/install_lock.py" in members
         assert f"{prefix}/deploy/install_claude_service.py" in members
+        assert f"{prefix}/deploy/user_units.py" in members
         assert f"{prefix}/deploy/claude_service_upgrade.py" in members
         assert f"{prefix}/deploy/install_gemini_service.py" in members
         assert f"{prefix}/deploy/install_dsh_handoff.py" in members

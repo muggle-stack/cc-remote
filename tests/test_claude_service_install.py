@@ -73,6 +73,7 @@ def test_upgrade_preserves_service_binding_and_restores_original_runtime(tmp_pat
     socket.parent.mkdir(mode=0o700)
     monkeypatch.setattr(claude_service_upgrade.sys, "platform", platform)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     service = claude_service_upgrade.Service(str(socket))
     service.path.parent.mkdir(parents=True)
     old_definition = service.definition(old)
@@ -137,3 +138,112 @@ def test_upgrade_preserves_service_binding_and_restores_original_runtime(tmp_pat
         claude_service_upgrade.migrate("verify", current, target, "0.2.184")
         assert calls == ["stop", "start"]
         assert service.path.read_bytes() == service.definition(target)
+
+
+def test_independent_user_units_share_xdg_root_and_migration_binding(tmp_path, monkeypatch):
+    from deploy import install_claude_service as claude, install_gemini_service as gemini
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    assert gemini.unit_destination(tmp_path).parent == tmp_path / ".config/systemd/user"
+    root = tmp_path / "custom config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
+    unit = root / "systemd/user" / claude.UNIT
+    assert gemini.unit_destination(tmp_path).parent == unit.parent
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    socket = str(private / "service.sock")
+    assert claude_service_upgrade.Service(socket).path == unit
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    unit.parent.mkdir(parents=True)
+    unit.write_bytes(b"test")
+    result = subprocess.CompletedProcess([], 0, stdout=f"LoadState=loaded\nMainPID=7\nFragmentPath={unit}\n")
+    monkeypatch.setattr(claude_service_upgrade, "manager", lambda *a: result)
+    service = claude_service_upgrade.Service(socket)
+    assert service.pid() == 7 and service.path == unit and service.matches(b"test")
+    result.stdout = result.stdout.replace("custom config", "different")
+    with pytest.raises(claude_service_upgrade.MigrationError):
+        service.pid()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_upgrade_pins_real_unit_directory_but_refuses_symlink_leaf(tmp_path, monkeypatch, explicit):
+    from deploy.claude_service_upgrade import UNIT, Service, MigrationError
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    home = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(home))
+    alias, actual = home / "config", home / "actual"
+    alias.symlink_to(actual, target_is_directory=True)
+    if explicit:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+    else:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    unit = actual / "systemd/user" / UNIT
+    unit.parent.mkdir(parents=True)
+    unit.write_bytes(b"managed")
+    private = home / "private"
+    private.mkdir(mode=0o700)
+    service = Service(str(private / "service.sock"))
+    fragment = unit if explicit else alias / "systemd/user" / UNIT
+    result = subprocess.CompletedProcess([], 0, stdout=f"LoadState=loaded\nMainPID=9\nFragmentPath={fragment}\n")
+    monkeypatch.setattr(claude_service_upgrade, "manager", lambda *a: result)
+    assert service.pid() == 9 and service.path == unit and service.matches(b"managed")
+    result.stdout = result.stdout.replace(str(fragment), str(alias / "systemd/user" / UNIT))
+    assert service.pid() == 9
+    unit.rename(actual / "other")
+    unit.symlink_to(actual / "other")
+    with pytest.raises(MigrationError):
+        service.pid()
+    unit.unlink()
+    alias.unlink()
+    alias.symlink_to(home / "unrecognized", target_is_directory=True)
+    with pytest.raises(MigrationError):
+        service.pid()
+
+
+@pytest.mark.parametrize("step", ["show", "daemon-reload"])
+def test_failed_claude_registration_can_be_retried(tmp_path, monkeypatch, step):
+    from deploy import install_claude_service as installer
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    state = tmp_path / "state"
+    unit = installer.user_unit(installer.UNIT)
+
+    def fail(args, **kwargs):
+        if args[2] == step:
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        installer.install(tmp_path, state)
+    assert not unit.exists()
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
+    installer.install(tmp_path, state)
+    assert unit.read_text() == installer.unit_text(tmp_path, state)
+    with pytest.raises(RuntimeError, match="existing Claude service"):
+        installer.install(tmp_path, state)
+    assert unit.is_file()
+
+
+@pytest.mark.parametrize("changed", ["replace", "edit"])
+def test_failed_reload_preserves_concurrent_claude_definition(tmp_path, monkeypatch, changed):
+    from deploy import install_claude_service as installer
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    unit = installer.user_unit(installer.UNIT)
+
+    def fail(args, **kwargs):
+        if args[2] == "daemon-reload":
+            if changed == "replace":
+                unit.unlink()
+            unit.write_text("managed elsewhere")
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        installer.install(tmp_path, tmp_path / "state")
+    assert unit.read_text() == "managed elsewhere"

@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import suppress
 import json
 import os
 import plistlib
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cc_remote.claude_service.client import Connection
 from cc_remote.claude_service.wire import private_directory
+from deploy.user_units import user_unit
 
 LABEL = "com.muggle.cc-remote.claude-service"
 UNIT = "cc-remote-claude-service.service"
@@ -93,13 +96,29 @@ def install(source: Path, state_dir: Path) -> None:
         destination.chmod(0o600)
         subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(destination)], check=True)
     elif sys.platform == "linux":
-        destination = Path.home() / ".config/systemd/user" / UNIT
-        if destination.exists():
+        destination = user_unit(UNIT)
+        if destination.exists() or destination.is_symlink():
             raise RuntimeError("existing Claude service is not ready; inspect it before retrying")
+        # Check for a working user bus before creating a unit. Never remove a
+        # pre-existing definition, or one whose activation may have started.
+        subprocess.run(["systemctl", "--user", "show", "--property=Version"],
+                       check=True, stdout=subprocess.DEVNULL, timeout=15)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(unit_text(source, state_dir))
-        destination.chmod(0o600)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        definition = unit_text(source, state_dir).encode()
+        # Publish a complete, private file without replacing a concurrent install.
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=f".{UNIT}.") as stream:
+            stream.write(definition)
+            stream.flush()
+            os.link(stream.name, destination)
+            try:
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=15)
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    current = destination.lstat()
+                    if (os.path.samestat(current, os.fstat(stream.fileno()))
+                            and os.pread(stream.fileno(), len(definition) + 1, 0) == definition):
+                        destination.unlink()
+                raise
         subprocess.run(["systemctl", "--user", "enable", "--now", UNIT], check=True)
     else:
         raise RuntimeError("Claude session service requires macOS or Linux")

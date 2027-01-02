@@ -86,6 +86,7 @@ _WRAPPER_DEPLOY = (
     "install_cli.py",
     "install_lock.py",
     "install_claude_service.py",
+    "user_units.py",
     "install_gemini_service.py",
     "install_dsh_handoff.py",
     "dsh_cli.py",

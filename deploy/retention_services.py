@@ -75,24 +75,25 @@ def observe(path: Path, limit: int) -> tuple[dict, bytes, list[Path]]:
             'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid}, raw, references
 
 
-def environment_files(path: Path, raw: bytes, *, home: Path | None = None) -> list[tuple[Path, bool]]:
+def environment_files(path: Path, raw: bytes, *, home: Path | None = None,
+                      user_roots: tuple[Path, ...] = ()) -> list[tuple[Path, bool]]:
     """Resolve literal environment files, including deterministic unit specifiers."""
     names = {path.name, path.resolve().name}
     if path.parent.name.endswith('.service.d'):
         names.add(path.parent.name.removesuffix('.d'))
     prefixes = {name.removesuffix('.service') for name in names
                 if re.fullmatch(r'[A-Za-z0-9_.:-]+\.service', name)}
+    user_unit = home is not None and any(path.is_relative_to(root)
+                                         for root in user_roots or (home / '.config/systemd/user',))
     result = []
     for line in retention.service_lines(raw):
         key, separator, value = line.partition(b'=')
         if not separator or key.strip() != b'EnvironmentFile':
             continue
-        if home is not None and path.is_relative_to(home / '.config/systemd/user'):
-            value = value.replace(b'%h', os.fsencode(home))
         values = ([value.replace(b'%p', prefix.encode()) for prefix in prefixes]
                   if b'%p' in value and prefixes else [value])
         for expanded in values:
-            result.extend(retention.service_environment_files(key + b'=' + expanded))
+            result.extend(retention.service_environment_files(key + b'=' + expanded, home=home if user_unit else None))
     return result
 
 
@@ -109,6 +110,7 @@ def supervisor_files(context: dict) -> tuple[tuple[Path, ...], list[Path]]:
 def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]) -> ServiceObservation:
     definitions = retention.service_files(context)
     home = Path(context['home'])
+    user_roots = retention.user_unit_roots(context)
     supervisor_configs, supervisor_environment = supervisor_files(context)
     definitions.update(supervisor_configs)
     # Record absence as well, so creating an optional input invalidates the review.
@@ -134,7 +136,7 @@ def observe_inputs(context: dict, extra_files: set[Path], candidates: list[Path]
         if path.suffix == '.plist' or path.name.endswith('.scope') or path.parent.name.endswith('.scope.d'):
             continue
         try:
-            environments[path] = {p for p, _ in environment_files(path, raw, home=home)}
+            environments[path] = {p for p, _ in environment_files(path, raw, home=home, user_roots=user_roots)}
         except ValueError as error:
             raise ValueError(f'{path}: {error}') from error
         environment.update(environments[path])
@@ -330,7 +332,10 @@ def dependencies(context: dict, candidates: list[Path]) -> list[str]:
         configs, environment = supervisor_files(context)
         files.update(configs)
         files.update(path for path in environment if path.exists())
-        return retention.inspect_service_files(files, candidates, supervisor_configs=configs)
+        return retention.inspect_service_files(
+            files, candidates, supervisor_configs=configs, user_home=Path(home) if home else None,
+            user_roots=retention.user_unit_roots(context) if home else (),
+        )
     pins, digest = read_review(review, home)
     extra_files = set(map(Path, pins['extra_files']))
     observed = observe_inputs(context, extra_files, candidates)
