@@ -714,7 +714,11 @@ def test_codex_delete_thread_rejects_wrong_or_active_thread():
     asyncio.run(run())
 
 
-def test_codex_control_only_connect_skips_thread_binding(monkeypatch):
+def test_codex_control_only_connect_skips_thread_binding(monkeypatch, tmp_path):
+    from cc_remote.wrapper.codex_runtime import codex_startup
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fresh"))
+
     class Manager:
         mode = "auto"
         strict_shared_affinity = True
@@ -783,7 +787,12 @@ def test_codex_control_only_connect_skips_thread_binding(monkeypatch):
         handle._request = request
         handle._notify = lambda *_args, **_kwargs: asyncio.sleep(0)
 
-        await handle.connect(cwd="/tmp", control_only=True)
+        async with codex_startup(None, 1) as ready:
+            pending = asyncio.create_task(handle.connect(cwd="/tmp", control_only=True))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            ready()
+        await pending
 
         assert requests == [(
             "initialize",

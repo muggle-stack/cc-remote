@@ -627,3 +627,66 @@ def test_cancelled_history_page_reaps_its_reader(monkeypatch):
             await task
         assert process.terminated and process.stdin.closed
     asyncio.run(run())
+
+
+def test_codex_auto_discovery_checks_all_eight_nvm_launchers_and_exit_status(tmp_path, monkeypatch):
+    from cc_remote.wrapper import codex_runtime as runtime
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_BIN", raising=False)
+    monkeypatch.setattr(runtime.shutil, "which", lambda _: None)
+    bins = []
+    for i in range(8):
+        path = tmp_path / f".nvm/versions/node/v{17 + i}.0.0/bin/codex"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"#!/bin/sh\necho codex-cli 0.{110 + i}.0\n")
+        path.chmod(0o700)
+        bins.append(str(path))
+    candidates = runtime.codex_candidates()
+    assert set(bins) <= set(candidates)
+    monkeypatch.setattr(runtime, "codex_candidates", lambda: bins)
+    monkeypatch.setattr(runtime, "_BIN_CACHE", None)
+    monkeypatch.setattr(runtime, "_BIN_CACHE_INVENTORY", None)
+    assert runtime.resolve_codex_bin() == bins[-1]
+    path.write_text("#!/bin/sh\necho Node.js v24.21.0 >&2\nexit 1\n")
+    assert runtime.resolve_codex_bin() == bins[-2]
+    path.write_text("#!/bin/sh\necho codex-cli 9.99.0\nexit 1\n")
+    assert runtime.codex_version(str(path)) == (-1,)
+    path.write_text("#!/bin/sh\necho Node.js v24.21.0\n")
+    assert runtime.codex_version(str(path)) == (-1,)
+    monkeypatch.setattr(runtime, "codex_candidates", lambda: [str(path)])
+    with pytest.raises(FileNotFoundError):
+        runtime.resolve_codex_bin()
+    monkeypatch.setenv("CODEX_BIN", bins[0])
+    assert runtime.resolve_codex_bin() == bins[0]
+
+
+@pytest.mark.asyncio
+async def test_codex_startup_is_per_home_and_releases_on_failure_or_handshake(tmp_path, monkeypatch):
+    from cc_remote.wrapper.codex_runtime import codex_startup
+
+    home = str(tmp_path / "account")
+    monkeypatch.setenv("CODEX_HOME", home)
+    entered = asyncio.Event()
+
+    async def contender():
+        async with codex_startup(None, 1) as ready:
+            entered.set()
+            ready()
+
+    async with codex_startup(home, 1):
+        next_attempt = asyncio.create_task(contender())
+        await asyncio.sleep(0)
+        assert not entered.is_set()
+        async with codex_startup(str(tmp_path / "different"), 1) as ready:
+            ready()
+        with pytest.raises(asyncio.TimeoutError):
+            async with codex_startup(home, 0.01):
+                pytest.fail("cold starts overlapped")
+        assert not entered.is_set()
+        # No handshake. The waiting process must be allowed to initialize.
+    await next_attempt
+    entered.clear()
+    async with codex_startup(home, 1):
+        await contender()
+    assert entered.is_set()

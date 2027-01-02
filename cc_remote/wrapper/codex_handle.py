@@ -88,6 +88,7 @@ from cc_remote.wrapper.codex_provider_repair import (
 )
 from cc_remote.wrapper.codex_runtime import (
     codex_env as _runtime_codex_env,
+    codex_startup,
     codex_version as _runtime_codex_version,
     resolve_codex_bin as _runtime_resolve_codex_bin,
 )
@@ -2255,6 +2256,17 @@ class CodexHandle:
             )
         if self.proc is not None:
             await self.disconnect()
+        async with codex_startup(self.codex_home, _REQ_TIMEOUT) as ready:
+            await self._connect_after_admission(
+                resume_id, cwd, fork, preserve_controls, preserve_permission_profile,
+                control_only, _bind_generation_attempt, ready,
+            )
+
+    async def _connect_after_admission(
+        self, resume_id: Optional[str], cwd: Optional[str], fork: bool,
+        preserve_controls: bool, preserve_permission_profile: bool, control_only: bool,
+        _bind_generation_attempt: int, ready: Callable[[], None],
+    ) -> None:
         # Arm this before the reader starts. A shared daemon can publish a
         # sibling thread/started during initialize, and a control connection
         # must never adopt that unrelated thread while it is still unbound.
@@ -2472,6 +2484,8 @@ class CodexHandle:
                 break
         if not connected:  # pragma: no cover - the attempt list is never empty
             raise RuntimeError("unable to start Codex app-server transport")
+        # Let discovery proceed before thread binding or any nested RPC.
+        ready()
         bound_thread_id: Optional[str] = None
         artifact_scope = None
         fork_account = None
