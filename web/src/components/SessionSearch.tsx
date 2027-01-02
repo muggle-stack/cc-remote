@@ -29,8 +29,13 @@ function paint(value: string, term: string) {
 function excerpt(hit: Hit | undefined, term: string, fallback: string) {
   if (hit && "detail" in hit) return hit.detail;
   const question = hit?.question.normalize("NFC");
-  const text = question?.toLowerCase().includes(term.toLowerCase())
+  const original = question?.toLowerCase().includes(term.toLowerCase())
     ? question : (hit?.answer ?? fallback).normalize("NFC");
+  // Only simplify paired presentation markers in a hit's list excerpt.
+  // Keep literal punctuation queries, paths and the full preview intact.
+  const text = hit && !/[*`]/.test(term)
+    ? original.replace(/\*\*([^*\n]+)\*\*|`([^`\n]+)`/g, "$1$2")
+    : original;
   const start = Math.max(0, text.toLowerCase().indexOf(term.toLowerCase()) - 26);
   return (start ? "…" : "") + text.slice(start, start + 180);
 }
@@ -511,8 +516,8 @@ export default function SessionSearch(props: Props) {
                             {ENGINE_LABELS[engine]} · {r.p}
                             {r.profile !== "default" ? " · " + r.profile : ""}
                           </span>
-                          <span>{r.archived ? "已归档" : num === 8 && engine !== "dsh" ? "预览 8 处"
-                            : num ? num + " 处" : term ? "会话匹配" : ""}</span>
+                          <span>{r.archived ? "已归档" : num === 8 && engine !== "dsh" ? "预览 8 轮"
+                            : num ? num + (engine === "dsh" ? " 处" : " 轮") : term ? "会话匹配" : ""}</span>
                         </span>
                       </span>
                     </button>

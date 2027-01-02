@@ -14,6 +14,37 @@ textarea,input{font:inherit}
 :root{ --app-height:100vh; --app-offset-top:0px; --keyboard-inset:0px; }
 @supports (height:100dvh){ :root{ --app-height:100dvh; } }
 
+/* Keep the same strip of conversation visible behind search and settings.
+   --app-height tracks the visual viewport while the keyboard is open. */
+@media (max-width:699px) {
+  :root {
+    --phone-window-x:max(clamp(15px,10vw - 21px,18px),env(safe-area-inset-left,0px),env(safe-area-inset-right,0px));
+    --phone-window-y:max(calc(var(--app-height) * .12),env(safe-area-inset-top,0px),env(safe-area-inset-bottom,0px));
+    --phone-window-height:calc(var(--app-height) - 2 * var(--phone-window-y));
+    --phone-window-width:calc(100% - 2 * var(--phone-window-x));
+  }
+  :root[data-short-viewport="ime"] {
+    --phone-safe-top:env(safe-area-inset-top,0px);
+    --phone-window-y:max(10px,calc(var(--phone-safe-top) - var(--app-offset-top)));
+    --phone-window-height:calc(var(--app-height) - var(--phone-window-y) - 10px);
+  }
+  /* Both dialogs start centered. Keep only 10px above the keyboard even
+     when the top inset is larger, including after Safari pans the page. */
+  :root[data-short-viewport="ime"] :is(.cc-find #searchWindow,.settings-center.centered-sheet) {
+    translate:0 calc((var(--phone-window-y) - 10px) / 2);
+  }
+  .cc-find #searchLayer, :root .scrim.centered-sheet-scrim:has(+ .settings-center) {
+    background:light-dark(#24273636,#03040b6b);
+    -webkit-backdrop-filter:blur(1px); backdrop-filter:blur(1px);
+  }
+}
+@media (max-width:699px) and (max-height:710px) {
+  :root { --phone-window-y:max(calc(var(--app-height) * .12 - 10px),env(safe-area-inset-top,0px),env(safe-area-inset-bottom,0px)); }
+}
+@media (max-width:699px) and (max-height:530px) {
+  :root { --phone-window-y:max(10px,env(safe-area-inset-top,0px),env(safe-area-inset-bottom,0px)); }
+}
+
 /* iOS zooms the page when a focused editor renders below 16px. Keep every
    mobile editing surface (including dynamically added sheets) at that floor. */
 @media (max-width:979px){

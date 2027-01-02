@@ -990,7 +990,7 @@ test("harness search limits text reads to the active surface, cancels stale requ
   expect(request).toMatchObject({ query: "语音", session_ids: ["layout-parent", "layout-other"],
     engine: "codex", space: "code", include_archived: false });
   expect(request.cmd_id).toBeUndefined();
-  const hit = { turn_id: "found", question: "录音后如何处理？", answer: "保留语音草稿，可以继续编辑。" };
+  const hit = { turn_id: "found", question: "录音后如何处理？", answer: "保留**语音草稿**，可以继续编辑。" };
   const base = { type: "session_search_result" as const, request_id: String(request.request_id),
     engine: "codex" as const, space: "code" as const, scanned: 2, incomplete: 0 };
   relay.emit({ ...base, status: "match", session_id: "layout-parent",
@@ -1001,9 +1001,10 @@ test("harness search limits text reads to the active surface, cancels stale requ
   await expect(modal.locator(".result")).toContainText("Second parent");
   await expect(modal.locator(".result mark")).toHaveText("语音");
   await expect(modal).not.toContainText("过期结果");
-  await page.screenshot({ path: info.outputPath("search.png") });
+  await expect(modal.locator(".excerpt")).toHaveText("保留语音草稿，可以继续编辑。");
+  await page.screenshot({ path: info.outputPath("search.png"), scale: "css" });
   await modal.locator(".result").click();
-  await expect(modal.locator(".previewbody")).toContainText("保留语音草稿");
+  await expect(modal.locator(".previewbody")).toContainText("保留**语音草稿**");
   await page.screenshot({ path: info.outputPath("search-detail.png") });
   if (isMobile) {
     await modal.locator("#peekBack").click();
@@ -1147,7 +1148,7 @@ test("harness search streams results, cancels automatic batches and scrolls past
   await expect.poll(() => calls().length).toBe(1);
   relay.emit({ ...reply(0), status: "match", session_id: ids[1],
     hits: Array.from({ length: 8 }, (_, i) => ({ turn_id: "hit-" + i, question: "Auriga", answer: "预览" })) });
-  await expect(modal.locator(".result")).toContainText("预览 8 处");
+  await expect(modal.locator(".result")).toContainText("预览 8 轮");
   relay.emit({ ...reply(0), status: "complete", scanned: 24 });
   await expect.poll(() => calls().length).toBe(2);
   expect(calls()[1].session_ids).toEqual(ids.slice(24, 48));
@@ -1170,6 +1171,138 @@ test("harness search streams results, cancels automatic batches and scrolls past
   expect(calls()).toHaveLength(5);
 });
 
+async function expectPhoneWindow(dialog: Locator) {
+  await expect.poll(() => dialog.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.left >= 14 && r.right <= innerWidth - 14 && r.top >= 9 && r.bottom <= innerHeight - 9
+      && r.width >= innerWidth - 40 && r.height >= innerHeight * .75
+      && Math.abs(innerHeight - r.bottom - r.top) < 2 && el.scrollWidth <= el.clientWidth + 1;
+  })).toBe(true);
+}
+
+async function expectPhoneKeyboard(dialog: Locator, offset: number) {
+  await dialog.page().evaluate(top => {
+    document.documentElement.style.setProperty("--phone-safe-top", "59px");
+    Object.defineProperties(window.visualViewport!, {
+      height: { configurable: true, value: 390 }, offsetTop: { configurable: true, value: top },
+    });
+    window.visualViewport!.dispatchEvent(new Event("resize"));
+  }, offset);
+  await expect.poll(async () => {
+    const rect = await dialog.boundingBox();
+    return !!rect && Math.abs(rect.y - Math.max(59, offset + 10)) < 2
+      && Math.abs(rect.y + rect.height - (offset + 380)) < 2;
+  }).toBe(true);
+}
+
+test("harness search fits the phone keyboard without losing results or scroll position", async ({ page, isMobile }, info) => {
+  test.skip(!isMobile);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const names = ["parallel", "cc-remote", "ep", "单元测试", "Auriga", "客户端", "构建记录", "运行时", "周报"];
+  const sessions = names.map((summary, i) => ({ session_id: i ? "item-" + i : "layout-parent",
+    engine: "codex" as const, space: "code" as const, summary, cwd: "/workspace/samples",
+    state: "idle" as const, last_modified: String(1798851600 - i * 86400) }));
+  const relay = await mockRightPanelRelay(page, {
+    retained: false,
+    seedTurns: [{ id: "seed", prompt: "对照两次测试的结果", done: true, blocks: [
+      { kind: "text", channel: "final", done: true, message_id: "answer",
+        text: "先按相同环境核对结果，再看两次运行的差异。\n\n".repeat(26) },
+    ] }],
+    listReply: cmd => cmd.engine === "codex" && cmd.space === "code" ? { type: "session_list",
+      engine: "codex", space: "code", request_id: String(cmd.cmd_id), sessions } : undefined,
+  });
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toContainText("核对结果");
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  const input = modal.locator("#q");
+  await input.fill("auriga");
+  const query = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  await expect.poll(query).toHaveLength(1);
+  const frame = { type: "session_search_result" as const, request_id: String(query()[0].request_id),
+    engine: "codex" as const, space: "code" as const, scanned: names.length, incomplete: 0 };
+  sessions.forEach((s, i) => relay.emit({ ...frame, status: "match", session_id: s.session_id,
+    hits: Array.from({ length: 1 + i }, (_, j) => ({ turn_id: "row-" + j, question: [
+      "Auriga 在两台设备上的测试记录还在吗？", "试着搜一下 **Auriga**，返回列表后结果还在吗？",
+      "Auriga 的量化验证记录整理好了吗？", "最近涉及开发环境和 Auriga 部署的文件有哪些？",
+    ][i] ?? "核对 Auriga 在不同版本下的运行结果。", answer: "已核对。" })).slice(0, 8) }));
+  relay.emit({ ...frame, status: "complete", hits: [] });
+  await expect(modal.locator(".result")).toHaveCount(9);
+  await expectPhoneWindow(modal);
+  await page.screenshot({ path: info.outputPath("phone-search.png"), scale: "css", animations: "disabled" });
+  await modal.locator("#results").evaluate(el => { el.scrollTop = 90; });
+  await page.evaluate(() => {
+    Object.defineProperties(window.visualViewport!, {
+      height: { configurable: true, value: 360 }, offsetTop: { configurable: true, value: 40 },
+    });
+    window.visualViewport!.dispatchEvent(new Event("resize"));
+  });
+  await expect.poll(async () => {
+    const rect = await modal.boundingBox();
+    return !!rect && rect.y >= 49 && rect.y + rect.height <= 391 && rect.height >= 320;
+  }).toBe(true);
+  await expect(input).toBeFocused();
+  await expect(modal.locator(".searchFoot")).toBeHidden();
+  await expectPhoneKeyboard(modal, 0);
+  await expectPhoneKeyboard(modal, 60);
+  expect(await modal.locator("#results").evaluate(el => el.scrollTop)).toBeGreaterThan(60);
+  expect(query()).toHaveLength(1);
+});
+
+test("harness search and settings keep the conversation visible on narrow screens", async ({ page, isMobile }, info) => {
+  test.skip(!isMobile);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.goto("/");
+  await expect(page.locator(".composer textarea")).toBeVisible();
+  await page.locator(".header-menu-trigger").click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const panel = page.locator(".settings-center");
+  await expectPhoneWindow(panel);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const scrim = "rgba(3, 4, 11, 0.42)";
+  await expect(page.locator(".centered-sheet-scrim:has(+ .settings-center)")).toHaveCSS("background-color", scrim);
+  await expect(panel.locator(".settings-search input")).not.toBeFocused();
+  await page.screenshot({ path: info.outputPath("settings-home.png"), scale: "css" });
+  await panel.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect(panel.locator(".styleOptions")).toBeVisible();
+  await expectPhoneWindow(panel);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await expectPhoneWindow(panel);
+  await panel.getByRole("button", { name: "返回设置" }).click();
+  await panel.locator(".settings-search input").fill("外观");
+  await page.setViewportSize({ width: 320, height: 350 });
+  await expectPhoneWindow(panel);
+  await expect(panel.getByRole("button", { name: "配色与字体", exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "关闭设置" }).click();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await expectPhoneWindow(modal);
+  await expect(page.locator("#searchLayer")).toHaveCSS("background-color", scrim);
+  await expect(modal.locator(".searchFoot")).toBeHidden();
+  await modal.locator("#resultFilter").click();
+  await expect(modal.locator("#queryFilters")).toBeVisible();
+  await expect.poll(() => modal.evaluate(el =>
+    el.querySelector("#queryFilters")!.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom)).toBe(true);
+  await page.screenshot({ path: info.outputPath("short-filters.png"), scale: "css", animations: "disabled" });
+  await page.mouse.click(5, 100);
+  await expect(modal).toHaveCount(0);
+});
+
+test("harness search settings keep the top safe area clear above the phone keyboard", async ({ page, isMobile }) => {
+  test.skip(!isMobile);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockRightPanelRelay(page, { engine: "codex", retained: false });
+  await page.goto("/");
+  await page.locator(".header-menu-trigger").click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const panel = page.locator(".settings-center");
+  await panel.locator(".settings-search input").fill("搜索");
+  await expectPhoneKeyboard(panel, 0);
+  await expectPhoneKeyboard(panel, 40);
+});
+
 test("harness search opens from the sidebar and stores the chosen default in settings", async ({ page, isMobile }, info) => {
   if (!isMobile) await page.setViewportSize({ width: 1360, height: 900 });
   const relay = await mockRightPanelRelay(page, { engine: "claude", retained: false });
@@ -1182,6 +1315,10 @@ test("harness search opens from the sidebar and stores the chosen default in set
   await expect(page.getByRole("menuitemradio", { name: /Chat/ })).toBeVisible();
   await page.screenshot({ path: info.outputPath("spaces.png") });
   await page.locator("#find").click();
+  if (isMobile) {
+    await expectPhoneWindow(page.locator("#searchWindow"));
+    await expect(page.locator(".shell.sidebar-open")).toHaveCount(0);
+  }
   await page.locator("[data-open-settings]").click();
   await expect(page.getByText("搜索窗口样式", { exact: true })).toBeVisible();
   await page.locator("[data-kind=compact]").click();
@@ -1189,6 +1326,7 @@ test("harness search opens from the sidebar and stores the chosen default in set
   await page.locator("#defaultStyle").click();
   await expect(page.locator("#searchWindow")).toHaveAttribute("data-style", "compact");
   await expect(page.locator("#q")).toBeFocused();
+  if (isMobile) await expectPhoneWindow(page.locator("#searchWindow"));
   await page.screenshot({ path: info.outputPath("compact.png") });
   await page.locator("#results .result").first().click();
   await expect(page.locator("#searchWindow")).toHaveCount(0);
