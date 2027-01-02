@@ -532,6 +532,7 @@ async def _serve_client_until_expiry(
     remaining = max(0.0, expires_at - time.time())
     owner = asyncio.current_task()
     assert owner is not None
+    initial_cancels = owner.cancelling() if hasattr(owner, "cancelling") else 0
     close_signal: asyncio.Future[tuple[int, str]] = (
         asyncio.get_running_loop().create_future()
     )
@@ -562,6 +563,11 @@ async def _serve_client_until_expiry(
             await hub.serve_client(websocket, machine_id)
     except asyncio.CancelledError:
         if not close_signal.done():
+            raise
+        # Consume only the guard's cancellation. Leaving its count on the
+        # ASGI task makes outer AnyIO scopes treat logout as external shutdown.
+        # Python 3.10 does not expose the cancellation counter.
+        if hasattr(owner, "uncancel") and owner.uncancel() > initial_cancels:
             raise
         code, reason = close_signal.result()
         log.info("ws session closed", reason=reason)

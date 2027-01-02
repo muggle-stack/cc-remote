@@ -716,6 +716,9 @@ def test_expiry_guard_cancels_client_handler_and_closes_socket():
         await server._serve_client_until_expiry(
             websocket, hub, time.time() + 0.01, asyncio.Event()
         )
+        task = asyncio.current_task()
+        if hasattr(task, "cancelling"):
+            assert task.cancelling() == 0
         return hub, websocket
 
     hub, websocket = asyncio.run(run())
@@ -724,6 +727,28 @@ def test_expiry_guard_cancels_client_handler_and_closes_socket():
         server.SESSION_EXPIRED_CLOSE_CODE,
         server.SESSION_EXPIRED_CLOSE_REASON,
     )
+
+
+@pytest.mark.skipif(not hasattr(asyncio.Task, "uncancel"), reason="Python 3.11 cancellation counters")
+def test_logout_guard_preserves_concurrent_external_cancellation():
+    class Hub:
+        async def serve_client(self, websocket):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                asyncio.current_task().cancel()  # An independent ASGI cancellation.
+                raise
+
+    async def run():
+        revoked = asyncio.Event()
+        revoked.set()
+        task = asyncio.create_task(server._serve_client_until_expiry(
+            object(), Hub(), time.time() + 30, revoked))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelling() == 1
+
+    asyncio.run(run())
 
 
 def test_expiry_guard_preserves_asgi_cancellation_during_disconnect():
