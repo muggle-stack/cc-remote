@@ -27,6 +27,7 @@ from cc_remote.wrapper.history_store import (
 from cc_remote.wrapper.rollout_io import bounded_rollout_size, is_compressed_rollout, single_frame_rollout_size
 
 _MIB = 1024 * 1024
+_EARLY_HIT_MIN_BYTES = 64 * _MIB
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class _Projection:
         self.size = 0
         self.incomplete = False
         self.index_behind = False
+        self.preview = None
 
     def stopped(self):
         if self.cancelled.is_set() or monotonic() >= self.end or self.size >= 8 * _MIB or len(self.turns) >= 4096:
@@ -308,6 +310,7 @@ def _official_codex(db, sid, native, size, out, source, cached):
         cursor = conn.execute(
             "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?",
             (native,)).fetchone()
+        preview = out.preview if cursor == (size,) else None
         if cursor != (size,):
             out.index_behind = bool(cursor and type(cursor[0]) is int and 0 < cursor[0] < size)
             if not cursor or not _projection_prefix(conn, native, cursor[0], source, cached, out):
@@ -346,6 +349,7 @@ def _official_codex(db, sid, native, size, out, source, cached):
                 items.append(item)
             if not items:
                 continue
+            first = len(out.turns)
             parts = _segments(items)
             for i in reversed(range(len(parts))):
                 if out.stopped():
@@ -355,6 +359,8 @@ def _official_codex(db, sid, native, size, out, source, cached):
                 events = _translate_segment(sid, turn, parts[i], segment_index=i,
                                             segment_count=len(parts), tool_result_max=1024)
                 out.add(materialize_history_turns(events, complete_text=True, include_codex_questions=True))
+            if preview and len(out.turns) > first and preview(out.turns[first:]):
+                preview = None
         return True
 
 
@@ -438,7 +444,7 @@ def _verify_snapshot(path, native, source, prefix, out):
     return current, extended, tail == "events"
 
 
-def _codex_document(profile, path, sid, native, source, cached, out):
+def _codex_document(profile, path, sid, native, source, cached, out, preview=None):
     prefix = None
     if not is_compressed_rollout(path):
         prefix = HistorySourceFingerprint.capture(path)
@@ -461,6 +467,11 @@ def _codex_document(profile, path, sid, native, source, cached, out):
             if tail == "metadata" and source == _stamp(path):
                 return replace(cached, source=source, prefix=prefix)
 
+    if preview and prefix and source[3] >= _EARLY_HIT_MIN_BYTES:
+        # A preview is a prefix of this same newest-first, aligned SQLite
+        # snapshot. A concurrent write disables it; only the final result
+        # can use the more expensive append / rollback validation.
+        out.preview = lambda rows: preview(rows, lambda: source == _stamp(path))
     aligned = _codex(profile, path, sid, native, source[3], out, prefix, cached)
     source, prefix, appended = _verify_snapshot(path, native, source, prefix, out)
     out.incomplete |= appended
@@ -484,7 +495,7 @@ def _codex_document(profile, path, sid, native, source, cached, out):
                     prefix if aligned and not out.incomplete else None)
 
 
-def read_document(machine, engine, sid, cached: Document | None, cancelled, *, service_home=None) -> Document:
+def read_document(machine, engine, sid, cached: Document | None, cancelled, *, service_home=None, preview=None) -> Document:
     # Large, cold native indexes can take several seconds even though only
     # message items are read. The whole batch has its own 12-second deadline.
     out = _Projection(cancelled, seconds=5 if engine in ("codex", "claude") else 3)
@@ -527,7 +538,7 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
         if cached and cached.source == source:
             return cached
         if engine == "codex":
-            return _codex_document(profile, path, sid, native, source, cached, out)
+            return _codex_document(profile, path, sid, native, source, cached, out, preview)
         out = _claude(machine, path, native, source[3], out, active=active)
         if source != (*_stamp(path), _claude_in_progress(machine, sid)):
             raise ValueError("changed transcript")

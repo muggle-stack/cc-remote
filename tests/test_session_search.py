@@ -569,6 +569,91 @@ def test_zstd_search_length_needs_a_single_known_frame(tmp_path, raw):
     assert rollout_io.single_frame_rollout_size(path, check=lambda: None) is None
 
 
+@pytest.mark.parametrize("change", ["stable", "revoke", "rollback", "cancel", "append", "batch_timeout"])
+@pytest.mark.asyncio
+async def test_large_codex_preview_is_verified_then_replaced_or_withdrawn(tmp_path, monkeypatch, change):
+    machine, tr = _mk_machine()
+    path = tmp_path / "source.jsonl"
+    path.write_bytes(b"{}\n")
+    rollout = tmp_path / "sessions/source.jsonl"
+    rollout.parent.mkdir()
+    rollout.write_bytes(path.read_bytes())
+    _write_native_history(path, [
+        {"id": "old", "type": "userMessage", "content": [{"type": "text", "text": "old needle"}]},
+        {"id": "old-final", "type": "agentMessage", "phase": "final_answer", "text": "older"},
+    ])
+    with closing(sqlite3.connect(tmp_path / "thread_history_1.sqlite")) as db, db:
+        db.execute("INSERT INTO thread_turns VALUES ('native','new',1,'completed',111,119,8,'new','final')")
+        for i, item in enumerate((
+            {"id": "new", "type": "userMessage", "content": [{"type": "text", "text": "new needle"}]},
+            {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "newer"},
+        )):
+            db.execute("INSERT INTO thread_items VALUES ('native','new',?,?,?,?)",
+                       (item["id"], i + 2, item["type"], json.dumps(item)))
+    monkeypatch.setattr(search_sources, "_EARLY_HIT_MIN_BYTES", 1)
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path), "native"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda sid: str(rollout))
+    cmd = _command(engine="codex", session_ids=["codex-native"])
+    _list(machine, cmd)
+    release, arrived = Event(), asyncio.Event()
+    translate, send = search_sources._plain_codex_segment, tr.send
+
+    def pause(items, out):
+        if items[0]["id"] == "old":
+            assert release.wait(3)
+        return translate(items, out)
+
+    async def receive(msg):
+        await send(msg)
+        if msg.status == "match":
+            arrived.set()
+
+    monkeypatch.setattr(search_sources, "_plain_codex_segment", pause)
+    monkeypatch.setattr(tr, "send", receive)
+    search = machine._session_search
+    if change == "batch_timeout":
+        monkeypatch.setattr(session_search, "_BATCH_SECONDS", 0.5)
+    await search.submit(cmd)
+    task = next(iter(search.reads.values()))[-1]
+    try:
+        await asyncio.wait_for(arrived.wait(), 2)
+        assert [h.answer for h in tr.sent[0].hits] == ["newer"]
+        assert not search.cache and not task.done()
+        if change == "revoke":
+            search.catalogs.clear()
+        elif change in ("append", "rollback"):
+            with rollout.open("ab") as file:
+                kind = "thread_rolled_back" if change == "rollback" else "token_count"
+                file.write(json.dumps({"type": "event_msg", "payload": {"type": kind}}).encode() + b"\n")
+        elif change == "cancel":
+            await search.submit(cmd.model_copy(update={"query": "", "session_ids": []}))
+        elif change == "batch_timeout":
+            await asyncio.wait_for(task, 2)
+    finally:
+        release.set()
+    await asyncio.gather(task, return_exceptions=True)
+    if change == "cancel":
+        assert len(tr.sent) == 1 and not search.cache
+    elif change == "batch_timeout":
+        assert [frame.status for frame in tr.sent] == ["match", "match", "busy"]
+        assert tr.sent[1].session_id == cmd.session_ids[0] and not tr.sent[1].hits
+        assert tr.sent[2].scanned == tr.sent[2].incomplete == 0 and not search.cache
+    else:
+        assert [frame.status for frame in tr.sent] == ["match", "match", "complete"]
+        if change in ("stable", "append"):
+            final = tr.sent[1].hits
+            assert [h.answer for h in final] == ["newer", "older"]
+            assert await _run(machine, tr, cmd) == final
+            assert len(tr.sent) == 2
+            assert [h.answer for h in await _run(machine, tr, _command(
+                "older", engine="codex", session_ids=cmd.session_ids))] == ["older"]
+        else:
+            assert tr.sent[1].hits == [] and tr.sent[-1].incomplete == 1
+            assert tr.sent[-1].catalog_stale == (change == "revoke")
+            assert not search.cache
+    await search.close()
+
+
 @pytest.mark.asyncio
 async def test_preview_cap_is_not_a_source_failure_and_compact_cache_rechecks_source(tmp_path, monkeypatch):
     machine, tr = _mk_machine()
