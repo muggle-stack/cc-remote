@@ -1288,6 +1288,41 @@ test("harness search automatically finishes partial and full batches and resets 
   await expect(modal.locator(".result")).toHaveCount(0);
 });
 
+test("harness search resumes a progressing Claude index but stops on repeated stalls", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false,
+    seedTurns: [{ id: "seed", prompt: "已加载", done: true, blocks: [] }],
+  });
+  const calls = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  const input = modal.locator("#q");
+  await input.fill("大文件命中");
+  const base = { type: "session_search_result" as const, engine: "claude" as const,
+    space: "code" as const, scanned: 0, incomplete: 0, hits: [] };
+  for (let i = 0; i < 2; i++) {
+    await expect.poll(() => calls().length).toBe(i + 1);
+    const { request_id, session_ids } = calls()[i];
+    expect(session_ids).toEqual(calls()[0].session_ids);
+    relay.emit({ ...base, request_id: String(request_id), status: "busy",
+      session_id: (session_ids as string[])[0] });
+  }
+  await expect.poll(() => calls().length).toBe(3);
+  const request_id = String(calls()[2].request_id);
+  relay.emit({ ...base, request_id, session_id: "layout-parent", status: "match",
+    hits: [{ turn_id: "hit", question: "大文件命中", answer: "完整" }] });
+  relay.emit({ ...base, request_id, status: "complete", scanned: 1 });
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await input.fill("新的查询");
+  for (let i = 3; i < 5; i++) {
+    await expect.poll(() => calls().length).toBe(i + 1);
+    relay.emit({ ...base, request_id: String(calls()[i].request_id), status: "busy" });
+  }
+  await expect(modal).toContainText("设备繁忙，搜索未完成");
+});
+
 test("harness search streams results, cancels automatic batches and scrolls past 60 without a button", async ({ page }) => {
   const ids = Array.from({ length: 65 }, (_, i) => i ? "chat-" + i : "layout-parent");
   const relay = await mockRightPanelRelay(page, {

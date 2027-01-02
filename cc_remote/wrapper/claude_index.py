@@ -70,7 +70,7 @@ class QueueContent:
 
 
 def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | None = None,
-               *, preview_chars: int | None = None) -> bytes:
+               check=None, *, preview_chars: int | None = None) -> bytes:
     """Read one JSONL record, eliding only interiors of huge payload strings.
 
     The caller uses tell() for the actual byte count. Only metadata consumers
@@ -120,6 +120,8 @@ def index_line(source: BinaryIO, limit: int, digest=None, queue: QueueContent | 
             out.extend(data)
 
     while part:
+        if check:
+            check()
         limit -= len(part)
         last = not limit or part.endswith(b"\n")
         end = len(part)
