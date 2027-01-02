@@ -117,11 +117,12 @@ export function FileBrowserPanel({ sid, initialPath, ws, hidden, onListen,
         <Icon name={entry.kind === "directory" ? "folder" : "read"} size={18} />
         <span>{entry.name}</span>{entry.kind === "directory" && <Icon name="chevron-right" size={15} />}
       </button>)}
-      {!loading && !error && listing && !listing.entries.length && <p className="workspace-empty">此目录为空</p>}
+      {!loading && !error && listing && !listing.entries.length && !listing.skipped && <p className="workspace-empty">此目录为空</p>}
       {loading && <p className="workspace-empty" role="status">读取中…</p>}
       {listing?.next_offset != null && <button className="workspace-more" disabled={loading}
         onClick={() => browse(listing.path, showHidden, listing.next_offset!, listing.revision)}>加载更多</button>}
     </div>
-    {listing && !loading && !error && <div className="workspace-count">{listing.entries.length} 个项目{listing.next_offset != null ? " · 还有更多" : ""}</div>}
+    {listing && !loading && !error && <div className="workspace-count">{listing.entries.length} 个项目{listing.next_offset != null ? " · 还有更多" : ""}
+      {!!listing.skipped && <span> · 已跳过 {listing.skipped} 个无法读取的项目</span>}</div>}
   </div>;
 }

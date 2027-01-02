@@ -103,3 +103,76 @@ def test_private_directory_read_wire_round_trip():
     assert deserialize(serialize(command)) == command
     response = FilesListed(sid="profile@thread", to="browser", request_id="read", root="/project", path="/project/src")
     assert deserialize(serialize(response)) == response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,code", [
+    (PermissionError, "dir_permission"), (FileNotFoundError, "dir_missing"),
+    (NotADirectoryError, "dir_missing"), (OSError, "internal"),
+])
+async def test_picker_listing_failure_replies_to_request_and_can_retry(tmp_path, monkeypatch, failure, code):
+    from cc_remote.protocol import ListDir
+    from tests.test_multisession import _mk_machine
+
+    machine, transport = _mk_machine()
+    request = ListDir(path=str(tmp_path), client_id="web", cmd_id="dir-1")
+    scandir = os.scandir
+
+    def deny(path):
+        if path == str(tmp_path.resolve()):
+            raise failure("do-not-expose")
+        return scandir(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "scandir", deny)
+        error = deserialize(serialize(await machine._handle_list_dir(request)))
+    assert (error.type, error.code, error.to, error.request_id) == ("error", code, "web", "dir-1")
+    assert "do-not-expose" not in error.message
+    assert transport.sent[-1] == error
+    listing = await machine._handle_list_dir(request.model_copy(update={"cmd_id": "dir-2"}))
+    assert listing.type == "dir_list" and listing.request_id == "dir-2"
+
+
+@pytest.mark.asyncio
+async def test_picker_pages_are_sorted_before_slicing_and_cursor_survives_insert(tmp_path):
+    from cc_remote.protocol import ListDir
+    from tests.test_multisession import _mk_machine
+
+    machine, _ = _mk_machine()
+    names = [f"task-{i:04d}" for i in range(1200)]
+    for name in reversed(names):
+        (tmp_path / name).mkdir()
+    first = await machine._handle_list_dir(ListDir(path=str(tmp_path)))
+    assert [d["name"] for d in first.dirs] == names[:1000]
+    assert first.next_after == names[999]
+    (tmp_path / "aaa").mkdir()
+    (tmp_path / first.next_after).rmdir()
+    request = deserialize(serialize(ListDir(path=first.path, after=first.next_after)))
+    second = deserialize(serialize(await machine._handle_list_dir(request)))
+    assert [d["name"] for d in second.dirs] == names[1000:]
+    assert second.next_after is None
+    assert "next_after" not in second.model_dump() and "skipped" not in second.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_directory_protocol_skips_unrepresentable_names_and_circular_links(tmp_path):
+    from cc_remote.protocol import ListDir
+    from tests.test_multisession import _mk_ctx, _mk_machine
+
+    (tmp_path / "项目").mkdir()
+    (tmp_path / "loop").symlink_to("loop")
+    try:
+        os.mkdir(os.fsencode(tmp_path) + b"/\xff")
+    except OSError:
+        pytest.skip("filesystem rejects non-UTF-8 names")
+    machine, _ = _mk_machine()
+    ctx = _mk_ctx("thread", session_id="thread")
+    ctx.cwd = str(tmp_path)
+    machine.sessions[ctx.key] = ctx
+    page = deserialize(serialize(await machine._handle_list_dir(ListDir(path=ctx.cwd))))
+    assert page.skipped == 2
+    assert [item["name"] for item in page.dirs] == ["项目"]
+    files = await machine._handle_browse_files(BrowseFiles(
+        sid=ctx.key, client_id="browser", request_id="read", path="."))
+    assert deserialize(serialize(files)).skipped == 1
+    assert [(e.name, e.kind) for e in files.entries] == [("项目", "directory"), ("loop", "unsupported")]

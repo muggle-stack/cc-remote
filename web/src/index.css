@@ -2508,6 +2508,10 @@ html.panel-resizing,html.panel-resizing *{ cursor:col-resize !important; user-se
 .dp-head{ display:flex; align-items:center; justify-content:space-between; padding:16px 16px 8px; }
 .dp-title{ font-size:15px; font-weight:var(--font-weight-600); color:var(--text); }
 .dp-crumbs{ padding:4px 16px 10px; font-size:12px; font-family:var(--mono); color:var(--dim); word-break:break-all; line-height:1.4; }
+.dp-pages{ display:flex; align-items:center; justify-content:space-between; padding:0 12px 6px; color:var(--dim); font-size:13px; }
+.dp-pages button{ padding:8px; color:var(--accent); border-radius:8px; }
+.dp-pages button:disabled{ color:var(--faint); }
+.dp-pages button:enabled:hover{ background:var(--raised); }
 .dp-list{ flex:1; overflow-y:auto; -webkit-overflow-scrolling:touch; padding:0 8px 8px; }
 .dp-row{ display:flex; align-items:center; gap:10px; width:100%; text-align:left; padding:11px 10px; border-radius:10px; color:var(--text); font-size:14px; transition:background .12s; }
 .dp-row:hover{ background:var(--raised); }

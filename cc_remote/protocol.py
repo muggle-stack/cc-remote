@@ -1962,6 +1962,7 @@ class ListDir(_Command):
     Used by the directory picker when creating a session in an arbitrary cwd.
     path=None starts at $HOME."""
     type: Literal["list_dir"] = "list_dir"
+    after: Optional[str] = Field(default=None, max_length=1024, exclude_if=lambda v: v is None)
     path: Optional[str] = Field(default=None, max_length=4096)
 
 
@@ -1973,6 +1974,8 @@ class DirList(_Base):
     path: str
     parent: Optional[str] = None
     dirs: list[dict[str, str]] = []  # each: {name, path}
+    next_after: Optional[str] = Field(default=None, max_length=1024, exclude_if=lambda v: v is None)
+    skipped: int = Field(default=0, ge=0, exclude_if=lambda v: not v)
     request_id: Optional[WireId] = None
 
 
@@ -2815,6 +2818,7 @@ class FilesListed(_Base):
     kind: Literal["directory", "file"] = "directory"
     parent: Optional[str] = None
     entries: list[WorkspaceEntry] = Field(default_factory=list, max_length=100)
+    skipped: int = Field(default=0, ge=0, exclude_if=lambda v: not v)
     revision: Optional[str] = None
     next_offset: Optional[int] = None
     error: Optional[str] = None

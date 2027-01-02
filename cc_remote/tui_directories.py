@@ -248,12 +248,44 @@ class DirectoryPicker(ActionPicker):
         self.filter(self.query_one(ModalEditor).text.replace("\n", " "))
         # Resolve each listing on the wrapper. Never walk the TUI host, escape
         # the selected subtree through symlinks, or launch unbounded RPCs.
-        async def read(child):
+        async def read(child, after=None):
             try:
+                if after:
+                    return await self.client.list_directories(child, refresh=True, after=after)
                 return await self.client.list_directories(child, refresh=True)
             except (ValueError, OSError):
                 return None
 
+        seen = set(self.paths)
+
+        def collect(page):
+            for row in page.get("dirs", []):
+                child = row.get("path")
+                if (isinstance(child, str) and "\0" not in child
+                        and child.startswith(self.path.rstrip("/") + "/") and child not in seen):
+                    seen.add(child)
+                    self.paths.append(child)
+                    pending.append(child)
+                    if len(self.paths) >= self.MAX_PATHS:
+                        break
+
+        # Finish the selected directory first. Charge continuations against
+        # the same RPC and path limits as the recursive search.
+        after = result.get("next_after")
+        limited = False
+        while after and count < self.MAX_READS and len(self.paths) < self.MAX_PATHS:
+            count += 1
+            page = await read(self.path, after)
+            if revision != self.load_revision or not self.is_mounted or not self.display:
+                return
+            if not page or page["path"] != self.path:
+                break
+            collect(page)
+            self.filter(self.query_one(ModalEditor).text.replace("\n", " "))
+            cursor = page.get("next_after")
+            if cursor and cursor <= after:
+                break
+            after = cursor
         while (pending and count < self.MAX_READS
                and len(self.paths) < self.MAX_PATHS):
             batch = []
@@ -281,15 +313,8 @@ class DirectoryPicker(ActionPicker):
                         self.path.rstrip("/") + "/")):
                     continue
                 visited.add(canonical)
-                for row in page.get("dirs", []):
-                    child = row.get("path")
-                    if (isinstance(child, str) and "\0" not in child
-                            and child.startswith(self.path.rstrip("/") + "/")
-                            and child not in self.paths):
-                        self.paths.append(child)
-                        pending.append(child)
-                        if len(self.paths) >= self.MAX_PATHS:
-                            break
+                limited |= bool(page.get("next_after"))
+                collect(page)
             # Publish batches without waiting for slow/unreadable descendants.
             self.filter(self.query_one(ModalEditor).text.replace("\n", " "))
             await asyncio.sleep(0.05)
@@ -297,8 +322,10 @@ class DirectoryPicker(ActionPicker):
             return
         self.scan_note = (
             "scan limit reached; narrow the root directory"
-            if pending else "live refresh every 5s"
+            if pending or after or limited else "live refresh every 5s"
         )
+        if result.get("skipped"):
+            self.scan_note += f" · {result['skipped']} unreadable entries skipped"
         self.filter(self.query_one(ModalEditor).text.replace("\n", " "))
 
     def selected_path(self):

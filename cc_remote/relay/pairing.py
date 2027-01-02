@@ -642,11 +642,16 @@ class RelayHub:
             if wire_protocol < 109 and (
                 (msg.type == "new_session" and msg.dsh_workspace_id is not None)
                 or (msg.type == "read_dsh" and msg.search_match is not None)
+                or (msg.type == "list_dir" and msg.after is not None)
             ):
-                # A retry can outlive a Wrapper downgrade. Dropping the selector
-                # would change the workspace or jump to a different search hit.
+                # A retry can outlive a Wrapper downgrade. Never silently drop
+                # a workspace, search selector or directory cursor.
                 try:
-                    if msg.type == "read_dsh":
+                    if msg.type == "list_dir":
+                        await conn.send(Error(
+                            code="dir_upgrade", message="请先升级这台设备的 Wrapper，再读取下一页目录。",
+                            request_id=msg.cmd_id, to=client_id))
+                    elif msg.type == "read_dsh":
                         await conn.send(DshReadResult(
                             sid=msg.sid, kind=msg.kind, request_id=msg.cmd_id, to=client_id,
                             available=False, error="请先升级这台设备的 Wrapper，再定位 DSH 搜索结果。"))

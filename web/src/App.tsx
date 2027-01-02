@@ -6725,6 +6725,11 @@ export default function App() {
     setMigrateError(null);
     setMigrateSession(session);
   };
+  const browseDirectory = (path: string | null, after?: string) => {
+    const id = wsRef.current?.sendListDir(path, after) ?? null;
+    if (id) dispatch({ type: "request_directory", id });
+    return id;
+  };
   const submitSessionMigration = (cwd: string) => {
     const source = migrateSession;
     if (!source || pendingSessionMigrationRef.current) return;
@@ -7541,7 +7546,11 @@ export default function App() {
         parent={state.dirPicker?.parent ?? null}
         dirs={state.dirPicker?.dirs ?? []}
         responseRequestId={state.dirPicker?.requestId ?? null}
-        onBrowse={(p) => wsRef.current?.sendListDir(p) ?? null}
+        nextAfter={state.dirPicker?.nextAfter}
+        skipped={state.dirPicker?.skipped}
+        browseError={state.dirPicker?.error}
+        offline={state.wrapperConnection === "offline" || state.connState !== "connected"}
+        onBrowse={browseDirectory}
         onConfirm={(cwd) => { if (state.newChat) dispatch({ type: "set_new_chat_cwd", cwd, cwdSource: "explicit" }); setDirPickerOpen(false); }}
         onClose={() => setDirPickerOpen(false)}
       /></Suspense>}
@@ -7557,8 +7566,11 @@ export default function App() {
         confirmLabel="迁移到此目录"
         busy={migrateCreating}
         error={migrateError}
-        waitForInitialBrowse
-        onBrowse={(p) => wsRef.current?.sendListDir(p) ?? null}
+        browseError={state.dirPicker?.error}
+        offline={state.wrapperConnection === "offline" || state.connState !== "connected"}
+        nextAfter={state.dirPicker?.nextAfter}
+        skipped={state.dirPicker?.skipped}
+        onBrowse={browseDirectory}
         onConfirm={submitSessionMigration}
         onClose={closeSessionMigration}
       /></Suspense>}

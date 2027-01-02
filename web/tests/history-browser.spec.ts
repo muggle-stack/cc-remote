@@ -26664,6 +26664,81 @@ test("queued messages expand to full editable prompts", async ({ page }) => {
   ))).toBe(true);
 });
 
+test("migration picker follows directory page cursors and resets when entering a child", async ({ page }) => {
+  await page.goto("/tests/history-browser.html?migration-picker=1");
+  await page.getByTestId("open-migration-picker").click();
+  const dialog = page.getByRole("dialog", { name: "迁移 Codex 会话" });
+  const resolve = async () => {
+    await page.getByTestId("resolve-migration-picker")
+      .evaluate(button => (button as HTMLButtonElement).click());
+    await expect(dialog).not.toContainText("正在读取目录");
+  };
+  await resolve();
+  await dialog.getByText("下一页").click();
+  await expect(dialog.getByText("迁移到此目录")).toBeDisabled();
+  await resolve();
+  await expect(dialog).toContainText("page-two");
+  await expect(dialog.getByText("下一页")).toBeDisabled();
+  await dialog.getByText("上一页").click();
+  await resolve();
+  await expect(dialog).toContainText("stale-child");
+  await dialog.getByText("下一页").click();
+  await resolve();
+  await dialog.getByText("page-two", { exact: true }).click();
+  await resolve();
+  await expect(dialog.locator(".dp-crumbs")).toHaveText("/repo/current/page-two");
+  await expect(dialog.getByText("上一页")).toBeDisabled();
+});
+
+test("migration picker recovers from denied folders and timeouts without confirming stale paths", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/tests/history-browser.html?migration-picker=1");
+  await page.getByTestId("open-migration-picker").click();
+  const dialog = page.getByRole("dialog", { name: "迁移 Codex 会话" });
+  const confirm = dialog.getByRole("button", { name: "迁移到此目录" });
+  const reply = (action: string) => page.getByTestId(`${action}-migration-picker`)
+    .evaluate(button => (button as HTMLButtonElement).click());
+  await reply("resolve");
+  await dialog.getByText("stale-child").click();
+  await reply("reject");
+  await expect(dialog.getByRole("alert")).toContainText("没有权限");
+  await expect(dialog).not.toContainText("正在读取目录");
+  await expect(confirm).toBeDisabled();
+  await dialog.getByText("重试").click();
+  await expect(dialog).toContainText("正在读取目录");
+  await page.clock.fastForward(16_000);
+  await expect(dialog.getByRole("alert")).toContainText("超时");
+  await expect(confirm).toBeDisabled();
+  await dialog.getByText("返回上级").click();
+  await expect(page.getByTestId("migration-picker-request")).toHaveText("/repo");
+  await reply("resolve");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(page.getByTestId("migration-picker-confirmed")).toHaveText("/repo");
+});
+
+test("migration picker pauses the pending request offline and skips trailing separators on failure", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/tests/history-browser.html?migration-picker=1&picker-path=/repo/current///");
+  await page.getByTestId("open-migration-picker").click();
+  const dialog = page.getByRole("dialog", { name: "迁移 Codex 会话" });
+  const trigger = (id: string) => page.getByTestId(id)
+    .evaluate(button => (button as HTMLButtonElement).click());
+  await trigger("toggle-migration-offline");
+  await expect(dialog.getByRole("alert")).toContainText("设备离线");
+  await expect(dialog.getByText("重试")).toBeDisabled();
+  await page.clock.fastForward(16_000);
+  await trigger("toggle-migration-offline");
+  await expect(dialog).toContainText("正在读取目录");
+  await trigger("reject-migration-picker");
+  await expect(dialog.getByRole("alert")).toContainText("没有权限");
+  await dialog.getByText("返回上级").click();
+  await expect(page.getByTestId("migration-picker-request")).toHaveText("/repo");
+  await trigger("resolve-migration-picker");
+  await expect(dialog.getByRole("button", { name: "迁移到此目录" })).toBeEnabled();
+});
+
 test("migration picker cannot confirm a stale directory", async ({ page }) => {
   await page.goto("/tests/history-browser.html?migration-picker=1");
   await page.getByTestId("open-migration-picker").click();

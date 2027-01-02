@@ -939,8 +939,8 @@ class WorkspaceClient(Tui):
             self._pending_new_request = None
         return accepted
 
-    async def list_directories(self, path: str, *, refresh=False) -> dict:
-        cached = self.directory_cache.get(path)
+    async def list_directories(self, path: str, *, refresh=False, after=None) -> dict:
+        cached = self.directory_cache.get(path) if after is None else None
         if cached and not refresh and time.monotonic() - cached[0] < 30:
             return cached[1]
         if self.demo:
@@ -961,12 +961,14 @@ class WorkspaceClient(Tui):
         self.directory_waiters[request_id] = future
         try:
             if not await self._send(
-                ListDir(path=path, cmd_id=request_id, client_id=self.client_id)
+                ListDir(path=path, after=after, cmd_id=request_id, client_id=self.client_id)
             ):
                 raise ValueError(self.notice)
             event = await asyncio.wait_for(future, timeout=15)
             if event.get("type") == "error":
                 raise ValueError(event["message"])
+            if after is not None:
+                return event
             self.directory_cache[path] = (time.monotonic(), event)
             self.directory_cache = dict(
                 list(self.directory_cache.items())[-64:]
