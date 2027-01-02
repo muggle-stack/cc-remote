@@ -73,6 +73,7 @@
 .cc-find [data-style=compact] .previewPane{display:none}
 .cc-find .strip{position:relative;padding:0 13px 0 18px;height:48px;border-bottom:1px solid var(--line);flex:none}
 .cc-find .sections{height:100%;gap:20px;justify-content:flex-start}
+.cc-find .scope-note{font-size:13px;color:var(--dim)}
 .cc-find .sections button{position:relative;min-width:34px;text-align:center;font-size:13px;color:var(--dim);align-self:stretch}
 .cc-find .sections button:hover{color:var(--ink)}
 .cc-find .sections button[aria-pressed=true]{color:var(--blue);font-weight:600}

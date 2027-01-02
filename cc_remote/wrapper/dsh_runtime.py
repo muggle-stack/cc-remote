@@ -301,6 +301,8 @@ class DshRuntime:
                 except DshError as exc:
                     return await self.error(cmd, exc)
             return UNHANDLED_COMMAND
+        if cmd.type == "read_dsh" and cmd.kind == "search" and not self.machine._session_search.enabled:
+            return await self.features.read(cmd)
         try:
             await self.connection()
             for session in {sid, getattr(cmd, "target_sid", None)} - {None}:

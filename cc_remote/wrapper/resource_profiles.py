@@ -25,6 +25,8 @@ class ResourceBudget:
     dsh_page_bytes: int = 32 * _MIB  # Per pool: main turns and agent pages.
     gemini_history_bytes: int = 48 * _MIB
     claude_idle_reclaim: bool = False
+    search_cache_bytes: int = 12 * _MIB
+    search_idle_seconds: int = 90
 
     def replay_bytes(self, ceiling: int) -> int:
         return min(self.replay_target or ceiling, ceiling)
@@ -34,9 +36,11 @@ class ResourceBudget:
 RESOURCE_PROFILES = {p.mode: p for p in (
     ResourceBudget("performance", None, 64 * _MIB, True),
     ResourceBudget("balanced", 12 * _MIB, 32 * _MIB, True, 60 * 60,
-                   dsh_page_bytes=16 * _MIB, gemini_history_bytes=32 * _MIB),
+                   dsh_page_bytes=16 * _MIB, gemini_history_bytes=32 * _MIB,
+                   search_cache_bytes=6 * _MIB, search_idle_seconds=45),
     ResourceBudget("low_memory", 8 * _MIB, 16 * _MIB, False, 15 * 60,
-                   dsh_page_bytes=8 * _MIB, gemini_history_bytes=24 * _MIB),
+                   dsh_page_bytes=8 * _MIB, gemini_history_bytes=24 * _MIB,
+                   search_cache_bytes=0, search_idle_seconds=0),
 )}
 
 

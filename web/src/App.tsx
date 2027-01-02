@@ -669,6 +669,8 @@ export default function App() {
     }
   }, [fileRequestId]);
   const resourceListener = useRef<((event: ResourceProfile) => boolean) | null>(null);
+  const [searchMode, setSearchMode] = useState<ResourceProfile["mode"] | "loading">();
+  const searchModeRequest = useRef<{ id: string; timer: number } | null>(null);
   const inlineImageAssetsRef = useRef(new InlineImageAssetCache(budget.inlineImages));
   const [, bumpInlineImageRevision] = useReducer((value: number) => value + 1, 0);
   const historyImageAssetsRef = useRef(new HistoryImageAssetCache(budget.historyImages));
@@ -1504,6 +1506,24 @@ export default function App() {
   ) as Record<string, CompletionBadgeKind>;
   const activeScopeKey = sessionScopeKey(machineId, engine, space);
   const activeDeviceOnline = ownsDeviceState && state.connState === "connected" && state.wrapperOnline;
+  const canReadMode = activeDeviceOnline && !appUpdates.maintenance;
+  const finishSearchMode = useCallback((mode: ResourceProfile["mode"]) => {
+    window.clearTimeout(searchModeRequest.current?.timer);
+    searchModeRequest.current = null;
+    setSearchMode(mode);
+  }, []);
+  const requestSearchMode = useCallback(() => {
+    if (!canReadMode || searchModeRequest.current) return;
+    const id = "search-mode-" + uuid();
+    setSearchMode("loading");
+    searchModeRequest.current = { id, timer: window.setTimeout(() => {
+      if (searchModeRequest.current?.id === id) finishSearchMode(null);
+    }, 10_000) };
+    if (!wsRef.current?.requestResourceProfile(machineId, id)) finishSearchMode(null);
+  }, [canReadMode, finishSearchMode, machineId]);
+  useEffect(() => {
+    if (!canReadMode) finishSearchMode(undefined);
+  }, [canReadMode, finishSearchMode, machineId]);
   useEffect(() => () => goalApiRef.current?.reset(), [activeScopeKey]);
   useEffect(() => () => dshApi.reset(), [activeScopeKey, dshApi]);
   const activeWorkDashboard = workDashboardMachineId === machineId
@@ -3106,7 +3126,18 @@ export default function App() {
         onEvent: (msg, ownership) => {
           if (!acceptsLifecycle()) return;
           if (msg.type === "resource_profile") {
-            resourceListener.current?.(msg);
+            const accepted = resourceListener.current?.(msg);
+            if (!msg.request_id || accepted || msg.request_id === searchModeRequest.current?.id) {
+              finishSearchMode(msg.mode ?? null);
+            }
+            return;
+          }
+          if (msg.type === "error" && msg.code === "search_disabled") {
+            finishSearchMode("low_memory");
+            return;
+          }
+          if (msg.type === "error" && msg.request_id?.startsWith("search-mode-")) {
+            if (msg.request_id === searchModeRequest.current?.id) finishSearchMode(null);
             return;
           }
           if (msg.type === "error" && msg.request_id && resourceListener.current?.({
@@ -4790,6 +4821,7 @@ export default function App() {
             }
           }
           if (msg.type === "wrapper_reconnected") {
+            finishSearchMode(undefined);
             deferRecoveredForkHistory(msg.generation);
             resetGeminiQuota();
             skillCatalogsRef.current = {};
@@ -5034,6 +5066,7 @@ export default function App() {
         wsLifecycleEpochRef.current += 1;
       }
       effectWs?.stop();
+      finishSearchMode(undefined);
       if (wsRef.current === effectWs) wsRef.current = null;
       historyRequests.clear();
       clearHistoryDetailRequests();
@@ -5057,6 +5090,7 @@ export default function App() {
     clearHistoryDetailRequests,
     clearTurnNavigation,
     clearTurnNavigationReads,
+    finishSearchMode,
     installBrowseHistoryPage,
     invalidateHistoryPageScopes,
     machineId,
@@ -7574,6 +7608,7 @@ export default function App() {
         activeSessionId={focusedSid}
         machineId={machineId}
         readSearch={readSearch}
+        searchMode={canReadMode ? searchMode : undefined} requestSearchMode={canReadMode ? requestSearchMode : undefined}
         readDsh={engine === "dsh" ? dshApi.read : undefined}
         dshApi={engine === "dsh" && activeDeviceOnline && !appUpdates.maintenance ? dshApi : undefined}
         dshTurns={engine === "dsh" && visibleParentSid === focusedSid && rt.syncReady && !rt.loading

@@ -7,7 +7,7 @@ import type { DshApiClient, DshRead } from "../dsh-api";
 import type { Turn } from "../domain/conversation";
 import { useDshActivity } from "../use-dsh-activity";
 const DshRecovery = lazy(() => import("./DshRecovery"));
-import type { Bookmark, SearchRead, SearchTarget } from "../use-session-search";
+import type { Bookmark, SearchRead, SearchReaders, SearchTarget } from "../use-session-search";
 import { SearchToolbar } from "./SearchControls";
 const SessionSearch = lazy(() => import("./SessionSearch"));
 import { Icon } from "../icons";
@@ -41,6 +41,8 @@ interface Props {
   maintenance?: boolean;
   readDsh?: DshRead;
   readSearch?: SearchRead;
+  searchMode?: SearchReaders["searchMode"] | "loading";
+  requestSearchMode?: () => void;
   dshApi?: DshApiClient;
   dshTurns?: Turn[];
   onDshSearch?: (sid: string, term: string, query: string, match?: string) => boolean;
@@ -169,7 +171,7 @@ function RecentSessions({ sidebarOpen, scopeKey, sessions, activeSessionId, onSe
   </>;
 }
 
-export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, readSearch, dshApi, dshTurns, onDshSearch, selectRef,
+export function SessionsSidebar({ maintenance = false, open, engine, space, sessionLayout = "compact", readDsh, readSearch, searchMode, requestSearchMode, dshApi, dshTurns, onDshSearch, selectRef,
   profileScopeKey, machineId, antigravityProfiles = NO_ACCOUNT_PROFILES, claudeProfiles = NO_ACCOUNT_PROFILES, defaultClaudeProfileId,
   codexProfiles = NO_ACCOUNT_PROFILES, defaultCodexProfileId,
   onSpaceChange, sessions, liveStates, backgroundCounts, runningSideChats,
@@ -227,6 +229,16 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
       accountOf(session), engine === "antigravity",
     ), [accountProfiles, defaultAccountProfileId, accountOf, engine]);
   const searchScope = JSON.stringify([machineId, profileScopeKey, engine, space, profileFilter]);
+  useEffect(() => {
+    if (search && searchMode === undefined) requestSearchMode?.();
+  }, [search, searchMode, requestSearchMode]);
+  useEffect(() => {
+    if (searchMode !== "low_memory") return;
+    window.clearTimeout(bookmarkTimer.current);
+    if (bookmark.current) bookmark.current = { ...bookmark.current, snapshot: undefined };
+    setSearch(current => current?.prior?.snapshot
+      ? { ...current, prior: { ...current.prior, snapshot: undefined } } : current);
+  }, [searchMode]);
   const filtered = useMemo(() => sessions.filter(s =>
     !showProfileManagement || profileFilter === "all" || accountOf(s) === profileFilter
   ), [sessions, showProfileManagement, accountOf, profileFilter]);
@@ -722,7 +734,8 @@ export function SessionsSidebar({ maintenance = false, open, engine, space, sess
       {search?.scope === searchScope && <Suspense fallback={null}>
         <SessionSearch engine={engine} space={space} machineId={machineId ?? "default"}
           prior={search.prior} sessions={filtered} account={accountName} title={sessionTitle}
-          readSearch={readSearch} readDsh={readDsh} dshSid={activeSessionId ?? sessions[0]?.session_id}
+          readSearch={readSearch} searchMode={searchMode === "loading" ? undefined : searchMode}
+          requestSearchMode={requestSearchMode} readDsh={readDsh} dshSid={activeSessionId ?? sessions[0]?.session_id}
           onSelect={selectSession} onDshSearch={onDshSearch}
           close={next => {
             if (next) {

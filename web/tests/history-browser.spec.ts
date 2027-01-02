@@ -771,12 +771,13 @@ type PanelRelayEvent<T = ServerEvent> = T extends ServerEvent
 async function mockRightPanelRelay(
   page: import("@playwright/test").Page,
   { visible = false, retained = true, btwRevision = 1, engine = "codex", seedTurns = [], parentSid = "layout-parent",
-    secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
+    deviceMode = "performance", secondParent = false, parentState = "idle", deferParentState = false, btwReadOnly = false,
     imageAssets = false, imageData, externalPreview, historyReply, navigationReply, listReply, capabilityReply,
     holdSnapshot,
     devices = [{ machine_id: "layout-machine", label: "Layout", online: true }], sessionIdForMachine }: {
     visible?: boolean;
     retained?: boolean;
+    deviceMode?: "performance" | "balanced" | "low_memory" | null;
     btwRevision?: number;
     engine?: "codex" | "claude" | "dsh" | "antigravity";
     devices?: { machine_id: string; label: string; online: boolean;
@@ -852,6 +853,9 @@ async function mockRightPanelRelay(
     socket.onMessage((raw) => {
       const command = JSON.parse(String(raw)) as Record<string, unknown>;
       commands.push(command);
+      if (command.type === "get_resource_profile" && deviceMode) {
+        emit({ type: "resource_profile", request_id: String(command.request_id), mode: deviceMode });
+      }
       if (command.type === "hello") {
         if (engine === "antigravity") emit({ type: "antigravity_availability", enabled: true });
         emit({ type: "btw_sync", generation: "layout-generation", revision: btwRevision,
@@ -1070,6 +1074,127 @@ test("harness search refreshes a stale catalog without silently widening the sea
   await modal.getByRole("button", { name: "重试", exact: true }).click();
   await expect.poll(() => searches().length).toBe(2);
   expect(searches()[1].session_ids).toEqual(searches()[0].session_ids);
+});
+
+test("harness search keeps its tabs while waiting for the device and recovers from errors and silence", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, deviceMode: null,
+    seedTurns: [{ id: "seed", prompt: "已加载", done: true, blocks: [] }],
+  });
+  const modes = () => relay.commands.filter(c => c.type === "get_resource_profile");
+  const reads = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.clock.install();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  const input = modal.locator("#q");
+  await expect.poll(() => modes().length).toBe(1);
+  await expect(modal.locator("[data-tab=text]")).toBeVisible();
+  await expect(input).toHaveAttribute("placeholder", /会话与消息/);
+  await input.fill("待确认的关键词");
+  await expect(modal).toContainText("正在读取设备设置");
+  await page.clock.fastForward(500);
+  expect(reads()).toHaveLength(0);
+  const retry = modal.getByRole("button", { name: "重试", exact: true });
+  relay.emit({ type: "resource_profile", request_id: String(modes()[0].request_id), error: "暂不可用" });
+  await expect(retry).toBeVisible();
+  await expect(modal).toContainText("未能读取设备设置");
+  expect(modes()).toHaveLength(1);
+  await retry.click();
+  await expect.poll(() => modes().length).toBe(2);
+  await page.clock.fastForward(10_100);
+  await expect(retry).toBeVisible();
+  expect(modes()).toHaveLength(2);
+  await retry.click();
+  await expect.poll(() => modes().length).toBe(3);
+  relay.emit({ type: "resource_profile", request_id: String(modes()[1].request_id), mode: "performance" });
+  relay.emit({ type: "error", request_id: String(modes()[2].request_id), code: "busy", message: "稍后重试" });
+  await expect(retry).toBeVisible();
+  expect(reads()).toHaveLength(0);
+  await retry.click();
+  await expect.poll(() => modes().length).toBe(4);
+  relay.emit({ type: "resource_profile", request_id: String(modes()[3].request_id), mode: "balanced" });
+  await expect.poll(() => reads().length).toBe(1);
+  expect(reads()[0].query).toBe("待确认的关键词");
+  await expect(input).toHaveValue("待确认的关键词");
+  await expect(modal.locator("[data-tab=text]")).toBeVisible();
+});
+
+test("harness search handles a device memory limit before the broadcast without an upgrade warning", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false,
+    seedTurns: [{ id: "seed", prompt: "已加载", done: true, blocks: [] }],
+  });
+  const reads = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("待切换");
+  await expect.poll(() => reads().length).toBe(1);
+  const refusal = { type: "error" as const, code: "search_disabled", message: "设备处于节省内存模式",
+    request_id: String(reads()[0].request_id) };
+  relay.emit(refusal);
+  await expect(modal).toContainText("节省内存模式");
+  await expect(modal).not.toContainText("升级");
+  await expect(modal.locator("[data-tab=text]")).toHaveCount(0);
+  await modal.locator("#q").fill("再次搜索");
+  await page.waitForTimeout(350);
+  expect(reads()).toHaveLength(1);
+  relay.emit({ type: "resource_profile", mode: "performance" });
+  await expect.poll(() => reads().length).toBe(2);
+  relay.emit(refusal);
+  relay.emit({ type: "session_search_result", request_id: String(reads()[1].request_id),
+    engine: "codex", space: "code", status: "complete", hits: [], scanned: 1, incomplete: 0 });
+  await expect(modal.locator(".search-progress")).toHaveCount(0);
+  await expect(modal.locator("[data-tab=text]")).toBeVisible();
+});
+
+test("harness search follows only the device budget and cancels active message reads", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("cc-remote:browser-resource-mode", "low_memory"));
+  const ids = Array.from({ length: 12 }, (_, i) => i ? "chat-" + i : "layout-parent");
+  const relay = await mockRightPanelRelay(page, {
+    engine: "claude", retained: false, deviceMode: "low_memory",
+    seedTurns: [{ id: "seed", prompt: "原来的内容", done: true, blocks: [] }],
+    listReply: cmd => cmd.space === "code" && cmd.engine === "claude" ? {
+      type: "session_list", engine: "claude", space: "code", request_id: String(cmd.cmd_id),
+      sessions: ids.map((session_id, i) => ({ session_id, engine: "claude", space: "code", summary: "项目 " + i,
+        cwd: "/tmp/project-" + i, first_prompt: "only-body", state: "idle", last_modified: String(100 - i) })),
+    } : undefined,
+  });
+  const reads = () => relay.commands.filter(c => c.type === "search_sessions");
+  const calls = () => reads().filter(c => c.query);
+  const mode = (value: "performance" | "balanced" | "low_memory") =>
+    relay.emit({ type: "resource_profile", mode: value });
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  const input = modal.locator("#q");
+  await expect(modal).toContainText("仅搜索会话信息");
+  await expect(modal.locator('[data-tab="text"]')).toHaveCount(0);
+  await input.fill("project-4");
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await input.fill("only-body");
+  await expect(modal.locator(".result")).toHaveCount(0);
+  await page.waitForTimeout(350);
+  expect(reads()).toHaveLength(0);
+  mode("balanced");
+  await expect.poll(() => calls().length).toBe(1);
+  expect(calls()[0].session_ids).toEqual(ids.slice(0, 8));
+  const result = { type: "session_search_result" as const, engine: "claude" as const, space: "code" as const,
+    request_id: String(calls()[0].request_id), scanned: 8, incomplete: 0 };
+  relay.emit({ ...result, status: "complete", hits: [] });
+  await expect.poll(() => calls().length).toBe(2);
+  expect(calls()[1].session_ids).toEqual(ids.slice(8));
+  mode("low_memory");
+  await expect.poll(() => reads().at(-1)?.query).toBe("");
+  relay.emit({ ...result, status: "match", request_id: String(calls()[1].request_id), session_id: ids[9],
+    hits: [{ turn_id: "late", question: "only-body", answer: "late" }] });
+  await expect(modal.locator(".result")).toHaveCount(0);
+  await expect(input).toHaveValue("only-body");
+  mode("performance");
+  await expect.poll(() => calls().length).toBe(3);
+  expect(calls()[2].session_ids).toEqual(ids);
 });
 
 test("harness search automatically finishes partial and full batches and resets after name-only mode", async ({ page }) => {
@@ -19733,7 +19858,7 @@ test("Codex settings opens the responsive daily usage activity view", async ({
 
 test("settings center keeps browser and device budgets independent until the device confirms", async ({ page }, info) => {
   await page.emulateMedia({ colorScheme: "dark" });
-  const relay = await mockRightPanelRelay(page, { retained: false });
+  const relay = await mockRightPanelRelay(page, { retained: false, deviceMode: null });
   await mockPinnedTurnsApi(page);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
@@ -19847,7 +19972,7 @@ test("settings center keeps browser and device budgets independent until the dev
 });
 
 test("settings center handles an update during a save and reads once when maintenance ends", async ({ page }) => {
-  const relay = await mockRightPanelRelay(page, { retained: false });
+  const relay = await mockRightPanelRelay(page, { retained: false, deviceMode: null });
   let maintenance = false;
   await page.route("**/api/updates/layout-machine", route => route.fulfill({ json: {
     managed: true, enabled: true, allow_relay_update: true, online: true, current: "6.0.24",

@@ -16066,6 +16066,7 @@ class WrapperMachine:
                 if ctx.engine == "claude":
                     ctx.idle_clock.reset()
         self._resource_budget = budget
+        self._session_search.set_budget(budget)
         for ctx in self.sessions.values():
             ctx.buffer.set_target_bytes(budget.replay_bytes(self.cfg.ring_max_bytes))
         self._codex_history.set_detail_limit(budget.codex_detail_bytes)
@@ -16130,6 +16131,8 @@ class WrapperMachine:
             "sessions": session_snapshot(self.sessions, self.focused_sid, self._session_can_evict),
             "cache": {
                 "history_page_bytes": self._finished_history_pages.bytes,
+                "search_bytes": self._session_search.cache.bytes,
+                "search_limit": self._session_search.cache.limit,
                 "codex_detail_bytes": sum(r._detail_cache_bytes for r in readers.values()),
                 "gemini_native_entries": len(self._antigravity.cached_history),
                 "gemini_native_bytes": self._antigravity.cached_history.bytes,

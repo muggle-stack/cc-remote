@@ -7,10 +7,11 @@ import re
 from threading import Event
 from unicodedata import normalize
 
-from cc_remote.protocol import SearchSessions, SessionSearchHit, SessionSearchResult
+from cc_remote.protocol import Error, SearchSessions, SessionSearchHit, SessionSearchResult
 from cc_remote.wrapper.antigravity_client import AcpError
 from cc_remote.wrapper.history_payload_cache import HistoryPayloadCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy
+from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES, ResourceBudget
 from cc_remote.wrapper.search_sources import Document, read_document
 
 
@@ -50,6 +51,25 @@ class _SourceTimeout(TimeoutError):
     """A single source exhausted its full budget after the worker started."""
 
 
+class _SearchCache(HistoryPayloadCache):
+    """A full sidebar scan should not displace every entry before its next hit."""
+
+    def __init__(self, limit):
+        super().__init__(256, limit, lambda doc: doc.size + 512)
+        self.admissions = 0
+
+    def __setitem__(self, key, value):
+        new = key not in self._items
+        super().__setitem__(key, value)
+        if new and key in self._items:
+            # Bimodal insertion. Reuse promotes a projection normally. Most
+            # first touches compete at the cold end, with occasional hot
+            # admission so a change of project can displace old projections.
+            self.admissions += 1
+            if self.admissions % 16:
+                self._items.move_to_end(key, last=False)
+
+
 def remember_catalog(machine, frame):
     search = getattr(machine, "_session_search", None)
     if search is not None:
@@ -61,9 +81,51 @@ class SessionSearch:
         self.machine = machine
         self.catalogs = OrderedDict()
         self.reads = {}
-        self.cache = HistoryPayloadCache(256, 12 * 1024 * 1024, lambda doc: doc.size + 512)
+        self.budget = RESOURCE_PROFILES["performance"]
+        self.cache = _SearchCache(self.budget.search_cache_bytes)
         self.expiry = None
         self.gate = asyncio.Lock()
+        self.native_searches = set()
+
+    def set_budget(self, budget: ResourceBudget):
+        if self.budget.mode == budget.mode:
+            return
+        self.budget = budget
+        self.cache.set_limit(budget.search_cache_bytes)
+        self._expire()
+        if not self.enabled:
+            for _, _, cancelled, task in self.reads.values():
+                cancelled.set()
+                task.cancel()
+            for task in self.native_searches:
+                task.cancel()
+
+    def _expire(self):
+        if self.expiry:
+            self.expiry.cancel()
+            self.expiry = None
+        if self.cache:
+            self.expiry = asyncio.get_running_loop().call_later(self.budget.search_idle_seconds, self.cache.clear)
+
+    @property
+    def enabled(self):
+        return self.budget.mode != "low_memory"
+
+    async def native(self, read):
+        # DSH streams are owned by the Host. Cancel just the child read so
+        # a device mode change still produces a paired read_dsh response.
+        if not self.enabled:
+            return None
+        task = asyncio.create_task(read())
+        self.native_searches.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return None
+        finally:
+            self.native_searches.discard(task)
 
     def remember(self, frame):
         # Only retain IDs the authenticated requester has actually been shown.
@@ -124,6 +186,13 @@ class SessionSearch:
             old[2].set()
             old[3].cancel()
         if not query:
+            return
+        if not self.enabled:
+            # The mode broadcast can race this request. Use a scoped rejection
+            # understood by existing relays, reserving unsupported for upgrades.
+            await self.machine.transport.send(Error(
+                code="search_disabled", message="设备处于节省内存模式，仅可搜索会话信息。",
+                request_id=cmd.request_id, to=cmd.client_id, owner_id=cmd.owner_id, route_id=cmd.route_id))
             return
         if len(self.reads) >= 4:
             await self._reply(cmd, "busy")
@@ -214,9 +283,7 @@ class SessionSearch:
                             continue
                         if not doc.incomplete:
                             self.cache[key] = doc
-                            if self.expiry:
-                                self.expiry.cancel()
-                            self.expiry = asyncio.get_running_loop().call_later(90, self.cache.clear)
+                            self._expire()
                     except (HistoryReadBusy, TimeoutError, AcpError):
                         raise
                     except Exception:
@@ -248,10 +315,13 @@ class SessionSearch:
 
     async def close(self):
         pending = list(self.reads.values())
+        native = list(self.native_searches)
+        for task in native:
+            task.cancel()
         for _, _, cancelled, task in pending:
             cancelled.set()
             task.cancel()
-        await asyncio.gather(*(item[-1] for item in pending), return_exceptions=True)
+        await asyncio.gather(*native, *(item[-1] for item in pending), return_exceptions=True)
         if self.expiry:
             self.expiry.cancel()
         self.cache.clear()

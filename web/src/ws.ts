@@ -2108,6 +2108,15 @@ export class RelayWs {
           return;
         }
         if (decoded.type === "wrapper_disconnected") this.endSearch();
+        if (decoded.type === "error" && decoded.code === "search_disabled" && decoded.request_id) {
+          // Only the active request can update this device's search mode.
+          // A late refusal must not disable a subsequent search.
+          if (decoded.request_id === this.pendingSearch?.id) {
+            this.pendingSearch = undefined;
+            this.cb.onEvent(decoded);
+          }
+          return;
+        }
         if (decoded.type === "error" && decoded.request_id && decoded.request_id === this.pendingSearch?.id) {
           this.endSearch();
           return;
