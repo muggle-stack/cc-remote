@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -137,7 +137,7 @@ def _time(value) -> float | None:
     if not isinstance(value, str) or len(value) > 64:
         return None
     try:
-        date = datetime.fromisoformat(value)
+        date = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
         if date.tzinfo is not None and (stamp := date.timestamp()) > 0:
             return stamp
     except (ValueError, OverflowError, OSError):
@@ -146,19 +146,32 @@ def _time(value) -> float | None:
 
 
 @contextmanager
-def _open_transcript(home: Path, native_id: str):
+def _open_transcript(home: Path, native_id: str, *, full: bool = False):
     if wire_session_id(native_id) is None:
         raise ValueError("invalid Gemini conversation ID")
     root = (home / ".gemini/antigravity-cli/brain").resolve(strict=True)
-    path = root / native_id / ".system_generated/logs/transcript.jsonl"
+    name = "transcript_full.jsonl" if full else "transcript.jsonl"
+    path = root / native_id / ".system_generated/logs" / name
     if path.resolve(strict=True) != path:
         raise PermissionError("Gemini transcript must not be a symlink")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (full and info.st_nlink != 1):
             raise PermissionError("Gemini transcript must be a local file owned by this user")
         yield stream, info
+
+
+@contextmanager
+def _history_files(home: Path, native_id: str):
+    """The compact log owns event positions. The optional full log may only expand verified excerpts."""
+    with ExitStack() as stack:
+        compact = stack.enter_context(_open_transcript(home, native_id))
+        try:
+            full = stack.enter_context(_open_transcript(home, native_id, full=True))
+        except (OSError, ValueError, RuntimeError):
+            full = None
+        yield (compact, full) if full else (compact,)
 
 
 def _transcript_tail(stream, size: int, limit: int, check=None) -> tuple[int, bytes]:
@@ -204,13 +217,70 @@ def _native_summaries(home: Path):
 
 @dataclass(frozen=True)
 class NativeHistory:
-    source: tuple[int, int, int, int, int] | None
+    source: tuple[int, ...] | None
     revision: str
     transcript: AntigravityTranscript
 
 
-def _source(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _source(*infos: os.stat_result) -> tuple[int, ...]:
+    return tuple(n for info in infos for n in (
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+def _reply_key(row: dict) -> tuple[int, str] | None:
+    step, stamp = row.get("step_index"), row.get("created_at")
+    if (row.get("type") == "PLANNER_RESPONSE" and row.get("source") == "MODEL"
+            and row.get("status") == "DONE" and type(step) is int and 0 <= step <= MAX_SAFE_WIRE_INTEGER
+            and _time(stamp) is not None):
+        return step, stamp
+    return None
+
+
+def _full_replies(body, stream, info, check) -> dict[tuple[int, str], str]:
+    # Only collect long, public answers. Never import prompts, thoughts, tool
+    # arguments or checkpoint summaries from the more detailed log.
+    excerpts = (line for line in BytesIO(body) if b'"truncated_fields"' in line and b'<truncated ' in line)
+    wanted = set()
+    for _, _, row in _native_steps(excerpts, check):
+        if isinstance(row, dict) and (key := _reply_key(row)):
+            fields = row.get("truncated_fields")
+            if isinstance(fields, list) and "content" in fields:
+                wanted.add(key)
+    if not wanted:
+        return {}
+    replies = {}
+    # Full logs may contain large tool results. Stream only the bounded tail.
+    offset = max(0, info.st_size - _MAX_TRANSCRIPT_BYTES)
+    stream.seek(max(0, offset - 1))
+    boundary = not offset or stream.read(1) == b"\n"
+    while stream.tell() < info.st_size:
+        if check:
+            check()
+        raw = stream.readline(min(4 * 1024 * 1024, info.st_size - stream.tell()))
+        if not raw:
+            break
+        started_at_boundary, boundary = boundary, raw.endswith(b"\n")
+        if not started_at_boundary or not boundary or b'PLANNER_RESPONSE' not in raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict) or (key := _reply_key(row)) not in wanted:
+            continue
+        value = row.get("content")
+        fields = row.get("truncated_fields", [])
+        # Duplicate keys are ambiguous, even if only one answer looks right.
+        if (key in replies or not isinstance(fields, list) or "content" in fields
+                or not isinstance(value, str) or len(value) > 512 * 1024):
+            replies[key] = ""
+            continue
+        try:
+            value.encode("utf-8")
+            replies[key] = value
+        except UnicodeEncodeError:
+            replies[key] = ""
+    return replies
 
 
 def read_native_history(home: Path, native_id: str, cached: NativeHistory | None, *, check=None) -> NativeHistory | None:
@@ -232,14 +302,18 @@ def read_native_history(home: Path, native_id: str, cached: NativeHistory | None
             # Older installations may only have the standalone transcript.
             pass
         try:
-            with _open_transcript(home, native_id) as (stream, info):
-                source = _source(info)
+            with _history_files(home, native_id) as files:
+                stream, info = files[0]
+                source = _source(*(meta for _, meta in files))
                 if cached and cached.source == source:
                     return cached
                 offset, body = _transcript_tail(stream, info.st_size, _MAX_TRANSCRIPT_BYTES, check)
-                if _source(os.fstat(stream.fileno())) != source:
+                replies = None
+                if len(files) == 2 and b'<truncated ' in body:
+                    replies = _full_replies(body, *files[1], check)
+                if _source(*(os.fstat(f.fileno()) for f, _ in files)) != source:
                     return None
-            transcript = _project_history(native_id, offset, body, check)
+            transcript = _project_history(native_id, offset, body, check, replies=replies)
         except FileNotFoundError:
             if not empty:
                 return None
@@ -252,7 +326,7 @@ def read_native_history(home: Path, native_id: str, cached: NativeHistory | None
     return NativeHistory(source, revision, transcript)
 
 
-def _project_history(native_id: str, offset: int, body: bytes, check=None) -> AntigravityTranscript:
+def _project_history(native_id: str, offset: int, body: bytes, check=None, *, replies=None) -> AntigravityTranscript:
     transcript = AntigravityTranscript(native_id)
     stream = BytesIO(body)
     answered_at = None
@@ -293,6 +367,14 @@ def _project_history(native_id: str, offset: int, body: bytes, check=None) -> An
                      and row.get("source") == "MODEL" and not row.get("tool_calls") else None)
             for key, channel in (("thinking", "agent_thought_chunk"), ("content", "agent_message_chunk")):
                 if value := text(row.get(key), 512 * 1024):
+                    fields = row.get("truncated_fields")
+                    if key == "content" and isinstance(fields, list) and "content" in fields:
+                        full = replies.get(_reply_key(row)) if replies else None
+                        variants = reply_variants(full) if full else ()
+                        if len(variants) == 2 and variants[1] == value.strip():
+                            value = full
+                        else:
+                            transcript.has_incomplete_replies = True
                     transcript.load_update({"sessionUpdate": channel, "messageId": reply,
                                             "content": {"type": "text", "text": value}})
                     if key == "content":

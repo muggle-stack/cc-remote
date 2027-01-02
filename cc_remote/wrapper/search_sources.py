@@ -591,15 +591,17 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
     if engine == "antigravity":
         account = machine._antigravity.account(sid)
         home, native = service_home or account.history_home(machine.sessions.get(sid)), account.native_id(sid)
-        with gemini._open_transcript(home, native) as (_, info):
-            settle_file_version(info.st_ctime_ns)
-            source = (home, *gemini._source(info))
+        with gemini._history_files(home, native) as files:
+            info = files[0][1]
+            for _, meta in files:
+                settle_file_version(meta.st_ctime_ns)
+            source = (home, *gemini._source(*(meta for _, meta in files)))
         if cached and cached.source == source:
             return cached
         history = gemini.read_native_history(home, native, None, check=out.check)
         if history is None or history.source != source[1:]:
             raise ValueError("unavailable transcript")
-        out.incomplete = info.st_size > gemini._MAX_TRANSCRIPT_BYTES
+        out.incomplete = info.st_size > gemini._MAX_TRANSCRIPT_BYTES or history.transcript.has_incomplete_replies
         for events in reversed(history.transcript.groups.values()):
             if out.stopped():
                 break
