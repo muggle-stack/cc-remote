@@ -5095,7 +5095,8 @@ for (const engine of ["claude", "codex"] as const) {
 
   test(`side chat scope keeps ${engine} BTW completion read when old history arrives after switching sessions`, async ({ page }) => {
     await page.setViewportSize({ width: 1400, height: 900 });
-    const relay = await mockRightPanelRelay(page, { visible: true, engine, secondParent: true });
+    const recordSid = "btw-saved";
+    const relay = await mockRightPanelRelay(page, { visible: true, engine, secondParent: true, recordSid });
     const sid = "btw-layout-child";
     const panel = page.locator(".btw-panel:visible");
     const parent = page.locator(".scard").filter({ hasText: "Layout parent" });
@@ -5137,8 +5138,14 @@ for (const engine of ["claude", "codex"] as const) {
     await selectSession("Second parent");
     await expect(panel).toHaveCount(0);
     replay();
+    // A delayed open receipt cannot turn a reading copy into a new completion.
+    relay.emit({ type: "btw_opened", sid: recordSid, btw_sid: recordSid, parent_sid: "layout-parent",
+      request_id: "previous-open", engine, created_at: 2, revision: 1 });
+    relay.emit({ type: "turn_end", sid: recordSid,
+      result: { subtype: "success", duration_ms: 333, is_error: false } });
     await waitForDelivery("replayed");
     await expect(badge).toHaveCount(0);
+    expect(relay.commands.some(c => c.type === "get_context" && c.sid === recordSid)).toBe(false);
     // Suppression must be exact: a new completion, including one first learned
     // from reconnect history, still needs to notify its hidden parent.
     terminal("missed-while-disconnected");
@@ -8180,6 +8187,7 @@ test("side chat scope keeps an expired reading copy across reload and a live sib
     await expect(panel.locator(".btw-body")).toContainText("原设备保存的回答");
     await expect(panel.locator(".btw-body")).toContainText("部署之前的提问");
     await expect(panel.locator(".btw-send, .btw-controls")).toHaveCount(0);
+    expect(relay.commands.filter(c => c.type === "get_context" && c.sid === sid)).toHaveLength(0);
   }
   await panel.screenshot({ path: info.outputPath("reading-copy.png") });
   await panel.locator(".btw-chat-tab-wrap.active .btw-chat-close").click();
@@ -8192,7 +8200,32 @@ test("side chat scope keeps an expired reading copy across reload and a live sib
   await input.press("Enter");
   await expect.poll(() => relay.commands.filter(c => c.type === "query" || c.type === "steer")
     .map(c => c.sid)).toEqual(["btw-layout-child"]);
+  relay.emit({ type: "turn_end", sid: relay.btwSid,
+    result: { subtype: "success", duration_ms: 400, is_error: false } });
+  await expect.poll(() => relay.commands.filter(c => c.type === "get_context" && c.sid === relay.btwSid))
+    .toHaveLength(1);
+  expect(relay.commands.some(c => c.type === "get_context" && c.sid === sid)).toBe(false);
   expect(relay.commands.some(c => c.type === "open_btw")).toBe(false);
+});
+
+test("side chat scope distinguishes a failed reading copy from a failed live request", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { visible: true });
+  const panel = page.locator(".btw-panel:visible");
+  const input = panel.locator("[data-btw-composer]");
+  await page.goto("/");
+  await expect(input).toBeEnabled();
+  await input.fill("保留草稿");
+  relay.emit({ type: "notice", sid: relay.btwSid, notice_id: "btw-record", category: "runtime",
+    severity: "warning", title: "侧聊记录未保存", message: "internal error", detail: "private detail" });
+  const warning = panel.locator(".notice-bar");
+  await expect(warning).toContainText("侧聊记录未保存");
+  await expect(warning).toContainText("可以继续聊天");
+  await expect(warning).toContainText("服务重启后可能看不到最新内容");
+  await expect(warning).not.toContainText(/操作需要处理|internal error|private detail/);
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue("保留草稿");
+  await warning.getByRole("button", { name: "关闭通知：侧聊记录未保存" }).click();
+  await expect(warning).toHaveCount(0);
 });
 
 test("side chat scope replacement Wrapper restores the same tab without waking it", async ({ page }) => {
@@ -8219,15 +8252,21 @@ test("side chat scope replacement Wrapper restores the same tab without waking i
   await expect.poll(reads).toHaveLength(3);
   relay.emit({ type: "replay_start", sid, generation: "replacement",
     from_seq: 0, to_seq: 0, rebuild: true, truncated: true });
+  relay.emit({ type: "user_msg", sid, msg_id: "previous", prompt: "上轮提问" });
+  relay.emit({ type: "delta", sid, message_id: "done", channel: "final", text: "上轮已完成" });
+  relay.emit({ type: "assistant_msg_end", sid, message_id: "done", channel: "final" });
+  relay.emit({ type: "turn_end", sid, result: { subtype: "success", duration_ms: 200, is_error: false } });
   relay.emit({ type: "user_msg", sid, msg_id: "q", prompt: "只读提问" });
   relay.emit({ type: "delta", sid, message_id: "a", channel: "final", text: "未完成的答复" });
   relay.emit({ type: "assistant_msg_end", sid, message_id: "a", channel: "final" });
   relay.emit({ type: "state", sid, state: "idle" });
   relay.emit({ type: "replay_end", sid, to_seq: 0, truncated: true });
   await expect(panel).toContainText("未完成的答复");
+  await expect(panel).toContainText("上轮已完成");
   await expect(panel).toContainText("已超出临时对话保留范围");
   await expect(panel.locator("[data-btw-composer]")).toHaveCount(0);
   await expect(panel).not.toContainText("正在处理");
+  expect(relay.commands.some(c => c.type === "get_context" && c.sid === sid)).toBe(false);
   expect(relay.commands.some(c => ["open_btw", "close_btw", "query", "steer"].includes(String(c.type)))).toBe(false);
 });
 

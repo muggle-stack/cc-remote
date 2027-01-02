@@ -274,7 +274,7 @@ export class RelayWs {
   private pingSeq = 0;
   private wrapperGeneration: string | null = null;
   private lastGenerationChangeNotice: string | null = null;
-  private readonly knownBtwSids = new Set<string>();
+  private readonly btwKindBySid = new Map<string, "live" | "record">();
   private readonly previewReadAttempts = new Map<string, { authorizationId: string; commandId: string }>();
 
   constructor(cb: WsCallbacks, machineId = "default") {
@@ -461,7 +461,7 @@ export class RelayWs {
   }
 
   private dropBtwReplayState(): void {
-    this.knownBtwSids.clear();
+    this.btwKindBySid.clear();
     for (const knownSid of Object.keys(this.generationBySession)) {
       if (!knownSid.startsWith("btw-")) continue;
       delete this.generationBySession[knownSid];
@@ -728,6 +728,10 @@ export class RelayWs {
   }
 
   // ---- /btw ephemeral side-fork ----
+  isBtwRecord(sid: string): boolean {
+    return this.btwKindBySid.get(sid) === "record";
+  }
+
   sendOpenBtw(parentSid: string, requestId = uuid()): string | null {
     const queued = this.send({
       ...makeOpenBtwCommand(parentSid, requestId, nowTs()),
@@ -1078,6 +1082,9 @@ export class RelayWs {
   }
 
   sendGetContextTo(sid: string, refresh = false): string | null {
+    // A saved replay includes turn_end before its read-only control arrives.
+    // The owner catalog already knows there is no runtime to query.
+    if (this.isBtwRecord(sid)) return null;
     return this.sendTracked({
       v: PROTOCOL_VERSION, type: "get_context", sid, refresh, ts: nowTs(),
     });
@@ -2086,20 +2093,21 @@ export class RelayWs {
         // catalog response; drop it without advancing its cursor so SyncBtw can
         // recover that exact suffix after the catalog arrives.
         if (msg.type === "btw_sync") {
-          this.knownBtwSids.clear();
+          this.btwKindBySid.clear();
           for (const session of msg.sessions) {
             this.catchup.forget(session.btw_sid);
-            this.knownBtwSids.add(session.btw_sid);
+            this.btwKindBySid.set(session.btw_sid, session.read_only ? "record" : "live");
             this.engineBySession[session.btw_sid] = session.engine;
           }
         } else if (msg.type === "btw_opened") {
           this.catchup.forget(msg.btw_sid);
-          this.knownBtwSids.add(msg.btw_sid);
+          // A cached open receipt may follow a newer read-only catalog.
+          if (!this.btwKindBySid.has(msg.btw_sid)) this.btwKindBySid.set(msg.btw_sid, "live");
           this.engineBySession[msg.btw_sid] = msg.engine;
         } else if (msg.type === "btw_closed") {
-          this.knownBtwSids.delete(msg.btw_sid);
+          this.btwKindBySid.delete(msg.btw_sid);
         } else if (msg.sid?.startsWith("btw-")
-            && !this.knownBtwSids.has(msg.sid)) {
+            && !this.btwKindBySid.has(msg.sid)) {
           return;
         }
         if (msg.type === "session_list_invalidated") {

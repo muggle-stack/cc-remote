@@ -32,7 +32,10 @@ def _project(user, groups, end):
     if user.images:
         prompt += ("\n" if prompt else "") + f"〔图片 × {len(user.images)}〕"
     messages = []
-    for group in groups:
+    for events in groups:
+        # A repaired Codex command can share an item with AssistantMsgStart.
+        # Only message events carry the channel and timestamps we persist.
+        group = [e for e in events if isinstance(e, (AssistantMsgStart, Delta, AssistantMsgEnd))]
         if any(e.channel == "thinking" for e in group):
             continue
         deltas = [e for e in group if isinstance(e, Delta)]

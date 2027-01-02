@@ -9,9 +9,10 @@ import pytest
 
 from cc_remote.protocol import (
     AssistantMsgEnd, AssistantMsgStart, BtwSessionInfo, BtwSync, CloseBtw, Delta, Error, Hello,
-    OpenBtw, Query, SyncBtw, TurnEnd, TurnResult, UserMsg, deserialize, serialize,
+    OpenBtw, Query, SyncBtw, TurnBinding, TurnEnd, TurnResult, UserMsg, deserialize, serialize,
 )
 from cc_remote.wrapper import btw_records
+from cc_remote.wrapper.btw_history import CodexBtwCompletions
 from cc_remote.wrapper.machine import WrapperMachine
 from tests.test_btw_lifecycle import _fork
 from tests.test_multisession import _mk_ctx, _mk_machine, _StubTransport
@@ -113,6 +114,61 @@ def test_restart_cross_device_isolation_and_manual_close(engine):
         receipt = await machine._handle(close)
         assert receipt.type == "btw_closed" and receipt.owner_id == "owner" and receipt.to is None
         assert not await catalog(WrapperMachine(first.cfg, _StubTransport()))
+    asyncio.run(run())
+
+
+def test_codex_repaired_command_keeps_live_tools_and_saves_only_conversation_text():
+    async def run():
+        machine, transport = _mk_machine()
+        ctx = await populate(machine)
+        ctx.state = "running"
+        await machine._emit(ctx, UserMsg(msg_id="u2", prompt="查看结果"))
+        await machine._emit(ctx, TurnBinding(msg_id="u2", turn_id="native"))
+        completions = CodexBtwCompletions(50_000, 100, 1000)
+        ctx.sdk.btw_completions = completions
+        completions.initial_owner = "u2"
+        for item in (
+            {"type": "agentMessage", "id": "progress", "phase": "commentary", "text": "正在检查"},
+            {"type": "commandExecution", "id": "cmd", "command": "echo private-tool-arg",
+             "cwd": "/tmp", "status": "completed", "aggregatedOutput": "private-tool-output",
+             "exitCode": 0, "durationMs": 1},
+            {"type": "mcpToolCall", "id": "mcp", "server": "tasks", "tool": "task_start",
+             "status": "completed", "arguments": {"query": "private-tool-input"},
+             "result": {"content": [{"type": "text", "text": "private-tool-result"}]}},
+        ):
+            completions.observe({"method": "item/completed", "params": {
+                "threadId": "native-fork", "turnId": "native", "item": item,
+            }})
+        # Reopening a live tab repairs completed items before the next save.
+        sync = SyncBtw(client_id="phone", owner_id="owner", sid=ctx.key, route_id="conn")
+        await machine._handle(sync)
+        assert {e.tool_use_id for e in transport.sent if e.type == "tool_result"} == {"cmd", "mcp"}
+        for frame in (AssistantMsgStart(message_id="answer"),
+                      Delta(message_id="answer", text="检查完毕"),
+                      AssistantMsgEnd(message_id="answer", channel="final")):
+            await machine._emit(ctx, frame)
+        await ctx.btw_save_task
+        saved, truncated = await machine._btw_records.read("owner", ctx.key)
+        assert not truncated
+        expected = ["保留回答", "正在检查", "检查完毕"]
+        assert [e.text for e in saved if isinstance(e, Delta)] == expected
+        await machine._handle(sync)
+        await machine._emit(ctx, TurnEnd(turn_id="native", result=TurnResult(
+            subtype="success", duration_ms=987, is_error=False)))
+        await machine._flush_btw_record(ctx)
+        assert not ctx.btw_save_failed
+        assert not any(e.type == "notice" and e.notice_id == "btw-record" for e in transport.sent)
+        with sqlite3.connect(machine._btw_records.path) as db:
+            stored = zlib.decompress(db.execute("SELECT body FROM records").fetchone()[0])
+            assert b"private-tool" not in stored and b"private-thinking" not in stored
+
+        restarted = WrapperMachine(machine.cfg, _StubTransport())
+        await restarted._handle(sync)
+        frames = restarted.transport.sent
+        assert [e.msg_id for e in frames if isinstance(e, UserMsg)] == ["u", "u2"]
+        assert [e.text for e in frames if isinstance(e, Delta)] == expected
+        assert [e.result.duration_ms for e in frames if isinstance(e, TurnEnd)] == [333, 987]
+        assert not any(e.type.startswith("tool_") for e in frames)
     asyncio.run(run())
 
 
@@ -284,6 +340,7 @@ def test_quota_and_unsafe_storage_dont_interfere_with_live_conversation(monkeypa
         assert transport.sent[-1].type == "user_msg"
         await ctx.btw_save_task
         assert ctx.btw_save_failed and transport.sent[-1].type == "notice"
+        assert transport.sent[-1].notice_id == "btw-record" and transport.sent[-1].sid == ctx.key
         await machine._emit(ctx, UserMsg(msg_id="third", prompt="another"))
         await ctx.btw_save_task
         assert sum(e.type == "notice" for e in transport.sent) == 1
