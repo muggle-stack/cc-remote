@@ -60,12 +60,15 @@ export function useSessionSearch(
     const balanced = searchMode === "balanced";
     const batch = sessions.slice(start, start + (balanced ? 8 : BATCH));
     const state = (prev: typeof snapshot) => (prev.key === key ? prev : { ...blank, key });
-    set((prev) => {
-      const base = start ? state(prev) : { ...blank, key };
-      // A retry must not keep hits from the incomplete or revoked batch.
+    // An early Codex hit is provisional until its session has been scanned.
+    const withoutBatch = (base: typeof snapshot, confirmed = 0) => {
       const bySession = new Map(base.bySession);
-      for (const sid of batch) bySession.delete(sid);
-      return { ...base, bySession, loading: true, note: undefined, retry: false };
+      for (const sid of batch.slice(confirmed)) bySession.delete(sid);
+      return { ...base, bySession };
+    };
+    set((prev) => {
+      const base = start ? withoutBatch(state(prev)) : { ...blank, key };
+      return { ...base, loading: true, note: undefined, retry: false };
     });
     let cancel: (() => void) | undefined;
     let timeout: number | undefined;
@@ -73,7 +76,11 @@ export function useSessionSearch(
       clearTimeout(timeout);
       if (!abort.signal.aborted) set((prev) => ({ ...state(prev), loading: false, ...patch }));
     };
-    const unavailable = () => finish({ note: "暂时无法搜索消息", retry: true });
+    const interrupted = (note: string) => {
+      if (!dsh && !abort.signal.aborted) set((prev) => withoutBatch(state(prev)));
+      finish({ note, retry: true });
+    };
+    const unavailable = () => interrupted("暂时无法搜索消息");
     const debounce = dsh || balanced ? 300 : INPUT_DELAY;
     const continuationDelay = balanced ? 80 : 0;
     const delay = page.stalls ? BUSY_BACKOFF : (start || page.attempt ? continuationDelay : debounce);
@@ -122,30 +129,38 @@ export function useSessionSearch(
             if (abort.signal.aborted) return;
             if (!frame || frame.engine !== engine || frame.space !== space) return unavailable();
             if (frame.status === "unsupported") return finish({
+              bySession: new Map(),
               next: 0,
               note: engine === "antigravity" ? "当前设备或 Gemini 服务版本过旧，升级后即可搜索消息" : "当前设备需升级后才能搜索消息",
             });
             if (frame.status === "complete" || frame.status === "busy") {
               clearTimeout(timeout);
               if (frame.catalog_stale)
-                return finish({ note: "会话列表已变化，刷新后请重试", retry: true });
+                return interrupted("会话列表已变化，刷新后请重试");
               // A partial batch can end at the Wrapper's deadline. Advance
               // only by its confirmed prefix. Never loop on a disconnected peer.
               const count = frame.status === "complete" ? batch.length : Math.min(batch.length, frame.scanned);
-              if (!count && page.stalls)
-                return finish({ note: "设备繁忙，搜索未完成", retry: true });
+              if (!count && page.stalls) return interrupted("设备繁忙，搜索未完成");
               const next = start + count;
               set((prev) => ({
-                ...state(prev),
+                // Also discard unconfirmed previews from older Wrappers that
+                // miss the withdrawal when the batch times out.
+                ...(count < batch.length ? withoutBatch(state(prev), count) : state(prev)),
                 loading: next < sessions.length,
                 next,
                 incomplete: state(prev).incomplete + frame.incomplete,
               }));
               if (next < sessions.length)
                 setPage({ key, start: next, attempt: page.attempt, stalls: count ? 0 : 1 });
-            } else if (frame.session_id && batch.includes(frame.session_id) && frame.hits.length) {
+            } else if (frame.session_id && batch.includes(frame.session_id)) {
               const sid = frame.session_id;
-              set((prev) => ({ ...state(prev), bySession: new Map(state(prev).bySession).set(sid, frame.hits) }));
+              set((prev) => {
+                const base = state(prev);
+                const bySession = new Map(base.bySession);
+                if (frame.hits.length) bySession.set(sid, frame.hits);
+                else bySession.delete(sid); // Source or access changed after an early hit.
+                return { ...base, bySession };
+              });
             }
           },
         );

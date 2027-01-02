@@ -1064,6 +1064,17 @@ test("harness search refreshes a stale catalog without silently widening the sea
   await modal.locator("#q").fill("目录刚变化");
   await expect.poll(() => searches().length).toBe(1);
   const count = lists().length;
+  const match = { type: "session_search_result" as const, engine: "codex" as const, space: "code" as const,
+    request_id: String(searches()[0].request_id), session_id: "layout-parent", status: "match" as const,
+    scanned: 0, incomplete: 0 };
+  const first = { turn_id: "latest", question: "目录刚变化", answer: "先行命中" };
+  relay.emit({ ...match, hits: [first] });
+  await expect(modal.locator(".result")).toHaveCount(1);
+  relay.emit({ ...match, hits: [first, { ...first, turn_id: "older" }] });
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await expect(modal.locator(".previewhead .step")).toHaveText("1 / 2");
+  relay.emit({ ...match, hits: [] });
+  await expect(modal.locator(".result")).toHaveCount(0);
   relay.emit({ type: "session_search_result", engine: "codex", space: "code",
     request_id: String(searches()[0].request_id), status: "complete", hits: [],
     scanned: 1, incomplete: 1, catalog_stale: true });
@@ -1074,6 +1085,33 @@ test("harness search refreshes a stale catalog without silently widening the sea
   await modal.getByRole("button", { name: "重试", exact: true }).click();
   await expect.poll(() => searches().length).toBe(2);
   expect(searches()[1].session_ids).toEqual(searches()[0].session_ids);
+});
+
+test("harness search retains only verified Codex hits when the batch expires without a withdrawal", async ({ page }) => {
+  const relay = await mockRightPanelRelay(page, { retained: false, engine: "codex", secondParent: true,
+    seedTurns: [{ id: "seed", prompt: "已加载", done: true, blocks: [] }],
+  });
+  const reads = () => relay.commands.filter(c => c.type === "search_sessions" && c.query);
+  await page.goto("/");
+  await expect(page.locator(".chat-viewport .thread")).toBeVisible();
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  await modal.locator("#q").fill("测试命中");
+  await expect.poll(() => reads().length).toBe(1);
+  const ids = reads()[0].session_ids as string[];
+  expect(ids).toHaveLength(2);
+  const frame = { type: "session_search_result" as const, engine: "codex" as const, space: "code" as const,
+    request_id: String(reads()[0].request_id), scanned: 0, incomplete: 0, hits: [] };
+  for (const [i, sid] of ids.entries()) relay.emit({ ...frame, status: "match", session_id: sid,
+    hits: [{ turn_id: "turn", question: i ? "测试命中待确认" : "测试命中已确认", answer: "回答" }] });
+  await expect(modal.locator(".result")).toHaveCount(2);
+  relay.emit({ ...frame, status: "busy", scanned: 1 });
+  await expect.poll(() => reads().length).toBe(2);
+  expect(reads()[1].session_ids).toEqual(ids.slice(1));
+  relay.emit({ ...frame, request_id: String(reads()[1].request_id), status: "complete", scanned: 1 });
+  await expect(modal.locator(".search-progress")).toHaveCount(0);
+  await expect(modal.locator(".result")).toHaveCount(1);
+  await expect(modal.locator(".result")).toContainText("测试命中已确认");
 });
 
 test("harness search keeps its tabs while waiting for the device and recovers from errors and silence", async ({ page }) => {

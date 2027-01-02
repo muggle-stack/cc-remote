@@ -26,12 +26,12 @@ def _excerpt(value: str, match) -> str:
     return ("…" if start else "") + value[start:start + 480] + ("…" if start + 480 < len(value) else "")
 
 
-def _matches(document: Document, pattern: re.Pattern, cancelled: Event):
+def _match_rows(rows, pattern: re.Pattern, cancelled: Event):
     hits = []
     seen = set()
-    for tid, client, prompt, answer in document.rows():
+    for tid, client, prompt, answer in rows:
         if cancelled.is_set():
-            return [], True
+            return []
         if tid in seen:
             continue
         question_match, answer_match = pattern.search(prompt), pattern.search(answer)
@@ -44,7 +44,11 @@ def _matches(document: Document, pattern: re.Pattern, cancelled: Event):
         if len(hits) == 8:
             # Preview capacity is separate from whether the source was readable.
             break
-    return hits, document.incomplete
+    return hits
+
+
+def _matches(document: Document, pattern: re.Pattern, cancelled: Event):
+    return _match_rows(document.rows(), pattern, cancelled), document.incomplete or cancelled.is_set()
 
 
 class _SourceTimeout(TimeoutError):
@@ -209,7 +213,7 @@ class SessionSearch:
 
         task.add_done_callback(done)
 
-    async def _read(self, engine, sid, cached, cancelled, pattern, home):
+    async def _read(self, engine, sid, cached, cancelled, pattern, home, *, preview=None):
         loop = asyncio.get_running_loop()
         reading = False
 
@@ -226,6 +230,8 @@ class SessionSearch:
                 raise InterruptedError
             loop.call_soon_threadsafe(started)
             options = {"service_home": home} if home is not None else {}
+            if preview:
+                options["preview"] = preview
             doc = read_document(self.machine, engine, sid, cached, cancelled, **options)
             hits, partial = _matches(doc, pattern, cancelled)
             if not cancelled.is_set():
@@ -241,11 +247,56 @@ class SessionSearch:
                 raise _SourceTimeout from None
             raise
 
+    async def _codex_read(self, cmd, sid, key, cancelled, pattern, send_preview):
+        # Only the event loop can authorize or send a preview. The disk
+        # worker continues in its existing transaction without waiting for IO.
+        loop = asyncio.get_running_loop()
+        first = loop.create_future()
+
+        def preview(rows, unchanged):
+            hits = _match_rows(rows, pattern, cancelled)
+            if not hits:
+                return False
+            if not cancelled.is_set() and unchanged():
+                loop.call_soon_threadsafe(first.set_result, hits)
+            return True
+
+        async def scan():
+            async with self.gate:
+                if not self._allowed(cmd, sid):
+                    raise PermissionError
+                return await self._read("codex", sid, self.cache.lookup(key), cancelled, pattern, None,
+                                        preview=preview)
+
+        worker = asyncio.create_task(scan())
+        try:
+            await asyncio.wait((first, worker), return_when=asyncio.FIRST_COMPLETED)
+            if first.done() and not worker.done() and not cancelled.is_set() and self._allowed(cmd, sid):
+                await send_preview(sid, first.result())
+            return await worker
+        except (Exception, asyncio.CancelledError):
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+
     async def _run(self, cmd, pattern, cancelled):
         scanned = incomplete = 0
+        provisional = None
         sessions = dict.fromkeys(cmd.session_ids)
         stale = False
         controller = self.machine._gemini_controller if cmd.engine == "antigravity" else None
+
+        async def send_preview(sid, hits):
+            nonlocal provisional
+            provisional = (sid, hits)
+            await self._reply(cmd, "match", session_id=sid, hits=hits)
+
+        async def withdraw_preview():
+            nonlocal provisional
+            if provisional is not None:
+                await self._reply(cmd, "match", session_id=provisional[0], hits=[])
+                provisional = None
 
         def allowed(sid):
             nonlocal stale
@@ -253,6 +304,13 @@ class SessionSearch:
                 return True
             stale |= not self._listed(cmd, sid)
             return False
+
+        async def read_source(sid, key, home):
+            async with self.gate:
+                if not allowed(sid):
+                    raise PermissionError
+                cached = self.cache.lookup(key)
+                return await self._read(cmd.engine, sid, cached, cancelled, pattern, home)
 
         try:
             async with asyncio.timeout(_BATCH_SECONDS):
@@ -270,15 +328,14 @@ class SessionSearch:
                         key = (cmd.engine, cmd.space, sid)
                         # One background session at a time across tabs. Relinquish
                         # admission between sessions and before sending any hits.
-                        async with self.gate:
-                            if not allowed(sid):
-                                incomplete += 1
-                                continue
-                            cached = self.cache.lookup(key)
-                            doc, hits, partial = await self._read(cmd.engine, sid, cached, cancelled, pattern, home)
+                        if cmd.engine == "codex":
+                            doc, hits, partial = await self._codex_read(cmd, sid, key, cancelled, pattern, send_preview)
+                        else:
+                            doc, hits, partial = await read_source(sid, key, home)
                         current_home = await controller.search_home(sid) if controller else None
                         if not allowed(sid) or current_home != home:
                             self.invalidate(sid)
+                            await withdraw_preview()
                             incomplete += 1
                             continue
                         if not doc.incomplete:
@@ -289,11 +346,13 @@ class SessionSearch:
                     except Exception:
                         # Bad/missing native sources are not proof of absence.
                         # Do not log terms, excerpts, local paths or parser errors.
+                        await withdraw_preview()
                         stale |= not self._listed(cmd, sid)
                         incomplete += 1
                         continue
-                    if hits:
+                    if (hits or provisional) and provisional != (sid, hits):
                         await self._reply(cmd, "match", session_id=sid, hits=hits)
+                    provisional = None
                     # A deadline during delivery will retry this session.
                     incomplete += int(partial)
                 scanned = len(sessions)
@@ -305,6 +364,9 @@ class SessionSearch:
             return
         except (TimeoutError, HistoryReadBusy) as exc:
             cancelled.set()
+            # The timeout context has converted its own cancellation here.
+            # Explicit cancellation of an obsolete request never takes this path.
+            await withdraw_preview()
             # Keep the cursor on interrupted reads, including batch expiry.
             # The scheduler retains its permit until the disk worker exits.
             if isinstance(exc, _SourceTimeout):
