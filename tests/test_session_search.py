@@ -653,6 +653,30 @@ async def test_search_codex_projection_steer_hidden_tools_and_stale_cut(tmp_path
     await machine._session_search.close()
 
 
+@pytest.mark.asyncio
+async def test_immediate_equal_size_codex_rewrite_invalidates_cached_messages(tmp_path, monkeypatch):
+    from tests.test_codex_detail_pages import _event, _user, _write
+
+    machine, tr = _mk_machine()
+    path = tmp_path / "sessions/test.jsonl"
+    path.parent.mkdir()
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path), "native"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda sid: str(path))
+    cmd = _command(engine="codex", session_ids=["codex-native"])
+    _list(machine, cmd)
+    rows = _user("one", "user-1", "needle") + [_event({"type": "task_complete", "turn_id": "one"})]
+    _write(path, rows)
+    replacement = path.read_bytes().replace(b"needle", b"edited")
+    try:
+        assert (await _run(machine, tr, cmd))[0].question == "needle"
+        path.write_bytes(replacement)
+        edited = cmd.model_copy(update={"query": "edited", "request_id": "second"})
+        assert (await _run(machine, tr, edited))[0].question == "edited"
+        assert not await _run(machine, tr, cmd.model_copy(update={"request_id": "third"}))
+    finally:
+        await machine._session_search.close()
+
+
 @pytest.mark.parametrize("change", ["metadata", "indexed", "rollback", "wrong-thread", "malformed", "partial"])
 def test_codex_snapshot_catches_only_safe_changes(tmp_path, monkeypatch, change):
     machine, _ = _mk_machine()

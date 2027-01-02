@@ -21,6 +21,7 @@ from cc_remote.wrapper.codex_history import _segments, _translate_segment, _user
 from cc_remote.wrapper.codex_stream import (
     _MAX_LIVE_ITEMS, _assistant_channel, _history_boundary_records, _live_id, codex_translate_history,
 )
+from cc_remote.wrapper.file_version import settle_file_version
 from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends, materialize_history_turns,
 )
@@ -497,6 +498,7 @@ def _stamp(path):
     info = Path(path).lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("not a transcript")
+    settle_file_version(info.st_ctime_ns)
     return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
@@ -590,6 +592,7 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
         account = machine._antigravity.account(sid)
         home, native = service_home or account.history_home(machine.sessions.get(sid)), account.native_id(sid)
         with gemini._open_transcript(home, native) as (_, info):
+            settle_file_version(info.st_ctime_ns)
             source = (home, *gemini._source(info))
         if cached and cached.source == source:
             return cached

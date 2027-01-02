@@ -44,6 +44,35 @@ def register(store, root, path, owner="owner-a"):
     return store.create(owner, "claude", "sid", partial(open_video, root, path))["media_id"]
 
 
+def test_new_video_waits_only_for_the_current_linux_timestamp_tick(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cc_remote.wrapper import file_version
+
+    path = video_file(tmp_path)
+    tick = path.stat().st_ctime_ns
+    sleeps = []
+    ticks = iter((tick, tick, tick + 1, tick + 1))
+    monkeypatch.setattr(file_version, "_COARSE", 5)
+    monkeypatch.setattr(file_version, "time", SimpleNamespace(
+        clock_gettime_ns=lambda clock: next(ticks), sleep=sleeps.append, monotonic=lambda: sum(sleeps)))
+    store = MediaPreviews()
+    key = register(store, tmp_path, path)
+    assert len(sleeps) == 2
+    with store.open(key, "owner-a")[0] as stream:
+        store.validate(key, "owner-a", stream)
+    register(store, tmp_path, path)
+    assert len(sleeps) == 2
+    sleeps.clear()
+    monkeypatch.setattr(file_version.time, "clock_gettime_ns", lambda clock: tick + (len(sleeps) >= 30))
+    register(store, tmp_path, path)
+    assert len(sleeps) == 30
+    sleeps.clear()
+    monkeypatch.setattr(file_version.time, "clock_gettime_ns", lambda clock: tick)
+    with pytest.raises(ValueError, match="not settled"):
+        register(store, tmp_path, path)
+    assert sum(sleeps) == pytest.approx(0.05)
+
+
 def test_video_descriptor_owner_expiry_file_identity_and_deletion(tmp_path):
     now = [0]
     store = MediaPreviews(clock=lambda: now[0])

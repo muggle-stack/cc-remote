@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from cc_remote.audio_preview import webm_media_type
 from cc_remote.protocol import ARTIFACT_PREVIEW_MAX_BYTES
 from cc_remote.viewer import MAX_FILE_BYTES
+from cc_remote.wrapper.file_version import settle_file_version
 from cc_remote.wrapper.media_uploads import validate_mov
 
 VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov"})
@@ -78,6 +79,7 @@ class MediaPreviews:
             identity = fingerprint(info)
             if info.st_size > MAX_FILE_BYTES:
                 raise ValueError(f"文件超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB 限制")
+            settle_file_version(info.st_ctime_ns)
             data = None
             if download_identity is not None:
                 if identity != download_identity:
