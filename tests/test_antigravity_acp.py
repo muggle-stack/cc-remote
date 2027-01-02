@@ -1454,6 +1454,46 @@ def test_gemini_replay_matches_native_byte_excerpt_without_guessing(tmp_path):
     assert replay(clipped, answer, prefix + "有歧义" + suffix) == [None, None]
 
 
+def test_gemini_expands_only_verified_public_replies_from_full_log(tmp_path):
+    client = SimpleNamespace(launch=SimpleNamespace(environment={"HOME": str(tmp_path)}))
+    step = {"type": "PLANNER_RESPONSE", "step_index": 7, "source": "MODEL",
+            "status": "DONE", "created_at": "2027-01-02T09:13:09Z"}
+    answer = "  " + "甲" * 900 + "核验正文" + "乙" * 900 + "\n"
+    excerpt = antigravity_stream.reply_variants(answer)[1]
+    compact = dict(step, content=excerpt, truncated_fields=["content"])
+    log = write_native_history(client, _KEEP_NATIVE_ID, {"type": "USER_INPUT", "content": "question"}, compact)
+    full = log.with_name("transcript_full.jsonl")
+    expanded = dict(step, content=answer, thinking="full-only-secret")
+
+    def read(expected, cached=None):
+        history = antigravity_history.read_native_history(tmp_path, _KEEP_NATIVE_ID, cached)
+        events, = history.transcript.groups.values()
+        assert "".join(e["text"] for e in events if e["type"] == "delta") == expected
+        assert "full-only-secret" not in json.dumps(events)
+        return history
+
+    original = read(excerpt)
+    full.write_text(json.dumps(expanded) + "\n")
+    restored = read(answer, original)
+    assert restored.revision != original.revision
+    assert list(restored.transcript.groups) == list(original.transcript.groups)
+    assert read(answer, restored) is restored
+    full.unlink()
+    read(excerpt, restored)
+    for fields in ({"source": "SYSTEM"}, {"status": "RUNNING"}, {"type": "CHECKPOINT"}, {"step_index": 8},
+                   {"created_at": "2027-01-02T09:13:10Z"}, {"content": "错" + answer},
+                   {"truncated_fields": ["content"]}, {"truncated_fields": 1}):
+        full.write_text(json.dumps({**expanded, **fields}) + "\n")
+        read(excerpt)
+    full.write_text((json.dumps(expanded) + "\n") * 2)
+    read(excerpt)
+    full.unlink()
+    other = tmp_path / "elsewhere"
+    other.write_text(json.dumps(expanded) + "\n")
+    full.symlink_to(other)
+    read(excerpt)
+
+
 @pytest.mark.asyncio
 async def test_cold_gemini_history_pages_and_details_use_only_local_transcript(wire, monkeypatch):
     machine, transport, runtime, client = wire

@@ -190,6 +190,7 @@ class AntigravityTranscript:
     def __init__(self, native_id: str = ""):
         self.native_id = native_id
         self.groups: OrderedDict[str, list[dict]] = OrderedDict()
+        self.has_incomplete_replies = False
         self.sizes: dict[str, int] = {}
         self.total_bytes = 0
         self.turn_id: str | None = None

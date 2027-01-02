@@ -1132,6 +1132,47 @@ async def test_search_gemini_without_acp(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_gemini_search_tracks_full_reply_log_without_exposing_private_fields(tmp_path, monkeypatch):
+    from cc_remote.wrapper import antigravity_history
+    from cc_remote.wrapper.antigravity_stream import reply_variants
+
+    machine, tr = _mk_machine()
+    client = SimpleNamespace(launch=SimpleNamespace(environment={"HOME": str(tmp_path)}))
+    monkeypatch.setattr(machine._antigravity, "history_home", lambda ctx: tmp_path)
+    monkeypatch.setattr(machine._antigravity, "opted_out", lambda: False)
+    step = dict(type="PLANNER_RESPONSE", status="DONE", source="MODEL", step_index=1,
+                created_at="2027-01-02T09:13:09Z")
+    answer = "a" * 2500 + "needle" + "b" * 2500
+    log = write_native_history(client, NATIVE_ID, {"type": "USER_INPUT", "content": "question"},
+                               dict(step, content=reply_variants(answer)[1], truncated_fields=["content"]))
+    cmd = _command("needle", engine="antigravity", session_ids=["agy@" + NATIVE_ID])
+    _list(machine, cmd)
+    assert not await _run(machine, tr, cmd)
+    assert tr.sent[-1].incomplete == 1
+    full = log.with_name("transcript_full.jsonl")
+    body = json.dumps(dict(step, content=answer, thinking="private-thought")) + "\n"
+    full.write_text(body)
+    hit, = await _run(machine, tr, cmd)
+    assert "needle" in hit.answer
+    assert tr.sent[-1].incomplete == 0
+    assert not await _run(machine, tr, cmd.model_copy(update={"query": "private-thought"}))
+    # A large full log only limits coverage when the matching reply is outside the window.
+    monkeypatch.setattr(antigravity_history, "_MAX_TRANSCRIPT_BYTES", 8192)
+    padding = "\n" * 8193
+    full.write_text(body + padding)
+    assert not await _run(machine, tr, cmd)
+    assert tr.sent[-1].incomplete == 1
+    full.write_text(padding + body)
+    assert await _run(machine, tr, cmd)
+    assert tr.sent[-1].incomplete == 0
+    full.unlink()
+    assert not await _run(machine, tr, cmd)
+    assert tr.sent[-1].incomplete == 1
+    assert not machine._antigravity.client
+    await machine._session_search.close()
+
+
+@pytest.mark.asyncio
 async def test_busy_search_returns_resumable_cursor(monkeypatch):
     machine, tr = _mk_machine()
     cmd = _command(session_ids=["first", "retry", "later"])
