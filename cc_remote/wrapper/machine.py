@@ -40628,47 +40628,27 @@ class WrapperMachine:
 
     async def _handle_list_dir(self, cmd) -> None:
         try:
-            path, parent, dirs = await asyncio.to_thread(self._scan_dir, cmd.path)
+            from cc_remote.wrapper.workspace_browser import list_subdirectories
+            page = await asyncio.to_thread(list_subdirectories, cmd.path, getattr(cmd, "after", None))
             event = DirList(
-                path=path, parent=parent, dirs=dirs,
+                **page,
                 request_id=getattr(cmd, "cmd_id", None),
                 to=getattr(cmd, "client_id", None))
-            await self.transport.send(event)
-            return event
         except Exception as e:
-            log.exception("list_dir failed", path=getattr(cmd, "path", None), error=str(e))
-            error = Error(
-                code=ERR_INTERNAL,
-                message="目录暂不可用，请重新选择或稍后重试。",
+            if isinstance(e, PermissionError):
+                code, message = "dir_permission", "没有权限读取此目录。"
+            elif isinstance(e, (FileNotFoundError, NotADirectoryError)):
+                code, message = "dir_missing", "此目录已不存在或已被替换。"
+            else:
+                log.exception("list_dir failed", path=getattr(cmd, "path", None), error=str(e))
+                code, message = ERR_INTERNAL, "目录暂不可用，请重新选择或稍后重试。"
+            event = Error(
+                code=code, message=message,
                 request_id=getattr(cmd, "cmd_id", None),
                 to=getattr(cmd, "client_id", None),
             )
-            await self.transport.send(error)
-            return error
-
-    @staticmethod
-    def _scan_dir(path: Optional[str]) -> tuple[str, Optional[str], list[dict[str, str]]]:
-        base = path or os.path.expanduser("~")
-        base = os.path.realpath(os.path.expanduser(base))
-        if not os.path.isdir(base):
-            raise FileNotFoundError(base)
-        parent = os.path.dirname(base) or None
-        if parent and os.path.realpath(parent) == base:
-            parent = None
-        dirs: list[dict[str, str]] = []
-        try:
-            with os.scandir(base) as entries:
-                for entry in entries:
-                    if entry.name.startswith("."):
-                        continue
-                    if entry.is_dir(follow_symlinks=True):
-                        dirs.append({"name": entry.name[:255], "path": entry.path[:4096]})
-                        if len(dirs) >= 1000:
-                            break
-            dirs.sort(key=lambda item: item["name"])
-        except PermissionError:
-            pass
-        return base, parent, dirs
+        await self.transport.send(event)
+        return event
 
     @staticmethod
     def _bg_blocked_session_ids(

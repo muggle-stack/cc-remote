@@ -1923,10 +1923,11 @@ export class RelayWs {
       schedule_id: scheduleId, ts: nowTs() });
   }
 
-  sendListDir(path?: string | null): string | null {
+  sendListDir(path?: string | null, after?: string): string | null {
     const obj: Record<string, unknown> = { v: PROTOCOL_VERSION, type: "list_dir", ts: nowTs() };
     if (path) obj.path = path;
-    return this.sendTracked(obj);
+    if (after) obj.after = after;
+    return this.sendTracked(obj, "dir-" + uuid());
   }
 
   /** Send hello with the per-session cursor map (multi-session catch-up). */

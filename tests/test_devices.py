@@ -18,7 +18,7 @@ from cc_remote.protocol import (
     GetAgentSettings, GetResourceProfile, SetResourceProfile,
     HISTORY_ARCHIVE_HEADER, PROTOCOL_VERSION, AnswerQuestion, AskUser, Delta, GetTurnNavigation, Hello, Interrupt, Query, SetEffort,
     TURN_NAVIGATION_HEADER, StopBackgroundAgent, TurnNavigation,
-    NewSession, ReadDsh, deserialize, serialize,
+    ListDir, NewSession, ReadDsh, deserialize, serialize,
 )
 from cc_remote.relay.auth import SESSION_COOKIE_NAME, session_token_claims
 from cc_remote.relay import server
@@ -240,6 +240,14 @@ def test_legacy_wrapper_keeps_live_chat_through_a_protocol_upgrade(tmp_path, mon
                     assert unsupported["request_id"] == request.request_id
                     if request.cmd_id:
                         assert browser.receive_json()["cmd_id"] == request.cmd_id
+
+                browser.send_text(serialize(ListDir(path="/demo", after="last", cmd_id="dir-next")))
+                rejected = deserialize(browser.receive_text())
+                assert rejected.code == "dir_upgrade" and rejected.request_id == "dir-next"
+                assert browser.receive_json()["cmd_id"] == "dir-next"
+                browser.send_text(serialize(ListDir(path="/demo", cmd_id="dir-first")))
+                listing = wrapper.receive_json()
+                assert listing["cmd_id"] == "dir-first" and "after" not in listing
 
                 browser.send_text(serialize(create_dsh))
                 rejected = deserialize(browser.receive_text())

@@ -12,7 +12,11 @@ interface Props {
   parent: string | null;
   dirs: DirEntry[];
   responseRequestId?: string | null;
-  onBrowse: (path: string | null) => string | null;
+  browseError?: string;
+  offline?: boolean;
+  nextAfter?: string | null;
+  skipped?: number;
+  onBrowse: (path: string | null, after?: string) => string | null;
   onConfirm: (cwd: string) => void;
   onClose: () => void;
   initialPath?: string | null;
@@ -20,12 +24,12 @@ interface Props {
   confirmLabel?: string;
   busy?: boolean;
   error?: string | null;
-  waitForInitialBrowse?: boolean;
 }
 
-interface PendingBrowse {
+interface BrowseRequest {
   path: string | null;
   requestId: string | null;
+  cursors: string[];
 }
 
 export function DirPicker({
@@ -33,7 +37,11 @@ export function DirPicker({
   path,
   parent,
   dirs,
+  nextAfter,
+  skipped = 0,
   responseRequestId = null,
+  browseError,
+  offline = false,
   onBrowse,
   onConfirm,
   onClose,
@@ -42,52 +50,51 @@ export function DirPicker({
   confirmLabel = "在此创建",
   busy = false,
   error = null,
-  waitForInitialBrowse = false,
 }: Props) {
   const [manual, setManual] = useState("");
-  const [pendingBrowse, setPendingBrowse] = useState<PendingBrowse | null>(
-    () => open && waitForInitialBrowse
-      ? { path: initialPath, requestId: null }
-      : null,
-  );
+  const [request, setRequest] = useState<BrowseRequest | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const received = !!request?.requestId && responseRequestId === request.requestId;
+  // Offline notifications may lack a request ID. Keep the pending ID so
+  // the original listing can still arrive on reconnect.
+  const failure = received ? browseError
+    : offline ? (request?.requestId ? "设备离线，等待重新连接…" : "设备离线，连接后请重试。")
+    : request && !request.requestId ? "目录请求未发送，请重试。"
+    : timedOut ? "读取目录超时，请重试。" : null;
+  const ready = received && !failure;
+  const pages = request?.cursors ?? [];
+  const browse = (p: string | null, cursors: string[] = []) => {
+    const requestId = onBrowse(p, cursors.at(-1));
+    setManual("");
+    setTimedOut(false);
+    setRequest({ path: p, requestId, cursors });
+  };
   const imeSubmit = useImeSubmit<HTMLInputElement>((value) => {
-    const cwd = value.trim() || (pendingBrowse === null ? path : null);
+    const cwd = value.trim() || (ready ? path : null);
     if (cwd) onConfirm(cwd);
   });
   // Each open starts from its caller-owned path so stale state from a previous
   // pick doesn't leak in. `open` is the only dependency on purpose.
   useEffect(() => {
-    if (open) {
-      setManual("");
-      const requestId = onBrowse(initialPath);
-      setPendingBrowse(
-        waitForInitialBrowse ? { path: initialPath, requestId } : null,
-      );
-    } else {
-      setManual("");
-      setPendingBrowse(null);
-    }
+    if (open) browse(initialPath);
+    else setRequest(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   useEffect(() => {
-    if (!open || pendingBrowse === null
-        || pendingBrowse.requestId === null) return;
-    if (responseRequestId === pendingBrowse.requestId) {
-      setPendingBrowse(null);
-    }
-  }, [open, pendingBrowse, responseRequestId]);
+    if (!open || !request?.requestId || received || offline) return;
+    const timer = window.setTimeout(() => setTimedOut(true), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [open, request, received, offline]);
 
   if (!open) return null;
 
-  const browse = (p: string) => {
-    setManual("");
-    setPendingBrowse({ path: p, requestId: onBrowse(p) });
-  };
-  const listingPending = pendingBrowse !== null;
-  const visiblePath = listingPending ? pendingBrowse.path : path;
-  const visibleParent = listingPending ? null : parent;
-  const visibleDirs = listingPending ? [] : dirs;
+  const visiblePath = ready ? path : request ? request.path : initialPath;
+  const failedPath = failure ? visiblePath?.replace(/\/+$/, "") : null;
+  const visibleParent = ready ? parent
+    : failedPath?.startsWith("/")
+      ? failedPath.slice(0, failedPath.lastIndexOf("/")) || "/" : null;
+  const visibleDirs = ready ? dirs : [];
   return (
     <div className="dp-overlay" onClick={() => { if (!busy) onClose(); }}>
       <div className="dp" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={title}>
@@ -99,13 +106,24 @@ export function DirPicker({
         <div className="dp-crumbs" title={visiblePath || ""}>
           {visiblePath || "…"}
         </div>
-        <div className="dp-list">
+        {ready && path && (nextAfter || pages.length > 0) && (
+          <div className="dp-pages">
+            <button disabled={busy || !pages.length} onClick={() => browse(path, pages.slice(0, -1))}>上一页</button>
+            <span>第 {pages.length + 1} 页</span>
+            <button disabled={busy || !nextAfter} onClick={() => nextAfter && browse(path, [...pages, nextAfter])}>下一页</button>
+          </div>
+        )}
+        <div className="dp-list" key={responseRequestId}>
+          {ready && skipped > 0 && <div className="dp-crumbs">已跳过 {skipped} 个无法读取的项目</div>}
           {visibleParent && (
-            <button className="dp-row up" onClick={() => browse(visibleParent)} disabled={busy}>
+            <button className="dp-row up" onClick={() => browse(visibleParent)} disabled={busy || offline}>
               <Icon name="back" size={14} /><span>返回上级</span>
             </button>
           )}
-          {listingPending
+          {failure ? <div className="dp-pages">
+            <span role="alert">{failure}</span>
+            <button disabled={busy || offline} onClick={() => browse(visiblePath, pages)}>重试</button>
+          </div> : !ready
             ? <div className="dp-empty">正在读取目录…</div>
             : visibleDirs.length === 0
               && <div className="dp-empty">无可见子目录</div>}
@@ -141,7 +159,7 @@ export function DirPicker({
             onPointerDown={imeSubmit.commitCompositionBeforePointerSubmit}
             onClick={imeSubmit.requestSubmit}
             disabled={
-              busy || !(manual.trim() || (!listingPending && path))
+              busy || !(manual.trim() || (ready && path))
             }>
             {busy
               ? <><span className="dp-spinner" />迁移中…</>

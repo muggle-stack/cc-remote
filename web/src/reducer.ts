@@ -461,10 +461,14 @@ export interface AppState {
   bannerRevision?: number;
   artifact: Artifact | null;
   retainedArtifacts?: Record<string, Artifact>;
+  pendingDirectoryId?: string;
   dirPicker: {
-    path: string;
+    path: string | null;
+    error?: string;
     parent: string | null;
     dirs: DirEntry[];
+    nextAfter?: string | null;
+    skipped?: number;
     requestId: string | null;
   } | null;
   cwdByScope: Record<string, string>;
@@ -597,6 +601,7 @@ export function createRuntime(): SessionRuntime {
 }
 
 export type Action =
+  | { type: "request_directory"; id: string }
   | { type: "reset" }
   | { type: "restore_device_view"; view: DeviceView }
   | { type: "event"; event: ServerEvent; ownership?: EventOwnership }
@@ -3714,6 +3719,8 @@ function reduceCurrent(state: AppState, action: Action): AppState {
         rt.notices = rt.notices.filter(
           (notice) => notice.notice_id !== action.noticeId);
       });
+    case "request_directory":
+      return { ...state, pendingDirectoryId: action.id, dirPicker: null };
     case "enter_new_chat":
       return {
         ...state,
@@ -5595,12 +5602,16 @@ function reduceEvent(
       // it separately so it can never mutate the parent conversation runtime.
       return state;
     case "dir_list":
+      if (!e.request_id || e.request_id !== state.pendingDirectoryId) return state;
       return {
         ...state,
+        pendingDirectoryId: undefined,
         dirPicker: {
           path: e.path,
           parent: e.parent ?? null,
           dirs: e.dirs,
+          nextAfter: e.next_after,
+          skipped: e.skipped,
           requestId: e.request_id ?? null,
         },
       };
@@ -6538,6 +6549,13 @@ function reduceEvent(
     case "error": {
       if (e.code === "dsh_not_configured" && ownership?.engine === "dsh") {
         return { ...state, dshError: e.message };
+      }
+      if (e.request_id?.startsWith("dir-") && e.code !== "wrapper_offline") {
+        if (e.request_id !== state.pendingDirectoryId) return state;
+        const error = e.code === "dir_permission" || e.code === "dir_missing" || e.code === "dir_upgrade"
+          ? e.message : "目录暂不可用，请重新选择或稍后重试。";
+        return { ...state, pendingDirectoryId: undefined,
+          dirPicker: { requestId: e.request_id, path: null, parent: null, dirs: [], error } };
       }
       const setup = engineSetupProblem(e.code);
       if (setup && e.request_id && !e.sid && !e.msg_id

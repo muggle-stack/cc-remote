@@ -3657,6 +3657,26 @@ try {
   const event = (body: Record<string, unknown>): ServerEvent => ({
     v: 22, ts: 10, ...body,
   } as ServerEvent);
+  const checkDirectoryResponses = () => {
+    const directory = reduce(initialState, { type: "request_directory", id: "dir-new" });
+    const deniedDirectory = reduce(directory, { type: "event", event: event({
+      type: "error", code: "dir_permission", message: "没有权限读取此目录。", request_id: "dir-new",
+    }) });
+    assert.equal(deniedDirectory.dirPicker.error, "没有权限读取此目录。");
+    assert.equal(deniedDirectory.dirPicker.requestId, "dir-new");
+    assert.equal(deniedDirectory.dirPicker.path, null);
+    const retry = reduce(deniedDirectory, { type: "request_directory", id: "dir-retry" });
+    for (const late of [{ type: "dir_list", path: "/old", dirs: [] }, { type: "error", code: "internal" }]) {
+      assert.equal(reduce(retry, { type: "event", event: event({ ...late, request_id: "dir-new" }) }), retry);
+    }
+    const listed = reduce(retry, { type: "event", event: event({
+      type: "dir_list", request_id: "dir-retry", path: "/repo", dirs: [],
+    }) });
+    assert.equal(listed.dirPicker.path, "/repo");
+    assert.equal(listed.dirPicker.error, undefined);
+  };
+  checkDirectoryResponses();
+
   const autoCompactSid = "claude-autocompact-context";
   const oldContextReport = event({
     type: "context_report",

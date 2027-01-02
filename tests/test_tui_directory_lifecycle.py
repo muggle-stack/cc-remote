@@ -63,3 +63,29 @@ async def test_directory_reply_during_teardown_is_discarded(
             release.set()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_directory_picker_reads_root_continuation_before_descendants(monkeypatch):
+    app, client = app_client()
+    calls = []
+
+    async def listing(path, *, after=None, refresh=False):
+        calls.append((path, after))
+        if path != "/root":
+            return {"path": path, "dirs": []}
+        if after is None:
+            return {"path": path, "dirs": [{"path": "/root/a"}], "next_after": "a"}
+        return {"path": path, "dirs": [{"path": "/root/b"}]}
+
+    async def rank(paths, query):
+        return paths
+
+    monkeypatch.setattr(client, "list_directories", listing)
+    monkeypatch.setattr("cc_remote.tui_directories.fuzzy_directories", rank)
+    async with app.run_test() as pilot:
+        picker = DirectoryPicker(client, "/root")
+        app.push_screen(picker)
+        await pilot.pause(0.25)
+        assert calls[:2] == [("/root", None), ("/root", "a")]
+        assert "/root/b" in picker.paths

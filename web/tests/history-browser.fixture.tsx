@@ -1421,7 +1421,7 @@ function HistoryConversationBrowserFixture() {
     useState("/repo/stale");
   const [migrationPickerInitialPath, setMigrationPickerInitialPath] =
     useState<string | null>(
-      migrationPickerNullInitial ? null : "/repo/current",
+      migrationPickerNullInitial ? null : (params.get("picker-path") ?? "/repo/current"),
     );
   const [migrationPickerOpen, setMigrationPickerOpen] = useState(false);
   const [migrationPickerRequest, setMigrationPickerRequest] =
@@ -1431,6 +1431,9 @@ function HistoryConversationBrowserFixture() {
   const [migrationPickerResponseId, setMigrationPickerResponseId] =
     useState<string | null>("migration-picker-stale");
   const migrationPickerRequestSeq = useRef(0);
+  const [migrationPickerError, setMigrationPickerError] = useState<string>();
+  const [pickerOffline, setPickerOffline] = useState(false);
+  const [pickerAfter, setPickerAfter] = useState<string>();
   const [migrationPickerConfirmed, setMigrationPickerConfirmed] =
     useState<string | null>(null);
   const active = sessions[sid];
@@ -1893,9 +1896,17 @@ function HistoryConversationBrowserFixture() {
               onClick={() => setMigrationPickerOpen(true)}>
               open migration picker
             </button>
+            <button data-testid="toggle-migration-offline" type="button"
+              onClick={() => setPickerOffline(value => !value)}>toggle offline</button>
+            <button data-testid="reject-migration-picker" type="button"
+              onClick={() => {
+                setMigrationPickerError("没有权限读取此目录。");
+                setMigrationPickerResponseId(migrationPickerRequestId);
+              }}>deny</button>
             <button data-testid="resolve-migration-picker" type="button"
               onClick={() => {
                 if (!migrationPickerRequestId) return;
+                setMigrationPickerError(undefined);
                 setMigrationPickerPath(
                   migrationPickerRequest ?? "/home/fixture");
                 setMigrationPickerResponseId(migrationPickerRequestId);
@@ -2205,13 +2216,17 @@ function HistoryConversationBrowserFixture() {
           open={migrationPickerOpen}
           path={migrationPickerPath}
           parent="/repo"
-          dirs={[{ name: "stale-child", path: "/repo/stale-child" }]}
+          dirs={pickerAfter ? [{ name: "page-two", path: "/repo/current/page-two" }]
+            : [{ name: "stale-child", path: "/repo/stale-child" }]}
+          nextAfter={pickerAfter ? null : "stale-child"}
           responseRequestId={migrationPickerResponseId}
           initialPath={migrationPickerInitialPath}
           title="迁移 Codex 会话"
           confirmLabel="迁移到此目录"
-          waitForInitialBrowse
-          onBrowse={(path) => {
+          browseError={migrationPickerError}
+          offline={pickerOffline}
+          onBrowse={(path, after) => {
+            setPickerAfter(after);
             const requestId =
               `migration-picker-${++migrationPickerRequestSeq.current}`;
             setMigrationPickerRequest(path);
