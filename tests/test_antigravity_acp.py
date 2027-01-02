@@ -397,13 +397,14 @@ async def test_worker_remembers_view_between_samples_even_after_lease_expiry(man
     now += 60
     sample = await controller.sample_idle()
     assert ctx.idle_clock.since == now
+    observed_since = ctx.idle_clock.since
     # A busy writer skipped sending the snapshot. Only the viewed session
     # lost continuity. An unknown viewer or RPC outcome invalidates all clocks.
     assert sample["candidates"]["balanced"] == ({"interactive": 1} if miss == "locked" else {})
     assert ctx.key not in controller.views
     now += 60
     await controller.sample_idle()
-    assert ctx.idle_clock.since == now - 60
+    assert ctx.idle_clock.since == observed_since
 
 
 @pytest.mark.asyncio

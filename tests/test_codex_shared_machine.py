@@ -3035,26 +3035,9 @@ def test_turn_start_reconnect_failures_back_off_then_freeze_non_writable(
     monkeypatch,
 ):
     async def go() -> None:
-        monkeypatch.setattr(
-            machine_module,
-            "CODEX_TURN_START_RECONCILE_DEADLINE_SECONDS",
-            0.04,
-        )
-        monkeypatch.setattr(
-            machine_module,
-            "CODEX_DAEMON_RECOVERY_TIMEOUT_SECONDS",
-            0.01,
-        )
-        monkeypatch.setattr(
-            machine_module,
-            "CODEX_TURN_START_RECONCILE_INTERVAL_SECONDS",
-            0.002,
-        )
-        monkeypatch.setattr(
-            machine_module,
-            "CODEX_TURN_START_RECONNECT_BACKOFF_MAX_SECONDS",
-            0.01,
-        )
+        monkeypatch.setattr(machine_module, "CODEX_TURN_START_RECONCILE_DEADLINE_SECONDS", 20)
+        monkeypatch.setattr(machine_module, "CODEX_TURN_START_RECONCILE_INTERVAL_SECONDS", 1)
+        monkeypatch.setattr(machine_module, "CODEX_TURN_START_RECONNECT_BACKOFF_MAX_SECONDS", 5)
         machine, transport = _mk_machine()
         ctx = _mk_ctx("sid", "sid")
         ctx.engine = "codex"
@@ -3066,13 +3049,28 @@ def test_turn_start_reconnect_failures_back_off_then_freeze_non_writable(
         ctx.codex_checkpoint = False
         machine.sessions[ctx.key] = ctx
 
-        await asyncio.wait_for(
-            machine._run_turn(ctx, "one exactly-once task"),
-            timeout=1.0,
-        )
+        # Advance only the recovery clock. asyncio.wait_for still guards the
+        # test on the real loop even if the retry code stops making progress.
+        delays = []
+
+        async def advance(delay):
+            delays.append(delay)
+            await asyncio.sleep(0)
+
+        clock = SimpleNamespace(time=lambda: sum(delays))
+        recovery_asyncio = SimpleNamespace(**vars(asyncio))
+        recovery_asyncio.get_running_loop = lambda: clock
+        recovery_asyncio.sleep = advance
+        with monkeypatch.context() as patch:
+            patch.setattr(machine_module, "asyncio", recovery_asyncio)
+            await asyncio.wait_for(
+                machine._run_turn(ctx, "one exactly-once task"),
+                timeout=1.0,
+            )
 
         assert sdk.queries == [("one exactly-once task", [])]
-        assert 2 <= sdk.reconnects <= 8
+        assert delays == [1, 2, 4, 5, 5, 3]
+        assert sdk.reconnects == len(delays)
         assert ctx.state == "running"
         assert ctx.write_state == "input_busy"
         assert ctx.codex_turn_start_reconciling is True
