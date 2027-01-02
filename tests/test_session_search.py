@@ -22,6 +22,7 @@ from tests.test_antigravity_acp import (
     _DELETE_NATIVE_ID, _KEEP_NATIVE_ID, add_saved_conversation, delete_command, write_native_history,
 )
 from tests.test_antigravity_acp import managed_gemini, wire  # noqa: F401
+from tests.test_claude_history_regressions import SID, _Transcript
 from tests.test_claude_profiles import _profiles, _StubTransport, _write_transcript, NATIVE_ID
 from tests.test_codex_detail_pages import _long_rollout
 from tests.test_history_navigation_archive import _write_native_history
@@ -97,6 +98,65 @@ async def test_search_claude_public_text_cache_and_source_change(monkeypatch, tm
     machine._invalidate_history_pages(NATIVE_ID)
     assert not machine._session_search.cache
     await machine._session_search.close()
+
+
+def test_claude_search_reuses_one_branch_and_joins_projected_parts(tmp_path, monkeypatch):
+    from cc_remote.wrapper import claude_index
+
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    # Small windows exercise the long-history limits without giant fixtures.
+    monkeypatch.setattr(claude_index, "_MAX_WINDOW_ROWS", 12)
+    for i in range(83):
+        chat.user(f"question {i}")
+        chat.say(f"settled {i}")
+    chat.user("large")
+    for i in range(14):
+        chat.tool("Read", {"file_path": str(i)}, result="tool-private")
+    chat.say("visible ending")
+    path = chat.save()
+    windows = []
+    pages = []
+    original = search_sources.stream._window_page
+
+    def check_page(*args, **kwargs):
+        windows.append(args[2])
+        page = original(*args, **kwargs)
+        pages.append(page.detail_part)
+        return page
+
+    monkeypatch.setattr(search_sources.stream, "_window_page", check_page)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *args: path)
+    doc = search_sources.read_document(machine, "claude", SID, None, Event())
+    assert len(pages) > 12 and max(pages) >= 2
+    assert all(window is windows[0] for window in windows)
+    assert len(doc.turns) == 84 and not doc.incomplete
+    assert doc.turns[0][2:] == ("large", "visible ending")
+    assert doc.turns[-1][2:] == ("question 0", "settled 0")
+    assert "tool-private" not in str(doc.turns)
+
+
+def test_claude_search_keeps_verified_pages_when_an_older_turn_exceeds_limits(tmp_path, monkeypatch):
+    machine, _ = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    for i in range(52):
+        chat.user(f"question {i}")
+        chat.say(f"answer {i}")
+    path = chat.save()
+    original = search_sources.stream._window_page
+
+    def fail_older(native, source, window, before, **opts):
+        if before:
+            raise search_sources.stream.IndexLimit("single turn too large")
+        return original(native, source, window, before, **opts)
+
+    monkeypatch.setattr(search_sources.stream, "_window_page", fail_older)
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *args: path)
+    doc = search_sources.read_document(machine, "claude", SID, None, Event())
+    assert doc.incomplete and len(doc.turns) == 48
+    assert doc.turns[0][2:] == ("question 51", "answer 51")
+    with pytest.raises(ValueError, match="search budget"):
+        search_sources._claude(machine, path, SID, (128 << 20) + 1, search_sources._Projection(Event()), active=False)
 
 
 @pytest.mark.asyncio
@@ -198,6 +258,123 @@ async def test_search_codex_projection_steer_hidden_tools_and_stale_cut(tmp_path
     rollout.write_bytes(b"{}\n{}\n")
     assert not await _run(machine, tr, cmd)
     await machine._session_search.close()
+
+
+@pytest.mark.parametrize("change", ["metadata", "indexed", "rollback", "wrong-thread", "malformed", "partial"])
+def test_codex_snapshot_catches_only_safe_changes(tmp_path, monkeypatch, change):
+    machine, _ = _mk_machine()
+    path = tmp_path / "sessions/test.jsonl"
+    path.parent.mkdir()
+    path.write_bytes(b"{}\n")
+    _write_native_history(path, [
+        {"id": "user-a", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]},
+        {"id": "answer-b", "type": "agentMessage", "text": "saved", "phase": "final_answer"},
+    ])
+    db = tmp_path / "thread_history_1.sqlite"
+    (path.parent / db.name).rename(db)
+    monkeypatch.setattr(machine, "_codex_target", lambda sid: (SimpleNamespace(home=tmp_path), "native"))
+    monkeypatch.setattr(machine, "_codex_rollout_for_wire", lambda sid: str(path))
+    original = search_sources._official_codex
+    calls = []
+
+    def concurrent(*args):
+        ok = original(*args)
+        calls.append(args[4].end)
+        if len(calls) == 1:
+            with path.open("ab") as f:
+                f.write(b'{"type":"world_state","payload":{"full":true,"state":{}}}\n')
+                f.write(b'{"type":"token_usage_record","payload":{"thread_id":"native"}}\n')
+                f.write(b'{"type":"event_msg","payload":{"type":"token_count","info":{}}}\n')
+                if change == "rollback":
+                    f.write(b'{"type":"event_msg","payload":{"type":"thread_rolled_back"}}\n')
+                elif change == "wrong-thread":
+                    f.write(b'{"type":"token_usage_record","payload":{"thread_id":"other"}}\n')
+                elif change == "malformed":
+                    f.write(b'{"type":"world_state","payload":null}\n')
+                elif change == "partial":
+                    f.write(b'{"type":"token_usage_record"')
+                elif change == "indexed":
+                    f.write(b'{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+            if change == "indexed":
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset=?",
+                                 (path.stat().st_size,))
+                    conn.execute("UPDATE thread_items SET item_json=replace(item_json,'saved','caught up')")
+        return ok
+
+    monkeypatch.setattr(search_sources, "_official_codex", concurrent)
+
+    def read(cached=None):
+        return search_sources.read_document(machine, "codex", "codex-native", cached, Event())
+
+    if change in {"rollback", "wrong-thread", "malformed", "partial"}:
+        with pytest.raises(ValueError, match="changed transcript"):
+            read()
+        assert len(calls) == 1
+        return
+    doc = read()
+    assert not doc.incomplete and doc.prefix.size == path.stat().st_size
+    assert doc.turns[0][-1] == ("caught up" if change == "indexed" else "saved")
+    with path.open("ab") as f:
+        f.write(b'{"type":"token_usage_record","payload":{"thread_id":"native"}}\n')
+    new = read(doc)
+    assert new.turns == doc.turns and new.prefix.size > doc.prefix.size
+    assert len(calls) == (2 if change == "indexed" else 1)
+    assert len(set(calls)) == 1
+
+
+@pytest.mark.parametrize("change", ["finish", "partial", "rollback", "replace", "cancel"])
+def test_codex_rechecks_an_unfinished_write_during_index_retry(tmp_path, monkeypatch, change):
+    path = tmp_path / "test.jsonl"
+    path.write_bytes(b"{}\n")
+    _write_native_history(path, [
+        {"id": "one", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]},
+        {"id": "two", "type": "agentMessage", "text": "saved", "phase": "final_answer"},
+    ])
+    original = search_sources._official_codex
+    reads = []
+    waits = []
+    cancelled = Event()
+
+    def concurrent(*args):
+        ok = original(*args)
+        reads.append(ok)
+        with path.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"task_complete"}}\n'
+                         if len(reads) == 1 else b'{"type":"event_msg","payload":{"type":"')
+        return ok
+
+    def settle(timeout):
+        waits.append(timeout)
+        assert 0 < timeout <= .05
+        assert reads == [True, False]
+        if change == "cancel":
+            cancelled.set()
+        elif change != "partial":
+            if change == "replace":
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+            with path.open("ab") as stream:
+                stream.write(b'thread_rolled_back"}}\n' if change == "rollback" else b'token_count"}}\n')
+        return cancelled.is_set()
+
+    monkeypatch.setattr(search_sources, "_official_codex", concurrent)
+    monkeypatch.setattr(cancelled, "wait", settle)
+
+    def read():
+        return search_sources._codex_document(SimpleNamespace(home=tmp_path), path, "codex-native",
+                                               "native", search_sources._stamp(path), None,
+                                               search_sources._Projection(cancelled))
+
+    if change == "finish":
+        doc = read()
+        assert doc.incomplete and doc.prefix is None and doc.turns[0][-1] == "saved"
+    else:
+        with pytest.raises(InterruptedError if change == "cancel" else ValueError):
+            read()
+    assert reads == [True, False]
+    assert len(waits) == 1
 
 
 @pytest.mark.asyncio
