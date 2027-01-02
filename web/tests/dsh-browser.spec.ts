@@ -383,7 +383,9 @@ async function mockDshRelay(page: Page, { running = false, commandSuccess = fals
           : cmd.kind === "deliverables" ? [{ id: "file", title: "report.xlsx", path: "/tmp/dsh-test/report.xlsx", detail: "交付文件" }]
           : [{ id: "version", title: "DSH 版本", detail: "0.2.2-rc.1", state: "active" }];
         emit({ type: "dsh_read_result", sid: cmd.sid, request_id: cmd.cmd_id, kind: cmd.kind, items, available: true, has_more: false,
-          ...(dsh040 && cmd.kind === "search" ? { has_more: true, error: "索引暂不完整" } : {}),
+          ...(dsh040 && cmd.kind === "search" && (cmd.query !== "warming" ||
+            commands.filter(c => c.kind === "search" && c.query === "warming").length === 1)
+            ? { has_more: true, error: "DSH 索引暂不完整，仅显示已索引的匹配项。" } : {}),
           ...(dsh040 && cmd.kind === "schedules" ? { new_session_interval_seconds: 180 } : {}),
           ...(modern && cmd.kind === "subagents" && !cmd.before_seq ? { has_more: true, next_seq: 255 } : {}),
           ...(cmd.kind === "terminal_output" ? { next_seq: 1 } : {}) });
@@ -1768,6 +1770,28 @@ test("DSH native present exposes generated files beneath the answer", async ({ p
   await openDsh(page, { features: true });
   await page.locator('.dsh-produced').getByRole("button", { name: "report.xlsx", exact: true }).click();
   await expect(page.getByRole("region", { name: "表格预览" })).toContainText("本周进展");
+});
+
+test("DSH harness search keeps partial hits and checks the index just once per query", async ({ page }) => {
+  const relay = await openDsh(page, { features: true, dsh040: true });
+  const requests = (query: string) => relay.commands.filter(c => c.kind === "search" && c.query === query);
+  await page.keyboard.press("Control+f");
+  const modal = page.locator("#searchWindow");
+  const input = modal.locator("#q");
+  await input.fill("warming");
+  await expect(modal.locator("#results .result")).toHaveCount(1);
+  await expect.poll(() => requests("warming").length).toBe(2);
+  await expect(modal).not.toContainText("索引暂不完整");
+  await expect(modal.locator("#results .result")).toHaveCount(1);
+  await input.fill("discard");
+  await expect.poll(() => requests("discard").length).toBe(1);
+  await expect(modal.locator("#results .result")).toHaveCount(1);
+  await expect(modal).not.toContainText("索引暂不完整");
+  await input.fill("needle");
+  await expect.poll(() => requests("needle").length).toBe(2);
+  await expect(modal).toContainText("索引暂不完整");
+  await expect(modal.getByRole("button", { name: "重试" })).toBeVisible();
+  expect(requests("discard")).toHaveLength(1);
 });
 
 test("DSH 0.4 opens an exact tool hit and reads a title without an event cursor", async ({ page }) => {

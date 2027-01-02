@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 import json
 from pathlib import Path
@@ -10,11 +10,13 @@ import sqlite3
 import stat
 import sys
 from time import monotonic
+from typing import Literal
 from unicodedata import normalize
 import zlib
 
 from cc_remote.media_upload import chat_media_title
 from cc_remote.wrapper import antigravity_history as gemini
+from cc_remote.wrapper import stream
 from cc_remote.wrapper.codex_history import _segments, _translate_segment, _user_message
 from cc_remote.wrapper.codex_stream import (
     _MAX_LIVE_ITEMS, _assistant_channel, _history_boundary_records, _live_id, codex_translate_history,
@@ -23,7 +25,6 @@ from cc_remote.wrapper.history_store import (
     HistorySourceFingerprint, history_source_extends, materialize_history_turns,
 )
 from cc_remote.wrapper.rollout_io import bounded_rollout_size, is_compressed_rollout, single_frame_rollout_size
-from cc_remote.wrapper.stream import transcript_compact_history_page, translate_history
 
 _MIB = 1024 * 1024
 
@@ -35,7 +36,7 @@ class Document:
     turns: tuple[tuple[str, str | None, str, str], ...]
     incomplete: bool
     size: int
-    # Only an aligned official projection can establish a reusable prefix.
+    # Aligned native projection, optionally extended by verified metadata only.
     prefix: HistorySourceFingerprint | None = None
     packed: bytes | None = None
 
@@ -55,12 +56,13 @@ class Document:
 
 
 class _Projection:
-    def __init__(self, cancelled, *, seconds=3):
+    def __init__(self, cancelled, *, seconds=3, deadline=None):
         self.cancelled = cancelled
-        self.end = monotonic() + seconds
+        self.end = deadline if deadline is not None else monotonic() + seconds
         self.turns = []
         self.size = 0
         self.incomplete = False
+        self.index_behind = False
 
     def stopped(self):
         if self.cancelled.is_set() or monotonic() >= self.end or self.size >= 8 * _MIB or len(self.turns) >= 4096:
@@ -112,70 +114,140 @@ def _claude_in_progress(machine, sid):
     return ctx is not None and ctx.state != "idle" and ctx.claude_write_active
 
 
+def _claude_parts(last, read, budget, out):
+    """A split turn repeats the prompt. Translate it once to preserve channel boundaries."""
+    if last.detail_parts > 8 or not last.messages:
+        return None
+    messages, timestamps, internal = [], {}, {}
+    for part in range(last.detail_parts):
+        out.check()
+        page = last if part == last.detail_part else read(part)
+        if (not page or not page.messages or page.oldest_cursor != last.oldest_cursor
+                or page.detail_parts != last.detail_parts or page.detail_part != part
+                or page.messages[0].uuid != last.messages[0].uuid):
+            return None
+        for message in page.messages[1 if part else 0:]:
+            # Charge the compact payload, not the original tool bodies. Do
+            # not multiply the per-page memory limit by the number of parts.
+            budget -= len(json.dumps(message.message, ensure_ascii=False).encode())
+            if budget < 0 or len(messages) >= 4096:
+                return None
+            messages.append(message)
+        timestamps.update(page.timestamps)
+        internal.update(page.internal_events)
+    return replace(last, messages=messages, timestamps=timestamps, internal_events=internal)
+
+
 def _claude(machine, path, native, size, out, *, active):
-    # An unindexed giant transcript must not trigger an unbounded graph walk.
-    if size > min(128 * _MIB, machine.cfg.history_source_max_bytes):
+    # Bound the structural pass separately from the resident page. The SDK's
+    # whole-file reader is never used, even on an index miss.
+    if not stream._SAFE_SESSION_ID.fullmatch(native) or size > 128 * _MIB:
         raise ValueError("transcript exceeds search budget")
-    before = None
-    for _ in range(12):
-        if out.stopped():
-            break
-        page = transcript_compact_history_page(
-            native, path=path, before=before, limit=48, snapshot_size=size, lazy_images=True,
-            max_payload_bytes=8 * _MIB, soft_payload_bytes=2 * _MIB, include_uncompacted=True,
-            tool_result_max=1024, index_store=machine._history_index, check=out.check)
-        if page is None:
-            out.incomplete = True
-            break
-        out.incomplete |= page.detail_parts > 1
-        out.add(_translated(translate_history(
-            page.messages, 1024, page.timestamps, page.internal_events,
-            snapshot_in_progress=active and page.at_head)))
-        if not page.has_more:
-            return
-        if not page.oldest_cursor or before == page.oldest_cursor:
-            break
-        before = page.oldest_cursor
-    out.incomplete = True
+    budget = min(8 * _MIB, machine.cfg.history_source_max_bytes)
+    record_limit = min(stream._MAX_TRANSCRIPT_RECORD_CHARS, machine.cfg.history_source_max_bytes)
+
+    def scan(window):
+        # A busy index can retry select() against a private store. Publish
+        # only a verified attempt, but share its original time budget.
+        result = _Projection(out.cancelled, deadline=out.end)
+        before = None
+
+        def read(part=None):
+            return stream._window_page(
+                native, path, window, before, limit=48, budget=budget, max_record_bytes=record_limit,
+                include_uncompacted=True, soft=budget, lazy_images=True, tool_result_max=1024,
+                detail_part=part, check=result.check)
+
+        for _ in range(128):
+            if result.stopped():
+                break
+            try:
+                page = read()
+                if page is None:
+                    break
+                if page.detail_parts > 1:
+                    combined = _claude_parts(page, read, budget, result)
+                    if combined is None:
+                        result.incomplete = True
+                    else:
+                        page = combined
+            except (stream.IndexLimit, InterruptedError):
+                # Keep newer, verified turns when a previous one cannot fit.
+                break
+            result.add(_translated(stream.translate_history(
+                page.messages, 1024, page.timestamps, page.internal_events,
+                snapshot_in_progress=active and page.at_head)))
+            if not page.has_more:
+                return result
+            if not page.oldest_cursor or before == page.oldest_cursor:
+                break
+            before = page.oldest_cursor
+        result.incomplete = True
+        return result
+
+    # Build and validate the active branch once across all cursors.
+    result = stream._read_window(path, machine._history_index, size, record_limit, scan, check=out.check)
+    if result is None:
+        raise ValueError("unavailable transcript")
+    return result
 
 
-def _append_only(path, start, end, out):
-    """Reject a rollback, an unrelated stream or an unbounded catch-up scan."""
+class _UnfinishedRecord(ValueError):
+    """The writer has not terminated the last JSONL record yet."""
+
+
+def _append_kind(path, start, end, native, out) -> Literal["metadata", "events"] | None:
+    """Only known bookkeeping can leave the completed projection unchanged."""
     if not 0 < start < end or end - start > 8 * _MIB:
-        return False
+        return None
+    events = False
     with open(path, "rb") as file:
         file.seek(start - 1)
         if file.read(1) != b"\n":
-            return False
+            return None
         while file.tell() < end:
             out.check()
             # A tool result or image may occupy most of the bounded suffix.
             # Validate the entire record, including any following rollback.
             line = file.readline(end - file.tell())
             if not line.endswith(b"\n"):
-                return False
+                raise _UnfinishedRecord("changed transcript")
             if not line.strip():
+                events = True
                 continue
             record = json.loads(line)
             if not isinstance(record, dict):
-                return False
+                return None
+            payload = record.get("payload")
+            if record.get("type") == "token_usage_record":
+                if not isinstance(payload, dict) or payload.get("thread_id") != native:
+                    return None
+                continue
+            if record.get("type") == "world_state":
+                if (not isinstance(payload, dict) or not isinstance(payload.get("full"), bool)
+                        or not isinstance(payload.get("state"), dict)):
+                    return None
+                continue
+            if (record.get("type") == "event_msg" and isinstance(payload, dict)
+                    and payload.get("type") == "token_count"):
+                continue
+            events = True
             if not record or record.get("type") in {"turn_context", "response_item", "compacted"}:
                 continue
-            payload = record.get("payload")
             if (record.get("type") != "event_msg" or not isinstance(payload, dict)
                     or not isinstance(payload.get("type"), str)):
-                return False
+                return None
             kind = payload["type"].lower().replace("_", "").replace("-", "")
             if "rollback" in kind or "rolledback" in kind:
-                return False
-    return True
+                return None
+    return "events" if events else "metadata"
 
 
 def _projection_prefix(conn, native, cut, source, cached, out):
     # For small files the raw reader can include the entire suffix. For large
     # ones require independent evidence tying the DB cut to this rollout.
     if (not source or source.size <= 8 * _MIB or type(cut) is not int
-            or not _append_only(source.path, cut, source.size, out)):
+            or not 0 < cut < source.size or source.size - cut > 8 * _MIB):
         return False
     if cached and cached.prefix and cached.prefix.size == cut:
         return history_source_extends(cached.prefix, source)
@@ -237,9 +309,13 @@ def _official_codex(db, sid, native, size, out, source, cached):
             "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?",
             (native,)).fetchone()
         if cursor != (size,):
+            out.index_behind = bool(cursor and type(cursor[0]) is int and 0 < cursor[0] < size)
             if not cursor or not _projection_prefix(conn, native, cursor[0], source, cached, out):
                 return False
-            out.incomplete = True
+            suffix = _append_kind(source.path, cursor[0], size, native, out)
+            if suffix is None:
+                return False
+            out.incomplete = suffix == "events"
         for tid, status, start, end in conn.execute(
             "SELECT turn_id,status,started_at,completed_at FROM thread_turns "
             "WHERE thread_id=? ORDER BY rollout_ordinal DESC", (native,)
@@ -331,12 +407,87 @@ def _stamp(path):
     return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _verify_snapshot(path, native, source, prefix, out):
+    current = _stamp(path)
+    if source == current:
+        return source, prefix, False
+    if not prefix or current[3] <= prefix.size:
+        raise ValueError("changed transcript")
+    extended = HistorySourceFingerprint.capture(path)
+    if not history_source_extends(prefix, extended):
+        raise ValueError("changed transcript")
+    try:
+        tail = _append_kind(path, prefix.size, extended.size, native, out)
+    except _UnfinishedRecord:
+        # A writer can split one record across writes, even during the SQLite
+        # retry. Allow one short wait, then validate the entire suffix again.
+        if out.end - monotonic() <= 0.025:
+            raise
+        if out.cancelled.wait(0.025):
+            raise InterruptedError("search read stopped") from None
+        out.check()
+        current = _stamp(path)
+        settled = HistorySourceFingerprint.capture(path)
+        if (settled.size <= extended.size or not history_source_extends(extended, settled)
+                or not history_source_extends(prefix, settled)):
+            raise
+        extended = settled
+        tail = _append_kind(path, prefix.size, extended.size, native, out)
+    if not tail or current != _stamp(path):
+        raise ValueError("changed transcript")
+    return current, extended, tail == "events"
+
+
+def _codex_document(profile, path, sid, native, source, cached, out):
+    prefix = None
+    if not is_compressed_rollout(path):
+        prefix = HistorySourceFingerprint.capture(path)
+        latest = _stamp(path)
+        if source != latest:
+            # Nothing has been read from SQLite yet. Re-sample once if the
+            # same rollout grew while acquiring its initial fingerprint.
+            if source[:3] != latest[:3] or latest[3] <= source[3]:
+                raise ValueError("changed transcript")
+            source = latest
+            prefix = HistorySourceFingerprint.capture(path)
+            if source != _stamp(path):
+                raise ValueError("changed transcript")
+        if (cached and cached.prefix and cached.prefix.size < prefix.size
+                and history_source_extends(cached.prefix, prefix)):
+            try:
+                tail = _append_kind(path, cached.prefix.size, prefix.size, native, out)
+            except ValueError:
+                tail = None
+            if tail == "metadata" and source == _stamp(path):
+                return replace(cached, source=source, prefix=prefix)
+
+    aligned = _codex(profile, path, sid, native, source[3], out, prefix, cached)
+    source, prefix, appended = _verify_snapshot(path, native, source, prefix, out)
+    out.incomplete |= appended
+
+    # The writer may have committed between the rollout stat and the SQLite
+    # snapshot. Try only this thread once more, within the same deadline. An
+    # unaligned index must not replace the verified partial result.
+    if prefix and out.incomplete and (appended or out.index_behind) and not out.stopped():
+        db = profile.home / "thread_history_1.sqlite"
+        if db.is_file() and not db.is_symlink():
+            retry = _Projection(out.cancelled, deadline=out.end)
+            try:
+                if (_official_codex(db, sid, native, prefix.size, retry, None, None)
+                        and not retry.incomplete):
+                    out, aligned = retry, True
+            except (sqlite3.Error, ValueError, TypeError, KeyError):
+                pass
+            source, prefix, appended = _verify_snapshot(path, native, source, prefix, out)
+            out.incomplete |= appended
+    return Document(source, tuple(out.turns), out.incomplete, out.size,
+                    prefix if aligned and not out.incomplete else None)
+
+
 def read_document(machine, engine, sid, cached: Document | None, cancelled, *, service_home=None) -> Document:
     # Large, cold native indexes can take several seconds even though only
     # message items are read. The whole batch has its own 12-second deadline.
-    out = _Projection(cancelled, seconds=5 if engine == "codex" else 3)
-    prefix = None
-    aligned = False
+    out = _Projection(cancelled, seconds=5 if engine in ("codex", "claude") else 3)
     if engine == "antigravity":
         account = machine._antigravity.account(sid)
         home, native = service_home or account.history_home(machine.sessions.get(sid)), account.native_id(sid)
@@ -375,27 +526,9 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
             source = (*source, active)
         if cached and cached.source == source:
             return cached
-        if engine == "claude":
-            _claude(machine, path, native, source[3], out, active=active)
-        else:
-            if not is_compressed_rollout(path):
-                prefix = HistorySourceFingerprint.capture(path)
-                if source != _stamp(path):
-                    raise ValueError("changed transcript")
-            aligned = _codex(profile, path, sid, native, source[3], out, prefix, cached)
-        current = _stamp(path)
-        if engine == "claude":
-            current = (*current, _claude_in_progress(machine, sid))
-        if source != current:
-            # A live Codex turn may append while the SQLite transaction reads
-            # previously completed turns. Never cache that partial snapshot or
-            # carry it across a rewrite, rotation, truncation or stale index.
-            if prefix is None or current[3] <= prefix.size:
-                raise ValueError("changed transcript")
-            extended = HistorySourceFingerprint.capture(path)
-            if (not history_source_extends(prefix, extended)
-                    or not _append_only(extended.path, prefix.size, extended.size, out)):
-                raise ValueError("changed transcript")
-            out.incomplete = True
-    return Document(source, tuple(out.turns), out.incomplete, out.size,
-                    prefix if aligned and not out.incomplete else None)
+        if engine == "codex":
+            return _codex_document(profile, path, sid, native, source, cached, out)
+        out = _claude(machine, path, native, source[3], out, active=active)
+        if source != (*_stamp(path), _claude_in_progress(machine, sid)):
+            raise ValueError("changed transcript")
+    return Document(source, tuple(out.turns), out.incomplete, out.size)

@@ -81,8 +81,10 @@ export function useSessionSearch(
           if (!readDsh || !dshSid) return unavailable();
           // The Host owns this index and the opaque match token used by the
           // conversation reader, including tool/thinking hits in DSH 0.4.
-          readDsh(dshSid, "search", { query: term, signal: abort.signal })
-            .then((reply) => {
+          const readIndex = async (retry: boolean) => {
+            try {
+              const reply = await readDsh(dshSid, "search", { query: term, signal: abort.signal });
+              if (abort.signal.aborted) return;
               const bySession = new Map<string, Hit[]>();
               const allowed = new Set(sessions);
               for (const item of reply.items) {
@@ -92,9 +94,19 @@ export function useSessionSearch(
               const note = [reply.error, reply.has_more ? "显示前 20 条，请添加关键词缩小范围" : ""]
                 .filter(Boolean)
                 .join(" · ");
-              finish({ bySession, note, retry: !!reply.error });
-            })
-            .catch(unavailable);
+              // v109 reports partial readiness in the Host warning. Keep
+              // these hits visible until a fresh, scoped result replaces them.
+              if (!retry && reply.available !== false && reply.error?.startsWith("DSH 索引暂不完整")) {
+                finish({ bySession, loading: true });
+                timeout = window.setTimeout(() => void readIndex(true), BUSY_BACKOFF);
+              } else {
+                finish({ bySession, note, retry: !!reply.error });
+              }
+            } catch {
+              unavailable();
+            }
+          };
+          void readIndex(false);
           return;
         }
         timeout = window.setTimeout(() => {
