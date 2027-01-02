@@ -252,7 +252,7 @@ def systemd_paths(tmp_path, monkeypatch):
     return home, paths, calls
 
 
-@pytest.mark.parametrize("setting", ["unit", "env", "drop-in"])
+@pytest.mark.parametrize("setting", ["unit", "env", "drop-in", "home", "home-drop-in"])
 def test_dormant_user_service_uses_bound_xdg_not_callers(systemd_paths, monkeypatch, setting):
     from deploy import retention_services
     home, paths, _ = systemd_paths
@@ -260,7 +260,8 @@ def test_dormant_user_service_uses_bound_xdg_not_callers(systemd_paths, monkeypa
     monkeypatch.setattr(retention, "command", lambda argv: "" if "list-units" in argv else command(argv))
     config = home / "custom config"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "unrelated"))
-    wrapper = paths["system"][0] / "wrapper.service"
+    user_unit = setting.startswith("home")
+    wrapper = paths["user" if user_unit else "system"][0] / "wrapper.service"
     wrapper.parent.mkdir(parents=True)
     if setting == "unit":
         wrapper.write_text(f'[Service]\nEnvironment="XDG_CONFIG_HOME={config}"\n')
@@ -268,11 +269,12 @@ def test_dormant_user_service_uses_bound_xdg_not_callers(systemd_paths, monkeypa
         env = home / "wrapper.env"
         env.write_text(f'XDG_CONFIG_HOME="{config}"\n')
         target = wrapper
-        if setting == "drop-in":
+        if setting in {"drop-in", "home-drop-in"}:
             wrapper.write_text("[Service]\n")
             target = wrapper.with_suffix(".service.d") / "user.conf"
             target.parent.mkdir()
-        target.write_text(f'[Service]\nEnvironmentFile={env}\n')
+        source = "%h/wrapper.env" if user_unit else str(env)
+        target.write_text(f'[Service]\nEnvironmentFile={source}\n')
     context = {"home": str(home), "service_file": str(wrapper)}
     units = config / "systemd/user"
     units.mkdir(parents=True)
@@ -290,6 +292,30 @@ def test_dormant_user_service_uses_bound_xdg_not_callers(systemd_paths, monkeypa
     observed = retention_services.observe_inputs(context, set(), [old])
     assert observed.unit_environment[unit] == {worker_env}
     assert old in observed.references
+
+
+def test_bound_user_unit_accepts_root_declared_by_later_drop_in(systemd_paths):
+    home, _, _ = systemd_paths
+    config = home / "custom"
+    unit = config / "systemd/user/wrapper.service"
+    drop_in = unit.with_suffix(".service.d") / "config.conf"
+    drop_in.parent.mkdir(parents=True)
+    unit.write_text("[Service]\nEnvironmentFile=%h/wrapper.env\n")
+    drop_in.write_text(f"[Service]\nEnvironment=XDG_CONFIG_HOME={config}\n")
+    (home / "wrapper.env").write_text(f"XDG_CONFIG_HOME={home}/other\n")
+    roots = retention.user_unit_roots({"home": str(home), "service_file": str(unit)})
+    assert unit.parent in roots and home / "other/systemd/user" in roots
+
+
+@pytest.mark.parametrize("scope", ["system", "global"])
+def test_bound_system_units_do_not_expand_service_user_home(systemd_paths, scope):
+    home, paths, _ = systemd_paths
+    unit = paths[scope][0] / "wrapper.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Service]\nEnvironmentFile=%h/wrapper.env\n")
+    (home / "wrapper.env").write_text(f"XDG_CONFIG_HOME={home}/unrelated\n")
+    with pytest.raises(ValueError, match="dynamic or ambiguous service environment"):
+        retention.user_unit_roots({"home": str(home), "service_file": str(unit)})
 
 
 @pytest.mark.parametrize('scope,index', [

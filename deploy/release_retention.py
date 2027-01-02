@@ -365,19 +365,25 @@ def user_unit_roots(row: dict) -> tuple[Path, ...]:
                         require(len(definitions) <= 256, 'too many bound service drop-ins')
         except FileNotFoundError:
             pass
-        files = set()
+        inputs = {}
         total = 0
         for definition in definitions:
             _, raw, _ = observe(definition, MAX_SERVICE_FILE)
             total += len(raw)
             require(total <= MAX_SERVICE_INPUTS, 'bound service files exceed scan bound')
+            inputs[definition] = raw
             for line in service_lines(raw):
                 key, _, value = line.partition(b'=')
                 if key.strip() == b'Environment' and b'XDG_CONFIG_HOME' in value:
                     for field in shlex.split(value.decode()):
                         if field.startswith('XDG_CONFIG_HOME='):
                             add(field.partition('=')[2])
-            files.update(environment_files(definition, raw))
+        # A drop-in can declare the user root after the main unit names a
+        # %h-relative file. Only expand it within the bound user's roots.
+        files = set()
+        user_roots = tuple(dict.fromkeys(roots))
+        for definition, raw in inputs.items():
+            files.update(environment_files(definition, raw, home=home, user_roots=user_roots))
             require(len(files) <= 8192, 'too many bound service environment files')
         for path, optional in files:
             record, data, _ = observe(path, MAX_SERVICE_FILE)
