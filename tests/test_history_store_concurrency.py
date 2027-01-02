@@ -245,6 +245,17 @@ def test_compact_snapshot_can_read_through_an_unrelated_writer(tmp_path):
             max_entries=20, visible_user=lambda row: True,
         )
         assert prefix.leaf == "first"
+        # A growing file changes ctime too. Reading the previous head must
+        # not compete for a writer just to publish that prefix's metadata.
+        old_end = path.stat().st_size
+        with path.open("a") as out:
+            out.write(_row("third"))
+        old_head = reader.get_claude_compact_index(
+            str(path), snapshot_size=old_end, max_record_bytes=1024,
+            max_entries=20, visible_user=lambda row: True,
+        )
+        assert old_head.leaf == "second"
+    assert _index(reader, path).leaf == "third"
 
 
 def test_busy_compact_cache_keeps_bounded_claude_ancestry(tmp_path, monkeypatch):

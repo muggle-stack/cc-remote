@@ -12,11 +12,12 @@ from cc_remote.wrapper.antigravity_client import AcpError
 from cc_remote.wrapper.history_payload_cache import HistoryPayloadCache
 from cc_remote.wrapper.history_scheduler import HistoryReadBusy
 from cc_remote.wrapper.resource_profiles import RESOURCE_PROFILES, ResourceBudget
-from cc_remote.wrapper.search_sources import Document, read_document
+from cc_remote.wrapper.search_sources import ClaudeIndexNeeded, Document, advance_claude_index, read_document
 
 
 _BATCH_SECONDS = 12
 _READ_SECONDS = 6
+_IDLE_DELAY = 5
 
 
 def _excerpt(value: str, match) -> str:
@@ -90,6 +91,10 @@ class SessionSearch:
         self.expiry = None
         self.gate = asyncio.Lock()
         self.native_searches = set()
+        self._warm_timer = self._warming = None
+        self._warm_stop = Event()
+        self._warm_after = 0
+        self._closed = False
 
     def set_budget(self, budget: ResourceBudget):
         if self.budget.mode == budget.mode:
@@ -97,6 +102,10 @@ class SessionSearch:
         self.budget = budget
         self.cache.set_limit(budget.search_cache_bytes)
         self._expire()
+        if budget.mode == "performance":
+            self._schedule_warmup()
+        else:
+            self._stop_warmup()
         if not self.enabled:
             for _, _, cancelled, task in self.reads.values():
                 cancelled.set()
@@ -145,6 +154,89 @@ class SessionSearch:
         self.catalogs.move_to_end(key)
         while len(self.catalogs) > 32:
             self.catalogs.popitem(last=False)
+        if frame.engine == "claude":
+            self._schedule_warmup()
+
+    def _stop_warmup(self):
+        if self._warm_timer:
+            self._warm_timer.cancel()
+            self._warm_timer = None
+        # The disk worker is shielded by the scheduler. Let it observe the
+        # stop flag, including when a mode changes before the task starts.
+        self._warm_stop.set()
+
+    def _schedule_warmup(self):
+        if (self._closed or self._warming or self._warm_timer or self.budget.mode != "performance"
+                or not self.machine._history_index or not self.catalogs):
+            return
+        loop = asyncio.get_running_loop()
+
+        def start():
+            self._warm_timer = None
+            self._warm_stop = Event()
+            self._warming = loop.create_task(self._warm_claude())
+
+        self._warm_timer = loop.call_later(max(_IDLE_DELAY, self._warm_after - loop.time()), start)
+
+    def _idle_candidates(self):
+        # Only recent, visible, non-archived main sessions. Don't let a
+        # long catalog continually evict the shared history reader's indexes.
+        seen = set()
+        for key, catalog in reversed(self.catalogs.items()):
+            if key[2] != "claude":
+                continue
+            for sid, archived in catalog.items():
+                if not archived and sid not in seen:
+                    seen.add(sid)
+                    yield key, sid
+                    if len(seen) >= 64:
+                        return
+
+    async def _warm_claude(self):
+        retry = False
+        try:
+            remaining = 4
+            for key, sid in list(self._idle_candidates()):
+                progress = None
+                worked = False
+                while True:
+                    if self._warm_stop.is_set():
+                        return
+                    if (self.reads or self.native_searches or not self.machine._history_scheduler.can_prefetch()
+                            or any(ctx.state != "idle" for ctx in self.machine.sessions.values())):
+                        retry = True
+                        return
+                    if self.catalogs.get(key, {}).get(sid) is not False or not self._visible("claude", key[3], sid):
+                        break
+                    try:
+                        progress = await self._index_step(sid, self._warm_stop, progress, idle=True)
+                    except HistoryReadBusy:
+                        retry = True
+                        return
+                    except Exception:
+                        # A stale catalog or unavailable cache must not affect
+                        # ordinary pagination. An explicit search can retry.
+                        break
+                    if progress is None:
+                        break
+                    if progress.worked and not worked:
+                        remaining -= 1
+                        worked = True
+                    if progress.complete:
+                        break
+                    await asyncio.sleep(0.1)
+                if not remaining:
+                    break
+            self._warm_after = asyncio.get_running_loop().time() + 60
+        finally:
+            self._warming = None
+            if retry or self._warm_stop.is_set():
+                self._schedule_warmup()
+
+    async def _index_step(self, sid, cancelled, progress, *, idle=False):
+        return await self.machine._history_scheduler.run(
+            "claude", sid, lambda: asyncio.to_thread(advance_claude_index, self.machine, sid, cancelled, progress),
+            background=True, wait=not idle)
 
     def invalidate(self, sid):
         for key in list(self.cache):
@@ -157,18 +249,19 @@ class SessionSearch:
         return archived is not None and (not archived or cmd.include_archived)
 
     def _allowed(self, cmd, sid):
-        if not self._listed(cmd, sid):
-            return False
+        return self._listed(cmd, sid) and self._visible(cmd.engine, cmd.space, sid)
+
+    def _visible(self, engine, space, sid):
         if sid in self.machine._private_btw_sessions:
             return False
-        if cmd.engine == "codex" and self.machine._private_codex_btw_threads:
+        if engine == "codex" and self.machine._private_codex_btw_threads:
             profile, native = self.machine._codex_target(sid)
             if (profile.id, native) in self.machine._private_codex_btw_threads:
                 return False
         ctx = self.machine.sessions.get(sid)
-        if ctx and (ctx.engine != cmd.engine or ctx.space != cmd.space or ctx.btw):
+        if ctx and (ctx.engine != engine or ctx.space != space or ctx.btw):
             return False
-        if cmd.engine == "antigravity":
+        if engine == "antigravity":
             account = self.machine._antigravity.account(sid)
             if sid in account.deleted_sessions or account.owner.opted_out():
                 return False
@@ -282,6 +375,7 @@ class SessionSearch:
 
     async def _run(self, cmd, pattern, cancelled):
         scanned = incomplete = 0
+        indexing = None
         provisional = None
         sessions = dict.fromkeys(cmd.session_ids)
         stale = False
@@ -305,17 +399,36 @@ class SessionSearch:
             stale |= not self._listed(cmd, sid)
             return False
 
-        async def read_source(sid, key, home):
+        async def read_source(sid, key, home, resume=None):
             async with self.gate:
                 if not allowed(sid):
                     raise PermissionError
-                cached = self.cache.lookup(key)
+                cached = resume if resume is not None else self.cache.lookup(key)
                 return await self._read(cmd.engine, sid, cached, cancelled, pattern, home)
 
+        async def prepare_index(sid):
+            nonlocal indexing
+            progress = None
+            while True:
+                # Relinquish both permits between committed prefixes. The
+                # whole batch still has its original 12-second deadline.
+                async with self.gate:
+                    if cmd.engine != "claude" or not allowed(sid):
+                        raise PermissionError
+                    progress = await self._index_step(sid, cancelled, progress)
+                if progress is None:
+                    raise ValueError("unavailable Claude index")
+                indexing = sid
+                if progress.complete:
+                    return
+                if self.budget.mode == "balanced":
+                    await asyncio.sleep(0.08)
+
         try:
-            async with asyncio.timeout(_BATCH_SECONDS):
+            async with asyncio.timeout(_BATCH_SECONDS) as batch:
                 # Resume from the first session whose read or delivery did not finish.
                 for scanned, sid in enumerate(sessions):
+                    indexing = None
                     try:
                         if not allowed(sid):
                             incomplete += 1
@@ -331,7 +444,17 @@ class SessionSearch:
                         if cmd.engine == "codex":
                             doc, hits, partial = await self._codex_read(cmd, sid, key, cancelled, pattern, send_preview)
                         else:
-                            doc, hits, partial = await read_source(sid, key, home)
+                            try:
+                                doc, hits, partial = await read_source(sid, key, home)
+                            except ClaudeIndexNeeded:
+                                await prepare_index(sid)
+                                doc, hits, partial = await read_source(sid, key, home)
+                        if doc.resume is not None:
+                            # Only a Claude time slice (never a size limit)
+                            # may continue once. Release both permits first.
+                            if scanned and batch.when() - asyncio.get_running_loop().time() < _READ_SECONDS:
+                                raise HistoryReadBusy()
+                            doc, hits, partial = await read_source(sid, key, home, resume=doc)
                         current_home = await controller.search_home(sid) if controller else None
                         if not allowed(sid) or current_home != home:
                             self.invalidate(sid)
@@ -373,9 +496,14 @@ class SessionSearch:
                 scanned += 1
                 incomplete += 1
         await self._reply(cmd, "complete" if scanned == len(sessions) else "busy",
-                          scanned=scanned, incomplete=incomplete, catalog_stale=stale)
+                          scanned=scanned, incomplete=incomplete, catalog_stale=stale,
+                          session_id=indexing if not scanned and not stale else None)
 
     async def close(self):
+        self._closed = True
+        self._stop_warmup()
+        if self._warming:
+            await asyncio.gather(self._warming, return_exceptions=True)
         pending = list(self.reads.values())
         native = list(self.native_searches)
         for task in native:

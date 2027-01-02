@@ -3046,7 +3046,7 @@ def transcript_compact_snapshot(
     return _read_window(source_path, index_store, snapshot_size, max_record_bytes, snapshot)
 
 
-def _read_window(path, index_store, snapshot_size, max_record_bytes, reader, *, check=None):
+def _read_window(path, index_store, snapshot_size, max_record_bytes, reader, *, check=None, indexed_only=False):
     def read(store):
         def select(*args):
             if check:
@@ -3060,7 +3060,7 @@ def _read_window(path, index_store, snapshot_size, max_record_bytes, reader, *, 
         return store.read_claude_window(
             path, snapshot_size=snapshot_size, max_record_bytes=max_record_bytes,
             max_entries=_MAX_TRANSCRIPT_CHAIN_ENTRIES, visible_user=_compact_user_cursor,
-            select=select, check=check,
+            select=select, check=check, indexed_only=indexed_only,
         )
 
     try:
@@ -3069,6 +3069,8 @@ def _read_window(path, index_store, snapshot_size, max_record_bytes, reader, *, 
                 return read(index_store)
             except sqlite3.OperationalError:
                 pass
+        if indexed_only:
+            return None
         # A disabled, busy or unavailable cache must never trigger a full
         # graph in RAM. Rebuild through the same bounded reader on disk.
         with tempfile.TemporaryDirectory(prefix="cc-claude-") as directory:

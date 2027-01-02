@@ -27,7 +27,68 @@ from cc_remote.wrapper.history_store import (
 from cc_remote.wrapper.rollout_io import bounded_rollout_size, is_compressed_rollout, single_frame_rollout_size
 
 _MIB = 1024 * 1024
+_CLAUDE_SCAN_LIMIT = 128 * _MIB
+_CLAUDE_INDEX_SLICE = 8 * _MIB
 _EARLY_HIT_MIN_BYTES = 64 * _MIB
+
+
+class ClaudeIndexNeeded(ValueError):
+    """Only the scheduler may admit a separate structural index step."""
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeIndexProgress:
+    source: tuple
+    offset: int
+    worked: bool
+
+    @property
+    def complete(self):
+        return self.offset == self.source[3]
+
+
+def advance_claude_index(machine, sid, cancelled, previous=None):
+    """Prepare offsets for a large local transcript, with no SDK or page read."""
+    if cancelled.is_set() or machine._history_index is None:
+        return None
+    profile, native = machine._claude_target(sid)
+    if not stream._SAFE_SESSION_ID.fullmatch(native):
+        return None
+    path = machine._claude_transcript_path(profile, native)
+    if not path:
+        return None
+    source = _stamp(path)
+    if source[3] <= _CLAUDE_SCAN_LIMIT:
+        return None
+    if previous and previous.source != source:
+        raise ValueError("changed transcript")
+    deadline = monotonic() + 5
+
+    def check():
+        if cancelled.is_set() or monotonic() >= deadline:
+            raise InterruptedError("index preparation stopped")
+
+    step = machine._history_index.read_claude_window(
+        path, snapshot_size=source[3], prepare_bytes=_CLAUDE_INDEX_SLICE,
+        max_record_bytes=min(stream._MAX_TRANSCRIPT_RECORD_CHARS, machine.cfg.history_source_max_bytes),
+        max_entries=stream._MAX_TRANSCRIPT_CHAIN_ENTRIES, visible_user=stream._compact_user_cursor,
+        select=None, check=check)
+    if step is None:
+        raise ValueError("unavailable Claude index")
+    offset, worked = step
+    if not offset or (previous and offset <= previous.offset) or _stamp(path) != source:
+        raise ValueError("incomplete Claude index")
+    return ClaudeIndexProgress(source, offset, worked)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaudeCursor:
+    # In-flight only. Restart the interrupted page, never half of a turn.
+    before: str | None
+    pages: int
+    count: int
+    size: int
+    incomplete: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +101,7 @@ class Document:
     # Aligned native projection, optionally extended by verified metadata only.
     prefix: HistorySourceFingerprint | None = None
     packed: bytes | None = None
+    resume: _ClaudeCursor | None = None
 
     def for_cache(self):
         # A sequential scan larger than the LRU would evict every previous
@@ -64,10 +126,16 @@ class _Projection:
         self.size = 0
         self.incomplete = False
         self.index_behind = False
+        self.resume = None
+        self.timed_out = False
         self.preview = None
 
     def stopped(self):
-        if self.cancelled.is_set() or monotonic() >= self.end or self.size >= 8 * _MIB or len(self.turns) >= 4096:
+        if self.cancelled.is_set() or self.size >= 8 * _MIB or len(self.turns) >= 4096:
+            self.incomplete = True
+            return True
+        if monotonic() >= self.end:
+            self.timed_out = True
             self.incomplete = True
             return True
         return False
@@ -140,10 +208,11 @@ def _claude_parts(last, read, budget, out):
     return replace(last, messages=messages, timestamps=timestamps, internal_events=internal)
 
 
-def _claude(machine, path, native, size, out, *, active):
+def _claude(machine, path, native, size, out, *, active, previous=None):
     # Bound the structural pass separately from the resident page. The SDK's
     # whole-file reader is never used, even on an index miss.
-    if not stream._SAFE_SESSION_ID.fullmatch(native) or size > 128 * _MIB:
+    indexed_only = size > _CLAUDE_SCAN_LIMIT
+    if not stream._SAFE_SESSION_ID.fullmatch(native) or (indexed_only and machine._history_index is None):
         raise ValueError("transcript exceeds search budget")
     budget = min(8 * _MIB, machine.cfg.history_source_max_bytes)
     record_limit = min(stream._MAX_TRANSCRIPT_RECORD_CHARS, machine.cfg.history_source_max_bytes)
@@ -152,7 +221,12 @@ def _claude(machine, path, native, size, out, *, active):
         # A busy index can retry select() against a private store. Publish
         # only a verified attempt, but share its original time budget.
         result = _Projection(out.cancelled, deadline=out.end)
-        before = None
+        cursor = previous.resume if previous else None
+        before = cursor.before if cursor else None
+        if cursor:
+            result.turns.extend(previous.turns[:cursor.count])
+            result.size = cursor.size
+            result.incomplete = cursor.incomplete
 
         def read(part=None):
             return stream._window_page(
@@ -160,7 +234,8 @@ def _claude(machine, path, native, size, out, *, active):
                 include_uncompacted=True, soft=budget, lazy_images=True, tool_result_max=1024,
                 detail_part=part, check=result.check)
 
-        for _ in range(128):
+        for page_number in range(cursor.pages if cursor else 0, 128):
+            checkpoint = _ClaudeCursor(before, page_number, len(result.turns), result.size, result.incomplete)
             if result.stopped():
                 break
             try:
@@ -179,17 +254,29 @@ def _claude(machine, path, native, size, out, *, active):
             result.add(_translated(stream.translate_history(
                 page.messages, 1024, page.timestamps, page.internal_events,
                 snapshot_in_progress=active and page.at_head)))
+            if result.timed_out:
+                break
             if not page.has_more:
                 return result
             if not page.oldest_cursor or before == page.oldest_cursor:
                 break
             before = page.oldest_cursor
         result.incomplete = True
+        if result.timed_out and not cursor:
+            result.resume = checkpoint
         return result
 
     # Build and validate the active branch once across all cursors.
-    result = stream._read_window(path, machine._history_index, size, record_limit, scan, check=out.check)
+    result = stream._read_window(path, machine._history_index, size, record_limit, scan,
+                                 check=out.check, indexed_only=indexed_only)
     if result is None:
+        if indexed_only:
+            raise ClaudeIndexNeeded("transcript exceeds search budget")
+        if out.timed_out and previous is None and machine._history_index is not None:
+            # The structural index may have committed at the deadline, before
+            # the first page. The second pass must revalidate the whole source.
+            out.resume = _ClaudeCursor(None, 0, 0, 0, False)
+            return out
         raise ValueError("unavailable transcript")
     return result
 
@@ -535,11 +622,14 @@ def read_document(machine, engine, sid, cached: Document | None, cancelled, *, s
             # same bytes can describe an open turn or a completed exchange.
             active = _claude_in_progress(machine, sid)
             source = (*source, active)
-        if cached and cached.source == source:
+        if cached and cached.source == source and not cached.incomplete:
             return cached
         if engine == "codex":
             return _codex_document(profile, path, sid, native, source, cached, out, preview)
-        out = _claude(machine, path, native, source[3], out, active=active)
+        previous = cached if cached and cached.resume else None
+        if previous and previous.source != source:
+            raise ValueError("changed transcript")
+        out = _claude(machine, path, native, source[3], out, active=active, previous=previous)
         if source != (*_stamp(path), _claude_in_progress(machine, sid)):
             raise ValueError("changed transcript")
-    return Document(source, tuple(out.turns), out.incomplete, out.size)
+    return Document(source, tuple(out.turns), out.incomplete, out.size, resume=out.resume)

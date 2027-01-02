@@ -140,7 +140,11 @@ export function useSessionSearch(
               // A partial batch can end at the Wrapper's deadline. Advance
               // only by its confirmed prefix. Never loop on a disconnected peer.
               const count = frame.status === "complete" ? batch.length : Math.min(batch.length, frame.scanned);
-              if (!count && page.stalls) return interrupted("设备繁忙，搜索未完成");
+              // A cold Claude index may need multiple batches before its
+              // first complete history view. Only extend on confirmed work
+              // for the current session, with a cap even for a changing file.
+              const indexing = engine === "claude" && frame.session_id === batch[0];
+              if (!count && page.stalls >= (indexing ? 8 : 1)) return interrupted("设备繁忙，搜索未完成");
               const next = start + count;
               set((prev) => ({
                 // Also discard unconfirmed previews from older Wrappers that
@@ -151,7 +155,7 @@ export function useSessionSearch(
                 incomplete: state(prev).incomplete + frame.incomplete,
               }));
               if (next < sessions.length)
-                setPage({ key, start: next, attempt: page.attempt, stalls: count ? 0 : 1 });
+                setPage({ key, start: next, attempt: page.attempt, stalls: count ? 0 : page.stalls + 1 });
             } else if (frame.session_id && batch.includes(frame.session_id)) {
               const sid = frame.session_id;
               set((prev) => {

@@ -2293,8 +2293,18 @@ class HistoryIndexStore:
 
     def read_claude_window(
         self, source_path, *, snapshot_size, max_record_bytes, max_entries, visible_user, select, check=None,
+        indexed_only=False, prepare_bytes=None,
     ):
         """Project a bounded result within the same WAL snapshot as the offsets."""
+        if prepare_bytes is not None:
+            # A preparation step can publish a verified prefix, never a
+            # partial graph as a visible history page.
+            if indexed_only or prepare_bytes <= 0 or select is not None:
+                raise ValueError("invalid Claude index preparation")
+
+            def select(_db, _source, _key, offset, _linear):
+                return offset
+
         lock = _CLAUDE_PATH_LOCKS[hash(os.path.realpath(source_path)) % len(_CLAUDE_PATH_LOCKS)]
         with self._compact_scan_lock(source_path), lock, _CLAUDE_READERS:
             for _ in range(3):
@@ -2302,7 +2312,8 @@ class HistoryIndexStore:
                     return self._read_claude_compact_index(
                         source_path, snapshot_size=snapshot_size,
                         max_record_bytes=max_record_bytes, max_entries=max_entries,
-                        visible_user=visible_user, select=select, check=check,
+                        visible_user=visible_user, select=select, check=check, indexed_only=indexed_only,
+                        prepare_bytes=prepare_bytes,
                     )
                 except _CompactIndexChanged:
                     continue
@@ -2316,7 +2327,7 @@ class HistoryIndexStore:
         max_record_bytes: int,
         max_entries: int,
         visible_user: Callable[[dict[str, Any]], bool | str | None],
-        select=None, check=None,
+        select=None, check=None, indexed_only=False, prepare_bytes=None,
     ):
         """Incrementally index compact ancestry without retaining row payloads.
 
@@ -2374,6 +2385,11 @@ class HistoryIndexStore:
                         head != state["source_head_sha256"]
                         or tail != state["source_tail_sha256"]
                     )
+            # A query can only project a complete source. Index preparation
+            # gets a separate admission and can never return message rows.
+            if indexed_only and (rebuild or target_size != indexed_size or stat.st_size != indexed_size
+                                 or stat.st_ctime_ns != state["checked_ctime_ns"]):
+                return None
             # Samples alone cannot detect an interior reparent followed by
             # an append. Verify the old bytes once on change; never decode
             # them again on a genuine append. Unchanged reads use no scan.
@@ -2424,7 +2440,7 @@ class HistoryIndexStore:
             # I/O and JSON decoding outside the database writer transaction.
             sampled_size = max(target_size, indexed_size)
             scan_samples = history_prefix_samples(source, sampled_size)
-            scan_offset = indexed_size
+            scan_start = scan_offset = indexed_size
             scan_needed = target_size > indexed_size
             scan_complete = not scan_needed
             if scan_needed:
@@ -2432,11 +2448,16 @@ class HistoryIndexStore:
                 while source.tell() < target_size:
                     if check:
                         check()
+                    if prepare_bytes is not None and scan_offset - indexed_size >= prepare_bytes:
+                        # Stop between complete records. The hash of this exact
+                        # file version is reusable at the next admission.
+                        target_size = scan_offset
+                        break
                     offset = source.tell()
                     remaining = target_size - offset
                     next_digest = digest.copy()
                     queue = QueueContent()
-                    line = index_line(source, min(remaining, bounded_record + 1), next_digest, queue)
+                    line = index_line(source, min(remaining, bounded_record + 1), next_digest, queue, check)
                     record_bytes = source.tell() - offset
                     if not line or record_bytes > bounded_record:
                         break
@@ -2497,6 +2518,8 @@ class HistoryIndexStore:
                 if (profile := history_profile.get()) is not None:
                     profile.claude_index_bytes += source.tell() - indexed_size
             indexed_size = max(indexed_size, scan_offset)
+            if prepare_bytes is not None and check:
+                check()
             if history_prefix_samples(source, sampled_size) != scan_samples:
                 return None
             try:
@@ -2546,6 +2569,10 @@ class HistoryIndexStore:
                                         min(target_size, indexed_size), linear)
                         if os.stat(resolved).st_ctime_ns != stat.st_ctime_ns:
                             raise _CompactIndexChanged
+                        if prepare_bytes is not None:
+                            # A verified, already up-to-date index costs no
+                            # background build slot. Report committed bytes only.
+                            return result, indexed_size > scan_start
                         return result
                     rows = connection.execute(
                         """
@@ -2592,7 +2619,12 @@ class HistoryIndexStore:
                     indexed_size=indexed_size,
                 )
 
-            if not rebuild and not scan_needed:
+            # A full-file digest can match after a metadata-only change.
+            # Publish the verified ctime for indexed-only readers, but never
+            # require a writer for an older page of a growing transcript.
+            if not rebuild and not scan_needed and (
+                target_size < stat.st_size or stat.st_ctime_ns == state["checked_ctime_ns"]
+            ):
                 return read_snapshot()
             with self._connect() as connection:
                 # Publishing this rebuildable cache is optional. If another

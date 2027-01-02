@@ -162,6 +162,337 @@ def test_repeating_a_scan_beyond_capacity_preserves_hot_search_documents():
     assert not set(before).intersection(cache)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["timeout", "second_timeout", "rewrite"])
+async def test_claude_deadline_resumes_from_last_whole_page_once(tmp_path, monkeypatch, change):
+    machine, tr = _mk_machine()
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    for i in range(62):
+        chat.user("needle" if i == 1 else f"message {i}")
+        chat.say(f"reply {i}")
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *args: path)
+    original = search_sources.stream._window_page
+    pages = []
+
+    def page(native, source, window, before, **options):
+        pages.append(before)
+        if before and (len(pages) == 2 or change == "second_timeout"):
+            options["check"].__self__.end = 0
+            options["check"]()
+        return original(native, source, window, before, **options)
+
+    monkeypatch.setattr(search_sources.stream, "_window_page", page)
+    read = session_search.read_document
+
+    def change_before_resume(*args, **kw):
+        result = read(*args, **kw)
+        if change == "rewrite" and result.resume:
+            chat.path.write_bytes(b"{}\n")
+        return result
+
+    monkeypatch.setattr(session_search, "read_document", change_before_resume)
+    cmd = _command(session_ids=[SID])
+    _list(machine, cmd)
+    hits = await _run(machine, tr, cmd)
+    if change == "timeout":
+        assert [h.answer for h in hits] == ["reply 1"]
+        assert tr.sent[-1].incomplete == 0
+        assert len(next(iter(machine._session_search.cache.values())).rows()) == 62
+    else:
+        assert not hits and tr.sent[-1].incomplete == 1 and not machine._session_search.cache
+    assert pages[0] is None and pages[1] and len(pages) == (2 if change == "rewrite" else 3)
+    if len(pages) == 3:
+        assert pages[1] == pages[2]
+    await machine._session_search.close()
+
+
+def test_oversize_claude_projection_requires_an_existing_unchanged_index(tmp_path, monkeypatch):
+    from cc_remote.wrapper.history_store import HistoryIndexStore
+
+    machine, _ = _mk_machine()
+    machine._history_index = HistoryIndexStore(tmp_path / "index")
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("needle")
+    chat.say("saved")
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *args: path)
+
+    def read():
+        return search_sources.read_document(machine, "claude", SID, None, Event())
+
+    try:
+        monkeypatch.setattr(search_sources, "_CLAUDE_SCAN_LIMIT", 1)
+        with pytest.raises(ValueError, match="search budget"):
+            read()
+        monkeypatch.setattr(search_sources, "_CLAUDE_SCAN_LIMIT", 128 << 20)
+        expected = read()
+        monkeypatch.setattr(search_sources, "_CLAUDE_SCAN_LIMIT", 1)
+        assert read() == expected
+        chat.path.write_bytes(chat.path.read_bytes().replace(b"needle", b"edited"))
+        with pytest.raises(ValueError, match="search budget"):
+            read()
+    finally:
+        machine._history_index.close()
+
+
+def _cold_claude(tmp_path, monkeypatch, mode):
+    machine, tr = _mk_machine()
+    machine._apply_resource_budget(RESOURCE_PROFILES[mode])
+    chat = _Transcript(tmp_path / f"{SID}.jsonl")
+    chat.user("first needle")
+    chat.say("answer")
+    chat.user("last needle")
+    chat.say("latest")
+    path = chat.save()
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda *_: path)
+    monkeypatch.setattr(search_sources, "_CLAUDE_SCAN_LIMIT", 1)
+    monkeypatch.setattr(search_sources, "_CLAUDE_INDEX_SLICE", 1)
+    cmd = _command(session_ids=[SID])
+    _list(machine, cmd)
+    return machine, tr, cmd, chat
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["balanced", "performance"])
+async def test_large_claude_first_query_builds_and_reuses_offsets_without_open(tmp_path, monkeypatch, mode):
+    machine, tr, cmd, chat = _cold_claude(tmp_path, monkeypatch, mode)
+    search = machine._session_search
+    assert (search._warm_timer is None) == (mode == "balanced")
+    steps = []
+    advance = session_search.advance_claude_index
+
+    def step(*args):
+        item = advance(*args)
+        steps.append(item.offset)
+        return item
+
+    monkeypatch.setattr(session_search, "advance_claude_index", step)
+    try:
+        hits = await _run(machine, tr, cmd)
+        assert [hit.question for hit in hits] == ["last needle", "first needle"]
+        assert tr.sent[-1].incomplete == 0 and not machine.sessions
+        assert len(steps) == 4 and sorted(set(steps)) == steps and steps[-1] == chat.path.stat().st_size
+        search.cache.clear()
+        assert await _run(machine, tr, cmd) == hits and len(steps) == 4
+        chat.user("another needle")
+        chat.say("new answer")
+        chat.save()
+        assert len(await _run(machine, tr, cmd)) == 3 and len(steps) == 6
+    finally:
+        await search.close()
+
+
+@pytest.mark.asyncio
+async def test_large_claude_search_refreshes_verified_ctime_without_rebuilding(tmp_path, monkeypatch):
+    from cc_remote.wrapper import history_store
+
+    machine, tr, cmd, chat = _cold_claude(tmp_path, monkeypatch, "performance")
+    search = machine._session_search
+    try:
+        hits = await _run(machine, tr, cmd)
+        assert len(hits) == 2
+        before = chat.path.stat()
+        chat.path.chmod(0o400)
+        after = chat.path.stat()
+        assert after.st_ctime_ns != before.st_ctime_ns
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+        checks = []
+        verify = history_store.prefix_digest
+
+        def trace(source, size, **kwargs):
+            checks.append(size)
+            return verify(source, size, **kwargs)
+
+        monkeypatch.setattr(history_store, "prefix_digest", trace)
+        monkeypatch.setattr(history_store, "index_line", lambda *_: pytest.fail("rebuilt unchanged records"))
+        assert await _run(machine, tr, cmd) == hits
+        assert tr.sent[-1].incomplete == 0 and checks == [after.st_size]
+
+        # A fresh reader has neither the search results nor a cached prefix digest.
+        search.cache.clear()
+        store = machine._history_index
+        store.close()
+        machine._history_index = history_store.HistoryIndexStore(store.path.parent)
+        monkeypatch.setattr(session_search, "advance_claude_index", lambda *_: pytest.fail("stale index"))
+        assert await _run(machine, tr, cmd) == hits
+        assert tr.sent[-1].incomplete == 0 and checks == [after.st_size]
+    finally:
+        await search.close()
+        machine._history_index.close()
+
+
+@pytest.mark.asyncio
+async def test_large_claude_resumes_after_batch_expiry_with_no_partial_hits(tmp_path, monkeypatch):
+    machine, tr, cmd, chat = _cold_claude(tmp_path, monkeypatch, "balanced")
+    search = machine._session_search
+    advance = search._index_step
+    steps = []
+
+    async def pause(*args):
+        if len(steps) == 2:
+            steps.append(None)
+            await asyncio.Event().wait()
+        result = await advance(*args)
+        steps.append(result.offset)
+        return result
+
+    monkeypatch.setattr(search, "_index_step", pause)
+    monkeypatch.setattr(session_search, "_BATCH_SECONDS", 0.6)
+    assert not await _run(machine, tr, cmd, status="busy")
+    assert (tr.sent[-1].session_id, tr.sent[-1].scanned, tr.sent[-1].incomplete) == (SID, 0, 0)
+    assert not search.cache
+    with pytest.raises(search_sources.ClaudeIndexNeeded):
+        search_sources.read_document(machine, "claude", SID, None, Event())
+    monkeypatch.setattr(session_search, "_BATCH_SECONDS", 12)
+    assert len(await _run(machine, tr, cmd)) == 2
+    assert len(steps) == 5 and steps[1] < steps[3] < steps[4] == chat.path.stat().st_size
+    await search.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rewrite", "hide", "disable"])
+async def test_large_claude_rechecks_access_and_snapshot_between_steps(tmp_path, monkeypatch, change):
+    machine, tr, cmd, chat = _cold_claude(tmp_path, monkeypatch, "performance")
+    search = machine._session_search
+    advance = search._index_step
+    after_step = asyncio.Event()
+
+    async def changed(*args):
+        progress = await advance(*args)
+        if change == "hide":
+            _list(machine, cmd, archived=True)
+        elif change == "rewrite":
+            chat.path.write_bytes(chat.path.read_bytes().replace(b"needle", b"erased"))
+        else:
+            machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+        after_step.set()
+        return progress
+
+    monkeypatch.setattr(search, "_index_step", changed)
+    if change == "disable":
+        await search.submit(cmd)
+        await asyncio.wait_for(after_step.wait(), 2)
+        await search.close()
+        assert not tr.sent
+    else:
+        assert not await _run(machine, tr, cmd)
+        assert tr.sent[-1].incomplete == 1 and tr.sent[-1].catalog_stale == (change == "hide")
+        assert not search.cache and after_step.is_set()
+        await search.close()
+
+
+@pytest.mark.asyncio
+async def test_high_performance_warms_only_visible_idle_main_offsets(tmp_path, monkeypatch):
+    machine, tr, cmd, _ = _cold_claude(tmp_path, monkeypatch, "low_memory")
+    search = machine._session_search
+    advance = search._index_step
+    steps = []
+    ready = asyncio.Event()
+
+    async def observe(sid, *args, **kwargs):
+        assert kwargs["idle"]
+        item = await advance(sid, *args, **kwargs)
+        steps.append(sid)
+        if item and item.complete:
+            ready.set()
+        return item
+
+    monkeypatch.setattr(search, "_index_step", observe)
+    monkeypatch.setattr(session_search, "_IDLE_DELAY", .01)
+    assert search._warm_timer is None
+    machine._apply_resource_budget(RESOURCE_PROFILES["balanced"])
+    assert search._warm_timer is None
+    machine._private_btw_sessions["private"] = {}
+    _list(machine, _command(session_ids=["private", "tmp-x", "btw-x", SID]))
+    _list(machine, _command(client_id="other-tab", session_ids=["archive"]), archived=True)
+    machine.sessions["busy"] = _mk_ctx("busy")
+    machine.sessions["busy"].state = "running"
+    machine._apply_resource_budget(RESOURCE_PROFILES["performance"])
+    await asyncio.sleep(.05)
+    assert not steps
+    machine.sessions.clear()
+    await asyncio.wait_for(ready.wait(), 3)
+    assert steps == [SID] * 4 and not search.cache and not tr.sent
+    monkeypatch.setattr(session_search, "advance_claude_index", lambda *_: pytest.fail("already warm"))
+    assert len(await _run(machine, tr, cmd)) == 2
+    await search.close()
+    assert search._warming is None and search._warm_timer is None
+
+
+@pytest.mark.asyncio
+async def test_idle_claude_skips_fresh_indexes_without_spending_the_four_builds(tmp_path, monkeypatch):
+    machine, tr, _, chat = _cold_claude(tmp_path, monkeypatch, "performance")
+    search = machine._session_search
+    ids = [str(uuid4()) for _ in range(9)]
+    for sid in ids:
+        (tmp_path / f"{sid}.jsonl").write_bytes(chat.path.read_bytes())
+    monkeypatch.setattr(machine, "_claude_transcript_path", lambda _, sid: str(tmp_path / f"{sid}.jsonl"))
+    monkeypatch.setattr(search_sources, "_CLAUDE_INDEX_SLICE", 1 << 20)
+    _list(machine, _command(session_ids=ids))
+
+    def ready():
+        found = []
+        for sid in ids:
+            try:
+                search_sources.read_document(machine, "claude", sid, None, Event())
+            except search_sources.ClaudeIndexNeeded:
+                continue
+            found.append(sid)
+        return found
+
+    try:
+        for count in (4, 8, 9):
+            await search._warm_claude()
+            assert ready() == ids[:count]
+        assert not tr.sent and not search.cache
+    finally:
+        await search.close()
+
+
+@pytest.mark.asyncio
+async def test_disabling_background_build_yields_partial_index_to_normal_history(tmp_path, monkeypatch):
+    from cc_remote.wrapper.history_store import HistoryIndexStore
+    from cc_remote.wrapper.stream import transcript_compact_history_page
+
+    machine, tr, _, chat = _cold_claude(tmp_path, monkeypatch, "balanced")
+    search = machine._session_search
+    entered, stopped = Event(), Event()
+    advance = session_search.advance_claude_index
+
+    def step(machine, sid, cancelled, previous):
+        if previous:
+            assert not previous.complete
+            entered.set()
+            if cancelled.wait(3):
+                stopped.set()
+        return advance(machine, sid, cancelled, previous)
+
+    def page(store, before=None):
+        return transcript_compact_history_page(
+            SID, path=str(chat.path), limit=1, before=before, lazy_images=True,
+            include_uncompacted=True, index_store=store, snapshot_size=chat.path.stat().st_size)
+
+    clean = HistoryIndexStore(tmp_path / "control")
+    monkeypatch.setattr(session_search, "advance_claude_index", step)
+    monkeypatch.setattr(session_search, "_IDLE_DELAY", .01)
+    try:
+        machine._apply_resource_budget(RESOURCE_PROFILES["performance"])
+        assert await asyncio.to_thread(entered.wait, 3)
+        machine._apply_resource_budget(RESOURCE_PROFILES["low_memory"])
+        assert await asyncio.to_thread(stopped.wait, 2)
+        await search.close()
+        assert not tr.sent and not search.cache and machine._history_scheduler.snapshot()["active"] == 0
+        first = page(clean)
+        assert first and first.has_more and first == page(machine._history_index)
+        older = page(clean, first.oldest_cursor)
+        assert older and older == page(machine._history_index, first.oldest_cursor)
+    finally:
+        await search.close()
+        clean.close()
+
+
 def test_claude_search_reuses_one_branch_and_joins_projected_parts(tmp_path, monkeypatch):
     from cc_remote.wrapper import claude_index
 
