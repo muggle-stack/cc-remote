@@ -29,6 +29,14 @@ export function conversationNotices(notices: Notice[]): Notice[] {
       const title = CODEX_SPEED_PROBLEMS.get(notice.message);
       if (title) return { ...notice, title, detail: null };
     }
+    if (notice.notice_id === "btw-record" && notice.severity === "warning") {
+      return {
+        ...notice,
+        title: "侧聊记录未保存",
+        message: "可以继续聊天。服务重启后可能看不到最新内容，请先复制重要回复。",
+        detail: null,
+      };
+    }
     if (notice.notice_id.startsWith("model-fallback:")) {
       return { ...notice, title: "模型已回退", message: cleanProductText(notice.message),
         detail: notice.detail ? cleanProductText(notice.detail) : null };

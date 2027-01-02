@@ -3124,7 +3124,7 @@ export default function App() {
           if (dshApi.accept(msg)) return;
           const freshBtwCompletion = msg.type !== "turn_end"
             || !msg.sid?.startsWith("btw-")
-            || btwCompletionsRef.current.take(machineId, msg.sid, msg);
+            || (!ws.isBtwRecord(msg.sid) && btwCompletionsRef.current.take(machineId, msg.sid, msg));
           const settlesContextRequest = !!(
             (msg.type === "context_report"
                 || (msg.type === "error" && msg.code !== "wrapper_offline"))
